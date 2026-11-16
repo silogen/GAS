@@ -19,6 +19,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
+import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -98,6 +99,64 @@ test("unified: multiple tool calls in one turn reuse the SAME child (mint once p
     assert.equal(a.event.lease_id, b.event.lease_id);
     assert.equal(a.event.envelope, "ReadOnly");
   });
+});
+
+// ── a harness's retry: the same prompt re-sent through the model path ──
+test("unified: the same prompt sent twice mints one turn lease; another prompt mints the next", async () => {
+  const api = await startFakeAnthropic();
+  const dir = await mkdtemp(join(tmpdir(), "uni-scn-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "uni-scn-retry",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    LEMON_UPSTREAM: api.url,
+    LEMON_TRANSLATE_LOCAL: "0",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  const post = async (text) => {
+    const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", max_tokens: 16, system: "agent", messages: [{ role: "user", content: text }] }),
+    });
+    await res.text();
+    return res.status;
+  };
+  try {
+    assert.equal(await post("run the pytest suite and build the project"), 200);
+    const first = gw.identity.turnLeaseId;
+    assert.equal(await post("run the pytest suite and build the project"), 200);
+    assert.equal(gw.identity.turnLeaseId, first, "the retry keeps the turn's lease");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").get().lease_id;
+    const turnLeases = () => db.prepare("SELECT lease_id, envelope FROM leases WHERE parent_lease_id = ?").all(root);
+    const events = (e) => db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(e).map((r) => JSON.parse(r.data));
+    try {
+      assert.deepEqual(turnLeases(), [{ lease_id: first, envelope: "ExecuteLocal" }]);
+      assert.equal(events("llm.turn_classified").length, 1);
+      const requests = events("llm.request");
+      assert.deepEqual(requests.map((r) => [r.lease_id, r.request.retry_of_turn]), [[first, undefined], [first, 0]]);
+
+      assert.equal(await post("investigate the logs"), 200);
+      assert.equal(turnLeases().length, 2);
+      assert.equal(events("llm.turn_classified").length, 2);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await new Promise((r) => gw.httpServer.close(r));
+    await gw.close();
+    await api.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 // ── revocation cascade ──

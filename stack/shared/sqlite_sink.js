@@ -1082,6 +1082,24 @@ export class SqliteSink {
     }
   }
 
+  /** Whether an export this lease ran was frozen: every path carries its hash. */
+  hasFrozenExport(lease_id) {
+    if (!this.#db || !lease_id) return false;
+    try {
+      const rows = this.#db.prepare("SELECT paths FROM publish_exports WHERE lease_id = ?").all(String(lease_id));
+      return rows.some((r) => {
+        try {
+          const items = JSON.parse(r.paths);
+          return Array.isArray(items) && items.length > 0 && items.every((m) => m?.path && m?.hash);
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
+  }
+
   /** Export rows of this campaign a push that landed already carried: the
    *  push was minted after the export and its manifest holds every one of the
    *  export's (path, hash). With a repo, only pushes that landed on that repo

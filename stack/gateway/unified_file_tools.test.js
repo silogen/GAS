@@ -99,14 +99,14 @@ async function withGateway(extraEnv, fn, { exec = okExec, approvals = undefined 
 
 const text = (res) => res.content.map((b) => b.text).join("");
 
-test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and no file tool", async () => {
+test("on by default; GAS_FILE_TOOLS=off: /mcp offers run, session_info and the shipped catalog's web_fetch, and no file tool", async () => {
   await withGateway({ GAS_FILE_TOOLS: undefined }, async ({ gw }) => {
     assert.equal(gw.cfg.fileTools, true);
   });
   await withGateway({ GAS_FILE_TOOLS: "off" }, async ({ gw, mcp }) => {
     assert.equal(gw.cfg.fileTools, false);
     const names = (await (await mcp()).listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["run", "session_info"]);
+    assert.deepEqual(names, ["run", "session_info", "web_fetch"]);
   });
   assert.throws(
     () => createUnifiedGateway({ env: { AXIS_SESSION: "x", GAS_POLICY_ENGINES: "none", GAS_FILE_TOOLS: "maybe" } }),
@@ -114,10 +114,22 @@ test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and n
   );
 });
 
+test("session_info says when GAS_INGRESS=on runs without the DefenseClaw consult, and nothing when ingress is off", async () => {
+  await withGateway({ GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off" }, async ({ mcp }) => {
+    const info = JSON.parse(text(await (await mcp()).callTool({ name: "session_info", arguments: {} })));
+    assert.equal(info.ingress.consult, false);
+    assert.match(info.ingress.note, /^GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+  });
+  await withGateway({ GAS_INGRESS: "off" }, async ({ mcp }) => {
+    const info = JSON.parse(text(await (await mcp()).callTool({ name: "session_info", arguments: {} })));
+    assert.equal(info.ingress, null);
+  });
+});
+
 test("/mcp offers read, write, edit, glob and grep beside run", async () => {
   await withGateway({}, async ({ mcp }) => {
     const tools = (await (await mcp()).listTools()).tools;
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
     const read = tools.find((t) => t.name === "read");
     assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ["authority", "file_path", "limit", "offset"]);
     assert.deepEqual(read.inputSchema.required, ["file_path"]);
@@ -232,16 +244,17 @@ test("the AMD rules judge the call's shell form: harness configuration and crede
     const settings = await gw.runFileTool("write", { file_path: ".claude/settings.json", content: "{}" });
     assert.equal(settings.ran, false);
     assert.equal(settings.event.block_reason, "policy");
-    assert.deepEqual(settings.event.admission.engine.rule_ids, ["AMD-AUDIT-TAMPER"]);
+    assert.deepEqual(settings.event.admission.engine.rule_ids, ["AMD-HARNESS-CONFIG"]);
     assert.equal(settings.event.attributes["tool.name"], "write");
-    assert.match(settings.mcpText, /AMD-AUDIT-TAMPER/);
+    assert.match(settings.mcpText, /AMD-HARNESS-CONFIG/);
 
     const key = await gw.runFileTool("read", { file_path: `${homedir()}/.ssh/id_rsa` });
     assert.deepEqual(key.event.admission.engine.rule_ids, ["AMD-CRED-PATH"]);
     assert.equal(execs.length, 0, "a refused call never reaches exec");
 
     assert.equal((await gw.runFileTool("read", { file_path: "README.md" })).ran, true);
-    assert.equal(execs.length, 1);
+    assert.equal((await gw.runFileTool("read", { file_path: ".claude/settings.json" })).ran, true, "reading it is not writing it");
+    assert.equal(execs.length, 2);
   });
 });
 

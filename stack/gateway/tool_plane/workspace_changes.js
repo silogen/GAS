@@ -19,8 +19,8 @@ import { SEED_SKIP } from "./workspace_seed.js";
 
 export const DEFAULT_CHANGES_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_CHANGES_FILES = 5000;
-/** What a seed skips, and the TMPDIR AXIS keeps in a lease directory during a call. */
-export const CHANGES_SKIP = [...SEED_SKIP, ".axis-tmp"];
+/** What a seed skips, which includes the TMPDIR AXIS keeps in a lease directory during a call. */
+export const CHANGES_SKIP = SEED_SKIP;
 
 function fileDigest(path) {
   const hash = createHash("sha256");

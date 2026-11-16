@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3;
   gpu_aer_cor INTEGER, gpu_aer_nonfatal INTEGER, gpu_aer_fatal INTEGER,  -- totals since boot
   lemonade_up INTEGER, lemonade_ms REAL, lemonade_model TEXT,
   router_up INTEGER, router_ms REAL,
+  defenseclaw_up INTEGER, defenseclaw_ms REAL,
   lease_id TEXT,          -- attribution; in data and an indexed join
   campaign_id TEXT,       -- attribution; derived from the lease graph at write
   user TEXT,              -- attribution; identity.user at the tick
@@ -511,8 +512,14 @@ reached; nothing is synced back). `sync_back` is measured by the host helper,
 not reported by the guest; `skipped` lists the entries it refused to copy to
 the host (links, devices, `.git` entries other than objects/refs/logs/index/HEAD,
 a `.git` file, `.envrc`, `.mise.toml`, `.devcontainer/`, agent configs such as
-`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `null` when
-sync-back failed or was not possible. Carries the §10 lineage fields. When a
+`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `retries`
+lists the exports before the one that held that arrived corrupt and were asked
+for again (at most two): `runner_sha256` (the digest the runner sent),
+`received_sha256` (of the bytes the helper read; the same when the archive
+arrived whole but did not extract) and `error`; empty when the first export
+held. `null` when sync-back failed or was not possible; `sync_error` then
+carries the last attempt's error, with both digests when they differed.
+Carries the §10 lineage fields. When a
 call ran in a session sandbox, its `axis.toolcall` also carries
 `sandbox: { id, backend, assurance, reported_by: "sandbox" }`.
 
@@ -526,7 +533,7 @@ from the helper's handle, not from the guest.
   "lease_id": "L103",
   "sandbox": { "id": "sbx-3806373a0525278e", "backend": "firecracker", "assurance": "high" },
   "reason": "session_end",
-  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
+  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"], "retries": [] }
 }
 ```
 
@@ -545,8 +552,10 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress). A
-narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+the turn was already within the cap (ExecuteLocal or narrower, no egress).
+The retire keeps a lease of the turn that froze an export, as the turn's end
+does (§3.16): `narrowed.kept` names those, and is absent when nothing was
+kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
 whose `axis.approval.pending` row carries the same taint summary.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve
@@ -700,8 +709,11 @@ URL that went out), `rule_ids` (DefenseClaw's data rules that matched),
 `consult` (`class`, `policy_digest`), `approval` once it was held
 (`approval_id`, `held_for`, `decision`, `approver`), and, once sent,
 `trusted` (the page does not taint by origin), `content_type`, `hops`
-(redirects as `{from_host, to_host, status}`), `result_digest`,
-`result_chars` and `latency_ms`; on `failed`, `reason`. Never the page.
+(redirects as `{from_host, to_host, status}`), `result_digest` and
+`result_chars` (of the text returned, which is what `trusted` is keyed on),
+`page_chars` and `cut: true` when the page was longer than `result_chars`
+allows and was cut, and `latency_ms`; on `failed`, `reason` (what the site or
+the network said; the model is told only GAS's own wording). Never the page.
 
 ```json
 {
@@ -731,7 +743,42 @@ A turn lease's directory started as a copy of its work's latest one
 `source_lease_id`, `source_synced`, `files`, `bytes`, `digest` (of the names,
 sizes and content hashes copied), `skipped`, `refused` (why nothing was copied
 when a source was named), `sync_error` when the source could not be synced
-first. Lineage fields of the acting lease. Never content.
+first, `head_before` (the work's head as this seed found it, null before the
+first) and `head_advanced` (whether the head now names this lease). Lineage
+fields of the acting lease. Never content. A source that did not sync
+(`source_not_synced`), whose sandbox is gone before it did, also when the
+gateway was restarted on host AXIS (`source_lost`, `sync_error`
+`sandbox_lost`), whose host AXIS calls or commands still run
+(`source_busy`; for a subagent's first lease, the calls of the gateway that
+delegated) or that could not be copied, or
+whose seed failed (`copy_failed`, with `sync_error` the failure) stays the
+work's head, so the next turn's lease is seeded
+from it again, and the calls of this lease are blocked
+(`block_reason=workspace_not_seeded`) instead of running without the work's
+files.
+
+### 3.9.2 `axis.project_in`, `axis.project_out`
+
+A developer's checkout came into the work-root at the session door, or files
+of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
+work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
+the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
+fields of the session. Never content.
+
+### 3.9.3 `axis.project_landed`
+
+What one pull did in the developer's checkout, as the session door's client
+reports it after the pull (`gateway/project_client.js`; `POST
+/session/project/landed`). `reported_by` is `client`: the gateway checks the
+receipt's shape, not its truth. `lease_id` (the head lease pulled from),
+`written`, `removed`, `kept` (conflicts not reported before: the checkout's
+file was left as it was), `reasons` (a count per conflict reason:
+`changed_in_checkout`, `exists_in_checkout`, `deleted_in_checkout`,
+`path_blocked`, `hooks_path`, `hook_config`, `git_config`), and
+`written_digest`, `removed_digest`, `kept_digest` (sha256 of the sorted
+names, with each written file's hash and each conflict's reason; null for an
+empty list). Sent for each pull that wrote, removed, or found a conflict not
+reported before. Lineage fields of the session. Never names or content.
 
 ### 3.10 `axis.catalog.admit`
 
@@ -749,7 +796,7 @@ claimed); the call fell back to the turn lease. `seq`, `claimed_role_id`,
 `derived_role_id`, `derived_lease_id`, `reason` (`not_minted`, …), and the
 session lineage fields.
 
-### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.stop`
+### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.carried`, `axis.approval.stop`
 
 The approver (`approver/`), never a self-approval in production. On Linux it
 takes the approver from the kernel on its admin socket, and refuses an approve
@@ -764,13 +811,26 @@ the name `gas-approve` sends. `approval` carries:
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), and `taint` (the session's taint summary, §3.5), `requested_at`.
+  door), `taint` (the session's taint summary, §3.5), for a turn `epoch` (a
+  digest of what the approval is asked under: the catalog file, the
+  envelope's policy file, the lease limits and the outside tools offered),
+  and `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
-  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
-  `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `epoch_changed`
+  when the turn's `epoch` is no longer the gateway's, `taint_changed` when
+  the session's taint is no longer the `taint` the approver was shown (the
+  turn is then asked again, with the current taint), `mint_failed`, `ran`,
+  or a `block_reason`), `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`.
+- **carried:** a new turn kept the current turn's lease and approval instead
+  of ending them: it asked for no wider envelope, no other category and no
+  other egress, the session is not tainted, its classifier did not fail, the
+  `epoch` is unchanged, and the approval is pending or was approved within
+  `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
+  `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
+  `lease_id`.
 - **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
   `revoked` (the lease ids retired), `sandbox_killed`.
 
@@ -910,9 +970,15 @@ that subagent's own turns. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
 ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
-`revoked`: every lease id the revoke reached. A turn re-minted within itself
-(narrowed for taint, released by an approver) is not an end; `axis.taint` and
-`axis.approval.decided` record those. An approver's stop revokes the whole
+`revoked`: every lease id the revoke reached. A lease of the turn that froze
+an export (`export`), and the leases between it and the turn's, stay ACTIVE for
+the push in a later turn, which needs its writer and the writer's ancestors
+ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
+lease is never kept, and the session's end revokes what was. A turn re-minted
+within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
+`axis.approval.decided` record those. Nor is a turn that keeps the previous
+turn's pending or approved lease (`axis.approval.carried`, §3.12): its lease
+ends with the next turn that does not. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 
 ```json
@@ -1018,6 +1084,7 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
@@ -1031,7 +1098,7 @@ What happened **after** admission.
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
-`lease_revoked` > `cross_lease_state` > `require_approval` > `policy`.
+`lease_revoked` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -1229,13 +1296,15 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
-| `request.tools_removed` | string[] \| absent | Tools taken out of the tool list the model was offered: under `GAS_UNGOVERNED_TOOLS=strip`, other MCP servers' tools; under `strip-all` or `refuse`, every tool the gateway does not serve apart from the harness's bookkeeping, provider-defined ones included (its name, or its type when it has none) |
+| `request.tools_removed` | string[] \| absent | Tools taken out of the tool list the model was offered: under `GAS_UNGOVERNED_TOOLS=strip`, MCP tools the gateway does not serve (other servers', and any under its own name that the unified gateway's `/mcp` does not list); under `strip-all` or `refuse`, every tool the gateway does not serve apart from the harness's bookkeeping, provider-defined ones included (its name, or its type when it has none) |
 | `request.server_side_removed` | string[] \| absent | With the harness in the session VM (`HARNESS_IN_VM=1`): what was taken out before the request went upstream because it makes the provider act for the harness. `mcp_servers`, `container`, `web_search_options`, and the `type` of each tool that is not a plain one (`custom`, `function`) |
-| `request.fields_removed` | string[] \| absent | `mcp_servers` and `container`, taken out of the request (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): they would have the provider connect to remote MCP servers or run code for the harness |
+| `request.fields_removed` | string[] \| absent | `mcp_servers` and `container` (a Responses API call: `background` and `prompt`), taken out of the request (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): they would have the provider connect to remote MCP servers, run code, work on unwatched, or fill in a prompt it keeps, for the harness |
 | `request.betas_removed` | string[] \| absent | `anthropic-beta` values not sent to the frontier (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): those for provider-side tools, and any not in `GAS_FRONTIER_BETAS` when it is set |
 | `request.headers_dropped` | string[] \| absent | Names (never values) of the harness's headers not sent upstream because they are not on the upstream's allow-list (`GAS_FORWARD_HEADERS`), lowercased, each once per session, at most 64 |
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
+| `request.namespaces_expanded` | string[] \| absent | A Responses API call under `GAS_RESPONSES_NAMESPACES=expand`: the namespaces sent upstream as plain functions (`mcp__axis`), whose calls went back to the harness in their namespace |
+| `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, `result.status` 403, and every later model call in the session is refused too; or, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
@@ -1248,7 +1317,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.client` / `harness.client_version` | string \| null | MCP client name/version once the unified daemon has seen `initialize`. Join key. |
 | `harness.agent_id` / `harness.conversation_id` | string \| null | The harness install and conversation, as on `axis.toolcall` (§4) |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
-| `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off, except on a `refused` call, which ran nowhere and has `routing: null` |
+| `routing.tier` | string | `local` \| `frontier` \| `responses` (a Responses API call, sent to `GAS_RESPONSES_UPSTREAM` past the router): where the call actually ran. Always set, router on or off, except on a `refused` call, which ran nowhere and has `routing: null` |
 | `routing.enabled` | boolean | semantic router configured |
 | `routing.reachable` | boolean | router answered; `false` when off, on error or timeout, or with no prompt text |
 | `routing.selected_model` | string \| null | model the router recommended; kept when the call stayed local anyway |
@@ -1258,9 +1327,9 @@ prompt and completion text are **never** stored — only their character counts.
 | `routing.fallback_reason` | string \| null | Why this call did not follow a live classify: `null` (router answered) \| `router_off` \| `router_unreachable` \| `empty_prompt` \| `no_frontier_key` \| `forced_frontier`. Router-off and router-unreachable are distinct. |
 | `attributes."gen_ai.request.model"` | string | model the client asked for |
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
-| `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` |
+| `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` \| `responses` |
 | `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
-| `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier` |
+| `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier`, and for `responses` whether `routing.upstream` is on this machine |
 | `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
 
@@ -1348,10 +1417,12 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
-| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off` and for GAS's own words (`own_words`). Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here. Also when `class` is `unreachable` because no answer came in time (`reason` "DefenseClaw did not answer within N ms", asked once more first, or DefenseClaw's "HTTP 504"): the notice says the result could not be checked and that the call already ran, so it is not to be repeated |
-| `trusted_origin` | A `web_fetch` result whose digest is a page the gateway fetched from a catalog trusted prefix (§3.9.1 `trusted`): it does not taint as `outside_source`. False when the harness carried back anything but the page as sent |
-| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below). A result withheld for want of a timely answer has neither `consult_unreachable` nor `unscanned`, and has `consult_confirm` when another of its pieces matched a rule |
+| `trusted_origin` | A `web_fetch` result whose digest is one the gateway returned as not tainting: a page from a catalog trusted prefix as returned (§3.9.1 `trusted`), or GAS's own refusal or failure message. It does not taint as `outside_source`. False when the harness carried back anything but the text as sent |
+| `own_words` | `true` for a `web_fetch` refusal or failure that came back exactly as the gateway returned it: the text is GAS's, holds nothing the site sent, and is not sent to DefenseClaw or the classifier, so DefenseClaw being down does not taint it. Absent otherwise |
+| `fallback` | With `GAS_INGRESS_FALLBACK=router`, on a page from a trusted prefix whose `consult` is `unreachable` with no rule matched: the semantic router's check in DefenseClaw's place, before the request went on (`producer` `semantic-router`, `verdict` `no_flag`, `flagged` or `no_answer`, `confidence`, `pieces`, `latency_ms`, and `reason` when it did not answer). `no_flag` passes the page untainted and unwithheld; `flagged` withholds it and taints as `classifier_flag`; `no_answer` leaves the result as `consult` left it. It reads for instruction overrides only, so no other result gets it. Absent otherwise |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, `classifier_flag` (from `fallback`), and `defenseclaw_chain` (below). A result withheld for want of a timely answer has neither `consult_unreachable` nor `unscanned`, and has `consult_confirm` when another of its pieces matched a rule |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
 The summary a compacted conversation starts with (§6.9) is screened the same
@@ -1392,7 +1463,10 @@ same label), `granted` (the label the turn got, null when it fell to
 ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
-compaction (§6.9).
+compaction (§6.9). A prompt whose system prompt and messages are those of the
+request that opened the current turn is a retry: it continues that turn and is
+not classified again (`llm.request.request.retry_of_turn`, §6.2). Once another
+turn has opened, the same prompt is a new turn.
 
 ### 6.9 `llm.compaction`
 
@@ -1452,7 +1526,8 @@ The inference proxy is the trace authority; it writes to `AXIS_TRACE_STATE`, whi
 the tool connector reads. On the unified gateway a turn opens with
 `llm.turn_classified` and ends with `axis.turn_end` (§3.15) when the next turn
 revokes its leases; both carry the turn's `trace_id`. A compaction (§6.9) is not
-a prompt: it stays in the turn's trace.
+a prompt: it stays in the turn's trace, as does a harness's retry of the prompt
+that opened the turn (§6.8).
 
 **Session lifecycle events** (`session_start` / `session_end`) bracket the whole
 session rather than a single turn, so they carry a **session-scoped** trace: both
@@ -1651,6 +1726,7 @@ join keys on the event once bound.
 | `lemonade_ms` | number \| null | health check latency, ms; NULL when down |
 | `lemonade_model` | string \| null | `model_loaded` from the health answer; NULL when none is loaded |
 | `router_up` / `router_ms` | integer / number \| null | the same for the semantic router; NULL when `LEMON_ROUTER` is not `on` (not configured is not down) |
+| `defenseclaw_up` / `defenseclaw_ms` | integer / number \| null | the same for DefenseClaw (`GET <DEFENSECLAW_URL>/health`); NULL when `DEFENSECLAW_CONSULT` is not `enforce` |
 | `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | attribution (`identity.user` at this tick) |

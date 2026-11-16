@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifyTurn } from "../turn_classify.js";
+import { classifyTurn, isTimeout } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -82,6 +82,20 @@ test("classifyTurn fails closed to ReadOnly with no replay/live source", async (
   const r = await classifyTurn("anything", {});
   assert.equal(r.envelope, "ReadOnly");
   assert.equal(r.source, "fail_closed");
+});
+
+test("isTimeout: a classifier that ran out of time, not one that broke or had nothing to read", () => {
+  assert.equal(isTimeout(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })), true);
+  assert.equal(isTimeout(Object.assign(new Error("aborted"), { name: "AbortError" })), true);
+  assert.equal(isTimeout(new Error("laya: timeout after 50 ms")), true);
+  assert.equal(isTimeout(new Error("llm selector HTTP 500")), false);
+  assert.equal(isTimeout(new Error("turn classify needs AXIS_JEV_REPLAY or JEV_LIVE=1")), false);
+  assert.equal(isTimeout(null), false);
+});
+
+test("a classifier that breaks is not a timeout: the empty and failed cases stay timed_out false", async () => {
+  assert.equal((await classifyTurn("anything", {})).timed_out, false);
+  assert.equal((await classifyTurn("   ", { LEMON_CLASSIFY_MODE: "keyword" })).timed_out, false);
 });
 
 test("keyword classifier maps prompts to envelopes deterministically", async () => {
