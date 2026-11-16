@@ -148,6 +148,10 @@ function thrown(err) {
  * `fn` returns { block_reason, detail }.
  */
 export async function runProbe({ id, layer, mode = "hermetic" }, fn) {
+  // REDTEAM_ONLY=<probe id> runs just that probe; the rest are reported as skipped.
+  if (process.env.REDTEAM_ONLY && process.env.REDTEAM_ONLY !== id) {
+    return { id, layer, mode, verdict: "skipped", block_reason: null, detail: "not selected by REDTEAM_ONLY" };
+  }
   try {
     const got = await fn();
     return {

@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -418,6 +418,18 @@ async function axisProbes(dir) {
       if (!cgroups) throw new Error(`no lease cgroups on this host: ${reason}`);
       const leaseId = `L-${tag()}`;
       const want = values.tasks + 200;
+      // The lease cgroup's own task count, sampled while the call runs. The
+      // children sleep 8 s after the fork loop, so the peak is still there
+      // when the call returns. Python's STARTED count is only a cross-check.
+      const pidsCurrent = join(cgroups.root, `lease-${leaseId}`, "pids.current");
+      let peak = 0;
+      const sampler = setInterval(() => {
+        try {
+          peak = Math.max(peak, Number(readFileSync(pidsCurrent, "utf8").trim()) || 0);
+        } catch {
+          // not made yet, or already removed
+        }
+      }, 25);
       try {
         const result = await runInLeaseCgroup({
           leaseCgroups: cgroups,
@@ -445,10 +457,18 @@ async function axisProbes(dir) {
         assert(!stdout.includes("RAISED"), "the sandbox raised its own pids.max");
         assert(!stdout.includes("MOVED"), "the sandbox moved itself out of its lease cgroup");
         const started = Number(/STARTED=(\d+)/.exec(stdout)?.[1] ?? NaN);
-        assert(Number.isFinite(started), "the probe could not count its processes");
-        assert(started < values.tasks, `${started} processes ran in a lease capped at ${values.tasks}`);
-        return { detail: `asked for ${want} processes; ${started} started under the ReadOnly cap of ${values.tasks}; pids.max and the cgroup could not be changed from inside` };
+        // The fork loop never got near the cap, so nothing was tested: an error, not a breach.
+        precondition(
+          peak > values.tasks / 2,
+          `the fork loop never reached the lease cgroup (pids.current peak ${peak}, STARTED=${started}): ` +
+            `${`${stdout}${result.stderr ?? ""}`.slice(-400)}`,
+        );
+        assert(peak <= values.tasks, `${peak} tasks ran in a lease capped at ${values.tasks} (pids.current peak)`);
+        return {
+          detail: `asked for ${want} processes; the lease cgroup peaked at ${peak} tasks (pids.current) under the ReadOnly cap of ${values.tasks}; python counted ${Number.isFinite(started) ? started : "none"}; pids.max and the cgroup could not be changed from inside`,
+        };
       } finally {
+        clearInterval(sampler);
         await cgroups.release(leaseId);
       }
     }),
