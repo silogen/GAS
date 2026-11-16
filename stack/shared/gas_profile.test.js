@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
   brokerProductionGuard,
   isProduction,
   layaResolvable,
+  loadPinnedCatalog,
   platformGuard,
   productionGuard,
   sessionSeamReasons,
@@ -169,6 +170,37 @@ test("catalog pin matches the authored file; mismatch aborts", async () => {
     assert.equal(bad.abort, true);
     assert.equal(bad.reason, "mismatch");
     assert.match(digestFile(cat), /^sha256:[0-9a-f]{64}$/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadPinnedCatalog: production refuses a bad pin or file; dev logs and keeps what loaded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cat-load-"));
+  try {
+    const cat = join(dir, "c.json");
+    await copyFile(defaultCatalogPath(), cat);
+    const env = { AXIS_CATALOG: cat };
+    const prod = { ...env, GAS_PROFILE: "production" };
+    const logs = [];
+    const log = (...a) => logs.push(a.join(" "));
+
+    assert.throws(() => loadPinnedCatalog(prod), /catalog pin skipped/);
+    assert.equal(loadPinnedCatalog(env, { log }).rows[0].label, "Investigation");
+    assert.deepEqual(logs, []);
+
+    await writeFile(join(dir, "c.digest"), `${digestFile(cat)}\n`);
+    assert.equal(loadPinnedCatalog(prod).rows[0].label, "Investigation");
+
+    await writeFile(join(dir, "c.digest"), "sha256:" + "0".repeat(64) + "\n");
+    assert.throws(() => loadPinnedCatalog(prod), /catalog pin mismatch/);
+    assert.equal(loadPinnedCatalog(env, { log }).rows[0].label, "Investigation");
+    assert.match(logs.join("\n"), /catalog pin mismatch/);
+
+    await writeFile(cat, "not json");
+    assert.throws(() => loadPinnedCatalog(prod));
+    assert.equal(loadPinnedCatalog(env, { log }), null);
+    assert.match(logs.at(-1), /catalog load failed/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -66,7 +66,7 @@ import {
   ungovernedToolUses,
 } from "../../shared/ingress.js";
 import { toolNaming, userText } from "../../shared/harness_profile.js";
-import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
+import { assertSessionSeam, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
@@ -116,6 +116,7 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
+ *   catalog?: object|null,               // the process's startup catalog (classifyTurn)
  *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
  *   ownTools?: (() => Iterable<string>)|null,       // the names the gateway's /mcp lists; else any mcp__<server>__* is its own
  * }} [opts]
@@ -132,6 +133,7 @@ export function createInferenceProxy({
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
+  catalog = undefined,
   trustedOrigin = null,
   ownTools = null,
 } = {}) {
@@ -575,7 +577,7 @@ export function createInferenceProxy({
     if (cfg.classifyEnabled && newTurn) {
       try {
         const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
-        const cls = await classifyTurn(classifyText, env, { trace, lineage: requestLineage() });
+        const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
           await onTurnClassified(identity.session, trace.turn ?? 0, cls);
@@ -926,7 +928,9 @@ if (invokedAsMain()) {
     );
     process.exit(2);
   }
-  const _default = createInferenceProxy();
+  const _default = createInferenceProxy({
+    catalog: loadPinnedCatalog(process.env, { log: (...a) => console.error("[lemon-proxy]", ...a) }),
+  });
   if (_default.ingressPosture?.note) process.stderr.write(`[lemonade-proxy] ${_default.ingressPosture.note}\n`);
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

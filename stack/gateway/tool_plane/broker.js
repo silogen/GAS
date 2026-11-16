@@ -767,6 +767,7 @@ export function commitTurnChild(sink, {
   envelope,
   approval = null,
   approver = null,
+  approval_id = null,
   parent_lease_id = null,
   egress = [],
   catalog = null,
@@ -776,14 +777,16 @@ export function commitTurnChild(sink, {
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
+    // The broker process mints from its own catalog, not this one, and
+    // against its own record of approval_id.
     return sink.brokerRemote.commitTurnChild({
       identity,
       envelope,
       approval,
       approver,
+      approval_id,
       parent_lease_id,
       egress,
-      catalog,
       category,
       subagent,
       ttl_sec,

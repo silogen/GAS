@@ -40,8 +40,10 @@ reserved_env(){
 
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
+# $1: the catalog the gateway pins (empty for none): the broker mints the
+# catalog's children from the same one.
 broker_env(){
-  local kv
+  local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "GAS_PROFILE=production"
@@ -49,13 +51,16 @@ broker_env(){
   echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
   echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
   echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_APPROVER_SOCKET=/run/gas-broker/approver.sock"
   echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
   echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
   echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "BROKER_APPROVER_GID=$(gid_of gas-broker-approver)"
   echo "GATEWAY_UID=$(uid_of gas)"
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
+  [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
