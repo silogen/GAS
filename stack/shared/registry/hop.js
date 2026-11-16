@@ -54,7 +54,9 @@ const specOf = (r) => `${r.name}${r.extras.length ? `[${r.extras.join(",")}]` : 
  * The install the hop runs in the sandbox, with no network: pip run from its
  * own wheel into `environment` (a venv made without pip when there is none),
  * only from the delivered folder, every file checked against its sha256, and
- * a last line naming what pip's report says it installed.
+ * a last line naming what pip's report says it installed. A reused venv may
+ * already hold a package at the same version, which pip would leave as it is
+ * and leave out of its report, so every delivered package is installed again.
  */
 export function installCommand({ drop, installer, environment, sdists = [] }) {
   const sources = sdists.length ? ` --no-binary ${sdists.join(",")} --no-build-isolation` : "";
@@ -66,7 +68,7 @@ export function installCommand({ drop, installer, environment, sdists = [] }) {
     "mkdir -p .axis-tmp",
     `{ test -x ${environment}/bin/python || python3 -m venv --without-pip ${environment}; }`,
     `TMPDIR="$PWD/.axis-tmp" ${environment}/bin/python ${drop}/${installer}/pip install --no-index --find-links ${drop} ` +
-      `--only-binary :all:${sources} --require-hashes -r ${drop}/requirements.txt --report ${REPORT} ` +
+      `--only-binary :all:${sources} --require-hashes --force-reinstall -r ${drop}/requirements.txt --report ${REPORT} ` +
       "--isolated --no-cache-dir --disable-pip-version-check --no-input --quiet",
     summary,
   ].join(" && ");
@@ -227,8 +229,15 @@ export async function runRegistryHop(args, deps) {
       rec.reason = unexpected.map((i) => `${i.name}==${i.version}`).join(", ");
       return { ok: false, text: `[failed] pip reports installing what the hop did not deliver: ${rec.reason}\n`, record: rec };
     }
+    const reported = new Set(installed.map((i) => `${normalizeName(i.name)} ${i.sha256}`));
+    const missing = rec.delivered.filter((d) => !reported.has(`${normalizeName(d.name)} ${d.sha256}`));
+    if (missing.length) {
+      rec.decision = "installed_incomplete";
+      rec.reason = missing.map((d) => `${d.name}==${d.version}`).join(", ");
+      return { ok: false, text: `[failed] pip's report does not show it installed what the hop delivered: ${rec.reason}\n`, record: rec };
+    }
     rec.decision = "installed";
-    const list = installed.map((i) => `${i.name}==${i.version}`).join(", ") || "nothing new";
+    const list = installed.map((i) => `${i.name}==${i.version}`).join(", ");
     return { ok: true, text: `installed into ${environment}, with no network: ${list} (receipt ${receipt.id})\n`, record: rec };
   } catch (e) {
     if (!(e instanceof RegistryRefusal)) {

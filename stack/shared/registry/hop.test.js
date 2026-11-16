@@ -101,7 +101,7 @@ test("green, by name: resolved, fetched, checked, delivered and installed with n
   const { out, asked, commands, records, files } = await hop({ packages: ["requests"] });
   assert.equal(out.ok, true, out.text);
   assert.deepEqual(asked, [], "nothing to approve");
-  assert.match(commands[0], /--no-index --find-links inbox\/registry\/r1 --only-binary :all: --require-hashes -r inbox\/registry\/r1\/requirements\.txt/);
+  assert.match(commands[0], /--no-index --find-links inbox\/registry\/r1 --only-binary :all: --require-hashes --force-reinstall -r inbox\/registry\/r1\/requirements\.txt/);
   assert.match(commands[0], /\.venv\/bin\/python inbox\/registry\/r1\/pip-26\.3-py3-none-any\.whl\/pip install/);
   assert.match(commands[0], /python3 -m venv --without-pip \.venv/);
   assert.deepEqual(files, ["certifi-2026.10.23-py3-none-any.whl", "idna-3.20-py3-none-any.whl", "pip-26.3-py3-none-any.whl", "requests-2.34.2-py3-none-any.whl", "requirements.txt"]);
@@ -186,6 +186,28 @@ test("what the quarantine finds goes to the approver; what pip installs must be 
   assert.deepEqual([extra.out.ok, extra.records[0].decision, extra.records[0].reason], [false, "installed_unexpected", "evil==1"]);
   const failed = await hop({ packages: ["idna"] }, { install: async () => ({ code: 1, stderr: "ERROR: something" }) });
   assert.deepEqual([failed.out.ok, failed.records[0].decision], [false, "install_failed"]);
+});
+
+test("every package delivered must be in pip's report, with the delivered sha256: one a reused venv already held is installed again", async () => {
+  const report = (list) => async () => ({ code: 0, stdout: `${INSTALLED_MARKER}${JSON.stringify(list)}\n` });
+  // idna 3.20 was already in .venv, with other bytes: pip calls it satisfied and leaves it out.
+  const preSeeded = await hop(
+    { packages: ["requests"] },
+    {
+      install: report([
+        { name: "requests", version: "2.34.2", sha256: sha("requests") },
+        { name: "certifi", version: "2026.10.23", sha256: sha("certifi") },
+      ]),
+    },
+  );
+  assert.deepEqual([preSeeded.out.ok, preSeeded.records[0].decision, preSeeded.records[0].reason], [false, "installed_incomplete", "idna==3.20"]);
+  assert.match(preSeeded.out.text, /does not show it installed what the hop delivered: idna==3\.20/);
+  const empty = await hop({ packages: ["idna"] }, { install: report([]) });
+  assert.deepEqual([empty.out.ok, empty.records[0].decision, empty.records[0].reason], [false, "installed_incomplete", "idna==3.20"]);
+  const otherBytes = await hop({ packages: ["idna"] }, { install: report([{ name: "idna", version: "3.20", sha256: "f".repeat(64) }]) });
+  assert.equal(otherBytes.records[0].decision, "installed_unexpected");
+  const noReport = await hop({ packages: ["idna"] }, { install: async () => ({ code: 0, stdout: "ok\n" }) });
+  assert.deepEqual([noReport.out.ok, noReport.records[0].decision], [false, "installed_incomplete"]);
 });
 
 test("the environment is .venv or .venv-<name>, the names sync-back refuses, so packages never reach the host", async () => {

@@ -1016,6 +1016,7 @@ installed), and:
   (each `name`, `version`, `sha256`, as pip's report in the sandbox gives
   them), `installer` (pip's `name`, `version`, `file`, `sha256`), `decision`
   (`installed` \| `refused` \| `install_failed` \| `installed_unexpected` \|
+  `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
   `no_pin`, `no_registry_lease`, `read_only_turn`) and `message`.
