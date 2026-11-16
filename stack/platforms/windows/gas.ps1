@@ -588,11 +588,13 @@ function Set-ClaudeEnv {
   # The first-run theme and welcome, as shared/harness_config.js seeds them;
   # folder trust stays with the person. Claude Code's file is never replaced,
   # and it takes no byte order mark, which Set-Content would write.
-  try {
-    $f = [IO.File]::Open((Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"), [IO.FileMode]::CreateNew)
-    try { $b = [Text.UTF8Encoding]::new($false).GetBytes("{`n  `"hasCompletedOnboarding`": true,`n  `"theme`": `"dark`"`n}`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() }
-  } catch [IO.IOException] {
-    if (-not (Test-Path (Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"))) { throw }
+  $seed = Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"; $f = $null
+  try { $f = [IO.File]::Open($seed, [IO.FileMode]::CreateNew) } catch [IO.IOException] { if (-not (Test-Path $seed)) { throw } }
+  if ($f) {
+    try {
+      $b = [Text.UTF8Encoding]::new($false).GetBytes("{`n  `"hasCompletedOnboarding`": true,`n  `"theme`": `"dark`"`n}`n")
+      $f.Write($b, 0, $b.Length); $f.Dispose()
+    } catch { $f.Dispose(); Remove-Item -LiteralPath $seed -ErrorAction SilentlyContinue; throw }
   }
   $gate = Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw
   $allowed = [regex]::Match($gate, 'AXIS_ALLOWED_TOOLS="\$\{AXIS_ALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
