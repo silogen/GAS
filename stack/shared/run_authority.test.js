@@ -168,6 +168,16 @@ test("an ordinal from the catalog the model was shown binds by label, not by a r
   assert.equal(testing.mismatch, null);
   assert.equal(testing.claimed_role_id, 1, "the ordinal the model was shown");
   assert.equal(testing.derived_role_id, 0, "the broker's role that supplied L103");
+
+  const turn = resolveRunAuthority({
+    ...args,
+    claimedRaw: 1,
+    fallbackLease: { ...args.fallbackLease, label: "Testing" },
+  });
+  assert.equal(turn.reason, "turn_row");
+  assert.equal(turn.derived_lease_id, "TURN-1", "the turn's own row acts on the turn lease");
+  assert.equal(turn.claimed_role_id, 1, "the ordinal the model was shown");
+  assert.equal(turn.derived_role_id, 0, "the broker's role, not the ordinal the model was shown");
 });
 
 test("a claim for the turn's own row acts on the turn lease; another minted row keeps its child; a held row keeps its mismatch", async () => {
@@ -176,6 +186,7 @@ test("a claim for the turn's own row acts on the turn lease; another minted row 
   const turn = { lease_id: "TURN-1", envelope: "ExecuteLocal", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1, label: "Testing" };
   const own = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet, fallbackLease: turn });
   assert.deepEqual([own.bind, own.derived_lease_id, own.lease.lease_id, own.mismatch, own.reason], [true, "TURN-1", "TURN-1", null, "turn_row"]);
+  assert.equal(own.derived_role_id, catalogAdmit.authorities.find((a) => a.label === "Testing").role_id);
   const sibling = resolveRunAuthority({ claimedRaw: 0, catalog, catalogAdmit, leaseGet, fallbackLease: turn });
   assert.deepEqual([sibling.derived_lease_id, sibling.reason], ["L102", "catalog_allow"]);
   const held = resolveRunAuthority({ claimedRaw: 2, catalog, catalogAdmit, leaseGet, fallbackLease: { ...turn, label: "Remediation" } });
