@@ -306,7 +306,9 @@ check_desk_account(){
 # running gateway reads that file on the next start.
 add_desk_users(){
   local file="$ETC/desk-users" names u got added=() current=() merged=()
-  [ -s "$OLD_GW" ] && [ -f "$UNITS/gas-gateway.service" ] || die "--add-desk-user: nothing is installed here (no $OLD_GW and gas-gateway unit); install first"
+  if [ ! -s "$OLD_GW" ] || [ ! -f "$UNITS/gas-gateway.service" ]; then
+    die "--add-desk-user: nothing is installed here (no $OLD_GW and gas-gateway unit); install first"
+  fi
   got="$(env_last "$OLD_GW" GATEWAY_DESK_USERS_FILE)"
   [ "$got" = "$file" ] || die "--add-desk-user: this gateway reads '${got:-no desk-user list}' rather than $file. Upgrade it from this checkout first (install_service_accounts.sh --upgrade), then add the account"
   if [ -e "$file" ]; then
