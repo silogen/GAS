@@ -28,12 +28,18 @@
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
 //                         synced, sync_error,
-//                         sync_back{files, bytes, skipped[]} | null }
+//                         sync_back{files, bytes, skipped[], retries[]} | null }
 //   axis.sandbox_sync_failed { lineage, sandbox, reason, sync_error } — the
 //                         sandbox was kept with the lease's work in it
 //   axis.workspace_seed { lineage, source_lease_id, source_synced, files,
 //                         bytes, digest, skipped[], refused } — a turn lease
 //                         started from its work's files (names and hashes)
+//   axis.project_in / axis.project_out { lineage, lease_id, files, bytes,
+//                         digest, skipped[] (in only) } — a developer's checkout
+//                         into the work-root, or work head files out to it
+//   axis.project_landed { lineage, lease_id, reported_by, written, removed, kept,
+//                         reasons, *_digest } — what a pull did in the checkout,
+//                         as the session door's client reports it
 //   axis.harness.conversation { lineage, harness, conversation_id, resumed }
 //                         — the harness conversation a work continues (an id)
 //   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
@@ -334,7 +340,9 @@ export function buildToolCall({
  *  sandbox (and, at session end, the sandbox destroyed). `sync_back` is
  *  measured by the host helper, not reported by the guest: `skipped` lists
  *  entries it refused to copy to the host (links, devices, git internals,
- *  .envrc, agent configs, conflicts). null when sync-back failed. */
+ *  .envrc, agent configs, conflicts); `retries` the exports before the one
+ *  that held that arrived corrupt, each with the digest the runner sent and
+ *  the one the helper read. null when sync-back failed. */
 export function buildAuthorityMismatch(identity, {
   seq = null,
   claimed_role_id = null,
@@ -356,13 +364,22 @@ export function buildAuthorityMismatch(identity, {
   };
 }
 
+function exportRetries(retries) {
+  if (!Array.isArray(retries)) return [];
+  return retries.map((r) => ({
+    runner_sha256: typeof r?.runner_sha256 === "string" ? r.runner_sha256 : null,
+    received_sha256: typeof r?.received_sha256 === "string" ? r.received_sha256 : null,
+    error: typeof r?.error === "string" ? r.error.slice(0, 512) : null,
+  }));
+}
+
 export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced, syncError }) {
   return {
     ...sandboxLeaseEvent("axis.sandbox_release", identity, { leaseId, sandboxId, backend, assurance, reason }),
     synced: Boolean(synced),
     sync_error: synced ? null : syncError || "sync_failed",
     sync_back: synced
-      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [] }
+      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [], retries: exportRetries(synced.retries) }
       : null,
   };
 }
@@ -415,7 +432,52 @@ export function buildWorkspaceSeed(identity, seed) {
     digest: seed.digest ?? null,
     skipped: seed.skipped ?? [],
     refused: seed.refused ?? null,
+    head_before: seed.head_before ?? null,
+    head_advanced: seed.head_advanced ?? false,
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** project_in / project_out — a developer's checkout came into the work-root
+ *  at the session door, or files of the work head went out to it
+ *  (gateway/project_door.js). Counts and a digest of names, sizes and hashes,
+ *  never content. */
+export function buildProjectTransfer(identity, direction, moved) {
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: direction === "in" ? "axis.project_in" : "axis.project_out",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: moved.lease_id,
+    identity: identity.identityBlock(),
+    files: moved.files ?? 0,
+    bytes: moved.bytes ?? 0,
+    digest: moved.digest ?? null,
+    ...(direction === "in" ? { skipped: moved.skipped ?? [] } : {}),
+  };
+}
+
+/** project_landed — what one pull did in the developer's checkout, as the
+ *  session door's client reports it (gateway/project_door.js landed): counts,
+ *  a digest of each list, conflicts by reason. Never names or content. */
+export function buildProjectLanded(identity, landed) {
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.project_landed",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: landed.lease_id,
+    identity: identity.identityBlock(),
+    reported_by: "client",
+    written: landed.written,
+    removed: landed.removed,
+    kept: landed.kept,
+    reasons: landed.reasons,
+    written_digest: landed.written_digest,
+    removed_digest: landed.removed_digest,
+    kept_digest: landed.kept_digest,
   };
 }
 
@@ -522,9 +584,9 @@ export function buildSubagentEvent(identity, kind, subagent) {
   };
 }
 
-export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
+export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "carried", "stop"]);
 
-/** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested
+/** axis.approval.{pending,decided,carried,stop}. `approval` carries ids, the requested
  *  envelope and labels, the decision, the approver name, and latency; never the prompt. */
 export function buildApprovalEvent(identity, kind, approval) {
   if (!APPROVAL_EVENTS.includes(kind)) throw new Error(`unknown approval event ${kind}`);

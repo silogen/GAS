@@ -393,7 +393,10 @@ export function createOutsideMcp({
       log(`outside MCP ${s.name}: not started, it cannot be contained here: ${how.problems.join("; ")} ("contain": false runs it beside the gateway, outside production)`);
       return;
     }
-    if (how.mode === "none") log(`outside MCP ${s.name}: not contained ("contain": false): it runs as this gateway's user, beside it`);
+    if (how.mode === "none") {
+      const trust = s.trusted ? ", and it is trusted: it can read any site, and what it returns is taken as the user's side" : "";
+      log(`outside MCP ${s.name}: not contained ("contain": false): it runs as this gateway's user, beside it${trust}`);
+    }
     try {
       const client = await (connect ?? defaultConnect)(s, how);
       clients.set(s.name, client);

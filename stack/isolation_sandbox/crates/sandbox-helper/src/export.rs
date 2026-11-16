@@ -124,6 +124,7 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
         files: 0,
         bytes: 0,
         skipped: Vec::new(),
+        retries: Vec::new(),
     };
     let mut tar = tar::Archive::new(archive);
     for entry in tar.entries()? {

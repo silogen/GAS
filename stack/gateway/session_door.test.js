@@ -17,7 +17,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askSessionDoor, createSessionDoor, holdLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -45,7 +45,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, hold = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -67,6 +67,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     ownUid,
     env,
     ...(signinRequired ? { signinRequired } : {}),
+    ...(hold ? { hold } : {}),
   });
   await door.listen();
   try {
@@ -118,8 +119,30 @@ test("the first caller owns the session; the same uid gets it again; another uid
     assert.deepEqual(refused, [{ reason: "session_belongs_to_another_user", peer_uid: 1002, peer_pid: 5151, peer_user: "bob" }]);
     assert.equal(identity.uid, 1001);
     r = await ask(false);
-    assert.equal(r.body.started, true);
-    assert.deepEqual(r.body.you, { uid: 1002, user: "bob" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { started: true, you: { uid: 1002, user: "bob" } }, "another uid sees that it started, not whose it is");
+  });
+});
+
+test("once started, only the uid that started the session reads its state", async () => {
+  await withDoor(async ({ kernel, ask }) => {
+    kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+    assert.equal((await ask(true)).status, 200);
+
+    let r = await ask(false);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, {
+      started: true, session: "s-door", user: "alice", uid: 1001, user_source: "kernel", lease_id: null, campaign_id: null,
+      you: { uid: 1001, user: "alice" },
+    });
+
+    kernel.set({ uid: 0, gid: 0, pid: 1 });
+    r = await ask(false);
+    assert.deepEqual(r.body, { started: true, you: { uid: 0, user: "root" } });
+
+    kernel.set(null);
+    r = await ask(false);
+    assert.deepEqual(r.body, { started: true, you: { uid: null, user: null } });
   });
 });
 
@@ -265,6 +288,45 @@ test("both answers list the outside servers the session goes without until its u
       assert.deepEqual((await ask(false)).body.signin_required, needed);
     },
     { signinRequired: () => needed },
+  );
+});
+
+test("both answers carry the current turn's hold while there is one", async () => {
+  let current = null;
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.held, undefined, "with none, the answer leaves it out");
+      current = { turn: 2, envelope: "WriteCapable", category: "Remediation", state: "pending", waiting: 0 };
+      assert.deepEqual((await ask(true)).body.held, current);
+      assert.deepEqual((await ask(false)).body.held, current);
+    },
+    { hold: () => current },
+  );
+});
+
+test("holdLine words the hold for the session's user", () => {
+  const h = { turn: 3, envelope: "WriteCapable", category: "Remediation", since: "2026-11-12T12:01:07Z" };
+  assert.equal(holdLine(null), "no turn is held for approval");
+  assert.equal(
+    holdLine({ ...h, state: "pending", waiting: 2 }),
+    "turn 3 asks for WriteCapable (Remediation): held for approval since 2026-11-12T12:01:07Z; 2 calls waiting for the decision",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "approved", decided_by: "bob", decided_at: "2026-11-12T12:01:38Z" }),
+    "turn 3: WriteCapable (Remediation) approved by bob at 2026-11-12T12:01:38Z",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "denied", decided_by: "bob", decided_at: "2026-11-12T12:01:38Z" }),
+    "turn 3: WriteCapable (Remediation) denied by bob at 2026-11-12T12:01:38Z: the turn stays ReadOnly",
+  );
+  assert.equal(
+    holdLine({ ...h, category: null, state: "no_approver" }),
+    "turn 3 asks for WriteCapable, which needs an approver, and no approver service is set: the turn stays ReadOnly",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "expired", decided_at: "2026-11-12T12:11:07Z" }),
+    "turn 3: WriteCapable (Remediation) not approved (expired) at 2026-11-12T12:11:07Z: the turn stays ReadOnly",
   );
 });
 

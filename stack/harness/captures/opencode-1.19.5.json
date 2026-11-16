@@ -1,0 +1,336 @@
+{
+  "harness": "opencode",
+  "version": "1.19.5",
+  "captured_at": "2026-11-13T13:35:26.049Z",
+  "mcp_server": "axis",
+  "served": [
+    "run",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "session_info"
+  ],
+  "run_called": true,
+  "result_returned": true,
+  "harness_exit": {
+    "exit": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id"
+      ],
+      "user_agent": "opencode/1.19.5 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4",
+      "body": {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 32000,
+        "thinking": {},
+        "output_config": {
+          "effort": "low"
+        },
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": ""
+              },
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          }
+        ],
+        "stream": true
+      },
+      "answered": "text"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id"
+      ],
+      "user_agent": "opencode/1.19.5 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4",
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 32000,
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "axis_edit",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_glob",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_grep",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_read",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_run",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_session_info",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_write",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "bash",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "edit",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "glob",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "grep",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "read",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "skill",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "task",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "todowrite",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "webfetch",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "write",
+            "eager_input_streaming": true
+          }
+        ],
+        "tool_choice": {
+          "type": "auto"
+        },
+        "stream": true
+      },
+      "answered": {
+        "call": {
+          "name": "axis_run",
+          "namespace": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id"
+      ],
+      "user_agent": "opencode/1.19.5 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4",
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 32000,
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_9500cb179b429e48",
+                "name": "axis_run",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_9500cb179b429e48",
+                "content": ""
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "axis_edit",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_glob",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_grep",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_read",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_run",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_session_info",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "axis_write",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "bash",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "edit",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "glob",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "grep",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "read",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "skill",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "task",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "todowrite",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "webfetch",
+            "eager_input_streaming": true
+          },
+          {
+            "name": "write",
+            "eager_input_streaming": true
+          }
+        ],
+        "tool_choice": {
+          "type": "auto"
+        },
+        "stream": true
+      },
+      "answered": "text"
+    }
+  ]
+}
