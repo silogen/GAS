@@ -15,7 +15,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-$(cd "$HERE/.." && pwd)/artifacts}"
-FC_VERSION="${FC_VERSION:-v1.13.1}"
+FC_VERSION="${FC_VERSION:-v1.17.0}"
+# Firecracker's CI publishes no kernels under v1.17.
 CI_VERSION="${CI_VERSION:-v1.13}"
 KERNEL_SERIES="${KERNEL_SERIES:-6.1}"
 ARCH="$(uname -m)"

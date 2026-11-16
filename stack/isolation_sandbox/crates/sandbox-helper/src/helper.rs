@@ -20,11 +20,12 @@ use std::{
 
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
-    ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport, ViewFillReport, ViewScanReport,
-    GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, GUEST_PROJECT_PATH, MAX_TTY_SIDE,
-    RUNNER_PROTOCOL_VERSION,
+    ExportResult, ExportRetry, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
+    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport, ViewFillReport,
+    ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, GUEST_PROJECT_PATH,
+    MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -200,19 +201,9 @@ impl Helper {
                 return Err(HelperError::Unavailable("runner hello timed out".into()));
             }
         };
-        // First line only: older guests copied the whole token drive
-        // (`<token>\n<host time>\n`) into the hello token.
-        let presented = presented_token(&hello.token);
-        if hello.version != RUNNER_PROTOCOL_VERSION || !tokens_match(presented, &token) {
-            tracing::warn!(
-                version = hello.version,
-                hello_len = hello.token.len(),
-                presented_len = presented.len(),
-                expect_len = token.len(),
-                "runner failed authentication"
-            );
+        if let Err(error) = check_hello(&hello, &token) {
             abort(&self.backend, &sandbox_id, &mut process, &dir).await;
-            return Err(HelperError::Rejected("runner failed authentication".into()));
+            return Err(error);
         }
         if self.config.require_enforcement && !hello.enforcement.enforcing() {
             abort(&self.backend, &sandbox_id, &mut process, &dir).await;
@@ -685,17 +676,27 @@ impl Helper {
         session: &Arc<Session>,
         poison: bool,
     ) -> Result<ExportResult, HelperError> {
-        let archive = self.fetch_archive(session, None, poison).await?;
+        let archive = match self.fetch_archive(session, None, poison).await.and_then(Fetched::checked) {
+            Err(error) if is_corrupt(&error) => {
+                self.drain_stale(session).await;
+                return Err(error);
+            }
+            other => other?,
+        };
         let dest = fresh_export_dir(
             &self.config.export_root,
             &session.handle.session_id,
             &session.handle.sandbox_id,
         )
         .map_err(|error| HelperError::Internal(format!("export dir: {error}")))?;
-        tokio::task::spawn_blocking(move || extract_untrusted(&archive, &dest))
+        let result = tokio::task::spawn_blocking(move || extract_untrusted(&archive, &dest))
             .await
             .map_err(|error| HelperError::Internal(error.to_string()))?
-            .map_err(|error| HelperError::Internal(format!("extract: {error}")))
+            .map_err(|error| HelperError::Internal(format!("extract: {error}")));
+        if result.as_ref().is_err_and(is_corrupt) {
+            self.drain_stale(session).await;
+        }
+        result
     }
 
     /// Replaces the workspace source, or `path` below it, with the same
@@ -721,26 +722,20 @@ impl Helper {
         }
         let _host_tree = session.host_tree.lock().await;
         let path = relative.map(|r| r.to_string_lossy().into_owned());
-        let mut attempt = 1;
-        loop {
-            let archive = self.fetch_archive(&session, path.clone(), true).await?;
-            let (target, keep) = (target.clone(), keep.clone());
-            let result = tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
-                .await
-                .map_err(|error| HelperError::Internal(error.to_string()))?;
-            // A corrupt transfer fails extraction before the host tree is
-            // touched, and tools are stopped, so a fresh export is safe.
-            match result {
-                Err(HelperError::Internal(message))
-                    if message.starts_with("extract:") && attempt < SYNC_BACK_ATTEMPTS =>
-                {
-                    let stale = self.drain_stale(&session).await;
-                    tracing::warn!(sandbox = %sandbox_id, attempt, stale, %message, "sync_back archive did not extract; re-exporting");
-                    attempt += 1;
+        // A corrupt transfer fails before the host tree is touched, and tools
+        // are stopped, so a fresh export is safe.
+        let (mut export, retries) = self
+            .re_exporting(&session, sandbox_id, path, "sync_back", |archive| {
+                let (target, keep) = (target.clone(), keep.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
+                        .await
+                        .map_err(|error| HelperError::Internal(error.to_string()))?
                 }
-                other => return other,
-            }
-        }
+            })
+            .await?;
+        export.retries = retries;
+        Ok(export)
     }
 
     /// Copies `<workspace_source>/<path>` into the sandbox (see
@@ -782,35 +777,78 @@ impl Helper {
     }
 
     /// The sandbox's `path` directory as a tar, for a caller that syncs it
-    /// back into its own tree (see `ControlOperation::FetchArchive`).
+    /// back into its own tree (see `ControlOperation::FetchArchive`), and the
+    /// exports before it that arrived corrupt.
     pub async fn fetch_path(
         &self,
         caller: u32,
         sandbox_id: &str,
         path: &str,
-    ) -> Result<Vec<u8>, HelperError> {
+    ) -> Result<(Vec<u8>, Vec<ExportRetry>), HelperError> {
         let session = self.owned(caller, sandbox_id).await?;
         let relative = sandbox_relative("sync_back", path)?;
         let path = Some(relative.to_string_lossy().into_owned());
-        let mut attempt = 1;
-        loop {
-            let archive = self.fetch_archive(&session, path.clone(), true).await?;
-            // The caller extracts this itself, so the corrupt transfer sync_back
-            // retries is caught here, before it leaves the helper.
-            let (archive, checked) = tokio::task::spawn_blocking(move || {
-                let checked = check_archive(&archive);
-                (archive, checked)
+        // The caller extracts this itself, so the corrupt transfer sync_back
+        // retries is caught here, before it leaves the helper.
+        self.re_exporting(&session, sandbox_id, path, "fetch_archive", |archive| async move {
+            tokio::task::spawn_blocking(move || {
+                check_archive(&archive)
+                    .map(|()| archive)
+                    .map_err(|error| HelperError::Internal(format!("extract: {error}")))
             })
             .await
-            .map_err(|error| HelperError::Internal(error.to_string()))?;
-            match checked {
-                Ok(()) => return Ok(archive),
-                Err(error) if attempt < SYNC_BACK_ATTEMPTS => {
-                    let stale = self.drain_stale(&session).await;
-                    tracing::warn!(sandbox = %sandbox_id, attempt, stale, %error, "fetch_archive archive does not read; re-exporting");
-                    attempt += 1;
+            .map_err(|error| HelperError::Internal(error.to_string()))?
+        })
+        .await
+    }
+
+    /// Exports `path` and hands the archive to `apply`; an export that arrived
+    /// corrupt or does not extract is asked for again, up to
+    /// `SYNC_BACK_ATTEMPTS` in all. Its tail is drained each time, the last
+    /// too, or the next request reads it. Returns what `apply` made of the
+    /// export that held, and the ones before it.
+    async fn re_exporting<T, F, Fut>(
+        &self,
+        session: &Arc<Session>,
+        sandbox_id: &str,
+        path: Option<String>,
+        op: &str,
+        mut apply: F,
+    ) -> Result<(T, Vec<ExportRetry>), HelperError>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, HelperError>>,
+    {
+        let mut retries = Vec::new();
+        loop {
+            let (digests, result) = match self.fetch_archive(session, path.clone(), true).await {
+                Ok(fetched) => {
+                    let digests = (fetched.runner_sha256.clone(), fetched.received_sha256.clone());
+                    let result = match fetched.checked() {
+                        Ok(archive) => apply(archive).await,
+                        Err(error) => Err(error),
+                    };
+                    (digests, result)
                 }
-                Err(error) => return Err(HelperError::Internal(format!("extract: {error}"))),
+                Err(error) => return Err(error),
+            };
+            match result {
+                Err(error) if is_corrupt(&error) => {
+                    let stale = self.drain_stale(session).await;
+                    let attempt = retries.len() + 1;
+                    if attempt >= SYNC_BACK_ATTEMPTS as usize {
+                        tracing::warn!(sandbox = %sandbox_id, attempt, stale, %error, "{op} archive did not extract; giving up");
+                        return Err(error);
+                    }
+                    tracing::warn!(sandbox = %sandbox_id, attempt, stale, %error, "{op} archive did not extract; re-exporting");
+                    let (runner_sha256, received_sha256) = digests;
+                    retries.push(ExportRetry {
+                        runner_sha256,
+                        received_sha256,
+                        error: error.to_string(),
+                    });
+                }
+                other => return other.map(|value| (value, retries)),
             }
         }
     }
@@ -858,7 +896,7 @@ impl Helper {
             let error = HelperError::Unavailable("import stream failed".into());
             return Err(self.channel_failed(session, channel, error).await);
         };
-        let response = match serde_json::from_slice::<RunnerResponse>(&line) {
+        let response = match serde_json::from_slice::<RunnerResponse>(reply_line(&line)) {
             Ok(response) => response,
             Err(error) => {
                 channel.broken = true;
@@ -900,7 +938,7 @@ impl Helper {
         session: &Arc<Session>,
         path: Option<String>,
         poison: bool,
-    ) -> Result<Vec<u8>, HelperError> {
+    ) -> Result<Fetched, HelperError> {
         let mut channel = session.channel.lock().await;
         let request_id = next_request_id(&mut channel);
         let request = RunnerRequest::Export {
@@ -915,12 +953,13 @@ impl Helper {
             Err(error) if !poison => return Err(error),
             Err(error) => return Err(self.channel_failed(session, channel, error).await),
         };
-        let bytes = match header {
+        let (bytes, sha256) = match header {
             RunnerResponse::ExportReady {
                 request_id: got,
                 bytes,
+                sha256,
                 ..
-            } if got == request_id && bytes <= self.config.max_export_bytes => bytes,
+            } if got == request_id && bytes <= self.config.max_export_bytes => (bytes, sha256),
             RunnerResponse::Error { error, .. } => {
                 return Err(match error.kind {
                     sandbox_protocol::RunnerErrorKind::Rejected
@@ -962,7 +1001,16 @@ impl Helper {
         }
         drop(channel);
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
-        Ok(archive)
+        tokio::task::spawn_blocking(move || {
+            let received_sha256 = sha256_hex(&archive);
+            Fetched {
+                archive,
+                runner_sha256: sha256,
+                received_sha256,
+            }
+        })
+        .await
+        .map_err(|error| HelperError::Internal(error.to_string()))
     }
 
     pub async fn destroy(&self, caller: u32, sandbox_id: &str) -> Result<(), HelperError> {
@@ -1153,6 +1201,31 @@ async fn read_hello(stream: &mut BufReader<UnixStream>) -> Result<RunnerHello, H
         .map_err(|error| HelperError::Rejected(format!("runner hello: {error}")))
 }
 
+/// A runner built from another protocol version is refused before the
+/// sandbox serves anything, so the mismatch never surfaces mid-session.
+fn check_hello(hello: &RunnerHello, token: &str) -> Result<(), HelperError> {
+    if hello.version != RUNNER_PROTOCOL_VERSION {
+        tracing::warn!(version = hello.version, "runner speaks another protocol version");
+        return Err(HelperError::Rejected(format!(
+            "runner protocol {}, helper protocol {RUNNER_PROTOCOL_VERSION}: rebuild the guest image and the helper from one tree",
+            hello.version
+        )));
+    }
+    // First line only: older guests copied the whole token drive
+    // (`<token>\n<host time>\n`) into the hello token.
+    let presented = presented_token(&hello.token);
+    if !tokens_match(presented, token) {
+        tracing::warn!(
+            hello_len = hello.token.len(),
+            presented_len = presented.len(),
+            expect_len = token.len(),
+            "runner failed authentication"
+        );
+        return Err(HelperError::Rejected("runner failed authentication".into()));
+    }
+    Ok(())
+}
+
 async fn round_trip(
     channel: &mut RunnerChannel,
     request: &RunnerRequest,
@@ -1179,9 +1252,50 @@ async fn round_trip(
             ));
         }
     };
-    serde_json::from_slice(&line).map_err(|error| {
+    serde_json::from_slice(reply_line(&line)).map_err(|error| {
         channel.broken = true;
         HelperError::Unavailable(format!("runner response: {error}"))
+    })
+}
+
+/// A runner reply without the NUL bytes before it. A transport that repeats a
+/// block can repeat one of an export's zero tail; the export still reads and
+/// matches its digest, and the surplus zeros arrive before the next reply,
+/// which never starts with NUL.
+fn reply_line(line: &[u8]) -> &[u8] {
+    let start = line.iter().position(|&b| b != 0).unwrap_or(line.len());
+    &line[start..]
+}
+
+/// An export as it came off the runner channel, before its digest is checked.
+struct Fetched {
+    archive: Vec<u8>,
+    runner_sha256: String,
+    received_sha256: String,
+}
+
+impl Fetched {
+    /// The archive, if it arrived as the runner sent it.
+    fn checked(self) -> Result<Vec<u8>, HelperError> {
+        if self.received_sha256.eq_ignore_ascii_case(&self.runner_sha256) {
+            return Ok(self.archive);
+        }
+        Err(HelperError::Internal(format!(
+            "extract: archive arrived as sha256 {}, the runner sent {}",
+            self.received_sha256, self.runner_sha256
+        )))
+    }
+}
+
+/// An export that did not arrive as the runner sent it, or does not extract.
+fn is_corrupt(error: &HelperError) -> bool {
+    matches!(error, HelperError::Internal(message) if message.starts_with("extract:"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
     })
 }
 
@@ -1451,6 +1565,28 @@ impl HelperError {
 #[allow(clippy::pedantic)]
 mod tests {
     use super::*;
+    use crate::backend::GUEST_WORKSPACE;
+    use sandbox_protocol::{EnforcementReport, ImageRef};
+
+    #[test]
+    fn a_runner_of_another_protocol_version_is_refused_by_name() {
+        let hello = |version, token: &str| RunnerHello {
+            version,
+            token: token.into(),
+            enforcement: EnforcementReport::default(),
+        };
+        assert!(check_hello(&hello(RUNNER_PROTOCOL_VERSION, "t\n12345\n"), "t").is_ok());
+        let Err(HelperError::Rejected(stale)) = check_hello(&hello(1, "t"), "t") else {
+            panic!("a version 1 runner was accepted");
+        };
+        assert!(stale.contains("runner protocol 1"), "{stale}");
+        let Err(HelperError::Rejected(forged)) =
+            check_hello(&hello(RUNNER_PROTOCOL_VERSION, "u"), "t")
+        else {
+            panic!("a wrong token was accepted");
+        };
+        assert_eq!(forged, "runner failed authentication");
+    }
 
     #[test]
     fn an_exec_the_runner_refuses_does_not_lose_the_sandbox() {
@@ -1545,5 +1681,218 @@ mod tests {
             assert!(real_dir_below(&state, Path::new(bad)).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// How the stand-in runner damages one export on its way to the helper.
+    #[derive(Clone, Copy)]
+    enum Damage {
+        None,
+        /// A 32 KiB run sent twice, as Firecracker before 1.14 does with 6.17+
+        /// guests: the archive reads wrong and its tail is left on the stream.
+        RepeatedRun,
+        /// One byte of file content changed: the tar still reads.
+        FlippedByte,
+        /// A block of the zero tail sent twice: the archive arrives whole and
+        /// matches its digest, and a zero block is left on the stream.
+        RepeatedZeroTail,
+    }
+
+    fn big_archive() -> (Vec<u8>, Vec<u8>) {
+        let big = vec![b'A'; 200 * 1024];
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, body) in [("big.txt", big.as_slice()), ("small.txt", b"tail".as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(body.len() as u64);
+            builder.append_data(&mut header, name, body).unwrap();
+        }
+        (builder.into_inner().unwrap(), big)
+    }
+
+    /// Answers every export with `big_archive`, damaged as `plan` says, one
+    /// entry per export, then undamaged.
+    fn stand_in_runner(stream: UnixStream, plan: Vec<Damage>) -> tokio::task::JoinHandle<usize> {
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(stream);
+            let (archive, _) = big_archive();
+            let sha256 = sha256_hex(&archive);
+            let mut exports = 0;
+            while let Ok(line) = read_json_line(&mut stream, MAX_RUNNER_FRAME).await {
+                let RunnerRequest::Export { request_id, .. } = serde_json::from_slice(&line).unwrap() else {
+                    panic!("expected export: {}", String::from_utf8_lossy(&line));
+                };
+                let header = RunnerResponse::ExportReady {
+                    version: RUNNER_PROTOCOL_VERSION,
+                    request_id,
+                    bytes: archive.len() as u64,
+                    sha256: sha256.clone(),
+                };
+                let wire = match plan.get(exports).copied().unwrap_or(Damage::None) {
+                    Damage::None => archive.clone(),
+                    Damage::RepeatedRun => {
+                        let at = 96 * 1024;
+                        let mut wire = archive[..at].to_vec();
+                        wire.extend_from_slice(&archive[at - 32 * 1024..]);
+                        wire
+                    }
+                    Damage::FlippedByte => {
+                        let mut wire = archive.clone();
+                        wire[4096] = b'B';
+                        wire
+                    }
+                    Damage::RepeatedZeroTail => {
+                        let mut wire = archive.clone();
+                        assert!(archive[archive.len() - 512..].iter().all(|&b| b == 0));
+                        wire.extend_from_slice(&archive[archive.len() - 512..]);
+                        wire
+                    }
+                };
+                exports += 1;
+                write_json_line(&mut stream, &header).await.unwrap();
+                stream.get_mut().write_all(&wire).await.unwrap();
+            }
+            exports
+        })
+    }
+
+    async fn helper_with_session(root: &Path, stream: UnixStream) -> (Helper, PathBuf) {
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("old.txt"), "before").unwrap();
+        let text = format!(
+            r#"{{"control_socket": "{root}/s", "state_dir": "{root}/state", "export_root": "{root}/export",
+                "profile": "standard", "backend": {{"kind": "local_dev", "runner_bin": "/bin/false",
+                "axis": "/bin/false", "policy": "/dev/null", "i_understand_this_is_not_isolated": true}}}}"#,
+            root = root.display()
+        );
+        let helper = Helper::new(serde_json::from_str(&text).unwrap()).await.unwrap();
+        let process = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let session = Arc::new(Session {
+            handle: SandboxHandle {
+                sandbox_id: "sbx-1".into(),
+                session_id: "s1".into(),
+                backend: "local_dev".into(),
+                assurance: "none".into(),
+                owner_uid: 1000,
+                created_at_ms: 0,
+                boot_ms: 0,
+                image: ImageRef::default(),
+                enforcement: EnforcementReport::default(),
+                lease: None,
+                workspace_source: Some(source.to_string_lossy().into_owned()),
+                receipts: false,
+            },
+            dir: root.join("state/sbx-1"),
+            workspace_path: GUEST_WORKSPACE.into(),
+            channel: Mutex::new(RunnerChannel {
+                stream: BufReader::new(stream),
+                next_request: 1,
+                broken: false,
+            }),
+            process: Mutex::new(process),
+            last_used_ms: AtomicU64::new(0),
+            ran_exec: AtomicBool::new(true),
+            harness_alive: AtomicBool::new(false),
+            host_tree: Mutex::new(()),
+            terminal: None,
+        });
+        helper.sessions.lock().await.insert("sbx-1".into(), session);
+        (helper, source)
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("helper-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn sync_back_re_exports_a_repeated_run_and_leaves_the_stream_clean_when_it_gives_up() {
+        let root = temp_root("sync-repeat");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![Damage::RepeatedRun; SYNC_BACK_ATTEMPTS as usize]);
+        let (helper, source) = helper_with_session(&root, ours).await;
+
+        let error = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap_err();
+        assert!(is_corrupt(&error), "{error:?}");
+        assert_eq!(fs::read_to_string(source.join("old.txt")).unwrap(), "before");
+
+        // Every tail was drained, so the next export reads its own header.
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        let (_, big) = big_archive();
+        assert_eq!(fs::read(source.join("big.txt")).unwrap(), big);
+        assert!(!source.join("old.txt").exists());
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), SYNC_BACK_ATTEMPTS as usize + 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_block_of_the_zero_tail_does_not_break_the_next_reply() {
+        let root = temp_root("sync-zero-tail");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![Damage::RepeatedZeroTail]);
+        let (helper, source) = helper_with_session(&root, ours).await;
+
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        // The surplus zero block comes before the next export's header.
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        let (_, big) = big_archive();
+        assert_eq!(fs::read(source.join("big.txt")).unwrap(), big);
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), 2);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn an_export_whose_digest_differs_is_re_exported_even_when_its_tar_reads() {
+        let root = temp_root("sync-flip");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![Damage::FlippedByte]);
+        let (helper, source) = helper_with_session(&root, ours).await;
+
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        let (archive, big) = big_archive();
+        assert_eq!(fs::read(source.join("big.txt")).unwrap(), big);
+        // The digest pair says the bytes changed on the way, not in the guest.
+        let [retry] = synced.retries.as_slice() else {
+            panic!("one re-export: {:?}", synced.retries)
+        };
+        assert_eq!(retry.runner_sha256, sha256_hex(&archive));
+        assert_ne!(retry.received_sha256, retry.runner_sha256);
+        assert!(retry.error.contains("arrived as sha256"), "{}", retry.error);
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), 2);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn fetch_path_gives_up_on_a_repeated_run_without_leaving_its_tail() {
+        let root = temp_root("fetch-repeat");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![Damage::RepeatedRun; SYNC_BACK_ATTEMPTS as usize]);
+        let (helper, _) = helper_with_session(&root, ours).await;
+        fs::create_dir_all(root.join("source/L1")).unwrap();
+
+        let error = helper.fetch_path(1000, "sbx-1", "L1").await.unwrap_err();
+        assert!(is_corrupt(&error), "{error:?}");
+        let (archive, _) = big_archive();
+        assert_eq!(helper.fetch_path(1000, "sbx-1", "L1").await.unwrap(), (archive, vec![]));
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), SYNC_BACK_ATTEMPTS as usize + 1);
+        fs::remove_dir_all(&root).ok();
     }
 }

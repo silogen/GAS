@@ -16,7 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::TtySize;
 
-pub const RUNNER_PROTOCOL_VERSION: u16 = 1;
+/// The helper refuses a runner whose hello or template report carries
+/// another version, so a guest image and a helper built apart fail before a
+/// session is served, never mid-session. Version 2: `ExportReady` carries
+/// the archive's sha256.
+pub const RUNNER_PROTOCOL_VERSION: u16 = 2;
 
 /// Guest port the runner dials on the host (vsock CID 2). `guest/sandbox-init`
 /// passes the same port to the runner.
@@ -449,6 +453,9 @@ pub enum RunnerResponse {
         version: u16,
         request_id: String,
         bytes: u64,
+        /// Hex sha256 of the `bytes` that follow. The helper re-exports an
+        /// archive that arrives with another digest.
+        sha256: String,
     },
     Imported {
         version: u16,
@@ -588,6 +595,21 @@ mod tests {
         };
         let unset = RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, stable_path: false };
         assert!(!serde_json::to_string(&unset).unwrap().contains("stable_path"));
+    }
+
+    #[test]
+    fn export_ready_carries_the_archive_digest() {
+        let undigested = r#"{"status":"export_ready","version":1,"request_id":"e1","bytes":3}"#;
+        assert!(serde_json::from_str::<RunnerResponse>(undigested).is_err());
+        let new = RunnerResponse::ExportReady {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: "e1".into(),
+            bytes: 3,
+            sha256: "ab".into(),
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""sha256":"ab""#), "{json}");
+        assert_eq!(serde_json::from_str::<RunnerResponse>(&json).unwrap(), new);
     }
 
     #[test]

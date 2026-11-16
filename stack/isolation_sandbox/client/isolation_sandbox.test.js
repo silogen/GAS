@@ -297,7 +297,7 @@ test("missing helper is reported as unavailable", async () => {
 
 /** A helper that also speaks import_archive (tar until the client ends) and
  *  fetch_archive (header line, then `archive`). */
-function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false } = {}) {
+function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, retries = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-archive-"));
   const socketPath = path.join(dir, "helper.sock");
   const requests = [];
@@ -314,7 +314,7 @@ function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false } =
       const { op } = request;
       if (op.operation === "create") socket.end(JSON.stringify(ok({ kind: "created", handle: HANDLE })) + "\n");
       if (op.operation === "fetch_archive") {
-        socket.write(JSON.stringify(ok({ kind: "archive", bytes: archive.length })) + "\n");
+        socket.write(JSON.stringify(ok({ kind: "archive", bytes: archive.length, ...(retries ? { retries } : {}) })) + "\n");
         socket.end(short ? archive.subarray(0, 3) : archive);
       }
     });
@@ -375,6 +375,7 @@ test("with treeBin the helper never sees the state root: the gateway packs and a
     assert.deepEqual(await sandbox.importPath("L2"), { files: 1, bytes: 9, skipped: [] });
     const synced = await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
     assert.equal(synced.path, "/var/lib/gas/audit.state/L2");
+    assert.equal("retries" in synced, false);
 
     const [create, imported, fetched] = helper.requests;
     assert.equal("workspace_source" in create.op.spec, false);
@@ -384,6 +385,23 @@ test("with treeBin the helper never sees the state root: the gateway packs and a
     assert.equal(fs.readFileSync(path.join(helper.dir, "unpacked"), "utf8"), "SANDBOX-TAR");
     assert.equal(fs.readFileSync(path.join(helper.dir, "unpack-args"), "utf8"), "tree unpack /var/lib/gas/audit.state L2 --keep inbox ");
     await assert.rejects(sandbox.syncBack({ keep: [] }), (e) => e.kind === "invalid_request");
+  } finally {
+    helper.close();
+  }
+});
+
+test("with treeBin, the exports the helper asked for again are in the sync-back's result", { skip: process.platform === "win32" }, async () => {
+  const retries = [{ runner_sha256: "aa", received_sha256: "bb", error: "extract: archive arrived as sha256 bb, the runner sent aa" }];
+  const helper = await archiveHelper({ retries });
+  try {
+    const sandbox = await createSessionSandbox({
+      socketPath: helper.socketPath,
+      sessionId: "s1",
+      workspaceSource: "/state",
+      emptyWorkspace: true,
+      treeBin: fakeTree(helper.dir),
+    });
+    assert.deepEqual((await sandbox.syncBack({ path: "L2" })).retries, retries);
   } finally {
     helper.close();
   }

@@ -115,9 +115,10 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
         }
         ControlOperation::FetchArchive { sandbox_id, path } => {
             match helper.fetch_path(caller, &sandbox_id, &path).await {
-                Ok(archive) => {
+                Ok((archive, retries)) => {
                     let header = ControlResponse::ok(ControlResult::Archive {
                         bytes: archive.len() as u64,
+                        retries,
                     });
                     write_json_line(&mut stream, &header).await?;
                     stream.get_mut().write_all(&archive).await

@@ -665,6 +665,7 @@ where
             Reply::Export {
                 request_id,
                 archive,
+                sha256,
             } => {
                 write_frame(
                     &mut stream,
@@ -672,6 +673,7 @@ where
                         version: RUNNER_PROTOCOL_VERSION,
                         request_id,
                         bytes: archive.len() as u64,
+                        sha256,
                     },
                 )
                 .await?;
@@ -697,6 +699,7 @@ enum Reply {
     Export {
         request_id: String,
         archive: Vec<u8>,
+        sha256: String,
     },
 }
 
@@ -775,9 +778,10 @@ async fn dispatch(
                 Err(error) => return Reply::Frame(error_response(request_id, &error)),
             };
             match export_workspace(root, limit).await {
-                Ok(archive) => Reply::Export {
+                Ok((archive, sha256)) => Reply::Export {
                     request_id,
                     archive,
+                    sha256,
                 },
                 Err(error) => Reply::Frame(error_response(request_id, &error)),
             }
@@ -2367,10 +2371,14 @@ pub fn append_bounded(
 /// skips symlink members; that is not this control — a followed link is
 /// serialized as regular files. The pack walk classifies links and omits
 /// them; freeze refuses named export paths that cross a skip.
-async fn export_workspace(workspace: PathBuf, limit: u64) -> Result<Vec<u8>, RunnerError> {
-    tokio::task::spawn_blocking(move || pack::pack_workspace_env(&workspace, limit).map_err(pack::PackError::into_runner))
-        .await
-        .map_err(|error| RunnerError::Internal(error.to_string()))?
+async fn export_workspace(workspace: PathBuf, limit: u64) -> Result<(Vec<u8>, String), RunnerError> {
+    tokio::task::spawn_blocking(move || {
+        let archive = pack::pack_workspace_env(&workspace, limit).map_err(pack::PackError::into_runner)?;
+        let sha256 = sha256_hex(&archive);
+        Ok((archive, sha256))
+    })
+    .await
+    .map_err(|error| RunnerError::Internal(error.to_string()))?
 }
 
 async fn sha256_file(path: &Path) -> io::Result<String> {
@@ -3334,7 +3342,7 @@ mod tests {
         let mut replies = Vec::new();
         for (id, dest) in [("bad", "../x"), ("good", "inbox")] {
             let request = format!(
-                "{{\"operation\":\"import\",\"version\":1,\"request_id\":\"{id}\",\"dest\":\"{dest}\",\"bytes\":{}}}\n",
+                "{{\"operation\":\"import\",\"version\":{RUNNER_PROTOCOL_VERSION},\"request_id\":\"{id}\",\"dest\":\"{dest}\",\"bytes\":{}}}\n",
                 archive.len()
             );
             host.get_mut().write_all(request.as_bytes()).await.unwrap();
@@ -3387,18 +3395,19 @@ mod tests {
         assert_eq!(hello.token, "secret");
 
         host.get_mut()
-            .write_all(b"{\"operation\":\"export\",\"version\":1,\"request_id\":\"e1\",\"max_bytes\":1048576}\n")
+            .write_all(format!("{{\"operation\":\"export\",\"version\":{RUNNER_PROTOCOL_VERSION},\"request_id\":\"e1\",\"max_bytes\":1048576}}\n").as_bytes())
             .await
             .unwrap();
         line.clear();
         host.read_line(&mut line).await.unwrap();
-        let RunnerResponse::ExportReady { bytes, .. } =
+        let RunnerResponse::ExportReady { bytes, sha256, .. } =
             serde_json::from_str(line.trim_end()).unwrap()
         else {
             panic!("expected export_ready: {line}");
         };
         let mut archive = vec![0_u8; usize::try_from(bytes).unwrap()];
         host.read_exact(&mut archive).await.unwrap();
+        assert_eq!(sha256, sha256_hex(&archive));
         let names: Vec<String> = tar::Archive::new(archive.as_slice())
             .entries()
             .unwrap()
@@ -3410,7 +3419,7 @@ mod tests {
         );
 
         host.get_mut()
-            .write_all(b"{\"operation\":\"shutdown\",\"version\":1,\"request_id\":\"s1\"}\n")
+            .write_all(format!("{{\"operation\":\"shutdown\",\"version\":{RUNNER_PROTOCOL_VERSION},\"request_id\":\"s1\"}}\n").as_bytes())
             .await
             .unwrap();
         line.clear();

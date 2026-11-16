@@ -297,6 +297,21 @@ pub struct ExportResult {
     pub bytes: u64,
     /// Entries refused on export (links, devices, hook files, bad paths).
     pub skipped: Vec<String>,
+    /// Exports before this one that arrived corrupt and were asked for again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retries: Vec<ExportRetry>,
+}
+
+/// An export that did not arrive as the runner sent it, or did not extract.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRetry {
+    /// The digest the runner sent with the archive.
+    pub runner_sha256: String,
+    /// The digest of the bytes the helper read; the same as `runner_sha256`
+    /// when the archive arrived whole but does not extract.
+    pub received_sha256: String,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -318,7 +333,11 @@ pub enum ControlResult {
     Imported { import: ImportResult },
     Synced { export: ExportResult },
     ImportedArchive { bytes: u64 },
-    Archive { bytes: u64 },
+    Archive {
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retries: Vec<ExportRetry>,
+    },
     Destroyed,
     HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
@@ -485,6 +504,29 @@ mod tests {
         ));
         let with_host_path = r#"{"version":1,"op":{"operation":"import_archive","sandbox_id":"sbx-1","dest":"L1","path":"/etc"}}"#;
         assert!(serde_json::from_str::<ControlRequest>(with_host_path).is_err());
+    }
+
+    #[test]
+    fn re_exports_are_named_only_when_there_were_any() {
+        let clean = ControlResult::Archive {
+            bytes: 7,
+            retries: vec![],
+        };
+        assert_eq!(
+            serde_json::to_string(&clean).unwrap(),
+            r#"{"kind":"archive","bytes":7}"#
+        );
+        let retried = ControlResult::Archive {
+            bytes: 7,
+            retries: vec![ExportRetry {
+                runner_sha256: "aa".into(),
+                received_sha256: "bb".into(),
+                error: "extract: archive arrived as sha256 bb, the runner sent aa".into(),
+            }],
+        };
+        let encoded = serde_json::to_string(&retried).unwrap();
+        assert!(encoded.contains(r#""runner_sha256":"aa","received_sha256":"bb""#), "{encoded}");
+        assert_eq!(serde_json::from_str::<ControlResult>(&encoded).unwrap(), retried);
     }
 
     #[test]

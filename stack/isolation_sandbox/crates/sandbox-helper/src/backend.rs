@@ -465,7 +465,13 @@ async fn build_template(
             .map_err(|error| HelperError::Unavailable(format!("template runner: {error}")))?;
         let ready: RunnerTemplateReady = serde_json::from_slice(&line)
             .map_err(|error| HelperError::Unavailable(format!("template runner: {error}")))?;
-        if ready.version != RUNNER_PROTOCOL_VERSION || !ready.template_ready {
+        if ready.version != RUNNER_PROTOCOL_VERSION {
+            return Err(HelperError::Unavailable(format!(
+                "template runner protocol {}, helper protocol {RUNNER_PROTOCOL_VERSION}: rebuild the guest image and the helper from one tree",
+                ready.version
+            )));
+        }
+        if !ready.template_ready {
             return Err(HelperError::Unavailable(format!(
                 "template runner: {ready:?}"
             )));

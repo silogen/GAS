@@ -116,6 +116,7 @@ function refusedAdmit(args, { authorityStoreOk = false, crossLeaseState = false 
       auditRequired: auditRequired(env),
       policyWouldDeny: args?.policyWouldDeny === true || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable: args?.guardUnavailable === true,
+      workspaceNotSeeded: Boolean(args?.workspaceNotSeeded),
       requireApproval: args?.requireApproval === true || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       crossLeaseState,
       policyDigest: args?.policyDigest ?? null,
@@ -222,6 +223,14 @@ export class BrokerRemote {
   retireLeaseCone(lease_id) {
     const r = this.#write("retireLeaseCone", { lease_id });
     return Array.isArray(r?.result) ? r.result : [];
+  }
+
+  retireTurnCone(lease_id, keep = []) {
+    const r = this.#write("retireTurnCone", { lease_id, keep });
+    return {
+      revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
+      kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
+    };
   }
 
   commitPolicyProbe({ session, targets = [] } = {}) {
