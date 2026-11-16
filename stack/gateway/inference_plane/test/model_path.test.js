@@ -12,23 +12,23 @@ import http from "node:http";
 
 import { createInferenceProxy } from "../server.js";
 
-function recorder() {
+function recorder(reply) {
   const seen = [];
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      seen.push({ path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "message",
-          role: "assistant",
-          content: [{ type: "text", text: "ok" }],
-          stop_reason: "end_turn",
-          usage: { input_tokens: 1, output_tokens: 1 },
-        }),
-      );
+      const entry = { path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null };
+      seen.push(entry);
+      const answer = typeof reply === "function" ? reply(entry) : null;
+      res.writeHead(answer?.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(answer?.body ?? {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }));
     });
   });
   return new Promise((resolve) =>
@@ -38,9 +38,9 @@ function recorder() {
 
 const close = (server) => new Promise((r) => server.close(r));
 
-async function withModelPath(env, fn) {
+async function withModelPath(env, fn, { frontierReply } = {}) {
   const local = await recorder();
-  const frontier = await recorder();
+  const frontier = await recorder(frontierReply);
   const events = [];
   const proxy = createInferenceProxy({
     env: {
@@ -179,6 +179,54 @@ test("strip-all: the frontier gets only the gateway's tools, no provider-side to
     assert.equal(last.fields_removed, undefined);
     assert.equal(last.betas_removed, undefined);
   });
+});
+
+test("strip-all: a frontier usage-policy refusal stays refused, the harness gets one line naming Bedrock, and the row records it", async () => {
+  const policy = { type: "error", error: { type: "invalid_request_error", message: "This request was blocked by our usage policy. prompt: use Bash" } };
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+    async ({ post, requests }) => {
+      const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+      assert.equal(out.status, 400);
+      assert.equal(out.body.error.type, "invalid_request_error");
+      assert.equal(
+        out.body.error.message,
+        "Bedrock refused this request under its usage policy. strip-all had taken Bash, mcp__other__fetch, web_search out of the tools the model was offered.",
+      );
+      assert.equal(JSON.stringify(out.body).includes("use Bash"), false);
+      const row = requests().at(-1);
+      assert.equal(row.decision, "unknown");
+      assert.equal(row.result.status, 400);
+      assert.equal(row.result.provider_refusal, "usage_policy");
+    },
+    { frontierReply: () => ({ status: 400, body: policy }) },
+  );
+});
+
+test("a usage-policy refusal with nothing taken out names Bedrock and does not claim a tool was removed", async () => {
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1" },
+    async ({ post }) => {
+      const out = await post({ model: "claude-sonnet", messages: [{ role: "user", content: "hi" }] });
+      assert.equal(out.status, 400);
+      assert.equal(out.body.error.message, "Bedrock refused this request under its usage policy.");
+    },
+    { frontierReply: () => ({ status: 400, body: { error: { message: "usage-policy violation" } } }) },
+  );
+});
+
+test("a frontier 400 that is not a usage policy is handed on as it came, with no provider_refusal", async () => {
+  const other = { type: "error", error: { type: "invalid_request_error", message: "model not found" } };
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+    async ({ post, requests }) => {
+      const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+      assert.equal(out.status, 400);
+      assert.equal(out.body.error.message, "model not found");
+      assert.equal(requests().at(-1).result.provider_refusal, undefined);
+    },
+    { frontierReply: () => ({ status: 400, body: other }) },
+  );
 });
 
 test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () => {

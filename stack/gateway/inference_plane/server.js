@@ -100,6 +100,21 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
   return names;
 }
 
+// A frontier refusal whose text is the provider's usage policy. Bedrock says
+// "usage policy" with a space or a hyphen. The match is on the text, not the
+// status, so an ordinary 400 is handed on as it came.
+export function isUsagePolicyRefusal(text) {
+  return /usage[\s-]*policy/i.test(String(text ?? ""));
+}
+
+// One line for the harness. The upstream's own text stays off this path: it
+// can quote the prompt. The request stays refused; this only names who refused.
+export function usagePolicyNotice(toolsRemoved) {
+  const named = toolsRemoved.slice(0, 5);
+  const which = named.length ? ` strip-all had taken ${named.join(", ")} out of the tools the model was offered.` : "";
+  return `Bedrock refused this request under its usage policy.${which}`;
+}
+
 /**
  * Build an inference-plane proxy over a config/env. Returns the HTTP request
  * `handle`, plus lifecycle hooks and the resolved cfg/identity/sink.
@@ -726,8 +741,33 @@ export function createInferenceProxy({
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
     let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
+    let providerRefusal = null;
 
-    if (translate && upstream.ok) {
+    // A usage-policy refusal arrives as one JSON body, not a stream. Read it
+    // before anything is written, keep the status, and send one line instead
+    // of the provider's text. Any other body takes the path it always did.
+    let buffered = null;
+    if (upstream.status >= 400 && !upstreamIsSSE && (escalate || viaResponses)) {
+      buffered = await upstream.text().catch(() => "");
+      if (isUsagePolicyRefusal(buffered)) {
+        providerRefusal = "usage_policy";
+        raw = JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: usagePolicyNotice(toolsRemoved) },
+        });
+        resHeaders["content-type"] = "application/json";
+        res.writeHead(upstream.status, resHeaders);
+        res.end(raw);
+        try {
+          parsed = extractResponseJson(JSON.parse(raw || "{}"));
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+    if (providerRefusal) {
+      /* the one line is already written */
+    } else if (translate && upstream.ok) {
       const oaiRaw = await upstream.text().catch(() => "");
       let clientBody;
       if (upstreamIsSSE) {
@@ -753,7 +793,7 @@ export function createInferenceProxy({
       res.end();
       raw = clientBody;
     } else if (namespacesExpanded.length && !upstreamIsSSE) {
-      const text = await upstream.text().catch(() => "");
+      const text = buffered !== null ? buffered : await upstream.text().catch(() => "");
       let body = text;
       try {
         body = JSON.stringify(restoreNamespaces(JSON.parse(text), namespaceAliases));
@@ -768,6 +808,15 @@ export function createInferenceProxy({
       } catch {
         /* best-effort */
       }
+    } else if (buffered !== null) {
+      res.writeHead(upstream.status, resHeaders);
+      res.end(buffered);
+      raw = buffered;
+      try {
+        parsed = extractResponseJson(JSON.parse(raw || "{}"));
+      } catch {
+        /* best-effort */
+      }
     } else {
       res.writeHead(upstream.status, resHeaders);
       raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
@@ -775,6 +824,9 @@ export function createInferenceProxy({
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
         /* best-effort */
+      }
+      if ((escalate || viaResponses) && upstream.status >= 400 && isUsagePolicyRefusal(raw)) {
+        providerRefusal = "usage_policy";
       }
     }
 
@@ -799,6 +851,7 @@ export function createInferenceProxy({
       toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
       namespacesExpanded,
       retryOfTurn: retryOf,
+      providerRefusal,
     });
   }
 
