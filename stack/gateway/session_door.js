@@ -75,6 +75,7 @@ import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 
 const MAX_BODY = 1024;
+const DESK_BODY = 32 * 1024;
 export const TERMINAL_UPGRADE = "gas-terminal";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
 
@@ -126,6 +127,67 @@ export function askSessionDoor(path, { start = false, newWork = false, resume = 
     if (ask) req.end(ask);
     else req.end();
   });
+}
+
+/** list, add or remove a desk MCP server (gateway/desk_mcp.js). Same answer shape as askSessionDoor. */
+export function askDeskMcp(path, { op, body = null, timeoutMs = 120_000 } = {}) {
+  const method = op === "list" ? "GET" : "POST";
+  const urlPath = op === "remove" ? "/session/mcp/remove" : "/session/mcp";
+  const ask = op === "list" ? "" : JSON.stringify(body ?? {});
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        socketPath: path,
+        agent: false,
+        method,
+        path: urlPath,
+        ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            /* not JSON */
+          }
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`the session door did not answer within ${timeoutMs} ms`)));
+    req.on("error", reject);
+    if (ask) req.end(ask);
+    else req.end();
+  });
+}
+
+/** "list", "add", "remove", "method" (the path, wrong verb), or null. */
+function deskOp(method, url) {
+  if (url !== "/session/mcp" && url !== "/session/mcp/remove") return null;
+  if (url === "/session/mcp" && method === "GET") return "list";
+  if (url === "/session/mcp" && method === "POST") return "add";
+  if (url === "/session/mcp/remove" && method === "POST") return "remove";
+  return "method";
+}
+
+/** The add or remove body, or { error }. Add's fields are checked by desk_mcp.js. */
+function parseDeskBody(op, raw) {
+  if (!raw) return { error: "bad_body" };
+  let ask;
+  try {
+    ask = JSON.parse(raw);
+  } catch {
+    return { error: "bad_body" };
+  }
+  if (!ask || typeof ask !== "object" || Array.isArray(ask)) return { error: "bad_body" };
+  if (op === "remove") {
+    if (Object.keys(ask).some((k) => k !== "name") || typeof ask.name !== "string" || !ask.name) return { error: "bad_body" };
+    return { body: { name: ask.name } };
+  }
+  return { body: ask };
 }
 
 /**
@@ -264,6 +326,9 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
+ *   // Desk MCP (gateway/desk_mcp.js): list, add, remove. Null leaves those paths unknown.
+ *   deskMcp?: ((ask: { op: "list"|"add"|"remove", uid: number, user: string, body: object|null }) =>
+ *     Promise<{ status?: number, body?: object }>)|null,
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -280,6 +345,7 @@ export function createSessionDoor({
   terminal = null,
   record = () => {},
   signinRequired = () => [],
+  deskMcp = null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -329,12 +395,12 @@ export function createSessionDoor({
     return null;
   }
 
-  async function readBody(req) {
+  async function readBody(req, limit = MAX_BODY) {
     const chunks = [];
     let size = 0;
     for await (const c of req) {
       size += c.length;
-      if (size > MAX_BODY) return null;
+      if (size > limit) return null;
       chunks.push(c);
     }
     return Buffer.concat(chunks).toString("utf8").trim();
@@ -347,10 +413,41 @@ export function createSessionDoor({
       res.end(text);
     };
     const url = (req.url || "").split("?")[0];
-    if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
-    const body = await readBody(req);
     const peer = peerOf(req.socket);
     const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    const deny = (why) => {
+      const refused = { reason: why, peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
+      log(`session door refused uid ${refused.peer_uid ?? "?"} (pid ${refused.peer_pid ?? "?"}): ${why}`);
+      try {
+        record(refused);
+      } catch (e) {
+        log("session door record failed:", e.message || e);
+      }
+      return reply(403, { error: why });
+    };
+    const mcpOp = deskOp(req.method, url);
+    if (mcpOp && !deskMcp) return reply(404, { error: "not_found" });
+    if (mcpOp === "method") return reply(405, { error: "method_not_allowed" });
+    if (mcpOp) {
+      const why = refusalFor(peer, account);
+      if (why) return deny(why);
+      let parsed = null;
+      if (mcpOp !== "list") {
+        const raw = await readBody(req, DESK_BODY);
+        if (raw === null) return reply(413, { error: "body_too_large" });
+        parsed = parseDeskBody(mcpOp, raw);
+        if (parsed.error) return reply(400, { error: parsed.error });
+      }
+      try {
+        const out = await deskMcp({ op: mcpOp, uid: peer.uid, user: account.name, body: parsed?.body ?? null });
+        return reply(out?.status ?? 200, out?.body ?? {});
+      } catch (e) {
+        log("session door desk MCP:", e.message || e);
+        return reply(500, { error: "desk_mcp_failed" });
+      }
+    }
+    if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
+    const body = await readBody(req);
     if (url === "/session") {
       if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
       const you = { uid: peer?.uid ?? null, user: account?.name ?? null };

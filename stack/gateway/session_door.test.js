@@ -17,7 +17,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -45,7 +45,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -67,6 +67,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     ownUid,
     env,
     ...(signinRequired ? { signinRequired } : {}),
+    ...(deskMcp ? { deskMcp } : {}),
   });
   await door.listen();
   try {
@@ -886,4 +887,66 @@ test("the person resumes their own work at the door; another account's is refuse
       if (e?.code !== "EBUSY") throw e;
     }
   }
+});
+
+test("a desk user adds an MCP server at the door; root and another user cannot, and the path is unknown without it", async () => {
+  await withDoor(async ({ door, kernel }) => {
+    kernel.set({ uid: 1001, gid: 1001, pid: 7 });
+    assert.equal((await askDeskMcp(door.path, { op: "list" })).status, 404);
+  });
+  const seen = [];
+  await withDoor(
+    async ({ door, kernel, refused, ask }) => {
+      const mcp = (op, body) => askDeskMcp(door.path, { op, body });
+      kernel.set({ uid: 0, gid: 0, pid: 1 });
+      assert.equal((await mcp("list")).body.error, "peer_is_root");
+      assert.equal(seen.length, 0, "root never reaches the list");
+
+      kernel.set({ uid: 1001, gid: 1001, pid: 7 });
+      assert.equal((await mcp("list")).status, 200);
+      assert.deepEqual(seen.at(-1), { op: "list", uid: 1001, user: "alice", body: null });
+      const added = await mcp("add", { name: "docs", url: "https://docs.example/mcp", trusted: true });
+      assert.equal(added.status, 200);
+      assert.equal(added.body.op, "add");
+      assert.equal(seen.at(-1).body.trusted, true, "the door passes the body; desk_mcp.js is what refuses trusted");
+
+      const bad = await new Promise((resolve, reject) => {
+        const req = request(
+          { socketPath: door.path, agent: false, method: "POST", path: "/session/mcp", headers: { "content-length": 1 } },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+          },
+        );
+        req.on("error", reject);
+        req.end("{");
+      });
+      assert.deepEqual([bad.status, bad.body.error], [400, "bad_body"]);
+      assert.equal((await mcp("remove", { name: "docs", extra: true })).body.error, "bad_body");
+
+      const wrongVerb = await new Promise((resolve, reject) => {
+        const req = request({ socketPath: door.path, agent: false, method: "PUT", path: "/session/mcp" }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(wrongVerb, 405);
+
+      await ask(true);
+      kernel.set({ uid: 1002, gid: 1002, pid: 8 });
+      const other = await mcp("add", { name: "x", url: "https://x.example/mcp" });
+      assert.equal(other.body.error, "session_belongs_to_another_user");
+      assert.equal(refused.at(-1).reason, "session_belongs_to_another_user");
+      assert.equal(seen.filter((s) => s.uid === 1002).length, 0);
+    },
+    {
+      deskMcp: async (call) => {
+        seen.push(call);
+        return { status: 200, body: { ok: true, op: call.op } };
+      },
+    },
+  );
 });

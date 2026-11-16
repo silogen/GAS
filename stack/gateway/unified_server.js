@@ -48,6 +48,7 @@ import {
   buildOutsideCallEvent,
   buildOutsideStopEvent,
   buildOutsideEgressEvent,
+  buildDeskMcpEvent,
   buildFetchEvent,
   buildSessionDoorRefused,
   buildSubagentEvent,
@@ -74,10 +75,11 @@ import {
   subagentGatewayEnv,
   subagentTimeout,
 } from "./subagent.js";
+import { checkDeskServer, createDeskStore, deskRequest, dnsLookupAll, parseOrigins, pinnedFetch } from "./desk_mcp.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
-import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
+import { credentialTicketSock, deskHeadersHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
@@ -178,7 +180,10 @@ function approvedDecisions(decisions) {
  * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
  * user the kernel named for the delegating session, and that session) starts
  * a subagent's gateway as that user, so it acts as the uid its lease names;
- * it is never read from env.
+ * it is never read from env. `outsideConnect` and `outsideConsult` replace
+ * the outside MCP client's connect and DefenseClaw consult, and `deskLookup`
+ * the lookup a desk server's host is
+ * checked with, (host) => [{ address, family }] (gateway/desk_mcp.js).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -189,6 +194,9 @@ export function createUnifiedGateway({
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
+  outsideConnect = null,
+  outsideConsult = undefined,
+  deskLookup = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -371,6 +379,11 @@ export function createUnifiedGateway({
   let lastMintedTurn = -1;
   let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
   let sessionStart = null; // memoized once-only session start promise
+  let lineageSettled = () => {};
+  // Settles once the session's start has tried to bind its work-root.
+  const lineageDone = new Promise((resolve) => {
+    lineageSettled = resolve;
+  });
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
   let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
 
@@ -418,6 +431,7 @@ export function createUnifiedGateway({
         else if (kernelUser) extra.session_door = { session: kernelUser.session };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
+        lineageSettled();
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
         }
@@ -1037,6 +1051,9 @@ export function createUnifiedGateway({
   if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
 
   const doorConfig = sessionDoorFromEnv(env);
+  // The door can ask before this assignment runs only if a request arrives
+  // during construction, which it cannot: listen() is after it.
+  let deskApi = async () => ({ status: 503, body: { error: "desk_mcp_not_ready" } });
   if (doorConfig) {
     door = createSessionDoor({
       ...sessionDoor,
@@ -1044,6 +1061,7 @@ export function createUnifiedGateway({
       identity,
       env,
       log,
+      deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
@@ -1110,6 +1128,24 @@ export function createUnifiedGateway({
       ...(staleGeneration ? { stale_generation: staleGeneration } : {}),
     });
   }
+  const deskLookupAll = deskLookup ?? dnsLookupAll;
+  // A desk server's header values, one request at a time, under the session's
+  // root and the uid the door read (shared/desk_secrets.js). A server
+  // connected as the session starts waits for its root to be bound.
+  async function deskHeaders({ server, url }) {
+    if (!ticketSock) return { ok: false, reason: "no_credential_proxy" };
+    await lineageDone;
+    if (identity.userSource !== "kernel" || !Number.isInteger(identity.uid) || !identity.lineageBound) {
+      return { ok: false, reason: "no_verified_user" };
+    }
+    return deskHeadersHttp(ticketSock, {
+      server,
+      url,
+      lease_id: identity.lineage.campaign_id || identity.lineage.lease_id,
+      uid: identity.uid,
+      session: identity.session,
+    });
+  }
   const outside = createOutsideMcp({
     servers: outsideServers,
     env: sessionEnv,
@@ -1125,7 +1161,36 @@ export function createUnifiedGateway({
     log,
     personToken: personServers.length && ticketSock ? personToken : null,
     signinCommand: (server) => signinCommandFor(server, env),
+    ...(outsideConnect ? { connect: outsideConnect } : {}),
+    ...(outsideConsult !== undefined ? { consult: outsideConsult } : {}),
+    deskTransport: (s) => pinnedFetch({ allowPrivate: s.allowPrivate === true, lookupAll: deskLookupAll }),
+    deskHeaders,
   });
+
+  // A desk user's own HTTPS servers (gateway/desk_mcp.js): the list beside
+  // this gateway's state, one row per uid, names and header names only.
+  const deskStore = createDeskStore({ file: join(stateRoot, "desk-mcp.json") });
+  const operatorNames = new Set(outsideServers.map((s) => s.name));
+  const deskOrigins = parseOrigins(env.GAS_DESK_MCP_ORIGINS);
+  // "Ever tainted in this session": a cleared taint still counts.
+  const deskGate = () => (identity.taint ? "session_tainted" : identity.egressSeen?.lease_id ? "session_had_egress" : null);
+  const deskRecord = (row) =>
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildDeskMcpEvent(identity, { ...row, profile: isProduction(env) ? "production" : "dev" }),
+    });
+  deskApi = (ask) =>
+    deskRequest(ask, {
+      store: deskStore,
+      outside,
+      servers: outsideServers,
+      origins: deskOrigins,
+      lookupAll: deskLookupAll,
+      midSession: () => Boolean(door?.isBound()),
+      gate: deskGate,
+      record: deskRecord,
+    });
 
   // WebFetch (gateway/web_fetch.js): offered when a catalog row names sites.
   const webFetch = createWebFetch({
@@ -1153,14 +1218,39 @@ export function createUnifiedGateway({
   // a start under way and starts none after it.
   let outsideStart = null;
   let outsideClosed = false;
+  // The desk list is read when the session's user is bound, and a server
+  // added after that connects on this gateway (desk_mcp.js). Neither restarts it.
+  async function adoptDeskServers() {
+    if (!door?.isBound()) return;
+    let rows;
+    try {
+      rows = deskStore.list(door.startedBy().uid);
+    } catch (e) {
+      log(`desk MCP: ${e.message || e}`);
+      return;
+    }
+    const uid = door.startedBy().uid;
+    for (const row of rows) {
+      try {
+        const entry = await checkDeskServer(
+          { name: row.name, url: row.url, ...(row.headers?.length ? { headers: row.headers } : {}) },
+          { operatorNames, lookupAll: deskLookupAll, origins: deskOrigins },
+        );
+        await outside.add(entry);
+      } catch (e) {
+        if (e.code === "already_listed") continue;
+        log(`desk MCP ${row?.name ?? "?"}: not offered this session, ${e.message || e}`);
+        deskRecord({ action: "load", uid, user: door.startedBy().user, mid_session: false, decision: "refused", reason: e.code ?? "desk_mcp_failed", server: row?.name ?? null });
+      }
+    }
+  }
   function startOutside() {
-    outsideStart ??=
-      outsideClosed || !outsideServers.length
-        ? Promise.resolve()
-        : outside
-            .start()
-            .then(trustOutside)
-            .catch((e) => log("outside MCP servers:", e.message || e));
+    outsideStart ??= outsideClosed
+      ? Promise.resolve()
+      : adoptDeskServers()
+          .then(() => outside.start())
+          .then(trustOutside)
+          .catch((e) => log("outside MCP servers:", e.message || e));
     return outsideStart;
   }
   if (!door) startOutside();

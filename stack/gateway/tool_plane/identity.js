@@ -97,6 +97,9 @@ export class SessionIdentity {
     // Untrusted content the model has seen this session (the unified gateway's
     // ingress screen). null until a tool result taints the session.
     this.taint = null;
+    // The first lease this session bound that names egress. One object, so a
+    // call's view (forCall) records into the session's.
+    this.egressSeen = { lease_id: null, at: null };
   }
 
   /** This session as one tool call sees it. The lineage is the call's own, so
@@ -146,6 +149,10 @@ export class SessionIdentity {
     }
     if (lease.egress !== undefined) {
       this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
+    }
+    if (this.lineage.egress?.length && this.egressSeen && !this.egressSeen.lease_id) {
+      this.egressSeen.lease_id = lease.lease_id;
+      this.egressSeen.at = Date.now() / 1000;
     }
     // Never carried over from the previously bound lease: a lease without the
     // field has no capabilities, and why another lease was narrowed is not this one's.

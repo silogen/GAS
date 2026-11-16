@@ -675,6 +675,44 @@ MCP to a pipe of its own.
 }
 ```
 
+### 3.9.0 `axis.desk_mcp` (unified gateway, `GATEWAY_SESSION_DOOR`)
+
+One row per add, remove or refusal of a desk user's own HTTPS MCP server at
+the session door (`gateway/desk_mcp.js`), and one per server on that user's
+list that was not loaded when the session started. A refusal by the door
+itself (root, another account) is an `axis.session_door` row instead.
+`desk` carries:
+
+- `action` (`add` \| `remove` \| `load`), `uid` and `user` (the kernel's),
+  `mid_session` (the session had started), `profile` (`production` \| `dev`);
+- `decision`: `added` (offered now), `saved` (offered when the session
+  starts), `saved_not_offered` (saved, but it could not be connected; `reason`
+  says why, such as `secret_missing`), `removed`, or `refused`;
+- `reason` for a refusal: `session_tainted` (ever tainted in this session, a
+  cleared taint included), `session_had_egress` (a lease of this session named
+  egress), `no_allowlist`, `origin_not_allowed`, `defenseclaw_refused`,
+  `defenseclaw_no_answer`, `this_machine`, `private_not_allowed`,
+  `unresolved`, `bad_url`, `bad_name`, `bad_headers`, `header_values_here`,
+  `cannot_be_trusted`, `operator_only`, `operator_server`, `already_listed`,
+  `too_many`, `not_listed`, ...; a refusal from the gate just before its tools
+  were offered has the gate's reason;
+- `server`, `origin`, `header_names` (never a value), `entry_digest` (its
+  name, URL and header names), `entry_verdict` (`clean` \| `no_answer`, what
+  DefenseClaw said of the entry), and, once connected, `offered` and
+  `refused_tools` (`tool`, `reason`; `rules_no_answer` is a tool refused
+  because DefenseClaw gave no answer for a mid-session add).
+
+The server's tools have their own `axis.outside_tools` row, with `desk: true`.
+
+```json
+{
+  "event": "axis.desk_mcp",
+  "desk": { "action": "add", "uid": 1001, "user": "alice", "mid_session": true, "profile": "production",
+            "decision": "refused", "reason": "session_tainted", "server": "docs", "origin": "https://docs.amd.com",
+            "header_names": ["Authorization"], "entry_digest": "sha256:9a1e…" }
+}
+```
+
 ### 3.9.1 `axis.fetch.intent`, `axis.fetch` (unified gateway, a catalog `web` row)
 
 WebFetch (`gateway/web_fetch.js`). `axis.fetch.intent` is written once
