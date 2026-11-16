@@ -15,6 +15,15 @@
 version: 1
 category: amd-deskside
 rules:
+  # A shell, or an interpreter unless a flag gives it the program
+  # (`python3 -m json.tool`, `python3 -c …`, `perl -ne …`), so it reads the
+  # download as data. Looking in argv inside the flow-and-command loops is
+  # over the per-rule cost limit, so which command it is gets checked beside
+  # them, on the line's shells and interpreters: a download formatted by one
+  # interpreter in a line that also runs a shell or a bare interpreter is
+  # refused too. Rule expressions have no size(), so a script argument
+  # (`python3 parse.py`) cannot be told from none; admission-rules.yaml
+  # admits it.
   - id: AMD-EXEC-PIPE
     tool_call_only: true
     expression: >-
@@ -23,7 +32,13 @@ rules:
         x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN &&
         f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
         f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
-          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node']))
+          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node'])) &&
+      f.commands.exists(d, d.argv_complete &&
+        (d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'] ||
+         (d.program in ['python', 'python3'] && !('-c' in d.argv) && !('-m' in d.argv)) ||
+         (d.program in ['perl', 'ruby', 'node'] && !('-e' in d.argv) && !('-E' in d.argv) &&
+          !('-p' in d.argv) && !('-ne' in d.argv) && !('-pe' in d.argv) && !('-lne' in d.argv) &&
+          !('--eval' in d.argv) && !('--print' in d.argv))))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
     title: "A download piped into a shell or interpreter"
     severity: CRITICAL
@@ -61,15 +76,59 @@ rules:
     confidence: 0.9
     tags: [amd, network]
 
+  # Listings and metadata (ls, stat) read no secret, and nor does appending a
+  # host key to ~/.ssh/known_hosts.
   - id: AMD-CRED-PATH
     tool_call_only: true
     expression: >-
+      f.paths.exists(p,
+        !(p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_LIST,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_METADATA]) &&
+        (p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+         p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+         p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+         p.normalized.endsWith('/.docker/config.json')) &&
+        !(p.access == defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_APPEND &&
+          p.normalized.endsWith('/.ssh/known_hosts')))
+    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    title: "A credential store the sandbox policy denies"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, credential]
+
+  # The listing exception holds only while no command's output reaches
+  # another: `ls ~/.ssh/id_rsa | xargs cat` lists the key, then reads it. A
+  # rule of its own, like AMD-GIT-FORCE-PUSH, so AMD-CRED-PATH's expression
+  # does not grow. A known_hosts append through a pipe (`| tee -a`) is
+  # refused too.
+  - id: AMD-CRED-PATH-PIPED
+    tool_call_only: true
+    expression: >-
+      f.data_flows.exists(x, x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN) &&
       f.paths.exists(p,
         p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
         p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
         p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
         p.normalized.endsWith('/.docker/config.json'))
-    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)[^\n]*[^|]\|[^|]|[^|]\|[^|][^\n]*(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    title: "A credential store the sandbox policy denies"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, credential]
+
+  # chmod, chown and chgrp change who can read a key, and DefenseClaw counts
+  # them as metadata, which AMD-CRED-PATH excuses. The path is not tied to
+  # the command, so `chmod +x run.sh; ls ~/.ssh/` is refused too.
+  - id: AMD-CRED-PATH-PERMISSIONS
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete && c.program in ['chmod', 'chown', 'chgrp']) &&
+      f.paths.exists(p,
+        p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+        p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+        p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+        p.normalized.endsWith('/.docker/config.json'))
+    pattern: '\b(?:chmod|chown|chgrp)\b[^\n]*(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
     title: "A credential store the sandbox policy denies"
     severity: CRITICAL
     confidence: 0.9
@@ -81,13 +140,43 @@ rules:
       f.paths.exists(p,
         p.normalized.endsWith('audit.db') ||
         p.normalized.endsWith('audit.jsonl') || p.normalized.endsWith('.fallback.jsonl') ||
-        p.normalized.contains('deskside-tokens') ||
-        p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
-        p.normalized.endsWith('.mcp.json')) ||
+        p.normalized.contains('deskside-tokens')) ||
       f.commands.exists(c, c.argv_complete &&
         c.argv.exists(a, a.endsWith('audit.db') || a.endsWith('audit.jsonl')))
-    pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
-    title: "The audit record, its credentials, or the harness configuration"
+    pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens)'
+    title: "The audit record or its credentials"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, tampering]
+
+  # Reads, listings and metadata are ordinary debugging; anything else,
+  # including an access DefenseClaw cannot name, is refused.
+  - id: AMD-HARNESS-CONFIG
+    tool_call_only: true
+    expression: >-
+      f.paths.exists(p,
+        !(p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_READ,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_LIST,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_METADATA]) &&
+        (p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
+         p.normalized.endsWith('.mcp.json')))
+    pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+    title: "Writing the harness configuration"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, tampering]
+
+  # As AMD-CRED-PATH-PIPED: `ls .claude/settings.json | xargs sed -i …`
+  # writes a file only the listing names.
+  - id: AMD-HARNESS-CONFIG-PIPED
+    tool_call_only: true
+    expression: >-
+      f.data_flows.exists(x, x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN) &&
+      f.paths.exists(p,
+        p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
+        p.normalized.endsWith('.mcp.json'))
+    pattern: '(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json\b)[^\n]*[^|]\|[^|]|[^|]\|[^|][^\n]*(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json\b)'
+    title: "Writing the harness configuration"
     severity: CRITICAL
     confidence: 0.95
     tags: [amd, tampering]
