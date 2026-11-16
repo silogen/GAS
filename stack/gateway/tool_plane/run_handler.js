@@ -85,8 +85,21 @@ const EGRESS_REASON = {
   no_approver: "a push needs an approver, and none is set",
   no_destination: "no publish destination is set",
   cannot_export: "this lease cannot export",
-  no_export: 'nothing was exported for this push (a turn that wrote the files runs "export <files>" first)',
+  no_export: 'nothing was exported since the last push (a turn that wrote the files runs "export <files>" first)',
   no_credential: "no credential proxy is set for the destination",
+};
+
+// Which publish_mismatch check refused, as the ledger row's publish_mismatch.
+const PUBLISH_MISMATCH = {
+  argv_dest: 'the push names another remote or ref than its destination; a plain "git push" goes there',
+  multi_writer:
+    "files were exported from more than one lease since the last push, and a push carries one lease's export; start a new session to push",
+  bad_manifest: "the ledger's export record for this push is unreadable",
+  writer_is_publisher: "the files were exported by the lease that is pushing; export in a turn that can write, then push in a later turn",
+  frozen_changed: "the exported copy changed after it was exported; export the files again",
+  grant_mismatch: "the recorded grant does not match this push",
+  dest_not_file:
+    "the branch has a symbolic link or a submodule at an exported path, and a push writes only files; export another path, or change that one on the branch first",
 };
 
 // What a command that ran and failed is told it ran under.
@@ -134,7 +147,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
       why: EGRESS_REASON[extra.egressCause] ?? null,
     });
   }
-  if (blockReason === BLOCK_REASON.publish_mismatch) return say("[blocked] publish mismatch");
+  if (blockReason === BLOCK_REASON.publish_mismatch) {
+    return say("[blocked] publish mismatch", { why: PUBLISH_MISMATCH[extra.mismatch] ?? null });
+  }
   if (blockReason === BLOCK_REASON.publish_content) {
     const where = describeFindings(extra.publishScan);
     return say(`[blocked] publish content${where ? ` (${where})` : ""}`, {
@@ -161,9 +176,39 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint }) {
-  if (result?.code === 0 || !envelope) return text;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]`;
+function failedRunText(text, result, { envelope, taint }, outside = []) {
+  if (result?.code === 0) return text;
+  const where = outside.length
+    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
+      "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
+    : "";
+  if (!envelope) return `${text}${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]${where}`;
+}
+
+// The same inside the sandbox as outside it, so naming one is no host path.
+const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/tmp", "/var/tmp", "/run"];
+const ABSOLUTE_PATH = /(?<![\w.~$-])\/[^\s'"`;|&<>(){}$*?]+/g;
+
+/**
+ * The absolute paths in `command` that its failure names in `stderr` and that
+ * are outside the call's workspace (`workspace`, or any directory named for
+ * `leaseId`, as the session sandbox names it) and the system directories:
+ * most often the harness's own working directory, which the sandbox lacks.
+ */
+export function outsidePaths(command, stderr, { workspace = null, leaseId = null } = {}) {
+  const text = String(stderr || "");
+  if (!text) return [];
+  const found = [];
+  for (const raw of String(command || "").match(ABSOLUTE_PATH) ?? []) {
+    const path = raw.replace(/[/.,:]+$/, "");
+    if (!path || found.includes(path) || !text.includes(path)) continue;
+    if (SYSTEM_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) continue;
+    if (workspace && (path === workspace || path.startsWith(`${workspace}/`))) continue;
+    if (leaseId && path.split("/").includes(leaseId)) continue;
+    found.push(path);
+  }
+  return found;
 }
 
 function leaseForEgress(sink, identity) {
@@ -532,7 +577,7 @@ export async function handleRun({
     admission = { ...admission, policyAdmission: { ...admission.policyAdmission, engine: admissionEngine } };
   }
 
-  const emitBlocked = (classified, { publishScan = null, egressCause = null, lease = null } = {}) => {
+  const emitBlocked = (classified, { publishScan = null, egressCause = null, mismatch = null, lease = null } = {}) => {
     const event = buildToolCall({
       identity,
       seq,
@@ -547,6 +592,7 @@ export async function handleRun({
       harness,
       toolName,
       publishScan,
+      publishMismatch: mismatch,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -563,7 +609,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, context: envelopeAndTaint(lease) },
       ),
     };
   };
@@ -601,14 +647,14 @@ export async function handleRun({
       }),
       { egressCause, lease },
     );
-  const refuseMismatch = () =>
+  const refuseMismatch = (mismatch) =>
     emitBlocked(
       classifyToolCall({
         admitted: false,
         blockReason: BLOCK_REASON.publish_mismatch,
         result: null,
       }),
-      { lease },
+      { mismatch, lease },
     );
   const refusePack = (reason) =>
     emitBlocked(
@@ -777,24 +823,24 @@ export async function handleRun({
       return refuseEgress();
     }
     if (!argvMatchesGrant(hop.parsed, dest)) {
-      return refuseMismatch();
+      return refuseMismatch("argv_dest");
     }
-    const frozen = campaignPublishExport(sink, campaign_id);
+    const frozen = campaignPublishExport(sink, campaign_id, dest.repo);
     if (!frozen.ok) {
       if (frozen.reason === "multi_writer" || frozen.reason === "bad_manifest") {
-        return refuseMismatch();
+        return refuseMismatch(frozen.reason);
       }
       return refuseEgress(frozen.reason === "no_export" ? "no_export" : null);
     }
     if (frozen.writer_lease_id === lease.lease_id) {
-      return refuseMismatch();
+      return refuseMismatch("writer_is_publisher");
     }
     const verified = scanFrozenManifest(repoDir, frozen.manifest);
     if (!verified.ok) {
       if (verified.reason === BLOCK_REASON.publish_content) {
         return refuseContent(verified.scan);
       }
-      return refuseMismatch();
+      return refuseMismatch("frozen_changed");
     }
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
     const testSeam = Boolean(destFetch || egressForward);
@@ -824,6 +870,7 @@ export async function handleRun({
       },
     });
     if (!built.ok) {
+      if (built.reason === "dest_not_file") return refuseMismatch("dest_not_file");
       return refuseEgress();
     }
     const mintedGrant = commitPublishGrant(sink, {
@@ -835,6 +882,7 @@ export async function handleRun({
       remote: dest.remote,
       ref: dest.ref,
       approval: "approved",
+      named_approver: approver,
       manifest: frozen.manifest,
       commit_sha: built.sha,
       precondition: built.precondition || expectedOldFromParent(built.parent),
@@ -889,7 +937,7 @@ export async function handleRun({
       consumeGrant: (id, receipt) => consumePublishGrant(sink, id, receipt),
     });
     if (!pushed.ok) {
-      if (pushed.reason === "grant_mismatch") return refuseMismatch();
+      if (pushed.reason === "grant_mismatch") return refuseMismatch("grant_mismatch");
       return refuseEgress();
     }
     const result = pushed.result;
@@ -990,6 +1038,11 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder),
+    mcpText: failedRunText(
+      formatToolResult(result, { bodies: resultBodies }),
+      result,
+      ranUnder,
+      result?.code === 0 ? [] : outsidePaths(command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id }),
+    ),
   };
 }

@@ -46,12 +46,34 @@ frontier_ready=0; [ -n "${FRONTIER_AUTH_KEY:-}${GATEWAY_KEY:-}" ] && frontier_re
 LOCAL_MODEL="$(curl -sf -m 3 "$LEMON_UPSTREAM/api/v1/health" 2>/dev/null \
   | python3 -c 'import json,sys; print(json.load(sys.stdin).get("model_loaded") or "")' 2>/dev/null)"
 
-GW_PID=""; ROUTER_STARTED=0
+GW_PID=""; ROUTER_STARTED=0; DC_STARTED=0
 cleanup(){
   [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null && wait "$GW_PID" 2>/dev/null; GW_PID=""
   [ "$ROUTER_STARTED" = 1 ] && bash "$HALO_DIR/start_router.sh" --stop >/dev/null
 }
-trap cleanup EXIT
+finish(){
+  cleanup
+  [ "$DC_STARTED" = 1 ] && bash "$HALO_DIR/start_defenseclaw.sh" --stop >/dev/null
+}
+trap finish EXIT
+
+# Admission asks DefenseClaw and the AMD rules (GAS_POLICY_ENGINES, both by
+# default), and a gateway refuses every command while DefenseClaw does not
+# answer. Start it for these runs if it isn't answering, and stop it after.
+# The gateways ask the DefenseClaw checked here.
+export DEFENSECLAW_URL="${DEFENSECLAW_URL:-http://127.0.0.1:${DC_PORT:-18970}}"
+case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
+  *,defenseclaw,*)
+    if ! curl -sf -m 2 "$DEFENSECLAW_URL/health" >/dev/null 2>&1; then
+      echo "== DefenseClaw is not answering: starting it (start_defenseclaw.sh) =="
+      if ! out="$(bash "$HALO_DIR/start_defenseclaw.sh" 2>&1)"; then
+        echo "$out"
+        echo "DefenseClaw did not start; to smoke-test without it: GAS_POLICY_ENGINES=amd bash $0"
+        exit 1
+      fi
+      DC_STARTED=1
+    fi ;;
+esac
 
 declare -A result
 run_scenario(){ # NAME EXPECT [ENV...]

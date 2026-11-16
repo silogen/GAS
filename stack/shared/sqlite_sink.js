@@ -64,7 +64,7 @@ import {
 } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 import { slotOnLease } from "./catalog.js";
-import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
+import { APPLY_STATUS, canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -660,7 +660,12 @@ export class SqliteSink {
     const manifest = Array.isArray(grant?.manifest) ? grant.manifest : null;
     const approval_latency_ms = Math.max(0, Math.round(Number(grant?.approval_latency_ms) || 0));
     const created_at = Date.now() / 1000;
-    const named_approver = requiresNamedHuman(desc) ? String(grant?.named_approver || "").trim() : null;
+    const approverGiven = String(grant?.named_approver || "").trim();
+    const named_approver = requiresNamedHuman(desc)
+      ? approverGiven
+      : desc?.effect_type === EFFECT_TYPE.gitPush && approverGiven.length <= 200 && !destLooksLikeSecret(approverGiven)
+        ? approverGiven || null
+        : null;
     const grant_id = grantIdFor({
       writer_lease_id,
       publish_lease_id,
@@ -933,21 +938,66 @@ export class SqliteSink {
     }
   }
 
-  /** Frozen copies for one campaign. Multiple writers → refuse (no sibling union). */
-  campaignPublishExport(campaign_id) {
+  /** Export rows of this campaign a push that landed already carried: the
+   *  push was minted after the export and its manifest holds every one of the
+   *  export's (path, hash). With a repo, only pushes that landed on that repo
+   *  count. Refs are not told apart: the gateway may take its ref from the
+   *  environment, which the broker does not see. */
+  #publishedExports(campaign_id, rows, repo) {
+    const landed = this.#db
+      .prepare(
+        `SELECT manifest, created_at, apply_receipt, repo FROM publish_grants
+           WHERE campaign_id = ? AND effect_type = ? AND apply_receipt IS NOT NULL`,
+      )
+      .all(String(campaign_id), EFFECT_TYPE.gitPush)
+      .filter((g) => !repo || g.repo === repo)
+      .filter((g) => parseApplyReceipt(g.apply_receipt)?.status === APPLY_STATUS.applied)
+      .map((g) => {
+        let items = [];
+        try {
+          items = JSON.parse(g.manifest);
+        } catch {
+          /* unreadable manifest carries nothing */
+        }
+        const keys = new Set((Array.isArray(items) ? items : []).map((m) => `${m?.path}\0${m?.hash}`));
+        return { at: Number(g.created_at) || 0, keys };
+      });
+    const published = new Set();
+    for (const row of rows) {
+      let items;
+      try {
+        items = JSON.parse(row.paths);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(items) || !items.length) continue;
+      const t = Number(row.created_at) || 0;
+      const carried = landed.some(
+        (g) => g.at >= t && items.every((m) => m?.hash && g.keys.has(`${m.path}\0${m.hash}`)),
+      );
+      if (carried) published.add(row.id);
+    }
+    return published;
+  }
+
+  /** Frozen copies for one campaign that no push landed on repo has carried
+   *  yet. Multiple writers → refuse (no sibling union). */
+  campaignPublishExport(campaign_id, repo = "") {
     if (!this.#db || !campaign_id) {
       return { ok: false, reason: "no_campaign", writer_lease_id: null, manifest: [] };
     }
     try {
-      const rows = this.#db.prepare(
-        "SELECT lease_id, paths, created_at FROM publish_exports WHERE campaign_id = ? ORDER BY id",
+      const all = this.#db.prepare(
+        "SELECT id, lease_id, paths, created_at FROM publish_exports WHERE campaign_id = ? ORDER BY id",
       ).all(String(campaign_id));
+      const published = this.#publishedExports(campaign_id, all, String(repo || ""));
+      const rows = all.filter((r) => !published.has(r.id));
       if (!rows.length) {
         return { ok: false, reason: "no_export", writer_lease_id: null, manifest: [] };
       }
       const writers = [...new Set(rows.map((r) => r.lease_id))];
       if (writers.length !== 1) {
-        return { ok: false, reason: "multi_writer", writer_lease_id: null, manifest: [] };
+        return { ok: false, reason: "multi_writer", writer_lease_id: null, writer_lease_ids: writers, manifest: [] };
       }
       const byPath = new Map();
       let frozen_at = 0;

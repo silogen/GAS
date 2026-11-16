@@ -251,9 +251,9 @@ export class BrokerRemote {
     return this.#write("freezePublishExport", { command_id, paths })?.result ?? { ok: false, reason: "store_unavailable" };
   }
 
-  campaignPublishExport(campaign_id) {
+  campaignPublishExport(campaign_id, repo = "") {
     return (
-      this.ledger.call("campaignPublishExport", { campaign_id })?.result ?? {
+      this.ledger.call("campaignPublishExport", { campaign_id, repo })?.result ?? {
         ok: false,
         reason: "store_unavailable",
         writer_lease_id: null,
@@ -335,8 +335,8 @@ export class RemoteLedger {
     return command_id ? this.call("grant.get", { command_id })?.result ?? null : null;
   }
 
-  campaignPublishExport(campaign_id) {
-    return this.brokerRemote.campaignPublishExport(campaign_id);
+  campaignPublishExport(campaign_id, repo = "") {
+    return this.brokerRemote.campaignPublishExport(campaign_id, repo);
   }
 
   latestTurnEnvelope(session, turn) {

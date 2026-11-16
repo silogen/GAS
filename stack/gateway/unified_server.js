@@ -104,7 +104,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessLaunchFromEnv as vmHarnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -128,7 +128,8 @@ import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import {
   SOURCE_CLASS,
-  WITHHOLD_CLASSES,
+  consultMatched,
+  consultTimedOut,
   contentConsult,
   exceedsTaintCap,
   ingressConfig,
@@ -136,6 +137,7 @@ import {
   narrowForTaint,
   taintReasons,
   withheldNotice,
+  withholds,
 } from "../shared/ingress.js";
 import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
@@ -1066,7 +1068,10 @@ export function createUnifiedGateway({
     t.generation = (t.generation ?? 0) + 1;
     const retainted = t.cleared;
     t.cleared = null;
-    if (!t.began || retainted) t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000 };
+    const why = ingress.taint.includes("consult_unreachable") ? (ingress.consult?.reason ?? null) : null;
+    if (!t.began || retainted) {
+      t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000, ...(why ? { consult_reason: why } : {}) };
+    }
     for (const reason of ingress.taint) t.reasons.add(reason);
     if (ingress.tool) t.tools.add(ingress.tool);
     for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
@@ -1076,6 +1081,7 @@ export function createUnifiedGateway({
       e = { tool: ingress.tool ?? null, source_class: ingress.source_class ?? null, digest: ingress.digest, reasons: new Set(), classifier: null };
       t.evidence.push(e);
     }
+    if (why) e.consult_reason = why;
     for (const reason of ingress.taint) e.reasons.add(reason);
     if (ingress.classifier?.verdict) e.classifier = ingress.classifier.verdict;
     const narrowed = narrowTurnForTaint(turn);
@@ -1164,11 +1170,17 @@ export function createUnifiedGateway({
     const text = String(out.mcpText ?? "");
     const consult = contentConsult(consultSummary(consultFromVerdict(report.verdict, consultCfg)));
     const chains = chainRuleIds(report.verdict.engine?.ruleIds);
-    const withheld = out.ran === true && WITHHOLD_CLASSES.has(consult.class);
+    const withheld = out.ran === true && withholds(consult);
     const taint =
       out.ran === true
         ? [
-            ...taintReasons({ source_class: SOURCE_CLASS.workspace, consultClass: consult.class, truncated: report.truncated }),
+            ...taintReasons({
+              source_class: SOURCE_CLASS.workspace,
+              consultClass: consult.class,
+              truncated: report.truncated,
+              timedOut: consultTimedOut(consult),
+              matched: consultMatched(consult),
+            }),
             ...(chains.length ? ["defenseclaw_chain"] : []),
           ]
         : [];
@@ -1959,8 +1971,11 @@ export function createUnifiedGateway({
     mcp.tool(
       "run",
       "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +
+        "Each call runs in this work's workspace, its current directory, which is not the harness's own " +
+        "working directory and moves with each turn: give paths relative to the current directory. " +
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
-        "`git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
+        "`git push` of this work, which changes only those paths on the branch, and runs in a turn " +
+        "that can write, not in the turn that pushes. " +
         `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
@@ -2381,19 +2396,9 @@ if (invokedAsMain()) {
   }
   applyProductHarnessDefaults(process.env);
   if (harnessInVmEnabled(process.env)) {
-    const hostHarness = "HARNESS_IN_VM=0 keeps the harness on the host";
-    if (!envFlagOn(process.env.GATEWAY_CHANNEL)) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1 (${hostHarness})`);
-      process.exit(2);
-    }
-    if (!String(process.env.SANDBOX_SOCKET || "").trim()) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper (${hostHarness})`);
-      process.exit(2);
-    }
-    try {
-      vmHarnessLaunchFromEnv(process.env);
-    } catch (e) {
-      console.error(`[gateway] FAIL: ${e.message} (${hostHarness})`);
+    const reasons = harnessStartReasons(process.env);
+    if (reasons.length) {
+      console.error(`[gateway] FAIL: ${reasons.join("; ")} (HARNESS_IN_VM=0 keeps the harness on the host)`);
       process.exit(2);
     }
     process.env.SANDBOX_PREWARM = "1";

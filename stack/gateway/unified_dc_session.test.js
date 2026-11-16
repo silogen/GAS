@@ -197,6 +197,24 @@ test("flag on: a finding on a run's result withholds it from the model and taint
   });
 });
 
+test("flag on: a run's report DefenseClaw does not answer in time withholds the result as not checked, and does not taint", async () => {
+  await withGateway({ session: "on", env: { DEFENSECLAW_CONSULT_FAIL: "closed" } }, async ({ gw, dc, env }) => {
+    dc.hang("PostToolUse");
+    const out = await gw.runTool("cat notes.md");
+    assert.equal(out.ran, true);
+    assert.match(out.mcpText, /^\[withheld by GAS \(sha256:[0-9a-f]{64}\): this tool result could not be checked in time/);
+    assert.equal(out.mcpText.includes("RAN"), false, "the unchecked output does not reach the model");
+    assert.ok(!gw.identity.taint, "no verdict is not a finding");
+    const [row] = ledger(env, "llm.ingress");
+    assert.deepEqual(
+      [row.ingress.screen, row.ingress.withheld, row.ingress.taint, row.ingress.consult.class],
+      ["post_run", true, [], "unreachable"],
+    );
+    assert.match(row.ingress.consult.reason, /did not answer within 500 ms/);
+    assert.deepEqual(ledger(env, "axis.taint"), []);
+  });
+});
+
 test("flag on: a failed run, a run GAS refused and a run DefenseClaw refused are each reported as they ended", async () => {
   const exec = execWith({ "make test": { code: 2, stdout: "", stderr: "FAILED" } });
   await withGateway({ session: "on", exec }, async ({ gw, dc }) => {

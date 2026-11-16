@@ -160,7 +160,7 @@ function gating(script, env = {}) {
   });
 }
 
-test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only run", { skip: !haveBash && "no bash" }, () => {
+test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only the gateway's tools", { skip: !haveBash && "no bash" }, () => {
   const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split("\n"), [SERVED, "--bare"]);

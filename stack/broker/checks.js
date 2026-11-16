@@ -268,7 +268,8 @@ export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { n
     if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
     const campaign = run.row.campaign_id || run.row.lease_id;
     if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
-    const frozen = sink.campaignPublishExport(campaign);
+    const repo = String(run.row.egress.find((item) => item?.audience === "github")?.repo || "").trim();
+    const frozen = sink.campaignPublishExport(campaign, repo);
     if (!frozen?.ok) return refuse(frozen?.reason || "no_export");
     if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
     const writer = liveLease(sink, frozen.writer_lease_id);

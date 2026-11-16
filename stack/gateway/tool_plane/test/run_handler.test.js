@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
-import { handleRun } from "../run_handler.js";
+import { handleRun, outsidePaths } from "../run_handler.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -826,7 +826,7 @@ test("handleRun: dest fetch auth failure does not mint a grant or push", async (
   }
 });
 
-test("handleRun: existing dest tip is parent; freeze tree is not dest contents", async () => {
+test("handleRun: existing dest tip is parent; the push keeps the paths it did not export", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-ff-"));
   const stateRoot = join(dir, "state");
   const repo = join(dir, "publish-repo");
@@ -871,7 +871,106 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
       encoding: "utf8",
     });
     assert.match(tree, /MARKER/);
-    assert.equal(tree.includes("old.txt"), false);
+    assert.match(tree, /old\.txt/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function mintWriter(sink, lease_id) {
+  sink.applyLeaseCommand({
+    command_id: `mint:${lease_id}`,
+    op: LEASE_OP.mint,
+    lease_id,
+    parent_lease_id: "L-ROOT",
+    envelope: ENVELOPE.ExecuteLocal,
+    egress: [],
+  });
+}
+
+async function exportFrom(dir, sink, stateRoot, lease_id, name, seq = 0) {
+  await mkdir(join(stateRoot, lease_id), { recursive: true });
+  await writeFile(join(stateRoot, lease_id, name), `${name} from ${lease_id}\n`);
+  return handleRun({
+    command: `export ./${name}`,
+    identity: childIdentity(`sess-${lease_id}`, lease_id, "L-ROOT"),
+    seq,
+    sink,
+    fallback: new JsonlFallbackSink({ filePath: join(dir, `fb-${lease_id}.jsonl`) }),
+    env: publishEnv(dir),
+    stateRoot,
+    syncLease: okSync,
+    exec: noExec,
+  });
+}
+
+function pushFromPub(dir, sink, stateRoot, seq, destFetch) {
+  return handleRun({
+    command: "git push origin main",
+    identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+    seq,
+    sink,
+    fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-pub.jsonl") }),
+    env: publishEnv(dir),
+    stateRoot,
+    approver: "alice@amd.com",
+    exec: noExec,
+    destFetch,
+    egressForward: async () => ({ code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" }),
+  });
+}
+
+test("handleRun: a second turn's export pushes in the same session, on top of the first push", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-second-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    mintWriter(sink, "L-TEST2");
+    assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST", "first.txt")).ran, true);
+    const destTip = plantDestTip(repo);
+    const first = await pushFromPub(dir, sink, stateRoot, 0, destFetchPlanted(repo, destTip));
+    assert.equal(first.ran, true, first.mcpText);
+    const firstGrant = sink.publishGrant(first.receipt.command_id);
+    assert.equal(firstGrant.named_approver, "alice@amd.com");
+
+    assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST2", "second.txt")).ran, true);
+    const second = await pushFromPub(dir, sink, stateRoot, 1, destFetchPlanted(repo, firstGrant.commit_sha));
+    assert.equal(second.ran, true, second.mcpText);
+    const grant = sink.publishGrant(second.receipt.command_id);
+    assert.equal(grant.writer_lease_id, "L-TEST2");
+    assert.deepEqual(grant.manifest.map((m) => m.path), ["second.txt"]);
+    assert.equal(grant.precondition, firstGrant.commit_sha);
+    assert.equal(grant.named_approver, "alice@amd.com");
+    const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" });
+    assert.deepEqual(tree.trim().split("\n").sort(), ["first.txt", "old.txt", "second.txt"]);
+
+    const again = await pushFromPub(dir, sink, stateRoot, 2, destFetchPlanted(repo, grant.commit_sha));
+    assert.equal(again.ran, false);
+    assert.match(again.mcpText, /nothing was exported since the last push/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: exports from two leases before a push refuse and say so", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-two-writers-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    mintWriter(sink, "L-TEST2");
+    assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST", "first.txt")).ran, true);
+    assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST2", "second.txt")).ran, true);
+    const out = await pushFromPub(dir, sink, stateRoot, 0, destFetchMissing());
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
+    assert.equal(out.event.publish_mismatch, "multi_writer");
+    assert.match(out.mcpText, /^\[blocked\] publish mismatch under WriteCapable: files were exported from more than one lease/);
+    assert.match(out.mcpText, /start a new session to push/);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1033,7 +1132,8 @@ test("handleRun: argv dest mismatch refuses and does not mint a grant", async ()
     assert.equal(out.ran, false);
     assert.equal(forwarded, 0);
     assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
-    assert.match(out.mcpText, /publish mismatch/);
+    assert.equal(out.event.publish_mismatch, "argv_dest");
+    assert.match(out.mcpText, /publish mismatch under WriteCapable: the push names another remote or ref/);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1099,6 +1199,7 @@ test("handleRun: tampered frozen copy is publish_mismatch", async () => {
     assert.equal(out.ran, false);
     assert.equal(forwarded, 0);
     assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
+    assert.equal(out.event.publish_mismatch, "frozen_changed");
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1430,7 +1531,7 @@ test("refusals: a push with nothing exported, or with no credential proxy, says 
       });
     assert.equal(
       (await push(0)).mcpText,
-      '[blocked] egress refused under WriteCapable: nothing was exported for this push (a turn that wrote the files runs "export <files>" first); command was not run',
+      '[blocked] egress refused under WriteCapable: nothing was exported since the last push (a turn that wrote the files runs "export <files>" first); command was not run',
     );
     assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
     assert.equal(
@@ -1490,6 +1591,51 @@ test("refusals: a revoked presented lease is named by its own envelope, whatever
       "AXIS_ENVELOPE asserts ReadOnly",
     );
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("outsidePaths: an absolute path the failure names, outside the workspace and the system directories", () => {
+  const ws = { workspace: "/srv/gas/state/lease-7", leaseId: "lease-7" };
+  const missing = "ls: cannot access '/home/dev1/work/testbed/src': No such file or directory";
+  assert.deepEqual(outsidePaths("ls /home/dev1/work/testbed/src/", missing, ws), ["/home/dev1/work/testbed/src"]);
+  assert.deepEqual(outsidePaths("cd /home/dev1/work/testbed && make", "bash: cd: /home/dev1/work/testbed: No such file or directory", ws), [
+    "/home/dev1/work/testbed",
+  ]);
+  assert.deepEqual(outsidePaths("ls /home/dev1/work/testbed/src", "", ws), [], "nothing on stderr names it");
+  assert.deepEqual(outsidePaths("cat /etc/shadow", "cat: /etc/shadow: Permission denied", ws), [], "a system directory");
+  assert.deepEqual(outsidePaths("cat /srv/gas/state/lease-7/a.txt", "cat: /srv/gas/state/lease-7/a.txt: No such file", ws), []);
+  assert.deepEqual(outsidePaths("cat /work/session/lease-7/a.txt", "cat: /work/session/lease-7/a.txt: No such file", ws), [], "the lease's own directory in the sandbox");
+  assert.deepEqual(outsidePaths("cat /work/session/lease-6/a.txt", "cat: /work/session/lease-6/a.txt: No such file", ws), ["/work/session/lease-6/a.txt"], "an earlier turn's");
+  assert.deepEqual(outsidePaths("grep -r x ./src", "grep: ./src: No such file", ws), [], "relative");
+});
+
+test("a failed command that names a path outside the workspace says it is not in the sandbox; a successful one does not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "outside-path-"));
+  try {
+    const run = (code) => {
+      const id = identity("sess-outside-path");
+      id.lineage.envelope = ENVELOPE.ExecuteLocal;
+      const stderr = code ? "ls: cannot access '/home/dev1/work/testbed/src': No such file or directory" : "";
+      return handleRun({
+        command: "ls /home/dev1/work/testbed/src",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code, stdout: "", stderr, stdoutRaw: "", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    assert.doesNotMatch((await run(0)).mcpText, /not in this sandbox/);
+    const lines = (await run(2)).mcpText.split("\n");
+    assert.equal(lines.at(-2), "[envelope ExecuteLocal: no network]");
+    assert.equal(
+      lines.at(-1),
+      "[/home/dev1/work/testbed/src is not in this sandbox: each call runs in this work's workspace, its current directory, " +
+        "and not in the harness's own working directory: give paths relative to the current directory]",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
