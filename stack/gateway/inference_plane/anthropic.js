@@ -120,6 +120,22 @@ export function historyOf(body) {
   };
 }
 
+/** A digest of the conversation a request carries: its system prompt and its
+ *  whole message list (Messages: `system` and `messages`; Chat: `messages`;
+ *  Responses: `instructions` and `input`, with the history the provider keeps,
+ *  `previous_response_id` and `conversation`), not how it asks (model, stream,
+ *  max_tokens, metadata, prompt_cache_key). null with no messages or input. */
+export function conversationDigest(body) {
+  const msgs = body?.messages;
+  const input = body?.input;
+  const hasMessages = Array.isArray(msgs) && msgs.length > 0;
+  const hasInput = (typeof input === "string" || Array.isArray(input)) && input.length > 0;
+  if (!hasMessages && !hasInput) return null;
+  const conversation = [body.system ?? null, hasMessages ? msgs : null];
+  if (hasInput) conversation.push(body.instructions ?? null, input, body.previous_response_id ?? null, body.conversation ?? null);
+  return createHash("sha256").update(JSON.stringify(conversation)).digest("hex");
+}
+
 /** The text blocks of a request's first message: after a compaction, the summary. */
 export function firstMessageText(body) {
   const content = Array.isArray(body?.messages) ? body.messages[0]?.content : null;

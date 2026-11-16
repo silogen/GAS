@@ -16,7 +16,16 @@ import { join } from "node:path";
 import { startBrokerProcess } from "./test_support.js";
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
-import { commitLineageStart, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
+import {
+  commitLineageStart,
+  commitPublishExport,
+  commitRunAdmit,
+  commitTurnChild,
+  freezePublishExport,
+  retireLeaseCone,
+  retireTurnCone,
+} from "../gateway/tool_plane/broker.js";
+import { commitTurnCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
 import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 
 const ok = { code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 };
@@ -148,4 +157,36 @@ test("a subagent's gateway mints its turns under its own lease: never wider, and
   const after = await gw.runTool("npm test");
   assert.equal(after.ran, false);
   assert.equal(after.event.admission.reason, "lease_revoked");
+});
+
+test("through the broker, a turn that froze an export keeps its own lease when it ends; its catalog child does not", async (t) => {
+  const broker = await startBrokerProcess(t);
+  const sink = broker.ledger();
+  const identity = new SessionIdentity({ AXIS_SESSION: "gw-export", AXIS_USER: "alice" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const turn = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", approval: "allow", env: {} }).lease.lease_id;
+  const [child] = commitTurnCatalogAdmit({
+    sink, identity, parent_lease_id: turn, maxEnvelope: "ExecuteLocal", env: {},
+    decisions: [{ label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [] }],
+  }).authorities;
+  const onTurn = new SessionIdentity({
+    AXIS_SESSION: "gw-export",
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: turn,
+    AXIS_CAMPAIGN_ID: identity.lineage.campaign_id,
+  });
+  assert.equal(commitLineageStart(sink, { identity: onTurn, env: {} }).ok, true);
+  const run = commitRunAdmit(sink, { identity: onTurn, seq: 0, env: {}, argvRedacted: ["bash", "-c", "export notes.txt"], evidence: [] });
+  assert.equal(run.receipt.lease_id, turn);
+  const command_id = run.receipt.command_id;
+  assert.equal(commitPublishExport(sink, { command_id, lease_id: turn, paths: [{ path: "notes.txt" }] }).ok, true);
+  assert.equal(freezePublishExport(sink, command_id, [{ path: "notes.txt", hash: "sha256:" + "a".repeat(64) }]).ok, true);
+  const { revoked, kept } = retireTurnCone(sink, turn, [turn, child.lease_id]);
+  assert.deepEqual(kept, [turn]);
+  assert.deepEqual(revoked, [child.lease_id]);
+  const db = broker.db();
+  const state = (id) => db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id).state;
+  assert.equal(state(turn), "ACTIVE");
+  assert.notEqual(state(child.lease_id), "ACTIVE");
+  db.close();
 });

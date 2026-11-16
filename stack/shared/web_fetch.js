@@ -25,8 +25,33 @@ export const FETCH_LIMITS = Object.freeze({
   per_session: 20,
   redirects: 5,
   url_chars: 2048,
+  result_chars: 24_000,
 });
-const ROW_LIMITS = Object.freeze(["page_bytes", "timeout_ms", "per_session", "redirects"]);
+const ROW_LIMITS = Object.freeze(["page_bytes", "timeout_ms", "per_session", "redirects", "result_chars"]);
+
+/** How much of a page the gateway returns: GAS_WEB_FETCH_RESULT_CHARS, else
+ *  FETCH_LIMITS.result_chars, never more than page_bytes. It must stay under
+ *  what the harness passes to the model unchanged (Claude Code's MCP output
+ *  cap is 25,000 tokens by default), or a trusted page reaches the screen
+ *  altered and no longer matches its digest. */
+export function resultCharsFrom(env = {}) {
+  const raw = String(env.GAS_WEB_FETCH_RESULT_CHARS ?? "").trim();
+  if (!raw) return FETCH_LIMITS.result_chars;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > FETCH_LIMITS.page_bytes) {
+    throw new Error(`GAS_WEB_FETCH_RESULT_CHARS must be a whole number from 1 to ${FETCH_LIMITS.page_bytes}`);
+  }
+  return n;
+}
+
+/** `text` cut to at most `max` characters, not inside a surrogate pair. */
+export function cutPage(text, max) {
+  if (text.length <= max) return { text, cut: false };
+  let end = max;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return { text: text.slice(0, end), cut: true };
+}
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
@@ -315,6 +340,9 @@ export function pageText(bytes, contentType) {
   }
 }
 
+/** A failure GAS words itself, with nothing the site sent in its message. */
+export class FetchFailure extends Error {}
+
 /** Read at most `maxBytes` of `res`, failing rather than filling memory. */
 export async function readCapped(res, maxBytes) {
   if (!res.body || [101, 204, 205, 304].includes(res.status)) {
@@ -333,7 +361,7 @@ export async function readCapped(res, maxBytes) {
       } catch {
         /* already closed */
       }
-      throw new Error(`the page passed ${maxBytes} bytes`);
+      throw new FetchFailure(`the page passed ${maxBytes} bytes`);
     }
     chunks.push(value);
   }

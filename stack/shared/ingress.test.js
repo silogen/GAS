@@ -18,6 +18,7 @@ import {
   ingressConfig,
   isActionRule,
   ingressDigest,
+  ingressPosture,
   offerOnlyServedTools,
   scanChunks,
   servedTool,
@@ -297,6 +298,15 @@ test("the default workspace tools are the gateway's under GAS_MCP_SERVER_NAME, n
   const tools = ingressConfig({ GAS_MCP_SERVER_NAME: "gas" }).workspaceTools;
   assert.ok(tools.has("mcp__gas__run") && tools.has("mcp__gas__read") && tools.has("TodoWrite"));
   assert.equal(tools.has("mcp__axis__run"), false);
+});
+
+test("ingressPosture: ingress without the DefenseClaw consult says what reads tool results, and with it says nothing", () => {
+  assert.equal(ingressPosture(null), null);
+  assert.deepEqual(ingressPosture({ consult: true, router: false }), { consult: true, router_checks: false });
+  const bare = ingressPosture({ consult: false, router: false });
+  assert.equal(bare.consult, false);
+  assert.match(bare.note, /without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+  assert.match(ingressPosture({ consult: false, router: true }).note, /only the router's security check reads tool results/);
 });
 
 test("ingressConfig: ungoverned tools are kept in dev and stripped in production; strip-all and refuse only when set", () => {

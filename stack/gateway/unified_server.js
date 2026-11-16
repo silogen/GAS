@@ -54,8 +54,11 @@ import {
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
+  buildProjectLanded,
+  buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createProjectDoor } from "./project_door.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   createRefusalLog,
@@ -86,7 +89,7 @@ import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/a
 import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
-import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
+import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone, retireTurnCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
@@ -113,6 +116,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
+import { parseWorkspaceExport } from "../shared/publish.js";
 import {
   SOURCE_CLASS,
   consultMatched,
@@ -362,6 +366,10 @@ export function createUnifiedGateway({
   const approvalsInFlight = new Set();
   // A turn's held lease an approval replaced → the lease it minted instead.
   const superseded = new Map();
+  // Leases whose `export` this session froze.
+  const exported = new Set();
+  // Ended turns' leases a retire kept ACTIVE for an export; the session's end revokes them.
+  const keptTurns = new Set();
   const leaseServers = [];
   // A push needs a named approver, and production has no GATEWAY_APPROVER.
   // Only a lease the approver service released has one here: the approved
@@ -502,12 +510,37 @@ export function createUnifiedGateway({
     return revoked;
   }
 
+  // A turn's lease ends with the turn, or with its narrowing for taint, with
+  // everything under it, except a lease that froze an export and the leases
+  // between it and the turn's (retireTurnCone):
+  // the push, in a later turn, is granted only while its writer and the writer's
+  // ancestors are ACTIVE (walkForPublish). The kept leases' commands still end
+  // with the turn, and no call can claim one after it.
+  function retireTurnLease(leaseId) {
+    const { revoked, kept } = retireTurnCone(sink, leaseId, [...exported]);
+    for (const id of revoked) {
+      void leaseCgroups?.release(id);
+      leaseApprover.delete(id);
+    }
+    if (!kept.length) return { revoked, kept };
+    keptTurns.add(leaseId);
+    for (const id of kept) void leaseCgroups?.release(id);
+    const gone = new Set(kept);
+    if (Array.isArray(identity.catalogAdmit?.authorities)) {
+      identity.catalogAdmit = {
+        ...identity.catalogAdmit,
+        authorities: identity.catalogAdmit.authorities.filter((a) => !gone.has(a?.lease_id)),
+      };
+    }
+    return { revoked, kept };
+  }
+
   // The next turn revokes this turn's lease and everything under it, which
   // ends the turn: axis.turn_end, on the ended turn's trace and lineage, names
   // every lease the revoke reached.
   function endTurn(nextTurn) {
     const leaseId = identity.turnLeaseId;
-    const revoked = retire(leaseId);
+    const { revoked, kept } = retireTurnLease(leaseId);
     seeder.retired(leaseId);
     emitDurable({
       sqliteSink: sink,
@@ -518,6 +551,7 @@ export function createUnifiedGateway({
         reason: "next_turn",
         next_turn: nextTurn,
         revoked,
+        ...(kept.length ? { kept } : {}),
       }),
     });
     identity.turnLeaseId = null;
@@ -854,14 +888,16 @@ export function createUnifiedGateway({
       egress: identity.lineage.egress ?? [],
     };
     if (!cls || !exceedsTaintCap(from)) return null;
-    retire(identity.turnLeaseId);
+    // Narrowing takes authority away; an export the turn already froze stays pushable.
+    const { kept } = retireTurnLease(identity.turnLeaseId);
+    const keptFor = kept.length ? { kept } : {};
     seeder.retired(identity.turnLeaseId);
     identity.turnLeaseId = null;
     const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog });
-    if (!r.minted) return { from, to: null };
+    if (!r.minted) return { from, to: null, ...keptFor };
     identity.turnLeaseId = r.lease.lease_id;
     if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
-    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true } };
+    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true }, ...keptFor };
   }
 
   // A tool result that taints (inference_plane/ingress_screen.js), before the
@@ -1019,7 +1055,7 @@ export function createUnifiedGateway({
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
-  const trustedFetchDigests = new Set();
+  const trustedFetchDigests = new Map();
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1028,13 +1064,14 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    trustedOrigin: (r) => isWebFetchTool(r.tool, gatewayNaming) && trustedFetchDigests.has(r.digest),
+    trustedOrigin: (r) => (isWebFetchTool(r.tool, gatewayNaming) ? (trustedFetchDigests.get(r.digest) ?? null) : null),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
     ownTools: servedToolNames,
   });
+  if (infProxy.ingressPosture?.note) log(infProxy.ingressPosture.note);
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
   if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
@@ -1067,6 +1104,22 @@ export function createUnifiedGateway({
             terminalSandbox: () => sandboxing.executor.terminalSandbox(),
             socketPath: sandboxing.executor.socketPath,
             log,
+          })
+        : null,
+      // The developer's checkout in and out of the work (GAS #103).
+      project: stateRoot
+        ? createProjectDoor({
+            stateRoot,
+            identity,
+            executor: sandboxing.executor,
+            record: (direction, moved) =>
+              emitDurable({
+                sqliteSink: sink,
+                fallbackSink: fallback,
+                event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
+              }),
+            log,
+            env,
           })
         : null,
       record: (refused) =>
@@ -1148,7 +1201,7 @@ export function createUnifiedGateway({
     emit: (phase, record) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
     onApproval: emitApproval,
-    onTrusted: (digest) => trustedFetchDigests.add(digest),
+    onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
   });
   const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
@@ -1364,6 +1417,7 @@ export function createUnifiedGateway({
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
           out = await approveHeldCommand(out, runArgs);
         }
+        if (out.ran === true && parseWorkspaceExport(command)) exported.add(out.event.lease_id);
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
           await leaseCgroups?.release(out.event.lease_id);
@@ -1815,6 +1869,7 @@ export function createUnifiedGateway({
             (id) => sink.leases?.()?.get?.(id) ?? null,
             gatewayCatalog,
           ),
+          ingress: infProxy.ingressPosture,
         }, null, 2) }],
       };
     });
@@ -2008,6 +2063,10 @@ export function createUnifiedGateway({
     await Promise.allSettled([...delegations.values()]);
     modelAuthRefusals.close();
     stopExpiryWatcher();
+    // What retireTurnLease kept ACTIVE for an export ends with the session.
+    for (const leaseId of keptTurns) retire(leaseId);
+    keptTurns.clear();
+    exported.clear();
     await door?.close().catch((e) => log("session door close:", e.message || e));
     for (const srv of leaseServers) {
       try { srv.close(); } catch { /* best-effort */ }

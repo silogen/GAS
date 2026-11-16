@@ -46,7 +46,15 @@ test("Lemonade up with its loaded model; router not configured stays null", asyn
   });
   const h = createRuntimeHealth({ env: {}, fetchImpl, clock: () => (t += 12.34) });
   const r = await h.refresh();
-  assert.deepEqual(r, { lemonade_up: 1, lemonade_ms: 12.3, lemonade_model: "Qwen3-8B-GGUF", router_up: null, router_ms: null });
+  assert.deepEqual(r, {
+    lemonade_up: 1,
+    lemonade_ms: 12.3,
+    lemonade_model: "Qwen3-8B-GGUF",
+    router_up: null,
+    router_ms: null,
+    defenseclaw_up: null,
+    defenseclaw_ms: null,
+  });
   assert.deepEqual(h.latest(), r);
   assert.deepEqual(fetchImpl.calls, ["http://127.0.0.1:13305/api/v1/health"]);
 });
@@ -60,7 +68,23 @@ test("unreachable and non-2xx are down with no latency or model", async () => {
     lemonade_model: null,
     router_up: 0,
     router_ms: null,
+    defenseclaw_up: null,
+    defenseclaw_ms: null,
   });
+});
+
+test("DefenseClaw is probed only while it is consulted, at DEFENSECLAW_URL; one that does not answer is down", async () => {
+  assert.equal(runtimeHealthConfig({}).defenseclawUrl, null, "not consulted is not down");
+  assert.equal(runtimeHealthConfig({ DEFENSECLAW_CONSULT: "off", DEFENSECLAW_URL: "http://dc:1" }).defenseclawUrl, null);
+  const env = { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: "http://dc:1/" };
+  assert.equal(runtimeHealthConfig(env).defenseclawUrl, "http://dc:1/health");
+  let t = 0;
+  const up = createRuntimeHealth({ env, fetchImpl: fakeFetch({ "http://dc:1/health": { status: 200, body: {} } }), clock: () => (t += 3) });
+  const r = await up.refresh();
+  assert.deepEqual([r.defenseclaw_up, r.defenseclaw_ms], [1, 3]);
+  const down = createRuntimeHealth({ env, fetchImpl: fakeFetch({}) });
+  const d = await down.refresh();
+  assert.deepEqual([d.defenseclaw_up, d.defenseclaw_ms], [0, null]);
 });
 
 test("a body that is not JSON still counts as up", async () => {

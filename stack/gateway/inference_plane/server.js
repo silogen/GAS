@@ -47,7 +47,7 @@ import {
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import { extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
+import { conversationDigest, extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
@@ -58,6 +58,7 @@ import {
   governBetas,
   ingressConfig,
   ingressDigest,
+  ingressPosture,
   offerOnlyServedTools,
   stripProviderFields,
   stripServerSide,
@@ -354,6 +355,20 @@ export function createInferenceProxy({
     return null;
   }
 
+  // A harness re-sends the same request after a cut stream or an overload. A
+  // prompt whose conversation (conversationDigest) is the one that opened the
+  // current turn continues that turn: no new trace, no classification, no new
+  // lease. It never widens authority: the turn keeps its lease as it is now,
+  // narrowed or held included. Only the current turn's opening counts, so once
+  // another turn has opened, the same prompt again is a new turn.
+  let turnOpening = null;
+  function retriedTurn(body) {
+    const digest = conversationDigest(body);
+    if (digest && turnOpening?.digest === digest && turnOpening.turn === traceState.turn) return turnOpening.turn;
+    turnOpening = { digest, turn: traceState.turn + 1 };
+    return null;
+  }
+
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
@@ -402,7 +417,9 @@ export function createInferenceProxy({
     }
 
     const compaction = reqBody ? compactionStep(reqBody, wire) : null;
-    const newTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction;
+    const opensTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction;
+    const retryOf = opensTurn ? retriedTurn(reqBody) : null;
+    const newTurn = opensTurn && retryOf === null;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
     if (newTurn && typeof onNewTurn === "function") {
       try {
@@ -456,7 +473,7 @@ export function createInferenceProxy({
         decision: "refused", result: { status: 403, durationMs: Date.now() - started },
         routing: null, trace, gpu: null,
         lineage: requestLineage(),
-        toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses,
+        toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses, retryOfTurn: retryOf,
       });
       const named = ungovernedUses.length ? ` (${ungovernedUses.slice(0, 5).join(", ")})` : "";
       res.writeHead(403, { "content-type": "application/json" });
@@ -678,6 +695,7 @@ export function createInferenceProxy({
         lineage: requestLineage(),
         toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
         namespacesExpanded,
+        retryOfTurn: retryOf,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -764,6 +782,7 @@ export function createInferenceProxy({
       lineage: requestLineage(),
       toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
       namespacesExpanded,
+      retryOfTurn: retryOf,
     });
   }
 
@@ -858,6 +877,8 @@ export function createInferenceProxy({
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
+    /** What reads tool results (ingressPosture); null when GAS_INGRESS is off. */
+    ingressPosture: ingressPosture(ingress?.checks),
     /** Harness tool names whose results are the user's side from now on
      *  (a trusted outside server's tools, once the gateway has listed them). */
     trustTools: (names) => {
@@ -891,6 +912,7 @@ if (invokedAsMain()) {
     process.exit(2);
   }
   const _default = createInferenceProxy();
+  if (_default.ingressPosture?.note) process.stderr.write(`[lemonade-proxy] ${_default.ingressPosture.note}\n`);
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });

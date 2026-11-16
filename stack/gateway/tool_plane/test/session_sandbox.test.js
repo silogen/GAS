@@ -205,11 +205,13 @@ test("SANDBOX_SYNC=each syncs the lease back after every call", async () => {
   assert.deepEqual(only(calls, "sync_back").map((c) => c[2]), ["L2", "L2"]);
 });
 
-test("ulimit caps are applied inside the sandbox too", async () => {
+test("inside the sandbox the memory ulimit applies, and the host-sized process ulimit does not", async () => {
   const root = stateRoot();
   const { ex, calls } = executor(root);
-  await ex.exec({ command: "make", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: { AXIS_ULIMIT_NPROC: "64" } });
-  assert.equal(only(calls, "exec")[0][2], "ulimit -u 64; make");
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "make", workspace, lease: L2, env: { AXIS_ULIMIT_NPROC: "64" } });
+  await ex.exec({ command: "make", workspace, lease: L2, env: { AXIS_ULIMIT_NPROC: "64", AXIS_ULIMIT_AS_KB: "1048576" } });
+  assert.deepEqual(only(calls, "exec").map((c) => c[2]), ["make", "ulimit -v 1048576; make"]);
 });
 
 test("a call outside the lease's own state dir, or without a lease, is refused before the sandbox", async () => {

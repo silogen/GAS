@@ -294,6 +294,7 @@ export function buildLlmRequest({
   headersDropped = [],
   ungovernedToolUses = [],
   namespacesExpanded = [],
+  retryOfTurn = null,
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -344,6 +345,7 @@ export function buildLlmRequest({
       ...(headersDropped.length ? { headers_dropped: headersDropped } : {}),
       ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
       ...(namespacesExpanded.length ? { namespaces_expanded: namespacesExpanded } : {}),
+      ...(Number.isInteger(retryOfTurn) ? { retry_of_turn: retryOfTurn } : {}),
     },
     decision,
     routing: routingBlock(routing),
