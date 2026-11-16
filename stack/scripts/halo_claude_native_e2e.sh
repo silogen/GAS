@@ -21,8 +21,9 @@
 # the next prompt's request commits that as a rewind under the lease it was
 # made in. That turn's GAS run runs at /work/project, the path Claude Code
 # sees, and writes marker.txt there from the file as the rewind left it.
-# Claude Code folds a tool's output off the screen, so the proof is the file
-# the lease holds on the host, not the screen. No divergence, no
+# Claude Code folds a tool's output off the screen. The drive waits for the
+# call; the lease is synced back when the gateway stops, and that check reads
+# marker.txt on the host. No divergence, no
 # apply_refused, and the host holds the file GAS kept.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_native_e2e: PASS" at the end.
@@ -175,9 +176,10 @@ def edited():
 def rewound():
     return "rewind" in [p for _, p in applied]
 def ran():
-    # The screen hides a tool's output. The lease's file is what the command did.
-    return any(m["decision"] == "allow" and m["outcome"] == "ok" and m["marker"]
-               and "_work_project" in m["marker"] and "HELLO" in m["marker"] for m in runs)
+    # The call's lease is synced back when the session ends, so marker.txt is
+    # not on the host yet. The check after the gateway stops reads the file.
+    return any(m["decision"] == "allow" and m["outcome"] == "ok" and m["argv"]
+               and any("marker.txt" in str(a) and "pwd" in str(a) for a in m["argv"]) for m in runs)
 ok = {"wrote": wrote, "edited": edited, "rewound": rewound, "ran": ran}[want]()
 out = {"calls": [(c["tool"], c["path"], c["verdict"], c.get("reason")) for c in calls], "applied": applied,
        "divergence": [d for c in commits for d in c.get("divergence", [])],
