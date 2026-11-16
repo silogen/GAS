@@ -831,6 +831,40 @@ test("--clear-taint is refused on a held command or fetch and on a cleared taint
   );
 });
 
+test("with a broker to record in, an approve that clears a taint is still answered with what the gateway did", async () => {
+  const records = [];
+  const recordApproval = async (r) => {
+    records.push(r.approval_id);
+    return { ok: true };
+  };
+  await withApprover(
+    async ({ admin, sockets }) => {
+      const taint = { taint_id: "t", since_turn: 2, reasons: ["outside_source"], tools: ["mcp__qa__ask"], rule_ids: [], evidence: [] };
+      const socket = net.createConnection(sockets.gateway);
+      let queued = false;
+      readLines(socket, (msg) => {
+        if (msg.type === "queued") queued = true;
+        if (msg.type === "decision" && msg.clear_taint) send(socket, { op: "applied", approval_id: msg.approval_id, clear_taint: { cleared: true } });
+      });
+      await new Promise((r) => socket.on("connect", r));
+      const cleared = { ...taint, cleared: { by: "bob", reason: "read it: docs", turn: 2, at: 1 } };
+      send(socket, { op: "request", approval: { approval_id: "t0", session: "s", turn: 2, envelope: "WriteCapable", taint: cleared } });
+      await waitFor(() => queued);
+      queued = false;
+      const refused = await admin({ op: "approve", approval_id: "t0", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.match(refused.error, /already cleared/);
+      assert.deepEqual(records, [], "a refused clear is not recorded with the broker");
+      send(socket, { op: "request", approval: { approval_id: "t1", session: "s", turn: 3, envelope: "WriteCapable", taint } });
+      await waitFor(() => queued);
+      const reply = await admin({ op: "approve", approval_id: "t1", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.deepEqual(reply, { type: "ok", approver: "bob", clear_taint: { cleared: true, why: null } });
+      assert.deepEqual(records, ["t1"]);
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval, clearReportS: 0.2 } },
+  );
+});
+
 test("production refuses an approver socket owned by the gateway's own uid", { skip: process.platform === "win32" && "no uids; on Windows the approver runs as the desk user" }, async () => {
   await withApprover(async ({ sockets }) => {
     const owner = statSync(sockets.gateway).uid;
