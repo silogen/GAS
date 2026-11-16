@@ -87,6 +87,13 @@ export function isNewUserTurn(body) {
   return true;
 }
 
+/** Does this request offer the model any tool? Claude Code offers its tools on
+ *  every request of the conversation; its background requests on the small
+ *  model (a title, a topic check) offer none, so they can call none. */
+export function offersTools(body) {
+  return Array.isArray(body?.tools) && body.tools.length > 0;
+}
+
 /** The start of Claude Code's instruction when it asks the model to summarize
  *  the conversation for a compaction (2.1.121): a text block of the last user
  *  message, beside the pending tool results when Claude Code compacts on its

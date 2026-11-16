@@ -47,7 +47,7 @@ import {
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import { conversationDigest, extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
+import { conversationDigest, extractResponseJson, offersTools, parseAnthropicSSE } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
@@ -355,6 +355,19 @@ export function createInferenceProxy({
     return null;
   }
 
+  // Once the session has offered the model tools, a request that offers none
+  // is the harness asking beside the conversation (Claude Code's background
+  // requests on its small model). It cannot call a tool, so it opens no turn
+  // and is not the conversation's history. A compaction request is never one.
+  let toolsOffered = false;
+  function sideRequest(body, wire = wireFor("/v1/messages")) {
+    if (offersTools(body)) {
+      toolsOffered = true;
+      return false;
+    }
+    return toolsOffered && !wire.isCompaction(body, ingressCfg.harness.compactionMarker);
+  }
+
   // A harness re-sends the same request after a cut stream or an overload. A
   // prompt whose conversation (conversationDigest) is the one that opened the
   // current turn continues that turn: no new trace, no classification, no new
@@ -416,8 +429,9 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const compaction = reqBody ? compactionStep(reqBody, wire) : null;
-    const opensTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction;
+    const side = Boolean(reqBody) && sideRequest(reqBody, wire);
+    const compaction = reqBody && !side ? compactionStep(reqBody, wire) : null;
+    const opensTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction && !side;
     const retryOf = opensTurn ? retriedTurn(reqBody) : null;
     const newTurn = opensTurn && retryOf === null;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
@@ -874,6 +888,7 @@ export function createInferenceProxy({
     identity,
     traceState,
     sessionTrace,
+    sideRequest,
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),

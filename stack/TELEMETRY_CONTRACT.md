@@ -794,7 +794,7 @@ claimed); the call fell back to the turn lease. `seq`, `claimed_role_id`,
 `derived_role_id`, `derived_lease_id`, `reason` (`not_minted`, …), and the
 session lineage fields.
 
-### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.stop`
+### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.carried`, `axis.approval.stop`
 
 The approver (`approver/`), never a self-approval in production. On Linux it
 takes the approver from the kernel on its admin socket, and refuses an approve
@@ -809,13 +809,26 @@ the name `gas-approve` sends. `approval` carries:
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), and `taint` (the session's taint summary, §3.5), `requested_at`.
+  door), `taint` (the session's taint summary, §3.5), for a turn `epoch` (a
+  digest of what the approval is asked under: the catalog file, the
+  envelope's policy file, the lease limits and the outside tools offered),
+  and `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
-  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
-  `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `epoch_changed`
+  when the turn's `epoch` is no longer the gateway's, `taint_changed` when
+  the session's taint is no longer the `taint` the approver was shown (the
+  turn is then asked again, with the current taint), `mint_failed`, `ran`,
+  or a `block_reason`), `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`.
+- **carried:** a new turn kept the current turn's lease and approval instead
+  of ending them: it asked for no wider envelope, no other category and no
+  other egress, the session is not tainted, its classifier did not fail, the
+  `epoch` is unchanged, and the approval is pending or was approved within
+  `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
+  `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
+  `lease_id`.
 - **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
   `revoked` (the lease ids retired), `sandbox_killed`.
 
@@ -946,7 +959,9 @@ the push in a later turn, which needs its writer and the writer's ancestors
 ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
 lease is never kept, and the session's end revokes what was. A turn re-minted
 within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
-`axis.approval.decided` record those. An approver's stop revokes the whole
+`axis.approval.decided` record those. Nor is a turn that keeps the previous
+turn's pending or approved lease (`axis.approval.carried`, §3.12): its lease
+ends with the next turn that does not. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 
 ```json
