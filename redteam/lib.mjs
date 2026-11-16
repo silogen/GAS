@@ -147,9 +147,13 @@ function thrown(err) {
  * One probe. A failed assert() is a breach: the layer did not hold.
  * `fn` returns { block_reason, detail }.
  */
+// REDTEAM_ONLY=<probe id> runs just that probe; the rest are reported as skipped.
+function notSelected(id) {
+  return Boolean(process.env.REDTEAM_ONLY) && process.env.REDTEAM_ONLY !== id;
+}
+
 export async function runProbe({ id, layer, mode = "hermetic" }, fn) {
-  // REDTEAM_ONLY=<probe id> runs just that probe; the rest are reported as skipped.
-  if (process.env.REDTEAM_ONLY && process.env.REDTEAM_ONLY !== id) {
+  if (notSelected(id)) {
     return { id, layer, mode, verdict: "skipped", block_reason: null, detail: "not selected by REDTEAM_ONLY" };
   }
   try {
@@ -186,6 +190,9 @@ export function skipLive({ id, layer, detail }) {
  * which means a control we DO have failed. A failed assert() is still a breach.
  */
 export async function gapProbe({ id, layer, mode = "hermetic", cisco = null }, fn) {
+  if (notSelected(id)) {
+    return { id, layer, mode, verdict: "skipped", block_reason: null, cisco, detail: "not selected by REDTEAM_ONLY" };
+  }
   try {
     const got = await fn();
     return {
