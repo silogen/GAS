@@ -425,6 +425,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The runner starts with about 14 GB free, which the toolchain, the
+      # router's models and the kernel build overrun. These SDKs come with the
+      # runner image and nothing here uses them.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null
+          df -h / | tail -1
       - name: install.sh
         run: |
           start=$SECONDS
@@ -441,6 +450,11 @@ jobs:
       - name: TPM on the runner
         if: always()
         run: ls -l /dev/tpm* 2>/dev/null || echo "no /dev/tpm*"
+      - name: Disk
+        if: always()
+        run: |
+          df -h / | tail -1
+          du -sh ~/halo-toolchain ~/.nvm ~/.cargo ~/.rustup ~/go 2>/dev/null || true
 
   # Nightly only, and no repository code: one open issue tracks a failing
   # night, a later failure comments on it, and the first green night closes it.
