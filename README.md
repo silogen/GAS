@@ -111,8 +111,12 @@ sampler service, then runs the unit tests. If the box lacks what an optional com
 | `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
 | `--core` | skip all four |
 | `--check` | show what is installed, the protected services included; install nothing |
+| `--toolchain` | install even on a desk where the protected services run (below) |
 
-Re-running is safe. On a desk where the protected services run, `install.sh`
+Re-running is safe. On a desk where the protected services run, the desk
+user needs nothing installed: the session door runs from `/opt/gas`, so
+`install.sh` installs nothing there and prints the command that starts a
+session (`stack/SETUP.md`, "Who the session is for"). With `--toolchain` it
 is the first half of an upgrade: it leaves the services alone and ends with
 the second half, `install_service_accounts.sh --upgrade`, which prints its plan
 and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed

@@ -259,7 +259,7 @@ checkout you trust, at the new commit:
 
 ```bash
 git pull
-./install.sh                                         # the toolchain; it says "upgrade" and leaves the services alone
+./install.sh --toolchain                             # the toolchain; it says "upgrade" and leaves the services alone
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade --dry-run   # the plan only
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
 bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user

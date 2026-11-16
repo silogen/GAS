@@ -965,7 +965,7 @@ fi)
               calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
               call gets 403 session_not_started until the session is started, above)
-  upgrade     from a newer checkout: ./install.sh, then
+  upgrade     from a newer checkout: ./install.sh --toolchain, then
               sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify

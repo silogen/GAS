@@ -15,6 +15,7 @@
 #   ./install.sh --no-service        skip the device sampler user service (systemd --user)
 #   ./install.sh --core              skip all four
 #   ./install.sh --check             report what is installed; install nothing
+#   ./install.sh --toolchain         install even where the protected services run (below)
 #
 # An optional component whose prerequisites are missing is skipped with the
 # reason; the rest still installs.
@@ -24,8 +25,10 @@
 # is safe and only redoes what is missing or out of date.
 #
 # On a desk where the protected services run (install_service_accounts.sh),
-# this is the first half of an upgrade: it says so, updates the toolchain in
-# your home without touching the services, and names the second half,
+# the desk user needs nothing from this: the session door runs from /opt/gas.
+# There it installs nothing and prints how to start a session, unless
+# --toolchain: then it is the first half of an upgrade, updates the toolchain
+# in your home without touching the services, and names the second half,
 # install_service_accounts.sh --upgrade. --check lists the services too.
 set -euo pipefail
 
@@ -33,7 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HALO_DIR="$ROOT/stack/platforms/halo"
 source "$HALO_DIR/versions.env"
 
-want_router=1 want_dc=1 want_vm=1 want_svc=1 check_only=0
+want_router=1 want_dc=1 want_vm=1 want_svc=1 check_only=0 want_toolchain=0
 for a in "$@"; do
   case "$a" in
     --no-router) want_router=0 ;;
@@ -42,7 +45,8 @@ for a in "$@"; do
     --no-service) want_svc=0 ;;
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
-    -h|--help) sed -n '6,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --toolchain) want_toolchain=1 ;;
+    -h|--help) sed -n '6,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -132,6 +136,15 @@ check(){
 }
 
 if [ "$check_only" = 1 ]; then check; exit $?; fi
+
+if services_installed && [ "$want_toolchain" = 0 ]; then
+  say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
+  echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
+  echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project <your checkout> --interactive --door /run/gas-session/door.sock"
+  echo "  ./install.sh --check shows what runs. ./install.sh --toolchain installs the toolchain in your"
+  echo "  home anyway: the first half of an upgrade to this checkout ($HEAD_REF), or a development setup."
+  exit 0
+fi
 
 # --- preflight ----------------------------------------------------------------
 [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || { echo "FATAL: Linux x86_64 only" >&2; exit 2; }
