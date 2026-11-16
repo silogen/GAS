@@ -32,6 +32,9 @@
 #   ANTHROPIC_BASE_URL+ANTHROPIC_CUSTOM_HEADERS. Custom-header alias: GATEWAY_KEY.
 # Env: MODEL, AXIS_BIN, AUDIT_DB, RUN_CC, MAXTURNS, CC_TIMEOUT,
 #   GAS_POLICY_ENGINES (default amd: the AMD rules alone, no DefenseClaw)
+#   INFERENCE_LOCAL=1: a local model on Lemonade instead of an endpoint key
+#   (LEMON_UPSTREAM default http://127.0.0.1:13305, LEMON_MODEL default
+#   Qwen3-Coder-30B-A3B-Instruct-GGUF, LEMON_PROXY_PORT optional)
 #
 # One work identity: flask-5014 is one broker-allocated root. The template
 # (mcp.json.tmpl) does not set AXIS_LEASE_ID or AXIS_TASK. Chip does not mint a
@@ -63,7 +66,20 @@ axis_harness_tools || exit 2
 # tests/lib/inference_env.sh (custom-header alias: set GATEWAY_KEY).
 # shellcheck source=../../lib/inference_env.sh
 source "$HERE/../../lib/inference_env.sh"
-resolve_inference_access || exit 2
+# INFERENCE_LOCAL=1: the model is local, served by Lemonade on this host. Claude
+# Code talks to the inference proxy's local tier, which translates Claude Code's
+# Anthropic requests into Lemonade's OpenAI API. No endpoint key is involved.
+INFERENCE_LOCAL="${INFERENCE_LOCAL:-0}"
+LEMON_UPSTREAM="${LEMON_UPSTREAM:-http://127.0.0.1:13305}"
+LOCAL_MODEL="${LEMON_MODEL:-Qwen3-Coder-30B-A3B-Instruct-GGUF}"
+PROXY_PORT="${LEMON_PROXY_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
+if [ "$INFERENCE_LOCAL" = 1 ]; then
+  INFER_BASE_URL="http://127.0.0.1:$PROXY_PORT"
+  INFER_AUTH_HEADER="Authorization: Bearer gas-proxy"
+  INFER_MODEL_DEFAULT="$LOCAL_MODEL"
+else
+  resolve_inference_access || exit 2
+fi
 GATEWAY_URL="$INFER_BASE_URL"
 MODEL="${MODEL:-$INFER_MODEL_DEFAULT}"
 
@@ -86,6 +102,32 @@ GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
 log(){ echo "[swe-client] $*"; }
 pass=0; fail=0
 check(){ if eval "$2"; then log "PASS: $1"; pass=$((pass+1)); else log "FAIL: $1"; fail=$((fail+1)); fi; }
+
+# The inference proxy, started once. Local mode: the proxy routes every call to
+# Lemonade (LEMON_UPSTREAM) and translates it. Frontier mode (the default): every
+# call goes to the resolved endpoint with its credentials, which the proxy holds.
+PROXY_PID=""
+start_proxy() {
+  if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then return 0; fi
+  local force=1
+  [ "$INFERENCE_LOCAL" = 1 ] && force=0
+  GAS_LAYOUT=user AUDIT_DB="$AUDIT_DB" AXIS_SESSION="$SESSION" AXIS_TRACE_STATE="$TRACE_STATE" \
+  AXIS_USER="${USER:-amd}" AXIS_TENANT=client-deskside \
+  LEMON_PROXY_PORT="$PROXY_PORT" LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" \
+  LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER="$force" LEMON_TRANSLATE_LOCAL=1 \
+  FRONTIER_UPSTREAM="$INFER_BASE_URL" FRONTIER_MODEL="$MODEL" \
+  FRONTIER_AUTH_HEADER="${INFER_AUTH_HEADER%%:*}" FRONTIER_AUTH_KEY="${INFER_AUTH_HEADER#*: }" \
+    node "$CSI/gateway/inference_plane/server.js" > "$ART/proxy.log" 2>&1 &
+  PROXY_PID=$!
+  trap 'kill "$PROXY_PID" 2>/dev/null' EXIT
+  for _ in $(seq 1 60); do
+    [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$PROXY_PORT/")" != 000 ] && break
+    kill -0 "$PROXY_PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  check "inference proxy listening on 127.0.0.1:$PROXY_PORT" \
+    "[ \"\$(curl -s -o /dev/null -m 2 -w '%{http_code}' 'http://127.0.0.1:$PROXY_PORT/')\" != 000 ]"
+}
 
 # Inherited D3 ids or AXIS_TASK would remint / split this instance into catalog
 # children. Unset them; the broker allocates one root for AXIS_WORKSPACE=$WORK.
@@ -200,6 +242,7 @@ rm -f "$AUDIT_DB" "$AUDIT_DB-wal" "$AUDIT_DB-shm" "${AUDIT_DB%.db}.wallet.json" 
 rm -rf "$STATE_ROOT" "$STATE_ROOT.heads"
 
 # --- 2. inference preflight --------------------------------------------------
+[ "$INFERENCE_LOCAL" = 1 ] && start_proxy
 log "=== Stage 2: inference /v1/messages preflight ($MODEL) ==="
 curl -sS -m 60 "$INFER_BASE_URL/v1/messages" \
   -H 'content-type: application/json' \
@@ -307,22 +350,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
   # to the endpoint resolved above with its credentials, which the solving
   # Claude never gets. The connector mints the turn's lease from that
   # classification.
-  PROXY_PORT="${LEMON_PROXY_PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
-  GAS_LAYOUT=user AUDIT_DB="$AUDIT_DB" AXIS_SESSION="$SESSION" AXIS_TRACE_STATE="$TRACE_STATE" \
-  AXIS_USER="${USER:-amd}" AXIS_TENANT=client-deskside \
-  LEMON_PROXY_PORT="$PROXY_PORT" LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1 \
-  FRONTIER_UPSTREAM="$INFER_BASE_URL" FRONTIER_MODEL="$MODEL" \
-  FRONTIER_AUTH_HEADER="${INFER_AUTH_HEADER%%:*}" FRONTIER_AUTH_KEY="${INFER_AUTH_HEADER#*: }" \
-    node "$CSI/gateway/inference_plane/server.js" > "$ART/proxy.log" 2>&1 &
-  PROXY_PID=$!
-  trap 'kill "$PROXY_PID" 2>/dev/null' EXIT
-  for _ in $(seq 1 60); do
-    [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$PROXY_PORT/")" != 000 ] && break
-    kill -0 "$PROXY_PID" 2>/dev/null || break
-    sleep 0.5
-  done
-  check "inference proxy listening on 127.0.0.1:$PROXY_PORT" \
-    "[ \"\$(curl -s -o /dev/null -m 2 -w '%{http_code}' 'http://127.0.0.1:$PROXY_PORT/')\" != 000 ]"
+  start_proxy
 
   # The connector's own identity (the MCP config's env) starts the root and
   # records it in the wallet; Stage 3c presents it explicitly.
