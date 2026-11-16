@@ -1,0 +1,43 @@
+{
+  "source": "interactive-catalog",
+  "note": "The developer desk's catalog (install_service_accounts.sh --catalog interactive, the default of a fresh install). Changing, building and testing code in the workspace is ExecuteLocal with no approval: inside the sandbox WriteCapable grants nothing more, and nothing leaves the VM. Publish keeps its approver. No Remediation row: applying a fix to production is deskside.catalog.json's, the catalog for unattended jobs. Policy-engine holds and taint apply as under any catalog. Publish names no repository; with a GitHub App the installer pins it (--publish-repo, --publish-repository-id, --publish-ref).",
+  "rows": [
+    {
+      "role_id": 0,
+      "label": "Investigation",
+      "description": "Read the code, logs, tickets and documentation, and explain what is going on, without changing anything.",
+      "envelope": "ReadOnly",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 1,
+      "label": "Development",
+      "description": "Change the project's code, tests and documentation in the workspace, and build and test it locally.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": [],
+      "axis": ["rocm"]
+    },
+    {
+      "role_id": 2,
+      "label": "Research",
+      "description": "Background reading on the parent work.",
+      "envelope": "ReadOnly",
+      "authority_boundary": false,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 3,
+      "label": "Publish",
+      "description": "Push a change to a branch of the project's remote repository (git).",
+      "envelope": "WriteCapable",
+      "authority_boundary": true,
+      "approval": "require_approval",
+      "egress": [{ "audience": "github", "scopes": ["repo.push"] }]
+    }
+  ]
+}

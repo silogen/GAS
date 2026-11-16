@@ -177,8 +177,8 @@ with `repository_ids` to the catalog dest. The Publish github egress row needs
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
-it up. The shipped catalog has no `repository_id`, so point `CATALOG_PATH` at a
-row that does. Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
+it up. The shipped catalogs have no `repository_id`, so point `CATALOG_PATH` at a
+row that does; the installed services pin it for you (`--publish-repo`, below). Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
 `GITHUB_APP_PRIVATE_KEY_FILE` (mode 600, not a symlink). `GITHUB_APP_PRIVATE_KEY`
 (env PEM) is refused. There is no `GITHUB_PAT` fallback; missing App material
 exits before the proxy listens.
@@ -234,7 +234,9 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --harness host \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
-  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
+  [--catalog interactive|production|<json>] \
+  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
+   --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
   [--mcp-servers <servers.json>] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
@@ -274,6 +276,31 @@ the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
+
+**Which catalog.** The profile says which controls hold; the catalog says
+which work waits for an approver. Every installed desk runs the production
+profile, and the operator picks the catalog with `--catalog`:
+
+| `--catalog` | For | Without an approver | Waits for one |
+|---|---|---|---|
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
+| a file | the operator's own rows | as its rows say | as its rows say |
+
+Under either, DefenseClaw and the AMD rules still hold the commands they
+hold, and a tainted session still narrows. The interactive catalog's
+Development row is ExecuteLocal: inside the session microVM WriteCapable
+grants nothing more, and nothing leaves the VM, so its edits reach the
+checkout at sync-back without an approver; the push is where a person looks.
+The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
+pinned); the operator re-runs the installer with another `--catalog`. An
+upgrade keeps the installed catalog, and a desk installed before the
+interactive catalog keeps the production one until `--catalog` says otherwise.
+With a GitHub App, `--publish-repo`, `--publish-repository-id` and
+`--publish-ref` pin the catalog's Publish row to the repository and branch
+(remote `origin`), so no hand-written catalog is needed. The selector's label
+set is the catalog's: measure it on the interactive one with
+`AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
