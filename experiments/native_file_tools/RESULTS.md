@@ -314,6 +314,34 @@ The judge was a stand-in (it refused "secret"); the policy engines behind
 the real one (`judgeRewind`) are covered by the unit tests. A ReadOnly lease
 takes no rewind until approval is wired (#139).
 
+## Phase 5: the view across turns, by a test harness (`3f5cb47`)
+
+`native_view.js` keeps the lease the harness's view holds. A turn's first
+native call waits for the view: the turn's lease seeded from the last (synced
+back first), brought into the session sandbox and filled into the view. The
+commit at a sync point runs under the view's lease; a lease revoked otherwise,
+or gone from the sandbox, before its calls were kept has them dropped. After a
+GAS call on the view's lease, the session sandbox copies its changes into the
+view. On Halo, with the Rust tests, the whole unit suite (1,765 tests, the
+view's, the executor's and the unified gateway's wiring by name), and every VM
+e2e before it and the terminal e2e as regressions, all passing,
+`view_turns_e2e.mjs` drove the gateway's own executor and view across three
+turn leases:
+
+- **Fill and copy back:** the turn's first native call filled the view from
+  its lease; a GAS call on that lease was copied back, its states rewind
+  targets, and the next commit found nothing.
+- **Under the view's lease:** a native Edit committed under it; a rewind to
+  what the GAS call left taken as this lease's state.
+- **The switch:** the next turn's lease seeded from the last, synced back
+  first, and filled; the fill wrote nothing, and the next commit found
+  nothing. Its Edit committed under the new lease, the last turn's untouched;
+  a rewind to the last turn's state judged again, then applied.
+- **Not kept:** a lease revoked before its calls were kept applied nothing,
+  the result said so and the drop was in the ledger; the next turn's fill
+  reset the view. A lease gone from the sandbox dropped its calls too, and
+  none of them reached the host.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
