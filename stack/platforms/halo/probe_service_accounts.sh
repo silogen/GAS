@@ -134,9 +134,9 @@ fi
 # held gas and the one account running this probe.
 if [ -r /etc/gas/desk-users ]; then
   mapfile -t desks < <(desk_users_in /etc/gas/desk-users)
-  [ "${#desks[@]}" -gt 0 ] && ok "desk users: ${desks[*]}" || bad "/etc/gas/desk-users names no desk user"
+  if [ "${#desks[@]}" -gt 0 ]; then ok "desk users: ${desks[*]}"; else bad "/etc/gas/desk-users names no desk user"; fi
   expect_group gas-session gas "${desks[@]}"
-  printf '%s\n' "${desks[@]}" | grep -qx "$(id -un)" && ok "$(id -un) is a desk user" || bad "$(id -un) is not listed in /etc/gas/desk-users"
+  if printf '%s\n' "${desks[@]}" | grep -qx "$(id -un)"; then ok "$(id -un) is a desk user"; else bad "$(id -un) is not listed in /etc/gas/desk-users"; fi
   ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "${desks[@]}"
 else
   expect_group gas-session gas "$(id -un)"

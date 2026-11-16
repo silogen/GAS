@@ -359,8 +359,11 @@ case "$WANT_MODE:$MODE" in
   fresh:upgrade) die "--fresh: GAS is installed here; --upgrade installs this checkout over it, keeping its settings (or --uninstall first)" ;;
 esac
 if [ "${#ADD_DESK_USERS[@]}" -gt 0 ]; then
-  [ -z "$WANT_MODE" ] && [ "${#GIVEN_DESK_USERS[@]}" -eq 0 ] && [ -z "${LEDGER_KEY}${WITNESS_URL}${WITNESS_PUB}${MICROVM}${HELPER}${DC_TOOLS}${NO_DC}${PROMOTE}${TPM_HANDLE}${GW_PORT}${DC_API_PORT}${PROFILE}${APP_ID}${APP_INSTALL}${APP_KEY}${CATALOG}${CRED_PORT}${SERVERS_FILE}${HARNESS}" ] && [ "${#APPROVERS[@]}" -eq 0 ] && [ "${#EXTRA_ENV[@]}" -eq 0 ] && [ "${#UNSET[@]}" -eq 0 ] \
-    || die "--add-desk-user only adds a desk user to the installed gateway (it may be repeated, with --dry-run). It is not an install or an upgrade"
+  # shellcheck disable=SC2031 # installer_keys sets these only in its own subshell
+  if [ -n "$WANT_MODE" ] || [ "${#GIVEN_DESK_USERS[@]}" -gt 0 ] || [ -n "${LEDGER_KEY}${WITNESS_URL}${WITNESS_PUB}${MICROVM}${HELPER}${DC_TOOLS}${NO_DC}${PROMOTE}${TPM_HANDLE}${GW_PORT}${DC_API_PORT}${PROFILE}${APP_ID}${APP_INSTALL}${APP_KEY}${CATALOG}${CRED_PORT}${SERVERS_FILE}${HARNESS}" ] \
+    || [ "${#APPROVERS[@]}" -gt 0 ] || [ "${#EXTRA_ENV[@]}" -gt 0 ] || [ "${#UNSET[@]}" -gt 0 ]; then
+    die "--add-desk-user only adds a desk user to the installed gateway (it may be repeated, with --dry-run). It is not an install or an upgrade"
+  fi
   add_desk_users
   exit 0
 fi
