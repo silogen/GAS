@@ -120,6 +120,7 @@ export function buildSessionStart(identity, {
   platform,
   defenseclaw_session,
   session_door,
+  native_file_tools,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -162,6 +163,7 @@ export function buildSessionStart(identity, {
   if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
+  if (native_file_tools) ev.native_file_tools = native_file_tools;
   return ev;
 }
 

@@ -22,7 +22,7 @@
 // (session_sandbox.js); `copied` records those states as rewind targets.
 
 import { LEASE_STATE } from "../../shared/lease_authority.js";
-import { commitRecord, divergenceText } from "./native_session.js";
+import { commitRecord } from "./native_session.js";
 import { GUEST_PROJECT_PATH } from "./native_files.js";
 
 /** What the model reads for an edit whose lease ended before it was kept. */
@@ -45,14 +45,18 @@ const viewMissing = (e) => {
  *   prepare: (leaseId: string) => Promise<void>,
  *   leaseState: (leaseId: string) => string|null,
  *   endedHere: (leaseId: string) => boolean,
+ *   policyFor?: ((leaseId: string) => string|null) | null,
  *   onRecord?: (record: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} deps  prepare seeds the lease's directory from the work's head;
  *   leaseState is the lease authority's state of a lease; endedHere says
  *   this session ended it at a turn boundary (its calls stay keepable);
- *   onRecord gets each llm.native_commit record, with the lease written.
+ *   policyFor is the lease's AXIS policy text, which the apply runs under
+ *   (null: none passes its pin, and the session stops; without policyFor,
+ *   the sandbox's baked one); onRecord gets each llm.native_commit record,
+ *   with the lease written.
  */
-export function createNativeView({ session, executor, prepare, leaseState, endedHere, onRecord = () => {}, log = () => {} }) {
+export function createNativeView({ session, executor, prepare, leaseState, endedHere, policyFor = null, onRecord = () => {}, log = () => {} }) {
   let lease = null;
   let filling = null;
 
@@ -88,15 +92,22 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
      *  the view's lease, or its calls not kept. */
     async sync(body) {
       session.observe(body);
-      if (session.stopped) return { refuse: divergenceText(session.stopped) };
+      if (session.stopText) return { refuse: session.stopText };
       if (lease && session.isSyncPoint(body)) {
         if (executor.viewLeaseId !== lease) drop("lease_gone");
         else if (!endedHere(lease) && leaseState(lease) !== LEASE_STATE.ACTIVE) drop("lease_revoked");
         else {
-          const out = await executor.view(lease, (sandbox, dir) => session.sync(sandbox, dir, { body }).catch(viewMissing));
+          const policy = policyFor ? policyFor(lease) : undefined;
+          let out;
+          if (policyFor && !policy) {
+            session.failApply(`no AXIS policy for lease ${lease} passes its pin`);
+            out = { decision: { divergence: [] }, apply: null, apply_refused: `no AXIS policy for lease ${lease} passes its pin`, calls: session.pending() };
+          } else {
+            out = await executor.view(lease, (sandbox, dir) => session.sync(sandbox, dir, { body, policy }).catch(viewMissing));
+          }
           const record = out ? commitRecord(out) : null;
           if (record) onRecord({ ...record, lease_id: lease });
-          if (session.stopped) return { refuse: divergenceText(session.stopped) };
+          if (session.stopText) return { refuse: session.stopText };
         }
       }
       return { changed: session.rewrite(body) > 0 };

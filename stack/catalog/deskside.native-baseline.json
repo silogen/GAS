@@ -1,0 +1,11 @@
+{
+  "schema": "gas.native-baseline/v1",
+  "source": "enterprise-catalog",
+  "note": "Files Claude Code writes for itself in the project under GAS_NATIVE_FILE_TOOLS=staged: taken as the harness's own in its view, never applied to a lease or the checkout (gateway/tool_plane/native_commit.js). Kept with the catalog, by its owner, and pinned by deskside.native-baseline.digest; an entry is a path GAS never syncs, and says why.",
+  "entries": [
+    {
+      "path": ".claude/settings.local.json",
+      "why": "A permission prompt's \"don't ask again\" answer is written here (native file tools Phase 0, check 3)."
+    }
+  ]
+}

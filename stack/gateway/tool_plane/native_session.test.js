@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { commitRecord, conflictText, createNativeSession, divergenceText } from "./native_session.js";
+import { applyRefusedText, commitRecord, conflictText, createNativeSession, divergenceText } from "./native_session.js";
 
 const EDIT = { id: "t1", name: "Edit", path: "a.py", input: { file_path: "/work/project/a.py", old_string: "x", new_string: "y" }, allow: true };
 const tools = [{ name: "Read" }];
@@ -127,6 +127,39 @@ test("a rewind not kept is told in a note on the request's user message, in that
 
 const refusedNote = "GAS did not keep the rewind of /work/project/b.py: the policy does not allow it. It holds what it held before the rewind; read it again before you change it.";
 const conflictNote = "GAS did not keep the rewind of /work/project/c.py: a command changed it since it was last kept, so it holds what that command left. Read it again before you change it.";
+
+test("an apply AXIS refuses stops the session with apply_refused, its own reason, recorded and never swallowed", async () => {
+  const s = createNativeSession({
+    commit: async () => {
+      throw new Error("rejected: apply_refused: a.py: write: Permission denied (exit 1: AXIS: denied)");
+    },
+  });
+  s.announce([EDIT]);
+  s.observe(request([result("t1")]));
+  const out = await s.sync({}, "L1");
+  assert.equal(s.stopped, null, "it is no divergence");
+  assert.equal(s.stopText, applyRefusedText(out.apply_refused));
+  assert.match(s.stopText, /refused \(rejected: apply_refused: a\.py: write/);
+  assert.deepEqual([commitRecord(out).apply_refused, commitRecord(out).divergence], [out.apply_refused, []]);
+  const other = createNativeSession({ commit: async () => Promise.reject(new Error("view: scan 3 is not the last scan")) });
+  await assert.rejects(other.sync({}, "L1"), /not the last scan/, "any other failure is the request's, not a stop");
+  assert.equal(other.stopText, null);
+});
+
+test("a rewind of the conversation only: a shorter history is no error, needs no result of its own, and commits nothing new", async () => {
+  const commits = [];
+  const s = createNativeSession({ commit: async (sandbox, q) => (commits.push(q), { scan: { changes: [] }, apply: { applied: [], conflicts: [{ path: "a.py" }] } }) });
+  s.announce([EDIT]);
+  s.observe(request([result("t1")]));
+  await s.sync({}, "L1");
+  const shorter = { tools, messages: [{ role: "user", content: "start over from here" }] };
+  s.observe(shorter);
+  assert.equal(s.isSyncPoint(shorter), true);
+  assert.equal(s.rewrite(shorter), 0, "the conflicted call left the history: it is never looked up");
+  await s.sync({}, "L1", { body: shorter });
+  assert.deepEqual(commits.at(-1).calls, []);
+  assert.equal(s.stopText, null);
+});
 
 test("divergence stops the session, with why", async () => {
   const divergence = [{ path: "c.txt", why: "changed with no call announced" }];

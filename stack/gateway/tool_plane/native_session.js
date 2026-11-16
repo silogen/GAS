@@ -40,6 +40,11 @@ export const rewindRefusedText = (path, reason) =>
 export const rewindConflictText = (path) =>
   `GAS did not keep the rewind of ${path}: a command changed it since it was last kept, so it holds what that command left. Read it again before you change it.`;
 
+/** Why the session stopped when AXIS refused the apply: a call was judged
+ *  before it ran, so this is a fault in GAS, never the model's. */
+export const applyRefusedText = (why) =>
+  `GAS stopped this session: writing the files the harness changed into the lease was refused (${why}). Each change had been judged first, so this is a fault in GAS, recorded for its maintainers. Nothing from that point was kept.`;
+
 /** Why the session stopped, for the refusal of each later request. */
 export const divergenceText = (divergence) =>
   `GAS stopped this session: files in ${GUEST_PROJECT_PATH} changed in a way no announced file call explains (${divergence
@@ -67,9 +72,11 @@ export function commitRecord(outcome) {
     rewinds_refused: outcome.refused ?? [],
     baseline: outcome.apply?.baseline ?? [],
     divergence: outcome.apply === null ? (outcome.decision?.divergence ?? []) : [],
+    ...(outcome.apply_refused ? { apply_refused: outcome.apply_refused } : {}),
     applied_by: "tool_user",
   };
-  const any = record.applied.length || record.conflicts.length || record.rewinds_refused.length || record.baseline.length || record.divergence.length;
+  const any =
+    record.applied.length || record.conflicts.length || record.rewinds_refused.length || record.baseline.length || record.divergence.length || record.apply_refused;
   return any ? record : null;
 }
 
@@ -100,6 +107,7 @@ export function createNativeSession({ commit = commitView, baseline = DEFAULT_BA
   /** Notes for the model, each on the user message it was first added to. */
   const notes = [];
   let stopped = null;
+  let applyRefused = null;
 
   const record = (path, file, lease) => {
     const state = { hash: file?.hash ?? null, executable: Boolean(file?.executable), lease };
@@ -108,8 +116,18 @@ export function createNativeSession({ commit = commitView, baseline = DEFAULT_BA
   };
 
   return {
+    /** The divergence that stopped the session, or null. */
     get stopped() {
       return stopped;
+    },
+    /** Why every later request is refused: divergence, or the apply refused. */
+    get stopText() {
+      if (applyRefused) return applyRefusedText(applyRefused);
+      return stopped ? divergenceText(stopped) : null;
+    },
+    /** Stops the session: the apply (or what it needs) was refused. */
+    failApply(why) {
+      applyRefused ??= why;
     },
     pending: () => pending.map((p) => ({ ...p })),
     /** The states `path` held this session, oldest first. */
@@ -146,7 +164,14 @@ export function createNativeSession({ commit = commitView, baseline = DEFAULT_BA
      *  the notes added. */
     async sync(sandbox, lease, { policy, body } = {}) {
       const calls = pending.filter((p) => p.status !== "announced");
-      const outcome = await commit(sandbox, { lease, calls, baseline, policy, states, ...(judgeRewind ? { judgeRewind } : {}) });
+      let outcome;
+      try {
+        outcome = await commit(sandbox, { lease, calls, baseline, policy, states, ...(judgeRewind ? { judgeRewind } : {}) });
+      } catch (e) {
+        if (!/apply_refused/.test(String(e?.message))) throw e;
+        applyRefused ??= String(e.message);
+        return { scan: null, decision: { divergence: [] }, apply: null, apply_refused: applyRefused, calls, conflicted: [], told: [] };
+      }
       if (outcome.apply === null) {
         stopped = outcome.decision.divergence;
         return { ...outcome, calls, conflicted: [], told: [] };

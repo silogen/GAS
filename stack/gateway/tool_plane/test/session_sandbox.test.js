@@ -20,6 +20,7 @@ import {
   sandboxProfile,
   harnessLaunchFromEnv,
   harnessStartReasons,
+  nativeFileToolsStartReasons,
   sessionSandboxFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
@@ -653,6 +654,55 @@ test("harnessStartReasons: nothing with the harness on the host; in the VM, ever
     "HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper",
     "HARNESS_ARGV must be a JSON array of strings",
   ]);
+});
+
+const STAGED_ARGV = JSON.stringify([
+  "/harness/bin/claude", "--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write",
+  "--mcp-config", "/home/harness/.mcp.json", "--allowedTools", "mcp__axis__run", "--disallowedTools", "Task,Bash,Glob,Grep",
+  "--permission-mode", "default",
+]);
+const STAGED = {
+  GAS_NATIVE_FILE_TOOLS: "staged",
+  HARNESS_IN_VM: "1",
+  HARNESS_TTY: "1",
+  SANDBOX_PROFILE: "high_assurance",
+  SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock",
+  GAS_UNGOVERNED_TOOLS: "refuse",
+  HARNESS_ARGV: STAGED_ARGV,
+};
+
+test("GAS_NATIVE_FILE_TOOLS=staged starts only in the session VM's own interface on Firecracker, everything else stripped, under the hook-safe flags", () => {
+  assert.deepEqual(nativeFileToolsStartReasons({}), [], "off by default");
+  assert.deepEqual(nativeFileToolsStartReasons({ GAS_NATIVE_FILE_TOOLS: "off", HARNESS_IN_VM: "0" }), []);
+  assert.deepEqual(nativeFileToolsStartReasons({ GAS_NATIVE_FILE_TOOLS: "on" }), ["GAS_NATIVE_FILE_TOOLS must be off or staged, got on"]);
+  if (process.platform !== "win32") {
+    assert.deepEqual(nativeFileToolsStartReasons(STAGED), []);
+    assert.deepEqual(nativeFileToolsStartReasons({ ...STAGED, GAS_UNGOVERNED_TOOLS: "strip-all" }), []);
+  }
+  const why = (over) => nativeFileToolsStartReasons({ ...STAGED, ...over }).join("\n");
+  assert.match(why({ HARNESS_IN_VM: "0" }), /needs HARNESS_IN_VM=1/);
+  assert.match(why({ HARNESS_TTY: "" }), /needs HARNESS_TTY=1/);
+  assert.match(why({ SANDBOX_PROFILE: "standard" }), /SANDBOX_PROFILE=high_assurance on Firecracker/);
+  assert.match(why({ SANDBOX_SOCKET: "" }), /needs SANDBOX_SOCKET/);
+  for (const mode of ["", "keep", "strip"]) assert.match(why({ GAS_UNGOVERNED_TOOLS: mode }), /GAS_UNGOVERNED_TOOLS=strip-all or refuse/, mode);
+  assert.match(why({ HARNESS_CWD: "/home/harness" }), /the harness at \/work\/project/);
+  const argv = (edit) => JSON.stringify(edit(JSON.parse(STAGED_ARGV)));
+  assert.match(why({ HARNESS_ARGV: argv((a) => ["/harness/bin/claude", "--bare", ...a.slice(1)]) }), /no --bare/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x, i) => x !== "--setting-sources" && a[i - 1] !== "--setting-sources")) }), /--setting-sources ""/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x) => x !== "--strict-mcp-config")) }), /--strict-mcp-config/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Read,Edit,Write" ? "Read,Edit,Write,Bash" : x))) }), /--tools Read,Edit,Write/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Task,Bash,Glob,Grep" ? "Task,Bash,Edit" : x))) }), /--disallowedTools without Edit/);
+});
+
+test("under GAS_NATIVE_FILE_TOOLS=staged the harness starts on its view at /work/project, which the broker's receipt covers", () => {
+  const launch = harnessLaunchFromEnv(STAGED, { token: "tok" });
+  assert.equal(launch.view, true);
+  assert.equal(launch.cwd, "/work/project");
+  assert.deepEqual(Object.keys(JSON.parse(launch.claudeJson).projects), ["/work/project"], "the project's trust is for the view's path");
+  const off = harnessLaunchFromEnv({ ...STAGED, GAS_NATIVE_FILE_TOOLS: "off" }, { token: "tok" });
+  assert.equal(off.view, undefined);
+  assert.equal(off.cwd, "/home/harness");
+  assert.notEqual(harnessDigest(launch), harnessDigest({ ...launch, view: false }));
 });
 
 test("HARNESS_TTY starts the harness's own interface on a terminal, detached, and says who it's for", () => {

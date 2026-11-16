@@ -46,6 +46,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
+import { GUEST_PROJECT_PATH } from "./native_files.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
@@ -192,6 +193,54 @@ export function harnessStartReasons(env = process.env) {
   return reasons;
 }
 
+const NATIVE_TOOLS = ["Read", "Edit", "Write"];
+
+/** Why a gateway started with `env` would refuse GAS_NATIVE_FILE_TOOLS=staged:
+ *  Claude Code's own Read, Edit and Write run only on its view in a session
+ *  microVM, in its own interface (where rewind and the diff view are), with
+ *  every other native tool stripped, launched with the flags that keep a
+ *  project's hooks, settings and MCP servers out (Phase 0, batch C). Empty
+ *  when the setting is off. */
+export function nativeFileToolsStartReasons(env = process.env) {
+  const mode = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
+  if (mode === "off") return [];
+  if (mode !== "staged") return [`GAS_NATIVE_FILE_TOOLS must be off or staged, got ${mode}`];
+  const reasons = [];
+  const needs = (what) => reasons.push(`GAS_NATIVE_FILE_TOOLS=staged needs ${what}`);
+  if (/^(0|false|off|no)$/i.test(String(env.HARNESS_IN_VM ?? "").trim())) needs("HARNESS_IN_VM=1: the harness works on its view in the session VM");
+  if (!envFlagOn(env.HARNESS_TTY)) needs("HARNESS_TTY=1: rewind and the diff view are only in Claude Code's own interface");
+  const profile = sandboxProfile(env);
+  if (profile.requireAssurance !== "high" || profile.microvmBackend !== "firecracker") {
+    needs("SANDBOX_PROFILE=high_assurance on Firecracker: the container backend runs on the host's kernel");
+  }
+  if (!String(env.SANDBOX_SOCKET ?? "").trim()) needs("SANDBOX_SOCKET, a session microVM helper with the view drive");
+  if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim())) {
+    needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Bash and Task among them, stays stripped");
+  }
+  const cwd = String(env.HARNESS_CWD ?? "").trim();
+  if (cwd && cwd !== GUEST_PROJECT_PATH) needs(`the harness at ${GUEST_PROJECT_PATH}, its view (HARNESS_CWD is ${cwd})`);
+  let argv = null;
+  try {
+    argv = JSON.parse(String(env.HARNESS_ARGV ?? ""));
+  } catch {
+    argv = null;
+  }
+  if (Array.isArray(argv)) {
+    const after = (flag) => (argv.indexOf(flag) >= 0 ? argv[argv.indexOf(flag) + 1] : undefined);
+    const listed = (value) => String(value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const flags = [];
+    if (argv.includes("--bare")) flags.push("no --bare, which offers no Write");
+    if (after("--setting-sources") !== "") flags.push('--setting-sources ""');
+    if (!argv.includes("--strict-mcp-config")) flags.push("--strict-mcp-config");
+    const tools = listed(after("--tools"));
+    if (tools.length !== NATIVE_TOOLS.length || !NATIVE_TOOLS.every((t) => tools.includes(t))) flags.push("--tools Read,Edit,Write");
+    const disallowed = listed(after("--disallowedTools")).filter((t) => NATIVE_TOOLS.includes(t));
+    if (disallowed.length) flags.push(`--disallowedTools without ${disallowed.join(", ")}`);
+    if (flags.length) needs(`a HARNESS_ARGV with ${flags.join(", ")} (axis_guest_claude_tty_argv builds it under the setting)`);
+  }
+  return reasons;
+}
+
 /** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
  *  starts on, until a client attaches and sends its own size. */
 function harnessTerminalSize(env) {
@@ -277,7 +326,10 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
         },
       })
     : undefined;
-  const cwd = String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness";
+  // GAS_NATIVE_FILE_TOOLS=staged: the harness works on its view, at the
+  // project path, where the runner mounts it (native_view.js fills it).
+  const view = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
+  const cwd = String(env.HARNESS_CWD || (view ? GUEST_PROJECT_PATH : "/home/harness")).trim() || "/home/harness";
   // Claude -p will not send /v1/messages without a key. The session's token
   // is the key only when the gateway checks it, since only then does it take
   // the key off before the call goes upstream. The stand-in is not frontier
@@ -310,6 +362,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
       PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
     },
     mcpJson,
+    ...(view ? { view: true } : {}),
     ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
   };
 }

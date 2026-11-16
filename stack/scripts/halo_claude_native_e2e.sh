@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Claude Code's own file tools on its view in the session VM
+# (GAS_NATIVE_FILE_TOOLS=staged): its own interface on a terminal, played by
+# scripts/terminal_drive.py, with a real model behind the gateway.
+#
+#   ARTIFACTS=<dir with firecracker, vmlinux, and a rootfs.ext4 built from this tree> \
+#     CLAUDE_HARNESS_TREE=<dir from pack_claude_harness_tree.sh> GW_ENV=<file> \
+#     bash scripts/halo_claude_native_e2e.sh
+#
+# N1, the gate: a gateway with the setting and without what it needs does not
+# start, and says what it needs.
+# N2, the files: Claude Code starts at /work/project, its view, under the
+# hook-safe flags. Turn 1, its native Write makes notes.txt; turn 2, its native
+# Edit changes it. Each call is judged at the hold and committed at the next
+# request into the turn's lease, by the tool user, recorded in the ledger. A
+# double Escape opens its rewind menu and "Restore code" puts the file back;
+# the next prompt's request commits that as a rewind under the lease it was
+# made in. No divergence, no apply_refused, and the file on the host is the one
+# GAS kept.
+#
+# One PASS, FAIL or SKIP line per check; "halo_claude_native_e2e: PASS" at the end.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+# shellcheck source=./tool_gating.env.sh
+source "$HERE/tool_gating.env.sh"
+axis_product_launch_prep || exit 2
+SANDBOX="$ROOTDIR/isolation_sandbox"
+ARTIFACTS="${ARTIFACTS:?set ARTIFACTS to the dir with firecracker, vmlinux, rootfs.ext4}"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+set +u
+# shellcheck source=/dev/null
+. "$NVM_DIR/nvm.sh" && nvm use 22 >/dev/null 2>&1
+set -u
+[ -n "${GW_ENV:-}" ] && [ -f "$GW_ENV" ] && {
+  # shellcheck source=/dev/null
+  source "$GW_ENV"
+}
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvm not accessible" >&2; exit 1; }
+
+fails=0
+pass() { echo "PASS $*"; }
+fail() { echo "FAIL $*"; fails=$((fails + 1)); }
+skip() { echo "SKIP $*"; }
+
+echo "=== N1: the gate ==="
+gate="$(env -i HOME="$HOME" PATH="$PATH" GAS_NATIVE_FILE_TOOLS=staged HARNESS_IN_VM=0 GAS_UNGOVERNED_TOOLS=keep \
+  node "$ROOTDIR/gateway/unified_server.js" 2>&1 </dev/null)"
+rc=$?
+if [ "$rc" = 2 ] && grep -q 'GAS_NATIVE_FILE_TOOLS=staged needs HARNESS_IN_VM=1' <<<"$gate" \
+  && grep -q 'needs HARNESS_TTY=1' <<<"$gate" && grep -q 'GAS_UNGOVERNED_TOOLS=strip-all or refuse' <<<"$gate"; then
+  pass "N1: the gateway does not start with the setting and without what it needs, and says what"
+else
+  fail "N1: exit $rc: $(tail -c 400 <<<"$gate")"
+fi
+
+if [ -z "${CLAUDE_HARNESS_TREE:-}" ] || [ -z "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
+  skip "N2: needs CLAUDE_HARNESS_TREE and a frontier (GW_ENV with ANTHROPIC_CUSTOM_HEADERS)"
+  [ "$fails" = 0 ] && { echo "halo_claude_native_e2e: PASS"; exit 0; }
+  echo "halo_claude_native_e2e: $fails FAILED"
+  exit 1
+fi
+
+cargo build -q --release --manifest-path "$SANDBOX/Cargo.toml" --bin sandbox-helper --bin axis-channel </dev/null || exit 1
+BIN="$(cargo metadata --manifest-path "$SANDBOX/Cargo.toml" --format-version 1 --no-deps \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
+export AXIS_CHANNEL_BIN="$BIN/axis-channel"
+
+# sun_path is 108 bytes, so $D stays short.
+D=$(TMPDIR="${HVM_TMPDIR:-/tmp}" mktemp -d)
+HELPER_PID=""
+GW_PID=""
+# shellcheck disable=SC2329 # the EXIT trap runs it
+cleanup() {
+  [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null
+  [ -n "$HELPER_PID" ] && kill "$HELPER_PID" 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
+export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
+export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
+export AUDIT_DB=$D/audit.db
+export AXIS_STATE_ROOT=$D/state
+export AXIS_TRACE_STATE=$D/trace.json
+export AXIS_SESSION=session-native
+export AXIS_USER=test AXIS_TENANT=t
+export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-none}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+mkdir -p "$AXIS_STATE_ROOT" "$D/helper" "$D/channel"
+chmod 0700 "$D/channel"
+export AXIS_CHANNEL_DIR="$D/channel"
+HTTP_SOCK="$D/channel/http.sock"
+
+CLAUDE_HARNESS_TREE="$(readlink -f "$CLAUDE_HARNESS_TREE")"
+[ -x "$CLAUDE_HARNESS_TREE/bin/claude" ] || { echo "CLAUDE_HARNESS_TREE needs bin/claude" >&2; exit 1; }
+TREE_MIB="$(du -sm "$CLAUDE_HARNESS_TREE" | awk '{print $1}')"
+HARNESS_MIB=$((TREE_MIB + 128))
+[ "$HARNESS_MIB" -lt 512 ] && HARNESS_MIB=512
+MEM_MIB=1024
+[ "$TREE_MIB" -gt 200 ] && MEM_MIB=2048
+cat > "$D/helper/helper.json" <<EOF
+{
+  "control_socket": "$D/helper/helper.sock",
+  "state_dir": "$D/helper/state",
+  "export_root": "$D/helper/export",
+  "workspace_roots": ["$AXIS_STATE_ROOT"],
+  "require_enforcement": true,
+  "harness_http_unix": "$HTTP_SOCK",
+  "backend": {
+    "kind": "firecracker",
+    "firecracker_bin": "$ARTIFACTS/firecracker",
+    "kernel": "$ARTIFACTS/vmlinux",
+    "rootfs": "$ARTIFACTS/rootfs.ext4",
+    "snapshot_template": true,
+    "view_drive": true,
+    "harness_source": "$CLAUDE_HARNESS_TREE", "harness_size_mib": $HARNESS_MIB, "mem_mib": $MEM_MIB
+  }
+}
+EOF
+RUST_LOG=info "$BIN/sandbox-helper" --config "$D/helper/helper.json" 2>"$D/helper.log" </dev/null &
+HELPER_PID=$!
+for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; done
+[ -S "$D/helper/helper.sock" ] || { cat "$D/helper.log"; exit 1; }
+export SANDBOX_SOCKET="$D/helper/helper.sock"
+ATTACH=(node "$HERE/gas_terminal.mjs" attach)
+DRIVE=(python3 "$HERE/terminal_drive.py")
+PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
+REWIND_RE='Restore.{0,3}the.{0,3}code.{0,3}and/or.{0,3}conversation.{0,3}to.{0,3}the.{0,3}point'
+MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
+  {"expect": "(?i)axis.{0,200}connected", "timeout": 90},
+  {"send": "\u001b"}, {"wait": 1}, {"expect": "'"$PROMPT_RE"'", "timeout": 30},'
+
+# What the ledger shows so far, for the drive's checks and the end.
+cat > "$D/ledger.py" <<'EOF'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
+calls = [r["native_call"] for r in rows("llm.native_call")]
+commits = [r["native_commit"] | {"row_lease": r.get("lease_id")} for r in rows("llm.native_commit")]
+applied = [(c["lease_id"], a["provenance"]) for c in commits for a in c.get("applied", []) if a["path"] == "notes.txt"]
+want = sys.argv[2]
+def wrote():
+    return any(c["tool"] == "Write" and c["verdict"] == "allow" and c["path"] == "notes.txt" for c in calls) and [p for _, p in applied].count("call") >= 1
+def edited():
+    return [p for _, p in applied].count("call") >= 2
+def rewound():
+    return "rewind" in [p for _, p in applied]
+ok = {"wrote": wrote, "edited": edited, "rewound": rewound}[want]()
+print(json.dumps({"calls": [(c["tool"], c["path"], c["verdict"], c.get("reason")) for c in calls], "applied": applied,
+                  "divergence": [d for c in commits for d in c.get("divergence", [])],
+                  "apply_refused": [c["apply_refused"] for c in commits if c.get("apply_refused")],
+                  "dropped": [c.get("dropped_because") for c in commits if c.get("dropped")]}))
+sys.exit(0 if ok else 1)
+EOF
+LEDGER=(python3 "$D/ledger.py" "$AUDIT_DB")
+
+echo "=== N2: Claude Code's own Write, Edit and rewind on its view, through the gateway ==="
+_hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
+# Keyword classification gives "run the build" a Testing turn (ExecuteLocal),
+# whose lease can write; the prompts name nothing Remediation's keywords
+# match (write, create, edit, change...), which an approver would hold.
+FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
+  FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
+  FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
+  FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
+MCP_TOKEN="tok-$(date +%s)-$$"
+export GAS_NATIVE_FILE_TOOLS=staged
+# acceptEdits: Claude Code's own prompt before each edit is the developer's
+# choice; GAS judges the call either way.
+axis_guest_claude_tty_argv acceptEdits || fail "N2: axis_guest_claude_tty_argv"
+export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GAS_UNGOVERNED_TOOLS=refuse
+export SANDBOX_PROFILE=high_assurance
+unset HARNESS_WAIT HARNESS_CWD
+env "${FRONT_ENV[@]}" GATEWAY_BIND=127.0.0.1 node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
+GW_PID=$!
+unset ANTHROPIC_CUSTOM_HEADERS
+on_tty=""
+for _ in $(seq 1 240); do
+  on_tty="$(grep -m1 'terminal in sbx-' "$D/gw.log")" && break
+  kill -0 "$GW_PID" 2>/dev/null || break
+  sleep 0.5
+done
+if [ -z "$on_tty" ]; then
+  fail "N2: the gateway did not start Claude Code on a terminal"
+  tail -20 "$D/gw.log" | sed 's/^/      /'
+else
+  pass "N2: ${on_tty#*] }"
+  json_cmd() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+  cat > "$D/n2.json" <<EOF
+[
+  {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
+              ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"]],
+   "until": "$PROMPT_RE", "timeout": 300},
+  $MCP_READY
+  {"send": "Run the build step: save notes.txt in the current directory, holding the single line hello, using only your built-in file tools (no mcp tool), then reply SAVED.\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" wrote), "code": 0, "retry": 240, "timeout": 30},
+  {"wait": 15},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "Run the build step: in notes.txt, replace hello with goodbye, using only your built-in file tools (no mcp tool), then reply DONE.\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" edited), "code": 0, "retry": 240, "timeout": 30},
+  {"wait": 15},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "\u001b"},
+  {"wait": 0.4},
+  {"send": "\u001b"},
+  {"expect": "$REWIND_RE", "timeout": 20},
+  {"wait": 1},
+  {"send_if": ["(?i)\\\\(current\\\\)", "\u001b[A"]},
+  {"wait": 1},
+  {"send": "\r"},
+  {"choose": "Restore.{0,3}code(?!.{0,3}and)", "timeout": 20},
+  {"wait": 3},
+  {"send_if": ["(?i)restore.{0,3}code(?!.{0,3}and)", "\r"], "within": 400},
+  {"wait": 3},
+  {"send": "\u001b"},
+  {"wait": 2},
+  {"expect": "$PROMPT_RE", "timeout": 60},
+  {"send": "\u0015"},
+  {"wait": 0.5},
+  {"send": "Run the tests step: reply with the single word OK and use no tool.\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" rewound), "code": 0, "retry": 180, "timeout": 30},
+  {"wait": 10},
+  {"send": "\u001d"},
+  {"exit": 0, "timeout": 20}
+]
+EOF
+  if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/n2.bin" --steps "$D/n2.json" -- "${ATTACH[@]}" > "$D/n2.drive" 2>&1; then
+    pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, and its rewind was committed as a rewind"
+  else
+    fail "N2: the drive failed: $(grep -m1 'FAIL' "$D/n2.drive")"
+    tail -4 "$D/n2.drive" | sed 's/^/      /'
+  fi
+  grep -E 'answering|choosing|is there' "$D/n2.drive" | sed 's/^\[drive\]  */  drive: /'
+  echo "  ledger: $("${LEDGER[@]}" rewound 2>&1 | tail -1)"
+  grep -E 'native view|apply_refused|GAS stopped' "$D/gw.log" | tail -8 | sed 's/^/  gateway: /'
+  kill -TERM "$GW_PID" 2>/dev/null
+  for _ in $(seq 1 150); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done
+  GW_PID=""
+  if python3 - "$AUDIT_DB" "$AXIS_STATE_ROOT" <<'EOF'
+import json, os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
+problems = []
+start = rows("axis.session_start")
+nft = start[0].get("native_file_tools") if start else None
+if not nft or nft.get("mode") != "staged" or not str(nft.get("baseline_digest", "")).startswith("sha256:"):
+    problems.append(f"axis.session_start native_file_tools: {nft}")
+commits = [r["native_commit"] for r in rows("llm.native_commit")]
+for c in commits:
+    if c.get("divergence") or c.get("apply_refused") or c.get("dropped"):
+        problems.append(f"a commit that should not be: {c}")
+applied = [(c["lease_id"], a) for c in commits for a in c.get("applied", []) if a["path"] == "notes.txt"]
+calls = [a for _, a in applied if a["provenance"] == "call"]
+rewinds = [(lease, a) for lease, a in applied if a["provenance"] == "rewind"]
+if len({lease for lease, a in applied if a["provenance"] == "call"}) < 2:
+    problems.append(f"the Write and the Edit were not committed in two turns' leases: {applied}")
+if not rewinds:
+    problems.append("no rewind committed")
+else:
+    lease, a = rewinds[-1]
+    path = os.path.join(sys.argv[2], lease, "notes.txt")
+    held = open(path).read() if os.path.exists(path) else None
+    if held != "hello\n":
+        problems.append(f"the lease the rewind was committed in ({lease}) holds {held!r} on the host, not 'hello\\n'")
+    edit = [a for _, a in applied if a["provenance"] == "call"][-1]
+    if a["after"] != edit["before"]:
+        problems.append(f"the rewind's state {a['after']} is not the one before the Edit {edit['before']}")
+for p in problems:
+    print("  " + p)
+if not problems:
+    print(f"  commits: {[(lease[:8], a['provenance'], a['after'][:16] if a['after'] else None) for lease, a in applied]}")
+sys.exit(1 if problems else 0)
+EOF
+  then
+    pass "N2: no divergence, nothing refused or dropped; the session names its baseline; the file on the host is what GAS kept after the rewind"
+  else
+    fail "N2: the ledger and the host's files (above)"
+  fi
+fi
+
+if [ "$fails" = 0 ]; then
+  echo "halo_claude_native_e2e: PASS"
+  rm -rf "$D"
+  exit 0
+fi
+echo "halo_claude_native_e2e: $fails FAILED (kept $D)"
+exit 1

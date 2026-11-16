@@ -147,6 +147,11 @@ print(json.dumps(["/harness/bin/claude", "-p", prompt,
 # bypassPermissions. --strict-mcp-config: the gateway's server, from
 # --mcp-config, is its only one, and it does not take the .mcp.json the runner
 # writes in its working directory for a project's, to approve.
+# GAS_NATIVE_FILE_TOOLS=staged: Claude Code's own Read, Edit and Write work on
+# its view, judged by the gateway. --bare never offers Write, so the launch
+# takes the flags that keep a project's hooks, settings, MCP servers and
+# CLAUDE.md out as --bare does (native file tools Phase 0, batch C), offers
+# those three tools and no other built-in one, and no longer disallows them.
 #   axis_guest_claude_tty_argv [<permission mode>]
 axis_guest_claude_tty_argv() {
   local mode="${1:-default}"
@@ -155,10 +160,15 @@ axis_guest_claude_tty_argv() {
     return 2
   fi
   HARNESS_ARGV="$(python3 -c 'import json, sys
-mode, allowed, disallowed = sys.argv[1:4]
-print(json.dumps(["/harness/bin/claude",
-  "--bare", "--mcp-config", "/home/harness/.mcp.json", "--strict-mcp-config",
+mode, allowed, disallowed, native = sys.argv[1:5]
+mcp = ["--mcp-config", "/home/harness/.mcp.json"]
+if native == "staged":
+    isolation = ["--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write", *mcp]
+    disallowed = ",".join(t for t in disallowed.split(",") if t not in ("Read", "Edit", "Write"))
+else:
+    isolation = ["--bare", *mcp, "--strict-mcp-config"]
+print(json.dumps(["/harness/bin/claude", *isolation,
   "--allowedTools", allowed, "--disallowedTools", disallowed,
-  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "${GAS_NATIVE_FILE_TOOLS:-off}")" || return 2
   export HARNESS_ARGV
 }
