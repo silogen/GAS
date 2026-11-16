@@ -284,6 +284,36 @@ prefix of seven characters or more. In a live session the commit finds no
 view filled yet; the fill at each turn's lease comes with lease switches
 (Phase 5).
 
+## Phase 4: Claude Code's rewind taken as a revert, by a test harness (`a39a7ca`)
+
+A change with no call that takes a file back to a state it held this session
+is a rewind. Each commit that applies records its files' states with the
+lease; a state this lease held is taken, one from an earlier lease is judged
+again as a Write of that content, and a refused rewind has its view copy
+reset by the runner (`view_apply`'s new `reset`), with a note to the model on
+the request's user message. On Halo, with the Rust tests (the reset's by
+name), the whole unit suite (1,757 tests, the rewind's by name), a rootfs
+rebuilt from the branch, and every VM e2e before it and the terminal e2e as
+regressions, all passing, `view_rewind_e2e.mjs` drove the gateway's own
+session against the runner:
+
+- **Taken:** an Edit and then its rewind, a state this lease held, applied
+  without judging the content again and marked `rewind` in the ledger with
+  no call; a file made this session and rewound away, removed from the lease.
+- **Judged again:** a rewind to an earlier lease's state, judged as a Write
+  of that content, then applied.
+- **Refused, never a failure:** not applied, the view's copy reset to the
+  lease's, the model told in a note on the request's message, the refusal in
+  the ledger, and the next commit found nothing.
+- **Overtaken:** a rewind of a file a command changed since is a conflict:
+  not applied, the view's copy reset, the model told.
+- **Never held:** a revert to content the file never held this session is
+  divergence; nothing applied and the session stopped.
+
+The judge was a stand-in (it refused "secret"); the policy engines behind
+the real one (`judgeRewind`) are covered by the unit tests. A ReadOnly lease
+takes no rewind until approval is wired (#139).
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
