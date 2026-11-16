@@ -259,12 +259,13 @@ ANTHROPIC_BASE_URL=https://your-gateway ANTHROPIC_AUTH_TOKEN=<token> bash run_sw
 >
 > This applies to every test below.
 
-Green means: Claude Code emitted `mcp__axis__run`, the edit was persisted to
-the repo under the sandbox, the `axis.toolcall` events are in the SQLite audit
-DB, and the graded FAIL_TO_PASS test passes (`SOLVED=yes`). See
+Green means: Claude Code emitted `mcp__axis__run` under its turn's lease, which
+started with the task's files, the edit came back to the checkout, the
+`axis.toolcall` events are in the SQLite audit DB, and the graded FAIL_TO_PASS
+test passes (`SOLVED=yes`). See
 [`claude_code/README.md`](./tests/agent_harness_integrations/claude_code/README.md).
-Claude Code sends its inference straight to the key's endpoint here, so this
-test governs the tool plane only; `smoke.sh` covers the inference plane.
+Claude Code's model calls go through the standalone inference proxy, which
+classifies the turn and forwards them to the key's endpoint.
 
 ## Quick start B — a gaia agent through the same connector
 
