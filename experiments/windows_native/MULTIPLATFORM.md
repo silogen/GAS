@@ -183,9 +183,10 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
     is 6.18. On WSL2 it showed as sync-back archives with repeated 32 KiB
     blocks; in 40 back-to-back 23 MB exports with the host loaded, 33 failed
     on 1.13.1 and none on 1.17.0 (none in 80 more runs, and none unloaded).
-    `guest/fetch-firecracker.sh` should move to 1.17.0 after a rerun of the
-    Linux end-to-end tests on bare metal; the timings above use 1.17.0 with
-    the same kernel and an unchanged rootfs apart from the runner.
+    `guest/fetch-firecracker.sh` and `platforms/halo/versions.env` now pin
+    1.17.0, after a rerun of the Linux end-to-end tests on bare metal; the
+    timings above use 1.17.0 with the same kernel and an unchanged rootfs
+    apart from the runner.
 11. **The snapshot template is built before the control socket exists**:
     1.5 to 1.8 s normally, over 10 s when the host is short of memory.
     Anything waiting for a snapshot helper should wait for the socket for

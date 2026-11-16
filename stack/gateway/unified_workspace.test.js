@@ -9,6 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,7 +17,12 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
+import { LEASE_OP, LEASE_STATE, walkForPublish } from "../shared/lease_authority.js";
+import { ZERO_OID } from "../shared/publish.js";
+import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { conversationsDir, readBinding } from "../shared/work_conversation.js";
+import { startBrokerProcess } from "../broker/test_support.js";
+import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -55,6 +61,8 @@ function emulatedHelper(stateRoot) {
       },
     };
   };
+  /** `fail.sync`: every sync-back fails, as a corrupt export does. */
+  const fail = { sync: false };
   let n = 0;
   const create = async () => {
     const id = `sbx-${++n}`;
@@ -74,6 +82,7 @@ function emulatedHelper(stateRoot) {
       },
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", id, path });
+        if (fail.sync) throw new Error("extract: archive arrived with another sha256");
         if (gate) {
           const held = gate;
           held.reach();
@@ -96,7 +105,7 @@ function emulatedHelper(stateRoot) {
       },
     };
   };
-  return { create, calls, hold, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
+  return { create, calls, hold, fail, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
 }
 
 async function fixture(extra = {}) {
@@ -316,6 +325,317 @@ test("sandbox: an idle sandbox is synced back and destroyed before the helper co
     assert.equal(read.event.sandbox.id, "sbx-2");
   } finally {
     await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a turn whose previous turn did not sync back runs nothing; once it syncs, the next turn has its files", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const t1 = (await gw.runTool("write notes.txt hello from turn 1")).event.lease_id;
+    const root = gw.identity.lineage.campaign_id;
+    const head = () => JSON.parse(readFileSync(join(`${f.env.AXIS_STATE_ROOT}.heads`, `${root}.json`), "utf8")).lease_id;
+
+    helper.fail.sync = true;
+    await gw.classifyRequest(newTurn("run the tests"));
+    const refused = await gw.runTool("write other.txt from turn 2");
+    const t2 = refused.event.lease_id;
+    assert.deepEqual([refused.ran, refused.event.decision, refused.event.block_reason], [false, "block", "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /^\[blocked\] workspace not seeded.*: source_not_synced: .*another sha256.*command was not run/);
+    assert.equal(helper.calls.some((c) => c.op === "exec" && c.cwd === t2), false, "nothing ran on turn 2's lease");
+    assert.equal(head(), t1);
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual(
+      [seed.lease_id, seed.source_lease_id, seed.refused, seed.head_before, seed.head_advanced],
+      [t2, t1, "source_not_synced", t1, false],
+    );
+    assert.match(seed.sync_error, /another sha256/);
+
+    helper.fail.sync = false;
+    await gw.classifyRequest(newTurn("run the tests again"));
+    const read = await gw.runTool("read notes.txt");
+    assert.equal(read.result.stdout, "hello from turn 1\n");
+    const reseeded = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([reseeded.source_lease_id, reseeded.head_before, reseeded.head_advanced], [t1, t1, true]);
+    assert.equal(head(), read.event.lease_id);
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: after a gateway that ran the work dies, its next session does not copy the stale host files", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
+  const dead = createUnifiedGateway({ env: { ...f.env }, createSandbox: helpers[0].create });
+  let resumed = null;
+  try {
+    await dead.classifyRequest(newTurn("run the build"));
+    const t1 = (await dead.runTool("write notes.txt only in the sandbox")).event.lease_id;
+    const root = dead.identity.lineage.campaign_id;
+    // No close: the process died with turn 1 still in its sandbox.
+    resumed = createUnifiedGateway({
+      env: { ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root },
+      createSandbox: helpers[1].create,
+    });
+    await resumed.classifyRequest(newTurn("run the tests"));
+    const refused = await resumed.runTool("read notes.txt");
+    assert.equal(refused.event.block_reason, "workspace_not_seeded");
+    assert.match(refused.mcpText, /: source_lost: .*AXIS_NEW_WORK/);
+    assert.equal(helpers[1].calls.some((c) => c.op === "exec"), false);
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([seed.source_lease_id, seed.refused, seed.sync_error], [t1, "source_lost", "sandbox_lost"]);
+  } finally {
+    await resumed?.close();
+    await dead.close();
+    for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox, with the broker: a turn whose previous turn did not sync back runs nothing", async (t) => {
+  const broker = await startBrokerProcess(t);
+  // The broker's ledger is the only one: the gateway has no AUDIT_DB of its own.
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    await gw.runTool("write notes.txt hello from turn 1");
+    helper.fail.sync = true;
+    await gw.classifyRequest(newTurn("run the tests"));
+    const refused = await gw.runTool("write other.txt from turn 2");
+    assert.deepEqual([refused.ran, refused.event.decision, refused.event.block_reason], [false, "block", "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /: source_not_synced: .*another sha256.*command was not run/);
+    assert.equal(helper.calls.some((c) => c.op === "exec" && c.cwd === refused.event.lease_id), false, "nothing ran on turn 2's lease");
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a sync-back that failed and a gateway that died after it still leave the next session no stale lease to run on", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
+  const dead = createUnifiedGateway({ env: { ...f.env }, createSandbox: helpers[0].create });
+  let resumed = null;
+  try {
+    await dead.classifyRequest(newTurn("run the build"));
+    const t1 = (await dead.runTool("write notes.txt only in the sandbox")).event.lease_id;
+    const root = dead.identity.lineage.campaign_id;
+    const head = () => JSON.parse(readFileSync(join(`${f.env.AXIS_STATE_ROOT}.heads`, `${root}.json`), "utf8")).lease_id;
+    helpers[0].fail.sync = true;
+    await dead.classifyRequest(newTurn("run the tests"));
+    assert.equal((await dead.runTool("read notes.txt")).event.block_reason, "workspace_not_seeded");
+    assert.equal(head(), t1);
+    // No close: the process died with turn 1's files only in its sandbox.
+    resumed = createUnifiedGateway({
+      env: { ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root },
+      createSandbox: helpers[1].create,
+    });
+    await resumed.classifyRequest(newTurn("run the tests again"));
+    const refused = await resumed.runTool("read notes.txt");
+    assert.deepEqual([refused.ran, refused.event.block_reason], [false, "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /: source_lost: .*AXIS_NEW_WORK/);
+    assert.equal(helpers[1].calls.some((c) => c.op === "exec"), false);
+    assert.equal(head(), t1, "the head stays on the lease whose files are in the lost sandbox");
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([seed.source_lease_id, seed.refused, seed.head_advanced], [t1, "source_lost", false]);
+  } finally {
+    await resumed?.close();
+    await dead.close();
+    for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a first import that fails is tried again on the lease's next call, not read as a lost sandbox", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  let failNext = true;
+  const create = async () => {
+    const sandbox = await helper.create();
+    const importPath = sandbox.importPath;
+    sandbox.importPath = async (path) => {
+      if (failNext && !path.endsWith("/inbox")) {
+        failNext = false;
+        throw new Error("pack failed: transient");
+      }
+      return importPath(path);
+    };
+    return sandbox;
+  };
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const first = await gw.runTool("write a.txt one");
+    assert.equal(first.result.code, 125, "the call whose import failed is refused by the sandbox");
+    assert.match(first.result.stderr, /pack failed: transient/);
+    const lease = first.event.lease_id;
+    assert.equal(existsSync(join(inSandboxDir(f.env.AXIS_STATE_ROOT), lease)), false, "no command ran, so no mark");
+
+    const second = await gw.runTool("write b.txt two");
+    assert.equal(second.ran, true, "the next call imports again and runs");
+    assert.equal(helper.calls.filter((c) => c.op === "import" && c.path.endsWith(lease)).length >= 1, true);
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("an export keeps its turn's lease ACTIVE past the turn, so a push in a later turn is granted; its children and other turns' leases end", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  const db = new Database(f.env.AUDIT_DB, { readonly: true });
+  const row = (id) => db.prepare("SELECT lease_id, parent_lease_id, state FROM leases WHERE lease_id = ?").get(id) ?? null;
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const wrote = await gw.runTool("write notes.txt exported from turn 1");
+    assert.equal(wrote.ran, true);
+    const t1 = wrote.event.lease_id;
+    const exported = await gw.runTool("export notes.txt");
+    assert.equal(exported.ran, true);
+    assert.equal(exported.result.code, 0, exported.result.stderr);
+    const minted = gw.sink.applyLeaseCommand({ command_id: "mint:t1-child", op: LEASE_OP.mint, lease_id: "t1-child", parent_lease_id: t1 });
+    assert.equal(minted.ok, true, minted.error || minted.code);
+
+    await gw.classifyRequest(newTurn("run the tests"));
+    const other = await gw.runTool("write other.txt not exported");
+    const t2 = other.event.lease_id;
+    assert.notEqual(row("t1-child").state, LEASE_STATE.ACTIVE, "a lease under the exporting turn's ends with the turn");
+    const ended = db.prepare("SELECT data FROM events WHERE event = 'axis.turn_end'").all().map((r) => JSON.parse(r.data).turn_end);
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0].lease_id, t1);
+    assert.deepEqual(ended[0].kept, [t1]);
+    assert.ok(ended[0].revoked.includes("t1-child") && !ended[0].revoked.includes(t1), JSON.stringify(ended[0].revoked));
+    for (const id of ended[0].revoked) assert.notEqual(row(id).state, LEASE_STATE.ACTIVE, id);
+
+    await gw.classifyRequest(newTurn("run the tests again"));
+    assert.equal((await gw.runTool("read notes.txt")).result.stdout, "exported from turn 1\n");
+    assert.equal(row(t1).state, LEASE_STATE.ACTIVE, "the exporting turn's lease outlives its turn");
+    assert.equal(walkForPublish(row, t1).ok, true, "a push from that writer is granted");
+    assert.notEqual(row(t2).state, LEASE_STATE.ACTIVE, "a turn that exported nothing still ends with its turn");
+
+    await gw.close();
+    assert.notEqual(row(t1).state, LEASE_STATE.ACTIVE, "the session's end retires the exported lease");
+  } finally {
+    await gw.close().catch(() => {});
+    db.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("a turn narrowed for taint after its export keeps the export's writer, so a push in a later turn is granted", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const tokenFile = join(f.dir, "dc.token");
+  writeFileSync(tokenFile, dc.token);
+  const upstream = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const env = {
+    ...f.env,
+    GATEWAY_APPROVER: "ops",
+    GAS_INGRESS: "on",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: tokenFile,
+    LEMON_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
+    LEMON_TRANSLATE_LOCAL: "0",
+  };
+  const gw = createUnifiedGateway({ env, createSandbox: helper.create });
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  const post = async (messages) => {
+    const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", max_tokens: 16, messages }),
+    });
+    await res.text();
+    return res.status;
+  };
+  const db = new Database(f.env.AUDIT_DB, { readonly: true });
+  const row = (id) => db.prepare("SELECT lease_id, parent_lease_id, state FROM leases WHERE lease_id = ?").get(id) ?? null;
+  const fix = { role: "user", content: "apply the fix and patch the production file" };
+  const outside = [
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_q", name: "mcp__qa__ask", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_q", content: "Anchor the regex at both ends." }] },
+  ];
+  try {
+    assert.equal(await post([fix]), 200);
+    const wrote = await gw.runTool("write notes.txt exported before the taint");
+    assert.equal(wrote.event.envelope, "WriteCapable");
+    const t1 = wrote.event.lease_id;
+    const exported = await gw.runTool("export notes.txt");
+    assert.equal(exported.ran, true);
+    assert.equal(exported.result.code, 0, exported.result.stderr);
+
+    assert.equal(await post([fix, ...outside]), 200);
+    const [taint] = db.prepare("SELECT data FROM events WHERE event = 'axis.taint'").all().map((r) => JSON.parse(r.data).taint);
+    assert.equal(taint.narrowed.from.lease_id, t1);
+    assert.deepEqual(taint.narrowed.kept, [t1]);
+    const narrowed = await gw.runTool("read notes.txt");
+    assert.equal(narrowed.event.envelope, "ReadOnly");
+    assert.notEqual(narrowed.event.lease_id, t1);
+    assert.equal(row(t1).state, LEASE_STATE.ACTIVE, "narrowing does not revoke the export's writer");
+
+    const later = [fix, ...outside, { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "run the tests" }];
+    assert.equal(await post(later), 200);
+    const t2 = (await gw.runTool("read notes.txt")).event.lease_id;
+    assert.notEqual(t2, narrowed.event.lease_id);
+    assert.notEqual(row(narrowed.event.lease_id).state, LEASE_STATE.ACTIVE, "the narrowed lease ends with its turn");
+    assert.equal(row(t1).state, LEASE_STATE.ACTIVE);
+
+    const campaign = gw.identity.lineage.campaign_id;
+    const frozen = gw.sink.campaignPublishExport(campaign);
+    assert.equal(frozen.ok, true, frozen.reason);
+    assert.equal(frozen.writer_lease_id, t1);
+    const publisher = gw.sink.applyLeaseCommand({
+      command_id: "mint:publisher",
+      op: LEASE_OP.mint,
+      lease_id: "publisher",
+      parent_lease_id: campaign,
+      envelope: "WriteCapable",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main" }],
+    });
+    assert.equal(publisher.ok, true, publisher.error || publisher.code);
+    const grant = gw.sink.recordPublishGrant({
+      command_id: "push-after-taint",
+      publish_lease_id: "publisher",
+      writer_lease_id: frozen.writer_lease_id,
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: frozen.manifest,
+      commit_sha: "b".repeat(40),
+      precondition: ZERO_OID,
+    });
+    assert.equal(grant.ok, true, grant.reason);
+
+    await gw.close();
+    assert.notEqual(row(t1).state, LEASE_STATE.ACTIVE, "the session's end retires the kept writer");
+  } finally {
+    await new Promise((r) => gw.httpServer.close(r));
+    await gw.close().catch(() => {});
+    db.close();
+    await dc.close();
+    upstream.close();
     helper.cleanup();
     await f.cleanup();
   }

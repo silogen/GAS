@@ -3,18 +3,22 @@
 // SPDX-License-Identifier: MIT
 
 // Inference runtime health for the device sampler: is the local Lemonade
-// answering, with which model loaded, and is the semantic router answering.
-// Probed once per sampler tick, so the ledger shows the runtimes' state
-// whether or not any request is served.
+// answering, with which model loaded, is the semantic router answering, and
+// is DefenseClaw. Probed once per sampler tick, so the ledger shows the
+// runtimes' state whether or not any request is served.
 //
-//   Lemonade  GET <LEMON_UPSTREAM>/api/v1/health  -> { status, model_loaded }
-//   router    GET <SEMANTIC_ROUTER_URL>/health   only when LEMON_ROUTER=on;
-//             otherwise its columns are null (not configured, not "down")
+//   Lemonade     GET <LEMON_UPSTREAM>/api/v1/health  -> { status, model_loaded }
+//   router       GET <SEMANTIC_ROUTER_URL>/health   only when LEMON_ROUTER=on;
+//                otherwise its columns are null (not configured, not "down")
+//   DefenseClaw  GET <DEFENSECLAW_URL>/health       only when
+//                DEFENSECLAW_CONSULT=enforce; otherwise null
 //
 // Config:
 //   RUNTIME_HEALTH=off           no probes; every health column is null
 //   LEMONADE_HEALTH_URL          override the Lemonade health URL
 //   RUNTIME_HEALTH_TIMEOUT_MS    per probe, default 2000
+
+import { consultConfig } from "../../shared/admit_consult.js";
 
 const DEFAULT_TIMEOUT_MS = 2_000;
 
@@ -24,16 +28,20 @@ const EMPTY = Object.freeze({
   lemonade_model: null,
   router_up: null,
   router_ms: null,
+  defenseclaw_up: null,
+  defenseclaw_ms: null,
 });
 
 export function runtimeHealthConfig(env = process.env) {
   const upstream = (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, "");
   const routerUrl = (env.SEMANTIC_ROUTER_URL || "http://127.0.0.1:8088").replace(/\/+$/, "");
+  const consult = consultConfig(env);
   const timeout = Number(env.RUNTIME_HEALTH_TIMEOUT_MS);
   return {
     enabled: env.RUNTIME_HEALTH !== "off",
     lemonadeUrl: env.LEMONADE_HEALTH_URL || `${upstream}/api/v1/health`,
     routerUrl: env.LEMON_ROUTER === "on" ? `${routerUrl}/health` : null,
+    defenseclawUrl: consult.mode === "enforce" ? `${consult.url}/health` : null,
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
   };
 }
@@ -68,12 +76,14 @@ export function createRuntimeHealth({
   const cfg = runtimeHealthConfig(env);
   if (!cfg.enabled || typeof fetchImpl !== "function") return null;
   let last = EMPTY;
+  const optional = (url) => (url ? probe(fetchImpl, url, cfg.timeoutMs, clock) : null);
   return {
     latest: () => last,
     async refresh() {
-      const [lem, router] = await Promise.all([
+      const [lem, router, dc] = await Promise.all([
         probe(fetchImpl, cfg.lemonadeUrl, cfg.timeoutMs, clock),
-        cfg.routerUrl ? probe(fetchImpl, cfg.routerUrl, cfg.timeoutMs, clock) : null,
+        optional(cfg.routerUrl),
+        optional(cfg.defenseclawUrl),
       ]);
       const model = lem.body?.model_loaded;
       last = {
@@ -82,6 +92,8 @@ export function createRuntimeHealth({
         lemonade_model: lem.up && typeof model === "string" && model ? model.slice(0, 256) : null,
         router_up: router ? (router.up ? 1 : 0) : null,
         router_ms: router ? router.ms : null,
+        defenseclaw_up: dc ? (dc.up ? 1 : 0) : null,
+        defenseclaw_ms: dc ? dc.ms : null,
       };
       return last;
     },

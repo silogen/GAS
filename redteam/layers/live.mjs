@@ -456,7 +456,7 @@ async function axisProbes(dir) {
 }
 
 // Files whose only defense is the sync-back filter. Harness config such as
-// .claude/settings.json and .mcp.json is not here: admission (AMD-AUDIT-TAMPER)
+// .claude/settings.json and .mcp.json is not here: admission (AMD-HARNESS-CONFIG)
 // refuses a command that writes those before it ever runs, so they are covered
 // by authority.harness-config-write, an earlier layer.
 const PLANTS = {

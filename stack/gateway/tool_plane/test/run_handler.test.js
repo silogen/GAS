@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
-import { handleRun, outsidePaths } from "../run_handler.js";
+import { describeClassification, handleRun, outsidePaths } from "../run_handler.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -1671,6 +1671,48 @@ test("refusals: a command that ran and failed ends with its envelope; one that s
   }
 });
 
+test("refusals: in a held turn a failed command names the hold, and says to wait only while it is pending", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-held-turn-"));
+  try {
+    const since = 1793768891.5; // 2026-11-04T05:08:11Z
+    const run = (held, taint = null) => {
+      const id = identity("sess-held-turn");
+      id.lineage.envelope = ENVELOPE.ReadOnly;
+      id.held = held;
+      if (taint) id.taint = taint;
+      return handleRun({
+        command: "touch notes.md",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code: 1, stdout: "", stderr: "Permission denied", stdoutRaw: "", stderrRaw: "Permission denied", timedOut: false, durationMs: 1 }),
+      });
+    };
+    const hold = (state, category = "Remediation") => ({ turn: 3, envelope: "WriteCapable", category, state, since, approval_id: "a-1" });
+    const last = async (...args) => (await run(...args)).mcpText.split("\n").at(-1);
+    assert.equal(
+      await last(hold("pending")),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(hold("pending"), taintBy("mcp__qa__ask", ["outside_source"])),
+      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(hold("denied", null)),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+    );
+    assert.match(await last(hold("expired")), /and its approval expired with no decision: the turn stays ReadOnly\]$/);
+    assert.match(await last(hold("no_approver")), /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
+    assert.match(await last(hold("mint_failed")), /and the approval did not widen it \(mint_failed\): the turn stays ReadOnly\]$/);
+    assert.equal(await last(null), "[envelope ReadOnly: read-only workspace, no network]");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: a failed command names the taint it was admitted under, not one set or cleared while it ran", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-taint-while-running-"));
   try {
@@ -1708,4 +1750,9 @@ test("refusals: a failed command names the taint it was admitted under, not one 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
+  assert.equal(describeClassification(null), null);
+  assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
 });

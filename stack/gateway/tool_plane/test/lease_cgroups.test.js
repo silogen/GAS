@@ -13,13 +13,18 @@ import { join } from "node:path";
 
 import {
   LeaseCgroups,
+  hostLeaseSettler,
   leaseCgroupsForProcess,
   leaseLimitsDigest,
   leaseLimitsFor,
   ownCgroupPath,
+  runHostLeaseCall,
   runInLeaseCgroup,
 } from "../lease_cgroups.js";
+import { HostLeaseCalls } from "../axis.js";
+import { inSandboxDir } from "../session_sandbox.js";
 import { leaseLimitsPath } from "../../../shared/lease_limits.js";
+import { tmpPath } from "../../../shared/state_namespace.js";
 import { digestFile } from "../../../shared/policy_digest.js";
 
 const PID = 4242;
@@ -160,6 +165,193 @@ test("release kills what is left in the lease's cgroup, then removes it; close r
     assert.equal(existsSync(l3) || existsSync(l4), false);
   }));
 
+test("release says whether the lease's cgroup emptied, once for every caller; quiet never kills", () =>
+  withDir(async (root) => {
+    const cgroups = new LeaseCgroups(root);
+    const populated = (id, n) => writeFileSync(join(root, `lease-${id}`, "cgroup.events"), `populated ${n}\nfrozen 0\n`);
+    cgroups.procsFor("L1", SET);
+    populated("L1", 1);
+    assert.equal(cgroups.idle("L1"), false);
+    assert.equal(await cgroups.quiet("L1"), false);
+    assert.equal(existsSync(join(root, "lease-L1", "cgroup.kill")), false);
+    populated("L1", 0);
+    assert.equal(cgroups.idle("L1"), true);
+    assert.equal(cgroups.idle("never-made"), true);
+    assert.equal(cgroups.idle("../escape"), false);
+
+    // Its files stay, as a cgroup whose processes outlive the kill does.
+    populated("L1", 1);
+    const stuck = cgroups.release("L1");
+    assert.equal(await cgroups.quiet("L1"), false);
+    assert.equal(await stuck, false);
+    assert.equal(await cgroups.release("L1"), false);
+    // The processes end after the release gave up: quiet follows the cgroup,
+    // not the release's first answer, or the work could never run again.
+    populated("L1", 0);
+    assert.equal(await cgroups.quiet("L1"), true);
+    assert.equal(await cgroups.release("L1"), false, "a release still says what it found");
+
+    cgroups.procsFor("L2", SET);
+    for (const f of readdirSync(join(root, "lease-L2"))) rmSync(join(root, "lease-L2", f));
+    assert.equal(await cgroups.release("L2"), true);
+    assert.equal(await cgroups.quiet("L2"), true);
+  }));
+
+test("a host lease's leftover .axis-tmp goes once its cgroup empties, and its next call waits for that", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const idle = { value: false };
+    const cgroups = { procsFor: () => "/cg/lease-L1/cgroup.procs", idle: () => idle.value };
+    const calls = new HostLeaseCalls({ graceMs: 5, settleMs: 200, pollMs: 5 });
+    const cut = () => {
+      mkdirSync(tmp, { recursive: true });
+      writeFileSync(join(tmp, "scratch"), "x");
+      return { code: 124 };
+    };
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: cgroups, leaseId: "L1", values: SET, tmpdir: tmp, run });
+
+    await call(cut);
+    assert.equal(existsSync(tmp), true, "the cut call's command may still run in the cgroup");
+    setTimeout(() => (idle.value = true), 30);
+    let seen = null;
+    await call(() => (seen = existsSync(tmp)));
+    assert.equal(seen, false, "the next call starts once the leftover is gone");
+
+    // The leftover of a lease whose cgroup never empties stays: its command still writes there.
+    idle.value = false;
+    await call(cut);
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), true);
+  }));
+
+test("a host call waiting for its lease's leftover .axis-tmp never starts once the lease ended", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const made = [];
+    const cgroups = { procsFor: (id) => (made.push(id), `/cg/lease-${id}/cgroup.procs`), idle: () => true };
+    const calls = new HostLeaseCalls({ graceMs: 30, settleMs: 200, pollMs: 5 });
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: cgroups, leaseId: "L1", values: SET, tmpdir: tmp, run });
+
+    await call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return { code: 124 };
+    });
+    let ran = false;
+    const waiting = call(() => ((ran = true), { code: 0 }));
+    calls.end("L1");
+    const out = await waiting;
+    assert.equal(ran, false, "AXIS never starts for the ended lease");
+    assert.deepEqual(made, ["L1"], "its cgroup is not made again");
+    assert.match(out.stderr, /lease_ended/);
+    assert.notEqual(out.code, 0);
+
+    assert.match((await call(() => ({ code: 0 }))).stderr, /lease_ended/, "nor does a later call");
+  }));
+
+test("without a cgroup, a host lease's leftover .axis-tmp goes once no call of the lease runs", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 5 });
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    let release;
+    const running = call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return new Promise((resolve) => (release = resolve));
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    // An overlapping call fails on the running one's tmpdir, which stays.
+    await call(() => ({ code: 125 }));
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), true);
+    release({ code: 124 });
+    await running;
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), false);
+
+    // A clean stop removes its own; nothing is left to wait for.
+    await call(() => ({ code: 0 }));
+    assert.equal(existsSync(tmp), false);
+  }));
+
+test("hostLeaseSettler: a lease whose commands outlived its release is source_busy", async () => {
+  const quiet = { value: false };
+  const settler = hostLeaseSettler(() => ({ quiet: async () => quiet.value }));
+  assert.deepEqual(await settler.settle("L1"), { current: false, inSandbox: false, error: "source_busy" });
+  quiet.value = true;
+  assert.deepEqual(await settler.settle("L1"), { current: true, inSandbox: false });
+  assert.deepEqual(await hostLeaseSettler(() => null).settle("L1"), { current: true, inSandbox: false });
+});
+
+test("hostLeaseSettler without a cgroup: a running call is source_busy, a cut call's leftover is waited for", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 30 });
+    const settler = hostLeaseSettler(() => null, () => calls);
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    let release;
+    const running = call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return new Promise((resolve) => (release = resolve));
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(await settler.settle("L1"), { current: false, inSandbox: false, error: "source_busy" });
+
+    release({ code: 124 });
+    await running;
+    calls.end("L1");
+    const started = Date.now();
+    const settled = await settler.settle("L1");
+    assert.equal(settled.current, true);
+    settled.release();
+    assert.ok(Date.now() - started >= 25, "the cut call's command had its grace before the copy");
+    assert.equal(existsSync(tmp), false);
+  }));
+
+test("hostLeaseSettler: a call that waited with the settle on a leftover starts only after the copy is released", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 30 });
+    const settler = hostLeaseSettler(() => null, () => calls);
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    await call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return { code: 124 };
+    });
+    // The settle waits for the leftover first, then a call does: both resume together.
+    const settling = settler.settle("L1");
+    let ran = false;
+    const next = call(() => {
+      ran = true;
+      return { code: 0 };
+    });
+    const settled = await settling;
+    assert.equal(settled.current, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ran, false, "no call of the lease starts while its files are copied");
+    settled.release();
+    assert.equal((await next).code, 0);
+    assert.equal(ran, true);
+  }));
+
+test("HostLeaseCalls: a held lease's call waits for every hold to be released", async () => {
+  const calls = new HostLeaseCalls();
+  const first = calls.hold("L1");
+  const second = calls.hold("L1");
+  let ran = false;
+  const next = calls.run({ leaseId: "L1", call: async () => (ran = true), ended: () => "ended" });
+  first();
+  first();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ran, false, "one hold is still there");
+  second();
+  assert.equal(await next, true);
+  calls.end("L1");
+  const release = calls.hold("L1");
+  const ended = calls.run({ leaseId: "L1", call: async () => "ran", ended: () => "ended" });
+  release();
+  assert.equal(await ended, "ended", "a lease that ended while held starts nothing");
+});
+
 test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets none or they are off", () =>
   withDir((dir) => {
     assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: dir }, "ReadOnly"), { values: null, refused: null });
@@ -236,4 +428,25 @@ test("leaseCgroupsForProcess: needed only where host AXIS runs calls under limit
     assert.equal(refused.cgroups, null);
     assert.match(refused.reason, /lease_limits_mismatch/);
     assert.equal(asked, 1);
+  }));
+
+test("a host call never starts on a lease whose latest files a session sandbox holds", () =>
+  withDir(async (root) => {
+    const stateRoot = join(root, "state");
+    mkdirSync(stateRoot, { recursive: true });
+    const calls = new HostLeaseCalls({ graceMs: 5 });
+    let ran = 0;
+    const call = () =>
+      runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: null, stateRoot, run: () => (ran++, { code: 0 }) });
+    mkdirSync(inSandboxDir(stateRoot), { recursive: true });
+    writeFileSync(join(inSandboxDir(stateRoot), "L1"), "{}\n");
+    const out = await call();
+    assert.equal(ran, 0, "AXIS never starts on the stale host copy");
+    assert.match(out.stderr, /sandbox_lost/);
+    assert.notEqual(out.code, 0);
+
+    // Once an operator removes the mark, the lease runs from the host's copy.
+    rmSync(join(inSandboxDir(stateRoot), "L1"));
+    assert.equal((await call()).code, 0);
+    assert.equal(ran, 1);
   }));
