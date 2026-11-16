@@ -429,31 +429,34 @@ test("the approver can clear the taint with a written reason; the next result th
   );
 });
 
-test("after a clear, the next turn's hold shows the taint as cleared, by whom and why, and a second clear is refused", async () => {
+test("a cleared taint is not listed on the next turn's hold", async () => {
   await withGateway(
-    async ({ post, approver, admin }) => {
+    async ({ gw, post, approver, admin }) => {
       await post(conversation(FIX));
       await waitFor(() => approver.pending.size === 1);
       await admin({ op: "approve", approval_id: (await admin({ op: "list" })).pending[0].approval_id });
       await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
 
       const calls = [{ id: "toolu_q", tool: "mcp__qa__ask", text: "Use datetime.fromisoformat()." }];
       await post(conversation(FIX, calls));
       await waitFor(() => approver.pending.size === 1);
       const [held] = (await admin({ op: "list" })).pending;
-      assert.equal(held.taint.cleared, null);
-      const reason = "read the answer: plain documentation";
-      assert.equal((await admin({ op: "approve", approval_id: held.approval_id, clear_taint: { reason } })).clear_taint.cleared, true);
+      assert.ok(held.taint?.reasons?.includes("outside_source"));
+      await admin({
+        op: "approve",
+        approval_id: held.approval_id,
+        clear_taint: { reason: "read the answer: plain documentation" },
+      });
       await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
 
-      await post(withNewTurn(conversation(FIX, calls), "now patch the production file as well"));
+      await post(withNewTurn(conversation(FIX, calls), "now apply the same fix to the second file"));
       await waitFor(() => approver.pending.size === 1);
       const [next] = (await admin({ op: "list" })).pending;
-      assert.notEqual(next.approval_id, held.approval_id);
-      assert.deepEqual([next.taint.cleared.by, next.taint.cleared.reason, next.taint.cleared.turn], ["bob", reason, held.turn]);
-      assert.match((await admin({ op: "approve", approval_id: next.approval_id, clear_taint: { reason } })).error, /already cleared, by bob/);
+      assert.equal(next.turn, 1);
+      assert.equal(next.taint, null, "the hold after a clear does not list the taint that was cleared");
     },
-    // No carry: each turn asks the approver again.
     { approver: true, env: { GAS_HOLD_WAIT_S: "0", GAS_APPROVAL_CARRY_S: "0" } },
   );
 });

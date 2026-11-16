@@ -818,8 +818,8 @@ test("--clear-taint is refused on a held command or fetch and on a cleared taint
       assert.match((await clear("c1")).error, /this is a held command, and a taint is cleared on a held turn/);
       assert.match((await clear("f1")).error, /this is a held fetch, and a taint is cleared on a held turn/);
       const listed = (await admin({ op: "list" })).pending.find((p) => p.approval_id === "t0");
-      assert.deepEqual(listed.taint.cleared, { by: "bob", reason: "read it: docs", turn: 2, at: 1 });
-      assert.match((await clear("t0")).error, /already cleared, by bob/);
+      assert.equal(listed.taint, null, "a cleared taint is not listed on the hold");
+      assert.match((await clear("t0")).error, /nothing to clear/);
 
       assert.deepEqual((await clear("t1")).clear_taint, { cleared: true, why: null });
       assert.deepEqual((await clear("t2")).clear_taint, { cleared: false, why: "the session's taint was already cleared" });
@@ -852,7 +852,7 @@ test("with a broker to record in, an approve that clears a taint is still answer
       await waitFor(() => queued);
       queued = false;
       const refused = await admin({ op: "approve", approval_id: "t0", clear_taint: { reason: "read the answer: plain documentation" } });
-      assert.match(refused.error, /already cleared/);
+      assert.match(refused.error, /nothing to clear/);
       assert.deepEqual(records, [], "a refused clear is not recorded with the broker");
       send(socket, { op: "request", approval: { approval_id: "t1", session: "s", turn: 3, envelope: "WriteCapable", taint } });
       await waitFor(() => queued);

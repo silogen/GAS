@@ -768,7 +768,7 @@ export function createUnifiedGateway({
       egress: cls.egress ?? [],
       held_lease_id: heldLeaseId,
       requester: requester(),
-      taint: taintSummary(identity.taint),
+      taint: approvalTaint(),
       epoch: authorityEpoch(cls.envelope),
       requested_at: Date.now() / 1000,
     };
@@ -822,9 +822,11 @@ export function createUnifiedGateway({
   }
 
   // What of the session's taint an approver decides on: a decision taken on
-  // other content than the session now holds mints nothing.
+  // other content than the session now holds mints nothing. A cleared taint
+  // is not in force, so it compares as none: a hold asked after a clear is
+  // not thrown out for the taint the approver just lifted.
   const taintSeen = (summary) =>
-    summary ? JSON.stringify([summary.taint_id, summary.digests, summary.cleared?.at ?? null]) : null;
+    summary && !summary.cleared ? JSON.stringify([summary.taint_id, summary.digests]) : null;
 
   // Why an approve that asked to clear the taint did not, by the decision's outcome.
   const NOT_CLEARED = {
@@ -933,7 +935,7 @@ export function createUnifiedGateway({
       lease_id: held.event.lease_id ?? null,
       rule_ids: engine?.rule_ids ?? [],
       requester: requester(),
-      taint: taintSummary(identity.taint),
+      taint: approvalTaint(),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
@@ -1044,6 +1046,12 @@ export function createUnifiedGateway({
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
     };
+  }
+
+  // A new approval shows the taint in force. A cleared one is not: listing it
+  // again tells the approver the session is still tainted by what they lifted.
+  function approvalTaint() {
+    return isTainted() ? taintSummary(identity.taint) : null;
   }
 
   // Background classifier checks on tool results (inference_plane/ingress_screen.js)
@@ -1407,7 +1415,7 @@ export function createUnifiedGateway({
       session: identity.session,
       turn: currentTurn,
       requester: requester(),
-      taint: taintSummary(identity.taint),
+      taint: approvalTaint(),
     }),
     emit: (phase, record) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),

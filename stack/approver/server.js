@@ -74,7 +74,8 @@ function strs(v, max = 64, n = 8) {
 const CLASSIFIER_VERDICTS = new Set(["flagged", "no_flag", "no_answer"]);
 
 function taintOf(t) {
-  if (!t || typeof t !== "object") return null;
+  // A cleared taint is not in force. Listing its reasons asks for another clear.
+  if (!t || typeof t !== "object" || t.cleared) return null;
   return {
     taint_id: str(t.taint_id, 64),
     since_turn: Number.isInteger(t.since_turn) ? t.since_turn : null,
