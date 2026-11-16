@@ -89,6 +89,13 @@ test("a clean workspace result passes untouched, is recorded once, and is not co
   assert.equal(s.events.length, 1);
 });
 
+test("the screen says which checks read tool results: none with DEFENSECLAW_CONSULT=off", () => {
+  const cfg = ingressConfig({ GAS_INGRESS: "on" });
+  const emit = () => {};
+  assert.deepEqual(createIngressScreen({ cfg, consult: fakeConsult(), emit }).checks, { consult: true, router: false });
+  assert.deepEqual(createIngressScreen({ cfg, env: { DEFENSECLAW_CONSULT: "off" }, emit }).checks, { consult: false, router: false });
+});
+
 test("a compaction summary is screened as workspace content: clean it passes, vetoed it is withheld and taints", async () => {
   const seqs = [];
   const taints = [];

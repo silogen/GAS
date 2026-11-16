@@ -313,7 +313,7 @@ export function createIngressScreen({
     return { changed: ingress.withheld, ingress };
   }
 
-  return { screen, screenSummary };
+  return { screen, screenSummary, checks: { consult: Boolean(ask), router: Boolean(classify) } };
 }
 
 /** The tool name a compaction summary is recorded under on llm.ingress. */

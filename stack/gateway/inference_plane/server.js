@@ -64,6 +64,7 @@ import {
   governBetas,
   ingressConfig,
   ingressDigest,
+  ingressPosture,
   offerOnlyServedTools,
   stripProviderFields,
   stripServerSide,
@@ -733,6 +734,8 @@ export function createInferenceProxy({
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
+    /** What reads tool results (ingressPosture); null when GAS_INGRESS is off. */
+    ingressPosture: ingressPosture(ingress?.checks),
     /** Harness tool names whose results are the user's side from now on
      *  (a trusted outside server's tools, once the gateway has listed them). */
     trustTools: (names) => {
@@ -766,6 +769,7 @@ if (invokedAsMain()) {
     process.exit(2);
   }
   const _default = createInferenceProxy();
+  if (_default.ingressPosture?.note) process.stderr.write(`[lemonade-proxy] ${_default.ingressPosture.note}\n`);
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });

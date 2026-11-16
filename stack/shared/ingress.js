@@ -126,6 +126,22 @@ const positiveInt = (value, fallback) => {
 };
 
 /**
+ * What reads tool results when GAS_INGRESS is on, from the screen's `checks`
+ * ({ consult, router }); null when ingress is off. `note` is set when no
+ * DefenseClaw consult reads them: production refuses that setup, dev mode
+ * allows it.
+ */
+export function ingressPosture(checks) {
+  if (!checks) return null;
+  const note = checks.consult
+    ? null
+    : checks.router
+      ? "GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: only the router's security check reads tool results; DefenseClaw does not screen them"
+      : "GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only, and nothing screens their content";
+  return { consult: Boolean(checks.consult), router_checks: Boolean(checks.router), ...(note ? { note } : {}) };
+}
+
+/**
  * GAS_INGRESS (off|on; on by default in production), GAS_WORKSPACE_TOOLS (comma
  * list of tool names whose results are the user's side; it replaces the
  * default), GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;

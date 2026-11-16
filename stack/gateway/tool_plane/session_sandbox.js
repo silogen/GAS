@@ -492,7 +492,10 @@ export class SessionSandboxExecutor {
     try {
       await this.#bringIn(sandbox, leaseId, dir);
       result = await sandbox.exec({
-        command: ulimitPrefix(env) + command,
+        // AXIS_ULIMIT_NPROC is sized from the host's processes, above the
+        // guest's hard limit: bash would refuse it and say so on every call.
+        // The lease's call cgroup caps the call's tasks here.
+        command: ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command,
         cwd: dir,
         policy,
         limits,
