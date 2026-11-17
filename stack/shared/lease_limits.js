@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
+import { authorityDigest } from "./authority_manifest.js";
 import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const ENVELOPES = new Set(["ReadOnly", "ExecuteLocal", "WriteCapable"]);
@@ -42,17 +43,19 @@ export function leaseLimitDefinitions(doc) {
 }
 
 /**
- * The limits in `dir`, checked against their pin (the sibling
- * lease-limits.digest, required). { ok, reason, limits, digest }; a missing
- * file is ok with none, so a platform without one limits nothing.
+ * The limits in `dir`, checked against the authority manifest when one is
+ * configured, else their pin (the sibling lease-limits.digest, required).
+ * { ok, reason, limits, digest }; a missing file is ok with none, so a
+ * platform without one limits nothing.
  */
-export function loadLeaseLimits(dir) {
+export function loadLeaseLimits(dir, env = process.env) {
   const path = leaseLimitsPath(dir);
   if (!existsSync(path)) return { ok: true, reason: "none", limits: new Map(), digest: null };
   const actual = digestFile(path);
+  const signed = authorityDigest("lease-limits", env);
   const pin = productionAbortIfDigestMismatch({
     actualDigest: actual,
-    expectedDigest: pinnedDigest(path.replace(/\.yaml$/, ".digest")),
+    expectedDigest: signed !== undefined ? signed : pinnedDigest(path.replace(/\.yaml$/, ".digest")),
     required: true,
   });
   if (pin.abort) return { ok: false, reason: `lease_limits_${pin.reason}`, limits: new Map(), digest: actual };

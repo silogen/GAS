@@ -39,7 +39,7 @@ import { join } from "node:path";
 import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
 import { startCredentialProxy } from "../shared/credential_proxy.js";
 import { defaultCatalogPath, githubCatalogDest, loadCatalogFile } from "../shared/catalog.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { credentialProxyLayoutProblems, enforceLayout } from "../shared/gas_layout.js";
 import { GithubAppMinter, readGithubAppConfig, scrubStandingGithubEnv } from "../shared/github_app_token.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
@@ -90,7 +90,10 @@ if (appNamed || !personServers.length) {
   if (!app.ok) fail("github_app_config");
   let dest;
   try {
-    dest = githubCatalogDest(loadCatalogFile(process.env.CATALOG_PATH || defaultCatalogPath()));
+    const path = process.env.CATALOG_PATH || defaultCatalogPath();
+    const catalog = loadPinnedCatalog(process.env, { path, log: (...a) => console.error("credential proxy:", ...a) });
+    if (!catalog) throw new Error("catalog did not load");
+    dest = githubCatalogDest(catalog);
   } catch {
     fail("catalog");
   }
