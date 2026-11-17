@@ -195,7 +195,7 @@ test("strip-all: a frontier usage-policy refusal stays refused, the harness gets
         assert.equal(out.body.error.type, "invalid_request_error");
         assert.equal(
           out.body.error.message,
-          "The model provider refused this request under its usage policy. strip-all had taken Bash, mcp__other__fetch, web_search out of the tools the model was offered.",
+          "The model provider refused this request under its usage policy. The gateway had taken Bash, mcp__other__fetch, web_search out of the tools the model was offered.",
         );
         assert.equal(JSON.stringify(out.body).includes("use Bash"), false);
         const row = requests().at(-1);

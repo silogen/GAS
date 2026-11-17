@@ -138,7 +138,7 @@ function logUsagePolicyRefusal(message) {
 // can quote the prompt. The request stays refused; this only names the refusal.
 export function usagePolicyNotice(toolsRemoved) {
   const named = toolsRemoved.slice(0, 5);
-  const which = named.length ? ` strip-all had taken ${named.join(", ")} out of the tools the model was offered.` : "";
+  const which = named.length ? ` The gateway had taken ${named.join(", ")} out of the tools the model was offered.` : "";
   return `The model provider refused this request under its usage policy.${which}`;
 }
 
@@ -853,11 +853,6 @@ export function createInferenceProxy({
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
         /* best-effort */
-      }
-      const refused = escalate || viaResponses ? usagePolicyMessage(upstream.status, raw) : null;
-      if (refused) {
-        providerRefusal = "usage_policy";
-        logUsagePolicyRefusal(refused);
       }
     }
 
