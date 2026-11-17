@@ -997,7 +997,7 @@ systemctl daemon-reload
 
 if [ "${#APPROVERS[@]}" -gt 0 ]; then
   say "approver for gas"
-  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" \
+  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" REQUESTER_GROUP=gas-session \
     APPROVER_BROKER_SOCKET=/run/gas-broker/approver.sock GAS_BROKER_UID="$(uid_of gas-broker)" \
     bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
   systemctl restart gas-approver.service

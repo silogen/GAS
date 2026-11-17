@@ -56,6 +56,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     egress: cls.egress ?? [],
     catalog,
     category: cls.category ?? null,
+    plan_digest: cls.plan_digest ?? null,
     env,
   });
 

@@ -73,7 +73,7 @@ test("handleRun: AXIS setup banners on stdoutRaw stay command_error", async () =
     assert.equal(out.event.outcome, "command_error");
     assert.equal(out.event.sandbox_hint, "none");
     assert.equal(out.event.admission.decision, "admit");
-    assert.deepEqual(out.event.admission.evidence, []);
+    assert.deepEqual(out.event.admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
     assert.equal(out.event.schema_version, "1.2");
     assert.ok(out.event.lease_id);
   } finally {
@@ -107,7 +107,7 @@ test("handleRun: admission.evidence cites envelope/harness/chokepoint/policy whe
       }),
     });
     const kinds = out.event.admission.evidence.map((e) => e.kind);
-    assert.deepEqual(kinds, ["policy", "envelope", "chokepoint", "harness"]);
+    assert.deepEqual(kinds, ["policy", "envelope", "chokepoint", "harness", "memory"]);
     assert.equal(out.event.admission.evidence[0].digest, "sha256:policy-pin");
     assert.equal(out.event.admission.evidence[1].digest, digestOf("ReadOnly"));
     assert.ok(!kinds.includes("skill"));
@@ -423,7 +423,7 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
     assert.match(share.mcpText, /^\[blocked\] admission refused \(another lease's state is not shared with this one\)/);
     assert.equal(share.event.decision, "block");
     assert.equal(share.event.outcome, "not_run");
-    assert.deepEqual(share.event.admission.evidence, []);
+    assert.deepEqual(share.event.admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
