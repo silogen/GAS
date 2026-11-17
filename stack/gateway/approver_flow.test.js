@@ -438,6 +438,36 @@ test("an approval that lands while the denied write still runs: it runs again on
   });
 });
 
+test("an approval that lands while the denied write still runs, then a turn that does not carry it: not run again on that turn's lease", async () => {
+  // The approved lease's workspace is seeded, and so its decision settled,
+  // only once seeded() is called.
+  let seeding = null;
+  const leaseCgroups = { quiet: () => seeding ?? true, release: async () => {}, close: async () => {} };
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    let seeded;
+    seeding = new Promise((r) => { seeded = r; });
+    await admin({ op: "approve", approval_id: id });
+    await waitFor(() => approvalRows().some((r) => r.event === "axis.approval.decided"));
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    seeded(true);
+    const out = await run;
+    assert.equal(calls.length, 1);
+    assert.equal(out.event.envelope, "ReadOnly");
+    const next = await gw.runTool("echo next");
+    assert.equal(next.event.envelope, "ReadOnly");
+    assert.notEqual(out.event.lease_id, next.event.lease_id);
+  }, { gwOpts: { leaseCgroups } });
+});
+
 test("a denial that lands while the denied write still runs: not run again, and told the approver denied it, not to wait", async () => {
   await withApprover(async ({ gw, approver, admin }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
