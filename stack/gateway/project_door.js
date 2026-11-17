@@ -79,6 +79,7 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
   const maxFiles = intFromEnv(env.GAS_PROJECT_MAX_FILES, DEFAULT_MAX_FILES);
   const syncMs = intFromEnv(env.GAS_PROJECT_SYNC_MS, DEFAULT_SYNC_MS);
   // `failed`: the sync-back's error, or null, shared by pulls that overlap it.
+  // `at`: when it settled; Infinity while it runs, however long it queues.
   let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
   // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
   const facts = new Map();
@@ -135,21 +136,29 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
 
   async function freshHead(work) {
     const lease = headOf(work);
-    const held = Boolean(executor?.holds?.(lease));
-    if (held && syncMs > 0 && executor.syncLease) {
-      const t = now();
-      if (lastSync.lease !== lease || t - lastSync.at >= syncMs) {
-        const failed = executor.syncLease(lease).then(
-          (s) => (s?.ok ? null : s?.reason || "sync_failed"),
-          (e) => e?.message || "sync_failed",
-        );
-        lastSync = { lease, at: t, failed };
-        failed.then((why) => why && log(`project: sync of ${lease} before a pull failed: ${why}`));
+    const held = () => Boolean(executor?.holds?.(lease));
+    if (held() && syncMs > 0 && executor.syncLease) {
+      if (lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
+        const sync = { lease, at: Infinity, failed: null };
+        sync.failed = executor
+          .syncLease(lease)
+          .then(
+            (s) => (s?.ok ? null : s?.reason || "sync_failed"),
+            (e) => e?.message || "sync_failed",
+          )
+          .then((why) => {
+            sync.at = now();
+            if (why) log(`project: sync of ${lease} before a pull failed: ${why}`);
+            return why;
+          });
+        lastSync = sync;
       }
       const why = await lastSync.failed;
-      if (why) throw new ProjectRefused("head_not_synced", `the sandbox's latest files of ${lease} did not reach the host (${why})`);
+      // The hold may end while the sync-back waits (a release or idle close ahead
+      // of it in the executor's queue, a lost sandbox, an approver stop): not_imported.
+      if (why && held()) throw new ProjectRefused("head_not_synced", `the sandbox's latest files of ${lease} did not reach the host (${why})`);
     }
-    if (!held && markedInSandbox(root, lease)) throw new ProjectRefused(SANDBOX_LOST, SANDBOX_LOST_TEXT);
+    if (!held() && markedInSandbox(root, lease)) throw new ProjectRefused(SANDBOX_LOST, SANDBOX_LOST_TEXT);
     return lease;
   }
 
