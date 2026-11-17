@@ -16,7 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
-//                where GAS_RESPONSES_UPSTREAM is set (+ passthrough) — HTTP
+//                where GAS_RESPONSES_UPSTREAM is set (+ reads and
+//                count_tokens passed through) — HTTP
 //   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
 //                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
