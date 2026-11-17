@@ -196,16 +196,22 @@ if [ -z "$PROMPT" ]; then
   exit
 fi
 
-# The harness user's view of the VM: claude in its processes, and what it wrote.
+# The harness user's view of the VM: claude in its processes, and its log.
 probe(){ HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 node "$STACK/scripts/guest_sandbox_ctl.mjs" harness /usr/local/bin/axis-channel harness-probe "$@" 2>/dev/null; }
 # claude_runs: 0 it runs, 1 it does not, 2 the VM did not answer.
 claude_runs(){ local p; p="$(probe procs)" || return 2; grep -qw claude <<<"$p"; }
-wrote(){ local t; t="$(probe cat /home/harness/harness.log)" && [ -n "$t" ]; }
+# The runner creates harness.log as it starts claude, so it is there even
+# after a claude that wrote nothing has ended.
+launched(){ probe cat /home/harness/harness.log >/dev/null; }
+# The runner takes one request at a time, so a probe waits behind a running
+# tool call; the helper drops a VM whose runner fails, so one it lists is alive.
+listed(){ node "$STACK/scripts/guest_sandbox_ctl.mjs" list 2>/dev/null | grep -q '"sandbox_id"'; }
 gw_alive(){ kill -0 "$GW_PID" 2>/dev/null || die "the gateway exited before claude -p finished; see its output above"; }
 start_s="${PROMPT_START_S:-300}" started=0
-for _ in $(seq 1 $((start_s / 2))); do
+start_by=$((SECONDS + start_s))
+while [ "$SECONDS" -lt "$start_by" ]; do
   gw_alive
-  if claude_runs || wrote; then started=1; break; fi
+  if claude_runs || launched; then started=1; break; fi
   sleep 2
 done
 [ "$started" = 1 ] || die "claude -p did not start in the VM within ${start_s}s (PROMPT_START_S)"
@@ -214,7 +220,7 @@ while :; do
   gw_alive
   rc=0; claude_runs || rc=$?
   [ "$rc" = 1 ] && break
-  if [ "$rc" = 2 ]; then
+  if [ "$rc" = 2 ] && ! listed; then
     unanswered=$((unanswered + 1))
     [ "$unanswered" -lt 3 ] || die "the VM stopped answering whether claude -p still runs"
   else unanswered=0; fi
