@@ -463,15 +463,18 @@ resume one of the roots it named:
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
-into new work before its first turn, and `--interactive` then keeps writing
-the agent's edits into it while you are attached, so your editor and
-`git status` show each one:
+into new work before its first turn, and `project watch` then keeps writing
+the agent's edits into it, so your editor and `git status` show each one:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --interactive --door /run/gas-session/door.sock
-# or, beside a session you started without --interactive:
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --door /run/gas-session/door.sock
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs project watch --project ~/src/myproject --door /run/gas-session/door.sock
 ```
+
+`start --interactive` does the writing itself while it attaches you to the
+harness's terminal, which only a harness on a pty in the session microVM
+(`HARNESS_TTY=1`) has. The installed services run it on the host
+(`--harness host`), so there it ends in `no_terminal`.
 
 The door's client does the reading and writing, as you: the gateway's account
 never opens your checkout, and you never open its state tree. The checkout
