@@ -258,9 +258,8 @@ export function createInferenceProxy({
   const isCountTokens = (req, url) => req.method === "POST" && url.split("?")[0].endsWith("/v1/messages/count_tokens");
   const isRootCheck = (req, url) => (req.method === "GET" || req.method === "HEAD") && url.split("?")[0] === "/";
   const isRead = (req) => req.method === "GET" || req.method === "HEAD";
-  // Under strip, strip-all or refuse the gateway governs the model path, so a
-  // request it cannot strip, check or record (the Responses API, Lemonade's
-  // admin API) is refused rather than passed through.
+  // Under strip, strip-all or refuse, history the provider keeps (a Responses
+  // call's previous_response_id or conversation) is refused.
   const governsModelPath = ingressCfg.stripUngoverned || ingressCfg.stripAll;
 
   function readBody(req) {
@@ -401,14 +400,14 @@ export function createInferenceProxy({
         await refuseOffChannel(res, url, "the session channel carries message requests only");
         return;
       }
-      if (governsModelPath && !isRead(req) && !isCountTokens(req, url)) {
+      // In every mode, keep included: what GAS cannot govern is refused and
+      // recorded. Only reads and count_tokens pass, unrecorded.
+      if (!isRead(req) && !isCountTokens(req, url)) {
         await refuseOffChannel(
           res,
           url,
           `GAS governs model calls on ${wirePaths(wires).join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded` +
-            (wireFor(url)?.optIn
-              ? `: set ${wireFor(url).optIn} to an upstream that serves it to govern it, or GAS_UNGOVERNED_TOOLS=keep to pass it through ungoverned`
-              : "; GAS_UNGOVERNED_TOOLS=keep passes it through ungoverned"),
+            (wireFor(url)?.optIn ? `: set ${wireFor(url).optIn} to an upstream that serves it to govern it` : ""),
         );
         return;
       }
