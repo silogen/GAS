@@ -857,10 +857,9 @@ A refused approve leaves the request waiting and is in the approver's own log
 (`refused`, with the approver's uid and the reason), not in these rows. So is
 a turn approve the broker did not record (`unrecorded`, below).
 
-With a broker approver socket, a turn approval, or a plan's that needs
-`WriteCapable` (`envelope` is what the plan needs, `labels` empty), is
-recorded by the broker before the gateway hears of it, in the broker's own
-rows (§3.14):
+With a broker approver socket, a turn approval, or a plan's (`envelope` is
+what the plan needs, `labels` empty), is recorded by the broker before the
+gateway hears of it, in the broker's own rows (§3.14):
 
 - **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
   `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,

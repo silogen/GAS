@@ -1026,7 +1026,7 @@ export function createUnifiedGateway({
     if (cls?.category === "consult_veto") return { outcome: "vetoed", plan_digest: stored.digest };
     if (!approver) return { outcome: "unavailable", plan_digest: stored.digest };
     // The category is the one the execution lease is minted under: a broker
-    // mints a WriteCapable plan only on a record of the same category.
+    // mints a plan only on a record of the same category.
     const approval = {
       approval_id: randomUUID(),
       kind: "plan",
@@ -1086,7 +1086,7 @@ export function createUnifiedGateway({
       category: cls?.category ?? null,
       plan_digest: approval.plan_digest,
     };
-    // A broker mints a WriteCapable plan on the approver's record of it
+    // A broker mints a plan on the approver's record of it
     // (approver/server.js brokerAuthorizes), as it does a held turn.
     const r = mintTurnChild({
       sink,
@@ -1095,7 +1095,7 @@ export function createUnifiedGateway({
       env,
       envelopeSource: () => execution,
       approver: d.approver,
-      approval_id: approval.needs === "WriteCapable" ? approval.approval_id : null,
+      approval_id: approval.approval_id,
       catalog: gatewayCatalog,
     });
     if (!r.minted || r.held) {

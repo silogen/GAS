@@ -18,8 +18,8 @@
 // approver is the name the client sends, recorded as claimed. The service
 // writes every decision to its own log, which the gateway cannot write.
 //
-// With `recordApproval` (approverd with APPROVER_BROKER_SOCKET), a turn, or a
-// plan that needs WriteCapable, is approved only once the broker has recorded
+// With `recordApproval` (approverd with APPROVER_BROKER_SOCKET), a turn or a
+// plan is approved only once the broker has recorded
 // the approval on the approver's own broker socket: the broker mints the
 // approved turn lease (a plan's under the envelope it needs) and its
 // approval-needing catalog children against that record, not against what
@@ -125,8 +125,9 @@ function requesterOf(r) {
 const MIN_CLEAR_REASON = 8;
 
 // What only the broker's record of the approval mints: a held turn, and a
-// plan that needs WriteCapable. An ExecuteLocal plan mints without one.
-const brokerAuthorizes = (a) => a?.kind === "turn" || (a?.kind === "plan" && a.needs === "WriteCapable");
+// plan, whatever it needs: the broker asks for an approver whenever the
+// turn's catalog row needs approval, even for an ExecuteLocal plan.
+const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan";
 
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
@@ -153,8 +154,8 @@ function listen(server, path, gid = null) {
  *   The gids set each socket's group (mode 0660): the gateway's group on the
  *   gateway socket, the approvers' group on the admin socket. readPeer reads
  *   an admin connection's peer from the kernel (shared/peercred.js);
- *   lookupAccount names its uid. recordApproval records a turn approval, or a
- *   WriteCapable plan's, with the broker before the gateway hears of it.
+ *   lookupAccount names its uid. recordApproval records a turn's or a plan's
+ *   approval with the broker before the gateway hears of it.
  */
 export async function startApprover({
   gatewaySocket,
@@ -520,7 +521,7 @@ export async function startApprover({
   log(
     `approver listening: gateway=${gatewaySocket} admin=${adminSocket} timeout=${timeoutS}s; ` +
       `approvers named by ${readPeer ? "the kernel" : "the name they send"}; ` +
-      `turn and WriteCapable plan approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
+      `turn and plan approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
   );
 
   return {
