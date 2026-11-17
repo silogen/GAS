@@ -56,7 +56,7 @@ const GATEWAY_STANDIN_EXEC = join(STACK, "scripts", "lib", "gateway_standin_exec
 const PRELOAD = join(STACK, "scripts", "lib", "request_timing.mjs");
 const HALO = join(STACK, "platforms", "halo");
 const GATE =
-  "Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate";
+  "Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate";
 // How a run's outcome is reported to DefenseClaw (shared/admission/session.js).
 const REPORT_EVENTS = new Set(["PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
 const UNSET = [

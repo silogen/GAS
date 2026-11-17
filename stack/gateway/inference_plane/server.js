@@ -54,6 +54,7 @@ import { conversationDigest, extractResponseJson, offersTools, parseAnthropicSSE
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
+import { chainRewriters, legacyToolRewriter, renameLegacyToolUses } from "../../shared/legacy_tools.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
@@ -871,6 +872,16 @@ export function createInferenceProxy({
           if (src.completionText) parsed.completionText = src.completionText;
         }
       }
+      const forHarness = legacyToolRewriter({ sse: upstreamIsSSE });
+      const handed = forHarness.push(clientBody) + forHarness.end();
+      if (handed !== clientBody) {
+        clientBody = handed;
+        try {
+          parsed = upstreamIsSSE ? parseAnthropicSSE(clientBody) : extractResponseJson(JSON.parse(clientBody || "{}"));
+        } catch {
+          /* keep the parse of what the translator built */
+        }
+      }
       res.writeHead(upstream.status, resHeaders);
       res.write(clientBody);
       res.end();
@@ -879,7 +890,9 @@ export function createInferenceProxy({
       const text = buffered !== null ? buffered : await upstream.text().catch(() => "");
       let body = text;
       try {
-        body = JSON.stringify(restoreNamespaces(JSON.parse(text), namespaceAliases));
+        const restored = restoreNamespaces(JSON.parse(text), namespaceAliases);
+        renameLegacyToolUses(restored);
+        body = JSON.stringify(restored);
       } catch {
         /* not JSON: hand it on as it came */
       }
@@ -902,7 +915,18 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
+      // A legacy tool name (KillShell, and the others in shared/legacy_tools.js)
+      // is renamed to the tool Claude Code 2.1.121 runs for it, before these
+      // bytes reach the harness. The launch's tool check then applies; it
+      // does not apply to the legacy name.
+      raw = await streamAndCollect(
+        upstream,
+        res,
+        chainRewriters(
+          namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null,
+          legacyToolRewriter({ sse: upstreamIsSSE }),
+        ),
+      );
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
