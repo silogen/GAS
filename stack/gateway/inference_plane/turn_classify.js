@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
-import { defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
+import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
@@ -100,15 +100,17 @@ function scoresDigest(jev) {
 }
 
 /**
- * Classify one user turn's prompt into a single envelope proposal. trace and
- * lineage are the turn's, for the DefenseClaw consult on the prompt.
+ * Classify one user turn's prompt into a single envelope proposal.
+ * `catalog` is the gateway's startup copy; null fails closed. Omitted, the
+ * file at AXIS_CATALOG is read on every call. trace and lineage are the
+ * turn's, for the DefenseClaw consult on the prompt.
  * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
  *   Fail-closed to ReadOnly on any error.
  */
 export async function classifyTurn(
   promptText,
   env = process.env,
-  { consult = undefined, identity = null, trace = null, lineage = null } = {},
+  { consult = undefined, identity = null, catalog: gatewayCatalog = undefined, trace = null, lineage = null } = {},
 ) {
   const failClosed = {
     envelope: "ReadOnly",
@@ -129,9 +131,10 @@ export async function classifyTurn(
     const prompt = String(promptText || "").trim();
     const { text: state, hidden } = visiblePrompt(prompt);
     if (!state) return failClosed;
-    const catalogPath =
-      String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-    const catalog = loadCatalogFile(catalogPath);
+    const catalog =
+      gatewayCatalog === undefined
+        ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
+        : assertCatalog(gatewayCatalog);
     const mode = classifyMode(env);
     const askConsult = consult === undefined ? createPromptConsult(env, { role: "prompt" }) : consult;
     const consulted = askConsult ? askConsult({ text: prompt, identity, trace, lineage }) : Promise.resolve(null);

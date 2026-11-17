@@ -20,6 +20,8 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  *   read (sink.latestTurnEnvelope) for the two-process design; the unified
  *   gateway passes an in-memory TurnEnvelopeState source instead (no DB hop).
  *   approver, when set, authorizes a WriteCapable turn (re-admission).
+ *   approval_id names the approver service's decision; a broker process
+ *   mints against its own record of it, not against `approver`.
  *   catalog, the gateway's pinned catalog: the broker reads the turn's row from
  *   it (by category) for the AXIS capabilities it grants.
  * @returns {{
@@ -28,7 +30,7 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  *   policyDigest?: string|null, reason?: string
  * }}
  */
-export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, catalog = null }) {
+export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null }) {
   // A session its start did not bind has no root; a claimed campaign id is not one.
   if (!identity?.lineageBound) return { acted: false, reason: "unbound" };
   const resolve =
@@ -50,6 +52,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     envelope: normalizeEnvelope(cls.envelope),
     approval: cls.approval,
     approver,
+    approval_id,
     egress: cls.egress ?? [],
     catalog,
     category: cls.category ?? null,
@@ -76,6 +79,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
       category: cls.category ?? null,
       lease: res.lease,
       policyDigest: res.policyDigest ?? null,
+      ...(res.approval_refused ? { approval_refused: res.approval_refused } : {}),
     };
   }
 

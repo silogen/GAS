@@ -14,6 +14,7 @@ import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { runCatalogAdmit } from "../catalog_session.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const JEV_REPLAY = join(HERE, "../../../demos/jev_broker_poster/jev.replay.json");
@@ -126,6 +127,34 @@ test("replay on session start: mint Investigation+Testing; hold Remediation", as
       .get().n;
     assert.equal(admit, 1);
     db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a given catalog is admitted instead of AXIS_CATALOG; a null one mints nothing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-given-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const env = {
+      AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+      AXIS_JEV_REPLAY: JEV_REPLAY,
+      AXIS_CATALOG: join(dir, "missing.catalog.json"),
+    };
+    const none = await runCatalogAdmit({ sink, identity: id, env, catalog: null });
+    assert.ok(none.error);
+    assert.equal(none.authorities.length, 0);
+    const out = await runCatalogAdmit({ sink, identity: id, env, catalog: loadCatalogFile(defaultCatalogPath()) });
+    assert.equal(out.error, undefined);
+    assert.deepEqual(out.authorities.filter((a) => a.mint).map((a) => a.label), ["Investigation", "Testing"]);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

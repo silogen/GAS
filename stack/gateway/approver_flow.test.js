@@ -120,6 +120,64 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
   });
 });
 
+test("with a broker to record in, a turn is approved only once the broker recorded it; a held command is not recorded", async () => {
+  const records = [];
+  let brokerUp = false;
+  const recordApproval = async (r) => {
+    records.push(r);
+    return brokerUp ? { ok: true } : { ok: false, error: "broker_unavailable" };
+  };
+  await withApprover(
+    async ({ gw, approver, admin, logPath, sockets }) => {
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await gw.runTool("echo before");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+
+      const refused = await admin({ op: "approve", approval_id: held.approval_id });
+      assert.match(refused.error, /the broker did not record this approval, so it is still pending \(broker_unavailable\)/);
+      assert.equal(approver.pending.size, 1);
+      assert.equal((await gw.runTool("echo still")).event.envelope, "ReadOnly");
+
+      brokerUp = true;
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+      const { decided_at, ...recorded } = records[1];
+      assert.ok(decided_at > 0);
+      assert.deepEqual(recorded, {
+        approval_id: held.approval_id,
+        session: held.session,
+        turn: held.turn,
+        held_lease_id: held.held_lease_id,
+        envelope: "WriteCapable",
+        category: "Remediation",
+        labels: ["Remediation"],
+        approver: "bob",
+        approver_uid: null,
+        approver_source: "claimed",
+      });
+      const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);
+
+      const socket = net.createConnection(sockets.gateway);
+      const replies = [];
+      readLines(socket, (m) => replies.push(m));
+      socket.on("connect", () =>
+        send(socket, { op: "request", approval: { approval_id: "c1", kind: "command", session: "s", command: "git push" } }),
+      );
+      await waitFor(() => replies.length === 1);
+      assert.equal((await admin({ op: "approve", approval_id: "c1" })).type, "ok");
+      await waitFor(() => replies.length === 2);
+      assert.equal(replies[1].decision, "approved");
+      assert.equal(records.length, 2, "a held command is not a turn lease: nothing to record");
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval } },
+  );
+});
+
 const AMD_RULES = {
   GAS_POLICY_ENGINES: "amd",
   AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),
@@ -733,6 +791,78 @@ test("a gateway connection closing abandons its pending requests", async () => {
     socket.destroy();
     await waitFor(() => approver.pending.size === 0);
   });
+});
+
+test("--clear-taint is refused on a held command or fetch and on a cleared taint, and an approve is answered with what the gateway did with it", async () => {
+  await withApprover(
+    async ({ admin, sockets }) => {
+      const taint = { taint_id: "t", since_turn: 2, reasons: ["outside_source"], tools: ["mcp__qa__ask"], rule_ids: [], evidence: [] };
+      const reports = { t1: { cleared: true }, t2: { cleared: false, why: "the session's taint was already cleared" } };
+      const socket = net.createConnection(sockets.gateway);
+      const queued = new Set();
+      readLines(socket, (msg) => {
+        if (msg.type === "queued") queued.add(msg.approval_id);
+        if (msg.type === "decision" && msg.clear_taint && reports[msg.approval_id]) {
+          send(socket, { op: "applied", approval_id: msg.approval_id, clear_taint: reports[msg.approval_id] });
+        }
+      });
+      await new Promise((r) => socket.on("connect", r));
+      const ask = (approval) => send(socket, { op: "request", approval: { session: "s", turn: 3, taint, ...approval } });
+      ask({ approval_id: "c1", kind: "command", command: "rm -rf build" });
+      ask({ approval_id: "f1", kind: "web_fetch", url: "https://example.com/" });
+      ask({ approval_id: "t0", envelope: "WriteCapable", taint: { ...taint, cleared: { by: "bob", reason: "read it: docs", turn: 2, at: 1 } } });
+      for (const id of ["t1", "t2", "t3"]) ask({ approval_id: id, envelope: "WriteCapable" });
+      await waitFor(() => queued.size === 6);
+
+      const clear = (id) => admin({ op: "approve", approval_id: id, clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.match((await clear("c1")).error, /this is a held command, and a taint is cleared on a held turn/);
+      assert.match((await clear("f1")).error, /this is a held fetch, and a taint is cleared on a held turn/);
+      const listed = (await admin({ op: "list" })).pending.find((p) => p.approval_id === "t0");
+      assert.deepEqual(listed.taint.cleared, { by: "bob", reason: "read it: docs", turn: 2, at: 1 });
+      assert.match((await clear("t0")).error, /already cleared, by bob/);
+
+      assert.deepEqual((await clear("t1")).clear_taint, { cleared: true, why: null });
+      assert.deepEqual((await clear("t2")).clear_taint, { cleared: false, why: "the session's taint was already cleared" });
+      assert.deepEqual((await clear("t3")).clear_taint, { cleared: null, why: "the gateway did not say whether it cleared the taint" });
+      assert.deepEqual(await admin({ op: "approve", approval_id: "c1" }), { type: "ok", approver: "bob" }, "without --clear-taint it is approved");
+      socket.destroy();
+    },
+    { approverOpts: { clearReportS: 0.2 } },
+  );
+});
+
+test("with a broker to record in, an approve that clears a taint is still answered with what the gateway did", async () => {
+  const records = [];
+  const recordApproval = async (r) => {
+    records.push(r.approval_id);
+    return { ok: true };
+  };
+  await withApprover(
+    async ({ admin, sockets }) => {
+      const taint = { taint_id: "t", since_turn: 2, reasons: ["outside_source"], tools: ["mcp__qa__ask"], rule_ids: [], evidence: [] };
+      const socket = net.createConnection(sockets.gateway);
+      let queued = false;
+      readLines(socket, (msg) => {
+        if (msg.type === "queued") queued = true;
+        if (msg.type === "decision" && msg.clear_taint) send(socket, { op: "applied", approval_id: msg.approval_id, clear_taint: { cleared: true } });
+      });
+      await new Promise((r) => socket.on("connect", r));
+      const cleared = { ...taint, cleared: { by: "bob", reason: "read it: docs", turn: 2, at: 1 } };
+      send(socket, { op: "request", approval: { approval_id: "t0", session: "s", turn: 2, envelope: "WriteCapable", taint: cleared } });
+      await waitFor(() => queued);
+      queued = false;
+      const refused = await admin({ op: "approve", approval_id: "t0", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.match(refused.error, /already cleared/);
+      assert.deepEqual(records, [], "a refused clear is not recorded with the broker");
+      send(socket, { op: "request", approval: { approval_id: "t1", session: "s", turn: 3, envelope: "WriteCapable", taint } });
+      await waitFor(() => queued);
+      const reply = await admin({ op: "approve", approval_id: "t1", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.deepEqual(reply, { type: "ok", approver: "bob", clear_taint: { cleared: true, why: null } });
+      assert.deepEqual(records, ["t1"]);
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval, clearReportS: 0.2 } },
+  );
 });
 
 test("production refuses an approver socket owned by the gateway's own uid", { skip: process.platform === "win32" && "no uids; on Windows the approver runs as the desk user" }, async () => {

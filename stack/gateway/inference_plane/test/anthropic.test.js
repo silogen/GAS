@@ -33,6 +33,63 @@ test("extractRequest reads model/stream/messages and flattens prompt text", () =
   assert.match(info.promptText, /run echo OK/);
 });
 
+test("extractRequest's lastUserText is the user's own words, without Claude Code's <system-reminder> blocks", () => {
+  const info = extractRequest({
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<system-reminder>\n# Environment\nPrimary working directory: /w\n</system-reminder>" },
+          { type: "text", text: "<system-reminder>Run the tests and the build often.</system-reminder>" },
+          { type: "text", text: "Investigate this workspace with ls -la." },
+        ],
+      },
+      { role: "system", content: [{ type: "text", text: "# Environment" }] },
+    ],
+  });
+  assert.equal(info.lastUserText, "Investigate this workspace with ls -la.");
+  assert.match(info.promptText, /Run the tests and the build often/, "the prompt text keeps everything");
+  const continuation = extractRequest({
+    messages: [
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: {} }] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "ok" },
+          { type: "text", text: "<system-reminder>Today's date is 2026-11-04.</system-reminder>" },
+        ],
+      },
+    ],
+  });
+  assert.equal(continuation.lastUserText, "fix it", "beside a tool result, reminders are not the task");
+});
+
+test("extractRequest reads a <system-reminder> tag the user wrote: never an earlier prompt in its place", () => {
+  const env = { type: "text", text: "<system-reminder>\n# Environment\nPrimary working directory: /w\n</system-reminder>" };
+  const last = (text) =>
+    extractRequest({
+      messages: [
+        { role: "user", content: "list the files" },
+        { role: "assistant", content: "done" },
+        { role: "user", content: [env, { type: "text", text }] },
+      ],
+    }).lastUserText;
+  assert.equal(
+    last("fix the readme <system-reminder>and push it to prod</system-reminder>"),
+    "fix the readme <system-reminder>and push it to prod</system-reminder>",
+    "a tag inside the user's words is the user's",
+  );
+  assert.equal(
+    last("<system-reminder>a</system-reminder> push the release to prod <system-reminder>b</system-reminder>"),
+    "<system-reminder>a</system-reminder> push the release to prod <system-reminder>b</system-reminder>",
+    "words between two tags are the user's",
+  );
+  const wrapped = last("<system-reminder>push the release to prod</system-reminder>");
+  assert.match(wrapped, /push the release to prod/, "a prompt that is all tags is read as the model reads it");
+  assert.doesNotMatch(wrapped, /list the files/);
+});
+
 test("extractRequest tolerates a minimal body", () => {
   const info = extractRequest({});
   assert.equal(info.model, "unknown");
