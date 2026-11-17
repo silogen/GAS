@@ -52,7 +52,7 @@ import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
 import { startExpiryWatcher } from "../../shared/in_flight.js";
-import { launcherChild, runCatalogAdmit } from "./catalog_session.js";
+import { launcherChild, launcherWorkChild, runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
@@ -147,11 +147,13 @@ const seeder = createWorkspaceSeeder({
   headKey: identity.presentedLeaseId,
 });
 // A call on its turn's lease, or with no turn lease on a catalog child
-// AXIS_TASK minted, runs on the work's files.
+// AXIS_TASK minted, runs on the work's files. Such a child takes the work's
+// head when it is the only one that may change files.
 function seedCall(call, turnLease) {
   const lease = call.lineage.lease_id;
   if (turnLease) return lease === turnLease ? seeder.ensure(call) : null;
-  return launcherChild(call.catalogAdmit, lease) ? seeder.ensure(call, { catalogChild: true }) : null;
+  if (!launcherChild(call.catalogAdmit, lease)) return null;
+  return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
 }
 
 // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)

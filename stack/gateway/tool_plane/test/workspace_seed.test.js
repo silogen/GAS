@@ -400,17 +400,16 @@ test("the work-root's own directory seeds the first turn lease; a root or a leas
   }
 });
 
-test("a session catalog child starts from the work-root, never a sibling, and the root stays the head", async () => {
+test("session catalog children: only the one that may change files takes the head, and a revoked head seeds from the root", async () => {
   const t = await setup();
   try {
     const root = t.mint("R");
-    t.mint("L102", root);
-    t.mint("L103", root);
+    for (const id of ["L102", "L103", "L104", "L105"]) t.mint(id, root);
     t.write("R", "src/main.c", "int main(void) { return 0; }\n");
     const settled = [];
     const s = t.seeder({
-      settle: async (leaseId) => {
-        settled.push(leaseId);
+      settle: async (leaseId, opts) => {
+        settled.push([leaseId, opts.keep]);
         return { current: true, inSandbox: true };
       },
     });
@@ -419,16 +418,46 @@ test("a session catalog child starts from the work-root, never a sibling, and th
     assert.equal(inv.files, 1);
     assert.equal(inv.head_advanced, false);
     assert.equal(t.read("L102", "src/main.c"), "int main(void) { return 0; }\n");
-    assert.equal(readHead(t.stateRoot, root), null, "the root stays the head");
+    assert.equal(readHead(t.stateRoot, root), null, "a ReadOnly child does not take the head");
 
-    t.write("L102", "notes.txt", "Investigation's\n");
-    t.sink.applyLeaseCommand({ command_id: "revoke:L102", op: LEASE_OP.revoke, lease_id: "L102" });
-    const testing = await s.ensure(t.call("L103"), { catalogChild: true });
-    assert.equal(testing.source_lease_id, "R", "a revoked sibling is not the source");
-    assert.equal(unseededReason(testing), null);
-    assert.equal(t.read("L103", "src/main.c"), "int main(void) { return 0; }\n");
-    assert.equal(t.read("L103", "notes.txt"), null);
-    assert.deepEqual(settled, ["R", "R"]);
+    const testing = await s.ensure(t.call("L103"), { catalogChild: true, takeHead: true });
+    assert.equal(testing.source_lease_id, "R");
+    assert.equal(testing.head_advanced, true);
+    assert.equal(readHead(t.stateRoot, root), "L103", "the child that may change files holds the work's edits");
+
+    t.write("L103", "src/main.c", "int main(void) { return 1; }\n");
+    const later = await s.ensure(t.call("L104"), { catalogChild: true });
+    assert.equal(later.source_lease_id, "L103", "a later child starts from the edits");
+    assert.equal(t.read("L104", "src/main.c"), "int main(void) { return 1; }\n");
+    assert.equal(readHead(t.stateRoot, root), "L103");
+
+    t.sink.applyLeaseCommand({ command_id: "revoke:L103", op: LEASE_OP.revoke, lease_id: "L103" });
+    const afterRevoke = await s.ensure(t.call("L105"), { catalogChild: true });
+    assert.equal(afterRevoke.source_lease_id, "R", "a revoked head is not copied");
+    assert.equal(unseededReason(afterRevoke), null);
+    assert.equal(t.read("L105", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(readHead(t.stateRoot, root), "L103");
+    assert.deepEqual(settled, [["R", true], ["R", true], ["L103", true], ["R", true]], "a head the sandbox runs stays in it");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a session catalog child that takes the head starts from the head an earlier session left", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("L103", root);
+    t.mint("L203", root);
+    t.write("R", "src/main.c", "int main(void) { return 0; }\n");
+    const s = t.seeder();
+    await s.ensure(t.call("L103"), { catalogChild: true, takeHead: true });
+    t.write("L103", "src/main.c", "int main(void) { return 1; }\n");
+
+    const resumed = await t.seeder().ensure(t.call("L203"), { catalogChild: true, takeHead: true });
+    assert.equal(resumed.source_lease_id, "L103");
+    assert.equal(t.read("L203", "src/main.c"), "int main(void) { return 1; }\n", "the edits are not lost");
+    assert.equal(readHead(t.stateRoot, root), "L203");
   } finally {
     await t.cleanup();
   }
