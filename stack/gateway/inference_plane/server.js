@@ -63,6 +63,7 @@ import {
   stripProviderFields,
   stripServerSide,
   stripUngovernedTools,
+  systemTexts,
   ungovernedToolUses,
 } from "../../shared/ingress.js";
 import { toolNaming, userText } from "../../shared/harness_profile.js";
@@ -100,6 +101,48 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
   return names;
 }
 
+const USAGE_POLICY_TEXT = /usage[\s-]*policy/i;
+const USAGE_POLICY_LOG_CHARS = 400;
+
+// A usage-policy refusal is a 400 whose provider error message says so.
+// Anthropic and Bedrock put that text on error.message; an AWS body uses a
+// top-level message. The rest of the body can quote the prompt, so it is not
+// searched, and any other status is handed on as it came.
+export function usagePolicyMessage(status, bodyText) {
+  if (status !== 400) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(String(bodyText ?? ""));
+  } catch {
+    return null;
+  }
+  const message = providerErrorMessage(parsed);
+  if (typeof message !== "string" || !USAGE_POLICY_TEXT.test(message)) return null;
+  return message;
+}
+
+function providerErrorMessage(parsed) {
+  if (!parsed || typeof parsed !== "object") return null;
+  const nested = parsed.error && typeof parsed.error === "object" ? parsed.error.message : undefined;
+  if (typeof nested === "string") return nested;
+  return typeof parsed.message === "string" ? parsed.message : null;
+}
+
+// The provider's wording can quote the prompt, so it stays out of the harness
+// and the ledger. The gateway log keeps it, clipped, for whoever debugs it.
+function logUsagePolicyRefusal(message) {
+  const clipped = message.length > USAGE_POLICY_LOG_CHARS ? `${message.slice(0, USAGE_POLICY_LOG_CHARS)}...` : message;
+  console.error(`[lemon-proxy] usage-policy refusal: ${clipped}`);
+}
+
+// One line for the harness. The upstream's own text stays off this path: it
+// can quote the prompt. The request stays refused; this only names the refusal.
+export function usagePolicyNotice(toolsRemoved) {
+  const named = toolsRemoved.slice(0, 5);
+  const which = named.length ? ` The gateway had taken ${named.join(", ")} out of the tools the model was offered.` : "";
+  return `The model provider refused this request under its usage policy.${which}`;
+}
+
 /**
  * Build an inference-plane proxy over a config/env. Returns the HTTP request
  * `handle`, plus lifecycle hooks and the resolved cfg/identity/sink.
@@ -111,6 +154,7 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
+ *   onSystemPrompt?: ((session: string, turn: number, texts: string[]) => void|Promise<void>)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   onNewTurn?: ((session: string, turn: number, trace: object) => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
@@ -128,6 +172,7 @@ export function createInferenceProxy({
   onIngress = null,
   onIngressCheck = null,
   onIngressClassified = null,
+  onSystemPrompt = null,
   onAuditedRequest = null,
   onNewTurn = null,
   lineageOf = null,
@@ -532,6 +577,20 @@ export function createInferenceProxy({
       return;
     }
 
+    // The system prompt, before the turn is classified (the unified gateway
+    // checks it for project memory its launch record does not account for).
+    // A check that fails stops the request here.
+    if (reqBody && typeof onSystemPrompt === "function") {
+      try {
+        await onSystemPrompt(identity.session, trace?.turn ?? 0, systemTexts(reqBody));
+      } catch (e) {
+        console.error("[lemon-proxy] system prompt check failed:", e.message || e);
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "system prompt check failed; request not forwarded" } }));
+        return;
+      }
+    }
+
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
     // one never goes upstream. A taint that could not be applied stops the
@@ -726,8 +785,35 @@ export function createInferenceProxy({
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
     let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
+    let providerRefusal = null;
 
-    if (translate && upstream.ok) {
+    // A usage-policy refusal arrives as one JSON 400, not a stream. Read it
+    // before anything is written, keep the status, and send one line instead
+    // of the provider's text. Any other body takes the path it always did.
+    let buffered = null;
+    if (upstream.status >= 400 && !upstreamIsSSE && (escalate || viaResponses)) {
+      buffered = await upstream.text().catch(() => "");
+      const refused = usagePolicyMessage(upstream.status, buffered);
+      if (refused) {
+        providerRefusal = "usage_policy";
+        logUsagePolicyRefusal(refused);
+        raw = JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: usagePolicyNotice(toolsRemoved) },
+        });
+        resHeaders["content-type"] = "application/json";
+        res.writeHead(upstream.status, resHeaders);
+        res.end(raw);
+        try {
+          parsed = extractResponseJson(JSON.parse(raw || "{}"));
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+    if (providerRefusal) {
+      /* the one line is already written */
+    } else if (translate && upstream.ok) {
       const oaiRaw = await upstream.text().catch(() => "");
       let clientBody;
       if (upstreamIsSSE) {
@@ -753,7 +839,7 @@ export function createInferenceProxy({
       res.end();
       raw = clientBody;
     } else if (namespacesExpanded.length && !upstreamIsSSE) {
-      const text = await upstream.text().catch(() => "");
+      const text = buffered !== null ? buffered : await upstream.text().catch(() => "");
       let body = text;
       try {
         body = JSON.stringify(restoreNamespaces(JSON.parse(text), namespaceAliases));
@@ -763,6 +849,15 @@ export function createInferenceProxy({
       res.writeHead(upstream.status, resHeaders);
       res.end(body);
       raw = body;
+      try {
+        parsed = extractResponseJson(JSON.parse(raw || "{}"));
+      } catch {
+        /* best-effort */
+      }
+    } else if (buffered !== null) {
+      res.writeHead(upstream.status, resHeaders);
+      res.end(buffered);
+      raw = buffered;
       try {
         parsed = extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -799,6 +894,7 @@ export function createInferenceProxy({
       toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
       namespacesExpanded,
       retryOfTurn: retryOf,
+      providerRefusal,
     });
   }
 

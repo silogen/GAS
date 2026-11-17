@@ -24,6 +24,10 @@
 //                          the default policy: the same files the gateway uses
 //   AXIS_CATALOG           the catalog, pin-checked at start; turn and catalog
 //                          leases are minted from its rows, never the gateway's
+//   GAS_AUTHORITY_MANIFEST, GAS_AUTHORITY_ANCHORS   the signed manifest of the
+//                          catalog and policies, and the keys it must be signed
+//                          with; required in production. A version below one
+//                          this ledger accepted before is refused.
 //   LEDGER_SIGNER, LEDGER_TPM_*, LEDGER_WITNESS_URL, LEDGER_WITNESS_PUBKEY_FILE,
 //   LEDGER_SNAPSHOT_DIR, ... the ledger's checkpoints and witness
 //                          (gateway/run_unified.sh lists them; production
