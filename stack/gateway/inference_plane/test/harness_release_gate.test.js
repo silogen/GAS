@@ -107,12 +107,12 @@ test("enforce, ungoverned tools stripped: only the pinned release gets a call", 
   await withGate({ GAS_HARNESS_QUALIFICATION: "enforce", GAS_UNGOVERNED_TOOLS: "strip-all" }, async ({ post, upstream, requests }) => {
     assert.equal((await post(PINNED)).status, 200);
     const qualified = await post(QUALIFIED);
-    assert.equal(qualified.status, 403);
-    assert.equal(qualified.body.error.type, "permission_error");
+    assert.equal(qualified.status, 400);
+    assert.equal(qualified.body.error.type, "invalid_request_error");
     assert.match(qualified.body.error.message, /claude-code 2\.1\.283 is not the pinned release \(2\.1\.121\).*GAS_UNGOVERNED_TOOLS=refuse/);
     assert.match((await post(UNQUALIFIED)).body.error.message, /nor qualified/);
     assert.match((await post(UNKNOWN)).body.error.message, /names no harness GAS knows/);
-    assert.equal((await post(null)).status, 403, "no User-Agent at all");
+    assert.equal((await post(null)).status, 400, "no User-Agent at all");
     assert.equal(upstream.seen.length, 1, "nothing refused went upstream");
     assert.deepEqual(
       requests().map((e) => [e.decision, e.request.refusal ?? null, e.harness.release.status]),
@@ -131,7 +131,7 @@ test("enforce behind refuse: a qualified release gets its calls too, an unqualif
   await withGate({ GAS_HARNESS_QUALIFICATION: "enforce", GAS_UNGOVERNED_TOOLS: "refuse" }, async ({ post, upstream, events }) => {
     assert.equal((await post(QUALIFIED)).status, 200);
     assert.equal((await post(PINNED)).status, 200);
-    assert.equal((await post(UNQUALIFIED)).status, 403);
+    assert.equal((await post(UNQUALIFIED)).status, 400);
     assert.equal(upstream.seen.length, 2);
     assert.equal(events.find((e) => e.event === "llm.session_start").governance.ungoverned_tools, "refuse");
   });
@@ -147,9 +147,9 @@ test("enforce under GAS_HARNESS=codex: codex's pinned release gets its call, Cla
       async ({ post, upstream, requests }) => {
         assert.equal((await post("codex_exec/0.166.0 (Linux Unknown; x86_64) xterm-256color (codex_exec; 0.166.0)")).status, 200);
         const claude = await post(PINNED);
-        assert.equal(claude.status, 403);
+        assert.equal(claude.status, 400);
         assert.match(claude.body.error.message, /names claude-code 2\.1\.121, and this gateway runs codex \(GAS_HARNESS\)/);
-        assert.equal((await post("codex_exec/0.167.0")).status, 403, "a codex release nobody pinned or qualified");
+        assert.equal((await post("codex_exec/0.167.0")).status, 400, "a codex release nobody pinned or qualified");
         assert.equal(upstream.seen.length, 1);
         assert.deepEqual(
           requests().map((e) => [e.decision, e.harness.release.status, e.harness.release.harness]),
@@ -169,7 +169,7 @@ test("enforce under GAS_HARNESS=codex: codex's pinned release gets its call, Cla
 test("enforce under GAS_HARNESS=copilot-cli: its calls name no release, so none gets a call", async () => {
   await withGate({ GAS_HARNESS: "copilot-cli", GAS_HARNESS_QUALIFICATION: "enforce", GAS_UNGOVERNED_TOOLS: "strip-all" }, async ({ post, upstream }) => {
     const r = await post("Anthropic/JS 0.94.0");
-    assert.equal(r.status, 403);
+    assert.equal(r.status, 400);
     assert.match(r.body.error.message, /cannot tell copilot-cli's release from its model calls/);
     assert.equal(upstream.seen.length, 0);
   });
@@ -197,7 +197,7 @@ test("enforce with a releases file that changed after its pin: no release gets a
         req.on("error", reject);
         req.end(JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }));
       });
-      assert.equal(status, 403);
+      assert.equal(status, 400);
     } finally {
       proxy.shutdown();
       await close(server);

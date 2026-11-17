@@ -510,14 +510,16 @@ export function createInferenceProxy({
         model: reqInfo.model,
         requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
         messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
-        decision: "refused", result: { status: 403, durationMs: Date.now() - started },
+        decision: "refused", result: { status: 400, durationMs: Date.now() - started },
         routing: null, trace, gpu: null,
         lineage: requestLineage(),
         retryOfTurn: retryOf,
         release: placed.release, refusal: "harness_release",
       });
-      res.writeHead(403, { "content-type": "application/json" });
-      res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: refusalMessage(placed.release, placed.reason, releases.harness) } }));
+      // Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate.
+      // API Error: 403" and drops the body. A 400 carries this message through.
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: refusalMessage(placed.release, placed.reason, releases.harness) } }));
       return;
     }
 
@@ -562,19 +564,20 @@ export function createInferenceProxy({
         model: reqInfo.model,
         requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
         messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
-        decision: "refused", result: { status: 403, durationMs: Date.now() - started },
+        decision: "refused", result: { status: 400, durationMs: Date.now() - started },
         routing: null, trace, gpu: null,
         lineage: requestLineage(),
         toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses, retryOfTurn: retryOf,
         release: placed.release, refusal: "ungoverned_tool",
       });
       const named = ungovernedUses.length ? ` (${ungovernedUses.slice(0, 5).join(", ")})` : "";
-      res.writeHead(403, { "content-type": "application/json" });
+      // 400, not 403: Claude Code 2.1.121 shows a 403 as an authentication failure.
+      res.writeHead(400, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           type: "error",
           error: {
-            type: "permission_error",
+            type: "invalid_request_error",
             message: `GAS refused this model call: the session called a tool it was not offered${named}. Only the gateway's tools may run (D0), so this session's model calls stop here.`,
           },
         }),
