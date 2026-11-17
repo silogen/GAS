@@ -274,6 +274,37 @@ export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
 
+/** The shipped catalogs an installer may name instead of a file. */
+export const SHIPPED_CATALOGS = Object.freeze({
+  interactive: "interactive.catalog.json",
+  production: "deskside.catalog.json",
+});
+
+export function shippedCatalogPath(name) {
+  const file = SHIPPED_CATALOGS[name];
+  if (!file) throw new Error(`no shipped catalog ${JSON.stringify(name)} (${Object.keys(SHIPPED_CATALOGS).join(", ")})`);
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", file);
+}
+
+/** The catalog with its one github egress item pinned to dest (repo, remote,
+ *  ref, repository_id), as a GitHub App needs. Refuses a catalog with no
+ *  github egress or more than one. */
+export function pinGithubDest(catalog, dest) {
+  const out = structuredClone(catalog);
+  const items = [];
+  for (const row of out?.rows || []) {
+    for (const item of Array.isArray(row.egress) ? row.egress : []) {
+      if (item && typeof item === "object" && String(item.audience || "").trim() === "github") items.push(item);
+    }
+  }
+  if (items.length === 0) throw new Error("the catalog has no github egress to pin");
+  if (items.length > 1) throw new Error("the catalog has more than one github egress; pin it by hand");
+  const pinned = githubDestFields({ remote: "origin", ...dest });
+  if (pinned.repository_id == null) throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
+  Object.assign(items[0], pinned);
+  return assertCatalog(out);
+}
+
 export function loadCatalogFile(path) {
   return assertCatalog(JSON.parse(readFileSync(path, "utf8")));
 }

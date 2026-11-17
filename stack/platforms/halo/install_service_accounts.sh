@@ -15,7 +15,8 @@
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
-#     [--catalog <catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
+#     [--catalog interactive|production|<catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
+#     [--publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
 #     [--profile production|dev] [--harness host|vm] [--unset KEY]... [--fresh | --upgrade] [--dry-run]
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
@@ -68,9 +69,21 @@
 # install wrote it. --env cannot set HARNESS_IN_VM or HARNESS_ARGV, and the
 # gateway's own start-up check runs before anything changes, whatever --profile.
 #
+# --catalog says what work runs without an approver. interactive
+# (catalog/interactive.catalog.json), the default of a fresh install, is the
+# developer desk's: reading, changing, building and testing code in the
+# workspace need none, and a push needs one. production
+# (catalog/deskside.catalog.json) is for unattended jobs: every code change and
+# every push waits for an approver. A file is an operator's own catalog. Either
+# way the gateway runs the same --profile, and the catalog is pinned. An
+# upgrade without --catalog keeps the installed one, or, with none installed,
+# the production catalog the gateway already runs under.
+#
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
-# private key, and a --catalog whose github egress row names the repository and
-# its repository_id. The credential proxy then runs as gas-cred: neither the
+# private key, and a catalog whose github egress row names the repository and
+# its repository_id. --publish-repo, --publish-repository-id and --publish-ref
+# pin the catalog's one github row to them (remote origin), so a shipped
+# catalog serves too. The credential proxy then runs as gas-cred: neither the
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
 #
@@ -177,6 +190,7 @@ uninstall(){
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
 TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
+PUBLISH_REPO="" PUBLISH_ID="" PUBLISH_REF=""
 HARNESS="" MANIFEST_SRC="" ANCHORS_SRC=""
 APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0
 while [ $# -gt 0 ]; do
@@ -206,6 +220,9 @@ while [ $# -gt 0 ]; do
     --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
     --github-app-key) APP_KEY="$2"; shift 2 ;;
     --catalog) CATALOG="$2"; shift 2 ;;
+    --publish-repo) PUBLISH_REPO="$2"; shift 2 ;;
+    --publish-repository-id) PUBLISH_ID="$2"; shift 2 ;;
+    --publish-ref) PUBLISH_REF="$2"; shift 2 ;;
     --cred-port) CRED_PORT="$2"; shift 2 ;;
     --mcp-servers) SERVERS_FILE="$2"; shift 2 ;;
     --authority-manifest) MANIFEST_SRC="$2"; shift 2 ;;
@@ -368,6 +385,32 @@ else
 fi
 CRED_PORT="${CRED_PORT:-$(saved CREDENTIAL_PROXY_PORT)}"
 CRED_PORT="${CRED_PORT:-13410}"
+if [ -n "$CATALOG" ]; then FROM[CATALOG]=flag; elif [ "$MODE" = fresh ]; then CATALOG=interactive; fi
+CATALOG_SHOWN="$CATALOG"
+case "$CATALOG" in
+  interactive|production)
+    CATALOG="$("$NODE" --input-type=module -e "import { shippedCatalogPath } from '$STACK/shared/catalog.js'; console.log(shippedCatalogPath(process.argv[1]));" "$CATALOG")" \
+      || die "no shipped catalog $CATALOG"
+    ;;
+esac
+if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
+  [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
+    || die "--publish-repo, --publish-repository-id and --publish-ref go together"
+  publish_src="${CATALOG:-$ETC/catalog.json}"
+  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
+  [ -n "$CATALOG" ] || FROM[CATALOG]=installed
+  CATALOG_TMP="$(mktemp -d)"
+  trap 'rm -rf "$CATALOG_TMP"' EXIT
+  "$NODE" --input-type=module -e "
+    import { writeFileSync } from 'node:fs';
+    import { loadCatalogFile, pinGithubDest } from '$STACK/shared/catalog.js';
+    const [src, out, repo, repository_id, ref] = process.argv.slice(1);
+    writeFileSync(out, JSON.stringify(pinGithubDest(loadCatalogFile(src), { repo, repository_id, ref }), null, 2) + '\n');" \
+    "$publish_src" "$CATALOG_TMP/catalog.json" "$PUBLISH_REPO" "$PUBLISH_ID" "$PUBLISH_REF" \
+    || die "--publish-repo: cannot pin the publish row of $publish_src"
+  CATALOG="$CATALOG_TMP/catalog.json"
+  CATALOG_SHOWN="${CATALOG_SHOWN:-$ETC/catalog.json}, publishing to $PUBLISH_REPO $PUBLISH_REF (repository_id $PUBLISH_ID)"
+fi
 # The broker, always production, mints only under a signed authority manifest,
 # and the gateway trusts the catalog and the policies only as it names them. A
 # re-run without the options keeps the installed pair.
@@ -394,13 +437,13 @@ if [ -n "$CATALOG" ]; then
 fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
-  [ -s "$dest_catalog" ] || die "the App needs --catalog <a catalog whose github egress row has a repository_id>"
+  [ -s "$dest_catalog" ] || die "the App needs a catalog whose github egress row has a repository_id: --publish-repo, --publish-repository-id and --publish-ref, or --catalog <file>"
   dest="$("$NODE" --input-type=module -e "
     import { githubCatalogDest, loadCatalogFile } from '$STACK/shared/catalog.js';
     const d = githubCatalogDest(loadCatalogFile(process.argv[1]));
     if (!d.ok) { console.error(d.reason); process.exit(1); }
     console.log(d.repo + ' (repository_id ' + d.repository_id + ')');" "$dest_catalog")" \
-    || die "$dest_catalog has no single github dest with a repository_id"
+    || die "$dest_catalog has no single github dest with a repository_id; --publish-repo, --publish-repository-id and --publish-ref pin it"
 fi
 # The outside MCP servers: the gateway and the credential proxy read one list.
 SERVERS="$ETC/mcp-servers.json"
@@ -507,6 +550,9 @@ plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", Defen
 plan "microVM" "$MICROVM $(src MICROVM)"
 plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
 plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
+if [ -n "$CATALOG_SHOWN" ]; then plan "catalog" "$CATALOG_SHOWN $(src CATALOG)"
+elif [ -s "$ETC/catalog.json" ]; then plan "catalog" "$ETC/catalog.json (installed)"
+else plan "catalog" "none installed: the gateway's own, catalog/deskside.catalog.json (production)"; fi
 plan "publish" "$([ "$CRED" = 1 ] && echo "GitHub App $APP_ID" || echo "no GitHub App")"
 plan "MCP servers" "$([ -n "$servers_src" ] && echo "$SERVERS$([ -z "$SERVERS_FILE" ] || echo " from $SERVERS_FILE")" || echo none)"
 kept_keys="$(keys_of ${KEPT[@]+"${KEPT[@]}"})"
@@ -543,7 +589,14 @@ authority_report="$(
 )" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
-  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+  # A pinned catalog is the file to sign, so it outlives this run; the same
+  # --publish-* options pin the same catalog again.
+  pinned=""
+  if [ -n "${CATALOG_TMP:-}" ] && [ "$authority_catalog" = "$CATALOG_TMP/catalog.json" ]; then
+    trap - EXIT
+    pinned=". The pinned catalog is kept at $authority_catalog: sign over it, then re-run with the same --publish-* options and the new pair"
+  fi
+  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>$pinned"
 }
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
