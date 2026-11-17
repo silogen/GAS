@@ -43,6 +43,8 @@ import net from "node:net";
 import { chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
 
+import { authorityConfigured, loadAuthority } from "../shared/authority_manifest.js";
+import { checkAuthorityFiles } from "../shared/authority_files.js";
 import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
 import { brokerProductionGuard, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
@@ -87,6 +89,54 @@ function callEnv(own, claimed) {
 
 function str(v) {
   return typeof v === "string" && v ? v : null;
+}
+
+/**
+ * The authority manifest, checked against the floor this ledger holds (every
+ * version accepted at an earlier start) and recorded in it, with every file it
+ * names. Leases minted from then on carry its version. Production refuses to
+ * start without one or on any failure. Dev logs a failure: what the manifest
+ * names is then refused at use, and without a manifest the .digest pins decide.
+ */
+export function acceptAuthority(sink, env, log) {
+  const fail = (msg) => {
+    if (isProduction(env)) throw new Error(`broker: ${msg}`);
+    log(msg);
+    return null;
+  };
+  if (!authorityConfigured(env)) {
+    return isProduction(env) ? fail("GAS_AUTHORITY_MANIFEST unset: production mints only under a signed authority manifest") : null;
+  }
+  const seen = sink.authorityManifests();
+  if (!seen) return fail("authority manifest: the ledger's earlier manifests cannot be read");
+  const digests = new Map();
+  let version = 0;
+  for (const s of seen) {
+    if (!digests.has(s.version)) digests.set(s.version, s.digest);
+    version = Math.max(version, s.version);
+  }
+  const authority = loadAuthority(env, { floor: { version, digests } });
+  if (!authority.ok) return fail(`authority manifest refused: ${authority.error || authority.reason}`);
+  const bad = checkAuthorityFiles(env).filter((f) => !f.ok);
+  if (bad.length) {
+    return fail(`authority manifest v${authority.version}: ${bad.map((f) => `${f.name} ${f.reason} (${f.path})`).join(", ")}`);
+  }
+  const dropped = sink.health().dropped;
+  sink.emit({
+    event: "broker.authority_manifest",
+    time: Date.now() / 1000,
+    version: authority.version,
+    manifest_digest: authority.digest,
+    key_id: authority.key_id,
+    created_at: authority.created_at,
+    created_by: authority.created_by,
+    floor: authority.floor,
+    files: Object.fromEntries(authority.files),
+  });
+  if (sink.health().dropped !== dropped) return fail("authority manifest: the ledger did not record it");
+  sink.leases()?.setAuthorityVersion(authority.version);
+  log(`authority manifest v${authority.version} ${authority.digest} (key ${authority.key_id}, floor ${authority.floor})`);
+  return authority;
 }
 
 function listen(server, path, gid) {
@@ -137,7 +187,6 @@ export async function startBroker({
   let catalog;
   let ledger;
   try {
-    catalog = loadPinnedCatalog(env, { log });
     ledger = startLedgerChecks({
       sink,
       env,
@@ -150,6 +199,9 @@ export async function startBroker({
       if (production) throw e;
       log(`ledger: ${e.message || e}`);
     });
+    // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
+    acceptAuthority(sink, env, log);
+    catalog = loadPinnedCatalog(env, { log });
   } catch (e) {
     await ledger?.checkpointer?.halt();
     await sink.close();
@@ -263,6 +315,7 @@ export async function startBroker({
         egress: grant.egress,
         catalog,
         category,
+        plan_digest: str(args.plan_digest),
         subagent,
         ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
         env: callEnv(env, args.env),

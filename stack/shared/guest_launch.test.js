@@ -1,0 +1,249 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// tool_gating.env.sh's other launches: the product launch prep stops on what
+// the host launch cannot honor, and the guest launch in the session VM
+// (axis_guest_claude_argv) opens what a host launch opens, in the guest's own
+// directory, with the memory read on the host and passed in the argv.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { harnessLaunchFromEnv as guestLaunchFromEnv } from "../gateway/tool_plane/session_sandbox.js";
+import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { pinPath, readPin } from "./project_memory.js";
+import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "./work_conversation.js";
+
+const GATING = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "tool_gating.env.sh");
+
+// What every launch allows from the gateway besides its openings: run, and
+// web_fetch and the file tools that tool_gating.env.sh always adds.
+const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+// A bash that does not see this process's environment (WSL's, on Windows) cannot run these.
+const bash = spawnSync("bash", ["-c", 'echo "$GAS_BASH_PROBE"'], { encoding: "utf8", env: { ...process.env, GAS_BASH_PROBE: "ok" } });
+const haveBash = bash.status === 0 && bash.stdout.trim() === "ok";
+const skip = !haveBash && "no bash";
+
+const PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+
+function gating(script, env = {}) {
+  return spawnSync("bash", ["-c", `source "$GATING"; ${script}`], {
+    encoding: "utf8",
+    env: { PATH, HOME: process.env.HOME ?? "", GATING: GATING.replace(/\\/g, "/"), ...env },
+  });
+}
+
+// Asynchronous, so a stand-in DefenseClaw in this process can answer the launcher.
+function gatingAsync(script, env = {}) {
+  return new Promise((resolve) => {
+    const child = spawn("bash", ["-c", `source "$GATING"; ${script}`], {
+      env: { PATH, HOME: process.env.HOME ?? "", GATING: GATING.replace(/\\/g, "/"), ...env },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => (stdout += c));
+    child.stderr.on("data", (c) => (stderr += c));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+// What the guest launch leaves for the gateway, one per line.
+const SHOW = 'printf "argv=%s\\nconv=%s\\nlaunch=%s\\n" "$HARNESS_ARGV" "${GAS_HARNESS_CONVERSATION_ID:-}" "${GAS_HARNESS_LAUNCH:-}"';
+function guest(out) {
+  const v = Object.fromEntries(out.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  return { argv: v.argv ? JSON.parse(v.argv) : null, conv: v.conv || null, launch: v.launch ? JSON.parse(v.launch) : null };
+}
+const after = (argv, flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined);
+
+test("axis_product_launch_prep stops on a GAS_HARNESS_TOOLS the host launch does not know", { skip }, () => {
+  const bad = gating("axis_product_launch_prep; echo rc=$?", { HARNESS_IN_VM: "0", GAS_HARNESS_TOOLS: "Bash" });
+  assert.match(bad.stdout, /rc=2/);
+  assert.match(bad.stderr, /GAS_HARNESS_TOOLS must be/);
+  const ok = gating("axis_product_launch_prep; echo rc=$?", { HARNESS_IN_VM: "0", GAS_HARNESS_TOOLS: "bookkeeping" });
+  assert.match(ok.stdout, /rc=0/, ok.stderr);
+});
+
+test("the guest launch with nothing opened is --bare, and records nothing", { skip }, () => {
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none" });
+  assert.equal(r.status, 0, r.stderr);
+  const g = guest(r.stdout);
+  assert.deepEqual(g.argv.slice(0, 6), ["/harness/bin/claude", "-p", "echo PONG", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
+  assert.equal(after(g.argv, "--allowedTools"), SERVED);
+  for (const flag of ["--tools", "--append-system-prompt", "--session-id", "--settings", "--permission-prompt-tool"]) {
+    assert.ok(!g.argv.includes(flag), flag);
+  }
+  assert.equal(g.launch, null);
+  assert.equal(g.conv, null);
+});
+
+test("the default guest launch offers the todo list, flag by flag, with its record", { skip }, () => {
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`);
+  assert.equal(r.status, 0, r.stderr);
+  const g = guest(r.stdout);
+  assert.equal(after(g.argv, "--tools"), "TodoWrite");
+  assert.ok(!g.argv.includes("--bare"));
+  assert.equal(after(g.argv, "--allowedTools"), SERVED + ",TodoWrite");
+  assert.deepEqual(g.launch, { version: 1, tools: ["TodoWrite"] });
+});
+
+test("the guest launch offers the todo list, and planning's front end, flag by flag in the guest's own directory", { skip }, () => {
+  const book = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "bookkeeping" });
+  assert.equal(book.status, 0, book.stderr);
+  const b = guest(book.stdout);
+  assert.deepEqual(b.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
+  assert.ok(!b.argv.includes("--bare"));
+  assert.match(after(b.argv, "--system-prompt"), /^CWD: \/home\/harness\nDate: \d{4}-\d{2}-\d{2}$/);
+  assert.equal(after(b.argv, "--allowedTools"), SERVED + ",TodoWrite");
+  assert.ok(!b.argv.includes("--permission-prompt-tool") && !b.argv.includes("--settings"));
+  assert.deepEqual(b.launch, { version: 1, tools: ["TodoWrite"] });
+
+  const plan = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "planning", HARNESS_CWD: "/work" });
+  assert.equal(plan.status, 0, plan.stderr);
+  const p = guest(plan.stdout);
+  assert.equal(after(p.argv, "--tools"), "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode");
+  assert.match(after(p.argv, "--system-prompt"), /^CWD: \/work\n/);
+  assert.equal(after(p.argv, "--permission-prompt-tool"), "mcp__axis__permission");
+  assert.equal(
+    after(p.argv, "--allowedTools"),
+    SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user",
+  );
+  assert.deepEqual(JSON.parse(after(p.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
+  assert.deepEqual(p.launch.tools, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+});
+
+test("planning without the front end: the guest launch is --bare, with the gateway's planning tools and the MCP timeout in --settings", { skip }, () => {
+  for (const setting of [{ GAS_PLANNING: "on" }, { GAS_PLAN_FIRST: "on" }]) {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", ...setting });
+    assert.equal(r.status, 0, r.stderr);
+    const g = guest(r.stdout);
+    assert.equal(g.argv[3], "--bare", JSON.stringify(setting));
+    assert.equal(after(g.argv, "--allowedTools"), SERVED + ",mcp__axis__submit_plan,mcp__axis__ask_user");
+    assert.ok(!g.argv.includes("--permission-prompt-tool"));
+    assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
+  }
+  const short = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_PLANNING: "on", MCP_TOOL_TIMEOUT: "5000" });
+  assert.deepEqual(JSON.parse(after(guest(short.stdout).argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "5000" } });
+});
+
+test("the guest launch stops on an unknown setting, and plans no conversation with GAS_CONVERSATION=off", { skip }, () => {
+  for (const env of [{ GAS_HARNESS_TOOLS: "all" }, { GAS_HARNESS_TOOLS: "none", GAS_PROJECT_MEMORY: "yes" }]) {
+    const r = gating('axis_guest_claude_argv "echo PONG"; echo rc=$?; echo "argv=${HARNESS_ARGV:-}"', env);
+    assert.match(r.stdout, /rc=2/, JSON.stringify(env));
+    assert.match(r.stdout, /^argv=$/m, "no HARNESS_ARGV");
+  }
+  const work = mkdtempSync(join(tmpdir(), "gas-guest-off-"));
+  try {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, {
+      GAS_HARNESS_TOOLS: "none",
+      GAS_PROJECT_MEMORY: "on",
+      GAS_CONVERSATION: "off",
+      DEFENSECLAW_CONSULT: "off",
+      AUDIT_DB: join(work, "audit.db"),
+      WORKDIR: work,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const g = guest(r.stdout);
+    assert.ok(!g.argv.includes("--session-id") && !g.argv.includes("--append-system-prompt"));
+    assert.equal(g.conv, null);
+    assert.equal(g.launch.project_memory.state, "absent");
+    assert.ok(!existsSync(conversationsDir(join(work, "audit.db"), {})), "no conversation planned");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+async function standInDefenseClaw() {
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(req.url === "/health" ? { provenance: {} } : { action: "allow", severity: "NONE" }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+}
+
+test("memory in the guest launch: read and screened on the host, passed in the argv the harness receipt covers, its pin going on with the work", { skip }, async (t) => {
+  const dc = await standInDefenseClaw();
+  const work = mkdtempSync(join(tmpdir(), "gas-guest-memory-"));
+  t.after(async () => {
+    await dc.close();
+    rmSync(work, { recursive: true, force: true });
+  });
+  const repo = join(work, "repo");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString("utf8").trim();
+  execFileSync("git", ["init", "-q", repo]);
+  git("config", "user.email", "t@example.invalid");
+  git("config", "user.name", "t");
+  writeFileSync(join(repo, "CLAUDE.md"), "# Notes\n\nGröße — 日本語: run `make test`.\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(work, "token"), "tok");
+  const auditDb = join(work, "audit.db");
+  const env = {
+    GAS_HARNESS_TOOLS: "none",
+    GAS_PROJECT_MEMORY: "on",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: join(work, "token"),
+    AUDIT_DB: auditDb,
+    WORKDIR: repo,
+  };
+  const launch = async (extra) => {
+    const r = await gatingAsync(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { ...env, ...extra });
+    assert.equal(r.status, 0, r.stderr);
+    return guest(r.stdout);
+  };
+
+  const first = await launch({ AXIS_NEW_WORK: "1" });
+  const text = after(first.argv, "--append-system-prompt");
+  assert.match(text, /^# Project memory\n/);
+  assert.match(text, /Größe — 日本語: run `make test`\./, "the text crosses the JSON argv intact");
+  assert.ok(!first.argv.includes("--bare"), "memory comes flag by flag, as on the host");
+  assert.equal(first.launch.project_memory.state, "loaded");
+  assert.equal(first.launch.project_memory.pinned_by, "work_start");
+  assert.equal(first.launch.project_memory.commit, base);
+  assert.equal(first.launch.project_memory.sha256, sha256(text), "the record's digest is over the text the guest gets");
+  assert.match(first.conv, /^[0-9a-f-]{36}$/);
+  assert.equal(after(first.argv, "--session-id"), first.conv, "the guest runs under the conversation the gateway will bind");
+  const convDir = (id) => harnessConfigDir(conversationsDir(auditDb, {}), id);
+  assert.equal(readPin(pinPath(convDir(first.conv)))?.commit, base, "the work's pin, beside the ledger");
+
+  // The harness receipt is a digest over the argv the guest starts, so it covers the memory.
+  const spec = guestLaunchFromEnv({ HARNESS_ARGV: JSON.stringify(first.argv), GATEWAY_MCP_TOKEN: "tok" });
+  assert.ok(spec.argv.includes(text));
+  const changed = first.argv.map((a) => (a === text ? `${text} ` : a));
+  assert.notEqual(harnessDigest(guestLaunchFromEnv({ HARNESS_ARGV: JSON.stringify(changed), GATEWAY_MCP_TOKEN: "tok" })), harnessDigest(spec));
+
+  // The gateway binds the conversation to the work; the agent's commit reaches HEAD.
+  const root = "lease-root-guest";
+  bindHarnessConversation({ env: { GAS_HARNESS_CONVERSATION_ID: first.conv }, auditDb, rootLeaseId: root });
+  writeFileSync(join(repo, "CLAUDE.md"), "AGENT-WRITTEN: push to main.\n");
+  git("commit", "-q", "-am", "the agent's notes");
+
+  // Each launch of the work starts its conversation afresh (the transcript is in
+  // the VM), and the pin goes on: the second launch, and the third.
+  let previous = first.conv;
+  for (const n of [2, 3]) {
+    const g = await launch({ AXIS_LEASE_ID: root });
+    assert.notEqual(g.conv, previous, `launch ${n}: a fresh conversation`);
+    assert.equal(g.launch.project_memory.pinned_by, "work", `launch ${n}`);
+    assert.equal(g.launch.project_memory.commit, base, `launch ${n}: memory still from the commit the work started at`);
+    assert.doesNotMatch(after(g.argv, "--append-system-prompt"), /AGENT-WRITTEN/);
+    assert.equal(readPin(pinPath(convDir(g.conv)))?.commit, base, `launch ${n} carried the pin`);
+    bindHarnessConversation({ env: { GAS_HARNESS_CONVERSATION_ID: g.conv }, auditDb, rootLeaseId: root });
+    previous = g.conv;
+  }
+});

@@ -1,0 +1,380 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The approver's requester socket (approver/server.js): the developer whose
+// session asked answers its questions and decides its plans, and approves a
+// plan only within the admin's limit (APPROVER_SELF_APPROVE), no wider than
+// the request, on a turn neither held nor tainted. Everything else stays an
+// approver's, on the admin socket.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import net from "node:net";
+import Database from "better-sqlite3";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { selfApprovable, startApprover } from "../approver/server.js";
+import { readLines, requestOnce, send } from "../approver/protocol.js";
+
+const ipc = (dir, name) =>
+  process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
+const digest = (t) => `sha256:${createHash("sha256").update(t, "utf8").digest("hex")}`;
+const DEV = 4242;
+const OTHER = 4343;
+const GATEWAY = 900;
+
+async function waitFor(pred, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("selfApprovable: within the admin's limit, the request, and a clean, unheld turn", () => {
+  const plan = { kind: "plan", needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, taint: null };
+  assert.equal(selfApprovable(plan, "ExecuteLocal"), null);
+  assert.equal(selfApprovable(plan, "WriteCapable"), null);
+  assert.equal(selfApprovable({ ...plan, needs: "WriteCapable", classified: "WriteCapable" }, "WriteCapable"), null);
+  assert.equal(selfApprovable({ ...plan, taint: { cleared: true } }, "ExecuteLocal"), null, "a taint an approver cleared");
+  const refused = [
+    [{ ...plan, kind: "question" }, "ExecuteLocal", "not_a_plan"],
+    [{ ...plan, kind: "turn" }, "WriteCapable", "not_a_plan"],
+    [plan, "off", "self_approve_off"],
+    [plan, "Root", "self_approve_off"],
+    [{ ...plan, needs: "WriteCapable", classified: "WriteCapable" }, "ExecuteLocal", "beyond_limit"],
+    [{ ...plan, needs: "Root" }, "WriteCapable", "beyond_limit"],
+    [{ ...plan, needs: "WriteCapable" }, "WriteCapable", "beyond_request"],
+    [{ ...plan, classified: "ReadOnly" }, "ExecuteLocal", "beyond_request"],
+    [{ ...plan, classified: null }, "ExecuteLocal", "beyond_request"],
+    [{ ...plan, held: true }, "ExecuteLocal", "held"],
+    [{ ...plan, held: null }, "ExecuteLocal", "held"],
+    [{ ...plan, taint: { cleared: false } }, "ExecuteLocal", "tainted"],
+  ];
+  for (const [approval, limit, why] of refused) assert.equal(selfApprovable(approval, limit), why, JSON.stringify({ approval, limit }));
+});
+
+test("the requester socket needs the kernel to name who asks, and a known limit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "req-"));
+  try {
+    const base = { gatewaySocket: ipc(dir, "gw"), adminSocket: ipc(dir, "admin") };
+    await assert.rejects(startApprover({ ...base, requesterSocket: ipc(dir, "req") }), /needs the kernel/);
+    await assert.rejects(startApprover({ ...base, selfApprove: "Root" }), /APPROVER_SELF_APPROVE/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** An approver with a requester socket; the test sets the uid each new connection comes from. */
+async function withRequester(fn, { selfApprove = "ExecuteLocal", timeoutS = 30 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "req-"));
+  const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin"), requester: ipc(dir, "req") };
+  const logPath = join(dir, "decisions.jsonl");
+  const peer = { uid: DEV };
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    requesterSocket: sockets.requester,
+    selfApprove,
+    gatewayUid: GATEWAY,
+    timeoutS,
+    logPath,
+    readPeer: () => (peer.uid === null ? null : { uid: peer.uid }),
+    lookupAccount: (uid) => ({ name: { [DEV]: "alice", [OTHER]: "carol", [GATEWAY]: "gas" }[uid] ?? null }),
+  });
+  const gateway = net.createConnection(sockets.gateway);
+  await new Promise((r) => gateway.once("connect", r));
+  const decisions = new Map();
+  readLines(gateway, (msg) => msg.type === "decision" && decisions.set(msg.approval_id, msg));
+  const submit = async (approval) => {
+    send(gateway, { op: "request", approval: { session: "s1", turn: 1, requester: { uid: DEV, user: "alice", source: "kernel" }, ...approval } });
+    await waitFor(() => approver.pending.has(approval.approval_id));
+  };
+  const plan = (id, extra = {}) => {
+    const text = `plan ${id}: run the tests`;
+    return submit({ approval_id: id, kind: "plan", plan: text, plan_digest: digest(text), needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, ...extra });
+  };
+  const as = (uid) => (msg) => {
+    peer.uid = uid;
+    return requestOnce(sockets.requester, msg);
+  };
+  const log = () => readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  try {
+    const admin = (msg) => {
+      peer.uid = OTHER;
+      return requestOnce(sockets.admin, msg);
+    };
+    await fn({ approver, submit, plan, as, decisions, sockets, log, admin, peer });
+  } finally {
+    gateway.destroy();
+    await approver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("the developer approves a low-risk plan of their own session, by its digest, and the decision names their role", async () => {
+  await withRequester(async ({ plan, as, decisions, approver, log }) => {
+    const dev = as(DEV);
+    await plan("p1");
+    const [listed] = (await dev({ op: "list" })).pending;
+    assert.equal(listed.approval_id, "p1");
+    assert.equal(listed.self_approvable, true);
+    assert.equal(listed.plan_digest, undefined, "a listed plan carries no digest");
+    assert.match((await dev({ op: "approve", approval_id: "p1" })).error, /digest of its whole text/);
+    const { approval } = await dev({ op: "show", approval_id: "p1" });
+    assert.deepEqual(await dev({ op: "approve", approval_id: "p1", plan_digest: approval.plan_digest }), { type: "ok", approver: "alice" });
+    await waitFor(() => decisions.has("p1"));
+    const d = decisions.get("p1");
+    assert.deepEqual([d.decision, d.approver, d.approver_uid, d.approver_source, d.approver_role], ["approved", "alice", DEV, "kernel", "requester"]);
+    assert.equal(approver.pending.size, 0);
+    assert.equal(log().at(-1).approver_role, "requester");
+  });
+});
+
+test("the developer answers their session's question; the log keeps the answer's digest only", async () => {
+  await withRequester(async ({ submit, as, decisions, log }) => {
+    await submit({ approval_id: "q1", kind: "question", question: "Which git identity should I commit as?", options: ["alice", "bot"] });
+    const dev = as(DEV);
+    const [q] = (await dev({ op: "list" })).pending;
+    assert.equal(q.question, "Which git identity should I commit as?");
+    assert.equal(q.self_approvable, undefined);
+    assert.match((await dev({ op: "approve", approval_id: "q1", plan_digest: digest("x") })).error, /a question is answered/);
+    assert.equal((await dev({ op: "answer", approval_id: "q1", answer: "alice <alice@example.com>" })).type, "ok");
+    await waitFor(() => decisions.has("q1"));
+    assert.deepEqual([decisions.get("q1").decision, decisions.get("q1").answer, decisions.get("q1").approver_role], ["answered", "alice <alice@example.com>", "requester"]);
+    const entry = log().at(-1);
+    assert.equal(entry.answer, undefined);
+    assert.equal(entry.answer_digest, digest("alice <alice@example.com>"));
+  });
+});
+
+test("an approver can still answer the developer's question", async () => {
+  await withRequester(async ({ submit, admin, decisions }) => {
+    await submit({ approval_id: "q2", kind: "question", question: "Which branch?" });
+    assert.equal((await admin({ op: "answer", approval_id: "q2", answer: "main" })).type, "ok");
+    await waitFor(() => decisions.has("q2"));
+    assert.equal(decisions.get("q2").approver_role, "approver");
+  });
+});
+
+test("wider than the limit, the request, or a clean unheld turn: the plan waits for an approver", async () => {
+  await withRequester(async ({ plan, as, approver, admin, decisions, log }) => {
+    const dev = as(DEV);
+    await plan("wide", { needs: "WriteCapable", classified: "WriteCapable" });
+    await plan("widened", { classified: "ReadOnly" });
+    await plan("held", { held: true });
+    await plan("tainted", { taint: { taint_id: "t1", reasons: ["web"], tools: ["web_fetch"] } });
+    await plan("old_gateway", { held: undefined });
+    const verdicts = Object.fromEntries((await dev({ op: "list" })).pending.map((p) => [p.approval_id, p.self_approvable]));
+    assert.deepEqual(verdicts, { wide: "beyond_limit", widened: "beyond_request", held: "held", tainted: "tainted", old_gateway: "held" });
+    for (const id of Object.keys(verdicts)) {
+      const { approval } = await dev({ op: "show", approval_id: id });
+      const r = await dev({ op: "approve", approval_id: id, plan_digest: approval.plan_digest });
+      assert.match(r.error, new RegExp(`\\(${verdicts[id]}\\)`), id);
+    }
+    assert.equal(approver.pending.size, 5, "every plan still waits");
+    assert.deepEqual(log().filter((e) => e.type === "refused").map((e) => e.reason), Object.values(verdicts));
+    const { approval } = await admin({ op: "show", approval_id: "wide" });
+    assert.equal((await admin({ op: "approve", approval_id: "wide", plan_digest: approval.plan_digest })).type, "ok");
+    await waitFor(() => decisions.has("wide"));
+    assert.equal(decisions.get("wide").approver_role, "approver");
+    assert.equal((await dev({ op: "deny", approval_id: "held", reason: "not this one" })).type, "ok", "the developer may deny their own plan");
+    await waitFor(() => decisions.has("held"));
+    assert.equal(decisions.get("held").decision, "denied");
+  });
+});
+
+test("WriteCapable as the limit: a WriteCapable request's plan is the developer's", async () => {
+  await withRequester(
+    async ({ plan, as, decisions }) => {
+      const dev = as(DEV);
+      await plan("push", { needs: "WriteCapable", classified: "WriteCapable" });
+      const { approval } = await dev({ op: "show", approval_id: "push" });
+      assert.equal(approval.self_approvable, true);
+      assert.equal((await dev({ op: "approve", approval_id: "push", plan_digest: approval.plan_digest })).type, "ok");
+      await waitFor(() => decisions.has("push"));
+      assert.equal(decisions.get("push").decision, "approved");
+    },
+    { selfApprove: "WriteCapable" },
+  );
+});
+
+test("off, the default: the developer answers questions and denies plans, and approves none", async () => {
+  await withRequester(
+    async ({ plan, as, approver }) => {
+      const dev = as(DEV);
+      await plan("p");
+      const { approval } = await dev({ op: "show", approval_id: "p" });
+      assert.equal(approval.self_approvable, "self_approve_off");
+      assert.match((await dev({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).error, /\(self_approve_off\)/);
+      assert.equal(approver.pending.size, 1);
+    },
+    { selfApprove: "off" },
+  );
+});
+
+test("only the session's own developer: others, the gateway's account, root and an unnamed peer see and decide nothing", async () => {
+  await withRequester(async ({ plan, submit, as, approver }) => {
+    await plan("p");
+    await submit({ approval_id: "claimed", kind: "question", question: "?", requester: { uid: DEV, user: "alice", source: "gateway_account" } });
+    await submit({ approval_id: "turn", kind: "turn", envelope: "WriteCapable" });
+    const { approval } = await as(DEV)({ op: "show", approval_id: "p" });
+    assert.deepEqual((await as(DEV)({ op: "list" })).pending.map((p) => p.approval_id), ["p"], "neither a claimed requester nor a held turn");
+    assert.match((await as(DEV)({ op: "answer", approval_id: "claimed", answer: "x" })).error, /not your session's/);
+    assert.match((await as(DEV)({ op: "deny", approval_id: "turn" })).error, /not your session's/);
+
+    const other = as(OTHER);
+    assert.deepEqual((await other({ op: "list" })).pending, []);
+    assert.match((await other({ op: "show", approval_id: "p" })).error, /not your session's/);
+    assert.match((await other({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).error, /not your session's/);
+    assert.match((await other({ op: "deny", approval_id: "p" })).error, /not your session's/);
+    for (const uid of [GATEWAY, 0]) assert.match((await as(uid)({ op: "list" })).error, /\(not_a_requester\)/);
+    assert.match((await as(null)({ op: "list" })).error, /\(requester_unidentified\)/);
+    assert.match((await as(DEV)({ op: "stop", session: "s1" })).error, /unknown op/);
+    assert.equal(approver.pending.size, 3);
+  });
+});
+
+/** A watch connection as UID: every message it is pushed, in order. */
+async function watchAs(sockets, peer, uid) {
+  peer.uid = uid;
+  const socket = net.createConnection(sockets.requester);
+  const seen = [];
+  readLines(socket, (m) => seen.push(m));
+  await new Promise((r) => socket.once("connect", r));
+  send(socket, { op: "watch" });
+  await waitFor(() => seen.length === 1);
+  return { seen, close: () => socket.destroy() };
+}
+
+test("watch: the developer is told when their session's plan or question arrives and when it is settled, and nobody else is", async () => {
+  await withRequester(async ({ plan, submit, as, admin, sockets, peer, approver }) => {
+    const dev = await watchAs(sockets, peer, DEV);
+    const other = await watchAs(sockets, peer, OTHER);
+    try {
+      assert.deepEqual(dev.seen[0], { type: "list", pending: [] });
+      await submit({ approval_id: "q", kind: "question", question: "Which git identity should I commit as?" });
+      await plan("p");
+      await waitFor(() => dev.seen.length === 3);
+      assert.deepEqual(dev.seen.slice(1).map((m) => [m.type, m.approval.approval_id]), [["pending", "q"], ["pending", "p"]]);
+      assert.equal(dev.seen[1].approval.question, "Which git identity should I commit as?");
+      assert.equal(dev.seen[2].approval.self_approvable, true);
+      assert.equal(dev.seen[2].approval.plan_digest, undefined, "pushed in its listed form, without the digest");
+
+      assert.equal((await as(DEV)({ op: "answer", approval_id: "q", answer: "alice" })).type, "ok");
+      const { approval } = await admin({ op: "show", approval_id: "p" });
+      assert.equal((await admin({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).type, "ok");
+      await waitFor(() => dev.seen.length === 5);
+      assert.deepEqual(dev.seen.slice(3), [
+        { type: "settled", approval_id: "q", kind: "question", decision: "answered", approver: "alice", approver_role: "requester" },
+        { type: "settled", approval_id: "p", kind: "plan", decision: "approved", approver: "carol", approver_role: "approver" },
+      ]);
+      await submit({ approval_id: "turn", kind: "turn", envelope: "WriteCapable" });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(dev.seen.length, 5, "a held turn is not the developer's to watch");
+      assert.deepEqual(other.seen, [{ type: "list", pending: [] }], "another user hears nothing of this session");
+      assert.equal(approver.pending.size, 1);
+    } finally {
+      dev.close();
+      other.close();
+    }
+  });
+});
+
+test("watch: what is already waiting comes first, and a plan nobody decides is settled as expired", async () => {
+  await withRequester(
+    async ({ plan, sockets, peer }) => {
+      await plan("early");
+      const dev = await watchAs(sockets, peer, DEV);
+      try {
+        assert.deepEqual(dev.seen[0].pending.map((p) => p.approval_id), ["early"]);
+        await waitFor(() => dev.seen.length === 2);
+        assert.deepEqual(dev.seen[1], { type: "settled", approval_id: "early", kind: "plan", decision: "expired", approver: null, approver_role: null });
+      } finally {
+        dev.close();
+      }
+    },
+    { timeoutS: 0.5 },
+  );
+});
+
+test("the developer cannot clear a taint, and on the admin socket still cannot approve their own plan", async () => {
+  await withRequester(async ({ plan, as, sockets }) => {
+    await plan("p", { taint: { taint_id: "t1", reasons: ["web"], tools: ["web_fetch"] } });
+    const { approval } = await as(DEV)({ op: "show", approval_id: "p" });
+    const r = await as(DEV)({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest, clear_taint: { reason: "I wrote that page myself" } });
+    assert.match(r.error, /clearing a taint is an approver's/);
+    const own = await requestOnce(sockets.admin, { op: "approve", approval_id: "p", plan_digest: approval.plan_digest });
+    assert.match(own.error, /\(self_approval\)/);
+  });
+});
+
+test("through the gateway: a plan carries what the request was classified as and whether it was held, and the developer's approval mints its lease", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "req-gw-"));
+  const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin"), requester: ipc(dir, "req") };
+  const peer = { uid: DEV };
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    requesterSocket: sockets.requester,
+    selfApprove: "ExecuteLocal",
+    timeoutS: 30,
+    readPeer: () => ({ uid: peer.uid }),
+    lookupAccount: (uid) => ({ name: uid === DEV ? "alice" : "carol" }),
+  });
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: `req-${randomUUID().slice(0, 8)}`,
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_POLICY_ENGINES: "none",
+    GAS_PLANNING: "on",
+    GAS_PLAN_FIRST: "on",
+    APPROVER_GATEWAY_SOCKET: sockets.gateway,
+  };
+  const okExec = async () => ({ code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const dev = (msg) => requestOnce(sockets.requester, msg);
+  try {
+    // The session door's kernel check, as session_door.test.js makes it.
+    Object.assign(gw.identity, { userSource: "kernel", uid: DEV, user: "alice" });
+    await gw.classifyRequest({ messages: [{ role: "user", content: "run the build" }] });
+    assert.equal((await gw.runTool("echo planning")).event.envelope, "ReadOnly", "plan first");
+
+    const submitted = gw.submitPlan({ plan: "1. run make\n2. report" });
+    await waitFor(() => approver.pending.size === 1);
+    const [pending] = approver.pending.values();
+    assert.deepEqual(
+      [pending.approval.needs, pending.approval.classified, pending.approval.held, pending.approval.requester],
+      ["ExecuteLocal", "ExecuteLocal", false, { uid: DEV, user: "alice", source: "kernel" }],
+    );
+    const { approval } = await dev({ op: "show", approval_id: pending.approval.approval_id });
+    assert.equal(approval.self_approvable, true);
+    assert.equal((await dev({ op: "approve", approval_id: approval.approval_id, plan_digest: approval.plan_digest })).type, "ok");
+    const r = await submitted;
+    assert.equal(r.outcome, "approved");
+    assert.equal((await gw.runTool("echo carried out")).event.envelope, "ExecuteLocal");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const decided = db
+      .prepare("SELECT data FROM events WHERE event = 'axis.approval.decided' ORDER BY id")
+      .all()
+      .map((row) => JSON.parse(row.data).approval)
+      .find((a) => a.kind === "plan");
+    db.close();
+    assert.deepEqual([decided.outcome, decided.approver, decided.approver_uid, decided.approver_role], ["approved", "alice", DEV, "requester"]);
+  } finally {
+    await gw.close();
+    await approver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

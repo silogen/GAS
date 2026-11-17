@@ -341,15 +341,19 @@ if [ "$actual" != "$expected" ]; then
   exit 1
 fi
 
-CATALOG="$STACK/catalog/deskside.catalog.json"
-CATALOG_PIN="$STACK/catalog/deskside.catalog.digest"
-need "$CATALOG_PIN" "sha256:"
-cat_actual="$(node "$SCRIPTS/hash_policy.mjs" "$CATALOG" | tr -d '\r\n')"
-cat_expected="$(grep -E '^sha256:[0-9a-f]{64}' "$CATALOG_PIN" | head -1 | tr -d '\r')"
-if [ "$cat_actual" != "$cat_expected" ]; then
-  echo "[ci_door] FAIL: catalog pin $cat_expected != hashed $CATALOG $cat_actual" >&2
-  exit 1
-fi
+need "$STACK/catalog/interactive.catalog.json" "\"approval\": \"require_approval\""
+must_not "$STACK/catalog/interactive.catalog.json" "\"label\": \"Remediation\""
+for name in deskside interactive; do
+  CATALOG="$STACK/catalog/$name.catalog.json"
+  CATALOG_PIN="$STACK/catalog/$name.catalog.digest"
+  need "$CATALOG_PIN" "sha256:"
+  cat_actual="$(node "$SCRIPTS/hash_policy.mjs" "$CATALOG" | tr -d '\r\n')"
+  cat_expected="$(grep -E '^sha256:[0-9a-f]{64}' "$CATALOG_PIN" | head -1 | tr -d '\r')"
+  if [ "$cat_actual" != "$cat_expected" ]; then
+    echo "[ci_door] FAIL: catalog pin $cat_expected != hashed $CATALOG $cat_actual" >&2
+    exit 1
+  fi
+done
 
 SWE_DIR="$(dirname "$SWE")"
 SWE_TMPL="$SWE_DIR/axis-swebench.yaml.tmpl"

@@ -41,6 +41,10 @@ SWE="$(cd "$HERE/task" && pwd)"
 CONN="$CSI/gateway/tool_plane"
 SERVER="$CONN/server.js"
 INSTANCE="$SWE/instance.json"
+# The tools claude_job.sh offers (GAS_HARNESS_TOOLS), for the whole-job check.
+# shellcheck source=../../../stack/scripts/tool_gating.env.sh
+source "$CSI/scripts/tool_gating.env.sh"
+axis_harness_tools || exit 2
 
 # --- inference plane ---------------------------------------------------------
 # Bring your own Anthropic-compatible access — Anthropic direct, or any gateway
@@ -302,8 +306,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     "db_has '\"axis.session_start\"'"
   check "[functional] session_start carries attestation.chokepoint=verified" \
     "db_has '\"axis.session_start\"' '\"chokepoint\":\"verified\"'"
-  check "[mid-task] stream-json deny-list: every tool_use is mcp__axis__run" \
-    "python3 '$CSI/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed mcp__axis__run"
+  check "[mid-task] stream-json deny-list: every tool_use is one the launch offered ($AXIS_ALLOWED_TOOLS)" \
+    "python3 '$CSI/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed '$AXIS_ALLOWED_TOOLS' --neutral '$AXIS_HARNESS_TOOLS'"
 
   # Show the audit DB summary
   log "=== SQLite audit events (session=$SESSION) ==="

@@ -9,7 +9,7 @@
 # (fake_anthropic.js), so every mode replays the same ten-command session.
 #
 # Modes, with the flags claude_job.sh uses:
-#   off    no hook, --bare (what claude_job.sh runs by default)
+#   off    no hook (what claude_job.sh runs by default: its todo list, flag by flag)
 #   async  the hook as claude_job.sh installs it with CLAUDE_HOOK=log
 #   sync   the same hook, but Claude Code waits for it; for comparison only
 #
