@@ -101,7 +101,7 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
-import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
+import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone, retireTurnCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
@@ -1760,10 +1760,17 @@ export function createUnifiedGateway({
 
   // A file tool call (tool_plane/file_tools.js) goes down run's path.
   // Arguments the tool cannot take are refused before anything is asked or run.
-  function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+  // A read that stops at a file with other names in the workspace goes down it
+  // once more, with each name judged as a read of its own.
+  async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
     const call = compileFileCall(name, args);
-    if (!call.ok) return Promise.resolve({ ran: false, mcpText: call.text, event: null });
-    return runGoverned(call, execImpl, harness, authority, channelLeaseId);
+    if (!call.ok) return { ran: false, mcpText: call.text, event: null };
+    const out = await runGoverned(call, execImpl, harness, authority, channelLeaseId);
+    const names = alsoNamed(out);
+    if (!names) return out;
+    const named = compileFileCall(name, args, { alsoNamed: names });
+    if (!named.ok) return { ...out, mcpText: named.text };
+    return runGoverned(named, execImpl, harness, authority, channelLeaseId);
   }
 
   // `spec` is a run call ({ command }) or a compiled file call, which also
@@ -1880,6 +1887,7 @@ export function createUnifiedGateway({
           command: spec.admission?.command ?? command,
           tool: spec.admission?.tool,
           input: spec.admission?.input,
+          also: spec.also ?? [],
           argvRedacted: spec.argvRedacted,
           identity: call,
           trace,
