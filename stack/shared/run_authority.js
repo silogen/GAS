@@ -191,9 +191,9 @@ export function resolveRunAuthority({
     });
   }
 
-  const minted = authorities.find(
-    (a) => a.mint && a.lease_id && (a.role_id === parsed.claimed || a.label === row.label),
-  );
+  // By label: a child's role_id is its position in the catalog it was minted
+  // from, which need not be the copy the model was shown.
+  const minted = authorities.find((a) => a.mint && a.lease_id && a.label === row.label);
   if (!minted) {
     return failClosed({
       claimed: parsed.claimed,
@@ -214,7 +214,9 @@ export function resolveRunAuthority({
     return {
       bind: true,
       claimed_role_id: parsed.claimed,
-      derived_role_id: parsed.claimed,
+      // The broker's role for this row. The call runs on the turn lease, and
+      // the ordinal the model was shown need not be this role's number.
+      derived_role_id: minted.role_id ?? null,
       derived_lease_id: fallback.lease_id,
       mismatch: null,
       lease: leaseForBind(fallback, leaseGet),
@@ -225,7 +227,8 @@ export function resolveRunAuthority({
   return {
     bind: true,
     claimed_role_id: parsed.claimed,
-    derived_role_id: parsed.claimed,
+    // The role whose lease the call runs under, in the catalog it was minted from.
+    derived_role_id: minted.role_id ?? null,
     derived_lease_id: minted.lease_id,
     mismatch: null,
     lease: leaseForBind(minted, leaseGet),

@@ -1,0 +1,469 @@
+{
+  "harness": "copilot-cli",
+  "version": "GitHub Copilot CLI 1.0.110.",
+  "captured_at": "2026-11-13T13:35:30.522Z",
+  "mcp_server": "axis",
+  "served": [
+    "run",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "session_info"
+  ],
+  "run_called": true,
+  "result_returned": true,
+  "harness_exit": {
+    "exit": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "wire": "openai-chat",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-initiator",
+        "x-interaction-type",
+        "x-stainless-arch",
+        "x-stainless-helper-method",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "OpenAI/JS 5.20.1",
+      "body": {
+        "model": "gpt-4.1",
+        "messages": [
+          {
+            "role": "system",
+            "content": ""
+          },
+          {
+            "role": "user",
+            "content": "<system_reminder>..."
+          },
+          {
+            "role": "user",
+            "content": "<current_datetime>..."
+          }
+        ],
+        "temperature": 0,
+        "top_p": 0.95,
+        "frequency_penalty": 0,
+        "presence_penalty": 0,
+        "max_tokens": 16384,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "stop_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "list_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "view"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "create"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "edit"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "fetch_copilot_cli_documentation"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "skill"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "run_dynamic_workflow"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "dynamic_workflows_manage"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "sql"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "session_store_sql"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_agent"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "list_agents"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "write_agent"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "grep"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "glob"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "task"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-edit"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-glob"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-grep"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-read"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-run"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-session_info"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-write"
+            }
+          }
+        ],
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "answered": {
+        "call": {
+          "name": "axis-run",
+          "namespace": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "wire": "openai-chat",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-initiator",
+        "x-stainless-arch",
+        "x-stainless-helper-method",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "OpenAI/JS 5.20.1",
+      "body": {
+        "model": "gpt-4.1",
+        "messages": [
+          {
+            "role": "system",
+            "content": ""
+          },
+          {
+            "role": "user",
+            "content": "<system_reminder>..."
+          },
+          {
+            "role": "user",
+            "content": "<current_datetime>..."
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_093e5e4119083e3e",
+                "type": "function",
+                "function": {
+                  "name": "axis-run",
+                  "arguments": ""
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_093e5e4119083e3e",
+            "content": ""
+          }
+        ],
+        "temperature": 0,
+        "top_p": 0.95,
+        "frequency_penalty": 0,
+        "presence_penalty": 0,
+        "max_tokens": 16384,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "stop_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "list_bash"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "view"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "create"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "edit"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "fetch_copilot_cli_documentation"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "skill"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "run_dynamic_workflow"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "dynamic_workflows_manage"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "sql"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "session_store_sql"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_agent"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "list_agents"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "write_agent"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "grep"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "glob"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "task"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-edit"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-glob"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-grep"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-read"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-run"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-session_info"
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "axis-write"
+            }
+          }
+        ],
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "answered": "text"
+    }
+  ]
+}

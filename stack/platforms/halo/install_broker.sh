@@ -20,10 +20,23 @@
 # or a proxy whose App key, the gateway's uid can change does not stop it.
 # The broker reads the envelope policies and pins from AXIS_POLICY_DIR (default
 # the stack's platforms/halo) and the default policy from AXIS_POLICY: the
-# same files the gateway uses, or its receipts' policies will not match.
+# same files the gateway uses, or its receipts' policies will not match. It
+# mints turn and catalog leases from the catalog at AXIS_CATALOG (default the
+# stack's), whose pin it checks at start: the gateway's should be the same.
+#
+# It trusts the catalog and those policies only as a signed authority manifest
+# names them (shared/authority_manifest.js), and refuses to start without one:
+#   AUTHORITY_ANCHORS   the trust anchors: the keys that may sign it. Installed
+#                       root-owned as /etc/gas/trust/authority-anchors.json.
+#   AUTHORITY_MANIFEST  the manifest, with its .sig beside it. Installed as
+#                       /etc/gas/authority/authority.manifest.json(.sig).
+# Build and sign one with scripts/sign_authority_manifest.mjs, and give the
+# gateway the same GAS_AUTHORITY_MANIFEST and GAS_AUTHORITY_ANCHORS.
 # It runs from this checkout, which the desk user can change (GAS_LAYOUT=user),
 # so not as GAS_PROFILE=production; install_service_accounts.sh installs the
-# protected layout, broker included.
+# protected layout, broker included. It opens no approver socket either, so
+# it mints an approved turn on the approver the gateway names; the protected
+# layout mints only on what the approver recorded with the broker.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -35,6 +48,13 @@ STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NODE="$(command -v node)"
 POLICY_DIR="${AXIS_POLICY_DIR:-$STACK/platforms/halo}"
 DEFAULT_POLICY="${AXIS_POLICY:-/etc/axis/coding-agent.yaml}"
+CATALOG="${AXIS_CATALOG:-$STACK/catalog/deskside.catalog.json}"
+ANCHORS_SRC="${AUTHORITY_ANCHORS:-}"
+MANIFEST_SRC="${AUTHORITY_MANIFEST:-}"
+ANCHORS=/etc/gas/trust/authority-anchors.json
+MANIFEST=/etc/gas/authority/authority.manifest.json
+[ -f "$ANCHORS_SRC" ] || { echo "set AUTHORITY_ANCHORS to the trust anchors file" >&2; exit 64; }
+[ -f "$MANIFEST_SRC" ] && [ -f "$MANIFEST_SRC.sig" ] || { echo "set AUTHORITY_MANIFEST to a signed manifest, with its .sig beside it" >&2; exit 64; }
 
 for u in "$GW_USER" "$HELPER_USER" "$PROXY_USER"; do
   id "$u" >/dev/null || { echo "no user $u" >&2; exit 2; }
@@ -52,6 +72,10 @@ if id -nG "$GW_USER" | tr ' ' '\n' | grep -qx gas-broker; then
 fi
 
 install -d -o gas-broker -g gas-broker -m 0700 /var/lib/gas-broker
+install -d -o root -g root -m 0755 /etc/gas /etc/gas/trust /etc/gas/authority
+install -o root -g root -m 0644 "$ANCHORS_SRC" "$ANCHORS"
+install -o root -g root -m 0644 "$MANIFEST_SRC" "$MANIFEST"
+install -o root -g root -m 0644 "$MANIFEST_SRC.sig" "$MANIFEST.sig"
 cat > /etc/systemd/system/gas-broker.service <<EOF
 [Unit]
 Description=GAS broker (the ledger's only writer; run receipts, ticket and apply checks)
@@ -75,6 +99,9 @@ Environment=GATEWAY_UID=$(id -u "$GW_USER")
 Environment=GAS_LAYOUT=user
 Environment=AXIS_POLICY_DIR=$POLICY_DIR
 Environment=AXIS_POLICY=$DEFAULT_POLICY
+Environment=AXIS_CATALOG=$CATALOG
+Environment=GAS_AUTHORITY_MANIFEST=$MANIFEST
+Environment=GAS_AUTHORITY_ANCHORS=$ANCHORS
 ExecStart=$NODE $STACK/broker/brokerd.mjs
 Restart=on-failure
 NoNewPrivileges=yes
@@ -91,6 +118,7 @@ sleep 1
 ls -l /run/gas-broker/
 BROKER_UID="$(id -u gas-broker)"
 echo "gateway:          GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock  (AXIS_STATE_ROOT stays the gateway's own)"
+echo "                  GAS_AUTHORITY_MANIFEST=$MANIFEST GAS_AUTHORITY_ANCHORS=$ANCHORS"
 echo "sandbox helper:   \"broker\": {\"socket\": \"/run/gas-broker/helper.sock\", \"uid\": $BROKER_UID}"
 echo "proxy, file hop:  GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock GAS_BROKER_UID=$BROKER_UID"
 echo "scripts:          spawn_subagent_session.sh, mint_child_lease.mjs, revoke_lease.mjs, work_conversation.mjs and"

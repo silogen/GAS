@@ -18,7 +18,7 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 | Aspect | Configuration on Halo |
 |--------|-----------------------|
 | AXIS backend | **`platforms/halo/axis-policy-native.yaml`** — `axis_native` (Landlock + seccomp + netns block); no privileged lxc-exec needed |
-| Process limits | no writable cgroups → **userspace `ulimit -u`** cap (`AXIS_ULIMIT_NPROC`), sized above the live thread baseline |
+| Process limits | no writable cgroups → **userspace `ulimit -u`** cap (`AXIS_ULIMIT_NPROC`), sized above the live thread baseline; host AXIS only: in the session microVM the lease's call cgroup caps tasks |
 | Audit | **fail-closed** (`AUDIT_REQUIRED=1`) by default — a tool call is refused if the SQLite audit DB is unwritable, or once a write to it has failed (until the connector restarts) |
 | Toolchain | Go/Rust/AXIS built into `$HALO_TOOLS`, not committed |
 
@@ -231,6 +231,7 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --harness host \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
@@ -239,12 +240,38 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
 
+The broker runs `GAS_PROFILE=production` on every install, including
+`--profile dev`, and mints nothing without a signed authority manifest.
+`--authority-manifest` is that file, with its `.sig` beside it, and
+`--authority-anchors` the keys that may sign it. A re-run keeps the installed
+pair when the two flags are left off. A desk that has none yet, including one
+installed before this, stops until it is given a pair. On a desk you control,
+from `stack/`:
+
+```bash
+node scripts/sign_authority_manifest.mjs --new-key "$HOME/gas-authority-test"
+AXIS_POLICY_DIR=platforms/halo node scripts/sign_authority_manifest.mjs \
+  --key "$HOME/gas-authority-test/authority-signing-key.pem" --key-id gas-authority-test \
+  --version 1 --out "$HOME/gas-authority-test/authority.manifest.json"
+```
+
+That signs the catalog, the three envelope policies, `axis-capabilities.yaml`
+and `lease-limits.yaml` as this tree has them. A later change to any of those
+needs a higher `--version` before the broker will start. When the install
+keeps a catalog already on the desk, sign with
+`AXIS_CATALOG=/etc/gas/catalog.json` as well. Production anchors come from
+the signing service. A `--new-key` pair is for a desk you control, not the
+anchors a production desk trusts.
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
-defaults instead, for a test install. A service that does not get ready fails
+defaults instead, for a test install; it still requires the pair, because the
+broker stays production. Before anything changes, the installer also checks
+the catalog it will keep and the policies in this tree against the manifest,
+and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
@@ -264,6 +291,14 @@ sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_account
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
 bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
 ```
+
+`--upgrade` keeps an authority pair already installed. A desk that has none
+yet needs `--authority-manifest` and `--authority-anchors` on that command.
+The check runs first, including on `--dry-run`: a catalog or policy in this
+checkout that the manifest does not name stops the upgrade before `/opt/gas`
+changes, and names the file. Re-sign it from `stack/` at a higher
+`--version` (with `AXIS_CATALOG=/etc/gas/catalog.json` when the desk keeps
+its catalog) and pass that pair.
 
 The plan names the commit `/opt/gas` moves from and to, where each value came
 from (a flag, the install, or the default), the settings kept, set or dropped
@@ -294,7 +329,7 @@ first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
 its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
-`gas-broker-proxy`, `gas-ticket-socket`): Node cannot see a unix-socket
+`gas-broker-proxy`, `gas-broker-approver`, `gas-ticket-socket`): Node cannot see a unix-socket
 caller's uid, so the group is the whole check, and the broker refuses to start
 on a socket group with more in it. The sandbox helper and its Firecracker VMMs
 run as `gas-sandbox`, which cannot open the ledger or the gateway's state
@@ -324,6 +359,39 @@ session that uses it:
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
 `gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
 from the kernel, as the session door does.
+
+**An outside fetch server, trusted per site.** `trusted` is one flag per
+server, and a tainted session may call only trusted servers. A contained
+stdio server reaches only the `hosts` its entry names, through AXIS's proxy,
+so trust per site is two entries of the same server: one trusted, whose
+hosts are the documentation sites you trust, and one not, for the rest.
+After an untrusted page the agent can still read the documentation; it can
+no longer reach the other sites.
+
+```json
+[
+  {
+    "name": "docs",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["docs.python.org:443", "developer.mozilla.org:443", "nodejs.org:443", "rocm.docs.amd.com:443"],
+    "trusted": true
+  },
+  {
+    "name": "web",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["pypi.org:443", "github.com:443"]
+  }
+]
+```
+
+Trust here is by site, not by path, and a trusted server's answers are
+passed on as it sent them. The gateway's own `web_fetch` (the catalog's
+`web` items) trusts by path prefix and checks that what reaches the model is
+the page it fetched; prefer it for documentation, and keep a fetch server for
+what it does not cover. Outside production, a trusted entry with
+`"contain": false` can read any site; the gateway says so when it starts it.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
 an install over one whose gateway still had the ledger: the ledger goes to
 the broker, the wallet and state tree to the gateway, and the old path is left
@@ -360,6 +428,54 @@ resume one of the roots it named:
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
 ```
+
+**Your checkout in and out of the session.** `--project` brings a checkout
+into new work before its first turn, and `--interactive` then keeps writing
+the agent's edits into it while you are attached, so your editor and
+`git status` show each one:
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --interactive --door /run/gas-session/door.sock
+# or, beside a session you started without --interactive:
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs project watch --project ~/src/myproject --door /run/gas-session/door.sock
+```
+
+The door's client does the reading and writing, as you: the gateway's account
+never opens your checkout, and you never open its state tree. The checkout
+goes in, `.git` included, less what git ignores (the client asks git, as you,
+in the checkout and in each repository nested in it) and names that commonly
+hold credentials whatever git says (`.env` and `.env.*` but templates such as
+`.env.example`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`,
+private keys, `.ssh/`, `.aws/`, `.gnupg/`). Of `.git/config` only its `[core]`
+and `[extensions]` sections go; `.git/FETCH_HEAD` stays. Links, special files
+and top-level `inbox/`, `tmp/` and `.axis-tmp/` stay behind too. `start`
+lists everything it left out. A file the deny-list leaves out that git
+tracks shows as deleted to git inside the work. What comes back is what the
+agent changed in the work's latest turn, filtered as the sandbox's export
+filters it: nothing under `.git` (commit or push the agent's changes
+yourself, or through the governed publish), no editor or agent configs
+(`.vscode`, `.cursor`, `.claude`, ...), no `.envrc` or `.mcp.json`. Nor is
+anything written under the directory `core.hooksPath` names, into a hook
+manager's files (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`), or
+over a git config file your config includes from the checkout: the watcher
+reports those as conflicts. A new file git ignores, or with a credentials
+name, stays in the work. Each name is judged as your filesystem may resolve
+it (case, trailing dots and spaces, NTFS streams and short names, the code
+points HFS+ ignores), and nothing is written into `.git` or the hooks
+directory by any name, checked by device and inode. Each file is written
+beside its target and renamed over it, so open editors and file watchers keep
+working. A file you changed since the last pull is never overwritten or
+deleted, even while the pull runs (it is checked again just before it is
+replaced), and a file only you have is never touched: the watcher reports it
+(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+without it a pull first syncs the turn's lease back from the sandbox, at most
+every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
+own files: `--project` with `--resume` only brings edits out, into the
+checkout that started the work. `axis.project_in` and `axis.project_out` record
+each transfer (counts and a digest, never content); after each pull that
+changed something or found a new conflict, the client reports what landed,
+recorded as `axis.project_landed` (counts and digests, marked as the client's
+report).
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

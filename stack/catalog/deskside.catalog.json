@@ -37,7 +37,24 @@
       "envelope": "ReadOnly",
       "authority_boundary": false,
       "approval": "allow",
-      "egress": []
+      "egress": [
+        {
+          "audience": "web",
+          "sites": [
+            "https://docs.python.org/3/",
+            "https://developer.mozilla.org/en-US/docs/",
+            "https://nodejs.org/api/",
+            "https://rocm.docs.amd.com/"
+          ],
+          "trusted": [
+            "https://docs.python.org/3/",
+            "https://developer.mozilla.org/en-US/docs/",
+            "https://nodejs.org/api/",
+            "https://rocm.docs.amd.com/"
+          ],
+          "pages": "allow"
+        }
+      ]
     },
     {
       "role_id": 4,

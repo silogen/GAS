@@ -433,7 +433,7 @@ async function servedTools(extra, fn = async () => {}) {
 }
 
 test("the planning tools are served only with GAS_PLANNING=on, and answer over MCP", async () => {
-  assert.deepEqual(await servedTools({}), ["run", "session_info"]);
+  assert.deepEqual(await servedTools({}), ["run", "session_info", "web_fetch"]);
   const text = (res) => res.content.map((b) => b.text).join("");
   const names = await servedTools({ GAS_PLANNING: "on" }, async (client) => {
     const plan = await client.callTool({ name: "submit_plan", arguments: { plan: "look, then patch", needs: "WriteCapable" } });
@@ -445,5 +445,5 @@ test("the planning tools are served only with GAS_PLANNING=on, and answer over M
     const prompt = await client.callTool({ name: "permission", arguments: { tool_name: "Bash", input: { command: "id" } } });
     assert.deepEqual(JSON.parse(text(prompt)), { behavior: "deny", message: "GAS answers only ExitPlanMode and AskUserQuestion here; Bash stays closed." });
   });
-  assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan"]);
+  assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan", "web_fetch"]);
 });

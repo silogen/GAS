@@ -67,7 +67,8 @@ if (cols.has("source")) {
   );
   console.log(
     `runtime: lemonade=${up(last.lemonade_up)} ${fix(last.lemonade_ms)}ms model=${or(last.lemonade_model)}  ` +
-      `router=${up(last.router_up)} ${fix(last.router_ms)}ms`,
+      `router=${up(last.router_up)} ${fix(last.router_ms)}ms  ` +
+      `defenseclaw=${up(last.defenseclaw_up)} ${fix(last.defenseclaw_ms)}ms`,
   );
 }
 

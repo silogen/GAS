@@ -55,6 +55,8 @@ export const DEVICE_SAMPLE_COLUMNS = [
   ["lemonade_model", "TEXT"],
   ["router_up", "INTEGER"],
   ["router_ms", "REAL"],
+  ["defenseclaw_up", "INTEGER"],
+  ["defenseclaw_ms", "REAL"],
 ];
 
 /** Attribution columns (same rule as events.campaign_id); also in `data`. */

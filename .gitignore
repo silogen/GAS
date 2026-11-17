@@ -24,7 +24,7 @@ audit.policies/
 /tmp/cc-settings-*.json
 
 # Node deps
-node_modules/
+node_modules
 
 # Design/working docs — kept locally, not committed
 docs/

@@ -29,6 +29,10 @@ const Workspace = "/work/session"
 // runnerPort is the vsock port sandbox-runner dials (sandbox-protocol RUNNER_PORT).
 const runnerPort = 10240
 
+// runnerProtocol is sandbox-protocol's RUNNER_PROTOCOL_VERSION; the runner
+// refuses a request of any other version.
+const runnerProtocol = 2
+
 // Image is the shared, read-only part of every VM.
 type Image struct {
 	OpenVMM   string // openvmm.exe
@@ -312,7 +316,7 @@ func (g *Guest) Close() {
 	if !g.broken {
 		g.seq++
 		g.conn.SetWriteDeadline(time.Now().Add(time.Second))
-		writeJSON(g.conn, map[string]any{"operation": "shutdown", "version": 1, "request_id": fmt.Sprintf("r%d", g.seq)})
+		writeJSON(g.conn, map[string]any{"operation": "shutdown", "version": runnerProtocol, "request_id": fmt.Sprintf("r%d", g.seq)})
 	}
 	g.broken = true
 	g.mu.Unlock()
@@ -329,7 +333,7 @@ func (g *Guest) roundTrip(req map[string]any, body []byte, deadline time.Duratio
 		return errors.New("runner channel is broken")
 	}
 	g.seq++
-	req["version"], req["request_id"] = 1, fmt.Sprintf("r%d", g.seq)
+	req["version"], req["request_id"] = runnerProtocol, fmt.Sprintf("r%d", g.seq)
 	g.conn.SetDeadline(time.Now().Add(deadline))
 	defer g.conn.SetDeadline(time.Time{})
 	err := writeJSON(g.conn, req)

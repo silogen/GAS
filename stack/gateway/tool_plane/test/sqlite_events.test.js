@@ -103,7 +103,7 @@ test("authority_mismatch records claimed vs derived role, never uses the claim a
   assert.equal(e.lease_id, "lease-stamp");
 });
 
-test("sandbox_release names the released lease, the sandbox and what sync-back refused", () => {
+test("sandbox_release names the released lease, the sandbox, what sync-back refused and the exports it asked for again", () => {
   const e = buildSandboxRelease(id(), {
     leaseId: "L-child",
     sandboxId: "sbx-1",
@@ -115,9 +115,16 @@ test("sandbox_release names the released lease, the sandbox and what sync-back r
   assert.equal(e.event, "axis.sandbox_release");
   assert.equal(e.lease_id, "L-child");
   assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "container", assurance: "low" });
-  assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"] });
+  assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"], retries: [] });
   assert.equal(e.synced, true);
   assert.equal(e.sync_error, null);
+  const retry = { runner_sha256: "aa", received_sha256: "bb", error: "extract: archive arrived as sha256 bb, the runner sent aa" };
+  const retried = buildSandboxRelease(id(), {
+    sandboxId: "sbx-1",
+    reason: "session_end",
+    synced: { files: 2, bytes: 30, skipped: [], retries: [retry, { runner_sha256: 7, error: "x".repeat(600) }] },
+  });
+  assert.deepEqual(retried.sync_back.retries, [retry, { runner_sha256: null, received_sha256: null, error: "x".repeat(512) }]);
   const lost = buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "sandbox_lost", synced: null, syncError: "sandbox_lost" });
   assert.equal(lost.lease_id, "lease-stamp");
   assert.equal(lost.sync_back, null);
@@ -151,12 +158,17 @@ test("workspace_seed and harness.conversation carry ids, counts and digests only
     bytes: 11,
     digest: "sha256:ab",
     skipped: ["link (symlink)"],
+    head_before: "L-turn1",
+    head_advanced: true,
   });
   assert.equal(seed.event, "axis.workspace_seed");
   assert.equal(seed.lease_id, "L-turn2");
   assert.equal(seed.source_lease_id, "L-turn1");
   assert.equal(seed.source_synced, true);
   assert.equal(seed.refused, null);
+  assert.deepEqual([seed.head_before, seed.head_advanced], ["L-turn1", true]);
+  const refused = buildWorkspaceSeed(id(), { lease_id: "L-turn3", refused: "source_lost", sync_error: "sandbox_lost" });
+  assert.deepEqual([refused.head_before, refused.head_advanced, refused.sync_error], [null, false, "sandbox_lost"]);
   assert.deepEqual(
     Object.keys(seed).filter((k) => /content|text|body/.test(k)),
     [],

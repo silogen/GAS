@@ -19,6 +19,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
+import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -100,6 +101,64 @@ test("unified: multiple tool calls in one turn reuse the SAME child (mint once p
   });
 });
 
+// ── a harness's retry: the same prompt re-sent through the model path ──
+test("unified: the same prompt sent twice mints one turn lease; another prompt mints the next", async () => {
+  const api = await startFakeAnthropic();
+  const dir = await mkdtemp(join(tmpdir(), "uni-scn-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "uni-scn-retry",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    LEMON_UPSTREAM: api.url,
+    LEMON_TRANSLATE_LOCAL: "0",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  const post = async (text) => {
+    const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", max_tokens: 16, system: "agent", messages: [{ role: "user", content: text }] }),
+    });
+    await res.text();
+    return res.status;
+  };
+  try {
+    assert.equal(await post("run the pytest suite and build the project"), 200);
+    const first = gw.identity.turnLeaseId;
+    assert.equal(await post("run the pytest suite and build the project"), 200);
+    assert.equal(gw.identity.turnLeaseId, first, "the retry keeps the turn's lease");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").get().lease_id;
+    const turnLeases = () => db.prepare("SELECT lease_id, envelope FROM leases WHERE parent_lease_id = ?").all(root);
+    const events = (e) => db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(e).map((r) => JSON.parse(r.data));
+    try {
+      assert.deepEqual(turnLeases(), [{ lease_id: first, envelope: "ExecuteLocal" }]);
+      assert.equal(events("llm.turn_classified").length, 1);
+      const requests = events("llm.request");
+      assert.deepEqual(requests.map((r) => [r.lease_id, r.request.retry_of_turn]), [[first, undefined], [first, 0]]);
+
+      assert.equal(await post("investigate the logs"), 200);
+      assert.equal(turnLeases().length, 2);
+      assert.equal(events("llm.turn_classified").length, 2);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await new Promise((r) => gw.httpServer.close(r));
+    await gw.close();
+    await api.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // ── revocation cascade ──
 test("unified: revoking the root refuses the next governed tool call (lease_revoked)", async () => {
   await withGateway(async ({ gw, env }) => {
@@ -129,6 +188,49 @@ test("unified: a Remediation turn is HELD (ReadOnly), no WriteCapable child auto
     const wc = db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get();
     assert.equal(wc.n, 0);
     db.close();
+  });
+});
+
+// ── a session's later edit requests: Claude Code's reminders are not the developer's words ──
+test("unified: each edit request in a Claude Code session is classified on the developer's words, not the reminders beside them", async () => {
+  const reminder = (text) => ({ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` });
+  const claudeMd = reminder(
+    "As you answer the user's questions, you can use the following context:\n# claudeMd\n" +
+      "Contents of /work/CLAUDE.md (project instructions, checked into the codebase):\n" +
+      "Read the README and look at docs/ first. Inspect the logs, review the diff and analyse each failure.\n" +
+      "IMPORTANT: this context may or may not be relevant to your tasks.",
+  );
+  const modified = reminder(
+    "Note: /work/src/pricing.py was modified, either by the user or by a linter. Here are the relevant changes:\n     1\tPRICES = {}",
+  );
+  const asks = [
+    "add the comment # prices in EUR above PRICES in src/pricing.py",
+    "Fix src/pricing.py: patch it to add a 10% discount",
+    "The tests fail. Apply a fix and patch src/pricing.py",
+    "edit .envrc to export FOO=1",
+  ];
+  await withGateway(async ({ gw, env }) => {
+    const messages = [{ role: "user", content: [claudeMd, { type: "text", text: "The test suite is failing; fix it." }] }];
+    await gw.classifyRequest({ messages });
+    for (const [i, ask] of asks.entries()) {
+      messages.push(
+        { role: "assistant", content: [{ type: "tool_use", id: `toolu_${i}`, name: "mcp__axis__run", input: { command: "ls" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${i}`, content: "ok" }] },
+        { role: "assistant", content: [{ type: "text", text: "Done." }] },
+        { role: "user", content: [i % 2 ? claudeMd : modified, { type: "text", text: ask }] },
+      );
+      assert.equal((await gw.classifyRequest({ messages })).classified, true, ask);
+    }
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db
+      .prepare("SELECT json_extract(data,'$.category') c, json_extract(data,'$.approval') a FROM events WHERE event='llm.turn_classified' ORDER BY id")
+      .all();
+    db.close();
+    assert.deepEqual(
+      rows.slice(1).map((r) => [r.c, r.a]),
+      asks.map(() => ["Remediation", "require_approval"]),
+      "each edit request is held for approval, not narrowed to ReadOnly",
+    );
   });
 });
 

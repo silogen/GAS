@@ -28,7 +28,10 @@
 #
 # STACK and NODE default to this checkout and the node on PATH;
 # install_service_accounts.sh sets them to the root-owned copies in /opt/gas,
-# and GAS_PEERCRED_BIN to its gas-peercred.
+# GAS_PEERCRED_BIN to its gas-peercred, and APPROVER_BROKER_SOCKET and
+# GAS_BROKER_UID to the broker's approver socket: there the approver records
+# each turn it approves, and the broker mints the approved lease against that
+# record. gas-approver must then be in that socket's group.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -78,10 +81,18 @@ if [ -z "$PEERCRED" ]; then
   PEERCRED=/usr/local/libexec/gas-approver/peercred
 fi
 [ -x "$PEERCRED" ] || { echo "GAS_PEERCRED_BIN $PEERCRED is not executable" >&2; exit 2; }
+BROKER_SOCK="${APPROVER_BROKER_SOCKET:-}"
+BROKER_ENV=""
+if [ -n "$BROKER_SOCK" ]; then
+  [ -n "${GAS_BROKER_UID:-}" ] || { echo "APPROVER_BROKER_SOCKET needs GAS_BROKER_UID" >&2; exit 2; }
+  BROKER_ENV="Environment=APPROVER_BROKER_SOCKET=$BROKER_SOCK
+Environment=GAS_BROKER_UID=$GAS_BROKER_UID
+Environment=GAS_PROFILE=production"
+fi
 cat > /etc/systemd/system/gas-approver.service <<EOF
 [Unit]
 Description=GAS approver (held turns and commands, stop)
-After=network.target
+After=network.target$([ -z "$BROKER_SOCK" ] || echo " gas-broker.service")
 
 [Service]
 User=gas-approver
@@ -97,6 +108,7 @@ Environment=APPROVER_TIMEOUT_S=${APPROVER_TIMEOUT_S:-600}
 Environment=GATEWAY_UID=$(id -u "$GW_USER")
 Environment=GAS_PEERCRED_BIN=$PEERCRED
 $REQUESTER_ENV
+$BROKER_ENV
 ExecStart=$NODE $STACK/approver/approverd.mjs
 Restart=on-failure
 NoNewPrivileges=yes

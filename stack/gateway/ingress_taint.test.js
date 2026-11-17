@@ -166,8 +166,8 @@ test("an outside result taints the session even when clean: the write turn it ar
       );
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); command was not run$/,
-        "a refused push says what took the network away",
+        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); turn \d+ asked for WriteCapable[^;]*, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; command was not run$/,
+        "a refused push says what took the network away, and that the held turn will not widen",
       );
 
       // GATEWAY_APPROVER no longer pre-authorizes a write turn in this session...
@@ -278,6 +278,35 @@ test("the approver gets the narrowed turn again with the taint, and can still gr
   );
 });
 
+test("an approval given on a taint the session no longer has mints nothing, and the turn is asked again with the current taint", async () => {
+  await withGateway(
+    async ({ gw, post, approver, admin, rows }) => {
+      await post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [first] = (await admin({ op: "list" })).pending;
+      assert.equal(first.taint, null);
+
+      await post(conversation(FIX, [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }]));
+      assert.equal(approver.pending.size, 1, "the taint narrows the held turn without a second request");
+      await admin({ op: "approve", approval_id: first.approval_id });
+      await waitFor(() => approver.pending.size === 1 && !approver.pending.has(first.approval_id));
+      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+      const decided = rows("axis.approval.decided").at(-1).approval;
+      assert.deepEqual([decided.approval_id, decided.outcome, decided.lease_id], [first.approval_id, "taint_changed", null]);
+
+      const [again] = (await admin({ op: "list" })).pending;
+      assert.equal(again.turn, first.turn);
+      assert.deepEqual([again.taint.reasons, again.taint.rule_ids], [["consult_veto"], ["TRUST-IGNORE-PREVIOUS"]]);
+      await admin({ op: "approve", approval_id: again.approval_id });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal(rows("axis.approval.decided").at(-1).approval.outcome, "approved");
+      assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
+    },
+    { approver: true },
+  );
+});
+
 test("a result that arrives with a new turn (the gateway restarted mid-session) taints before that turn is minted", async () => {
   await withGateway(
     async ({ gw, post, rows }) => {
@@ -378,7 +407,8 @@ test("the approver can clear the taint with a written reason; the next result th
 
       const refused = await admin({ op: "approve", approval_id: held.approval_id, clear_taint: { reason: "ok" } });
       assert.match(refused.error, /written reason/);
-      await admin({ op: "approve", approval_id: held.approval_id, clear_taint: { reason: "read the answer: plain documentation" } });
+      const ok = await admin({ op: "approve", approval_id: held.approval_id, clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.deepEqual(ok, { type: "ok", approver: "bob", clear_taint: { cleared: true, why: null } }, "the gateway says it cleared it");
       await waitFor(() => approver.pending.size === 0);
       await gw.approvalsSettled();
       assert.equal((await gw.runTool("echo cleared")).event.envelope, "WriteCapable");
@@ -391,11 +421,11 @@ test("the approver can clear the taint with a written reason; the next result th
       assert.deepEqual([last.reasons, last.retainted_after.reason, last.cleared], [["consult_veto"], "read the answer: plain documentation", null]);
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); command was not run$/,
-        "after a clear, refusals name what tainted the session again",
+        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); turn \d+ asked for WriteCapable[^;]* and is held for approval since \S+: wait for the approver's decision, then try again; command was not run$/,
+        "after a clear, refusals name what tainted the session again, and the turn now held for the approver",
       );
     },
-    { approver: true },
+    { approver: true, env: { GAS_HOLD_WAIT_S: "0" } },
   );
 });
 
@@ -409,43 +439,7 @@ async function approve(admin, approval_id, extra = {}) {
   return admin({ op: "approve", approval_id, plan_digest: approval?.plan_digest, ...extra });
 }
 
-test("an approval decided after more content tainted the session is stale: it clears nothing and mints nothing", async () => {
-  // A held turn, tainted when it was submitted, approved with clear_taint after a second result.
-  await withGateway(
-    async ({ gw, post, approver, admin, rows }) => {
-      await post(conversation(FIX));
-      await post(conversation(FIX, [ANSWER]));
-      await waitFor(() => approver.pending.size === 1);
-      const [held] = (await admin({ op: "list" })).pending;
-      const lease = gw.identity.turnLeaseId;
-      await post(conversation(FIX, [ANSWER, LATER]));
-      assert.equal(gw.identity.turnLeaseId, lease, "a lease within the cap is not narrowed again");
-      assert.equal(approver.pending.size, 1);
-      await admin({ op: "approve", approval_id: held.approval_id, ...CLEAR });
-      await waitFor(() => approver.pending.size === 0);
-      await gw.approvalsSettled();
-      assert.equal(rows("axis.approval.decided").at(-1).approval.outcome, "stale");
-      assert.deepEqual(rows("axis.taint").map((r) => [r.taint.generation, r.taint.cleared]), [[1, null], [2, null]]);
-      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
-    },
-    { approver: true, env: { GATEWAY_APPROVER: "ops" } },
-  );
-  // A held turn, clean when it was submitted, approved after a result tainted the session.
-  await withGateway(
-    async ({ gw, post, approver, admin, rows }) => {
-      await post(conversation(FIX));
-      await waitFor(() => approver.pending.size === 1);
-      const [held] = (await admin({ op: "list" })).pending;
-      assert.equal(held.taint, null);
-      await post(conversation(FIX, [ANSWER]));
-      await admin({ op: "approve", approval_id: held.approval_id });
-      await waitFor(() => approver.pending.size === 0);
-      await gw.approvalsSettled();
-      assert.equal(rows("axis.approval.decided").at(-1).approval.outcome, "stale");
-      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
-    },
-    { approver: true },
-  );
+test("a plan approved after more content tainted the session is stale: it clears nothing and mints nothing", async () => {
   // A plan under plan first, approved after a second result; submitted again, the approver sees both.
   await withGateway(
     async ({ gw, post, approver, admin, rows }) => {
@@ -522,6 +516,35 @@ test("an approval whose lease cannot be minted leaves the taint on, clear_taint 
       { approver: true, env: { GATEWAY_APPROVER: "ops", ...(kind === "plan" ? { GAS_PLANNING: "on" } : {}) } },
     );
   }
+});
+
+test("after a clear, the next turn's hold shows the taint as cleared, by whom and why, and a second clear is refused", async () => {
+  await withGateway(
+    async ({ post, approver, admin }) => {
+      await post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: (await admin({ op: "list" })).pending[0].approval_id });
+      await waitFor(() => approver.pending.size === 0);
+
+      const calls = [{ id: "toolu_q", tool: "mcp__qa__ask", text: "Use datetime.fromisoformat()." }];
+      await post(conversation(FIX, calls));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.taint.cleared, null);
+      const reason = "read the answer: plain documentation";
+      assert.equal((await admin({ op: "approve", approval_id: held.approval_id, clear_taint: { reason } })).clear_taint.cleared, true);
+      await waitFor(() => approver.pending.size === 0);
+
+      await post(withNewTurn(conversation(FIX, calls), "now patch the production file as well"));
+      await waitFor(() => approver.pending.size === 1);
+      const [next] = (await admin({ op: "list" })).pending;
+      assert.notEqual(next.approval_id, held.approval_id);
+      assert.deepEqual([next.taint.cleared.by, next.taint.cleared.reason, next.taint.cleared.turn], ["bob", reason, held.turn]);
+      assert.match((await admin({ op: "approve", approval_id: next.approval_id, clear_taint: { reason } })).error, /already cleared, by bob/);
+    },
+    // No carry: each turn asks the approver again.
+    { approver: true, env: { GAS_HOLD_WAIT_S: "0", GAS_APPROVAL_CARRY_S: "0" } },
+  );
 });
 
 test("with GAS_INGRESS=off, tool results go upstream as sent and nothing is recorded", async () => {
