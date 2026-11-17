@@ -9,10 +9,12 @@
 //   source class  where the bytes came from. The workspace tools return the
 //                 user's side: by default the gateway's own (run and the file
 //                 tools: the user's repo and command output; session_info:
-//                 the gateway's session record) and the harness's bookkeeping
-//                 (TodoWrite, AskUserQuestion, ExitPlanMode: the harness's or
-//                 the user's own words). Anything else (another MCP server, a Q&A
-//                 service, a web fetch) is outside content: it taints the
+//                 the gateway's session record; the planning tools: GAS's or
+//                 the user's words) and the harness's bookkeeping
+//                 (TodoWrite, AskUserQuestion, EnterPlanMode, ExitPlanMode:
+//                 the harness's or the user's own words). Anything else
+//                 (another MCP server, a Q&A service, a web fetch) is outside
+//                 content: it taints the
 //                 session whatever a detector says about it, except a
 //                 WebFetch page from a trusted prefix, which taints only
 //                 when the screen flags it, and a WebFetch refusal or
@@ -47,6 +49,33 @@ import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
+/** The harness's bookkeeping: the harness's or the user's own words, with no
+ *  effect outside the harness. AskUserQuestion's answers and ExitPlanMode's
+ *  approval come from GAS's approver (the gateway's permission tool), never
+ *  from the harness itself; EnterPlanMode only changes how it works. */
+export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+
+/** Claude Code's legacy tool names, each with the tool it runs (2.1.121's
+ *  legacy-name table). A call by one of them reaches that tool even when the
+ *  launch's --tools leaves it out and --disallowedTools names both; only Task
+ *  stops there, at Agent's permission check. The other four act only on the
+ *  harness's own background tasks, none of which exist with Bash and Agent
+ *  closed, or on its words to the user. The gateway sees each as a call to a
+ *  tool it never offered (GAS_UNGOVERNED_TOOLS), and the launcher's deny
+ *  lists name every one (scripts/tool_gating.env.sh). */
+export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
+  Task: "Agent",
+  KillShell: "TaskStop",
+  AgentOutputTool: "TaskOutput",
+  BashOutputTool: "TaskOutput",
+  Brief: "SendUserMessage",
+});
+
+/** The gateway's planning tools: a plan submitted for approval, a question to
+ *  the user, and the permission tool a harness hands its own prompts to. Their
+ *  answers are GAS's or the user's words. */
+export const PLANNING_TOOLS = Object.freeze(["submit_plan", "ask_user", "permission"]);
+
 /** Why a WebFetch result does not taint by origin (gateway/web_fetch.js):
  *  a page from a catalog trusted prefix, as returned, or GAS's own words (a
  *  refusal or failure), which hold nothing the site sent. */
@@ -57,11 +86,18 @@ export const TRUSTED_ORIGIN = Object.freeze({ page: "page", ownWords: "own_words
 export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
 
 // The gateway's tools whose results are the user's side by default, as its
-// /mcp lists them; with the harness's bookkeeping (its profile's: the
-// harness's or the user's own words, with no effect outside the harness).
+// /mcp lists them (run, the planning tools, the file tools), named as the
+// harness's profile names them; with the harness's bookkeeping (its profile's:
+// the harness's or the user's own words, with no effect outside the harness).
 // A subagent's answer is screened like a run result; a subagent that read
 // content that taints it taints the delegating session itself.
-export const WORKSPACE_GATEWAY_TOOLS = Object.freeze(["run", "delegate", "session_info", ...FILE_TOOLS]);
+export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
+  "run",
+  "delegate",
+  "session_info",
+  ...PLANNING_TOOLS,
+  ...FILE_TOOLS,
+]);
 
 /** Consult classes that keep a result from the model. */
 export const WITHHOLD_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
@@ -404,6 +440,23 @@ export function toolResults(body) {
       add({ message: mi, block: null }, m.tool_call_id, m.content);
     }
   });
+  return out;
+}
+
+/** A request's system text, one entry per piece: the Anthropic Messages
+ *  `system` (a string or text blocks), or OpenAI chat `system` and
+ *  `developer` messages. */
+export function systemTexts(body) {
+  const out = [];
+  const add = (content) => {
+    const text = contentText(content);
+    if (text) out.push(text);
+  };
+  if (typeof body?.system === "string") add(body.system);
+  else if (Array.isArray(body?.system)) for (const b of body.system) add([b]);
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
+    if (m?.role === "system" || m?.role === "developer") add(m.content);
+  }
   return out;
 }
 

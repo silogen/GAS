@@ -154,6 +154,8 @@ export class SessionIdentity {
     // Never carried over from the previously bound lease: a lease without the
     // field has no capabilities, and why another lease was narrowed is not this one's.
     this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
+    // The approved plan an execution lease was minted for; none on any other lease.
+    this.lineage.plan_digest = typeof lease.plan_digest === "string" && lease.plan_digest ? lease.plan_digest : null;
     if (!sameLease) this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
   }
