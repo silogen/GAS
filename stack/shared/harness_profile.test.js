@@ -21,7 +21,7 @@ const row = (over) => defineProfile({ ...ROW, ...over });
 test("claude-code: the gateway's tools as mcp__<server>__<tool>, and its bookkeeping", () => {
   const cc = HARNESS_PROFILES["claude-code"];
   assert.deepEqual(cc.wires, ["anthropic-messages"]);
-  assert.deepEqual(cc.bookkeeping, ["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
+  assert.deepEqual(cc.bookkeeping, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
   const n = toolNaming({ profile: cc, server: "axis" });
   assert.equal(n.spell("run"), "mcp__axis__run");
   assert.deepEqual(n.names("qa__ask"), ["mcp__axis__qa__ask"]);
