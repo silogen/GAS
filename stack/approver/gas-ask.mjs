@@ -24,6 +24,7 @@ import net from "node:net";
 import { spawn } from "node:child_process";
 
 import { readLines, requestOnce, send } from "./protocol.js";
+import { shown } from "./show.js";
 
 const socketPath = process.env.APPROVER_REQUESTER_SOCKET || "/run/gas-approver/requester.sock";
 const [cmd, arg, ...rest] = process.argv.slice(2);
@@ -37,7 +38,7 @@ const indent = (text, n) =>
   String(text ?? "")
     .split("\n")
     .slice(0, n)
-    .map((l) => `    | ${l}`)
+    .map((l) => `    | ${shown(l)}`)
     .join("\n");
 
 function age(sec) {
@@ -48,9 +49,9 @@ function age(sec) {
 function print(p, { whole = false } = {}) {
   const n = whole ? Infinity : 12;
   if (p.kind === "question") {
-    console.log(`${p.approval_id}  turn=${p.turn} question${p.header ? ` [${p.header}]` : ""} waiting ${age(p.requested_at)}`);
+    console.log(`${p.approval_id}  turn=${p.turn} question${p.header ? ` [${shown(p.header)}]` : ""} waiting ${age(p.requested_at)}`);
     console.log(indent(p.question, n));
-    if (p.options?.length) console.log(`    options: ${p.options.join(" | ")}`);
+    if (p.options?.length) console.log(`    options: ${p.options.map(shown).join(" | ")}`);
     console.log(`    answer with: gas-ask answer ${p.approval_id} "<answer>"`);
     return;
   }
@@ -78,15 +79,18 @@ function watch({ notify }) {
     console.error("gas-ask: the approver closed the connection");
     process.exit(1);
   });
+  const listed = [];
   readLines(socket, (m) => {
     if (m.type === "error") {
       console.error(`gas-ask: ${m.error}`);
       process.exit(1);
     }
-    if (m.type === "list") {
-      console.log(m.pending.length ? `${m.pending.length} waiting for you:` : "nothing waiting for you; watching");
-      for (const p of m.pending) print(p);
-      if (m.pending.length) alert(m.pending[0]);
+    if (m.type === "list_item") {
+      listed.push(m.approval);
+    } else if (m.type === "list_end") {
+      console.log(listed.length ? `${listed.length} waiting for you:` : "nothing waiting for you; watching");
+      for (const p of listed) print(p);
+      if (listed.length) alert(listed[0]);
     } else if (m.type === "pending") {
       print(m.approval);
       alert(m.approval);

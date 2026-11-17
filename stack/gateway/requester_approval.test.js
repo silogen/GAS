@@ -16,6 +16,9 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
@@ -28,6 +31,9 @@ const digest = (t) => `sha256:${createHash("sha256").update(t, "utf8").digest("h
 const DEV = 4242;
 const OTHER = 4343;
 const GATEWAY = 900;
+const GAS_ASK = fileURLToPath(new URL("../approver/gas-ask.mjs", import.meta.url));
+const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
+const run = (script, args, env) => promisify(execFile)(process.execPath, [script, ...args], { env: { ...process.env, ...env } });
 
 async function waitFor(pred, ms = 3000) {
   const end = Date.now() + ms;
@@ -154,6 +160,47 @@ test("the developer answers their session's question; the log keeps the answer's
   });
 });
 
+test("questions and plans of control characters: the developer's list and watch carry them all, and gas-ask and gas-approve show them escaped", async () => {
+  await withRequester(async ({ submit, plan, as, sockets, peer }) => {
+    // Each escapes to six characters on the wire: together far past one 64 KB line.
+    const questions = ["\u0001", "\u0002", "\u0003", "\u0004", "\u0005", "\u0006", "\u0007", "\u001b"].map((c, i) => `${i} ${c.repeat(1990)}`);
+    for (const [i, question] of questions.entries()) {
+      await submit({ approval_id: `q${i}`, kind: "question", question, options: [`opt\u202e${i}`] });
+    }
+    const text = "plan p: run the tests\nthen\u001b[2K nothing else";
+    await plan("p", { plan: text, plan_digest: digest(text) });
+    await submit({
+      approval_id: "k",
+      kind: "packages",
+      stage: "names",
+      registry: "pypi",
+      packages: [{ name: "req\u202euests", class: "amber", why: "new\u001b[2K", required_by: "app" }],
+    });
+
+    assert.deepEqual((await as(DEV)({ op: "list" })).pending.filter((p) => p.kind === "question").map((p) => p.question), questions);
+    const dev = await watchAs(sockets, peer, DEV);
+    try {
+      assert.equal(dev.seen.filter((m) => m.type === "list_item").length, questions.length + 1);
+      assert.deepEqual(dev.seen.at(-1), { type: "list_end", count: questions.length + 1 });
+    } finally {
+      dev.close();
+    }
+
+    peer.uid = DEV;
+    const asked = (await run(GAS_ASK, ["list"], { APPROVER_REQUESTER_SOCKET: sockets.requester })).stdout;
+    assert.doesNotMatch(asked, /[\u0001-\u0007\u001b\u202e]/);
+    assert.ok(asked.includes(String.raw`    | "0 \u{1}\u{1}`), asked.slice(0, 400));
+    assert.ok(asked.includes(String.raw`    options: "opt\u{202e}0"`));
+    assert.ok(asked.includes(`    | plan p: run the tests\n    | "then\\u{1b}[2K nothing else"\n`), "only the line that needs it is quoted");
+
+    peer.uid = OTHER;
+    const listed = (await run(GAS_APPROVE, ["list"], { APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "carol" })).stdout;
+    assert.doesNotMatch(listed, /[\u0001-\u0007\u001b\u202e]/);
+    assert.ok(listed.includes(`    | "then\\u{1b}[2K nothing else"\n`));
+    assert.ok(listed.includes(String.raw`"req\u{202e}uests"  "new\u{1b}[2K"  (for app)`), listed.slice(-600));
+  });
+});
+
 test("an approver can still answer the developer's question", async () => {
   await withRequester(async ({ submit, admin, decisions }) => {
     await submit({ approval_id: "q2", kind: "question", question: "Which branch?" });
@@ -241,7 +288,8 @@ test("only the session's own developer: others, the gateway's account, root and 
   });
 });
 
-/** A watch connection as UID: every message it is pushed, in order. */
+/** A watch connection as UID: every message it is pushed, in order, from the
+ *  list of what is already waiting (list_item lines and a list_end). */
 async function watchAs(sockets, peer, uid) {
   peer.uid = uid;
   const socket = net.createConnection(sockets.requester);
@@ -249,7 +297,7 @@ async function watchAs(sockets, peer, uid) {
   readLines(socket, (m) => seen.push(m));
   await new Promise((r) => socket.once("connect", r));
   send(socket, { op: "watch" });
-  await waitFor(() => seen.length === 1);
+  await waitFor(() => seen.some((m) => m.type === "list_end"));
   return { seen, close: () => socket.destroy() };
 }
 
@@ -258,7 +306,7 @@ test("watch: the developer is told when their session's plan or question arrives
     const dev = await watchAs(sockets, peer, DEV);
     const other = await watchAs(sockets, peer, OTHER);
     try {
-      assert.deepEqual(dev.seen[0], { type: "list", pending: [] });
+      assert.deepEqual(dev.seen[0], { type: "list_end", count: 0 });
       await submit({ approval_id: "q", kind: "question", question: "Which git identity should I commit as?" });
       await plan("p");
       await waitFor(() => dev.seen.length === 3);
@@ -278,7 +326,7 @@ test("watch: the developer is told when their session's plan or question arrives
       await submit({ approval_id: "turn", kind: "turn", envelope: "WriteCapable" });
       await new Promise((r) => setTimeout(r, 100));
       assert.equal(dev.seen.length, 5, "a held turn is not the developer's to watch");
-      assert.deepEqual(other.seen, [{ type: "list", pending: [] }], "another user hears nothing of this session");
+      assert.deepEqual(other.seen, [{ type: "list_end", count: 0 }], "another user hears nothing of this session");
       assert.equal(approver.pending.size, 1);
     } finally {
       dev.close();
@@ -293,9 +341,9 @@ test("watch: what is already waiting comes first, and a plan nobody decides is s
       await plan("early");
       const dev = await watchAs(sockets, peer, DEV);
       try {
-        assert.deepEqual(dev.seen[0].pending.map((p) => p.approval_id), ["early"]);
-        await waitFor(() => dev.seen.length === 2);
-        assert.deepEqual(dev.seen[1], { type: "settled", approval_id: "early", kind: "plan", decision: "expired", approver: null, approver_role: null });
+        assert.deepEqual(dev.seen.slice(0, 2).map((m) => [m.type, m.approval?.approval_id ?? m.count]), [["list_item", "early"], ["list_end", 1]]);
+        await waitFor(() => dev.seen.length === 3);
+        assert.deepEqual(dev.seen[2], { type: "settled", approval_id: "early", kind: "plan", decision: "expired", approver: null, approver_role: null });
       } finally {
         dev.close();
       }

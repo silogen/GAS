@@ -51,8 +51,6 @@
 // Admin protocol (approver: the client's name, used only without readPeer):
 //   -> {op:"list"}                                   <- {type:"list_item", approval} per held request
 //                                                       (plans clipped, no digest), then {type:"list_end", count}
-//      One line per request: a few whole commands together would pass the
-//      64 KB line limit (protocol.js), and requestOnce reads them as one list.
 //   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan whole, with its digest)
 //   -> {op:"approve", approval_id, approver?, plan_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
@@ -79,7 +77,7 @@
 //                   gateway's own account and root are never a requester here.
 // Requester protocol: list, show, approve (a plan, with plan_digest; never
 // clear_taint), deny, answer, as on the admin socket, and
-//   -> {op:"watch"}  <- {type:"list", pending}, then as they happen
+//   -> {op:"watch"}  <- the list, as list_item lines and a list_end, then as they happen
 //                    <- {type:"pending", approval} (listed form)
 //                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
 //      for the caller's own plans and questions, until the connection closes.
@@ -140,6 +138,13 @@ function str(v, max = 256) {
 
 function strs(v, max = 64, n = 8) {
   return Array.isArray(v) ? v.map((s) => str(s, max)).filter(Boolean).slice(0, n) : [];
+}
+
+// One line per request, then list_end: a few whole requests together would
+// pass protocol.js's 64 KB line limit. requestOnce reads them as one list.
+function sendList(socket, approvals) {
+  for (const approval of approvals) send(socket, { type: "list_item", approval });
+  send(socket, { type: "list_end", count: approvals.length });
 }
 
 const textDigest = (text) => `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
@@ -560,9 +565,7 @@ export async function startApprover({
   function onAdminRequest(socket, msg, peer) {
     switch (msg?.op) {
       case "list":
-        for (const p of pending.values()) send(socket, { type: "list_item", approval: view(p.approval) });
-        send(socket, { type: "list_end", count: pending.size });
-        return;
+        return sendList(socket, [...pending.values()].map((p) => view(p.approval)));
       case "show": {
         const p = pending.get(str(msg.approval_id, 128));
         return send(socket, p ? { type: "approval", approval: view(p.approval, { whole: true }) } : { type: "error", error: "unknown approval_id" });
@@ -647,13 +650,13 @@ export async function startApprover({
     const mine = () => [...pending.values()].filter((q) => yours(q.approval, who)).map((q) => withVerdict(view(q.approval), q.approval));
     switch (msg?.op) {
       case "list":
-        return send(socket, { type: "list", pending: mine() });
+        return sendList(socket, mine());
       case "watch": {
         if ([...watchers].some((w) => w.socket === socket)) return;
         const w = { socket, who };
         watchers.add(w);
         socket.once("close", () => watchers.delete(w));
-        return send(socket, { type: "list", pending: mine() });
+        return sendList(socket, mine());
       }
       case "show":
         return send(socket, own ? { type: "approval", approval: withVerdict(view(own.approval, { whole: true }), own.approval) } : unknown);

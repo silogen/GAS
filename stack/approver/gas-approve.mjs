@@ -22,8 +22,9 @@
 // approver from the kernel, not from the name sent here, and refuses an
 // approve from the session that asked; on Windows it records this name.
 //
-// A held command is listed whole. One holding a control or invisible
-// character is listed quoted, with those characters escaped (show.js).
+// A held command is listed whole. A command, or a line of a plan, a question
+// or a package list, that holds a control or invisible character is listed
+// quoted, with those characters escaped (show.js).
 
 import { userInfo } from "node:os";
 
@@ -45,7 +46,7 @@ const indent = (text, n = 12) =>
   String(text ?? "")
     .split("\n")
     .slice(0, n)
-    .map((l) => `    | ${l}`)
+    .map((l) => `    | ${shown(l)}`)
     .join("\n");
 
 /** A plan or a question, as a person reads it before deciding. */
@@ -58,18 +59,18 @@ function printProposal(p, { whole = false } = {}) {
     return true;
   }
   if (p.kind === "packages") {
-    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${p.registry} (${p.stage}) waiting ${age(p.requested_at)}`);
-    const shown = whole ? p.packages : p.packages.slice(0, 20);
-    for (const k of shown) {
-      console.log(`    ${String(k.class || "").padEnd(5)}  ${k.name}${k.why ? `  ${k.why}` : ""}${k.required_by ? `  (for ${k.required_by})` : ""}`);
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${shown(p.registry)} (${p.stage}) waiting ${age(p.requested_at)}`);
+    const listed = whole ? p.packages : p.packages.slice(0, 20);
+    for (const k of listed) {
+      console.log(`    ${String(k.class || "").padEnd(5)}  ${shown(k.name)}${k.why ? `  ${shown(k.why)}` : ""}${k.required_by ? `  (for ${shown(k.required_by)})` : ""}`);
     }
-    if (shown.length < p.packages.length) console.log(`    (${p.packages.length - shown.length} more: gas-approve show ${p.approval_id})`);
+    if (listed.length < p.packages.length) console.log(`    (${p.packages.length - listed.length} more: gas-approve show ${p.approval_id})`);
     return true;
   }
   if (p.kind === "question") {
-    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} question${p.header ? ` [${p.header}]` : ""} waiting ${age(p.requested_at)}`);
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} question${p.header ? ` [${shown(p.header)}]` : ""} waiting ${age(p.requested_at)}`);
     console.log(indent(p.question, whole ? Infinity : 12));
-    if (p.options?.length) console.log(`    options: ${p.options.join(" | ")}`);
+    if (p.options?.length) console.log(`    options: ${p.options.map(shown).join(" | ")}`);
     console.log(`    answer with: gas-approve answer ${p.approval_id} "<answer>"`);
     return true;
   }
