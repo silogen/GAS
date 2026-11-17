@@ -134,7 +134,7 @@ llm.request          (one per model call; §6.1)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 llm.ingress          (one per tool result, in the request that first carries it; §6.6)
 llm.compaction       (when the harness compacts the conversation; §6.9)
-llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file call held at a response; §6.11)
+llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file or Bash call held at a response; §6.11)
 llm.native_commit    (GAS_NATIVE_FILE_TOOLS=staged: one per commit at a sync point; §6.12)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
@@ -876,7 +876,11 @@ Written by the broker process itself, in the transaction they record:
   kernel named them, when it is live.
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
-  `lease_epoch`, `policy_digest` (the policy the call runs under).
+  `lease_epoch`, `policy_digest` (the policy the call runs under). A receipt
+  bound to one command (a native Bash call, §6.11) adds `argv_sha256`: it
+  redeemed only because the helper's digest of the argv it was about to run
+  (`exec_digest`, `sandbox-helper/src/broker.rs`) was that one; any other is
+  refused with `command_mismatch`.
 - **`axis.harness.intent`:** the broker issued a receipt to start the
   session's harness in its sandbox, under the lease the session is bound to.
   `identity`, `command_id`, `handle_id`, `lease_id`, `campaign_id`,
@@ -1099,6 +1103,7 @@ What happened **after** admission.
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
+| `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
 `lease_revoked` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
@@ -1501,7 +1506,7 @@ They share the session trace (§8) with `axis.session_start` and
 ### 6.11 `llm.native_call` (`GAS_NATIVE_FILE_TOOLS=staged`)
 
 A harness in the session VM may run Claude Code's own Read, Edit and Write on
-its view of the project. The unified gateway holds each response from its
+its view of the project, and ask for its Bash, which GAS runs (below). The unified gateway holds each response from its
 first tool call and judges every native call before Claude Code sees it
 (`gateway/inference_plane/native_hold.js`, `gateway/tool_plane/native_files.js`):
 the file must be under `/work/project`, a write must not name a path GAS never
@@ -1516,14 +1521,38 @@ join fields. `native_call` carries:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id` | the call's id, which the harness's later requests carry |
-| `tool` | `Read`, `Edit`, `Write`, or the split GAS tool's name |
+| `tool` | `Read`, `Edit`, `Write`, `Bash`, or the split GAS tool's name |
 | `path` | the file relative to the work's root; null when the call named none under `/work/project`. Every lease shows at the same path in the VM, so `lease_id` and this path say whose file it is |
 | `verdict` | `allow` \| `deny` |
 | `reason` | `deny` only: what the model was told |
-| `split` | a GAS call refused for coming beside a native write |
+| `split` | a GAS call refused for coming beside a native write, or a Bash call refused for coming after another call |
 | `expired` | refused because no verdict came within `GAS_HOLD_WAIT_S` |
+| `ran` | Bash only: whether its command executed (`false`: refused at admission or approval, after the hold allowed it down run's path) |
+| `command_sha256` | Bash only: `sha256:<hex>` of the command, exactly as the model wrote it |
+| `command_id` | Bash only: the run's `command_id`, which joins its `axis.toolcall.intent`, `axis.receipt.redeemed` and `axis.toolcall` rows |
 
 Never the call's content.
+
+Claude Code's own Bash is never released to the harness: under #100's guest
+profile the harness may not start a process. GAS checks the call against its
+table (`command`, an optional `description`, a `timeout` of at most 120000 ms,
+`run_in_background` only `false`; any other argument refuses it), then runs it
+at the hold down the run tool's own path: admission, approval when the lease
+needs it, a receipt, then AXIS as the tool user under the turn's lease at
+`/work/project` (`gateway/tool_plane/native_bash.js`). The receipt, its
+`axis.toolcall.intent` and its `axis.toolcall` carry `native`:
+`{ tool, tool_use_id, command_sha256, argv_sha256 }`, and the helper redeems it
+only for that argv. Bash calls run in the order the response made them, each
+after the last one's copy back into the view; one after any call that is not
+a Bash that ran is refused (`split`) with the same text every time, and so is
+one while edits from an earlier response are not committed yet. An `export`
+or a `git push` from Bash is refused (`egress_refused`); it goes through the
+run tool. Claude Code gets the call as one to the gateway's `native_bash`
+tool, which hands back that run's result once, to that `tool_use_id` with
+that exact command, and runs nothing.
+
+After receipt issuance and command start, user cancellation only cancels
+delivery of results. It does not revoke execution.
 
 ### 6.12 `llm.native_commit` (`GAS_NATIVE_FILE_TOOLS=staged`)
 

@@ -13,6 +13,7 @@ import http from "node:http";
 
 import { createInferenceProxy } from "../server.js";
 import { SseParser } from "../native_hold.js";
+import { BASH_SPLIT_TEXT, commandDigest, displayInput } from "../../tool_plane/native_bash.js";
 
 const DENIED = "mcp__axis__native_denied";
 const EDIT = { id: "toolu_e", name: "Edit", input: { file_path: "/work/project/a.py", old_string: "x", new_string: "y" } };
@@ -45,7 +46,7 @@ function frontier(answers) {
 
 const close = (server) => new Promise((r) => server.close(r));
 
-async function withProxy({ env = {}, answers = [], nativeJudge, nativeSync = null, onNativeCalls = null }, fn) {
+async function withProxy({ env = {}, answers = [], nativeJudge, nativeBash = null, nativeSync = null, onNativeCalls = null }, fn) {
   const upstream = await frontier(answers);
   const events = [];
   const proxy = createInferenceProxy({
@@ -61,6 +62,7 @@ async function withProxy({ env = {}, answers = [], nativeJudge, nativeSync = nul
     },
     sink: { emit: (e) => events.push(e), close: () => {} },
     nativeJudge,
+    nativeBash,
     nativeSync,
     onNativeCalls,
   });
@@ -111,8 +113,8 @@ test("a refused native call reaches Claude Code as native_denied, comes back in 
     assert.equal(first.status, 200);
     assert.deepEqual(
       seen[0].tools.map((t) => t.name),
-      ["Read", "Edit", "Write", "mcp__axis__run"],
-      "under refuse the native file tools are the gateway's; native_denied is never offered",
+      ["Read", "Edit", "Write", "Bash", "mcp__axis__run"],
+      "under refuse the native tools are the gateway's; native_denied is never offered",
     );
     const [edit, write] = callsOf(first.text);
     assert.deepEqual(edit, EDIT);
@@ -194,5 +196,106 @@ test("staged needs the unified gateway's judge; off, the native tools are the ha
       messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "tool_use", id: EDIT.id, name: "Edit", input: EDIT.input }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: EDIT.id, content: "ok" }] }],
     });
     assert.equal(second.status, 403, "a native call in the history stops the session under refuse, as before");
+  });
+});
+
+// Claude Code's own Bash (tool_plane/native_bash.js): run by GAS at the
+// hold, never released to the harness.
+const NATIVE_BASH = "mcp__axis__native_bash";
+const B1 = { id: "toolu_b1", name: "Bash", input: { command: "make test", description: "Run the tests", timeout: 60000 } };
+const B2 = { id: "toolu_b2", name: "Bash", input: { command: "ls out" } };
+const BAD = { id: "toolu_bad", name: "Bash", input: { command: "sleep 9", run_in_background: true } };
+const RUN = { id: "toolu_r", name: "mcp__axis__run", input: { command: "id" } };
+const BASH_TOOLS = [...TOOLS, { name: NATIVE_BASH, input_schema: { type: "object" } }];
+
+/** A stand-in for the gateway's runNativeBash: each run takes a while and
+ *  records when it starts and ends; a background call is refused. */
+function bashRunner() {
+  const log = [];
+  let active = 0;
+  const run = async (call) => {
+    if (call.input.run_in_background) return { allow: false, reason: "GAS refused this Bash: run_in_background is not available." };
+    active += 1;
+    log.push(["start", call.id, active]);
+    await new Promise((r) => setTimeout(r, 20));
+    log.push(["end", call.id]);
+    active -= 1;
+    return { allow: true, ran: true, command_sha256: commandDigest(call.input.command), command_id: `cmd-${call.id}` };
+  };
+  return { log, nativeBash: { run, splitReason: BASH_SPLIT_TEXT, display: displayInput } };
+}
+
+test("GAS runs each native Bash at the hold, one after the other, and Claude Code gets native_bash in its place", async () => {
+  const bash = bashRunner();
+  await withProxy({ env: { GAS_NATIVE_FILE_TOOLS: "staged" }, answers: [sse([B1, B2]), sse([])], nativeJudge: judge, nativeBash: bash.nativeBash }, async ({ post, seen, events }) => {
+    const first = await post({ model: "x", stream: true, max_tokens: 100, tools: BASH_TOOLS, messages: [{ role: "user", content: "test it" }] });
+    assert.equal(first.status, 200);
+    assert.deepEqual(seen[0].tools.map((t) => t.name), ["Read", "Edit", "Write", "Bash", "mcp__axis__run"], "native_bash is never offered");
+    assert.deepEqual(bash.log, [["start", B1.id, 1], ["end", B1.id], ["start", B2.id, 1], ["end", B2.id]], "the second starts after the first ended");
+    const got = callsOf(first.text);
+    assert.deepEqual(got, [
+      { id: B1.id, name: NATIVE_BASH, input: { command: "make test", description: "Run the tests" } },
+      { id: B2.id, name: NATIVE_BASH, input: { command: "ls out" } },
+    ]);
+    assert.ok(!got.some((c) => c.name === "Bash"), "no Bash call reaches the harness");
+
+    const rows = events.filter((e) => e.event === "llm.native_call").map((e) => e.native_call);
+    assert.deepEqual(rows, [
+      { tool_use_id: B1.id, tool: "Bash", path: null, verdict: "allow", reason: null, split: false, expired: false, ran: true, command_sha256: commandDigest("make test"), command_id: `cmd-${B1.id}` },
+      { tool_use_id: B2.id, tool: "Bash", path: null, verdict: "allow", reason: null, split: false, expired: false, ran: true, command_sha256: commandDigest("ls out"), command_id: `cmd-${B2.id}` },
+    ]);
+    assert.ok(!JSON.stringify(rows).includes("make test"), "the ledger row has the digest, never the command");
+
+    await post({
+      model: "x",
+      stream: true,
+      max_tokens: 100,
+      tools: BASH_TOOLS,
+      messages: [
+        { role: "user", content: "test it" },
+        { role: "assistant", content: got.map((c) => ({ type: "tool_use", ...c })) },
+        { role: "user", content: got.map((c) => ({ type: "tool_result", tool_use_id: c.id, content: "ok" })) },
+      ],
+    });
+    assert.deepEqual(
+      seen[1].messages[1].content,
+      [B1, B2].map((c) => ({ type: "tool_use", ...c })),
+      "the model sees its own Bash calls, as it made them",
+    );
+    assert.ok(!seen[1].tools.some((t) => t.name === NATIVE_BASH));
+    assert.equal(bash.log.length, 4, "a later request runs nothing again");
+  });
+});
+
+test("a native Bash after any call but a Bash that ran is not run, with the same text every time", async () => {
+  const bash = bashRunner();
+  const split = { tool: "Bash", reason: BASH_SPLIT_TEXT };
+  await withProxy(
+    {
+      env: { GAS_NATIVE_FILE_TOOLS: "staged" },
+      answers: [sse([EDIT, B1]), sse([RUN, B2]), sse([BAD, B2]), sse([B1, EDIT])],
+      nativeJudge: judge,
+      nativeBash: bash.nativeBash,
+    },
+    async ({ post }) => {
+      const ask = async () => callsOf((await post({ model: "x", stream: true, max_tokens: 100, tools: BASH_TOOLS, messages: [{ role: "user", content: "go" }] })).text);
+      assert.deepEqual((await ask())[1], { id: B1.id, name: DENIED, input: split }, "after an Edit");
+      assert.deepEqual((await ask())[1], { id: B2.id, name: DENIED, input: split }, "after a GAS call");
+      const [bad, after] = await ask();
+      assert.deepEqual(bad, { id: BAD.id, name: DENIED, input: { tool: "Bash", reason: "GAS refused this Bash: run_in_background is not available." } });
+      assert.deepEqual(after, { id: B2.id, name: DENIED, input: split }, "after a Bash that did not run");
+      assert.deepEqual(bash.log, [], "none of them ran");
+      const [first, edit] = await ask();
+      assert.equal(first.name, NATIVE_BASH, "first in its response, it runs");
+      assert.deepEqual(edit, EDIT, "and the Edit after it is released");
+      assert.deepEqual(bash.log.map(([what, id]) => [what, id]), [["start", B1.id], ["end", B1.id]]);
+    },
+  );
+});
+
+test("under staged with nothing to run it, a native Bash is refused, never released", async () => {
+  await withProxy({ env: { GAS_NATIVE_FILE_TOOLS: "staged" }, answers: [sse([B2])], nativeJudge: judge }, async ({ post }) => {
+    const [call] = callsOf((await post({ model: "x", stream: true, max_tokens: 100, tools: TOOLS, messages: [{ role: "user", content: "go" }] })).text);
+    assert.deepEqual(call, { id: B2.id, name: DENIED, input: { tool: "Bash", reason: "GAS does not run Bash for this session." } });
   });
 });

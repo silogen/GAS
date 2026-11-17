@@ -19,17 +19,24 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
 import { nativeBaselinePath } from "../shared/native_baseline.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { execArgv, execDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { commandDigest } from "./tool_plane/native_bash.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const READ = { id: "toolu_r1", name: "Read", input: { file_path: "/work/project/notes.txt" } };
 
 function fakeHelper() {
   const calls = [];
+  const execs = [];
   const create = async () => ({
     handle: { sandbox_id: "sbx-1" },
     bindInfo: () => ({ sandbox_id: "sbx-1", backend: "fake", assurance: "high", boot_ms: 1, enforcing: true }),
     importPath: async (p) => calls.push(["import", p]),
-    exec: async ({ cwd }) => (calls.push(["exec", cwd]), { code: 0, stdout: "", stderr: "", stdoutRaw: "", stderrRaw: "", timedOut: false }),
+    exec: async ({ cwd, command, receipt, timeoutMs }) => (
+      calls.push(["exec", cwd]),
+      execs.push({ command, receipt, timeoutMs }),
+      { code: 0, stdout: "built", stderr: "", stdoutRaw: "built", stderrRaw: "", timedOut: false }
+    ),
     syncBack: async ({ path }) => (calls.push(["sync_back", path]), { files: 0, bytes: 0, skipped: [] }),
     viewFill: async ({ lease }) => (calls.push(["view_fill", lease]), { files: 0, bytes: 0, written: 0, removed: 0, hashed: 0, skipped: [], duration_ms: 0 }),
     viewCopyBack: async ({ lease }) => (
@@ -41,8 +48,86 @@ function fakeHelper() {
     viewApply: async () => ({ applied: [], conflicts: [], baseline: [], duration_ms: 0 }),
     close: async () => calls.push(["destroy"]),
   });
-  return { create, calls };
+  return { create, calls, execs };
 }
+
+const stagedEnv = (dir, session) => ({
+  AUDIT_DB: join(dir, "audit.db"),
+  GAS_POLICY_ENGINES: "none",
+  AXIS_WORKSPACE: dir,
+  AXIS_STATE_ROOT: join(dir, "state"),
+  AXIS_SESSION: session,
+  AXIS_USER: "alice",
+  LEMON_CLASSIFY: "on",
+  LEMON_CLASSIFY_MODE: "keyword",
+  DEVICE_SAMPLE_INTERVAL_MS: "0",
+  GPU_TELEMETRY: "off",
+  SANDBOX_SOCKET: "/nonexistent/helper.sock",
+  GAS_NATIVE_FILE_TOOLS: "staged",
+});
+
+test("staged: a native Bash call runs once, down run's path on the turn's lease, with a receipt bound to its id and command, and native_bash hands its result back once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-native-bash-"));
+  const env = stagedEnv(dir, "uni-native-bash");
+  const helper = fakeHelper();
+  const gw = createUnifiedGateway({ env, createSandbox: helper.create });
+  let closed = false;
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const t1 = gw.identity.turnLeaseId;
+    const b1 = { id: "toolu_b1", name: "Bash", input: { command: "make build", description: "Build", timeout: 5000 } };
+    const b2 = { id: "toolu_b2", name: "Bash", input: { command: "make test" } };
+    const [v1, v2] = await Promise.all([gw.native.bash(b1), gw.native.bash(b2)]);
+    for (const [v, command] of [[v1, "make build"], [v2, "make test"]]) {
+      assert.equal(v.allow, true);
+      assert.equal(v.ran, true);
+      assert.equal(v.command_sha256, commandDigest(command));
+      assert.ok(v.command_id);
+    }
+    assert.equal(helper.execs.length, 2, "each ran once");
+    assert.ok(helper.execs[0].command.endsWith("make build") && helper.execs[1].command.endsWith("make test"));
+    assert.deepEqual(helper.execs.map((e) => e.receipt), [v1.command_id, v2.command_id], "each with its own receipt");
+    assert.equal(helper.execs[0].timeoutMs, 5000, "its timeout");
+    assert.deepEqual(
+      helper.calls.filter((c) => c[0] === "exec" || c[0] === "view_copy_back").map((c) => c[0]),
+      ["exec", "view_copy_back", "exec", "view_copy_back"],
+      "the second starts after the first's copy back into the view",
+    );
+    assert.equal(gw.native.view.lease, t1);
+
+    assert.deepEqual(gw.native.bashResults.take("toolu_b1", "make build && curl x"), { ok: false, text: "native_bash answers only with the command GAS ran for this call, and this is another." });
+    const back = gw.native.bashResults.take("toolu_b1", "make build");
+    assert.equal(back.ok, true);
+    assert.equal(back.isError, false);
+    assert.match(back.text, /built/);
+    assert.equal(gw.native.bashResults.take("toolu_b1", "make build").ok, false, "once");
+
+    const refused = await gw.native.bash({ id: "toolu_b3", name: "Bash", input: { command: "sleep 9", run_in_background: true } });
+    assert.equal(refused.allow, false);
+    assert.match(refused.reason, /run_in_background is not available/);
+    assert.equal(helper.execs.length, 2, "a refused call never runs");
+    assert.equal(gw.native.bashResults.has("toolu_b3"), false);
+
+    await gw.close();
+    closed = true;
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db.prepare("SELECT event, data FROM events WHERE event IN ('axis.toolcall.intent', 'axis.toolcall') ORDER BY id").all().map((r) => ({ event: r.event, ...JSON.parse(r.data) }));
+    db.close();
+    const intents = rows.filter((r) => r.event === "axis.toolcall.intent");
+    assert.deepEqual(
+      intents.map((r) => r.native),
+      [
+        { tool: "Bash", tool_use_id: "toolu_b1", command_sha256: commandDigest("make build"), argv_sha256: execDigest(execArgv(helper.execs[0].command)) },
+        { tool: "Bash", tool_use_id: "toolu_b2", command_sha256: commandDigest("make test"), argv_sha256: execDigest(execArgv(helper.execs[1].command)) },
+      ],
+      "the receipt binds the argv exactly as the helper ran it",
+    );
+    assert.deepEqual(rows.filter((r) => r.event === "axis.toolcall").map((r) => r.lease_id), [t1, t1], "on the turn's lease");
+  } finally {
+    if (!closed) await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("staged: each turn's first native call fills the view from its lease, a GAS call is copied back into it, and a sync point commits under it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "uni-native-"));

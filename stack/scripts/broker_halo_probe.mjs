@@ -7,8 +7,9 @@
 // sandbox-helper with a broker in its config, and the unified gateway with
 // GAS_BROKER_SOCKET and SANDBOX_SOCKET. A run admitted by the broker is
 // redeemed by the helper before it executes in the session microVM; an exec
-// with no receipt, a spent one, a policy its lease is not entitled to, or a
-// lease revoked after admission is refused by the helper, and the gateway
+// with no receipt, a spent one, a policy its lease is not entitled to, a
+// lease revoked after admission, or an argv other than the one its receipt is
+// bound to (a native Bash call) is refused by the helper, and the gateway
 // never opens a ledger.
 //
 //   HELPER_BIN=<release/sandbox-helper> MICROVM_ARTIFACTS=<dir with firecracker,
@@ -27,7 +28,7 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { commitRunAdmit, retireLeaseCone } from "../gateway/tool_plane/broker.js";
-import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { controlRequest, execArgv, execDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
 
@@ -259,7 +260,7 @@ async function main() {
     check(!existsSync(env.AUDIT_DB), "the gateway never opened a ledger of its own");
 
     const policyText = (path) => readFileSync(path, "utf8");
-    const direct = async (receiptId, policy = policyText(readOnly)) => {
+    const direct = async (receiptId, policy = policyText(readOnly), argv = ["bash", "-c", "echo must-not-run"]) => {
       try {
         await controlRequest(
           helperSocket,
@@ -267,7 +268,7 @@ async function main() {
             operation: "exec",
             spec: {
               sandbox_id: sandbox.handle.sandbox_id,
-              argv: ["bash", "-c", "echo must-not-run"],
+              argv,
               cwd: lease,
               env: {},
               timeout_ms: 20_000,
@@ -304,6 +305,25 @@ async function main() {
     );
     check(refused(wide, "policy_not_entitled"), "a policy the lease is not entitled to is refused", JSON.stringify(wide));
 
+    // A receipt bound to one command (a native Bash call): the helper's own
+    // digest of the argv it is about to run must be that one.
+    const boundArgv = execArgv("echo bound-ok");
+    const bound = commitRunAdmit(gw.sink, {
+      identity: gw.identity.forCall(),
+      seq: gw.identity.nextSeq(),
+      env: {},
+      argvRedacted: boundArgv,
+      evidence: [],
+      native: { tool: "Bash", tool_use_id: "toolu_probe", command_sha256: `sha256:${"0".repeat(64)}`, argv_sha256: execDigest(boundArgv) },
+    });
+    check(bound?.receipt?.native?.argv_sha256 === execDigest(boundArgv), "the broker binds a native Bash call's receipt to its argv", JSON.stringify(bound?.receipt));
+    const other = await direct(bound?.receipt?.command_id, policyText(readOnly), execArgv("echo bound-ok; echo more"));
+    check(refused(other, "command_mismatch"), "the helper's exec of another argv on that receipt is refused", JSON.stringify(other));
+    const exact = await direct(bound?.receipt?.command_id, policyText(readOnly), boundArgv);
+    check(exact.ran === true, "the exact argv on it runs", JSON.stringify(exact));
+    const twice = await direct(bound?.receipt?.command_id, policyText(readOnly), boundArgv);
+    check(refused(twice, "receipt_spent"), "once", JSON.stringify(twice));
+
     check(retireLeaseCone(gw.sink, lease).includes(lease), "the broker revokes the lease");
     const late = await direct(second?.receipt?.command_id);
     check(refused(late, "lease_not_active"), "a receipt admitted before the revoke is refused at exec", JSON.stringify(late));
@@ -318,7 +338,7 @@ async function main() {
     const unspent = second?.receipt
       ? db.prepare("SELECT redeemed_at FROM handles WHERE command_id = ?").get(second.receipt.command_id)?.redeemed_at
       : 0;
-    check(redeemed === 1 && unspent == null, "only the one admitted run was redeemed", `redeemed=${redeemed} second=${unspent}`);
+    check(redeemed === 2 && unspent == null, "only the admitted run and the bound one were redeemed", `redeemed=${redeemed} second=${unspent}`);
     db.close();
   } catch (e) {
     fails += 1;

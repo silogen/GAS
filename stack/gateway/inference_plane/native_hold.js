@@ -15,11 +15,24 @@
 // again once the writes are committed. While a verdict is awaited the
 // stream's own ping events keep it alive, and a verdict not in by the ceiling
 // is a refusal. native_denied is never offered to the model.
+//
+// A native Bash call (tool_plane/native_bash.js) is never released: the
+// harness may start no process. With `runBash`, GAS runs it at the hold, in
+// the response's order, each after the one before it has finished and its
+// changes reached the view, and Claude Code gets a call to the gateway's
+// native_bash tool, which hands back that result; in every later request the
+// Bash call is put back in its own form. A Bash call that comes after any
+// other call but a Bash GAS ran is refused (split): run at the hold it would
+// run before the call it follows. A Bash call is not held to the ceiling once
+// it starts: its receipt exists by then, so it is never told it did not run.
 
-import { NATIVE_FILE_TOOLS, NATIVE_FILE_WRITES } from "../../shared/ingress.js";
+import { createHash } from "node:crypto";
+
+import { NATIVE_FILE_TOOLS, NATIVE_FILE_WRITES, NATIVE_BASH_TOOL } from "../../shared/ingress.js";
 
 const NATIVE_TOOLS = new Set(NATIVE_FILE_TOOLS);
 const NATIVE_WRITES = new Set(NATIVE_FILE_WRITES);
+const commandSha256 = (command) => `sha256:${createHash("sha256").update(command, "utf8").digest("hex")}`;
 
 const PING = 'event: ping\ndata: {"type": "ping"}\n\n';
 
@@ -102,7 +115,13 @@ function callsIn(events) {
  *   splitReason?: string,                 // why a GAS call beside a native write is refused
  *   ceilingMs?: number,
  *   pingEveryMs?: number,
+ *   bashTool?: string,                   // the name Claude Code calls native_bash by
+ *   runBash?: (call: { id: string, name: string, input: object }) => Promise<{ allow: boolean, reason?: string, ran?: boolean, command_sha256?: string, command_id?: string|null }>,
+ *   bashSplitReason?: string,            // why a Bash call after another call is refused
+ *   bashDisplay?: (input: object) => object, // what Claude Code shows for a Bash GAS ran
  * }} options
+ *   runBash runs the call down the run path, or refuses it before; allow
+ *   means it went down that path, ran says whether its command executed.
  */
 export function createNativeHold({
   deniedTool,
@@ -112,9 +131,16 @@ export function createNativeHold({
   splitReason = "This call was not run: it came in the same response as file edits, which are committed first. Make the same call again.",
   ceilingMs = 120_000,
   pingEveryMs = 5_000,
+  bashTool = null,
+  runBash = null,
+  bashSplitReason = "This Bash call was not run: another call came before it in the response. Make this exact Bash call again, unchanged, in your next response.",
+  bashDisplay = (input) => input,
 }) {
   /** Each refused call by its id, in Claude Code's own form. */
   const denied = new Map();
+  /** Each Bash call GAS ran (or took down the run path) by its id, in Claude Code's own form. */
+  const answered = new Map();
+  const isBash = (c) => c.name === NATIVE_BASH_TOOL;
 
   async function verdict(call) {
     if (!call.input) return { allow: false, reason: `The ${call.name} call was cut off, so GAS did not run it. Make the call again.` };
@@ -136,18 +162,42 @@ export function createNativeHold({
     }
   }
 
-  /** Verdicts for a response's calls: each native call judged, and each GAS
-   *  call refused when a native write is released beside it. */
+  async function bashVerdict(call) {
+    if (!runBash || !bashTool) return { allow: false, reason: "GAS does not run Bash for this session." };
+    if (!call.input) return { allow: false, reason: `The ${call.name} call was cut off, so GAS did not run it. Make the call again.` };
+    const out = await Promise.resolve()
+      .then(() => runBash({ id: call.id, name: call.name, input: call.input }))
+      .catch((e) => ({ allow: false, reason: `GAS could not run this call (${e?.message || e}).` }));
+    if (!out?.allow) return { allow: false, reason: out?.reason || "GAS refused this call." };
+    return {
+      allow: true,
+      bash: true,
+      ran: out.ran === true,
+      ...(out.command_id ? { command_id: out.command_id } : {}),
+    };
+  }
+
+  /** Verdicts for a response's calls: each native call judged, each Bash
+   *  call run in order, and each GAS call refused when a native write is
+   *  released beside it. */
   async function decide(calls, ping) {
     const native = calls.filter((c) => NATIVE_TOOLS.has(c.name));
-    const pinging = native.length && ping ? setInterval(ping, pingEveryMs) : null;
+    const bash = calls.filter(isBash);
+    const pinging = (native.length || bash.length) && ping ? setInterval(ping, pingEveryMs) : null;
     let decided;
+    const verdicts = new Map();
     try {
       decided = await Promise.all(native.map(async (c) => [c.id, await verdict(c)]));
+      for (const [id, v] of decided) verdicts.set(id, v);
+      const ordered = [...calls].sort((a, b) => a.index - b.index);
+      for (const c of bash) {
+        const before = ordered.filter((o) => o.index < c.index);
+        const inOrder = before.every((o) => isBash(o) && verdicts.get(o.id)?.ran === true);
+        verdicts.set(c.id, inOrder ? await bashVerdict(c) : { allow: false, reason: bashSplitReason, split: true });
+      }
     } finally {
       if (pinging) clearInterval(pinging);
     }
-    const verdicts = new Map(decided);
     const writes = native.some((c) => NATIVE_WRITES.has(c.name) && verdicts.get(c.id).allow);
     for (const c of calls) {
       if (!verdicts.has(c.id) && writes && isGasCall(c.name)) verdicts.set(c.id, { allow: false, reason: splitReason, split: true });
@@ -155,6 +205,7 @@ export function createNativeHold({
     for (const c of calls) {
       const v = verdicts.get(c.id);
       if (v && !v.allow) denied.set(c.id, claudeForm({ id: c.id, name: c.name, input: c.input ?? {} }));
+      if (v?.bash) answered.set(c.id, claudeForm({ id: c.id, name: c.name, input: c.input ?? {} }));
     }
     return verdicts;
   }
@@ -176,33 +227,51 @@ export function createNativeHold({
           ...(v.allow ? {} : { reason: v.reason }),
           ...(v.split ? { split: true } : {}),
           ...(v.expired ? { expired: true } : {}),
+          ...(v.bash ? { ran: v.ran } : {}),
+          ...(isBash(c) && typeof c.input?.command === "string" ? { command_sha256: commandSha256(c.input.command) } : {}),
+          ...(v.command_id ? { command_id: v.command_id } : {}),
         };
       });
 
   const deniedInput = (call, v) => ({ tool: call.name, reason: v.reason });
+  /** The block Claude Code gets in place of a call: native_denied for a
+   *  refusal, native_bash for a Bash GAS ran. Null to release it as it came. */
+  const replacement = (call, v) => {
+    if (!v) return null;
+    if (!v.allow) return { name: deniedTool, input: deniedInput(call, v) };
+    if (v.bash) return { name: bashTool, input: bashDisplay(call.input) };
+    return null;
+  };
 
   return {
     denied,
+    answered,
 
-    /** A request on its way upstream: native_denied out of the tools the
-     *  model is offered, and each refused call put back in Claude Code's own
-     *  form. Changes `body` in place. */
+    /** A request on its way upstream: native_denied and native_bash out of
+     *  the tools the model is offered, and each call they stand for put back
+     *  in Claude Code's own form. Changes `body` in place. */
     prepareRequest(body) {
       let removed = 0;
       let restored = 0;
+      const hidden = new Set([deniedTool, bashTool].filter(Boolean));
       if (Array.isArray(body?.tools)) {
         const before = body.tools.length;
-        body.tools = body.tools.filter((t) => t?.name !== deniedTool);
+        body.tools = body.tools.filter((t) => !hidden.has(t?.name));
         removed = before - body.tools.length;
       }
+      const original = (b) => {
+        if (b?.type !== "tool_use") return null;
+        if (b.name === deniedTool) return denied.get(b.id) ?? null;
+        if (bashTool && b.name === bashTool) return answered.get(b.id) ?? null;
+        return null;
+      };
       for (const m of Array.isArray(body?.messages) ? body.messages : []) {
         if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
         m.content = m.content.map((b) => {
-          if (b?.type === "tool_use" && b.name === deniedTool && denied.has(b.id)) {
-            restored += 1;
-            return structuredClone(denied.get(b.id));
-          }
-          return b;
+          const was = original(b);
+          if (!was) return b;
+          restored += 1;
+          return structuredClone(was);
         });
       }
       return { changed: removed > 0 || restored > 0, removed, restored };
@@ -236,18 +305,20 @@ export function createNativeHold({
 
       const calls = callsIn(held);
       const verdicts = await decide(calls, () => send(PING));
-      const refused = new Map(calls.filter((c) => verdicts.get(c.id)?.allow === false).map((c) => [c.index, c]));
+      const replaced = new Map(
+        calls.map((c) => [c.index, { call: c, with: replacement(c, verdicts.get(c.id)) }]).filter(([, r]) => r.with),
+      );
       for (const e of held) {
         const j = e.json;
-        const call = j && refused.get(j.index);
-        if (!call) {
+        const r = j && replaced.get(j.index);
+        if (!r) {
           send(e.raw);
         } else if (j.type === "content_block_start") {
-          send(serialize(e, { ...j, content_block: { type: "tool_use", id: call.id, name: deniedTool, input: {} } }));
-          const delta = { type: "content_block_delta", index: j.index, delta: { type: "input_json_delta", partial_json: JSON.stringify(deniedInput(call, verdicts.get(call.id))) } };
+          send(serialize(e, { ...j, content_block: { type: "tool_use", id: r.call.id, name: r.with.name, input: {} } }));
+          const delta = { type: "content_block_delta", index: j.index, delta: { type: "input_json_delta", partial_json: JSON.stringify(r.with.input) } };
           send(serialize({ event: "content_block_delta" }, delta));
         } else if (j.type === "content_block_delta") {
-          /* the refused call's own input stays held */
+          /* the replaced call's own input stays held */
         } else {
           send(e.raw);
         }
@@ -262,8 +333,8 @@ export function createNativeHold({
       if (!calls.length) return { message, calls: [] };
       const verdicts = await decide(calls, null);
       const content = blocks.map((b) => {
-        const v = b?.type === "tool_use" ? verdicts.get(b.id) : null;
-        return v && !v.allow ? { type: "tool_use", id: b.id, name: deniedTool, input: deniedInput(b, v) } : b;
+        const r = b?.type === "tool_use" ? replacement({ ...b, input: b.input ?? {} }, verdicts.get(b.id)) : null;
+        return r ? { type: "tool_use", id: b.id, name: r.name, input: r.input } : b;
       });
       return { message: { ...message, content }, calls: summary(calls, verdicts) };
     },

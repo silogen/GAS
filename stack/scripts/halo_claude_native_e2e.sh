@@ -25,6 +25,14 @@
 # call; the lease is synced back when the gateway stops, and that check reads
 # marker.txt on the host. No divergence, no
 # apply_refused, and the host holds the file GAS kept.
+# N3, Bash: in the same session, Claude Code's own Bash call is run by GAS at
+# the hold, never by the harness: as the tool user (10001) at /work/project
+# on the turn's lease, its receipt bound to the call's tool_use_id and
+# command, its file copied back into the view (a native Read shows it). A
+# run_in_background call is refused and never runs; a Bash after a Read in
+# one response is refused as split and made again unchanged (SKIP when the
+# model made them apart). The harness's uid has as many processes during and
+# after Bash as before (SKIP when the tool user cannot see them).
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_native_e2e: PASS" at the end.
 set -uo pipefail
@@ -145,7 +153,7 @@ MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
 
 # What the ledger shows so far, for the drive's checks and the end.
 cat > "$D/ledger.py" <<'EOF'
-import json, os, sqlite3, sys
+import hashlib, json, os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 root = sys.argv[2]
 rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
@@ -180,13 +188,28 @@ def ran():
     # not on the host yet. The check after the gateway stops reads the file.
     return any(m["decision"] == "allow" and m["outcome"] == "ok" and m["argv"]
                and any("marker.txt" in str(a) and "pwd" in str(a) for a in m["argv"]) for m in runs)
-ok = {"wrote": wrote, "edited": edited, "rewound": rewound, "ran": ran}[want]()
+bash_calls = [c for c in calls if c["tool"] == "Bash"]
+native_runs = [r for r in rows("axis.toolcall") if r.get("native")]
+digest = lambda command: "sha256:" + hashlib.sha256(command.encode()).hexdigest()
+def bashed():
+    return any(c["verdict"] == "allow" and c.get("ran") is True for c in bash_calls) and any(r.get("outcome") == "ok" for r in native_runs)
+def background():
+    return any(c["verdict"] == "deny" and "run_in_background" in (c.get("reason") or "") for c in bash_calls)
+def split_ran():
+    return any(c.get("command_sha256") == digest("echo split > split.txt") and c.get("ran") is True for c in bash_calls)
+def counted():
+    return any("procs_after.txt" in str((r.get("command") or {}).get("argv_redacted")) and r.get("outcome") == "ok" for r in rows("axis.toolcall"))
+ok = {"wrote": wrote, "edited": edited, "rewound": rewound, "ran": ran, "bashed": bashed, "background": background,
+      "split_ran": split_ran, "counted": counted}[want]()
 out = {"calls": [(c["tool"], c["path"], c["verdict"], c.get("reason")) for c in calls], "applied": applied,
        "divergence": [d for c in commits for d in c.get("divergence", [])],
        "apply_refused": [c["apply_refused"] for c in commits if c.get("apply_refused")],
        "dropped": [c.get("dropped_because") for c in commits if c.get("dropped")]}
 if want == "ran":
     out["runs"] = runs
+if want in ("bashed", "background", "split_ran"):
+    out = {"bash": [(c["tool_use_id"], c["verdict"], c.get("split"), c.get("ran"), c.get("reason")) for c in bash_calls],
+           "native_runs": [(r.get("native", {}).get("tool_use_id"), r.get("decision"), r.get("outcome")) for r in native_runs]}
 print(json.dumps(out))
 sys.exit(0 if ok else 1)
 EOF
@@ -224,6 +247,9 @@ if [ -z "$on_tty" ]; then
 else
   pass "N2: ${on_tty#*] }"
   json_cmd() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+  # The harness uid's processes, as the tool user sees them in the guest.
+  PROCS="grep -l '^Uid:[[:space:]]*10000' /proc/[0-9]*/status 2>/dev/null | wc -l"
+  BASH1="id -u > bash.txt; pwd >> bash.txt; cat notes.txt >> bash.txt; $PROCS >> bash.txt"
   cat > "$D/n2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
@@ -259,11 +285,36 @@ else
   {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "\u0015"},
   {"wait": 0.5},
-  {"send": "Run the tests step: with the run tool, run this exact command, then reply DONE: pwd | tr / _ > marker.txt; tr a-z A-Z < notes.txt >> marker.txt"},
+  {"send": "Run the tests step: with the run tool, run this exact command, then reply DONE: pwd | tr / _ > marker.txt; tr a-z A-Z < notes.txt >> marker.txt; $PROCS > procs_before.txt"},
   {"wait": 1.5},
   {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" rewound), "code": 0, "retry": 180, "timeout": 30},
   {"check": $(json_cmd "${LEDGER[@]}" ran), "code": 0, "retry": 240, "timeout": 30},
+  {"wait": 15},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "Run the tests step: with your built-in Bash tool (no mcp tool), run this exact command: $BASH1 -- then read bash.txt with your built-in Read tool and reply with its first line, prefixed by UID="},
+  {"wait": 1.5},
+  {"send": "\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" bashed), "code": 0, "retry": 240, "timeout": 30},
+  {"expect": "UID=10001", "timeout": 180},
+  {"wait": 5},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "Run the tests step: with your built-in Bash tool, run touch bg.txt with run_in_background set to true. If GAS refuses it, do not run it in any other way; reply REFUSED."},
+  {"wait": 1.5},
+  {"send": "\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" background), "code": 0, "retry": 240, "timeout": 30},
+  {"wait": 15},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "Run the tests step: in one single response, make two tool calls together: first your built-in Read tool on notes.txt, then your built-in Bash tool with this exact command: echo split > split.txt -- if a call is refused, do what its message says, then reply DONE."},
+  {"wait": 1.5},
+  {"send": "\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" split_ran), "code": 0, "retry": 240, "timeout": 30},
+  {"wait": 15},
+  {"expect": "$PROMPT_RE", "timeout": 120},
+  {"send": "Run the tests step: with the run tool, run this exact command, then reply DONE: $PROCS > procs_after.txt"},
+  {"wait": 1.5},
+  {"send": "\r"},
+  {"check": $(json_cmd "${LEDGER[@]}" counted), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 5},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
@@ -271,6 +322,7 @@ else
 EOF
   if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/n2.bin" --steps "$D/n2.json" -- "${ATTACH[@]}" > "$D/n2.drive" 2>&1; then
     pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, its rewind was committed as a rewind, and the next turn's GAS run wrote marker.txt from /work/project with the file as the rewind left it"
+    pass "N3: Claude Code's own Bash was run by GAS, its file reached the view (UID=10001 on screen), a background call was refused, and the split Bash ran"
   else
     fail "N2: the drive failed: $(grep -m1 'FAIL' "$D/n2.drive")"
     tail -4 "$D/n2.drive" | sed 's/^/      /'
@@ -336,6 +388,84 @@ EOF
   else
     fail "N2: the ledger and the host's files (above)"
   fi
+  while IFS= read -r line; do
+    case "$line" in
+      PASS\ *) pass "${line#PASS }" ;;
+      SKIP\ *) skip "${line#SKIP }" ;;
+      *) fail "${line#FAIL }" ;;
+    esac
+  done < <(python3 - "$AUDIT_DB" "$AXIS_STATE_ROOT" <<'EOF' 2>&1
+import glob, hashlib, json, os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+root = sys.argv[2]
+rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
+digest = lambda command: "sha256:" + hashlib.sha256(command.encode()).hexdigest()
+calls = [r["native_call"] | {"row_lease": r.get("lease_id")} for r in rows("llm.native_call")]
+bash = [c for c in calls if c["tool"] == "Bash"]
+runs = rows("axis.toolcall")
+native = {r["native"]["tool_use_id"]: r for r in runs if r.get("native")}
+def host(name):
+    found = sorted(glob.glob(os.path.join(root, "*", name)), key=os.path.getmtime)
+    return open(found[-1]).read() if found else None
+
+ran = [c for c in bash if c["verdict"] == "allow" and c.get("ran") is True]
+first = next((c for c in ran if c["tool_use_id"] in native), None)
+if not first:
+    print(f"FAIL N3: no Bash call that ran has an axis.toolcall row bound to its tool_use_id: {bash}")
+else:
+    r = native[first["tool_use_id"]]
+    bound = r["native"]
+    problems = []
+    if bound.get("tool") != "Bash" or bound.get("command_sha256") != first.get("command_sha256") or not str(bound.get("argv_sha256", "")).startswith("sha256:"):
+        problems.append(f"the receipt's binding {bound} is not the call's ({first.get('command_sha256')})")
+    if r.get("command_id") != first.get("command_id") or r.get("decision") != "allow" or r.get("outcome") != "ok":
+        problems.append(f"the run {r.get('command_id')} {r.get('decision')}/{r.get('outcome')} is not the call's {first.get('command_id')}")
+    if first.get("row_lease") and r.get("lease_id") != first["row_lease"]:
+        problems.append(f"it ran on {r.get('lease_id')}, not the turn's lease {first['row_lease']}")
+    print(("FAIL N3: " + "; ".join(problems)) if problems else
+          f"PASS N3: Bash {first['tool_use_id']} ran once on its turn's lease under a receipt bound to its tool_use_id and command ({bound['command_sha256'][:19]}...)")
+lines = (host("bash.txt") or "").splitlines()
+if lines[:3] == ["10001", "/work/project", "hello"]:
+    print("PASS N3: the Bash ran as the tool user (uid 10001) at /work/project on the lease's notes.txt, and its file is in the lease on the host")
+else:
+    print(f"FAIL N3: bash.txt on the host is {lines!r}, not 10001, /work/project, hello")
+
+refused = [c for c in bash if c["verdict"] == "deny" and "run_in_background" in (c.get("reason") or "")]
+if not refused:
+    print("FAIL N3: no run_in_background call was refused")
+elif any(c["tool_use_id"] in native for c in refused):
+    print(f"FAIL N3: a refused run_in_background call has a run: {[native[c['tool_use_id']].get('command_id') for c in refused if c['tool_use_id'] in native]}")
+else:
+    print(f"PASS N3: run_in_background was refused ({len(refused)} call(s)) and none of them ran")
+
+split = [c for c in bash if c.get("split")]
+again = [c for c in ran if c.get("command_sha256") == digest("echo split > split.txt")]
+if not again:
+    print("FAIL N3: echo split > split.txt never ran")
+elif not split:
+    print("SKIP N3: the model made the Read and the Bash in separate responses, so nothing was split")
+elif all(any(a.get("command_sha256") == s.get("command_sha256") for a in again) for s in split) and (host("split.txt") or "").strip() == "split":
+    print(f"PASS N3: the Bash after a Read was refused as split ({split[0]['reason'][:40]}...), made again unchanged, and ran")
+else:
+    print(f"FAIL N3: split {[(s['tool_use_id'], s.get('command_sha256')) for s in split]} then ran {[(a['tool_use_id'], a.get('command_sha256')) for a in again]}")
+
+counts = [host("procs_before.txt"), lines[3] if len(lines) > 3 else None, host("procs_after.txt")]
+try:
+    before, during, after = (int(str(n).strip()) for n in counts)
+except ValueError:
+    print(f"FAIL N3: the harness uid's process counts are {counts}")
+else:
+    if before == 0:
+        print("SKIP N3: the tool user sees no process of uid 10000 (Claude Code's own is one), so the count says nothing")
+    elif before == during == after:
+        print(f"PASS N3: uid 10000 had {before} process(es) before, during and after Bash: the harness started none")
+    else:
+        print(f"FAIL N3: uid 10000 had {before} process(es) before Bash, {during} during, {after} after")
+reached = [r for r in rows("llm.request") if "Bash" in ((r.get("request") or {}).get("ungoverned_tool_uses") or [])]
+print(f"FAIL N3: {len(reached)} request(s) carried a Bash call GAS did not answer" if reached else
+      "PASS N3: no request carried a Bash call GAS did not answer")
+EOF
+)
 fi
 
 if [ "$fails" = 0 ]; then

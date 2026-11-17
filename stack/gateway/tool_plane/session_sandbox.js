@@ -52,6 +52,8 @@ import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
   createSessionSandbox,
+  execArgv,
+  execDigest,
   harnessDigest,
   SandboxError,
 } from "../../isolation_sandbox/client/isolation_sandbox.js";
@@ -163,6 +165,20 @@ export function hostAxisRuns(env) {
   return !env.SANDBOX_SOCKET && sandboxProfile(env).hostFallback;
 }
 
+/** What the session sandbox hands `bash -c` for `command`. AXIS_ULIMIT_NPROC
+ *  is sized from the host's processes, above the guest's hard limit: bash
+ *  would refuse it and say so on every call. The lease's call cgroup caps
+ *  the call's tasks here. */
+export function sandboxCommand(command, env = process.env) {
+  return ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command;
+}
+
+/** execDigest of the argv the session sandbox runs for `command`: what a
+ *  receipt bound to that command redeems for. */
+export function sandboxArgvDigest(command, env = process.env) {
+  return execDigest(execArgv(sandboxCommand(command, env)));
+}
+
 export function refusedResult(kind, message) {
   const line = `AXIS: session sandbox refused (${kind}): ${message}`;
   return {
@@ -215,12 +231,13 @@ export function harnessStartReasons(env = process.env) {
   return reasons;
 }
 
-const NATIVE_TOOLS = ["Read", "Edit", "Write"];
+const NATIVE_TOOLS = ["Read", "Edit", "Write", "Bash"];
 
 /** Why a gateway started with `env` would refuse GAS_NATIVE_FILE_TOOLS=staged:
  *  Claude Code's own Read, Edit and Write run only on its view in a session
- *  microVM, in its own interface (where rewind and the diff view are), with
- *  every other native tool stripped, launched with the flags that keep a
+ *  microVM, in its own interface (where rewind and the diff view are), and
+ *  its Bash only as GAS runs it, with every other native tool stripped,
+ *  launched with the flags that keep a
  *  project's hooks, settings and MCP servers out (Phase 0, batch C). Empty
  *  when the setting is off. */
 export function nativeFileToolsStartReasons(env = process.env) {
@@ -239,7 +256,7 @@ export function nativeFileToolsStartReasons(env = process.env) {
   }
   if (!String(env.SANDBOX_SOCKET ?? "").trim()) needs("SANDBOX_SOCKET, a session microVM helper with the view drive");
   if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim())) {
-    needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Bash and Task among them, stays stripped");
+    needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Task among them, stays stripped");
   }
   const cwd = String(env.HARNESS_CWD ?? "").trim();
   if (cwd && cwd !== GUEST_PROJECT_PATH) needs(`the harness at ${GUEST_PROJECT_PATH}, its view (HARNESS_CWD is ${cwd})`);
@@ -257,7 +274,7 @@ export function nativeFileToolsStartReasons(env = process.env) {
     if (after("--setting-sources") !== "") flags.push('--setting-sources ""');
     if (!argv.includes("--strict-mcp-config")) flags.push("--strict-mcp-config");
     const tools = listed(after("--tools"));
-    if (tools.length !== NATIVE_TOOLS.length || !NATIVE_TOOLS.every((t) => tools.includes(t))) flags.push("--tools Read,Edit,Write");
+    if (tools.length !== NATIVE_TOOLS.length || !NATIVE_TOOLS.every((t) => tools.includes(t))) flags.push("--tools Read,Edit,Write,Bash");
     const disallowed = listed(after("--disallowedTools")).filter((t) => NATIVE_TOOLS.includes(t));
     if (disallowed.length) flags.push(`--disallowedTools without ${disallowed.join(", ")}`);
     if (flags.length) needs(`a HARNESS_ARGV with ${flags.join(", ")} (axis_guest_claude_tty_argv builds it under the setting)`);
@@ -432,14 +449,16 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
  *  the session sandbox with the call, and `host` applies them. `receipt` is
  *  the broker's for this call; a helper configured with a broker redeems it
  *  before it execs. */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, host, signal }) {
+export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, timeoutMs = null, host, signal }) {
   if (!policyPath) {
     return Promise.resolve(
       refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
     );
   }
   if (limits?.refused) return Promise.resolve(limits.refused);
-  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null, receipt, signal });
+  if (executor) {
+    return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null, receipt, signal, ...(timeoutMs ? { timeoutMs } : {}) });
+  }
   if (!profile.hostFallback) {
     return Promise.resolve(
       refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
@@ -589,10 +608,7 @@ export class SessionSandboxExecutor {
     try {
       await this.#bringIn(sandbox, leaseId, dir);
       result = await sandbox.exec({
-        // AXIS_ULIMIT_NPROC is sized from the host's processes, above the
-        // guest's hard limit: bash would refuse it and say so on every call.
-        // The lease's call cgroup caps the call's tasks here.
-        command: ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command,
+        command: sandboxCommand(command, env),
         cwd: dir,
         policy,
         limits,

@@ -124,6 +124,8 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   ownTools?: (() => Iterable<string>)|null,       // the names the gateway's /mcp lists; else any mcp__<server>__* is its own
  *   nativeJudge?: ((call: { id: string, name: string, input: object }) => Promise<{ allow: boolean, reason?: string, path?: string }>)|null,
  *                                       // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each native file call (unified gateway)
+ *   nativeBash?: { run: Function, splitReason?: string, display?: Function }|null,
+ *                                       // the same: each native Bash call run by GAS at the hold (native_hold.js runBash)
  *   nativeSync?: ((body: object) => Promise<{ changed?: boolean, refuse?: string }>)|null,
  *                                       // before a request goes upstream: the commit at a sync point, and conflicted results rewritten
  *   onNativeCalls?: ((calls: object[]) => void)|null,  // after a held response: the verdicts, so released writes are announced
@@ -145,6 +147,7 @@ export function createInferenceProxy({
   trustedOrigin = null,
   ownTools = null,
   nativeJudge = null,
+  nativeBash = null,
   nativeSync = null,
   onNativeCalls = null,
 } = {}) {
@@ -279,6 +282,14 @@ export function createInferenceProxy({
         isGasCall: (name) => gasNaming.tool(name) !== null,
         judge: nativeJudge,
         ceilingMs: (Number(env.GAS_HOLD_WAIT_S) > 0 ? Number(env.GAS_HOLD_WAIT_S) : 120) * 1000,
+        ...(typeof nativeBash?.run === "function"
+          ? {
+              bashTool: gasNaming.spell("native_bash"),
+              runBash: nativeBash.run,
+              ...(nativeBash.splitReason ? { bashSplitReason: nativeBash.splitReason } : {}),
+              ...(nativeBash.display ? { bashDisplay: nativeBash.display } : {}),
+            }
+          : {}),
       })
     : null;
 

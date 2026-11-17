@@ -423,7 +423,11 @@ command runs changes.
   broker's helper socket before it forwards the exec. The socket's peer must
   be the broker's uid; the broker answers for this sandbox's session, the
   lease directory the call runs in (`cwd`), and the sha256 of the policy text
-  the call carries, once per receipt. Anything but yes refuses the call
+  the call carries, once per receipt. The helper also sends the sha256 of the
+  exact argv it is about to run (`argv_sha256`, `exec_digest`; the client's
+  `execDigest`): a receipt bound to one command (Claude Code's own Bash under
+  `GAS_NATIVE_FILE_TOOLS=staged`) redeems only for that argv
+  (`command_mismatch` otherwise). Anything but yes refuses the call
   (`rejected`; the VM is not torn down). The handle reports `receipts: true`.
   `startHarness` is held to the same: the gateway asks the broker for a
   harness receipt (`commitHarnessStart`, under the session's live lease) and

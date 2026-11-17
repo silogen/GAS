@@ -216,7 +216,9 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
  *  (GAS_NATIVE_FILE_TOOLS=staged, inference_plane/native_hold.js), or a GAS
  *  call split from a native write: its verdict, against the call's id, with
  *  the file relative to the work's root (every lease shows at the same path
- *  in the session VM, so only the lease and that path say whose it is).
+ *  in the session VM, so only the lease and that path say whose it is). A
+ *  native Bash GAS ran adds whether it ran, its command's digest and the
+ *  run's command_id, never the command.
  *  `request_seq` is the request whose response carried the call. */
 export function buildLlmNativeCall(identity, trace, call, lineage = null, requestSeq = null) {
   return {
@@ -240,6 +242,9 @@ export function buildLlmNativeCall(identity, trace, call, lineage = null, reques
       reason: call.allow ? null : (call.reason ?? null),
       split: Boolean(call.split),
       expired: Boolean(call.expired),
+      ...(typeof call.ran === "boolean" ? { ran: call.ran } : {}),
+      ...(call.command_sha256 ? { command_sha256: call.command_sha256 } : {}),
+      ...(call.command_id ? { command_id: call.command_id } : {}),
     },
   };
 }

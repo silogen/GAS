@@ -93,6 +93,14 @@ import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
 import { createNativeSession } from "./tool_plane/native_session.js";
 import { loadNativeBaseline, nativeBaselinePath } from "../shared/native_baseline.js";
 import { createNativeView, notReadyText } from "./tool_plane/native_view.js";
+import {
+  BASH_NOT_READY_TEXT,
+  BASH_SPLIT_TEXT,
+  checkBashInput,
+  commandDigest,
+  createNativeBashResults,
+  displayInput,
+} from "./tool_plane/native_bash.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone, retireTurnCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -105,6 +113,7 @@ import {
   harnessStartReasons,
   nativeFileToolsStartReasons,
   routeExec,
+  sandboxArgvDigest,
   sessionSandboxFromEnv,
 } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
@@ -1372,6 +1381,29 @@ export function createUnifiedGateway({
     }
     return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
   }
+  // Claude Code's own Bash (native_bash.js): checked against its table, then
+  // run down the run tool's path under the turn's lease, at the hold, with a
+  // receipt bound to the call's id and exact command. Its result waits for
+  // native_bash, which Claude Code calls in its place.
+  const nativeBashResults = nativeFiles ? createNativeBashResults() : null;
+  async function runNativeBash(call) {
+    const checked = checkBashInput(call.input);
+    if (!checked.ok) return { allow: false, reason: `GAS refused this Bash: ${checked.reason}` };
+    if (nativeSession.pending().length) return { allow: false, reason: BASH_NOT_READY_TEXT };
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    if (nativeView) {
+      const ready = await nativeView.ensure(identity.turnLeaseId).catch((e) => {
+        log(`native view: the fill from ${identity.turnLeaseId} failed: ${e.message}`);
+        return false;
+      });
+      if (!ready) return { allow: false, reason: notReadyText(call.name) };
+    }
+    const spec = { command: checked.command, native: { tool: call.name, toolUseId: call.id }, timeoutMs: checked.timeoutMs };
+    const out = await runGoverned(spec, exec, { ...(harnessClient ? { client: harnessClient } : {}), toolUseId: call.id });
+    nativeBashResults.settle(call.id, checked.command, out);
+    return { allow: true, ran: out.ran === true, command_sha256: commandDigest(checked.command), command_id: out.receipt?.command_id ?? null };
+  }
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1388,6 +1420,7 @@ export function createUnifiedGateway({
     catalog: gatewayCatalog,
     ownTools: servedToolNames,
     nativeJudge: nativeFiles ? judgeNative : null,
+    nativeBash: nativeFiles ? { run: runNativeBash, splitReason: BASH_SPLIT_TEXT, display: displayInput } : null,
     nativeSync: nativeView ? (body) => nativeView.sync(body) : null,
     onNativeCalls: nativeFiles ? (calls) => nativeSession.announce(calls) : null,
   });
@@ -1701,6 +1734,7 @@ export function createUnifiedGateway({
               lease: call.lineage,
               policyPath: leasePolicy,
               signal: ctx.signal,
+              timeoutMs: ctx.timeoutMs ?? null,
               limits,
               host: () =>
                 runHostLeaseCall({
@@ -1729,6 +1763,13 @@ export function createUnifiedGateway({
         const runArgs = {
           command,
           ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
+          ...(spec.native
+            ? {
+                toolName: spec.native.tool,
+                native: { ...spec.native, argvSha256: sandboxArgvDigest(command) },
+                timeoutMs: spec.timeoutMs ?? null,
+              }
+            : {}),
           identity: call,
           seq,
           trace,
@@ -2137,7 +2178,7 @@ export function createUnifiedGateway({
       "session_info",
       ...(delegation.offered ? ["delegate"] : []),
       ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
-      ...(nativeFiles ? ["native_denied"] : []),
+      ...(nativeFiles ? ["native_denied", "native_bash"] : []),
       ...outside.offered().map((t) => t.offered),
     ];
   }
@@ -2207,6 +2248,18 @@ export function createUnifiedGateway({
         "Reports one of Claude Code's own file calls that GAS refused, and why.",
         { tool: z.string(), reason: z.string() },
         async ({ tool, reason }) => ({ content: [{ type: "text", text: `${tool} was not run. ${reason}` }], isError: true }),
+      );
+      // The same for a native Bash call GAS ran at the hold: it hands back
+      // that run's result, once, to the call with its id and exactly its
+      // command, and runs nothing.
+      mcp.tool(
+        "native_bash",
+        "Returns the result of one of Claude Code's own Bash calls that GAS ran for it.",
+        { command: z.string(), description: z.string().optional() },
+        async ({ command }, extra) => {
+          const r = nativeBashResults.take(extra?._meta?.["claudecode/toolUseId"] ?? null, command);
+          return { content: [{ type: "text", text: r.text }], ...(r.ok && !r.isError ? {} : { isError: true }) };
+        },
       );
     }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
@@ -2461,7 +2514,14 @@ export function createUnifiedGateway({
     personReady: () => personReady,
     // GAS_NATIVE_FILE_TOOLS=staged: the inference plane's hooks, as it calls them.
     native: nativeFiles
-      ? { judge: judgeNative, sync: nativeView ? (body) => nativeView.sync(body) : null, announce: (calls) => nativeSession.announce(calls), view: nativeView }
+      ? {
+          judge: judgeNative,
+          bash: runNativeBash,
+          bashResults: nativeBashResults,
+          sync: nativeView ? (body) => nativeView.sync(body) : null,
+          announce: (calls) => nativeSession.announce(calls),
+          view: nativeView,
+        }
       : null,
   };
 }

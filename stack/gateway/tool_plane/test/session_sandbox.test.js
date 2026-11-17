@@ -759,8 +759,8 @@ test("harnessStartReasons: nothing with the harness on the host; in the VM, ever
 });
 
 const STAGED_ARGV = JSON.stringify([
-  "/harness/bin/claude", "--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write",
-  "--mcp-config", "/home/harness/.mcp.json", "--allowedTools", "mcp__axis__run", "--disallowedTools", "Task,Bash,Glob,Grep",
+  "/harness/bin/claude", "--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write,Bash",
+  "--mcp-config", "/home/harness/.mcp.json", "--allowedTools", "mcp__axis__run", "--disallowedTools", "Task,Glob,Grep",
   "--permission-mode", "default",
 ]);
 const STAGED = {
@@ -794,8 +794,10 @@ test("GAS_NATIVE_FILE_TOOLS=staged starts only in the session VM's own interface
   assert.match(why({ HARNESS_ARGV: argv((a) => ["/harness/bin/claude", "--bare", ...a.slice(1)]) }), /no --bare/);
   assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x, i) => x !== "--setting-sources" && a[i - 1] !== "--setting-sources")) }), /--setting-sources ""/);
   assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x) => x !== "--strict-mcp-config")) }), /--strict-mcp-config/);
-  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Read,Edit,Write" ? "Read,Edit,Write,Bash" : x))) }), /--tools Read,Edit,Write/);
-  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Task,Bash,Glob,Grep" ? "Task,Bash,Edit" : x))) }), /--disallowedTools without Edit/);
+  for (const tools of ["Read,Edit,Write", "Read,Edit,Write,Bash,Glob"]) {
+    assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Read,Edit,Write,Bash" ? tools : x))) }), /--tools Read,Edit,Write,Bash/, tools);
+  }
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Task,Glob,Grep" ? "Task,Bash,Edit" : x))) }), /--disallowedTools without Bash, Edit/);
 });
 
 test("under GAS_NATIVE_FILE_TOOLS=staged the harness starts on its view at /work/project, which the broker's receipt covers", () => {

@@ -148,10 +148,14 @@ print(json.dumps(["/harness/bin/claude", "-p", prompt,
 # --mcp-config, is its only one, and it does not take the .mcp.json the runner
 # writes in its working directory for a project's, to approve.
 # GAS_NATIVE_FILE_TOOLS=staged: Claude Code's own Read, Edit and Write work on
-# its view, judged by the gateway. --bare never offers Write, so the launch
-# takes the flags that keep a project's hooks, settings, MCP servers and
-# CLAUDE.md out as --bare does (native file tools Phase 0, batch C), offers
-# those three tools and no other built-in one, and no longer disallows them.
+# its view, judged by the gateway, and its Bash calls are run by GAS for it
+# (gateway/tool_plane/native_bash.js; the harness itself starts no process).
+# --bare never offers Write, so the launch takes the flags that keep a
+# project's hooks, settings, MCP servers and CLAUDE.md out as --bare does
+# (native file tools Phase 0, batch C), offers those four tools and no other
+# built-in one, and no longer disallows them. native_denied and native_bash
+# only answer for a call GAS already decided or ran, so Claude Code asks
+# nothing before them.
 #   axis_guest_claude_tty_argv [<permission mode>]
 axis_guest_claude_tty_argv() {
   local mode="${1:-default}"
@@ -163,8 +167,10 @@ axis_guest_claude_tty_argv() {
 mode, allowed, disallowed, native = sys.argv[1:5]
 mcp = ["--mcp-config", "/home/harness/.mcp.json"]
 if native == "staged":
-    isolation = ["--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write", *mcp]
-    disallowed = ",".join(t for t in disallowed.split(",") if t not in ("Read", "Edit", "Write"))
+    isolation = ["--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write,Bash", *mcp]
+    disallowed = ",".join(t for t in disallowed.split(",") if t not in ("Read", "Edit", "Write", "Bash"))
+    granted = allowed.split(",")
+    allowed = ",".join(granted + [t for t in ("mcp__axis__native_denied", "mcp__axis__native_bash") if t not in granted])
 else:
     isolation = ["--bare", *mcp, "--strict-mcp-config"]
 print(json.dumps(["/harness/bin/claude", *isolation,

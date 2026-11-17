@@ -62,6 +62,12 @@ export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"
  *  what they read is the user's files, as the gateway's own read is. */
 export const NATIVE_FILE_TOOLS = Object.freeze(["Read", "Edit", "Write"]);
 export const NATIVE_FILE_WRITES = Object.freeze(["Edit", "Write"]);
+/** Claude Code's own Bash under the same setting: never run by the harness,
+ *  which may start no process, but by GAS down the run tool's path, at the
+ *  response (gateway/tool_plane/native_bash.js); its result is run's. */
+export const NATIVE_BASH_TOOL = "Bash";
+/** Every native tool the harness keeps under GAS_NATIVE_FILE_TOOLS=staged. */
+export const NATIVE_TOOLS = Object.freeze([...NATIVE_FILE_TOOLS, NATIVE_BASH_TOOL]);
 export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 
 // The gateway's tools whose results are the user's side by default, as its
@@ -219,7 +225,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     enabled: mode === "on",
     workspaceTools: new Set([
       ...(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(naming.names), ...harness.bookkeeping]),
-      ...(nativeFileTools ? NATIVE_FILE_TOOLS : []),
+      ...(nativeFileTools ? NATIVE_TOOLS : []),
     ]),
     nativeFileTools,
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
@@ -248,14 +254,14 @@ export function servedTool(name, naming = "axis", own = null) {
   return namingOf(naming, own).served(name);
 }
 
-/** A naming under which Claude Code's own file tools are served too
+/** A naming under which Claude Code's own file tools and Bash are served too
  *  (GAS_NATIVE_FILE_TOOLS=staged): the gateway judges each of their calls at
  *  the response. They are no MCP server's, so strip never takes them out. */
 export function withNativeFileTools(naming = "axis", own = null) {
   const nm = namingOf(naming, own);
   return Object.freeze({
     ...nm,
-    served: (name, namespace = null) => (namespace == null && NATIVE_FILE_TOOLS.includes(String(name ?? ""))) || nm.served(name, namespace),
+    served: (name, namespace = null) => (namespace == null && NATIVE_TOOLS.includes(String(name ?? ""))) || nm.served(name, namespace),
   });
 }
 

@@ -208,6 +208,7 @@ export async function startBroker({
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
         evidence: Array.isArray(args.evidence) ? args.evidence : [],
+        native: writers.nativeBinding(args.native),
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },

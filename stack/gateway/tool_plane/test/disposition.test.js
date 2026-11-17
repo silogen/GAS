@@ -62,6 +62,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "principal_mismatch",
     "publish_content",
     "publish_mismatch",
+    "receipt_unbound",
     "resume_unresolved",
     "stale_epoch",
     "unknown_lease",

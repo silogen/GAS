@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-import { createSessionSandbox, controlRequest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { createSessionSandbox, controlRequest, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -270,6 +270,14 @@ test("harnessDigest binds argv, env, cwd, MCP config, a terminal and first-run s
     "sha256:10bf5e8a2f6b747b41db5d765e7e6a78e242edc73a2487c5a61140caa3200c2d",
   );
   assert.equal(harnessDigest(inProject), "sha256:5fa381be4a7e69707cf95dc3a74f440c2d4060a299b08d4d23a0b15c2bdedee6");
+});
+
+// The same vector as broker.rs exec_digest_matches_the_client.
+test("execDigest binds the exact argv an exec runs, field by field", () => {
+  assert.deepEqual(execArgv("echo hi"), ["bash", "-c", "echo hi"]);
+  assert.equal(execDigest(execArgv("echo hi")), "sha256:c8c78f3a6f9b85a847beda9540054a20e6d7ab6167bc466fb88488a0298f6bc6");
+  assert.notEqual(execDigest(["bash", "-c", "echo  hi"]), execDigest(execArgv("echo hi")));
+  assert.notEqual(execDigest(["bash", "-c echo hi"]), execDigest(execArgv("echo hi")), "fields are length-prefixed");
 });
 
 test("helper errors surface with their kind", async () => {

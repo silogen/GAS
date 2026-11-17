@@ -9,6 +9,8 @@
 // receipt. No receipt, no AXIS. Outcome axis.toolcall is a second EVENTS row
 // joined by command_id. memSink tests without a ledger keep the old skip path.
 
+import { createHash } from "node:crypto";
+
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
 import {
@@ -86,6 +88,7 @@ const EGRESS_REASON = {
   cannot_export: "this lease cannot export",
   no_export: 'nothing was exported since the last push (a turn that wrote the files runs "export <files>" first)',
   no_credential: "no credential proxy is set for the destination",
+  native: 'an "export" or a "git push" goes through GAS\'s run tool, not Bash',
 };
 
 // Which publish_mismatch check refused, as the ledger row's publish_mismatch.
@@ -200,6 +203,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.export_escape) return say("[blocked] export escape");
   if (blockReason === BLOCK_REASON.export_symlink) return say("[blocked] export symlink");
   if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many");
+  if (blockReason === BLOCK_REASON.receipt_unbound) {
+    return say("[blocked] receipt unbound", { why: "the broker gave no receipt bound to this call's id and command" });
+  }
   if (blockReason === BLOCK_REASON.resume_unresolved) {
     const ids = (extra.candidates || [])
       .map((c) => c.lease_id)
@@ -335,6 +341,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   resultBodies?: boolean,
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
+ *   native?: { tool: string, toolUseId: string, argvSha256: string } | null,
+ *   timeoutMs?: number | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
@@ -346,6 +354,11 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
  *   workspaceNotSeeded says why the call's lease lacks the work's files
  *   (workspace_seed.js unseededRefusal); the call is then refused.
+ *   native is one of the harness's own calls GAS runs for it (a native Bash,
+ *   GAS_NATIVE_FILE_TOOLS=staged): its receipt binds the call's tool_use_id,
+ *   the exact command and the argv the helper will run (argvSha256,
+ *   session_sandbox.js sandboxArgvDigest); without such a receipt nothing
+ *   runs, and an export or a push is left to the run tool.
  */
 export async function handleRun({
   command,
@@ -373,8 +386,18 @@ export async function handleRun({
   resultBodies = true,
   argvRedacted: recordedArgv = null,
   toolName = "run",
+  native = null,
+  timeoutMs = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
+  const binding = native
+    ? {
+        tool: native.tool,
+        tool_use_id: native.toolUseId,
+        command_sha256: `sha256:${createHash("sha256").update(command, "utf8").digest("hex")}`,
+        argv_sha256: native.argvSha256,
+      }
+    : null;
   const evidence = citeAdmissionEvidence({
     policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
     envelope: identity.lineage?.envelope || null,
@@ -539,6 +562,7 @@ export async function handleRun({
         policyDigest,
         approver,
         evidence,
+        ...(binding ? { native: binding } : {}),
       })
     : null;
 
@@ -644,6 +668,7 @@ export async function handleRun({
       toolName,
       publishScan,
       publishMismatch: mismatch,
+      native: binding,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -742,6 +767,16 @@ export async function handleRun({
       { publishScan, lease },
     );
   };
+
+  if (binding) {
+    const held = receipt?.native;
+    if (!held || held.tool_use_id !== binding.tool_use_id || held.command_sha256 !== binding.command_sha256 || held.argv_sha256 !== binding.argv_sha256) {
+      return refusePack(BLOCK_REASON.receipt_unbound);
+    }
+    if (parseWorkspaceExport(command) || decideEgressHop(command, lease?.egress || []).action !== "axis") {
+      return refuseEgress("native");
+    }
+  }
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
@@ -1050,7 +1085,7 @@ export async function handleRun({
     : null;
   let result;
   try {
-    result = await exec(command, { ...(cwd ? { cwd } : {}), receipt, signal: ac.signal });
+    result = await exec(command, { ...(cwd ? { cwd } : {}), receipt, signal: ac.signal, ...(timeoutMs ? { timeoutMs } : {}) });
   } finally {
     unregisterInFlight(tracked);
   }
@@ -1077,6 +1112,7 @@ export async function handleRun({
     handleId: receipt?.handle_id,
     harness,
     toolName,
+    native: receipt?.native ?? null,
   });
   const durable = emitDurable({
     sqliteSink: sink,

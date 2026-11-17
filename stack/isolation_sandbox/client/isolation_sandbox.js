@@ -53,6 +53,22 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson, v
   return `sha256:${hash.digest("hex")}`;
 }
 
+/** `sha256:<hex>` of the argv an exec runs, each field length-prefixed. The
+ *  helper computes the same (broker.rs `exec_digest`) when it redeems, and a
+ *  receipt bound to one command redeems only for it. */
+export function execDigest(argv) {
+  const hash = createHash("sha256");
+  for (const field of ["exec-v1", String(argv.length), ...argv]) {
+    const bytes = Buffer.from(String(field), "utf8");
+    hash.update(`${bytes.length}:`);
+    hash.update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/** The argv `exec` sends for `command`. */
+export const execArgv = (command) => ["bash", "-c", command];
+
 export class SandboxError extends Error {
   constructor(kind, message) {
     super(`${kind}: ${message}`);
@@ -270,7 +286,7 @@ export class SessionSandbox {
         operation: "exec",
         spec: {
           sandbox_id: this.handle.sandbox_id,
-          argv: ["bash", "-c", command],
+          argv: execArgv(command),
           ...(cwd ? { cwd } : {}),
           env,
           timeout_ms: timeoutMs,

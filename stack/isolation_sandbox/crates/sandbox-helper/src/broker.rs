@@ -19,13 +19,16 @@ use crate::{config::BrokerConfig, HelperError};
 
 const MAX_BROKER_REPLY: usize = 64 * 1024;
 
-/// What the broker is asked for one exec.
+/// What the broker is asked for one exec. `argv_sha256` is `exec_digest` of
+/// the argv about to run: a receipt bound to one command (a native Bash
+/// call) is refused for any other.
 #[derive(Debug, Serialize)]
 pub struct Redeem<'a> {
     pub command_id: &'a str,
     pub session: &'a str,
     pub lease_id: &'a str,
     pub policy_sha256: &'a str,
+    pub argv_sha256: &'a str,
 }
 
 /// What the broker is asked for one harness start.
@@ -57,6 +60,29 @@ struct Reply {
 pub fn policy_digest(policy: &str) -> String {
     let canonical = policy.replace("\r\n", "\n").replace('\r', "\n");
     Sha256::digest(canonical.as_bytes())
+        .iter()
+        .fold(String::from("sha256:"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// `sha256:<hex>` of the argv an exec runs, each field length-prefixed. The
+/// gateway computes the same (client `execDigest`) when the broker binds a
+/// receipt to one command.
+#[must_use]
+pub fn exec_digest(argv: &[String]) -> String {
+    let mut hash = Sha256::new();
+    let mut field = |text: &str| {
+        hash.update(format!("{}:", text.len()).as_bytes());
+        hash.update(text.as_bytes());
+    };
+    field("exec-v1");
+    field(&argv.len().to_string());
+    for arg in argv {
+        field(arg);
+    }
+    hash.finalize()
         .iter()
         .fold(String::from("sha256:"), |mut out, byte| {
             let _ = write!(out, "{byte:02x}");
@@ -201,6 +227,7 @@ mod tests {
         session: "s1",
         lease_id: "L1",
         policy_sha256: "sha256:00",
+        argv_sha256: "sha256:11",
     };
 
     fn me() -> u32 {
@@ -247,6 +274,18 @@ mod tests {
         assert_eq!(request["session"], "s1");
         assert_eq!(request["lease_id"], "L1");
         assert_eq!(request["policy_sha256"], "sha256:00");
+        assert_eq!(request["argv_sha256"], "sha256:11");
+    }
+
+    /// The same vectors as the client's execDigest test.
+    #[test]
+    fn exec_digest_matches_the_client() {
+        let argv = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            exec_digest(&argv(&["bash", "-c", "echo hi"])),
+            "sha256:c8c78f3a6f9b85a847beda9540054a20e6d7ab6167bc466fb88488a0298f6bc6"
+        );
+        assert_ne!(exec_digest(&argv(&["bash", "-c", "echo hi"])), exec_digest(&argv(&["bash", "-c echo hi"])));
     }
 
     #[tokio::test]

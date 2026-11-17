@@ -81,18 +81,22 @@ export function entitledPolicyDigests(lease, env = process.env) {
  * and fresh, belong to the sandbox's session, name the lease whose directory
  * the call runs in, be at the epoch it was admitted at with the lease chain
  * still ACTIVE, and the policy the helper is about to send must be one the
- * lease is entitled to. Spending it, recording the policy, and the
+ * lease is entitled to. A receipt bound to one command (its handle's
+ * fingerprint is that argv's digest: a native Bash call) redeems only for
+ * the argv the helper is about to run (`argv_sha256`, broker.rs
+ * exec_digest). Spending it, recording the policy, and the
  * axis.receipt.redeemed event are one write.
  */
 export function redeemReceipt(
   sink,
-  { command_id, session, lease_id, policy_sha256 } = {},
+  { command_id, session, lease_id, policy_sha256, argv_sha256 } = {},
   { env = process.env, ttlS = DEFAULT_RECEIPT_TTL_S, now = Date.now() / 1000 } = {},
 ) {
   const cid = typeof command_id === "string" ? command_id : "";
   const sid = typeof session === "string" ? session : "";
   const lid = safeLeaseId(lease_id);
   const digest = String(policy_sha256 || "").toLowerCase();
+  const argv = String(argv_sha256 || "").toLowerCase();
   if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX)) return refuse("invalid_receipt");
   if (!DIGEST.test(digest)) return refuse("policy_unpinned");
   const out = sink.runInWriteTx(() => {
@@ -102,6 +106,8 @@ export function redeemReceipt(
     if (handle.redeemed_at != null) return refuse("receipt_spent");
     if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
     if (handle.lease_id !== lid) return refuse("wrong_lease");
+    const bound = DIGEST.test(String(handle.fingerprint ?? "")) ? handle.fingerprint : null;
+    if (bound && argv !== bound) return refuse("command_mismatch");
     const live = liveLease(sink, lid);
     if (!live.ok) return refuse(live.reason);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
@@ -118,6 +124,7 @@ export function redeemReceipt(
       lease_id: lid,
       lease_epoch: handle.lease_epoch,
       policy_digest: digest,
+      ...(bound ? { argv_sha256: bound } : {}),
     });
     return { ok: true, reason: null, lease_id: lid, envelope: live.row.envelope ?? null, policy_digest: digest };
   });

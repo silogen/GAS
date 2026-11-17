@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
-    broker::{harness_digest, policy_digest, Redeem, RedeemHarness},
+    broker::{exec_digest, harness_digest, policy_digest, Redeem, RedeemHarness},
     config::HelperConfig,
     export::{
         check_archive, extract_untrusted, fresh_export_dir, is_refused_path, pack_tree,
@@ -272,6 +272,7 @@ impl Helper {
                 session: &session.handle.session_id,
                 lease_id: receipt_lease(spec.cwd.as_deref())?,
                 policy_sha256: &policy_digest(policy),
+                argv_sha256: &exec_digest(&spec.argv),
             };
             crate::broker::redeem(broker, &redeem).await?;
         }
