@@ -426,6 +426,23 @@ export async function planProjectMemory({
   return { ...out, state: "loaded", consult: screened.consult, sha256: sha256(composed.text), bytes, text: composed.text };
 }
 
+/**
+ * The work's pin without its memory: the commit the work started at, kept
+ * beside its conversation for whatever else reads the repository at that
+ * commit (the registry hop's lockfile). A new work pins HEAD; an existing one
+ * keeps its pin. GAS_PROJECT_MEMORY_REF names memory only, so it is not used.
+ */
+export function pinWork({ workdir, pins = [], pinWrite = null, existingWork = false }) {
+  const repo = openRepository(workdir);
+  if (!repo) return { reason: "not_a_repository" };
+  const at = memoryCommit(repo, { env: {}, pins, existingWork });
+  if (at.reason) return at;
+  if (pinWrite && (at.pinned_by === "work_start" || (at.pinned_by === "work" && at.path !== pinWrite))) {
+    writePin(pinWrite, { commit: at.commit, repository: repo.root });
+  }
+  return { commit: at.commit, pinned_by: at.pinned_by };
+}
+
 /** Where a work's pin lives: beside its conversation, in Claude Code's config directory for it. */
 export function pinPath(configDir) {
   return configDir ? join(configDir, PIN_FILE) : null;

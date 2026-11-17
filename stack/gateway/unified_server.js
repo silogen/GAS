@@ -91,6 +91,7 @@ import {
   subagentTimeout,
 } from "./subagent.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
 import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
@@ -145,6 +146,7 @@ import {
   exceedsTaintCap,
   ingressConfig,
   ingressDigest,
+  narrowForTaint,
   taintReasons,
   withheldNotice,
   withholds,
@@ -218,6 +220,7 @@ export function createUnifiedGateway({
   createSandbox = null,
   approvals = undefined,
   leaseCgroups = null,
+  registryFetch = undefined,
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
@@ -1220,7 +1223,8 @@ export function createUnifiedGateway({
       // Plan first: the turn plans under ReadOnly whatever it was classified
       // as; more comes only from an approved plan (submitPlan).
       if (cls && planFirst && cls.envelope !== "ReadOnly") cls = { ...cls, envelope: "ReadOnly", approval: null, egress: [], plan_first: true };
-      return cls && isTainted() && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
+      if (!cls || !isTainted() || !exceedsTaintCap(cls)) return cls;
+      return narrowForTaint(cls) ?? { ...cls, approval: "require_approval", egress: [] };
     };
   }
 
@@ -1292,7 +1296,9 @@ export function createUnifiedGateway({
 
   // The current turn holds more than a tainted session may: retire its lease
   // and mint it again through turnSource, which holds it at ReadOnly with no
-  // egress. Returns null when there was nothing to narrow.
+  // egress, or keeps a turn whose only egress is a registry claim with that
+  // claim narrowed to the pinned lockfile. Returns null when there was
+  // nothing to narrow.
   function narrowTurnForTaint(turn) {
     if (turn !== currentTurn || !identity.turnLeaseId) return null;
     const cls = turnState.get(identity.session, turn);
@@ -1683,6 +1689,33 @@ export function createUnifiedGateway({
       .catch((e) => log("outside MCP person servers:", e.message || e));
     personReady = personAttempt;
     return personAttempt;
+  }
+
+  // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
+  let registryTool = null;
+  if (registryHopOn(env)) {
+    if (process.platform === "win32") {
+      log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
+    } else {
+      registryTool = createRegistryTool({
+        env,
+        auditDb: cfg.auditDb,
+        stateRoot,
+        sink,
+        fallback,
+        identity,
+        admission,
+        approver,
+        isTainted,
+        currentTurn: () => currentTurn,
+        taintSummary,
+        emitApproval,
+        requester,
+        runTool,
+        fetchImpl: registryFetch,
+        log,
+      });
+    }
   }
 
   // Programmatic/test entry point: classify a request body directly (the real
@@ -2302,6 +2335,26 @@ export function createUnifiedGateway({
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (registryTool) {
+      mcp.tool(
+        "install_packages",
+        INSTALL_PACKAGES_DESCRIPTION,
+        {
+          packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3".'),
+          lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt."),
+          environment: z.string().optional().describe("The virtual environment to install into: .venv (the default) or .venv-<name>."),
+        },
+        async (args, extra) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          const text = await registryTool.installPackages(args, {
+            client: clientOf(mcp),
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+          });
+          return { content: [{ type: "text", text }] };
+        },
+      );
+    }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
         mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
@@ -2596,6 +2649,13 @@ export function createUnifiedGateway({
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
+    installPackages: registryTool
+      ? async (args) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          return registryTool.installPackages(args);
+        }
+      : null,
     door,
     ledgerReady: ledger.ready, checkpointer: ledger.checkpointer,
     delegate: delegateTask,

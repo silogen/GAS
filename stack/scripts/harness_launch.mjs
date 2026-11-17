@@ -33,11 +33,11 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
-import { isCommitId, pinPath, planProjectMemory } from "../shared/project_memory.js";
+import { isCommitId, pinPath, pinWork, planProjectMemory } from "../shared/project_memory.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { conversationsDir, harnessConfigDir, readBinding, safeConversationId } from "../shared/work_conversation.js";
 
-const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR"];
+const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR", "GAS_REGISTRY_HOP"];
 const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 const flag = (v) => /^(1|true|yes|on)$/i.test(String(v ?? "").trim());
 
@@ -155,6 +155,13 @@ async function main(argv) {
       writeFileSync(file, text, { mode: 0o600 });
       out.push(`GAS_PROJECT_MEMORY_FILE=${quote(file)}`);
     }
+  }
+  // The registry hop reads the work's lockfile only at the commit the work
+  // started at, so the work is pinned with the hop on, memory or not. Memory
+  // from GAS_PROJECT_MEMORY_REF names a commit for the memory only, and does
+  // not pin the work.
+  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && !["work_start", "work"].includes(memory?.pinned_by)) {
+    record.work_pin = pinWork({ workdir, ...pins(env, env.AUDIT_DB || "./audit.db") });
   }
   const launch = JSON.stringify(record);
   out.unshift(`export GAS_HARNESS_LAUNCH=${quote(launch)}`);

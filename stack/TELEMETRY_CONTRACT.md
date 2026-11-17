@@ -1074,8 +1074,8 @@ lineage fields of the lease acting when the row was written. Never the text.
 
 ### 3.19 `axis.approval.*` for plans and questions
 
-A plan or a question goes to GAS's approver as a held turn does, and is
-recorded the same way: `axis.approval.pending` when it is sent,
+A plan, a question, or the registry hop's amber (§3.10) goes to GAS's approver
+as a held turn does, and is recorded the same way: `axis.approval.pending` when it is sent,
 `axis.approval.decided` when the approver answers or it expires. `approval`
 carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 
@@ -1083,6 +1083,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 |--------|---------|---------|
 | `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
+| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
 inherited by the turn's catalog children), and every call under it cites it
@@ -1090,6 +1091,37 @@ inherited by the turn's catalog children), and every call under it cites it
 approval rows, only its `axis.plan` row, and so does a plan for a turn
 DefenseClaw vetoed, which cannot be approved. Never the plan, the question or
 the answer; the approver's own log keeps the same digests.
+
+### 3.10 `axis.registry_call` (unified gateway, `GAS_REGISTRY_HOP=on`)
+
+One `install_packages` call (`gateway/registry_tool.js`,
+`shared/registry/hop.js`) writes a row with `stage` `receipt` before anything
+is fetched, and one with `stage` `done` whatever came of it. `registry`
+carries `stage`, `lease_id` (the turn's lease whose registry claim it
+fetched under), `turn_lease_id` (the turn's own lease, where it delivered and
+installed), and:
+
+- `receipt`: `receipt` (its id), `kind` (`names` \| `lockfile`), `resolved`,
+  `installer`, `environment`.
+- `done`: `registry` (the catalog row's slot), `scope` (`full` \| `lockfile`,
+  the claim as a tainted session narrows it), `tainted`, `kind`,
+  `environment`, `requested` (the names and versions asked for, or the
+  lockfile's pins), `approvals` (per `stage`: how many items, `decision`,
+  `approver`), `consult` (`verdict` `admit` \| `hold` \| `refuse`, `engine`,
+  `reason`, `rule_ids`), `resolved` (each `name`, `version`, `file`,
+  `sha256`, `class` `green` \| `amber`, `why`, `required_by`), `receipt`,
+  `delivered` (each `name`, `version`, `filename`, `sha256`), `installed`
+  (each `name`, `version`, `sha256`, as pip's report in the sandbox gives
+  them), `installer` (pip's `name`, `version`, `file`, `sha256`), `decision`
+  (`installed` \| `refused` \| `install_failed` \| `installed_unexpected` \|
+  `installed_incomplete`, when pip's report leaves out a delivered package \|
+  `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
+  `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
+  `no_pin`, `no_registry_lease`, `read_only_turn`) and `message`.
+
+The install itself is an ordinary `run` under the turn's lease, with its own
+`axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
+Names, versions and sha256s; never a file.
 
 ---
 
@@ -1478,7 +1510,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, planning tools `mcp__axis__submit_plan`, `…ask_user`, `…permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, `mcp__axis__install_packages`, `mcp__axis__submit_plan`, `mcp__axis__ask_user`, `mcp__axis__permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |

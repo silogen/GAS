@@ -90,11 +90,14 @@ export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"
 // harness's profile names them; with the harness's bookkeeping (its profile's:
 // the harness's or the user's own words, with no effect outside the harness).
 // A subagent's answer is screened like a run result; a subagent that read
-// content that taints it taints the delegating session itself.
+// content that taints it taints the delegating session itself. The registry
+// hop's answer is the gateway's account of what it installed; like run's
+// output, what it quotes from the sandbox (pip's last lines) is still screened.
 export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "run",
   "delegate",
   "session_info",
+  "install_packages",
   ...PLANNING_TOOLS,
   ...FILE_TOOLS,
 ]);
@@ -635,11 +638,34 @@ export const MESSAGE_SHAPES = Object.freeze({
 
 const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 
+/** A registry claim narrowed to the work's pinned lockfile, fetched as a whole. */
+export const isLockfileOnly = (item) =>
+  item?.audience === "registry" && Array.isArray(item.scopes) && item.scopes.length === 1 && item.scopes[0] === "lockfile";
+
 // A web item stays on a tainted session's lease: WebFetch then takes only
 // trusted prefixes (gateway/web_fetch.js).
-const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE;
+const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE || isLockfileOnly(item);
+const narrowable = (item) => item?.audience === WEB_AUDIENCE || item?.audience === "registry";
+
+/** `egress` as a tainted session may hold it: its web items, its registry claims narrowed to the pinned lockfile, and nothing else. */
+export function egressForTaint(egress = []) {
+  return (Array.isArray(egress) ? egress : [])
+    .filter(narrowable)
+    .map((e) => (e.audience === "registry" ? { ...e, scopes: ["lockfile"] } : e));
+}
 
 /** True when an envelope and egress are more than a tainted session may hold. */
 export function exceedsTaintCap({ envelope = null, egress = [] } = {}) {
   return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.some((e) => !keptAfterTaint(e)));
+}
+
+/** A classification or catalog decision whose only egress is registry claims
+ *  and web items, as a tainted session may hold it: the registry claims
+ *  narrowed to the pinned lockfile. Null when it holds other egress, has no
+ *  registry claim to narrow, or is still over the cap. */
+export function narrowForTaint(d) {
+  const egress = Array.isArray(d?.egress) ? d.egress : [];
+  if (!egress.some((e) => e?.audience === "registry") || !egress.every(narrowable)) return null;
+  const narrowed = { ...d, egress: egressForTaint(egress) };
+  return exceedsTaintCap(narrowed) ? null : narrowed;
 }
