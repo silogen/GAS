@@ -143,7 +143,8 @@ if [ "$check_only" = 1 ]; then check; exit $?; fi
 if services_installed && [ "$want_toolchain" = 0 ]; then
   say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
   echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
-  echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project <your checkout> --interactive --door /run/gas-session/door.sock"
+  echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock"
+  echo "  then point Claude Code at the gateway (stack/SETUP.md, \"Point Claude Code at a gateway\")."
   echo "  bash stack/platforms/halo/probe_service_accounts.sh checks the services, as smoke.sh does a toolchain."
   echo "  ./install.sh --check shows what runs. ./install.sh --toolchain installs the toolchain in your"
   echo "  home anyway: the first half of an upgrade to this checkout ($HEAD_REF), or a development setup."

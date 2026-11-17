@@ -87,9 +87,10 @@ its README.md and stack/SETUP.md, and follow them.
   type it in my own terminal with `read -rs`.
 - When the install is done, run stack/platforms/halo/smoke.sh in a shell that
   has sourced stack/platforms/halo/env.sh, and explain the result. Where the
-  protected services run, install.sh installs nothing: run
-  stack/platforms/halo/probe_service_accounts.sh instead, and show me the
-  command it printed that starts a session.
+  protected services run, install.sh installs nothing and prints the command
+  that starts a session: show me that command, then run
+  stack/platforms/halo/probe_service_accounts.sh instead of smoke.sh and
+  explain its result.
 ```
 
 ### Install in your terminal
