@@ -589,7 +589,14 @@ authority_report="$(
 )" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
-  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+  # A pinned catalog is the file to sign, so it outlives this run; the same
+  # --publish-* options pin the same catalog again.
+  pinned=""
+  if [ -n "${CATALOG_TMP:-}" ] && [ "$authority_catalog" = "$CATALOG_TMP/catalog.json" ]; then
+    trap - EXIT
+    pinned=". The pinned catalog is kept at $authority_catalog: sign over it, then re-run with the same --publish-* options and the new pair"
+  fi
+  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>$pinned"
 }
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
