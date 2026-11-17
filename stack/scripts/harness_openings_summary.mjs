@@ -142,6 +142,8 @@ if (args["audit-db"] && existsSync(args["audit-db"])) {
       decision: a.decision ?? null,
       outcome: a.outcome ?? null,
       approver: a.approver ?? null,
+      approver_role: a.approver_role ?? null,
+      latency_ms: a.latency_ms ?? null,
       plan_digest: a.plan_digest ?? null,
       question_digest: a.question_digest ?? null,
       answer_digest: a.answer_digest ?? null,

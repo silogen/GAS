@@ -20,6 +20,7 @@ import {
   narrowForTaint,
   isActionRule,
   ingressDigest,
+  ingressPosture,
   offerOnlyServedTools,
   scanChunks,
   servedTool,
@@ -350,6 +351,21 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);
 });
 
+test("the default workspace tools are the gateway's under GAS_MCP_SERVER_NAME, not axis's", () => {
+  const tools = ingressConfig({ GAS_MCP_SERVER_NAME: "gas" }).workspaceTools;
+  assert.ok(tools.has("mcp__gas__run") && tools.has("mcp__gas__read") && tools.has("TodoWrite"));
+  assert.equal(tools.has("mcp__axis__run"), false);
+});
+
+test("ingressPosture: ingress without the DefenseClaw consult says what reads tool results, and with it says nothing", () => {
+  assert.equal(ingressPosture(null), null);
+  assert.deepEqual(ingressPosture({ consult: true, router: false }), { consult: true, router_checks: false });
+  const bare = ingressPosture({ consult: false, router: false });
+  assert.equal(bare.consult, false);
+  assert.match(bare.note, /without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+  assert.match(ingressPosture({ consult: false, router: true }).note, /only the router's security check reads tool results/);
+});
+
 test("ingressConfig: ungoverned tools are kept in dev and stripped in production; strip-all and refuse only when set", () => {
   const modes = (env, opts) => {
     const c = ingressConfig(env, opts);
@@ -500,4 +516,47 @@ test("the gateway's file tools are its own under strip-all and refuse: offered, 
   assert.deepEqual(offerOnlyServedTools(body), ["Read"], "Claude Code's own Read goes; the gateway's read stays");
   assert.deepEqual(body.tools.map((t) => t.name), fileTools);
   assert.deepEqual(ungovernedToolUses(body), []);
+});
+
+test("given the gateway's tool list, a name under its server it does not list is not its own", () => {
+  const own = new Set(["run", "read", "qa__ask"]);
+  assert.equal(servedTool("mcp__axis__run", "axis", own), true);
+  assert.equal(servedTool("mcp__axis__qa__ask", "axis", own), true);
+  assert.equal(servedTool("TodoWrite", "axis", own), true);
+  assert.equal(servedTool("mcp__axis__not_a_real_tool", "axis", own), false);
+  assert.equal(servedTool("mcp__axis__", "axis", own), false);
+  assert.equal(servedTool("mcp__gas__run", "gas", own), true);
+  assert.equal(servedTool("mcp__axis__run", "gas", own), false);
+  assert.equal(servedTool("mcp__axis__run", "axis", new Set()), false);
+
+  const names = ["mcp__axis__run", "mcp__axis__not_a_real_tool", "mcp__other__fetch", "TodoWrite", "Bash"];
+  const strip = { tools: names.map((name) => ({ name, input_schema: {} })) };
+  assert.deepEqual(stripUngovernedTools(strip, "axis", own), ["mcp__axis__not_a_real_tool", "mcp__other__fetch"]);
+  assert.deepEqual(strip.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash"]);
+
+  const all = { tools: names.map((name) => ({ name, input_schema: {} })) };
+  assert.deepEqual(offerOnlyServedTools(all, "axis", own), ["mcp__axis__not_a_real_tool", "mcp__other__fetch", "Bash"]);
+  assert.deepEqual(all.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
+
+  const oai = { tools: [{ type: "function", function: { name: "mcp__axis__read" } }, { type: "function", function: { name: "mcp__axis__write" } }] };
+  assert.deepEqual(offerOnlyServedTools(oai, "axis", own), ["mcp__axis__write"]);
+
+  const history = {
+    messages: [
+      { role: "user", content: "fix it" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: {} },
+          { type: "tool_use", id: "toolu_2", name: "mcp__axis__not_a_real_tool", input: {} },
+        ],
+      },
+      { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "mcp__axis__write", arguments: "{}" } }] },
+    ],
+  };
+  assert.deepEqual(ungovernedToolUses(history, "axis", own), [
+    { id: "toolu_2", name: "mcp__axis__not_a_real_tool" },
+    { id: "call_1", name: "mcp__axis__write" },
+  ]);
+  assert.deepEqual(ungovernedToolUses(history), [], "without the list, any name under the server is the gateway's, as before");
 });

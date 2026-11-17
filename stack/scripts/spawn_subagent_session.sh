@@ -27,8 +27,9 @@
 #                            sub-session's AXIS_ENVELOPE is the one it got
 # Optional:
 #   AXIS_CATEGORY            the catalog label of the subagent's task: the child gets
-#                            that row's AXIS capabilities and egress, as far as the
-#                            parent holds them; without it, none
+#                            at most that row's envelope in the broker's catalog, and
+#                            the row's AXIS capabilities and egress, as far as the
+#                            parent holds them; without it, none of those
 #   AXIS_CAMPAIGN_ID         a claim of the durable root; the broker derives the
 #                            campaign from the lease and records a claim that differs
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)

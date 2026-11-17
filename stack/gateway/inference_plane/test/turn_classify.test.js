@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifyTurn } from "../turn_classify.js";
+import { classifyTurn, isTimeout } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -84,6 +84,20 @@ test("classifyTurn fails closed to ReadOnly with no replay/live source", async (
   assert.equal(r.source, "fail_closed");
 });
 
+test("isTimeout: a classifier that ran out of time, not one that broke or had nothing to read", () => {
+  assert.equal(isTimeout(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })), true);
+  assert.equal(isTimeout(Object.assign(new Error("aborted"), { name: "AbortError" })), true);
+  assert.equal(isTimeout(new Error("laya: timeout after 50 ms")), true);
+  assert.equal(isTimeout(new Error("llm selector HTTP 500")), false);
+  assert.equal(isTimeout(new Error("turn classify needs AXIS_JEV_REPLAY or JEV_LIVE=1")), false);
+  assert.equal(isTimeout(null), false);
+});
+
+test("a classifier that breaks is not a timeout: the empty and failed cases stay timed_out false", async () => {
+  assert.equal((await classifyTurn("anything", {})).timed_out, false);
+  assert.equal((await classifyTurn("   ", { LEMON_CLASSIFY_MODE: "keyword" })).timed_out, false);
+});
+
 test("keyword classifier maps prompts to envelopes deterministically", async () => {
   const env = { LEMON_CLASSIFY_MODE: "keyword" };
   const inv = await classifyTurn("investigate the bug: read and inspect the logs", env);
@@ -96,6 +110,21 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   const fix = await classifyTurn("apply the fix and patch the file", env);
   assert.equal(fix.envelope, "WriteCapable");
   assert.equal(fix.approval, "require_approval");
+});
+
+test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "turn-cls-cat-"));
+  try {
+    const env = { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: join(dir, "missing.catalog.json") };
+    assert.equal((await classifyTurn("investigate the logs", env)).source, "fail_closed");
+    const catalog = loadCatalogFile(defaultCatalogPath());
+    const r = await classifyTurn("investigate the logs", env, { catalog });
+    assert.equal(r.source, "keyword");
+    assert.equal(r.category, "Investigation");
+    assert.equal((await classifyTurn("investigate the logs", env, { catalog: null })).source, "fail_closed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the selector classifies the visible prompt; the consult sees the whole of it", async () => {

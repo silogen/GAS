@@ -8,7 +8,8 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+# CRED_PORT, PERSON, HARNESS, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS
+# and EXTRA_ENV, and its uid_of and gid_of.
 
 # The line gateway_env writes before the --env settings. A re-run keeps every
 # setting below it, and every line whose key the installer never writes.
@@ -31,17 +32,30 @@ broker_owned(){
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
 # --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read.
+# --authority-manifest and --authority-anchors choose what the catalog and
+# policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     *) return 1 ;;
   esac
 }
 
+# The signed authority manifest (shared/authority_manifest.js), the same for the
+# broker and the gateway: both trust the catalog and the policies only as it
+# names them.
+authority_env(){
+  [ -z "${AUTHORITY_MANIFEST:-}" ] && return 0
+  echo "GAS_AUTHORITY_MANIFEST=$AUTHORITY_MANIFEST"
+  echo "GAS_AUTHORITY_ANCHORS=$AUTHORITY_ANCHORS"
+}
+
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
+# $1: the catalog the gateway pins (empty for none): the broker mints the
+# catalog's children from the same one.
 broker_env(){
-  local kv
+  local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "GAS_PROFILE=production"
@@ -49,13 +63,17 @@ broker_env(){
   echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
   echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
   echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_APPROVER_SOCKET=/run/gas-broker/approver.sock"
   echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
   echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
   echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "BROKER_APPROVER_GID=$(gid_of gas-broker-approver)"
   echo "GATEWAY_UID=$(uid_of gas)"
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
+  [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  authority_env
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
@@ -76,6 +94,7 @@ gateway_env(){
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
+  authority_env
   echo "AXIS_USER=$DESK_USER"
   echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
   echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
@@ -118,6 +137,7 @@ installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
     EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host
+    AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }

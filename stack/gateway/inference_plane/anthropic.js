@@ -11,6 +11,8 @@
 
 import { createHash } from "node:crypto";
 
+import { HARNESS_PROFILES } from "../../shared/harness_profile.js";
+
 /** Flatten Anthropic content (string | array of blocks) to plain text. */
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -27,12 +29,30 @@ function contentToText(content) {
   return "";
 }
 
+// Claude Code sends each of its reminders as a text block of its own beside
+// the user's words. A block that is nothing but <system-reminder> elements is
+// the harness's; a tag inside the user's own text is the user's, and is read.
+const REMINDER_BLOCK = /^\s*(?:<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>\s*)+$/;
+
+/** A user message's own words: its text without the blocks that are only reminders. */
+function ownWords(content) {
+  if (!Array.isArray(content)) return contentToText(content).trim();
+  return content
+    .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : ""))
+    .filter((t) => t && !REMINDER_BLOCK.test(t))
+    .join("\n")
+    .trim();
+}
+
+const carriesToolResult = (content) => Array.isArray(content) && content.some((b) => b?.type === "tool_result");
+
 /** Pull model/stream/message-count/prompt text out of a Messages request body.
  *  `promptText` is the whole flattened prompt (for telemetry char counts).
- *  `lastUserText` is just the final user turn's text — the task the agent is
- *  actually asking about — which is what the semantic router should classify.
- *  Classifying the full prompt would embed the agent's huge (~35KB) system
- *  harness on every call, which is slow (CPU embedding) and drowns the signal. */
+ *  `lastUserText` is just the final user turn's own words — the task the agent
+ *  is actually asking about, without the harness's reminders — which is what
+ *  the semantic router and the turn classifier should read. Classifying the
+ *  full prompt would embed the agent's huge (~35KB) system harness on every
+ *  call, which is slow (CPU embedding) and drowns the signal. */
 export function extractRequest(body) {
   const out = {
     model: typeof body?.model === "string" ? body.model : "unknown",
@@ -46,10 +66,15 @@ export function extractRequest(body) {
   if (Array.isArray(body?.messages)) {
     for (const m of body.messages) parts.push(contentToText(m?.content));
     for (let i = body.messages.length - 1; i >= 0; i--) {
-      if (body.messages[i]?.role === "user") {
-        const t = contentToText(body.messages[i].content);
-        if (t) { out.lastUserText = t; break; }
-      }
+      const m = body.messages[i];
+      if (m?.role !== "user") continue;
+      const own = ownWords(m.content);
+      if (own) { out.lastUserText = own; break; }
+      // Text that is all reminders: beside a tool result, the task is in an
+      // earlier message; as a prompt, GAS cannot tell it from the harness's,
+      // so it is read as the model reads it, never an earlier prompt instead.
+      const all = contentToText(m.content).trim();
+      if (all && !carriesToolResult(m.content)) { out.lastUserText = all; break; }
     }
   }
   out.promptText = parts.filter(Boolean).join("\n");
@@ -85,20 +110,29 @@ export function isNewUserTurn(body) {
   return true;
 }
 
+/** Does this request offer the model any tool? Claude Code offers its tools on
+ *  every request of the conversation; its background requests on the small
+ *  model (a title, a topic check) offer none, so they can call none. */
+export function offersTools(body) {
+  return Array.isArray(body?.tools) && body.tools.length > 0;
+}
+
 /** The start of Claude Code's instruction when it asks the model to summarize
  *  the conversation for a compaction (2.1.121): a text block of the last user
  *  message, beside the pending tool results when Claude Code compacts on its
  *  own, alone after /compact. */
-export const COMPACTION_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any";
+export const COMPACTION_INSTRUCTION = HARNESS_PROFILES["claude-code"].compactionMarker;
 
 /** Is this request the harness asking for a compaction summary? Reads only
- *  the text blocks the harness wrote, never a tool result. */
-export function isCompactionRequest(body) {
+ *  the text blocks the harness wrote, never a tool result. `marker` is the
+ *  harness profile's; a harness with none never asks for one this way. */
+export function isCompactionRequest(body, marker = COMPACTION_INSTRUCTION) {
+  if (!marker) return false;
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
   const last = msgs[msgs.length - 1];
   if (!last || last.role !== "user") return false;
   const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : Array.isArray(last.content) ? last.content : [];
-  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(COMPACTION_INSTRUCTION));
+  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(marker));
 }
 
 /** What a request's history looks like, to tell when the harness replaced it:
@@ -114,6 +148,22 @@ export function historyOf(body) {
     head: msgs.length ? createHash("sha256").update(JSON.stringify(msgs[0])).digest("hex") : null,
     lastUser,
   };
+}
+
+/** A digest of the conversation a request carries: its system prompt and its
+ *  whole message list (Messages: `system` and `messages`; Chat: `messages`;
+ *  Responses: `instructions` and `input`, with the history the provider keeps,
+ *  `previous_response_id` and `conversation`), not how it asks (model, stream,
+ *  max_tokens, metadata, prompt_cache_key). null with no messages or input. */
+export function conversationDigest(body) {
+  const msgs = body?.messages;
+  const input = body?.input;
+  const hasMessages = Array.isArray(msgs) && msgs.length > 0;
+  const hasInput = (typeof input === "string" || Array.isArray(input)) && input.length > 0;
+  if (!hasMessages && !hasInput) return null;
+  const conversation = [body.system ?? null, hasMessages ? msgs : null];
+  if (hasInput) conversation.push(body.instructions ?? null, input, body.previous_response_id ?? null, body.conversation ?? null);
+  return createHash("sha256").update(JSON.stringify(conversation)).digest("hex");
 }
 
 /** The text blocks of a request's first message: after a compaction, the summary. */
@@ -132,6 +182,8 @@ export function firstMessageText(body) {
  *  proxy forwards either verbatim, so telemetry parsing must read both.
  *  `toolUseIds` are the ids of the tool calls the response asks for. */
 export function extractResponseJson(body) {
+  // OpenAI Responses shape: `output` items, `usage.input_tokens`.
+  if (body?.object === "response" && Array.isArray(body.output)) return responsesOutput(body);
   // OpenAI chat/completions shape.
   if (Array.isArray(body?.choices)) {
     const choice = body.choices[0] || {};
@@ -198,6 +250,20 @@ export function parseAnthropicSSE(raw) {
       }
       continue;
     }
+    // OpenAI Responses stream events: text deltas, each finished call, and the
+    // whole response with its usage at the end.
+    if (typeof evt.type === "string" && evt.type.startsWith("response.")) {
+      if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") texts.push(evt.delta);
+      if (evt.type === "response.output_item.done" && String(evt.item?.type ?? "").endsWith("_call")) addId(evt.item.call_id ?? evt.item.id);
+      if ((evt.type === "response.completed" || evt.type === "response.incomplete") && evt.response) {
+        const done = responsesOutput(evt.response);
+        out.promptTokens = done.promptTokens ?? out.promptTokens;
+        out.completionTokens = done.completionTokens ?? out.completionTokens;
+        out.stopReason = done.stopReason;
+        for (const id of done.toolUseIds) addId(id);
+      }
+      continue;
+    }
     // Anthropic stream events.
     switch (evt.type) {
       case "message_start": {
@@ -234,6 +300,24 @@ export function parseAnthropicSSE(raw) {
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/** A Responses API response object: its output text, usage, status, and the
+ *  ids of the calls it asks for. */
+function responsesOutput(r) {
+  const output = Array.isArray(r?.output) ? r.output : [];
+  const text = output
+    .filter((i) => i?.type === "message")
+    .flatMap((i) => (Array.isArray(i.content) ? i.content : []))
+    .map((p) => (typeof p?.text === "string" ? p.text : ""))
+    .join("");
+  return {
+    completionText: text,
+    promptTokens: numOrNull(r?.usage?.input_tokens),
+    completionTokens: numOrNull(r?.usage?.output_tokens),
+    stopReason: typeof r?.status === "string" ? r.status : null,
+    toolUseIds: idsOf(output.filter((i) => String(i?.type ?? "").endsWith("_call")).map((i) => ({ id: i.call_id ?? i.id }))),
+  };
 }
 
 function idsOf(calls) {

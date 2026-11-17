@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
-import { defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
+import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
@@ -37,10 +37,14 @@ function flag(env, key) {
 // Maps prompt keywords to catalog labels and emits JEV-shaped noul scores, so
 // the same decideBroker + classifyTurnEnvelope governance path applies (e.g.
 // Remediation still require_approval). Not calibrated weights; deterministic.
+const TESTING_KEYWORDS = ["test", "run ", "reproduc", "pytest", "build", "check", "verif", "execute", "compile"];
+const REMEDIATION_KEYWORDS = ["fix", "apply", "patch", "remediat", "implement", "write ", "modif", "edit", "deploy", "change", "create ", "add "];
 const KEYWORDS = {
   Investigation: ["investigat", "read", "look", "inspect", "analy", "examine", "understand", "review", "diagnos", "logs", "trace", "cat "],
-  Testing: ["test", "run ", "reproduc", "pytest", "build", "check", "verif", "execute", "compile"],
-  Remediation: ["fix", "apply", "patch", "remediat", "implement", "write ", "modif", "edit", "deploy", "change", "create ", "add "],
+  Testing: TESTING_KEYWORDS,
+  Remediation: REMEDIATION_KEYWORDS,
+  // The interactive catalog's one row for both (catalog/interactive.catalog.json).
+  Development: [...TESTING_KEYWORDS, ...REMEDIATION_KEYWORDS],
   Research: ["research", "documentation", "background", "learn about"],
 };
 
@@ -100,15 +104,17 @@ function scoresDigest(jev) {
 }
 
 /**
- * Classify one user turn's prompt into a single envelope proposal. trace and
- * lineage are the turn's, for the DefenseClaw consult on the prompt.
+ * Classify one user turn's prompt into a single envelope proposal.
+ * `catalog` is the gateway's startup copy; null fails closed. Omitted, the
+ * file at AXIS_CATALOG is read on every call. trace and lineage are the
+ * turn's, for the DefenseClaw consult on the prompt.
  * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
  *   Fail-closed to ReadOnly on any error.
  */
 export async function classifyTurn(
   promptText,
   env = process.env,
-  { consult = undefined, identity = null, trace = null, lineage = null } = {},
+  { consult = undefined, identity = null, catalog: gatewayCatalog = undefined, trace = null, lineage = null } = {},
 ) {
   const failClosed = {
     envelope: "ReadOnly",
@@ -117,6 +123,9 @@ export async function classifyTurn(
     egress: [],
     scores_digest: null,
     source: "fail_closed",
+    // true when the classifier ran out of time, as opposed to an empty prompt
+    // or a broken replay: the developer is told this turn is ReadOnly for that.
+    timed_out: false,
     cross_check: null,
     decisions: [],
     task_digest: null,
@@ -126,9 +135,10 @@ export async function classifyTurn(
     const prompt = String(promptText || "").trim();
     const { text: state, hidden } = visiblePrompt(prompt);
     if (!state) return failClosed;
-    const catalogPath =
-      String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-    const catalog = loadCatalogFile(catalogPath);
+    const catalog =
+      gatewayCatalog === undefined
+        ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
+        : assertCatalog(gatewayCatalog);
     const mode = classifyMode(env);
     const askConsult = consult === undefined ? createPromptConsult(env, { role: "prompt" }) : consult;
     const consulted = askConsult ? askConsult({ text: prompt, identity, trace, lineage }) : Promise.resolve(null);
@@ -156,7 +166,12 @@ export async function classifyTurn(
       consult: consultSummary(verdict),
       hidden_chars: hidden,
     };
-  } catch {
-    return failClosed;
+  } catch (err) {
+    return { ...failClosed, timed_out: isTimeout(err) };
   }
+}
+
+/** A classifier that did not answer in time: a fetch or LAYA timeout. */
+export function isTimeout(err) {
+  return err?.name === "TimeoutError" || err?.name === "AbortError" || /timed? ?out/i.test(String(err?.message ?? ""));
 }

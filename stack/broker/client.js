@@ -116,6 +116,7 @@ function refusedAdmit(args, { authorityStoreOk = false, crossLeaseState = false 
       auditRequired: auditRequired(env),
       policyWouldDeny: args?.policyWouldDeny === true || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable: args?.guardUnavailable === true,
+      workspaceNotSeeded: Boolean(args?.workspaceNotSeeded),
       requireApproval: args?.requireApproval === true || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       crossLeaseState,
       policyDigest: args?.policyDigest ?? null,
@@ -183,13 +184,14 @@ export class BrokerRemote {
     return this.#write("terminal.detach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, plan_digest = null, subagent = false, ttl_sec = null, env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, approval_id = null, parent_lease_id = null, egress = [], catalog = null, category = null, plan_digest = null, subagent = false, ttl_sec = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
         envelope: envelope ?? null,
         approval,
         approver,
+        approval_id,
         parent_lease_id,
         egress,
         catalog,
@@ -223,6 +225,14 @@ export class BrokerRemote {
   retireLeaseCone(lease_id) {
     const r = this.#write("retireLeaseCone", { lease_id });
     return Array.isArray(r?.result) ? r.result : [];
+  }
+
+  retireTurnCone(lease_id, keep = []) {
+    const r = this.#write("retireTurnCone", { lease_id, keep });
+    return {
+      revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
+      kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
+    };
   }
 
   commitPolicyProbe({ session, targets = [] } = {}) {
@@ -428,4 +438,20 @@ export function brokerCheckerFromEnv(env = process.env, { production = false } =
   if (uid !== null && !Number.isInteger(uid)) throw new Error(`GAS_BROKER_UID ${rawUid} is not a uid`);
   if (production && uid === null) throw new Error("GAS_BROKER_UID unset");
   return brokerChecker({ socketPath, uid });
+}
+
+/** APPROVER_BROKER_SOCKET (+ GAS_BROKER_UID) for the approver: it records each
+ *  turn it approves there. Production requires both. Unset outside production: null. */
+export function brokerApprovalRecorderFromEnv(env = process.env, { production = false } = {}) {
+  const socketPath = String(env.APPROVER_BROKER_SOCKET || "").trim();
+  const rawUid = String(env.GAS_BROKER_UID || "").trim();
+  const uid = rawUid === "" ? null : Number(rawUid);
+  if (!socketPath) {
+    if (production) throw new Error("APPROVER_BROKER_SOCKET unset");
+    return null;
+  }
+  if (uid !== null && !Number.isInteger(uid)) throw new Error(`GAS_BROKER_UID ${rawUid} is not a uid`);
+  if (production && uid === null) throw new Error("GAS_BROKER_UID unset");
+  const ask = brokerChecker({ socketPath, uid });
+  return (record) => ask({ op: "approval.record", ...record });
 }
