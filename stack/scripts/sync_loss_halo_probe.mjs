@@ -201,9 +201,12 @@ async function main() {
     const sandbox1 = t1.event?.sandbox?.id;
     check(t1.ran === true && /wrote/.test(out(t1)), "turn 1 writes a file in the session sandbox", why(t1));
     check(markedInSandbox(env.AXIS_STATE_ROOT, lease1), "turn 1's lease is marked in-sandbox while its files are only there", lease1);
-    // The helper's reaper runs every 30 s.
-    const gone = await waitFor(async () => !(await listed()).includes(sandbox1), 90_000, 1_000);
-    check(gone, "the helper reaped the idle sandbox", sandbox1);
+    // The helper's reaper runs every 30 s, and drops the sandbox from its list
+    // before the export is written: wait for the export's log line too.
+    const exportLogged = () =>
+      log.split("\n").some((l) => l.includes(sandbox1) && l.includes("workspace exported before reaping"));
+    const gone = await waitFor(async () => exportLogged() && !(await listed()).includes(sandbox1), 90_000, 1_000);
+    check(gone, "the helper exported and reaped the idle sandbox", sandbox1);
     const exportDir = join(exportRoot, session);
     const exported = existsSync(exportDir)
       ? readdirSync(exportDir).map((d) => join(exportDir, d, lease1)).find((p) => existsSync(join(p, "lost.txt")))
@@ -244,6 +247,9 @@ async function main() {
       JSON.stringify(seed3),
     );
     check(t3.ran === true && out(t3).trim() === "only-in-the-vm", "turn 3 sees the file", why(t3));
+  } catch (e) {
+    fails += 1;
+    console.log(`  FAIL  ${e.stack || e}`);
   } finally {
     await gw?.close().catch(() => {});
     await stop(helper);
