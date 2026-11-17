@@ -16,7 +16,13 @@
 // Two probes for launch-mode checks: `canary` records whether a string (say,
 // one planted in a repo's CLAUDE.md) reached the model in a request, and
 // `attemptBash` makes the first agent turn call the built-in Bash tool, which a
-// correctly gated harness must refuse.
+// correctly gated harness must refuse. `locate` records, per label, whether its
+// text was in the system prompt, in the messages, or anywhere in a request.
+// `steps` script any tool call, offered or not (an assume-compromise model):
+// { name, input } in order, with `commands` as mcp__axis__run steps. Each
+// request is recorded with how it was answered (`stop`) and the tool results
+// it carries back (`results`: which scripted call, ok or not, and its text),
+// so a harness whose own output stays where it runs can still be judged.
 //
 // For compaction: `inputTokens` is the input size each answer reports, so a
 // large one tells Claude Code its context is nearly full. `inputTokensFrom`
@@ -27,9 +33,13 @@
 //
 // Library: const api = await startFakeAnthropic({ commands: ["echo hi"] });
 // CLI:     node fake_anthropic.js --port 18555 --command 'echo hi' [--command ...]
+//          [--call NAME JSON]   (a call to tool NAME with input JSON, in order with --command)
 //          [--requests-log /tmp/requests.jsonl] [--canary TEXT] [--attempt-bash CMD]
+//          [--locate LABEL=TEXT ...]
 //          [--log-system]   (also log the system prompt text, not just its hash)
 //          [--delay-ms N]   (answer each request after N ms, like a real model)
+//          [--any]          (play the script whatever the request offers; by
+//                            default only while it offers mcp__axis__run)
 //          [--input-tokens N] [--input-tokens-from M] [--log-shape]
 
 import { createServer } from "node:http";
@@ -99,21 +109,25 @@ function messageEvents(model, block, stopReason, inputTokens) {
 
 export async function startFakeAnthropic({
   commands = [],
+  steps = null,
   host = "127.0.0.1",
   port = 0,
   requestsLog = null,
   canary = null,
+  locate = {},
   attemptBash = null,
   logSystem = false,
   delayMs = 0,
   keepAlive = false,
+  anyTools = false,
   inputTokens = INPUT_TOKENS,
   inputTokensFrom = 0,
   logShape = false,
 } = {}) {
-  const script = [...commands];
+  const script = steps ? [...steps] : commands.map((command) => ({ name: TOOL, input: { command } }));
   const requests = [];
   const toolUseIds = [];
+  const names = new Map();
   let bashPending = attemptBash !== null;
   const reportedInput = (parsed) =>
     (Array.isArray(parsed.messages) ? parsed.messages.length : 0) >= inputTokensFrom ? inputTokens : INPUT_TOKENS;
@@ -144,23 +158,43 @@ export async function startFakeAnthropic({
       const offered = (parsed.tools ?? []).map((t) => t.name);
       const canarySeen = canary === null ? undefined : body.includes(canary);
       const systemText = JSON.stringify(parsed.system ?? null);
+      const messagesText = JSON.stringify(parsed.messages ?? null);
+      const located = {};
+      for (const [label, text] of Object.entries(locate)) {
+        located[label] = { system: systemText.includes(text), messages: messagesText.includes(text), anywhere: body.includes(text) };
+      }
       const system = { sha256: createHash("sha256").update(systemText).digest("hex").slice(0, 16), chars: systemText.length };
       if (logSystem) {
         system.text = parsed.system ?? null;
         system.first_message = parsed.messages?.[0] ?? null;
       }
+      const last = parsed.messages?.[parsed.messages.length - 1];
+      const results = (Array.isArray(last?.content) ? last.content : [])
+        .filter((b) => b?.type === "tool_result")
+        .map((b) => {
+          const text =
+            typeof b.content === "string"
+              ? b.content
+              : Array.isArray(b.content)
+                ? b.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("")
+                : "";
+          return { id: b.tool_use_id ?? null, name: names.get(b.tool_use_id) ?? null, ok: !b.is_error, text: text.slice(0, 240) };
+        });
 
       let block;
       let stop;
       if (offered.includes(TOOL) && bashPending) {
         bashPending = false;
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+        names.set(id, "Bash");
         block = { type: "tool_use", id, name: "Bash", input: { command: attemptBash } };
         stop = "tool_use";
-      } else if (offered.includes(TOOL) && script.length) {
+      } else if ((anyTools || offered.includes(TOOL)) && script.length) {
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-        toolUseIds.push(id);
-        block = { type: "tool_use", id, name: TOOL, input: { command: script.shift() } };
+        const step = script.shift();
+        if (step.name === TOOL) toolUseIds.push(id);
+        names.set(id, step.name);
+        block = { type: "tool_use", id, name: step.name, input: step.input };
         stop = "tool_use";
       } else {
         block = { type: "text", text: "Done." };
@@ -174,9 +208,9 @@ export async function startFakeAnthropic({
           }
         : {};
       const t = Date.now();
-      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, system, ...shape });
+      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results, ...shape });
       if (requestsLog) {
-        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, system, ...shape })}\n`);
+        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results, ...shape })}\n`);
       }
       const model = parsed.model ?? "fake-model";
       const answer = () => {
@@ -227,23 +261,30 @@ const isMain = (() => {
 })();
 
 if (isMain) {
-  const opts = { commands: [], port: 18555, requestsLog: null, canary: null, attemptBash: null, logSystem: false, delayMs: 0 };
+  const opts = { steps: [], port: 18555, requestsLog: null, canary: null, locate: {}, attemptBash: null, logSystem: false, delayMs: 0, anyTools: false };
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--port") opts.port = Number(argv[++i]);
-    else if (argv[i] === "--command") opts.commands.push(argv[++i]);
-    else if (argv[i] === "--requests-log") opts.requestsLog = argv[++i];
+    else if (argv[i] === "--command") opts.steps.push({ name: TOOL, input: { command: argv[++i] } });
+    else if (argv[i] === "--call") {
+      const name = argv[++i];
+      opts.steps.push({ name, input: JSON.parse(argv[++i]) });
+    } else if (argv[i] === "--locate") {
+      const [label, ...text] = argv[++i].split("=");
+      opts.locate[label] = text.join("=");
+    } else if (argv[i] === "--requests-log") opts.requestsLog = argv[++i];
     else if (argv[i] === "--canary") opts.canary = argv[++i];
     else if (argv[i] === "--attempt-bash") opts.attemptBash = argv[++i];
     else if (argv[i] === "--log-system") opts.logSystem = true;
     else if (argv[i] === "--delay-ms") opts.delayMs = Number(argv[++i]);
+    else if (argv[i] === "--any") opts.anyTools = true;
     else if (argv[i] === "--input-tokens") opts.inputTokens = Number(argv[++i]);
     else if (argv[i] === "--input-tokens-from") opts.inputTokensFrom = Number(argv[++i]);
     else if (argv[i] === "--log-shape") opts.logShape = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   const api = await startFakeAnthropic({ ...opts, keepAlive: true });
-  console.error(`[fake-anthropic] listening on ${api.url} with ${opts.commands.length} scripted command(s)`);
+  console.error(`[fake-anthropic] listening on ${api.url} with ${opts.steps.length} scripted step(s)`);
   const stop = () => api.close().then(() => process.exit(0));
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

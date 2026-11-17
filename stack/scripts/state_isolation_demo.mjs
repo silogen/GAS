@@ -221,7 +221,7 @@ export async function runStateIsolationDemo({ workdir, env = process.env } = {})
     throw new Error("evidence[] must be an array");
   }
   {
-    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness"]);
+    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness", "memory"]);
     for (const item of siblingShare.event.admission.evidence) {
       if (!liveKinds.has(item.kind)) {
         throw new Error(`unexpected evidence kind ${item.kind}`);

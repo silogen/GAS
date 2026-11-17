@@ -26,6 +26,7 @@ import {
   sourceClass,
   stripProviderFields,
   stripUngovernedTools,
+  systemTexts,
   taintReasons,
   toolResults,
   ungovernedToolUses,
@@ -33,6 +34,26 @@ import {
   withholdResults,
   withholds,
 } from "./ingress.js";
+
+test("systemTexts: the Anthropic system string or text blocks, and OpenAI system and developer messages", () => {
+  assert.deepEqual(systemTexts({ system: "one" }), ["one"]);
+  assert.deepEqual(
+    systemTexts({ system: [{ type: "text", text: "a" }, { type: "text", text: "b", cache_control: { type: "ephemeral" } }, { type: "text" }] }),
+    ["a", "b"],
+  );
+  assert.deepEqual(
+    systemTexts({
+      messages: [
+        { role: "system", content: "s" },
+        { role: "developer", content: [{ type: "text", text: "d" }] },
+        { role: "user", content: "u" },
+      ],
+    }),
+    ["s", "d"],
+  );
+  assert.deepEqual(systemTexts({}), []);
+  assert.deepEqual(systemTexts(null), []);
+});
 
 const anthropic = () => ({
   messages: [
@@ -279,6 +300,9 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__run",
       "mcp__axis__delegate",
       "mcp__axis__session_info",
+      "mcp__axis__submit_plan",
+      "mcp__axis__ask_user",
+      "mcp__axis__permission",
       "mcp__axis__read",
       "mcp__axis__write",
       "mcp__axis__edit",
@@ -286,6 +310,7 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__grep",
       "TodoWrite",
       "AskUserQuestion",
+      "EnterPlanMode",
       "ExitPlanMode",
     ],
   );
@@ -331,6 +356,7 @@ test("servedTool: the gateway's own tools under its server name, and the harness
   assert.equal(servedTool("mcp__axis__run"), true);
   assert.equal(servedTool("mcp__axis__qa__ask"), true);
   assert.equal(servedTool("ExitPlanMode"), true);
+  assert.equal(servedTool("EnterPlanMode"), true);
   assert.equal(servedTool("Bash"), false);
   assert.equal(servedTool("mcp__axis_evil__run"), false);
   assert.equal(servedTool("mcp__gas__run", "gas"), true);

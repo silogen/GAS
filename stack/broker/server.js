@@ -315,6 +315,7 @@ export async function startBroker({
         egress: grant.egress,
         catalog,
         category,
+        plan_digest: str(args.plan_digest),
         subagent,
         ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
         env: callEnv(env, args.env),
