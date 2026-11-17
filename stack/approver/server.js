@@ -62,6 +62,20 @@
 // clearReportS). A plan is the model's proposal: approving it is what gives
 // the turn the envelope it asks for. A question is answered, not approved.
 // This log keeps the digests of plans, questions and answers, never their text.
+//
+//   requester socket (optional, kernel-named callers only) the developer whose
+//                   session asked sees that session's plans and questions,
+//                   answers its questions, denies its plans, and approves a
+//                   plan selfApprovable() allows under the admin's limit
+//                   (APPROVER_SELF_APPROVE, off by default). Whose session it
+//                   is comes from the request's kernel-named requester; the
+//                   gateway's own account and root are never a requester here.
+// Requester protocol: list, show, approve (a plan, with plan_digest; never
+// clear_taint), deny, answer, as on the admin socket, and
+//   -> {op:"watch"}  <- {type:"list", pending}, then as they happen
+//                    <- {type:"pending", approval} (listed form)
+//                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
+//      for the caller's own plans and questions, until the connection closes.
 
 import net from "node:net";
 import { createHash } from "node:crypto";
@@ -76,6 +90,36 @@ const KINDS = new Set(["turn", "command", "web_fetch", "plan", "question"]);
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const PLAN_MAX_CHARS = 16384;
 const LISTED_PLAN_CHARS = 1200;
+
+/** APPROVER_SELF_APPROVE: the most a developer may approve for their own session. */
+export const SELF_APPROVE = Object.freeze(["off", "ExecuteLocal", "WriteCapable"]);
+const RANK = Object.freeze({ ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 });
+
+export const SELF_REFUSALS = Object.freeze({
+  not_a_plan: "only a plan is yours to approve; everything else needs an approver",
+  self_approve_off: "this host does not let a developer approve their own plans (APPROVER_SELF_APPROVE=off)",
+  beyond_limit: "the plan needs more than a developer may approve here (APPROVER_SELF_APPROVE)",
+  beyond_request: "the plan needs more than your request was classified as",
+  held: "your request was held for an approver, so its plan is theirs to decide",
+  tainted: "the session has seen untrusted content, so its plan needs an approver",
+});
+
+/**
+ * Why the developer whose session asked may not approve this plan, or null.
+ * Anything wider than the admin's limit, than the request itself, or than a
+ * clean, unheld turn stays an approver's.
+ */
+export function selfApprovable(approval, limit) {
+  if (approval?.kind !== "plan") return "not_a_plan";
+  if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
+  const needs = Object.hasOwn(RANK, approval.needs) ? RANK[approval.needs] : Infinity;
+  if (needs > RANK[limit]) return "beyond_limit";
+  const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
+  if (needs > asked) return "beyond_request";
+  if (approval.held !== false) return "held";
+  if (approval.taint && !approval.taint.cleared) return "tainted";
+  return null;
+}
 
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
@@ -94,6 +138,7 @@ function taintOf(t) {
   return {
     taint_id: str(t.taint_id, 64),
     since_turn: Number.isInteger(t.since_turn) ? t.since_turn : null,
+    cleared: Boolean(t.cleared),
     reasons: strs(t.reasons, 32),
     tools: strs(t.tools, 128),
     rule_ids: strs(t.rule_ids),
@@ -149,19 +194,27 @@ function listen(server, path, gid = null) {
  *   adminGid?: number|null, timeoutS?: number, logPath?: string|null,
  *   readPeer?: ((socket: unknown) => { uid: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
+ *   requesterSocket?: string|null, requesterGid?: number|null,
+ *   selfApprove?: string, gatewayUid?: number|null,
  *   recordApproval?: ((record: object) => Promise<{ ok: boolean, error?: string }>)|null,
  *   now?: () => number, log?: Function }} opts
  *   The gids set each socket's group (mode 0660): the gateway's group on the
- *   gateway socket, the approvers' group on the admin socket. readPeer reads
- *   an admin connection's peer from the kernel (shared/peercred.js);
- *   lookupAccount names its uid. recordApproval records a turn's or a plan's
- *   approval with the broker before the gateway hears of it.
+ *   gateway socket, the approvers' group on the admin socket, the session
+ *   door's on the requester socket. readPeer reads a connection's peer from
+ *   the kernel (shared/peercred.js); lookupAccount names its uid. The
+ *   requester socket needs readPeer: there, who asks is all that decides.
+ *   recordApproval records a turn's or a plan's approval with the broker
+ *   before the gateway hears of it, whoever approved it.
  */
 export async function startApprover({
   gatewaySocket,
   adminSocket,
   gatewayGid = null,
   adminGid = null,
+  requesterSocket = null,
+  requesterGid = null,
+  selfApprove = "off",
+  gatewayUid = null,
   timeoutS = 600,
   clearReportS = 5,
   logPath = null,
@@ -171,9 +224,26 @@ export async function startApprover({
   now = () => Date.now(),
   log = () => {},
 }) {
+  if (!SELF_APPROVE.includes(selfApprove)) throw new Error(`APPROVER_SELF_APPROVE is ${SELF_APPROVE.join(", ")}, not ${selfApprove}`);
+  if (requesterSocket && !readPeer) throw new Error("the requester socket needs the kernel to name who asks (readPeer)");
   const pending = new Map();
   const awaitingClear = new Map();
   const gatewayConns = new Set();
+  // Requester connections that asked to watch, each with whom the kernel named.
+  const watchers = new Set();
+  function tell(approval, msg) {
+    for (const w of watchers) if (yours(approval, w.who)) send(w.socket, typeof msg === "function" ? msg() : msg);
+  }
+  function settled(approval, decision, who = null) {
+    tell(approval, {
+      type: "settled",
+      approval_id: approval.approval_id,
+      kind: approval.kind,
+      decision,
+      approver: who?.name ?? null,
+      approver_role: who ? (who.role ?? "approver") : null,
+    });
+  }
 
   function record(entry) {
     if (!logPath) return;
@@ -200,6 +270,7 @@ export async function startApprover({
   // An approve the kernel names: the request must say whose session asked,
   // and it must not be the approver's.
   function refusedApproval(p, who) {
+    if (who?.role === "requester") return selfApprovable(p.approval, selfApprove);
     if (who?.source !== "kernel") return null;
     const by = p.approval.requester?.uid;
     if (!Number.isInteger(by)) return "requester_unknown";
@@ -209,6 +280,7 @@ export async function startApprover({
   const REFUSED = {
     requester_unknown: "this request does not say whose session asked, so it cannot be approved (requester_unknown)",
     self_approval: "nobody approves their own request: the session that asked is yours (self_approval)",
+    ...Object.fromEntries(Object.entries(SELF_REFUSALS).map(([k, v]) => [k, `${v} (${k})`])),
   };
 
   function refusal(p, id, decision, who, clearTaint, answer = null) {
@@ -254,6 +326,7 @@ export async function startApprover({
       approver: who?.name ?? null,
       approver_uid: who?.uid ?? null,
       approver_source: who?.source ?? null,
+      approver_role: who ? (who.role ?? "approver") : null,
       reason,
       decided_at: now() / 1000,
       ...(clearTaint ? { clear_taint: { reason: clearTaint.reason.trim() } } : {}),
@@ -270,7 +343,9 @@ export async function startApprover({
       ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
     });
     const ok = { type: "ok", approver: msg.approver };
-    if (!send(p.socket, msg)) {
+    const sent = send(p.socket, msg);
+    settled(p.approval, decision, who);
+    if (!sent) {
       return clearTaint ? { ...ok, clear_taint: { cleared: false, why: "the gateway's connection is gone" } } : ok;
     }
     if (!clearTaint || !reply) return ok;
@@ -396,6 +471,8 @@ export async function startApprover({
             plan: str(a.plan, PLAN_MAX_CHARS),
             plan_digest: str(a.plan_digest, 80),
             needs: str(a.needs, 32),
+            classified: str(a.classified, 32),
+            held: typeof a.held === "boolean" ? a.held : null,
             held_lease_id: str(a.held_lease_id, 64),
           }
         : {}),
@@ -427,6 +504,7 @@ export async function startApprover({
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
+    tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
   }
 
   function onAdminRequest(socket, msg, peer) {
@@ -487,6 +565,65 @@ export async function startApprover({
     }
   }
 
+  // The developer on the requester socket, as the kernel names them: never
+  // root, never the gateway's own account.
+  function requesterOfPeer(peer) {
+    if (!peer || !Number.isInteger(peer.uid) || peer.uid < 0) {
+      return { error: "the kernel did not say who is asking (requester_unidentified)" };
+    }
+    if (peer.uid === 0 || peer.uid === gatewayUid) {
+      return { error: "root and the gateway's account have no session to decide for (not_a_requester)" };
+    }
+    return { name: lookupAccount(peer.uid)?.name ?? `uid ${peer.uid}`, uid: peer.uid, source: "kernel", role: "requester" };
+  }
+
+  // A plan or a question from a session the kernel named as this caller's.
+  const yours = (approval, who) =>
+    (approval.kind === "plan" || approval.kind === "question") &&
+    approval.requester?.source === "kernel" &&
+    approval.requester.uid === who.uid;
+
+  const withVerdict = (shown, approval) =>
+    approval.kind === "plan" ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
+
+  function onRequesterRequest(socket, msg, peer) {
+    const who = requesterOfPeer(peer);
+    if (who.error) return send(socket, { type: "error", error: who.error });
+    const id = str(msg?.approval_id, 128);
+    const p = id ? pending.get(id) : null;
+    const own = p && yours(p.approval, who) ? p : null;
+    const unknown = { type: "error", error: "unknown approval_id, or not your session's" };
+    const mine = () => [...pending.values()].filter((q) => yours(q.approval, who)).map((q) => withVerdict(view(q.approval), q.approval));
+    switch (msg?.op) {
+      case "list":
+        return send(socket, { type: "list", pending: mine() });
+      case "watch": {
+        if ([...watchers].some((w) => w.socket === socket)) return;
+        const w = { socket, who };
+        watchers.add(w);
+        socket.once("close", () => watchers.delete(w));
+        return send(socket, { type: "list", pending: mine() });
+      }
+      case "show":
+        return send(socket, own ? { type: "approval", approval: withVerdict(view(own.approval, { whole: true }), own.approval) } : unknown);
+      case "approve":
+        if (!own) return send(socket, unknown);
+        if (msg.clear_taint) return send(socket, { type: "error", error: "clearing a taint is an approver's decision, not the requester's" });
+        if (own.approval.kind === "plan" && str(msg.plan_digest, 80) !== own.approval.plan_digest) {
+          return send(socket, { type: "error", error: `a plan is approved by the digest of its whole text, which show gives: gas-ask show ${id}` });
+        }
+        // As an approver's: the broker mints the plan only on its record.
+        approve(id, who, str(msg.reason), null, null).then((out) => send(socket, out));
+        return;
+      case "deny":
+        return send(socket, own ? decide(id, "denied", who, str(msg.reason)) : unknown);
+      case "answer":
+        return send(socket, own ? decide(id, "answered", who, null, null, null, str(msg.answer, 2000)) : unknown);
+      default:
+        send(socket, { type: "error", error: "unknown op" });
+    }
+  }
+
   const gatewayServer = net.createServer((socket) => {
     gatewayConns.add(socket);
     socket.on("error", () => {});
@@ -497,6 +634,7 @@ export async function startApprover({
         clearTimeout(p.timer);
         pending.delete(id);
         record({ type: "abandoned", approval_id: id, session: p.approval.session });
+        settled(p.approval, "abandoned");
       }
       for (const [id, a] of awaitingClear) {
         if (a.socket === socket) applied(id, { cleared: null, why: "the gateway's connection closed before it said whether it cleared the taint" });
@@ -504,22 +642,27 @@ export async function startApprover({
     });
     readLines(socket, (msg) => onGatewayRequest(socket, msg));
   });
-  const adminServer = net.createServer((socket) => {
-    socket.on("error", () => {});
-    // The peer as of its connect(), read once: what the kernel says, not the client.
-    let peer = null;
-    try {
-      peer = readPeer ? readPeer(socket) : null;
-    } catch {
-      peer = null;
-    }
-    readLines(socket, (msg) => onAdminRequest(socket, msg, peer));
-  });
+  // The peer as of its connect(), read once: what the kernel says, not the client.
+  const peered = (onRequest) =>
+    net.createServer((socket) => {
+      socket.on("error", () => {});
+      let peer = null;
+      try {
+        peer = readPeer ? readPeer(socket) : null;
+      } catch {
+        peer = null;
+      }
+      readLines(socket, (msg) => onRequest(socket, msg, peer));
+    });
+  const adminServer = peered(onAdminRequest);
+  const requesterServer = requesterSocket ? peered(onRequesterRequest) : null;
 
   await listen(gatewayServer, gatewaySocket, gatewayGid);
   await listen(adminServer, adminSocket, adminGid);
+  if (requesterServer) await listen(requesterServer, requesterSocket, requesterGid);
   log(
-    `approver listening: gateway=${gatewaySocket} admin=${adminSocket} timeout=${timeoutS}s; ` +
+    `approver listening: gateway=${gatewaySocket} admin=${adminSocket}` +
+      `${requesterServer ? ` requester=${requesterSocket} self_approve=${selfApprove}` : ""} timeout=${timeoutS}s; ` +
       `approvers named by ${readPeer ? "the kernel" : "the name they send"}; ` +
       `turn and plan approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
   );
@@ -528,10 +671,11 @@ export async function startApprover({
     pending,
     close: () =>
       Promise.all(
-        [gatewayServer, adminServer].map(
+        [gatewayServer, adminServer, requesterServer].filter(Boolean).map(
           (s) =>
             new Promise((resolve) => {
               for (const c of gatewayConns) c.destroy();
+              for (const w of watchers) w.socket.destroy();
               s.close(() => resolve());
             }),
         ),

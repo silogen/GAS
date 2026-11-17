@@ -1026,7 +1026,10 @@ export function createUnifiedGateway({
     if (cls?.category === "consult_veto") return { outcome: "vetoed", plan_digest: stored.digest };
     if (!approver) return { outcome: "unavailable", plan_digest: stored.digest };
     // The category is the one the execution lease is minted under: a broker
-    // mints a plan only on a record of the same category.
+    // mints a plan only on a record of the same category. What the request
+    // was classified as, and whether a person was already to decide it, tell
+    // the approver whether the plan's requester may approve it
+    // (approver/server.js selfApprovable).
     const approval = {
       approval_id: randomUUID(),
       kind: "plan",
@@ -1035,6 +1038,8 @@ export function createUnifiedGateway({
       plan_digest: stored.digest,
       needs: p.needs,
       category: cls?.category ?? null,
+      classified: classified ?? null,
+      held: cls?.approval === "require_approval" || (cls?.decisions ?? []).some((x) => APPROVABLE.has(x.reason)),
       via,
       held_lease_id: identity.turnLeaseId ?? null,
       requester: requester(),
@@ -1053,6 +1058,8 @@ export function createUnifiedGateway({
       decision: d.decision,
       outcome: r.outcome,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_role: d.approver_role ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: r.lease_id ?? null,
@@ -1136,6 +1143,8 @@ export function createUnifiedGateway({
       turn: approval.turn,
       decision,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_role: d.approver_role ?? null,
       reason: d.reason ?? null,
       answer_digest: answer ? textDigest(answer) : null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),

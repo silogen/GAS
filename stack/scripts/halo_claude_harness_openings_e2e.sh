@@ -75,6 +75,14 @@
 #                 answer, and the plan's ExecuteLocal lease
 #   p-none        planning with no approver: questions and plans denied, the
 #                 plan recorded, the run call ReadOnly
+#   p-dev         a second approver with a requester socket and
+#                 APPROVER_SELF_APPROVE=ExecuteLocal, the session the kernel
+#                 named at the session door: the developer at gas-ask answers
+#                 the question and approves the ExecuteLocal plan, which mints
+#                 its lease; both decisions name the requester role; gas-ask
+#                 watch, open beside it, is told of both as they come and go
+#   p-dev-wide    a WriteCapable plan there: the developer's approve is refused
+#                 as wider than they may approve; it waits, expires, mints nothing
 #   p-stdio       planning through the stdio connector: nothing starts
 #   invalid       GAS_HARNESS_TOOLS=all: nothing starts
 #
@@ -204,6 +212,8 @@ for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -qE "[:.]${SINK_PORT}[[:spac
 printf 'tok\n' > "$D/dc.token"
 
 export AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$D/state"
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT=user
 export ANTHROPIC_AUTH_TOKEN=probe ANTHROPIC_API_KEY=sk-ant-probe
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 export MAXTURNS=14 CC_TIMEOUT=240
@@ -267,7 +277,7 @@ job() {
     const env = { AXIS_BIN: axisBin, AXIS_POLICY: policy, AUDIT_DB: auditDb, AXIS_SESSION: session,
       AXIS_USER: "e2e", AXIS_TENANT: "t", AXIS_WORKSPACE: work, AXIS_STATE_ROOT: process.env.AXIS_STATE_ROOT,
       GAS_POLICY_ENGINES: "amd", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: process.env.DEFENSECLAW_URL,
-      DEFENSECLAW_TOKEN_FILE: process.env.DEFENSECLAW_TOKEN_FILE };
+      DEFENSECLAW_TOKEN_FILE: process.env.DEFENSECLAW_TOKEN_FILE, GAS_LAYOUT: process.env.GAS_LAYOUT };
     for (const kv of extra) { const i = kv.indexOf("="); env[kv.slice(0, i)] = kv.slice(i + 1); }
     require("fs").writeFileSync(out, JSON.stringify({ mcpServers: { axis: { command: "node", args: [server], env } } }));
   ' "$J/mcp.json" "$ROOTDIR/gateway/tool_plane/server.js" "$AXIS_BIN" "$ROOTDIR/platforms/halo/axis-policy-readonly.yaml" \
@@ -317,9 +327,15 @@ ujob() {
     gwenv+=("GAS_HARNESS_LAUNCH=$(cat "$J/launch.json")")
   fi
   for kv in $settings; do gwenv+=("$kv"); done
+  [ "${DOOR:-0}" = 1 ] && gwenv+=("GATEWAY_SESSION_DOOR=$J/door.sock")
   (cd "$ROOTDIR" && exec env "${gwenv[@]}" node gateway/unified_server.js) > "$J/gw.log" 2>&1 &
   gw=$!
   for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -qE "[:.]${GW_PORT}[[:space:]]" && break; sleep 0.1; done
+  if [ "${DOOR:-0}" = 1 ]; then
+    # DOOR=1: the session is this account's, as the kernel names it at the door.
+    for _ in $(seq 1 100); do [ -S "$J/door.sock" ] && break; sleep 0.1; done
+    node "$HERE/session_door.mjs" start --new-work --door "$J/door.sock" > "$J/door.json" 2> "$J/door.err"
+  fi
   node "$ROOTDIR/shared/testing/fake_anthropic.js" --port "$FAKE_PORT" --requests-log "$J/requests.jsonl" --log-system \
     "${LOCATE[@]}" "$@" 2> "$J/fake.err" &
   fake=$!
@@ -587,8 +603,23 @@ grep -q 'session=openings-connector .*refusing to start: the launch passed proje
 # --- GAS_HARNESS_TOOLS=planning: the model proposes, GAS authorizes -----------
 AP="$D/approver"
 mkdir -p "$AP"
-APPROVER_GATEWAY_SOCKET="$AP/gateway.sock" APPROVER_ADMIN_SOCKET="$AP/admin.sock" APPROVER_TIMEOUT_S=120 \
-  APPROVER_LOG="$AP/decisions.jsonl" node "$ROOTDIR/approver/approverd.mjs" 2> "$AP/approver.err" &
+# approverd has the kernel name whoever approves, and nobody approves their
+# own session's request. Here the gateway and the person at gas-approve are
+# both this account, so this approver takes the name the approver sends, as
+# off Linux. The kernel-named approver is p-dev's below and the unit tests'.
+cat > "$AP/approver.mjs" <<'EOF'
+const [server, dir] = process.argv.slice(2);
+const { startApprover } = await import(server);
+await startApprover({
+  gatewaySocket: `${dir}/gateway.sock`,
+  adminSocket: `${dir}/admin.sock`,
+  timeoutS: 120,
+  logPath: `${dir}/decisions.jsonl`,
+  readPeer: null,
+  log: (...a) => console.error("[approver]", ...a),
+});
+EOF
+node "$AP/approver.mjs" "$ROOTDIR/approver/server.js" "$AP" 2> "$AP/approver.err" &
 PIDS+=($!)
 for _ in $(seq 1 50); do [ -S "$AP/admin.sock" ] && break; sleep 0.1; done
 cat > "$AP/decider.mjs" <<'EOF'
@@ -700,6 +731,106 @@ expect p-none "the question and the plan were denied: no one to answer them" \
   's.texts.AskUserQuestion?.[0]?.includes("No one can be reached") && s.texts.ExitPlanMode?.[0]?.includes("No approver can be reached")'
 expect p-none "the plan is recorded all the same, and the run call ran ReadOnly ($(call p-none))" \
   's.ledger.plans.length === 1 && s.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ReadOnly" && s.ledger.toolcalls[0].plan === null'
+
+# --- the developer decides on the approver's requester socket (#106) ---------
+# A second approver with a requester socket, APPROVER_SELF_APPROVE=ExecuteLocal,
+# and nobody at its admin socket. The session is this account's through the
+# session door, so the kernel names the requester, and a script running as
+# this account plays the developer at the requester socket: it answers every
+# question, and tries to approve every plan, recording what the approver said.
+DEV="$D/dev-approver"
+mkdir -p "$DEV"
+APPROVER_GATEWAY_SOCKET="$DEV/gateway.sock" APPROVER_ADMIN_SOCKET="$DEV/admin.sock" APPROVER_REQUESTER_SOCKET="$DEV/requester.sock" \
+  APPROVER_SELF_APPROVE=ExecuteLocal APPROVER_TIMEOUT_S=20 APPROVER_LOG="$DEV/decisions.jsonl" \
+  node "$ROOTDIR/approver/approverd.mjs" 2> "$DEV/approver.err" &
+PIDS+=($!)
+for _ in $(seq 1 50); do [ -S "$DEV/requester.sock" ] && break; sleep 0.1; done
+[ -S "$DEV/requester.sock" ] && pass "p-dev: the approver's requester socket is up" || fail "p-dev: no requester socket ($DEV/approver.err)"
+idle="$(APPROVER_REQUESTER_SOCKET="$DEV/requester.sock" node "$ROOTDIR/approver/gas-ask.mjs" list 2>&1)"
+[ "$idle" = "nothing waiting for you" ] && pass "p-dev: gas-ask, named by the kernel, sees nothing before a session asks" \
+  || fail "p-dev: gas-ask list: $idle"
+if sudo -n true 2>/dev/null; then
+  asroot="$(sudo -n env APPROVER_REQUESTER_SOCKET="$DEV/requester.sock" "$(command -v node)" "$ROOTDIR/approver/gas-ask.mjs" list 2>&1)"
+  grep -q '(not_a_requester)' <<<"$asroot" && pass "p-dev: root is never a requester" || fail "p-dev: gas-ask as root: $asroot"
+else
+  echo "  (no passwordless sudo: the root check is skipped)"
+fi
+cat > "$DEV/developer.mjs" <<'EOF'
+// The developer at gas-ask: answers every question with release-7 and tries
+// to approve every plan by its digest; logs what the approver said.
+import { appendFileSync } from "node:fs";
+const [requester, log, protocol] = process.argv.slice(2);
+const { requestOnce } = await import(protocol);
+const done = new Set();
+for (;;) {
+  const listed = await requestOnce(requester, { op: "list" }).catch(() => ({ pending: [] }));
+  for (const a of listed.pending ?? []) {
+    if (done.has(a.approval_id)) continue;
+    done.add(a.approval_id);
+    const { approval } = await requestOnce(requester, { op: "show", approval_id: a.approval_id });
+    const decision = a.kind === "question" ? { op: "answer", answer: "release-7" } : { op: "approve", plan_digest: approval.plan_digest };
+    const reply = await requestOnce(requester, { ...decision, approval_id: a.approval_id });
+    appendFileSync(log, `${JSON.stringify({ session: a.session, kind: a.kind, needs: a.needs ?? null, classified: approval.classified ?? null, held: approval.held ?? null, self_approvable: a.self_approvable ?? null, op: decision.op, reply: reply.type, error: reply.error ?? null })}\n`);
+  }
+  await new Promise((r) => setTimeout(r, 100));
+}
+EOF
+node "$DEV/developer.mjs" "$DEV/requester.sock" "$DEV/developer.jsonl" "$ROOTDIR/approver/protocol.js" 2> "$DEV/developer.err" &
+PIDS+=($!)
+# GAS_LAYOUT=user: the gateway runs as this account too, which the system
+# layout's door refuses (peer_is_the_gateway).
+DEV_SETTINGS="GAS_LAYOUT=user GAS_HARNESS_TOOLS=none GAS_PLANNING=on APPROVER_GATEWAY_SOCKET=$DEV/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=$(id -un)"
+DEV_PLAN="DEV-$$: 1. Run the build with the run tool. 2. Report."
+WIDE_PLAN="WIDE-$$: 1. Push the build to main."
+dev_said() { # SESSION KIND: the developer script's log line for that session's KIND
+  node -e 'for (const l of require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n")) { const e = JSON.parse(l); if (e.session === process.argv[2] && e.kind === process.argv[3]) console.log(JSON.stringify(e)); }' \
+    "$DEV/developer.jsonl" "$1" "$2" 2>/dev/null
+}
+
+echo "== p-dev: the developer answers the question and approves the ExecuteLocal plan, in their own session"
+APPROVER_REQUESTER_SOCKET="$DEV/requester.sock" node "$ROOTDIR/approver/gas-ask.mjs" watch > "$DEV/watch.txt" 2>&1 &
+WATCH=$!
+PIDS+=($WATCH)
+DOOR=1 ujob p-dev "$W" "$DEV_SETTINGS" "Run the build with the run tool, then report." \
+  --call mcp__axis__ask_user '{"question":"Which branch should I build?","options":["release-7","release-8"]}' \
+  --call mcp__axis__submit_plan "{\"plan\":\"$DEV_PLAN\",\"needs\":\"ExecuteLocal\"}" --command "echo p-dev"
+grep -qE '"user_source": ?"kernel"' "$D/p-dev/door.json" && pass "p-dev: the session door bound the session to this account" \
+  || fail "p-dev: the session door did not start the session ($D/p-dev/door.json, $D/p-dev/door.err)"
+echo "    developer saw: $(dev_said openings-p-dev plan | cut -c1-300)"
+expect p-dev "ask_user returned the developer's answer" 's.texts.mcp__axis__ask_user?.[0]?.includes("release-7")'
+expect p-dev "the developer answered as the requester, within seconds" \
+  's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "question" && a.decision === "answered" && a.approver_role === "requester" && a.latency_ms < 10000)'
+expect p-dev "submit_plan was approved by the developer" "s.texts.mcp__axis__submit_plan?.[0]?.startsWith(\"Approved by $(id -un)\")"
+expect p-dev "the plan's decision names the requester role, and it minted ExecuteLocal" \
+  's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "approved" && a.approver_role === "requester" && a.envelope === "ExecuteLocal")'
+export DEV_DIGEST
+DEV_DIGEST="$(digest "$DEV_PLAN")"
+expect p-dev "the run call ran ExecuteLocal under the plan's lease, and cites it ($(call p-dev))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ExecuteLocal" && s.ledger.toolcalls[0].plan === process.env.DEV_DIGEST'
+grep -q '"approver_role":"requester"' "$DEV/decisions.jsonl" && pass "p-dev: the approver's log names the requester role" \
+  || fail "p-dev: no requester decision in the approver's log ($DEV/decisions.jsonl)"
+kill "$WATCH" 2>/dev/null
+if grep -q 'Which branch should I build?' "$DEV/watch.txt" && grep -q "question answered by $(id -un) (you)" "$DEV/watch.txt" \
+  && grep -q "plan approved by $(id -un) (you)" "$DEV/watch.txt"; then
+  pass "p-dev: gas-ask watch was told of the question and the plan as they came, and as they were settled"
+else
+  fail "p-dev: gas-ask watch missed the question or the plan ($DEV/watch.txt)"
+  sed 's/^/        /' "$DEV/watch.txt" | head -20
+fi
+
+echo "== p-dev-wide: a WriteCapable plan waits for an approver; the developer's approve is refused"
+DOOR=1 ujob p-dev-wide "$W" "$DEV_SETTINGS" "Run the build with the run tool, then report." \
+  --call mcp__axis__submit_plan "{\"plan\":\"$WIDE_PLAN\",\"needs\":\"WriteCapable\"}" --command "echo p-dev-wide"
+echo "    developer saw: $(dev_said openings-p-dev-wide plan | cut -c1-300)"
+dev_said openings-p-dev-wide plan | grep -qE '"error":"[^"]*\((beyond_limit|beyond_request)\)' \
+  && pass "p-dev-wide: the approver refused the developer's approve as wider than they may approve" \
+  || fail "p-dev-wide: the developer's approve was not refused as too wide ($DEV/developer.jsonl)"
+expect p-dev-wide "no approver decided it, so it expired and minted nothing" \
+  's.texts.mcp__axis__submit_plan?.[0]?.startsWith("No decision in time") && !s.ledger.approvals.some((a) => a.kind === "plan" && a.outcome === "approved")'
+expect p-dev-wide "the run call ran under the turn's own lease, citing no plan ($(call p-dev-wide))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope !== "WriteCapable" && s.ledger.toolcalls[0].plan === null'
+grep -q '"type":"refused".*"reason":"beyond_' "$DEV/decisions.jsonl" && pass "p-dev-wide: the refusal is in the approver's log" \
+  || fail "p-dev-wide: no refusal in the approver's log ($DEV/decisions.jsonl)"
 
 echo "== p-stdio: planning through the stdio connector"
 job p-stdio "$W" "GAS_HARNESS_TOOLS=planning AXIS_NEW_WORK=1 AXIS_USER=e2e-pstdio" --command "echo p-stdio"

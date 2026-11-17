@@ -65,6 +65,9 @@ import("'"$ROOTDIR"'/gateway/tool_plane/sqlite_events.js").then(async(m)=>{
   process.stdout.write(id.lineage.lease_id); s.close();
 });')
 echo "root=$ROOT"
+# Resume is explicit: a stdio tool plane started without the root's id refuses
+# every call (resume_unresolved) rather than pick it from the wallet.
+export AXIS_LEASE_ID="$ROOT"
 
 # point Claude at the proxy
 export ANTHROPIC_BASE_URL="http://127.0.0.1:13399"
