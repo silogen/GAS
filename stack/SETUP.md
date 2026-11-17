@@ -231,6 +231,7 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --harness host \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
@@ -239,12 +240,38 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
 
+The broker runs `GAS_PROFILE=production` on every install, including
+`--profile dev`, and mints nothing without a signed authority manifest.
+`--authority-manifest` is that file, with its `.sig` beside it, and
+`--authority-anchors` the keys that may sign it. A re-run keeps the installed
+pair when the two flags are left off. A desk that has none yet, including one
+installed before this, stops until it is given a pair. On a desk you control,
+from `stack/`:
+
+```bash
+node scripts/sign_authority_manifest.mjs --new-key "$HOME/gas-authority-test"
+AXIS_POLICY_DIR=platforms/halo node scripts/sign_authority_manifest.mjs \
+  --key "$HOME/gas-authority-test/authority-signing-key.pem" --key-id gas-authority-test \
+  --version 1 --out "$HOME/gas-authority-test/authority.manifest.json"
+```
+
+That signs the catalog, the three envelope policies, `axis-capabilities.yaml`
+and `lease-limits.yaml` as this tree has them. A later change to any of those
+needs a higher `--version` before the broker will start. When the install
+keeps a catalog already on the desk, sign with
+`AXIS_CATALOG=/etc/gas/catalog.json` as well. Production anchors come from
+the signing service. A `--new-key` pair is for a desk you control, not the
+anchors a production desk trusts.
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
-defaults instead, for a test install. A service that does not get ready fails
+defaults instead, for a test install; it still requires the pair, because the
+broker stays production. Before anything changes, the installer also checks
+the catalog it will keep and the policies in this tree against the manifest,
+and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
@@ -264,6 +291,14 @@ sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_account
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
 bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
 ```
+
+`--upgrade` keeps an authority pair already installed. A desk that has none
+yet needs `--authority-manifest` and `--authority-anchors` on that command.
+The check runs first, including on `--dry-run`: a catalog or policy in this
+checkout that the manifest does not name stops the upgrade before `/opt/gas`
+changes, and names the file. Re-sign it from `stack/` at a higher
+`--version` (with `AXIS_CATALOG=/etc/gas/catalog.json` when the desk keeps
+its catalog) and pass that pair.
 
 The plan names the commit `/opt/gas` moves from and to, where each value came
 from (a flag, the install, or the default), the settings kept, set or dropped

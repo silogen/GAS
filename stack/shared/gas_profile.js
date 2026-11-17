@@ -8,6 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
+import { authorityConfigured, authorityDigest, loadAuthority } from "./authority_manifest.js";
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
 import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
@@ -44,36 +45,45 @@ export function catalogPinPath(catalogPath) {
   return String(catalogPath || "").replace(/\.json$/i, ".digest");
 }
 
-/** If a sibling .digest exists, it must match. Production requires the pin. */
-export function verifyCatalogPin(catalogPath, { required = false } = {}) {
-  const pinPath = catalogPinPath(catalogPath);
-  let expected = "";
-  if (existsSync(pinPath)) {
-    const text = readFileSync(pinPath, "utf8");
-    const m = text.match(/sha256:[0-9a-f]{64}/i);
-    expected = m ? m[0].toLowerCase() : "";
-  }
+/** With an authority manifest configured, the catalog must have the digest it
+ *  names. Without one, a sibling .digest that exists must match, and
+ *  production requires it. */
+export function verifyCatalogPin(catalogPath, { required = false, env = process.env } = {}) {
   const actual = existsSync(catalogPath) ? digestFile(catalogPath) : "";
+  const signed = authorityDigest("catalog", env);
+  if (signed === null) return { abort: true, match: false, reason: "authority_refused", actual, expected: "" };
+  let expected = signed ?? "";
+  if (signed === undefined) {
+    const pinPath = catalogPinPath(catalogPath);
+    if (existsSync(pinPath)) {
+      const text = readFileSync(pinPath, "utf8");
+      const m = text.match(/sha256:[0-9a-f]{64}/i);
+      expected = m ? m[0].toLowerCase() : "";
+    }
+  }
   return productionAbortIfDigestMismatch({
     actualDigest: actual,
     expectedDigest: expected,
-    required: required || Boolean(expected),
+    required: required || signed !== undefined || Boolean(expected),
   });
 }
 
 /** This process's one copy of the catalog, read and pin-checked once at start:
- *  the broker mints from it, the gateway proposes from it. Production refuses
- *  a load or pin failure. Dev logs it and keeps what loaded (null when nothing
- *  did). */
-export function loadPinnedCatalog(env = process.env, { log = () => {} } = {}) {
-  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+ *  the broker mints from it, the gateway proposes from it, and the effect
+ *  services (`path`, their own setting) take their destinations from it.
+ *  Production refuses a load or pin failure. Dev logs it and keeps what loaded
+ *  (null when nothing did), unless an authority manifest is configured: a
+ *  catalog it refuses is not used. */
+export function loadPinnedCatalog(env = process.env, { log = () => {}, path = null } = {}) {
+  const catalogPath = String(path || env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   try {
     const catalog = loadCatalogFile(catalogPath);
-    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env) });
+    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env), env });
     if (pin.abort) {
       const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
       if (isProduction(env)) throw new Error(msg);
       log(msg);
+      if (authorityConfigured(env)) return null;
     }
     return catalog;
   } catch (e) {
@@ -182,8 +192,16 @@ export function productionGuard(env = process.env) {
   // A person server's token is the kernel-named user's (shared/person_auth.js).
   reasons.push(...productionPersonReasons(env));
 
+  // The catalog and policies are trusted only as a signed authority manifest
+  // names them (shared/authority_manifest.js).
+  if (!authorityConfigured(env)) {
+    reasons.push("GAS_AUTHORITY_MANIFEST unset");
+  } else {
+    const authority = loadAuthority(env);
+    if (!authority.ok) reasons.push(`authority manifest ${authority.reason}`);
+  }
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-  const pin = verifyCatalogPin(catalogPath, { required: true });
+  const pin = verifyCatalogPin(catalogPath, { required: true, env });
   if (pin.abort) reasons.push(`catalog pin ${pin.reason}`);
 
   return { ok: reasons.length === 0, reasons, selector: mode };
