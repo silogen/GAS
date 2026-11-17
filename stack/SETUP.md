@@ -303,9 +303,8 @@ set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
-themselves, run the installer as `sudo APPROVER_SELF_APPROVE=ExecuteLocal
-NODE=... bash platforms/halo/install_service_accounts.sh ...`, on an upgrade
-as well: the installer does not keep it. A push's plan stays an approver's
+themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
+upgrade keeps it, and the plan shows it. A push's plan stays an approver's
 (Publish holds for approval; `APPROVER_SELF_APPROVE` in
 [README.md](./README.md)).
 
