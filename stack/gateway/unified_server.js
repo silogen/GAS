@@ -1013,17 +1013,20 @@ export function createUnifiedGateway({
   async function submitPlan(args, { via = "submit_plan" } = {}) {
     await ensureSession();
     const turn = currentTurn;
+    const cls = turnState.get(identity.session, turn);
     // A plan that does not say (a harness's own ExitPlanMode cannot) needs
     // what the user's request was classified as, ExecuteLocal at least.
-    const classified = turnState.get(identity.session, turn)?.envelope;
+    const classified = cls?.envelope;
     const p = planArgs({ ...args, needs: args?.needs ?? (PLAN_NEEDS.includes(classified) ? classified : undefined) });
     if (p.error) return { outcome: "invalid", error: p.error };
     const stored = storePlan(planDir, p.text);
     const planned = { plan_digest: stored.digest, bytes: stored.bytes, turn, lease_id: identity.lineage.lease_id ?? null, needs: p.needs, via };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildPlanEvent(identity, planned) });
     // As for a held turn, a consult veto on the user's request is not approvable.
-    if (turnState.get(identity.session, turn)?.category === "consult_veto") return { outcome: "vetoed", plan_digest: stored.digest };
+    if (cls?.category === "consult_veto") return { outcome: "vetoed", plan_digest: stored.digest };
     if (!approver) return { outcome: "unavailable", plan_digest: stored.digest };
+    // The category is the one the execution lease is minted under: a broker
+    // mints a WriteCapable plan only on a record of the same category.
     const approval = {
       approval_id: randomUUID(),
       kind: "plan",
@@ -1031,6 +1034,7 @@ export function createUnifiedGateway({
       turn,
       plan_digest: stored.digest,
       needs: p.needs,
+      category: cls?.category ?? null,
       via,
       held_lease_id: identity.turnLeaseId ?? null,
       requester: requester(),
@@ -1082,8 +1086,22 @@ export function createUnifiedGateway({
       category: cls?.category ?? null,
       plan_digest: approval.plan_digest,
     };
-    const r = mintTurnChild({ sink, identity, turn: approval.turn, env, envelopeSource: () => execution, approver: d.approver, catalog: gatewayCatalog });
-    if (!r.minted || r.held) return finish("mint_failed");
+    // A broker mints a WriteCapable plan on the approver's record of it
+    // (approver/server.js brokerAuthorizes), as it does a held turn.
+    const r = mintTurnChild({
+      sink,
+      identity,
+      turn: approval.turn,
+      env,
+      envelopeSource: () => execution,
+      approver: d.approver,
+      approval_id: approval.needs === "WriteCapable" ? approval.approval_id : null,
+      catalog: gatewayCatalog,
+    });
+    if (!r.minted || r.held) {
+      log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}, not minted (${r.approval_refused || r.reason || "held"})`);
+      return finish("mint_failed");
+    }
     identity.turnLeaseId = r.lease.lease_id;
     const cleared = clearTaint(approval, d);
     // The turn's lease is this one now: the next call must not mint over it.

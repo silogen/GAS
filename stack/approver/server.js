@@ -18,9 +18,10 @@
 // approver is the name the client sends, recorded as claimed. The service
 // writes every decision to its own log, which the gateway cannot write.
 //
-// With `recordApproval` (approverd with APPROVER_BROKER_SOCKET), a turn is
-// approved only once the broker has recorded the approval on the approver's
-// own broker socket: the broker mints the approved turn lease and its
+// With `recordApproval` (approverd with APPROVER_BROKER_SOCKET), a turn, or a
+// plan that needs WriteCapable, is approved only once the broker has recorded
+// the approval on the approver's own broker socket: the broker mints the
+// approved turn lease (a plan's under the envelope it needs) and its
 // approval-needing catalog children against that record, not against what
 // the gateway says (broker/approvals.js). A record the broker refuses fails
 // the approve and the request stays pending.
@@ -31,7 +32,7 @@
 //   -> {op:"request", approval:{approval_id, kind:"web_fetch", session, turn, url, rule_ids, reason, lease_id}}
 //      url is the page that will leave, up to the fetch row's url_chars, with
 //      known credential shapes masked. The ledger keeps the redacted form.
-//   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, held_lease_id}}
+//   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, category, held_lease_id}}
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
@@ -123,6 +124,10 @@ function requesterOf(r) {
 
 const MIN_CLEAR_REASON = 8;
 
+// What only the broker's record of the approval mints: a held turn, and a
+// plan that needs WriteCapable. An ExecuteLocal plan mints without one.
+const brokerAuthorizes = (a) => a?.kind === "turn" || (a?.kind === "plan" && a.needs === "WriteCapable");
+
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
   return new Promise((resolve, reject) => {
@@ -148,8 +153,8 @@ function listen(server, path, gid = null) {
  *   The gids set each socket's group (mode 0660): the gateway's group on the
  *   gateway socket, the approvers' group on the admin socket. readPeer reads
  *   an admin connection's peer from the kernel (shared/peercred.js);
- *   lookupAccount names its uid. recordApproval records a turn approval with
- *   the broker before the gateway hears of it.
+ *   lookupAccount names its uid. recordApproval records a turn approval, or a
+ *   WriteCapable plan's, with the broker before the gateway hears of it.
  */
 export async function startApprover({
   gatewaySocket,
@@ -289,7 +294,7 @@ export async function startApprover({
 
   async function approve(id, who, reason, clearTaint, reply) {
     const p = pending.get(id);
-    if (!recordApproval || p?.approval.kind !== "turn") return decide(id, "approved", who, reason, clearTaint, reply);
+    if (!recordApproval || !brokerAuthorizes(p?.approval)) return decide(id, "approved", who, reason, clearTaint, reply);
     const refused = refusal(p, id, "approved", who, clearTaint);
     if (refused) return refused;
     if (p.recording) return { type: "error", error: "this request is already being approved" };
@@ -301,7 +306,7 @@ export async function startApprover({
         session: p.approval.session,
         turn: p.approval.turn,
         held_lease_id: p.approval.held_lease_id,
-        envelope: p.approval.envelope,
+        envelope: p.approval.kind === "plan" ? p.approval.needs : p.approval.envelope,
         category: p.approval.category,
         labels: p.approval.labels,
         approver: who.name,
@@ -515,7 +520,7 @@ export async function startApprover({
   log(
     `approver listening: gateway=${gatewaySocket} admin=${adminSocket} timeout=${timeoutS}s; ` +
       `approvers named by ${readPeer ? "the kernel" : "the name they send"}; ` +
-      `turn approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
+      `turn and WriteCapable plan approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
   );
 
   return {

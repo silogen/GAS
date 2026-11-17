@@ -92,10 +92,8 @@ function printTaint(t, id, kind = "turn") {
     const why = e.consult_reason ? ` (${e.consult_reason})` : "";
     console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
-  const plan = kind != null && typeof kind === "object" && kind.plan === true;
-  const name = typeof kind === "string" ? kind : "turn";
-  if (name === "turn" || plan) {
-    console.log(`    clear with: gas-approve approve ${id}${plan ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
+  if (kind === "turn" || kind === "plan") {
+    console.log(`    clear with: gas-approve approve ${id}${kind === "plan" ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
   }
 }
 
@@ -128,7 +126,7 @@ try {
     if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
       if (printProposal(p)) {
-        printTaint(p.taint, p.approval_id, { plan: p.kind === "plan" });
+        printTaint(p.taint, p.approval_id, p.kind);
         continue;
       }
       if (p.kind === "command") {

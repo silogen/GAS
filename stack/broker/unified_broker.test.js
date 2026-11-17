@@ -223,6 +223,70 @@ test("through a broker with an approver socket, an approved turn and its approve
   }
 });
 
+test("through a broker with an approver socket, an approved WriteCapable plan mints its execution lease only when the approver recorded the approval there", async (t) => {
+  for (const records of [true, false]) {
+    const broker = await startBrokerProcess(t, {}, { approver: true });
+    const dir = await mkdtemp(join(tmpdir(), "unified-broker-plan-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
+    const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin") };
+    const approver = await startApprover({
+      gatewaySocket: sockets.gateway,
+      adminSocket: sockets.admin,
+      timeoutS: 30,
+      recordApproval: records ? brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET }) : null,
+    });
+    t.after(() => approver.close());
+    const gw = createUnifiedGateway({
+      env: {
+        GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+        AUDIT_DB: join(dir, "gateway", "audit.db"),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: `gw-plan-${records}`,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "on",
+        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_PLANNING: "on",
+        GAS_PLAN_FIRST: "on",
+        APPROVER_GATEWAY_SOCKET: sockets.gateway,
+      },
+      exec: async () => ok,
+    });
+    t.after(() => gw.close());
+
+    await gw.classifyRequest({ messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    const held_lease_id = gw.identity.turnLeaseId;
+    const submitted = gw.submitPlan({ plan: "1. Patch src/app.py\n2. Run the tests", needs: "WriteCapable" });
+    await waitFor(() => [...approver.pending.values()].some((p) => p.approval.kind === "plan"));
+    const listed = (await requestOnce(sockets.admin, { op: "list" })).pending.find((p) => p.kind === "plan");
+    assert.deepEqual([listed.kind, listed.needs, listed.category, listed.held_lease_id], ["plan", "WriteCapable", "Remediation", held_lease_id]);
+    const { approval } = await requestOnce(sockets.admin, { op: "show", approval_id: listed.approval_id });
+    assert.deepEqual(
+      await requestOnce(sockets.admin, { op: "approve", approval_id: listed.approval_id, plan_digest: approval.plan_digest, approver: "bob" }),
+      { type: "ok", approver: "bob" },
+    );
+    const r = await submitted;
+
+    const after = await gw.runTool("echo after");
+    const db = broker.db();
+    const recorded = db.prepare("SELECT envelope, category, held_lease_id, turn_lease_id FROM approvals WHERE approval_id = ?").get(listed.approval_id);
+    db.close();
+    if (records) {
+      assert.deepEqual([r.outcome, r.envelope], ["approved", "WriteCapable"]);
+      assert.equal(after.event.envelope, "WriteCapable");
+      assert.equal(after.event.lease_id, r.lease_id);
+      assert.deepEqual({ ...recorded }, { envelope: "WriteCapable", category: "Remediation", held_lease_id, turn_lease_id: r.lease_id });
+    } else {
+      assert.equal(r.outcome, "mint_failed", "the gateway's word that bob approved the plan is not the broker's record");
+      assert.equal(after.event.envelope, "ReadOnly");
+      assert.equal(recorded, undefined);
+    }
+  }
+});
+
 test("through the broker, a turn that froze an export keeps its own lease when it ends; its catalog child does not", async (t) => {
   const broker = await startBrokerProcess(t);
   const sink = broker.ledger();
