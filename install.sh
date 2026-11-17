@@ -29,7 +29,10 @@
 # There it installs nothing and prints how to start a session, unless
 # --toolchain: then it is the first half of an upgrade, updates the toolchain
 # in your home without touching the services, and names the second half,
-# install_service_accounts.sh --upgrade. --check lists the services too.
+# install_service_accounts.sh --upgrade. A desk with no authority pair yet also
+# needs --authority-manifest and --authority-anchors, and a catalog or policy
+# this checkout changed has to be re-signed at a higher version first
+# (stack/SETUP.md). --check lists the services too.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,7 +49,7 @@ for a in "$@"; do
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
     --toolchain) want_toolchain=1 ;;
-    -h|--help) sed -n '6,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -233,6 +236,8 @@ echo "Next, in each new shell:  source stack/platforms/halo/env.sh"
 if services_installed && [ "${OPT_REF%% *}" != "$HEAD_REF" ]; then
   echo "The protected services still run $OPT_REF. To upgrade them to $HEAD_REF (it prints its plan first; --dry-run stops there):"
   echo "  $UPGRADE_CMD"
+  echo "  A desk with no authority pair yet also needs --authority-manifest and --authority-anchors (stack/SETUP.md, \"Protected services\")."
+  echo "  A catalog or policy this checkout changed must be re-signed at a higher version first. The upgrade stops before it replaces /opt/gas and names the file."
 else
   echo "Then see README.md, \"Run it\"."
 fi

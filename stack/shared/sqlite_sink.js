@@ -1228,6 +1228,25 @@ export class SqliteSink {
     }
   }
 
+  /**
+   * The authority manifests the broker accepted at its earlier starts, oldest
+   * first: [{ version, digest }] from the broker.authority_manifest events.
+   * Null when the ledger cannot be read, so a floor is never taken as none.
+   */
+  authorityManifests() {
+    if (!this.#db) return null;
+    try {
+      return this.#db
+        .prepare("SELECT data FROM events WHERE event = 'broker.authority_manifest' ORDER BY id")
+        .all()
+        .map((row) => JSON.parse(row.data))
+        .filter((e) => Number.isSafeInteger(e.version) && typeof e.manifest_digest === "string")
+        .map((e) => ({ version: e.version, digest: e.manifest_digest }));
+    } catch {
+      return null;
+    }
+  }
+
   /** Insert one event synchronously, stamping prev_hash on it. Never throws:
    *  an event that is not recorded is counted as dropped. */
   emit(event) {

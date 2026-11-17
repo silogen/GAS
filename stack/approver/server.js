@@ -39,15 +39,19 @@
 //   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, approver_uid,
 //       approver_source, reason, decided_at, clear_taint?:{reason}}
 //   <- {type:"stop", session, approver, approver_uid, approver_source, reason, at}
+//   -> {op:"applied", approval_id, clear_taint:{cleared, why}}
+//      what the gateway did with a decision's clear_taint: cleared, or not and why.
 // Admin protocol (approver: the client's name, used only without readPeer):
 //   -> {op:"list"}                                   <- {type:"list", pending:[...]}
 //   -> {op:"approve", approval_id, approver?, clear_taint?:{reason}}
-//                                                    <- {type:"ok"} | {type:"error", error}
+//                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
 //   -> {op:"deny", approval_id, approver?, reason?}
 //   -> {op:"stop", session, approver?, reason?}
-// clear_taint, on a tainted request only, also lifts the session's taint until
-// the next result that taints; it needs a written reason, which goes to the
-// gateway's ledger and this log.
+// clear_taint, on a held turn whose session is tainted, also lifts the
+// session's taint until the next result that taints; it needs a written
+// reason, which goes to the gateway's ledger and this log. The approve is
+// answered once the gateway says whether it cleared the taint (cleared null:
+// it did not say within clearReportS).
 
 import net from "node:net";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
@@ -83,8 +87,19 @@ function taintOf(t) {
       reasons: strs(e?.reasons, 32),
       classifier: CLASSIFIER_VERDICTS.has(e?.classifier) ? e.classifier : null,
     })),
+    cleared:
+      t.cleared && typeof t.cleared === "object"
+        ? {
+            by: str(t.cleared.by, 64),
+            reason: str(t.cleared.reason, 500),
+            turn: Number.isInteger(t.cleared.turn) ? t.cleared.turn : null,
+            at: Number.isFinite(t.cleared.at) ? t.cleared.at : null,
+          }
+        : null,
   };
 }
+
+const KIND_NAME = { command: "a held command", web_fetch: "a held fetch" };
 
 function requesterOf(r) {
   if (!r || typeof r !== "object") return null;
@@ -127,6 +142,7 @@ export async function startApprover({
   gatewayGid = null,
   adminGid = null,
   timeoutS = 600,
+  clearReportS = 5,
   logPath = null,
   readPeer = null,
   lookupAccount = accountForUid,
@@ -135,6 +151,7 @@ export async function startApprover({
   log = () => {},
 }) {
   const pending = new Map();
+  const awaitingClear = new Map();
   const gatewayConns = new Set();
 
   function record(entry) {
@@ -181,7 +198,15 @@ export async function startApprover({
       return { type: "error", error: REFUSED[refused] };
     }
     if (clearTaint) {
+      if (KIND_NAME[p.approval.kind]) {
+        return {
+          type: "error",
+          error: `this is ${KIND_NAME[p.approval.kind]}, and a taint is cleared on a held turn: approve or deny this without --clear-taint`,
+        };
+      }
       if (!p.approval.taint) return { type: "error", error: "this request is not tainted; nothing to clear" };
+      const was = p.approval.taint.cleared;
+      if (was) return { type: "error", error: `the session's taint is already cleared${was.by ? `, by ${was.by}` : ""}: approve without --clear-taint` };
       if (!clearTaint.reason || clearTaint.reason.trim().length < MIN_CLEAR_REASON) {
         return { type: "error", error: `clearing a taint needs a written reason (at least ${MIN_CLEAR_REASON} characters)` };
       }
@@ -189,7 +214,9 @@ export async function startApprover({
     return null;
   }
 
-  function decide(id, decision, who, reason = null, clearTaint = null) {
+  // Null when the answer goes to `reply` later, once the gateway has said
+  // what it did with clear_taint (applied).
+  function decide(id, decision, who, reason = null, clearTaint = null, reply = null) {
     const p = pending.get(id);
     const refused = refusal(p, id, decision, who, clearTaint);
     if (refused) return refused;
@@ -207,13 +234,33 @@ export async function startApprover({
       ...(clearTaint ? { clear_taint: { reason: clearTaint.reason.trim() } } : {}),
     };
     record({ ...msg, session: p.approval.session, turn: p.approval.turn, envelope: p.approval.envelope });
-    send(p.socket, msg);
-    return { type: "ok", approver: msg.approver };
+    const ok = { type: "ok", approver: msg.approver };
+    if (!send(p.socket, msg)) {
+      return clearTaint ? { ...ok, clear_taint: { cleared: false, why: "the gateway's connection is gone" } } : ok;
+    }
+    if (!clearTaint || !reply) return ok;
+    const timer = setTimeout(() => applied(id, { cleared: null, why: "the gateway did not say whether it cleared the taint" }), clearReportS * 1000);
+    timer.unref?.();
+    awaitingClear.set(id, { socket: p.socket, session: p.approval.session, ok, reply, timer });
+    return null;
   }
 
-  async function approve(id, who, reason, clearTaint) {
+  // The gateway's report on a decision's clear_taint, from the connection the
+  // request came on, answers the approve that sent it.
+  function applied(id, report, socket = null) {
+    const a = awaitingClear.get(id);
+    if (!a || (socket && socket !== a.socket)) return;
+    clearTimeout(a.timer);
+    awaitingClear.delete(id);
+    const cleared = typeof report?.cleared === "boolean" ? report.cleared : null;
+    const clear_taint = { cleared, why: cleared ? null : str(report?.why, 300) };
+    record({ type: "applied", approval_id: id, session: a.session, clear_taint });
+    a.reply({ ...a.ok, clear_taint });
+  }
+
+  async function approve(id, who, reason, clearTaint, reply) {
     const p = pending.get(id);
-    if (!recordApproval || p?.approval.kind !== "turn") return decide(id, "approved", who, reason, clearTaint);
+    if (!recordApproval || p?.approval.kind !== "turn") return decide(id, "approved", who, reason, clearTaint, reply);
     const refused = refusal(p, id, "approved", who, clearTaint);
     if (refused) return refused;
     if (p.recording) return { type: "error", error: "this request is already being approved" };
@@ -243,10 +290,14 @@ export async function startApprover({
       return { type: "error", error: `the broker did not record this approval, so it is still pending (${why})` };
     }
     if (pending.get(id) !== p) return { type: "error", error: "this request ended while the broker recorded the approval" };
-    return decide(id, "approved", who, reason, clearTaint);
+    return decide(id, "approved", who, reason, clearTaint, reply);
   }
 
   function onGatewayRequest(socket, msg) {
+    if (msg?.op === "applied") {
+      applied(str(msg.approval_id, 128), msg.clear_taint, socket);
+      return;
+    }
     if (msg?.op !== "request") {
       send(socket, { type: "error", error: ADMIN_OPS.has(msg?.op) ? "not allowed on the gateway socket" : "unknown op" });
       return;
@@ -312,7 +363,9 @@ export async function startApprover({
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
         const id = str(msg.approval_id, 128);
         if (msg.op === "deny") return send(socket, decide(id, "denied", who, str(msg.reason), null));
-        approve(id, who, str(msg.reason), clearTaint).then((reply) => send(socket, reply));
+        approve(id, who, str(msg.reason), clearTaint, (later) => send(socket, later)).then((answer) => {
+          if (answer) send(socket, answer);
+        });
         return;
       }
       case "stop": {
@@ -351,6 +404,9 @@ export async function startApprover({
         pending.delete(id);
         record({ type: "abandoned", approval_id: id, session: p.approval.session });
       }
+      for (const [id, a] of awaitingClear) {
+        if (a.socket === socket) applied(id, { cleared: null, why: "the gateway's connection closed before it said whether it cleared the taint" });
+      }
     });
     readLines(socket, (msg) => onGatewayRequest(socket, msg));
   });
@@ -388,6 +444,8 @@ export async function startApprover({
       ).then(() => {
         for (const p of pending.values()) clearTimeout(p.timer);
         pending.clear();
+        for (const a of awaitingClear.values()) clearTimeout(a.timer);
+        awaitingClear.clear();
       }),
   };
 }

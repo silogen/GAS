@@ -13,11 +13,13 @@
 // uid is a follow-up, not this hop. STARTTLS/AUTH are operator SMTP
 // policy, not a hop control. Quarantine is a drain, not a resolve.
 
-import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
+import { loadPinnedCatalog } from "../shared/gas_profile.js";
 import { startMailApplier } from "../shared/mail_applier.js";
 
 const catalogPath = String(process.env.MAIL_APPLIER_CATALOG || defaultCatalogPath()).trim();
-const catalog = loadCatalogFile(catalogPath);
+const catalog = loadPinnedCatalog(process.env, { path: catalogPath, log: (...a) => console.error("[mail-applier]", ...a) });
+if (!catalog) throw new Error(`mail applier: catalog ${catalogPath} did not load`);
 const host = String(process.env.MAIL_APPLIER_SMTP_HOST || "").trim();
 const port = Number(process.env.MAIL_APPLIER_SMTP_PORT || 0);
 if (!host || !Number.isFinite(port) || port <= 0) {
