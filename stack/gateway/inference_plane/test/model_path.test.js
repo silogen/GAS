@@ -491,18 +491,18 @@ test("refuse: a call to a tool the model was not offered stops the session's mod
     assert.equal((await post(clean)).status, 200);
 
     const refused = await post(RAN_BASH);
-    assert.equal(refused.status, 403);
-    assert.equal(refused.body.error.type, "permission_error");
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.error.type, "invalid_request_error");
     assert.match(refused.body.error.message, /not offered \(Bash\)/);
 
-    assert.equal((await post(clean)).status, 403);
+    assert.equal((await post(clean)).status, 400);
     assert.equal(local.seen.length, 1);
     assert.deepEqual(
       requests().map((e) => [e.decision, e.result.status, e.request.ungoverned_tool_uses]),
       [
         ["allow", 200, undefined],
-        ["refused", 403, ["Bash"]],
-        ["refused", 403, undefined],
+        ["refused", 400, ["Bash"]],
+        ["refused", 400, undefined],
       ],
     );
   });
