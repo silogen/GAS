@@ -612,7 +612,9 @@ export async function startApprover({
         if (own.approval.kind === "plan" && str(msg.plan_digest, 80) !== own.approval.plan_digest) {
           return send(socket, { type: "error", error: `a plan is approved by the digest of its whole text, which show gives: gas-ask show ${id}` });
         }
-        return send(socket, decide(id, "approved", who, str(msg.reason)));
+        // As an approver's: the broker mints the plan only on its record.
+        approve(id, who, str(msg.reason), null, null).then((out) => send(socket, out));
+        return;
       case "deny":
         return send(socket, own ? decide(id, "denied", who, str(msg.reason)) : unknown);
       case "answer":
