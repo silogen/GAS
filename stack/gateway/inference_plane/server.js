@@ -100,19 +100,46 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
   return names;
 }
 
-// A frontier refusal whose text is the provider's usage policy. Bedrock says
-// "usage policy" with a space or a hyphen. The match is on the text, not the
-// status, so an ordinary 400 is handed on as it came.
-export function isUsagePolicyRefusal(text) {
-  return /usage[\s-]*policy/i.test(String(text ?? ""));
+const USAGE_POLICY_TEXT = /usage[\s-]*policy/i;
+const USAGE_POLICY_LOG_CHARS = 400;
+
+// A usage-policy refusal is a 400 whose provider error message says so.
+// Anthropic and Bedrock put that text on error.message; an AWS body uses a
+// top-level message. The rest of the body can quote the prompt, so it is not
+// searched, and any other status is handed on as it came.
+export function usagePolicyMessage(status, bodyText) {
+  if (status !== 400) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(String(bodyText ?? ""));
+  } catch {
+    return null;
+  }
+  const message = providerErrorMessage(parsed);
+  if (typeof message !== "string" || !USAGE_POLICY_TEXT.test(message)) return null;
+  return message;
+}
+
+function providerErrorMessage(parsed) {
+  if (!parsed || typeof parsed !== "object") return null;
+  const nested = parsed.error && typeof parsed.error === "object" ? parsed.error.message : undefined;
+  if (typeof nested === "string") return nested;
+  return typeof parsed.message === "string" ? parsed.message : null;
+}
+
+// The provider's wording can quote the prompt, so it stays out of the harness
+// and the ledger. The gateway log keeps it, clipped, for whoever debugs it.
+function logUsagePolicyRefusal(message) {
+  const clipped = message.length > USAGE_POLICY_LOG_CHARS ? `${message.slice(0, USAGE_POLICY_LOG_CHARS)}...` : message;
+  console.error(`[lemon-proxy] usage-policy refusal: ${clipped}`);
 }
 
 // One line for the harness. The upstream's own text stays off this path: it
-// can quote the prompt. The request stays refused; this only names who refused.
+// can quote the prompt. The request stays refused; this only names the refusal.
 export function usagePolicyNotice(toolsRemoved) {
   const named = toolsRemoved.slice(0, 5);
   const which = named.length ? ` strip-all had taken ${named.join(", ")} out of the tools the model was offered.` : "";
-  return `Bedrock refused this request under its usage policy.${which}`;
+  return `The model provider refused this request under its usage policy.${which}`;
 }
 
 /**
@@ -743,14 +770,16 @@ export function createInferenceProxy({
     let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
     let providerRefusal = null;
 
-    // A usage-policy refusal arrives as one JSON body, not a stream. Read it
+    // A usage-policy refusal arrives as one JSON 400, not a stream. Read it
     // before anything is written, keep the status, and send one line instead
     // of the provider's text. Any other body takes the path it always did.
     let buffered = null;
     if (upstream.status >= 400 && !upstreamIsSSE && (escalate || viaResponses)) {
       buffered = await upstream.text().catch(() => "");
-      if (isUsagePolicyRefusal(buffered)) {
+      const refused = usagePolicyMessage(upstream.status, buffered);
+      if (refused) {
         providerRefusal = "usage_policy";
+        logUsagePolicyRefusal(refused);
         raw = JSON.stringify({
           type: "error",
           error: { type: "invalid_request_error", message: usagePolicyNotice(toolsRemoved) },
@@ -825,8 +854,10 @@ export function createInferenceProxy({
       } catch {
         /* best-effort */
       }
-      if ((escalate || viaResponses) && upstream.status >= 400 && isUsagePolicyRefusal(raw)) {
+      const refused = escalate || viaResponses ? usagePolicyMessage(upstream.status, raw) : null;
+      if (refused) {
         providerRefusal = "usage_policy";
+        logUsagePolicyRefusal(refused);
       }
     }
 
