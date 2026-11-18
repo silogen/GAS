@@ -133,7 +133,8 @@ managed device; enterprise policy may forbid virtualization.
   uncontained. HTTP servers work as on Linux.
 - **The corporate proxy blocks the host tools.** On the AMD network, Zscaler
   cuts off the download of `gas-windows-host-<tag>.tar.gz` (unsigned `.exe`
-  files) just before the end; `install` then reports a sha256 mismatch. Until
+  files) just before the end; `install` then reports a sha256 mismatch and
+  points here. Until
   that is cleared, take the archive from a machine that has it with
   `install -From <dir>`.
 - **The release is a preview.** Each `windows-v*` release is a GitHub

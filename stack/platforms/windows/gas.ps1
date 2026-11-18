@@ -221,10 +221,16 @@ function Get-Artifact($name, $sha) {
   $dst = Join-Path $Dl $name
   if ((Test-Path $dst) -and ((Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower() -eq $sha)) { return $dst }
   $base = if ($From) { $From } elseif ($env:GAS_RELEASE_URL) { $env:GAS_RELEASE_URL } else { $Artifacts.base_url }
-  if (Test-Path $base -PathType Container) { Copy-Item (Join-Path $base $name) $dst -Force }
+  $local = Test-Path $base -PathType Container
+  if ($local) { Copy-Item (Join-Path $base $name) $dst -Force }
   else { Save-Release $base $name $dst }
   $got = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
-  if ($got -ne $sha) { Remove-Item $dst -Force; Fail "$name sha256 $got, artifacts.json pins $sha" }
+  if ($got -ne $sha) {
+    $size = (Get-Item $dst).Length
+    Remove-Item $dst -Force
+    $why = if ($local) { "" } else { "; a proxy that cuts the download short also gives this (on the AMD network Zscaler does it to the host tools, see platforms\windows\README.md): take the archive from a machine that has it with install -From <dir>" }
+    Fail "$name sha256 $got ($size bytes), artifacts.json pins $sha$why"
+  }
   return $dst
 }
 
