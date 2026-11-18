@@ -8,8 +8,9 @@
   (OpenVMM on the Windows Hypervisor Platform) with AXIS enforcing inside it.
 
 .DESCRIPTION
-  gas.ps1 install   check the machine, install the npm deps, download and
-                    verify the host tools, the guest image and DefenseClaw
+  gas.ps1 install   check the machine, install the npm deps and the Claude
+                    Code Linux runs, download and verify the host tools, the
+                    guest image and DefenseClaw
   gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway
   gas.ps1 claude    run Claude Code against the gateway (-Prompt for one task,
                     none for an interactive session)
@@ -48,6 +49,8 @@ $Dl = Join-Path $GasHome "downloads"
 $Dc = Join-Path $GasHome "defenseclaw"
 $Run = Join-Path $GasHome "run"
 $Logs = Join-Path $GasHome "logs"
+$ClaudeDir = Join-Path $GasHome "claude-code"
+$ClaudeVersion = [regex]::Match((Get-Content (Join-Path $Stack "platforms\halo\versions.env") -Raw), 'CLAUDE_CODE_VERSION:=([0-9][0-9.]*)\}').Groups[1].Value
 $Data = if ($env:GAS_DATA) { $env:GAS_DATA } else { Join-Path $GasHome "data" }
 $Port = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 13400 }
 $DcPort = if ($env:DEFENSECLAW_PORT) { [int]$env:DEFENSECLAW_PORT } else { 18970 }
@@ -98,11 +101,33 @@ function Get-GitBash {
 }
 
 function Get-Claude {
-  $c = Get-Command claude -ErrorAction SilentlyContinue
-  if ($c) { return $c.Source }
-  $w = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_*\claude.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($w) { return $w.FullName }
+  $c = Join-Path $ClaudeDir "node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+  if (Test-Path $c) { return $c }
   return $null
+}
+
+function Get-ClaudeVersion([string]$c) {
+  if (-not $c) { return "" }
+  return ("$(& $c --version 2>$null)".Trim() -split ' ')[0]
+}
+
+# The Claude Code release Linux installs (install.sh), in GAS home, so the
+# tool lists meet the tools they were written for.
+function Install-Claude {
+  $ErrorActionPreference = "Continue"
+  if (-not $ClaudeVersion) { Fail "no CLAUDE_CODE_VERSION in platforms\halo\versions.env" }
+  if ((Get-ClaudeVersion (Get-Claude)) -ne $ClaudeVersion) {
+    $npm = Join-Path (Split-Path (Get-NodeExe)) "npm.cmd"
+    New-Item -ItemType Directory -Force -Path $ClaudeDir | Out-Null
+    $env:NODE_OPTIONS = "--use-system-ca"
+    try {
+      & $npm install --prefix $ClaudeDir --no-audit --no-fund --no-save "@anthropic-ai/claude-code@$ClaudeVersion" *> (Join-Path $Logs "npm-claude.log")
+    } finally { Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue }
+    if ($LASTEXITCODE -ne 0) { Fail "npm could not install Claude Code $ClaudeVersion; see $(Join-Path $Logs 'npm-claude.log')" }
+  }
+  $v = Get-ClaudeVersion (Get-Claude)
+  if ($v -ne $ClaudeVersion) { Fail "Claude Code in $ClaudeDir is $v, not $ClaudeVersion" }
+  Say "Claude Code ${v}: installed"
 }
 
 function Get-VmRoot {
@@ -139,8 +164,10 @@ function Show-Check {
   if ($n) { Say "Node: $(& $n --version) ($n)" } else { $ok = $false; Say "Node 22.15 or later: missing. winget install OpenJS.NodeJS.LTS" }
   $b = Get-GitBash
   if ($b) { Say "Git Bash: $b" } else { $ok = $false; Say "Git for Windows: missing (Claude Code needs its bash). winget install Git.Git" }
-  $c = Get-Claude
-  if ($c) { Say "Claude Code: $(& $c --version) ($c)" } else { $ok = $false; Say "Claude Code: missing. winget install Anthropic.ClaudeCode" }
+  $c = Get-Claude; $cv = Get-ClaudeVersion $c
+  if ($cv -eq $ClaudeVersion) { Say "Claude Code: $cv ($c)" } else {
+    Say "Claude Code ${ClaudeVersion}, the version Linux runs: $(if ($cv) { "found $cv" } else { 'not installed' }); install puts it in $ClaudeDir"
+  }
   $m = Get-Model
   if ($m) { Say "Model: $m at $Lemonade" } else { Say "Model: none answering at $Lemonade (start Lemonade with a model, or pass -Upstream and -Model)" }
   $vr = Get-VmRoot
@@ -611,7 +638,8 @@ function Stop-Gas {
 
 function Set-ClaudeEnv {
   if (-not (PidOf "gateway")) { Fail "the gateway is not running: gas.ps1 start" }
-  $c = Get-Claude; if (-not $c) { Fail "Claude Code is not installed" }
+  $c = Get-Claude
+  if ((Get-ClaudeVersion $c) -ne $ClaudeVersion) { Fail "Claude Code $ClaudeVersion is not installed: gas.ps1 install" }
   $s = Get-Content (Join-Path $Run "session.json") -Raw | ConvertFrom-Json
   $m = if ($Model) { $Model } else { $s.model }
   if (-not $m) { Fail "no model: start Lemonade with a model, or pass -Model" }
@@ -708,6 +736,7 @@ switch ($Command) {
   "install" {
     if (-not (Show-Check)) { Fail "fix the items above, then run gas.ps1 install again" }
     Install-Npm
+    Install-Claude
     Install-Vmm
     if (-not $NoDefenseClaw) { Install-DefenseClaw }
     Say "installed. Next: gas.ps1 start, then gas.ps1 claude -Prompt '...'"
