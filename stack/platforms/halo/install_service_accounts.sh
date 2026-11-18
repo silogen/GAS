@@ -368,6 +368,8 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+refusal="$(extra_env_refusal)"
+[ -z "$refusal" ] || die "$refusal"
 # A re-run without --harness keeps host if the last install wrote it, and
 # without --harness-argv the argv it wrote, unless that was the default.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \

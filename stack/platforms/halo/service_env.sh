@@ -145,6 +145,17 @@ extra_env_value(){
   printf '%s' "$v"
 }
 
+# Why the --env settings cannot go together, or nothing. GAS_HARNESS_TOOLS=
+# planning hands Claude Code's permission prompts to the gateway's permission
+# tool (--permission-prompt-tool), which the gateway serves only with planning
+# on (GAS_PLANNING or GAS_PLAN_FIRST).
+extra_env_refusal(){
+  if [ "$(extra_env_value GAS_HARNESS_TOOLS)" = planning ] \
+    && [ "$(extra_env_value GAS_PLANNING)" != on ] && [ "$(extra_env_value GAS_PLAN_FIRST)" != on ]; then
+    echo "--env GAS_HARNESS_TOOLS=planning needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on: without either the gateway does not serve the permission tool the harness asks"
+  fi
+}
+
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
 # $1: the catalog the gateway pins (empty for none): the broker mints the

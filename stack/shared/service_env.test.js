@@ -554,6 +554,22 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
   }
 });
 
+test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning, whose permission tool the launch asks", { skip }, () => {
+  const refusal = (extra) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); extra_env_refusal`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.match(refusal(["GAS_HARNESS_TOOLS=planning"]), /needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on/);
+  assert.match(refusal(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on", "GAS_PLANNING=off"]), /needs/, "the last --env wins");
+  for (const ok of [[], ["GAS_HARNESS_TOOLS=none"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLAN_FIRST=on"], ["GAS_PLANNING=on"]]) {
+    assert.equal(refusal(ok), "", ok.join(" "));
+  }
+  const { gateway } = generated({ harness: "vm", harnessArgv: defaultArgvText(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"]), extra: ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"] });
+  assert.ok(JSON.parse(gateway.HARNESS_ARGV).includes("mcp__axis__permission"), "the launch that asks the permission tool");
+  assert.equal(gateway.GAS_PLANNING, "on", "goes with the gateway that serves it");
+});
+
 test("--harness vm without an argv, or with one that is not a JSON array of strings, is refused by the gateway's own check", { skip }, () => {
   assert.deepEqual(harnessCheck(generated({ harness: "vm" }).gatewayText), {
     code: 1,

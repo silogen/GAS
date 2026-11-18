@@ -376,7 +376,10 @@ to list its tools, which answers and exits, and with it the launch record
 (`GAS_HARNESS_LAUNCH`) that `axis.session_start` carries. Give `--harness-argv`
 for the harness the developer needs; the installer does not know what that
 launch opens, so it writes no record. A re-run keeps an argv you gave, and
-writes the default again in place of one it wrote.
+writes the default again in place of one it wrote. `--env GAS_HARNESS_TOOLS`
+changes the default's tools; the installer refuses `planning` without
+`--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the gateway serves the
+permission tool that launch asks only with planning on.
 
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves
