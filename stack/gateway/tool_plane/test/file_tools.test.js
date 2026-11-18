@@ -19,6 +19,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -562,6 +563,12 @@ test("a hard-linked file with a name outside the workspace, or whose names canno
       call(ws, "read", { file_path: join(root, "outside.json") }).err,
       /outside\.json has 2 hard links: the path judged is one name of a file that has others, so the file tools read a file outside the workspace with one link only/,
     );
+    const skipped = "No matches.\n[skipped 1 file with another hard link: read it by name]\n";
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}", path: join(root, "outside.json") }).out, skipped, "grep named the file outside");
+    mkdirSync(join(root, "elsewhere"));
+    renameSync(join(root, "outside.json"), join(root, "elsewhere", "outside.json"));
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}", path: join(root, "elsewhere") }).out, skipped, "grep searched a folder outside");
+    renameSync(join(root, "elsewhere", "outside.json"), join(root, "outside.json"));
 
     rmSync(join(root, "outside.json"));
     linkSync(join(ws, "plain.json"), join(ws, "copy.json"));
