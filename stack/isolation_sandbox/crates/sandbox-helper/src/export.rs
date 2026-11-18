@@ -351,13 +351,11 @@ fn same_bytes(from: &Path, to: &Path) -> io::Result<bool> {
     if fs::symlink_metadata(from)?.len() != fs::symlink_metadata(to)?.len() {
         return Ok(false);
     }
-    let mut left = match fs::File::open(from) {
-        Ok(file) => file,
-        Err(_) => return Ok(false),
+    let Ok(mut left) = fs::File::open(from) else {
+        return Ok(false);
     };
-    let mut right = match fs::File::open(to) {
-        Ok(file) => file,
-        Err(_) => return Ok(false),
+    let Ok(mut right) = fs::File::open(to) else {
+        return Ok(false);
     };
     let mut left_buf = [0_u8; 8192];
     let mut right_buf = [0_u8; 8192];
@@ -856,7 +854,7 @@ mod tests {
         let read = |path: &str| fs::read_to_string(source.join(path)).ok();
         assert_eq!(fs::metadata(&source).unwrap().ino(), dir_id, "the lease directory stays");
         assert!(
-            matches!(read("a.txt").as_deref(), Some("old\n") | Some("new\n")),
+            matches!(read("a.txt").as_deref(), Some("old\n" | "new\n")),
             "a file is the host's or the sandbox's whole, never cut: {:?}",
             read("a.txt")
         );
