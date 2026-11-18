@@ -844,12 +844,26 @@ export function createUnifiedGateway({
   // A call on the held lease that fell short of it (shortOfEnvelope) waits
   // up to GAS_HOLD_WAIT_S for the approver instead of failing at once: a
   // person takes longer to decide than the model takes to write. Approved,
-  // it runs once more, as a new tool call on the minted lease. Decided
-  // otherwise, its note says so; still pending, it returns as it was.
+  // it runs once more, as a new tool call on the minted lease, unless a turn
+  // that did not carry that lease has ended it by then. Decided otherwise,
+  // its note says so; still pending, it returns as it was.
   async function waitOnHold(out, rerun) {
     const hold = holdDecision;
-    if (!holdWaitMs || !hold || identity.held?.state !== "pending" || identity.held.approval_id !== hold.approval_id) return out;
-    if (out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    if (!holdWaitMs || !hold || out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    const again = async () => {
+      const minted = superseded.get(hold.held_lease_id);
+      return (minted && (await rerun(minted))) || out;
+    };
+    // Decided while the call ran, which took its note while still pending.
+    if (approvedHold?.approval_id === hold.approval_id) {
+      await hold.settled;
+      return again();
+    }
+    if (identity.held?.approval_id !== hold.approval_id) return out;
+    if (identity.held.state !== "pending") {
+      const pending = describeHold({ ...identity.held, state: "pending" });
+      return { ...out, mcpText: out.mcpText.replace(pending, describeHold(identity.held)) };
+    }
     const before = describeHold(identity.held);
     let timer;
     holdWaiting += 1;
@@ -863,7 +877,7 @@ export function createUnifiedGateway({
       holdWaiting -= 1;
     });
     clearTimeout(timer);
-    if (outcome === "approved") return rerun();
+    if (outcome === "approved") return again();
     const after = identity.held?.approval_id === hold.approval_id ? describeHold(identity.held) : null;
     return after && after !== before ? { ...out, mcpText: out.mcpText.replace(before, after) } : out;
   }
@@ -1773,12 +1787,14 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
-    const once = () => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId);
+    const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     const out = await once();
     return channelLeaseId ? out : waitOnHold(out, once);
   }
 
-  async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false) {
+  // onLease: run only if, once the checks before it are done, that is the
+  // turn's lease; else nothing runs and it returns null.
+  async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false, onLease = null) {
     const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
@@ -1797,6 +1813,10 @@ export function createUnifiedGateway({
     if (!identity.lineageBound) startLineage();
     mintTurnIfNeeded(currentTurn);
     const turnLease = identity.turnLeaseId;
+    if (onLease && turnLease !== onLease) {
+      log(`command seq=${seq}: lease ${onLease} is no longer the turn's; not run again`);
+      return null;
+    }
     const claim = claimedRawFor(authority, channelLeaseId);
     if (claim.missing) {
       return {
