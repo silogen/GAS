@@ -17,12 +17,17 @@ if (!sock) {
 
 const [op, ...rest] = process.argv.slice(2);
 const listed = await controlRequest(sock, { operation: "list" });
-const sandbox_id = listed.handles?.[0]?.sandbox_id;
+// SANDBOX_ID names one sandbox; without it, the helper's first, which is the
+// session's only while no subagent (GAS_DELEGATE) has a VM of its own.
+const pinned = process.env.SANDBOX_ID || "";
+const sandbox_id = pinned
+  ? listed.handles?.find((h) => h.sandbox_id === pinned)?.sandbox_id
+  : listed.handles?.[0]?.sandbox_id;
 
 if (op === "list") {
   console.log(JSON.stringify(listed));
 } else if (!sandbox_id) {
-  console.error("no sandbox");
+  console.error(pinned ? `no sandbox ${pinned}` : "no sandbox");
   process.exitCode = 1;
 } else if (op === "exec") {
   const command = rest.join(" ");

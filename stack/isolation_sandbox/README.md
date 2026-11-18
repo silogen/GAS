@@ -73,7 +73,7 @@ tool cannot change it.
 | `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
-| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e) | parse HTTP, sit with the ledger |
+| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e), and tells `run_vm_gateway.sh --prompt` whether claude still runs | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
@@ -357,7 +357,7 @@ bash scripts/e2e-local.sh
 Firecracker (Halo, user in the `kvm` group):
 
 ```bash
-bash guest/fetch-firecracker.sh                  # firecracker (+ a CI kernel without Landlock)
+bash guest/fetch-firecracker.sh                  # firecracker, checked against its pinned sha256 (+ a CI kernel without Landlock)
 bash guest/build-kernel.sh                       # 6.18 guest kernel with Landlock, in a container
 AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha256
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency

@@ -307,9 +307,8 @@ set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
-themselves, run the installer as `sudo APPROVER_SELF_APPROVE=ExecuteLocal
-NODE=... bash platforms/halo/install_service_accounts.sh ...`, on an upgrade
-as well: the installer does not keep it. A push's plan stays an approver's
+themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
+upgrade keeps it, and the plan shows it. A push's plan stays an approver's
 (Publish holds for approval; `APPROVER_SELF_APPROVE` in
 [README.md](./README.md)).
 
@@ -324,7 +323,7 @@ checkout you trust, at the new commit:
 
 ```bash
 git pull
-./install.sh                                         # the toolchain; it says "upgrade" and leaves the services alone
+./install.sh --toolchain                             # the toolchain; it says "upgrade" and leaves the services alone
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade --dry-run   # the plan only
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
 bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
@@ -508,15 +507,18 @@ gas claude --resume <root>
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
-into new work before its first turn, and `--interactive` then keeps writing
-the agent's edits into it while you are attached, so your editor and
-`git status` show each one:
+into new work before its first turn, and `project watch` then keeps writing
+the agent's edits into it, so your editor and `git status` show each one:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --interactive --door /run/gas-session/door.sock
-# or, beside a session you started without --interactive:
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --door /run/gas-session/door.sock
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs project watch --project ~/src/myproject --door /run/gas-session/door.sock
 ```
+
+`start --interactive` does the writing itself while it attaches you to the
+harness's terminal, which only a harness on a pty in the session microVM
+(`HARNESS_TTY=1`) has. The installed services run it on the host
+(`--harness host`), so there it ends in `no_terminal`.
 
 The door's client does the reading and writing, as you: the gateway's account
 never opens your checkout, and you never open its state tree. The checkout
