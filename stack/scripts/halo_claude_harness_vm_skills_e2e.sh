@@ -30,6 +30,8 @@
 # not carry; axis-channel is built here. The set is made with sudo -n (run
 # sudo -v first): without it, or without /dev/kvm, nothing runs.
 set -uo pipefail
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/.." && pwd)"
