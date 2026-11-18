@@ -444,7 +444,7 @@ command runs changes.
   and cannot open it. The gateway packs a lease directory itself
   (`sandbox-helper tree pack`) and sends the tar (`import_archive`). At
   sync-back it fetches the VM's tar (`fetch_archive`) and applies it with
-  `sandbox-helper tree unpack`: the same filter and two renames, run as the
+  `sandbox-helper tree unpack`: the same filter, applied in place, run as the
   gateway.
 - **Per lease inside it.** A lease's first call imports its host directory
   (`<AUDIT_DB>.state/<lease_id>/`) into `/work/session/<lease_id>/`. Every
@@ -466,7 +466,7 @@ command runs changes.
   (`import`: regular files only; planted links in the VM are replaced, not
   followed).
 - **Back to the host.** `sync_back` with `path: <lease_id>` replaces only that
-  lease's host directory with the VM's (hostile-export filtering, two renames).
+  lease's host directory with the VM's (hostile-export filtering, applied in place so the lease directory stays).
   The host `inbox/` is kept, so a lease cannot forge its own deliveries.
   Default: every lease the session used, at session end; `SANDBOX_SYNC=each`
   after every call.

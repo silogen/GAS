@@ -15,7 +15,7 @@
 // With `treeBin` (the helper binary, run as this process's own account), the
 // helper never opens this process's files: importPath packs the directory
 // here and sends the tar, and syncBack fetches the sandbox's tar and applies
-// it here, with the helper's own filter and two-rename swap.
+// it here, with the helper's own filter and in-place apply.
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
