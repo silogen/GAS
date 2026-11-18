@@ -340,6 +340,53 @@ test("a lost sandbox releases its leases without sync-back; they stay behind, th
   assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L3"], ["sbx-2", "L2"]]);
 });
 
+test("a sandbox the helper reaped between turns is lost at the turn's settle, not retried; removing the mark lets the host copy seed", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("not_found", 'not found: sandbox "sbx-1"');
+  };
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.reason, r.synced, r.syncError]),
+    [["L2", "sandbox_lost", null, "sandbox_lost"], ["L3", "sandbox_lost", null, "sandbox_lost"]],
+  );
+  assert.equal(ex.ready, null);
+  assert.equal(ex.unsynced.size, 0);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+
+  fs.rmSync(path.join(inSandboxDir(root), "L2"));
+  assert.deepEqual(await ex.settle("L2"), { current: true, inSandbox: false });
+  await ex.close();
+  assert.deepEqual(only(calls, "destroy"), [["destroy", "sbx-1"]]);
+});
+
+test("a released lease whose retry finds its sandbox gone is lost, as is a kept lease's sync", async () => {
+  const root = stateRoot();
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("unavailable", "helper busy");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.deepEqual([...ex.unsynced.keys()], ["L2"]);
+  sandbox.syncBack = async () => {
+    throw new SandboxError("not_found", "reaped");
+  };
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.equal(ex.unsynced.size, 0);
+
+  const kept = executor(stateRoot(), { failSync: "not_found" });
+  await kept.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(kept.ex.stateRoot, "L2"), lease: L2, env: {} });
+  assert.deepEqual(await kept.ex.settle("L2", { keep: true }), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.equal(kept.ex.holds("L2"), false);
+});
+
 test("a lease is marked in-sandbox until its directory comes back, across a gateway restart", async () => {
   const root = stateRoot();
   const marked = (id) => fs.existsSync(path.join(inSandboxDir(root), id));

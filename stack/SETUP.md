@@ -527,7 +527,10 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
-every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
+every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
+files the host lacks, because that sync-back failed (`head_not_synced`) or the
+sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
+reports it, instead of showing the host's older files as the agent's latest. Resumed work keeps its
 own files: `--project` with `--resume` only brings edits out, into the
 checkout that started the work. `axis.project_in` and `axis.project_out` record
 each transfer (counts and a digest, never content); after each pull that

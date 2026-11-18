@@ -656,9 +656,12 @@ export class SessionSandboxExecutor {
         skipped: Array.isArray(synced?.skipped) ? synced.skipped : [],
       };
     } catch (e) {
-      const reason = packBlockReason(e) || e.message || "sync_failed";
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      return { ok: false, reason };
+      if (e.kind === "not_found") {
+        await this.#lost(sandbox);
+        return { ok: false, reason: SANDBOX_LOST };
+      }
+      return { ok: false, reason: packBlockReason(e) || e.message || "sync_failed" };
     }
   }
 
@@ -682,7 +685,12 @@ export class SessionSandboxExecutor {
     } catch {
       return { released: false, synced: null, error: null };
     }
-    const { synced, error } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    if (gone) {
+      this.#emitRelease(sandbox, leaseId, SANDBOX_LOST, null, SANDBOX_LOST);
+      await this.#lost(sandbox);
+      return { released: true, synced: null, error: SANDBOX_LOST };
+    }
     if (synced) this.#handBack(leaseId);
     else this.unsynced.set(leaseId, lease.dir);
     this.log(`released ${leaseId} from sandbox ${sandbox.handle?.sandbox_id} (${reason})`);
@@ -693,10 +701,12 @@ export class SessionSandboxExecutor {
   async #syncBack(sandbox, leaseId, dir) {
     try {
       const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
-      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false };
+      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false };
     } catch (e) {
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind) };
+      // The helper no longer has the sandbox (reaped, or it restarted);
+      // unavailable may pass, so the lease waits for a retry instead.
+      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind), gone: e.kind === "not_found" };
     }
   }
 
@@ -717,9 +727,9 @@ export class SessionSandboxExecutor {
       if (this.unsynced.has(leaseId)) {
         const sandbox = this.ready ? await this.ready.catch(() => null) : null;
         if (sandbox) await this.#retryUnsynced(sandbox, reason, [leaseId]);
-        return this.unsynced.has(leaseId)
-          ? { current: false, inSandbox: true, error: "sync_failed" }
-          : { current: true, inSandbox: true };
+        if (this.unsynced.has(leaseId)) return { current: false, inSandbox: true, error: "sync_failed" };
+        if (this.#held(leaseId)) return { current: false, inSandbox: true, error: SANDBOX_LOST };
+        return { current: true, inSandbox: true };
       }
       if (this.#held(leaseId)) return { current: false, inSandbox: true, error: SANDBOX_LOST };
       return { current: true, inSandbox: false };
@@ -732,7 +742,11 @@ export class SessionSandboxExecutor {
     for (const leaseId of ids) {
       const dir = this.unsynced.get(leaseId);
       if (!dir) continue;
-      const { synced, error } = await this.#syncBack(sandbox, leaseId, dir);
+      const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, dir);
+      if (gone) {
+        await this.#lost(sandbox);
+        return;
+      }
       if (synced) {
         this.unsynced.delete(leaseId);
         this.#handBack(leaseId);
@@ -755,8 +769,9 @@ export class SessionSandboxExecutor {
       if (ready) sandbox = await ready.catch(() => null);
       if (sandbox) await this.#retryUnsynced(sandbox, reason);
       for (const leaseId of [...this.leases.keys()]) await this.#release(leaseId, reason);
+      const lost = !this.ready;
       this.ready = null;
-      if (!sandbox) return;
+      if (!sandbox || lost) return;
       if (this.unsynced.size) {
         this.log(
           `keeping session sandbox ${sandbox.handle?.sandbox_id} for the helper: ` +
