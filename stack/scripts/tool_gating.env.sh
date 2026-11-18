@@ -48,25 +48,163 @@ if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
   done
   unset _t
 fi
+_AXIS_GATING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# GAS_WEBSEARCH_KEY_FILE set: the gateway serves web_search wherever a catalog
+# row names a search provider (gateway/web_search.js); WebSearch stays disallowed.
+if [ -n "${GAS_WEBSEARCH_KEY_FILE:-}" ]; then
+  case ",$AXIS_ALLOWED_TOOLS," in
+    *,mcp__axis__web_search,*) ;;
+    *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_search" ;;
+  esac
+fi
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
-# would bypass the connector. Keep in sync with claude_job.sh historically.
+# would bypass the connector, by its name and by each legacy name Claude Code
+# maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js). Claude Code
+# 2.1.121 still runs KillShell, AgentOutputTool, BashOutputTool and Brief past
+# this list and --tools alike; they reach only its own background tasks (none
+# exist with Bash and Agent closed) and its words to the user, and the
+# gateway's GAS_UNGOVERNED_TOOLS=refuse stops a session that calls one.
 # shellcheck disable=SC2034
-AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate}"
+AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate}"
 
-# Known-good Claude Code pin (warn only — pin is not proof of gating).
+# Known-good Claude Code pin (warn only — pin is not proof of gating). The
+# same release is pinned in stack/harness/releases.json, where the gateway
+# places every model call by its release (shared/harness_release.js).
 # shellcheck disable=SC2034
 CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
 
+# No deferred tool loading, whatever the release. The gateway serves no tool
+# search, so a release that holds tools back until one would hide run from the
+# model: 2.1.316 does, and offers a stub for it (DeferredToolPlaceholder) that
+# --tools does not close. With this set, 2.1.316 offers run up front and no
+# stub, and 2.1.121 qualifies exactly as without it (Halo run 2). The harness
+# in the session VM gets it in its --settings (axis_guest_claude_argv).
+export ENABLE_TOOL_SEARCH=false
+
+# Claude Code's own tools a launch may offer besides the gateway's, nothing
+# that runs, writes or sends:
+#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (TodoWrite); the default
+#   GAS_HARNESS_TOOLS=none         none of them: the launch is --bare
+#   GAS_HARNESS_TOOLS=planning     also its questions and plan mode, as a front
+#                                  end to GAS's planning: the gateway's
+#                                  permission tool takes Claude Code's prompts
+#                                  (--permission-prompt-tool) to GAS's approver.
+#                                  Needs the unified gateway with GAS_PLANNING=on.
+# HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the planning list, which
+# the gateway's strict modes let through.
+#
+# Planning itself is the gateway's submit_plan and ask_user, the same for any
+# harness. They are allowed whenever planning is on (GAS_PLANNING or
+# GAS_PLAN_FIRST, the gateway's settings, or GAS_HARNESS_TOOLS=planning),
+# whatever else the launch offers; without the front end it works the same.
+# shellcheck disable=SC2034
+AXIS_HARNESS_BOOKKEEPING="TodoWrite"
+# shellcheck disable=SC2034
+AXIS_HARNESS_PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
+# shellcheck disable=SC2034
+AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
+# The registry hop's tool (GAS_REGISTRY_HOP=on, the gateway's setting): the
+# gateway installs packages; the harness only asks.
+# shellcheck disable=SC2034
+AXIS_REGISTRY_GATEWAY_TOOLS="mcp__axis__install_packages"
+
+# Whether this launch plans through GAS.
+axis_planning_on() {
+  [ "${GAS_PLANNING:-off}" = on ] || [ "${GAS_PLAN_FIRST:-off}" = on ] || [ "${GAS_HARNESS_TOOLS:-bookkeeping}" = planning ]
+}
+
+# Whether this launch looks for GAS's skill set (stack/shared/skills.js):
+# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR.
+axis_skills_on() {
+  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; }
+}
+
+# GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
+# AXIS_HARNESS_TOOLS, adds those tools (and, when planning is on, the
+# gateway's planning tools) to AXIS_ALLOWED_TOOLS, and sets
+# AXIS_PERMISSION_PROMPT, the flag claude_job.sh adds for planning's front
+# end. Any other value fails.
+axis_harness_tools() {
+  AXIS_PERMISSION_PROMPT=()
+  local add
+  case "${GAS_HARNESS_TOOLS:-bookkeeping}" in
+    none) AXIS_HARNESS_TOOLS="" ;;
+    bookkeeping) AXIS_HARNESS_TOOLS="$AXIS_HARNESS_BOOKKEEPING" ;;
+    planning)
+      AXIS_HARNESS_TOOLS="$AXIS_HARNESS_PLANNING"
+      # shellcheck disable=SC2034
+      AXIS_PERMISSION_PROMPT=(--permission-prompt-tool mcp__axis__permission)
+      ;;
+    *)
+      echo "[gating] FAIL: GAS_HARNESS_TOOLS must be none, bookkeeping or planning, got ${GAS_HARNESS_TOOLS}" >&2
+      return 2
+      ;;
+  esac
+  add="$AXIS_HARNESS_TOOLS"
+  axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
+  [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
+  local t
+  for t in ${add//,/ }; do
+    case ",$AXIS_ALLOWED_TOOLS," in
+      *",$t,"*) ;;
+      *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$t" ;;
+    esac
+  done
+}
+
+# GAS_HARNESS_PROMPT (gas, the default, minimal or native) sets
+# AXIS_HARNESS_PROMPT: the system prompt Claude Code gets
+# (stack/shared/harness_prompt.js). Any other value fails.
+axis_harness_prompt() {
+  case "${GAS_HARNESS_PROMPT:-gas}" in
+    minimal | native | gas) AXIS_HARNESS_PROMPT="${GAS_HARNESS_PROMPT:-gas}" ;;
+    *)
+      echo "[gating] FAIL: GAS_HARNESS_PROMPT must be minimal, native or gas, got ${GAS_HARNESS_PROMPT}" >&2
+      return 2
+      ;;
+  esac
+}
+
+# GAS's prompt for a launch here: the planned file (GAS_SYSTEM_PROMPT_FILE), or
+# the same text from harness_launch.mjs for a probe that has no plan.
+axis_gas_prompt() {
+  if [ -n "${GAS_SYSTEM_PROMPT_FILE:-}" ]; then
+    cat "$GAS_SYSTEM_PROMPT_FILE"
+  else
+    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)"
+  fi
+}
+
 # How Claude Code is kept from settings, MCP servers and built-in tools the
-# launcher did not choose; call it in the directory Claude Code runs in. With
-# CLAUDE_HOOK=log, --bare would also skip the PreToolUse hook, so the same
-# isolation comes flag by flag, with --bare's system prompt (see claude_job.sh).
+# launcher did not choose; call it in the directory Claude Code runs in.
+# --bare skips the PreToolUse hook, offers no built-in tool at all and has its
+# own minimal system prompt, so a launch that passes anything of its own
+# (CLAUDE_HOOK=log, the bookkeeping tools, which the default launch offers,
+# project memory, GAS's skills, a system prompt other than the minimal one)
+# gets the same isolation flag by flag, with the prompt GAS_HARNESS_PROMPT
+# names: minimal, --bare's (see claude_job.sh); native, Claude Code's own; gas,
+# GAS's. GAS_HARNESS_TOOLS=none with nothing else is --bare. Fails on a
+# GAS_HARNESS_TOOLS or GAS_HARNESS_PROMPT it does not know.
 axis_isolation_flags() {
-  if [ "${CLAUDE_HOOK:-off}" = log ]; then
+  axis_harness_tools || return 2
+  axis_harness_prompt || return 2
+  if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ] ||
+    axis_skills_on || [ "$AXIS_HARNESS_PROMPT" != minimal ]; then
     # shellcheck disable=SC2034
-    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools ""
-      --system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")")
+    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS")
+    case "$AXIS_HARNESS_PROMPT" in
+      minimal) AXIS_ISOLATION+=(--system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")") ;;
+      gas)
+        local text
+        text="$(axis_gas_prompt)" && [ -n "$text" ] || {
+          echo "[gating] FAIL: GAS_HARNESS_PROMPT=gas, and GAS's prompt cannot be read" >&2
+          return 2
+        }
+        AXIS_ISOLATION+=(--system-prompt "$text")
+        ;;
+    esac
   else
     # shellcheck disable=SC2034
     AXIS_ISOLATION=(--bare)
@@ -118,26 +256,128 @@ axis_product_stage3_defaults() {
 axis_product_launch_prep() {
   axis_product_stage3_defaults
   axis_seal_config
-  axis_isolation_flags
-  axis_wrap_required_gate
+  axis_isolation_flags || return 2
+  axis_wrap_required_gate || return 2
+}
+
+# What a launch appends to Claude Code's system prompt, as claude_job.sh does
+# for a host launch: the project memory, then GAS's skills list, with a blank
+# line between.
+#   axis_append_text MEMORY_FILE SKILLS_FILE
+axis_append_text() {
+  local text="" f
+  for f in "$@"; do
+    [ -n "$f" ] && text="${text:+$text$'\n\n'}$(cat "$f")"
+  done
+  printf '%s' "$text"
 }
 
 # HARNESS_ARGV for HARNESS_IN_VM=1: the claude on the read-only harness drive
 # (pack_claude_harness_tree.sh), one prompt, the same tool lists as a host
 # launch, MCP over HTTP to the gateway. The gateway refuses to start without
 # a HARNESS_ARGV.
+#
+# What the launch opens of Claude Code is a host launch's, in the guest's own
+# directory (HARNESS_CWD): GAS_HARNESS_TOOLS flag by flag instead of --bare,
+# planning's permission tool, and GAS_PROJECT_MEMORY, which harness_launch.mjs
+# reads and screens here, on the host, from the work's checkout (WORKDIR, else
+# this directory), and which goes into the argv the harness receipt covers.
+# GAS_HARNESS_PROMPT=gas passes GAS's prompt, planned here for the guest's
+# directory, and native none, so the guest runs Claude Code's own. GAS's skill
+# set is planned here too, for /skills, the helper's read-only drive: the
+# launcher asks the helper at SANDBOX_SOCKET what its drive holds, and a set
+# that misses its pin asks a person through APPROVER_GATEWAY_SOCKET before the
+# launch goes on without it. The list follows the memory in the one
+# --append-system-prompt (axis_append_text).
+# Memory plans the guest's conversation (work_conversation.mjs, unless
+# GAS_CONVERSATION=off): its directory beside the ledger keeps the work's pin,
+# and the guest runs under its id. Its transcript stays in the VM, so each
+# launch starts the conversation afresh and the pin goes on with the work.
+# The guest's environment is the gateway's, so ENABLE_TOOL_SEARCH=false, and
+# planning's MCP tool timeout, come in Claude Code's own --settings. HARNESS_ARGV
+# reaches the gateway as one environment string, which Linux caps, as it caps
+# each argument, at 128 KiB: a launch past that stops. Exports
+# GAS_HARNESS_LAUNCH and GAS_HARNESS_CONVERSATION_ID for the gateway started
+# after it.
 #   axis_guest_claude_argv "<prompt>"
 axis_guest_claude_argv() {
   if [ -z "${1:-}" ]; then
     echo "[gating] FAIL: axis_guest_claude_argv needs the prompt the guest claude runs (-p)" >&2
     return 2
   fi
-  HARNESS_ARGV="$(python3 -c 'import json, sys
-prompt, allowed, disallowed = sys.argv[1:4]
-print(json.dumps(["/harness/bin/claude", "-p", prompt,
-  "--bare", "--mcp-config", "/home/harness/.mcp.json",
+  axis_harness_tools || return 2
+  axis_harness_prompt || return 2
+  local append="" session="" timeout="" plan conv_dir="" launch text="" f cwd="${HARNESS_CWD:-/home/harness}"
+  local -a isolation=(--bare)
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] || [ "$AXIS_HARNESS_PROMPT" != minimal ] || axis_skills_on; then
+    if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
+      plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
+        echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
+        return 2
+      }
+      conv_dir="$(eval "$plan"; printf '%s' "$CLAUDE_CONFIG_DIR")"
+      session="$(eval "$plan"; printf '%s' "$GAS_HARNESS_CONVERSATION_ID")"
+      export GAS_HARNESS_CONVERSATION_ID="$session"
+    fi
+    launch="$(CLAUDE_CONFIG_DIR="$conv_dir" GAS_HARNESS_CONVERSATION_ID="$session" HARNESS_IN_VM=1 \
+      node "$_AXIS_SCRIPTS/harness_launch.mjs" plan --workdir "${WORKDIR:-$(pwd -P)}" --prompt-cwd "$cwd")" || {
+      echo "[gating] FAIL: cannot plan what the guest launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY, GAS_HARNESS_PROMPT, GAS_SKILLS)" >&2
+      return 2
+    }
+    GAS_PROJECT_MEMORY_FILE=""
+    GAS_SKILLS_FILE=""
+    GAS_SYSTEM_PROMPT_FILE=""
+    eval "$launch"
+    append="$(axis_append_text "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE")"
+    [ -n "$GAS_SYSTEM_PROMPT_FILE" ] && text="$(cat "$GAS_SYSTEM_PROMPT_FILE")"
+    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
+      [ -n "$f" ] && rm -rf "$(dirname "$f")"
+    done
+  fi
+  # A host launch's isolation, flag by flag, with the prompt GAS_HARNESS_PROMPT
+  # names, in the guest's directory: native passes none, so Claude Code's own.
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ] || [ "$AXIS_HARNESS_PROMPT" != minimal ] || axis_skills_on; then
+    isolation=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS")
+    case "$AXIS_HARNESS_PROMPT" in
+      minimal) isolation+=(--system-prompt "$(printf 'CWD: %s\nDate: %s' "$cwd" "$(date +%F)")") ;;
+      gas)
+        [ -n "$text" ] || {
+          echo "[gating] FAIL: GAS_HARNESS_PROMPT=gas, and the plan gave no prompt for the guest" >&2
+          return 2
+        }
+        isolation+=(--system-prompt "$text")
+        ;;
+    esac
+  fi
+  axis_planning_on && timeout="${MCP_TOOL_TIMEOUT:-660000}"
+  # The prompt and the appended text come on stdin, so their size is checked
+  # here instead of failing python's own start.
+  HARNESS_ARGV="$(printf '%s\0%s' "$1" "$append" | python3 -c 'import json, sys
+allowed, disallowed, session, timeout = sys.argv[1:5]
+prompt, append = sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0", 1)
+argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[5:]]
+if append:
+    argv += ["--append-system-prompt", append]
+if session:
+    argv += ["--session-id", session]
+env = {"ENABLE_TOOL_SEARCH": "false"}
+if timeout:
+    env["MCP_TOOL_TIMEOUT"] = timeout
+argv += ["--settings", json.dumps({"env": env}),
+  "--mcp-config", "/home/harness/.mcp.json",
   "--allowedTools", allowed, "--disallowedTools", disallowed,
-  "--permission-mode", "acceptEdits"]))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  "--permission-mode", "acceptEdits"]
+out = json.dumps(argv, ensure_ascii=False)
+# Linux caps one argument, and one environment string, at 128 KiB with its NUL.
+limit = 128 * 1024 - 1
+longest = max(len(a.encode("utf-8", "surrogateescape")) for a in argv)
+whole = len(("HARNESS_ARGV=" + out).encode("utf-8", "surrogateescape"))
+if max(longest, whole) > limit:
+    sys.exit(f"[gating] FAIL: the guest launch is {whole} bytes as HARNESS_ARGV, its longest argument {longest}: "
+        f"past the {limit + 1} bytes Linux allows one argument or environment string. "
+        "Shorten the prompt, the project memory or the skill set")
+print(out)' "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$session" "$timeout" \
+    "${isolation[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV
 }
 

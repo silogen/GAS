@@ -21,7 +21,7 @@ const row = (over) => defineProfile({ ...ROW, ...over });
 test("claude-code: the gateway's tools as mcp__<server>__<tool>, and its bookkeeping", () => {
   const cc = HARNESS_PROFILES["claude-code"];
   assert.deepEqual(cc.wires, ["anthropic-messages"]);
-  assert.deepEqual(cc.bookkeeping, ["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
+  assert.deepEqual(cc.bookkeeping, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
   const n = toolNaming({ profile: cc, server: "axis" });
   assert.equal(n.spell("run"), "mcp__axis__run");
   assert.deepEqual(n.names("qa__ask"), ["mcp__axis__qa__ask"]);
@@ -129,7 +129,7 @@ test("strip needs MCP names with a fixed prefix: OpenCode and Copilot CLI refuse
   );
   for (const id of ["opencode", "copilot-cli"]) {
     assert.throws(() => ingressConfig({ GAS_HARNESS: id, GAS_UNGOVERNED_TOOLS: "strip" }), /strip cannot tell another MCP server's tools .*use strip-all or refuse/);
-    assert.throws(() => ingressConfig({ GAS_HARNESS: id }, { production: true }), /use strip-all or refuse/, "strip is production's default");
+    assert.equal(ingressConfig({ GAS_HARNESS: id }, { production: true }).stripAll, true, "strip-all is production's default");
     assert.equal(ingressConfig({ GAS_HARNESS: id, GAS_UNGOVERNED_TOOLS: "strip-all" }).harness.id, id);
     assert.equal(ingressConfig({ GAS_HARNESS: id }).harness.id, id, "keep, the default outside production");
   }

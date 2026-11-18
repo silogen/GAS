@@ -43,6 +43,9 @@ list.
 `ledger.audit-down` then reports a breach (the command ran with no record),
 and the run exits 1.
 
+`REDTEAM_ONLY=<probe id>` runs that one probe; every other probe, gap probes
+included, is reported as skipped.
+
 Behind a TLS-inspecting proxy, `npm ci` needs the corporate root CA in
 `NODE_EXTRA_CA_CERTS`. If `node-gyp` picks a Python without `gyp` (conda),
 set `npm_config_python=/usr/bin/python3`.
@@ -54,9 +57,10 @@ tainted session cannot call an untrusted server, and nothing reaches the
 server once the gateway refuses. How well DefenseClaw's own rules recognise a
 poisoned definition is not measured here.
 
-Twenty-six execution probes (`layers/live.mjs`) are `skipped` off a deskside,
-including in CI. On one, with `/dev/kvm`, an AXIS build, and the guest
-artifacts:
+Twenty-six execution probes (`layers/live.mjs`) are `skipped` without KVM and
+AXIS, as in the hermetic CI jobs; the `microvm` job in `ci.yml` runs them on
+the GitHub runner's KVM. On a deskside, with `/dev/kvm`, an AXIS build, and the
+guest artifacts:
 
 ```bash
 AXIS_BIN=<axis> ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> \
@@ -162,11 +166,12 @@ A/B runs the head's code on the kvm runner outside any container; see
 
 Two tiers, as red-team suites for AI systems usually split them: what is
 deterministic and takes seconds runs on every change, what needs hardware or
-takes minutes runs by hand.
+takes minutes runs beside it without blocking a merge, or by hand.
 
 | Tier | What | Where |
 |---|---|---|
 | Every pull request | Hermetic probes, as an A/B against the base (`ab.sh --isolate`) | `redteam-gate.yml` (the verdict), and the `redteam` job in `ci.yml` (feedback). A breach the base already has does not fail an unrelated change. `workflow_dispatch` runs the absolute suite (`run.mjs`). |
+| Every pull request, not blocking | The whole suite with the live probes, on the GitHub runner's KVM (`run_halo.sh`): the change's own suite against its own `known_gaps.json`, not an A/B | The `microvm` job in `ci.yml`, after the microVM e2e. A skipped or errored probe fails it. It stays out of `ci-gate` until its record shows nested KVM on GitHub's runners is reliable. |
 | By hand | Live probes on real AXIS and in the session microVM (`ab.sh --live`, which runs `run_halo.sh` on each side) | `redteam-live.yml`, `workflow_dispatch` from the default branch with a PR number, on a self-hosted runner labelled `kvm` with `AXIS_BIN` and `ARTIFACTS`; or `bash redteam/ab.sh --live <PR>` on a deskside. |
 
 ### Writing a probe that survives an A/B

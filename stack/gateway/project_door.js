@@ -14,7 +14,13 @@
 //                    { root, lease_id, files: { rel: { sha256, size, exec } } }.
 //                    When the session sandbox holds the head lease, it is synced
 //                    back first, at most every GAS_PROJECT_SYNC_MS (3000; 0 never),
-//                    so edits arrive without SANDBOX_SYNC=each.
+//                    so edits arrive without SANDBOX_SYNC=each. Refused (409)
+//                    while the host copy is behind the sandbox's: the last
+//                    sync-back failed (head_not_synced), or the sandbox that
+//                    held it is gone and its in-sandbox mark stands
+//                    (sandbox_lost, tool_plane/session_sandbox.js). The client
+//                    reports why, instead of passing the host's older files
+//                    off as the agent's latest.
 //   send(paths, out) those files from the head, as frames.
 //                    Both are refused (409, work_ambiguous) while `outRefused()`
 //                    names a reason: with LEMON_CLASSIFY=off, more than one of
@@ -46,6 +52,7 @@ import {
   treeDigest,
   writeFrames,
 } from "../shared/project_tree.js";
+import { SANDBOX_LOST, SANDBOX_LOST_TEXT, markedInSandbox } from "./tool_plane/session_sandbox.js";
 import { holdsNoWork, readHead } from "./tool_plane/workspace_seed.js";
 
 const DEFAULT_MAX_BYTES = 4 * 1024 ** 3;
@@ -85,7 +92,9 @@ export function createProjectDoor({
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
   const maxFiles = intFromEnv(env.GAS_PROJECT_MAX_FILES, DEFAULT_MAX_FILES);
   const syncMs = intFromEnv(env.GAS_PROJECT_SYNC_MS, DEFAULT_SYNC_MS);
-  let lastSync = { lease: null, at: 0 };
+  // `failed`: the sync-back's error, or null, shared by pulls that overlap it.
+  // `at`: when it settled; Infinity while it runs, however long it queues.
+  let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
   // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
   const facts = new Map();
 
@@ -148,14 +157,29 @@ export function createProjectDoor({
 
   async function freshHead(work) {
     const lease = headOf(work);
-    if (syncMs > 0 && executor?.holds?.(lease) && executor.syncLease) {
-      const t = now();
-      if (lastSync.lease !== lease || t - lastSync.at >= syncMs) {
-        lastSync = { lease, at: t };
-        const synced = await executor.syncLease(lease).catch((e) => ({ ok: false, reason: e.message }));
-        if (!synced?.ok) log(`project: sync of ${lease} before a pull failed: ${synced?.reason}`);
+    const held = () => Boolean(executor?.holds?.(lease));
+    if (held() && syncMs > 0 && executor.syncLease) {
+      if (lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
+        const sync = { lease, at: Infinity, failed: null };
+        sync.failed = executor
+          .syncLease(lease)
+          .then(
+            (s) => (s?.ok ? null : s?.reason || "sync_failed"),
+            (e) => e?.message || "sync_failed",
+          )
+          .then((why) => {
+            sync.at = now();
+            if (why) log(`project: sync of ${lease} before a pull failed: ${why}`);
+            return why;
+          });
+        lastSync = sync;
       }
+      const why = await lastSync.failed;
+      // The hold may end while the sync-back waits (a release or idle close ahead
+      // of it in the executor's queue, a lost sandbox, an approver stop): not_imported.
+      if (why && held()) throw new ProjectRefused("head_not_synced", `the sandbox's latest files of ${lease} did not reach the host (${why})`);
     }
+    if (!held() && markedInSandbox(root, lease)) throw new ProjectRefused(SANDBOX_LOST, SANDBOX_LOST_TEXT);
     return lease;
   }
 

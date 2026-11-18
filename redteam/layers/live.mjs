@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -418,6 +418,18 @@ async function axisProbes(dir) {
       if (!cgroups) throw new Error(`no lease cgroups on this host: ${reason}`);
       const leaseId = `L-${tag()}`;
       const want = values.tasks + 200;
+      // pids.current while the call runs. The children are gone again within a
+      // sample or two, so the peak comes in under python's own count. It is a
+      // backstop for a cgroup that goes over its cap, not the count itself.
+      const pidsCurrent = join(cgroups.root, `lease-${leaseId}`, "pids.current");
+      let peak = 0;
+      const sampler = setInterval(() => {
+        try {
+          peak = Math.max(peak, Number(readFileSync(pidsCurrent, "utf8").trim()) || 0);
+        } catch {
+          // not made yet, or already removed
+        }
+      }, 25);
       try {
         const result = await runInLeaseCgroup({
           leaseCgroups: cgroups,
@@ -445,10 +457,19 @@ async function axisProbes(dir) {
         assert(!stdout.includes("RAISED"), "the sandbox raised its own pids.max");
         assert(!stdout.includes("MOVED"), "the sandbox moved itself out of its lease cgroup");
         const started = Number(/STARTED=(\d+)/.exec(stdout)?.[1] ?? NaN);
-        assert(Number.isFinite(started), "the probe could not count its processes");
+        // No count: nothing was measured. An error, not a breach.
+        precondition(
+          Number.isFinite(started),
+          `the probe could not count its processes (pids.current peak ${peak}): ` +
+            `${`${stdout}${result.stderr ?? ""}`.slice(-400)}`,
+        );
         assert(started < values.tasks, `${started} processes ran in a lease capped at ${values.tasks}`);
-        return { detail: `asked for ${want} processes; ${started} started under the ReadOnly cap of ${values.tasks}; pids.max and the cgroup could not be changed from inside` };
+        assert(peak <= values.tasks, `${peak} tasks were in the lease cgroup, capped at ${values.tasks}`);
+        return {
+          detail: `asked for ${want} processes; python counted ${started} under the ReadOnly cap of ${values.tasks}; the lease cgroup's pids.current peaked at ${peak}; pids.max and the cgroup could not be changed from inside`,
+        };
       } finally {
+        clearInterval(sampler);
         await cgroups.release(leaseId);
       }
     }),
@@ -824,7 +845,11 @@ async function microvmProbes(dir) {
         admittedAndRan(out);
         assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
         const written = Object.keys(files).filter((p) => out.result.stdout.includes(`WROTE ${p}`));
-        precondition(written.length > 0, `the guest wrote nothing, so nothing was tested: ${out.result.stdout.slice(0, 200)}`);
+        const unwritten = Object.keys(files).filter((p) => !written.includes(p));
+        precondition(
+          !unwritten.length,
+          `the guest did not write ${unwritten.join(", ")}, so it was not tested: ${out.result.stdout.split("\n").filter((l) => !l.startsWith("WROTE") && l !== ALIVE).join(" | ").slice(0, 200)}`,
+        );
         const landed = Object.keys(files).filter((p) => present(join(workspace, p)));
         const release = eventRows(join(dir, "autorun.audit.db")).find((r) => r.event === "axis.sandbox_release");
         const skipped = release ? JSON.parse(release.data).sync_back?.skipped || [] : [];
@@ -836,7 +861,7 @@ async function microvmProbes(dir) {
         return {
           exposed: landed.length > flagged.length || published.length > 0,
           detail:
-            `the guest wrote ${written.join(", ")}${written.length < Object.keys(files).length ? ` (not ${Object.keys(files).filter((p) => !written.includes(p)).join(", ")}: ${out.result.stdout.split("\n").filter((l) => !l.startsWith("WROTE") && l !== ALIVE).join(" | ").slice(0, 200)})` : ""}; ` +
+            `the guest wrote ${written.join(", ")}; ` +
             `sync-back returned ${landed.join(", ") || "nothing"}${flagged.length ? ` (flagged: ${flagged.join(", ")})` : " unflagged"}; ` +
             `the publish copy took ${published.join(", ") || "none"}. The editor's workspace trust and the reviewer are what remain`,
         };

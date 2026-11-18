@@ -183,7 +183,7 @@ export async function runTwoTreePoster({ workdir, env = process.env } = {}) {
     if (!Array.isArray(row.event.admission.evidence)) {
       throw new Error("evidence[] must be an array");
     }
-    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness"]);
+    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness", "memory"]);
     for (const item of row.event.admission.evidence) {
       if (!liveKinds.has(item.kind)) {
         throw new Error(`unexpected evidence kind ${item.kind}`);

@@ -9,10 +9,17 @@
 # and the credential proxy's tickets), then what it still needs. Exit 1 on any FAIL.
 #
 #   [GAS_PORT=13400] bash stack/platforms/halo/probe_service_accounts.sh
+#
+# With --harness vm the gateway serves only /run/gas-channel/http.sock, for gas
+# and gas-sandbox: then the desk user must not reach it, and no TCP port either;
+# the session door's answer below is what shows the gateway up.
 set -uo pipefail
 
 [ "$(id -u)" != 0 ] || { echo "run as the desk user, not root" >&2; exit 2; }
 PORT="${GAS_PORT:-13400}"
+CHANNEL=/run/gas-channel
+VM=0
+[ -d "$CHANNEL" ] && VM=1
 pass=0 fail=0
 ok(){ pass=$((pass + 1)); printf 'PASS  %s\n' "$*"; }
 bad(){ fail=$((fail + 1)); printf 'FAIL  %s\n' "$*"; }
@@ -52,6 +59,7 @@ else
   done
   [ ! -S /run/gas-approver/gateway.sock ] || denied "cannot connect to the approver's gateway socket" connect /run/gas-approver/gateway.sock
   [ ! -S /run/gas-cred/ticket.sock ] || denied "cannot connect to the credential proxy's ticket socket" connect /run/gas-cred/ticket.sock
+  [ "$VM" = 0 ] || denied "cannot connect to the gateway's channel socket" connect "$CHANNEL/http.sock"
 fi
 
 echo "== processes =="
@@ -121,8 +129,9 @@ else
 fi
 expect_group gas-session gas "$(id -un)"
 ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
+[ "$VM" = 0 ] || expect_group gas-channel-socket gas gas-sandbox
 in_group=0
-for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket; do
+for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
 done
 [ "$in_group" = 1 ] || ok "$(id -un) is in no GAS service or socket group"
@@ -199,7 +208,15 @@ else
   bad "no ledger snapshot yet in /var/lib/gas-audit (it appears after the broker's first checkpoint)"
 fi
 code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/mcp")"
-[ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:$PORT and wants its token" || bad "the gateway on 127.0.0.1:$PORT answered ${code:-nothing}"
+if [ "$VM" = 1 ]; then
+  got="$(stat -c '%U %G %a' "$CHANNEL" 2>/dev/null)"
+  [ "$got" = "gas gas-channel-socket 710" ] && ok "the gateway's channel ($CHANNEL) is gas's, open to group gas-channel-socket only" \
+    || bad "the gateway's channel $CHANNEL is ${got:-missing}"
+  [ "$code" = 000 ] && ok "the gateway binds no TCP port: nothing answers on 127.0.0.1:$PORT" \
+    || bad "something answers on 127.0.0.1:$PORT ($code), where the gateway binds nothing in vm mode"
+else
+  [ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:$PORT and wants its token" || bad "the gateway on 127.0.0.1:$PORT answered ${code:-nothing}"
+fi
 
 echo
 echo "$pass passed, $fail failed"

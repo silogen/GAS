@@ -3,24 +3,34 @@
 //
 // SPDX-License-Identifier: MIT
 
-// gas-approve: decide held turns and held commands on the approver's admin socket.
+// gas-approve: decide held turns, held commands, held searches and plans, and
+// answer the agent's questions, on the approver's admin socket. A search's
+// approval approves that query only.
 //
 //   gas-approve list
+//   gas-approve show <approval_id>           the whole plan, with its digest, or question
 //   gas-approve approve <approval_id>
-//   gas-approve approve <approval_id> --clear-taint <reason>
+//   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
+//   gas-approve approve <approval_id> [<plan digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
+//   gas-approve answer <approval_id> <answer>
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
 // approver from the kernel, not from the name sent here, and refuses an
 // approve from the session that asked; on Windows it records this name.
+//
+// A held command is listed whole. A command, or a line of a plan, a question
+// or a package list, that holds a control or invisible character is listed
+// quoted, with those characters escaped (show.js).
 
 import { userInfo } from "node:os";
 
 import { requestOnce } from "./protocol.js";
+import { hasUnshown, shown } from "./show.js";
 
 const socketPath = process.env.APPROVER_ADMIN_SOCKET || "/run/gas-approver/admin.sock";
 const [cmd, arg, ...rest] = process.argv.slice(2);
@@ -28,9 +38,44 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | approve <id> [--clear-taint <reason>] | deny <id> [reason] | stop <session> [reason]",
+    "usage: gas-approve list | show <id> | approve <id> [<plan digest>] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
   );
   process.exit(64);
+}
+
+const indent = (text, n = 12) =>
+  String(text ?? "")
+    .split("\n")
+    .slice(0, n)
+    .map((l) => `    | ${shown(l)}`)
+    .join("\n");
+
+/** A plan or a question, as a person reads it before deciding. */
+function printProposal(p, { whole = false } = {}) {
+  if (p.kind === "plan") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
+    console.log(indent(p.plan, whole ? Infinity : 12));
+    if (whole) console.log(`    approve this plan with: gas-approve approve ${p.approval_id} ${p.plan_digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
+    return true;
+  }
+  if (p.kind === "packages") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${shown(p.registry)} (${p.stage}) waiting ${age(p.requested_at)}`);
+    const listed = whole ? p.packages : p.packages.slice(0, 20);
+    for (const k of listed) {
+      console.log(`    ${String(k.class || "").padEnd(5)}  ${shown(k.name)}${k.why ? `  ${shown(k.why)}` : ""}${k.required_by ? `  (for ${shown(k.required_by)})` : ""}`);
+    }
+    if (listed.length < p.packages.length) console.log(`    (${p.packages.length - listed.length} more: gas-approve show ${p.approval_id})`);
+    return true;
+  }
+  if (p.kind === "question") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} question${p.header ? ` [${shown(p.header)}]` : ""} waiting ${age(p.requested_at)}`);
+    console.log(indent(p.question, whole ? Infinity : 12));
+    if (p.options?.length) console.log(`    options: ${p.options.map(shown).join(" | ")}`);
+    console.log(`    answer with: gas-approve answer ${p.approval_id} "<answer>"`);
+    return true;
+  }
+  return false;
 }
 
 function age(sec) {
@@ -46,50 +91,79 @@ function printRequester(r) {
   if (r) console.log(`    asked by ${r.user ?? "?"} (uid ${r.uid ?? "?"}, ${r.source ?? "unknown"})`);
 }
 
-// Where the content came from and why it tainted come first.
-function printTaint(t, id) {
+// Where the content came from and why it tainted come first. A taint is
+// cleared on a held turn or a plan, so a held command or fetch does not say how.
+function printTaint(t, id, kind = "turn") {
   if (!t) return;
+  if (t.cleared) {
+    const at = Number.isInteger(t.cleared.turn) ? ` at turn ${t.cleared.turn}` : "";
+    console.log(`    taint cleared by ${t.cleared.by || "?"}${at}: ${t.cleared.reason || "no reason recorded"}`);
+    return;
+  }
   const rules = t.rule_ids?.length ? ` [${t.rule_ids.join(",")}]` : "";
   const since = Number.isInteger(t.since_turn) ? ` since turn ${t.since_turn}` : "";
-  console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.join(", ") || "unknown tool"}${rules}`);
+  console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.map(shown).join(", ") || "unknown tool"}${rules}`);
   for (const e of t.evidence ?? []) {
-    const why = e.consult_reason ? ` (${e.consult_reason})` : "";
-    console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
+    const why = e.consult_reason ? ` (${shown(e.consult_reason)})` : "";
+    console.log(`      ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
-  console.log(`    clear with: gas-approve approve ${id} --clear-taint "<why this content is safe>"`);
+  if (kind === "turn" || kind === "plan") {
+    console.log(`    clear with: gas-approve approve ${id}${kind === "plan" ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
+  }
 }
 
 let msg;
 if (cmd === "list") msg = { op: "list" };
-else if (cmd === "approve" && arg && rest[0] === "--clear-taint") {
-  const reason = rest.slice(1).join(" ").trim();
-  if (!reason) usage();
-  msg = { op: "approve", approval_id: arg, approver, clear_taint: { reason } };
-} else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
+else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
+else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, approver, answer: rest.join(" ").trim() };
+else if (cmd === "approve" && arg) {
+  const words = [...rest];
+  const plan_digest = /^sha256:[0-9a-f]{64}$/.test(words[0] ?? "") ? words.shift() : undefined;
+  if (words[0] === "--clear-taint") {
+    const reason = words.slice(1).join(" ").trim();
+    if (!reason) usage();
+    msg = { op: "approve", approval_id: arg, approver, plan_digest, clear_taint: { reason } };
+  } else msg = { op: "approve", approval_id: arg, approver, plan_digest, reason: words.join(" ") || null };
+} else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
 else usage();
 
 try {
-  const reply = await requestOnce(socketPath, msg);
+  // An approve that clears a taint is answered once the gateway says what it did.
+  const reply = await requestOnce(socketPath, msg, msg.clear_taint ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
   }
-  if (reply.type === "list") {
+  if (reply.type === "approval") {
+    if (!printProposal(reply.approval, { whole: true })) console.log(JSON.stringify(reply.approval, null, 2));
+  } else if (reply.type === "list") {
     if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
+      if (printProposal(p)) {
+        printTaint(p.taint, p.approval_id, p.kind);
+        continue;
+      }
       if (p.kind === "command") {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
-        console.log(`    $ ${p.command}`);
+        console.log(`    $ ${shown(p.command)}`);
+        if (hasUnshown(p.command)) console.log("    (quoted: it holds control or invisible characters, shown escaped)");
         printRequester(p.requester);
-        printTaint(p.taint, p.approval_id);
+        printTaint(p.taint, p.approval_id, "command");
         continue;
       }
       if (p.kind === "web_fetch") {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : p.reason || "fetch";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} fetch [${rules}] waiting ${age(p.requested_at)}`);
-        console.log(`    ${p.url}`);
+        console.log(`    ${shown(p.url)}`);
+        printTaint(p.taint, p.approval_id, "web_fetch");
+        continue;
+      }
+      if (p.kind === "search") {
+        const why = [p.reason, ...(p.rule_ids ?? [])].filter(Boolean).join(",") || "held";
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} search via ${p.provider} [${why}] waiting ${age(p.requested_at)}`);
+        console.log(`    ? ${p.query}`);
         printTaint(p.taint, p.approval_id);
         continue;
       }
@@ -100,9 +174,15 @@ try {
     }
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
+  } else if (cmd === "answer") {
+    console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {
-    const cleared = msg.clear_taint ? " and cleared the session's taint" : "";
-    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${reply.approver ?? approver}`);
+    const who = reply.approver ?? approver;
+    const ct = msg.clear_taint ? reply.clear_taint : null;
+    if (!msg.clear_taint) console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg} as ${who}`);
+    else if (ct?.cleared === true) console.log(`approved ${arg} and cleared the session's taint as ${who}`);
+    else if (ct?.cleared === false) console.log(`approved ${arg} as ${who}, and the gateway did not clear the taint: ${ct.why || "it gave no reason"}`);
+    else console.log(`approved ${arg} as ${who}, and the taint may still be in force: ${ct?.why || "the approver service did not say what the gateway did"}`);
   }
 } catch (e) {
   console.error(`gas-approve: ${socketPath}: ${e.message}`);
