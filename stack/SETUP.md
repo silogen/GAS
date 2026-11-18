@@ -32,7 +32,11 @@ The `sqlite3` command-line tool is optional, only to hand-query the audit DB
 (`sudo apt-get install sqlite3`); the gateway uses better-sqlite3 from npm.
 
 No `sudo`, no privileged sandbox: everything installs under `$HALO_TOOLS` and the
-policy is the unprivileged `platforms/halo/axis-policy-native.yaml`.
+policy is the unprivileged `platforms/halo/axis-policy-native.yaml`. One
+exception, for the microVM on Ubuntu 24.04: bubblewrap needs an AppArmor
+profile, loaded once with `sudo bash platforms/halo/bwrap_userns.sh --install`.
+`install.sh` skips the microVM and names that command when it is missing;
+`install_service_accounts.sh` loads it itself.
 
 ## 1. Reproduce from scratch
 

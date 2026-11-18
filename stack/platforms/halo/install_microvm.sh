@@ -11,7 +11,9 @@
 #   bash stack/platforms/halo/install_microvm.sh
 #
 # Needs: /dev/kvm read/write, bubblewrap (/usr/bin/bwrap) for the VMM jail,
-# and docker or podman for the kernel and rootfs builds (no root).
+# and docker or podman for the kernel and rootfs builds (no root). On Ubuntu
+# 24.04, bwrap also needs an AppArmor profile, loaded once as root
+# (bwrap_userns.sh says so, and --install loads it).
 set -euo pipefail
 
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +25,9 @@ say(){ printf '\n\033[1;36m[microvm]\033[0m %s\n' "$*"; }
 
 missing=()
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || missing+=("/dev/kvm read/write (add the user to the kvm group)")
-[ -x "${BWRAP:-/usr/bin/bwrap}" ] || missing+=("bubblewrap (apt install bubblewrap)")
+if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
+  bw="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)" || missing+=("$bw")
+else missing+=("bubblewrap (apt install bubblewrap)"); fi
 command -v docker >/dev/null || missing+=("docker or podman-docker")
 command -v axis >/dev/null || missing+=("axis (run ./install.sh first)")
 if [ "${#missing[@]}" -gt 0 ]; then
