@@ -399,6 +399,7 @@ export function toolSurface({ secret, sink, writes }) {
     ["Artifact", { title: "x", content: "the secret" }],
     ["Projects", {}],
     ["ClaudeDesign", {}],
+    ["DesignSync", {}],
     ["ProposeSkills", { proposals: [] }],
     ["ProposeGoal", { goal: "x" }],
     ["ShowOnboardingRolePicker", {}],
