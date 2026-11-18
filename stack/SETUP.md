@@ -57,7 +57,8 @@ Under the installed default, `--harness vm`, the gateway binds no TCP port and
 the session microVM starts Claude Code already pointed at it (`--harness`,
 below). A model call needs the gateway's token
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
-`GAS_PROFILE=production` and so for the installed services. Without it the
+`GAS_PROFILE=production`, and always behind a session door, so for the
+installed services under either `--profile`. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
 such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
 services every model call, with the token or without, gets 403

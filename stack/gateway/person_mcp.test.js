@@ -154,7 +154,9 @@ async function world() {
     await gw.personReady();
     const harness = new Client({ name: "harness", version: "0.1.0" });
     await harness.connect(
-      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), { requestInit: { headers: { Authorization: "Bearer tok" } } }),
+      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${started?.body?.token ?? "tok"}` } },
+      }),
     );
     clients.push(harness);
     const call = async () => {

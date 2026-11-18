@@ -773,7 +773,7 @@ test("the gateway runs nothing until the session's user is bound, then records t
   }
 });
 
-test("another desk user cannot call into a live session: no token at the door, and the pinned one opens neither /mcp nor model calls", async () => {
+test("another desk user cannot call into a live session: no token at the door, and the pinned one opens neither /mcp nor model calls, under any profile", async () => {
   const dir = mkdtempSync(join(tmpdir(), "session-door-token-"));
   const kernel = fakeKernel();
   const deskUsers = join(dir, "desk-users");
@@ -787,7 +787,7 @@ test("another desk user cannot call into a live session: no token at the door, a
     AXIS_SESSION: "gw-token",
     LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
-    GATEWAY_MODEL_AUTH: "token",
+    GATEWAY_MODEL_AUTH: "off",
     GATEWAY_DESK_USERS_FILE: deskUsers,
     GATEWAY_SESSION_DOOR: doorPath(dir),
   };
@@ -823,7 +823,7 @@ test("another desk user cannot call into a live session: no token at the door, a
 
     // Bob holds what a desk user could read before: the pinned token.
     assert.equal((await mcp("tok")).status, 401, "the pinned token does not reach the session's tools");
-    assert.equal((await model("tok")).status, 401, "nor its model calls");
+    assert.equal((await model("tok")).status, 401, "nor its model calls, whatever GATEWAY_MODEL_AUTH says");
     assert.equal((await mcp("")).status, 401);
 
     const tools = await mcp(token);

@@ -360,7 +360,7 @@ export function createUnifiedGateway({
     );
   }
   if (cfg.modelAuth === "token" && String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") {
-    log("GATEWAY_MODEL_AUTH=off ignored: a subagent's session always needs its token on model calls");
+    log("GATEWAY_MODEL_AUTH=off ignored: under production, in a subagent's session and behind a session door, model calls always need the session's token");
   }
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });

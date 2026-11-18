@@ -169,6 +169,7 @@ test("model auth is off by default, and on when asked, in production, and for a 
   assert.equal(modelAuthMode({}, { production: true }), "token");
   assert.equal(modelAuthMode({ AXIS_PARENT_LEASE_ID: "L1" }), "token");
   assert.equal(modelAuthMode({ AXIS_PARENT_LEASE_ID: "L1", GATEWAY_MODEL_AUTH: "off" }), "token");
+  assert.equal(modelAuthMode({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_MODEL_AUTH: "off" }), "token", "a session behind a door");
   assert.throws(() => modelAuthMode({ GATEWAY_MODEL_AUTH: "on" }), /off\|token/);
 });
 

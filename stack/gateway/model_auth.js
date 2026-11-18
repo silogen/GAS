@@ -27,11 +27,13 @@ const MODES = ["off", "token"];
 /** Refused model calls written to the ledger: the first at once, then at most one per interval. */
 export const REFUSAL_INTERVAL_MS = 10_000;
 
-/** "token" when this session's model calls need its token, else "off". */
+/** "token" when this session's model calls need its token, else "off". A
+ *  session behind a door always does: any desk user can reach the port, and
+ *  only the one who started the session holds its token. */
 export function modelAuthMode(env = {}, { production = false } = {}) {
   const set = String(env.GATEWAY_MODEL_AUTH ?? "").trim();
   if (set && !MODES.includes(set)) throw new Error(`GATEWAY_MODEL_AUTH must be off|token, got ${set}`);
-  if (production || String(env.AXIS_PARENT_LEASE_ID ?? "").trim()) return "token";
+  if (production || String(env.AXIS_PARENT_LEASE_ID ?? "").trim() || String(env.GATEWAY_SESSION_DOOR ?? "").trim()) return "token";
   return set || "off";
 }
 
