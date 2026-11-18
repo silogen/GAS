@@ -36,6 +36,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import { SessionIdentity } from "./tool_plane/identity.js";
+import { parseTraceparent, traceparent } from "./inference_plane/trace.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -670,6 +671,8 @@ export function createUnifiedGateway({
         if (door) extra.session_door = { pid: door.startedBy().pid };
         else if (kernelUser) extra.session_door = { session: kernelUser.session };
         if (nativeBaseline) extra.native_file_tools = { mode: "staged", baseline_digest: nativeBaseline.digest, baseline_entries: nativeBaseline.entries.length };
+        const delegatedBy = env.AXIS_PARENT_SESSION ? parseTraceparent(env.TRACEPARENT) : null;
+        if (delegatedBy) extra.delegated_by = delegatedBy;
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         lineageSettled();
@@ -2109,7 +2112,8 @@ export function createUnifiedGateway({
       withheld,
       taint,
     };
-    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
+    const parentSpanId = infProxy.traceState.resultParent(callId, trace);
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage, null, { parentSpanId }) });
     if (taint.length) {
       taintSession(identity.session, currentTurn, record);
       // The call that tainted it already ran: on a lease that can change the work's files, it may have.
@@ -2441,7 +2445,7 @@ export function createUnifiedGateway({
       emitDurable({
         sqliteSink: sink,
         fallbackSink: fallback,
-        event: outsideEvents[kind](identity, record),
+        event: outsideEvents[kind](identity, record, kind === "call" ? infProxy.traceState.askedLinks(record?.tool_use_id) : null),
       }),
     log,
     personToken: personServers.length && ticketSock ? personToken : null,
@@ -2491,7 +2495,11 @@ export function createUnifiedGateway({
       taint: taintSummary(identity.taint),
     }),
     emit: (phase, record) =>
-      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
+      emitDurable({
+        sqliteSink: sink,
+        fallbackSink: fallback,
+        event: buildFetchEvent(identity, phase, record, infProxy.traceState.askedLinks(record?.tool_use_id)),
+      }),
     onApproval: emitApproval,
     onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
@@ -2595,7 +2603,11 @@ export function createUnifiedGateway({
     grantOf: searchGrant,
     approvalContext: () => ({ session: identity.session, turn: currentTurn, taint: taintSummary(identity.taint) }),
     emit: (phase, record) =>
-      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSearchEvent(identity, phase, record) }),
+      emitDurable({
+        sqliteSink: sink,
+        fallbackSink: fallback,
+        event: buildSearchEvent(identity, phase, record, infProxy.traceState.askedLinks(record?.tool_use_id)),
+      }),
     onApproval: emitApproval,
     log,
   });
@@ -2772,9 +2784,9 @@ export function createUnifiedGateway({
     // can pair them: the harness's, else one minted here.
     const callId = dcSession?.pairing ? harness?.toolUseId || `axis-${randomUUID()}` : (harness?.toolUseId ?? null);
     const seq = identity.nextSeq();
-    // Stamp the current turn's OTEL trace on the tool call so it correlates with
-    // the turn's llm.request (the proxy's traceState is in-process here).
-    const trace = infProxy.traceState.ensure();
+    // Stamp the current turn's OTEL trace on the tool call, under the
+    // llm.request that asked for it (the proxy's traceState is in-process here).
+    const trace = infProxy.traceState.forCall(harness?.toolUseId ?? null);
     await awaitChecks();
     // A start that did not bind is retried on the session, not only the call:
     // a call binds only itself, and the next call would see its root as a
@@ -2914,6 +2926,7 @@ export function createUnifiedGateway({
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
           out = await approveHeldCommand(out, runArgs);
         }
+        infProxy.traceState.noteRan(callId, out.event);
         if (out.ran === true && parseWorkspaceExport(command)) exported.add(out.event.lease_id);
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
@@ -2969,9 +2982,12 @@ export function createUnifiedGateway({
   // taints this session too.
   function recordSubagent(kind, subagent) {
     try {
-      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSubagentEvent(identity, kind, subagent) });
+      const event = buildSubagentEvent(identity, kind, subagent, infProxy.traceState.askedLinks(subagent?.tool_use_id));
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event });
+      return event;
     } catch (e) {
       log(`subagent ${kind} record: ${e.message || e}`);
+      return null;
     }
   }
 
@@ -3098,7 +3114,7 @@ export function createUnifiedGateway({
     } catch (e) {
       log(`delegate: ${session} may not start from this turn's files: ${e.message || e}`);
     }
-    recordSubagent("start", {
+    const started = recordSubagent("start", {
       session,
       lease_id: lease,
       parent_lease_id: parentLease,
@@ -3143,6 +3159,7 @@ export function createUnifiedGateway({
           depth,
           deadline,
           rootSession,
+          traceparent: started ? traceparent(started) : null,
         }),
         exec,
         createSandbox,

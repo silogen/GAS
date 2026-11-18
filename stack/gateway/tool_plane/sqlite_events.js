@@ -122,7 +122,9 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `harness_launch`: what the launch opened of the harness
  *  (harnessLaunchFromEnv); omitted when it opened nothing.
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
- *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
+ *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise.
+ *  Optional `delegated_by` ({ trace_id, span_id }): a subagent's session links
+ *  to the delegating session's axis.subagent.start span. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -136,11 +138,15 @@ export function buildSessionStart(identity, {
   defenseclaw_session,
   session_door,
   native_file_tools,
+  delegated_by,
 } = {}) {
+  const links = delegated_by?.span_id
+    ? [{ trace_id: delegated_by.trace_id, span_id: delegated_by.span_id, attributes: { "gas.link.type": "delegated_by" } }]
+    : null;
   const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null, links }),
     ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
@@ -283,11 +289,14 @@ export function buildToolCall({
   const ev = {
     event: "axis.toolcall",
     time: nowEpoch(),
+    // Under the request that asked for the call when the trace names it
+    // (TraceState.forCall), else under the turn's root.
     ...otelEnvelope({
       identity,
       trace,
       spanId,
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: trace?.parent_span_id ?? trace?.root_span_id ?? null,
+      links: trace?.links ?? null,
     }),
     ...lineage,
     attributes: {
@@ -532,13 +541,15 @@ export function buildTaintEvent(identity, taint) {
 
 // An outside server's tools are listed at gateway start, before the session
 // has a lease: lineage only once one is bound.
-function outsideEvent(event, identity, field, record) {
+// `links`: to the request that asked for the call, which is in the turn's
+// trace while this row is in the session's.
+function outsideEvent(event, identity, field, record, links = null) {
   const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
   const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
   return {
     event,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     [field]: record,
@@ -554,8 +565,8 @@ export function buildOutsideToolsEvent(identity, record) {
 
 /** axis.outside_call: one call to an outside tool, sent or refused, and why.
  *  Digests and sizes of the arguments and the result, never either. */
-export function buildOutsideCallEvent(identity, record) {
-  return outsideEvent("axis.outside_call", identity, "call", record);
+export function buildOutsideCallEvent(identity, record, links = null) {
+  return outsideEvent("axis.outside_call", identity, "call", record, links);
 }
 
 /** axis.registry_call: one install_packages call (shared/registry/hop.js),
@@ -609,16 +620,16 @@ export function buildDeskMcpEvent(identity, record) {
  *  start reads the body already fetched and writes axis.fetch only. The URL
  *  redacted as a command is, with its digest; the page's digest and size,
  *  never the text. */
-export function buildFetchEvent(identity, phase, record) {
-  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
+export function buildFetchEvent(identity, phase, record, links = null) {
+  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record, links);
 }
 
 /** axis.search.intent, written before a query leaves, and axis.search, how
  *  the call ended, refused ones included (gateway/web_search.js). The query
  *  redacted as a command is, with its digest; the results' links and the
  *  digest of their text, never the text. */
-export function buildSearchEvent(identity, phase, record) {
-  return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record);
+export function buildSearchEvent(identity, phase, record, links = null) {
+  return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record, links);
 }
 
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
@@ -626,8 +637,9 @@ export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
 /** axis.subagent.{start,end,refused}, on the delegating session at its turn's
  *  lease. `subagent` carries the subagent's session and lease, the envelope
  *  proposed for its task and the one granted, the call's tool_use_id, and on
- *  end the outcome; digests of the task and the answer, never their text. */
-export function buildSubagentEvent(identity, kind, subagent) {
+ *  end the outcome; digests of the task and the answer, never their text.
+ *  `links`: to the request that asked for the delegate call. */
+export function buildSubagentEvent(identity, kind, subagent, links = null) {
   if (!SUBAGENT_EVENTS.includes(kind)) throw new Error(`unknown subagent event ${kind}`);
   const lineage = identity.lineageFields
     ? identity.lineageFields()
@@ -635,7 +647,7 @@ export function buildSubagentEvent(identity, kind, subagent) {
   return {
     event: `axis.subagent.${kind}`,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     subagent,

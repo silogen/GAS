@@ -289,7 +289,8 @@ export function createInferenceProxy({
 
   const telemetry = { llm_requests: 0, llm_with_tokens: 0, last_event_time: null };
   function emitLlmRequest(args) {
-    const ev = buildLlmRequest({ ...args, harness: requestHarness() });
+    const ev = buildLlmRequest({ ...args, links: traceState.takeFed(args.seq), harness: requestHarness() });
+    traceState.noteAsked(ev.result?.tool_use_ids, ev);
     telemetry.llm_requests += 1;
     if (ev.result?.tokens_measured) telemetry.llm_with_tokens += 1;
     telemetry.last_event_time = ev.time;
@@ -331,10 +332,15 @@ export function createInferenceProxy({
         onIngress,
         onCheck: onIngressCheck,
         trustedOrigin,
-        emit: (record, { identity: who, trace, lineage, requestSeq }) =>
-          theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
+        emit: (record, { identity: who, trace, lineage, requestSeq }) => {
+          const parentSpanId = traceState.resultParent(record.tool_use_id, trace);
+          const ev = buildLlmIngress(who, trace, record, lineage, requestSeq, { parentSpanId });
+          traceState.noteFed(requestSeq, record.tool_use_id, ev);
+          theSink.emit(ev);
+        },
         emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
-          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
+          const parentSpanId = traceState.resultParent(record.tool_use_id, trace);
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq, { parentSpanId }));
           onIngressClassified?.(record);
         },
       })

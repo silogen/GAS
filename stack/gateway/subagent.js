@@ -99,6 +99,7 @@ const PARENT_ONLY = [
   "HARNESS_TTY_ROWS",
   "HARNESS_TTY_COLS",
   "HARNESS_TERM",
+  "TRACEPARENT",
 ];
 
 /** The env of a subagent's gateway: the parent's, without that session's own
@@ -106,12 +107,14 @@ const PARENT_ONLY = [
  *  and naming the delegating session as its parent (DefenseClaw's
  *  parent_session_id). The parent's sampler keeps sampling the node, and the
  *  parent's checkpointer keeps checkpointing the ledger: a second one on the
- *  same ledger would fork the chain the witness holds. */
-export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession }) {
+ *  same ledger would fork the chain the witness holds. `traceparent` names
+ *  the axis.subagent.start span its session links to. */
+export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession, traceparent = null }) {
   const out = { ...env };
   for (const key of PARENT_ONLY) delete out[key];
   return {
     ...out,
+    ...(traceparent ? { TRACEPARENT: traceparent } : {}),
     AXIS_SESSION: session,
     AXIS_PARENT_SESSION: parentSession,
     AXIS_LEASE_ID: lease,
