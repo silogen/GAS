@@ -549,6 +549,9 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
     const { gateway } = generated({ harness: "vm", harnessArgv: none.argv, harnessArgvDefault: 1, harnessLaunch: none.launch, extra: ["GAS_HARNESS_TOOLS=none"] });
     assert.equal(gateway.GAS_HARNESS_LAUNCH, undefined);
     assert.equal(harnessLaunchFromEnv(gateway), null);
+
+    writeFileSync(file, `HARNESS_IN_VM=1\nGAS_HARNESS_LAUNCH='${namedLaunch}'\n`);
+    assert.deepEqual(choose("", ["GAS_HARNESS_TOOLS=none"]), none, "a record left without its argv does not go with the default");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

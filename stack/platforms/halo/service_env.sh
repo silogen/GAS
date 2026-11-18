@@ -122,6 +122,7 @@ choose_harness_argv(){ # STACK GATEWAY_ENV
     out="$(default_harness "$1")" || return 1
     HARNESS_ARGV="${out%%$'\n'*}"
     # $(...) drops the newline before an empty record.
+    HARNESS_LAUNCH=""
     case "$out" in *$'\n'*) HARNESS_LAUNCH="${out#*$'\n'}" ;; esac
     [ -n "$HARNESS_ARGV" ] || return 1
     HARNESS_ARGV_DEFAULT=1
