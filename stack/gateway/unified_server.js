@@ -16,7 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
-//                where GAS_RESPONSES_UPSTREAM is set (+ passthrough) — HTTP
+//                where GAS_RESPONSES_UPSTREAM is set (+ reads and
+//                count_tokens passed through) — HTTP
 //   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
 //                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
@@ -26,7 +27,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, chownSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -108,7 +109,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { LEASE_ENDED_ON, RELEASE_ON, channelGidFromEnv, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -474,6 +475,15 @@ export function createUnifiedGateway({
     return s;
   }
 
+  // Boots the session sandbox once the session has its work-root, which starts
+  // the guest harness under HARNESS_IN_VM: nothing else would, as the harness
+  // is what makes the calls that would otherwise boot it.
+  async function warmSessionSandbox() {
+    if (sandboxing.executor && (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))) {
+      await sandboxing.executor.warm();
+    }
+  }
+
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
   //   (2) stamp D0 gating/chokepoint attestation on axis.session_start;
@@ -531,13 +541,7 @@ export function createUnifiedGateway({
             }),
           });
         }
-        if (
-          sandboxing.executor &&
-          s?.ok &&
-          (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))
-        ) {
-          await sandboxing.executor.warm();
-        }
+        if (s?.ok) await warmSessionSandbox();
         if (!identity.catalogAdmit) {
           if (sessionAdmitSkippedForClassify(env)) {
             identity.catalogAdmit = {
@@ -793,6 +797,10 @@ export function createUnifiedGateway({
   function requestTurnApproval(turn, heldLeaseId) {
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.category === "consult_veto") return;
+    // Plan first: only an approved plan widens the turn (submitPlan). A broker
+    // holds a plan-first turn whose catalog row needs approval; approving the
+    // turn itself would widen it with no plan.
+    if (planFirst) return;
     if (!approver) {
       holdTurn(turn, cls, "no_approver");
       return;
@@ -836,12 +844,26 @@ export function createUnifiedGateway({
   // A call on the held lease that fell short of it (shortOfEnvelope) waits
   // up to GAS_HOLD_WAIT_S for the approver instead of failing at once: a
   // person takes longer to decide than the model takes to write. Approved,
-  // it runs once more, as a new tool call on the minted lease. Decided
-  // otherwise, its note says so; still pending, it returns as it was.
+  // it runs once more, as a new tool call on the minted lease, unless a turn
+  // that did not carry that lease has ended it by then. Decided otherwise,
+  // its note says so; still pending, it returns as it was.
   async function waitOnHold(out, rerun) {
     const hold = holdDecision;
-    if (!holdWaitMs || !hold || identity.held?.state !== "pending" || identity.held.approval_id !== hold.approval_id) return out;
-    if (out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    if (!holdWaitMs || !hold || out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    const again = async () => {
+      const minted = superseded.get(hold.held_lease_id);
+      return (minted && (await rerun(minted))) || out;
+    };
+    // Decided while the call ran, which took its note while still pending.
+    if (approvedHold?.approval_id === hold.approval_id) {
+      await hold.settled;
+      return again();
+    }
+    if (identity.held?.approval_id !== hold.approval_id) return out;
+    if (identity.held.state !== "pending") {
+      const pending = describeHold({ ...identity.held, state: "pending" });
+      return { ...out, mcpText: out.mcpText.replace(pending, describeHold(identity.held)) };
+    }
     const before = describeHold(identity.held);
     let timer;
     holdWaiting += 1;
@@ -855,7 +877,7 @@ export function createUnifiedGateway({
       holdWaiting -= 1;
     });
     clearTimeout(timer);
-    if (outcome === "approved") return rerun();
+    if (outcome === "approved") return again();
     const after = identity.held?.approval_id === hold.approval_id ? describeHold(identity.held) : null;
     return after && after !== before ? { ...out, mcpText: out.mcpText.replace(before, after) } : out;
   }
@@ -1536,7 +1558,7 @@ export function createUnifiedGateway({
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
-        if (!first && !identity.lineageBound) startLineage({ newWork, resume });
+        if (!first && !identity.lineageBound && startLineage({ newWork, resume })?.ok) await warmSessionSandbox();
         await startPersonServers();
         return lineageStart;
       },
@@ -1765,12 +1787,14 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
-    const once = () => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId);
+    const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     const out = await once();
     return channelLeaseId ? out : waitOnHold(out, once);
   }
 
-  async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false) {
+  // onLease: run only if, once the checks before it are done, that is the
+  // turn's lease; else nothing runs and it returns null.
+  async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false, onLease = null) {
     const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
@@ -1789,6 +1813,10 @@ export function createUnifiedGateway({
     if (!identity.lineageBound) startLineage();
     mintTurnIfNeeded(currentTurn);
     const turnLease = identity.turnLeaseId;
+    if (onLease && turnLease !== onLease) {
+      log(`command seq=${seq}: lease ${onLease} is no longer the turn's; not run again`);
+      return null;
+    }
     const claim = claimedRawFor(authority, channelLeaseId);
     if (claim.missing) {
       return {
@@ -2709,6 +2737,35 @@ export function resolveChannelDir(env = process.env) {
   return join(tmpdir(), "axis-channel", id);
 }
 
+/** Where the channel's HTTP socket listens: AXIS_CHANNEL_HTTP_SOCK, else
+ *  http.sock in the channel directory. Under GATEWAY_CHANNEL_GID its directory
+ *  is shared with that group, so it must not be the channel directory, which
+ *  axis-channel wants 0700 (its mint socket, cookie and lease sockets). */
+export function channelHttpSock(env, dir) {
+  const pinned = String(env.AXIS_CHANNEL_HTTP_SOCK || "").trim();
+  const sock = pinned || join(dir, "http.sock");
+  if (channelGidFromEnv(env) !== null && resolve(dirname(sock)) === resolve(dir)) {
+    throw new Error(
+      `GATEWAY_CHANNEL_GID shares ${dirname(sock)}, the channel directory axis-channel keeps 0700; ` +
+        "set AXIS_CHANNEL_HTTP_SOCK outside it",
+    );
+  }
+  return sock;
+}
+
+/** The HTTP socket's directory (0710), or once it listens the socket (0660),
+ *  given to GATEWAY_CHANNEL_GID: that group can connect to it and to nothing
+ *  else there. With no gid the directory is the gateway's alone (0700) and the
+ *  socket stays as listen made it. */
+export function shareChannel(path, gid, { socket = false } = {}) {
+  if (gid === null) {
+    if (!socket) chmodSync(path, 0o700);
+    return;
+  }
+  chownSync(path, -1, gid);
+  chmodSync(path, socket ? 0o660 : 0o710);
+}
+
 function findAxisChannelBin(env) {
   const pinned = String(env.AXIS_CHANNEL_BIN || "").trim();
   if (pinned) return existsSync(pinned) ? pinned : null;
@@ -2754,6 +2811,12 @@ if (invokedAsMain()) {
     }
     if (!findChannelPreload(process.env, bin)) {
       console.error("[gateway] FAIL: GATEWAY_CHANNEL=1 but libaxis_channel.so missing");
+      process.exit(2);
+    }
+    try {
+      channelHttpSock(process.env, resolveChannelDir(process.env));
+    } catch (e) {
+      console.error(`[gateway] FAIL: ${e.message}`);
       process.exit(2);
     }
   }
@@ -2806,12 +2869,22 @@ if (invokedAsMain()) {
     );
     if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
       const dir = resolveChannelDir(process.env);
+      const gid = channelGidFromEnv(process.env);
+      const httpSock = channelHttpSock(process.env, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       chmodSync(dir, 0o700);
+      if (resolve(dirname(httpSock)) !== resolve(dir)) {
+        try {
+          mkdirSync(dirname(httpSock), { recursive: true, mode: 0o700 });
+          shareChannel(dirname(httpSock), gid);
+        } catch (e) {
+          console.error(`[gateway] FAIL: ${dirname(httpSock)} for gid ${gid}: ${e.message}`);
+          process.exit(2);
+        }
+      }
       const cookieFile = join(dir, "cookie");
       writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
       chmodSync(cookieFile, 0o600);
-      const httpSock = join(dir, "http.sock");
       const mintSock = join(dir, "mint.sock");
       const wrapPid = join(dir, "wrap.pid");
       for (const p of [httpSock, mintSock]) {
@@ -2820,6 +2893,12 @@ if (invokedAsMain()) {
       const bin = findAxisChannelBin(process.env);
       const preload = findChannelPreload(process.env, bin);
       gw.httpServer.listen(httpSock, () => {
+        try {
+          shareChannel(httpSock, gid, { socket: true });
+        } catch (e) {
+          console.error(`[gateway] FAIL: ${httpSock} for gid ${gid}: ${e.message}`);
+          process.exit(2);
+        }
         channelChild = spawn(bin, [
           "serve",
           "--http-sock", httpSock,
@@ -2836,7 +2915,7 @@ if (invokedAsMain()) {
         console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
         console.error(`[gateway] AXIS_CHANNEL_PRELOAD=${preload}`);
         console.error(`[gateway] AXIS_CHANNEL_BIN=${bin}`);
-        console.error(`[gateway] helper harness_http_unix=${httpSock}`);
+        console.error(`[gateway] helper harness_http_unix=${httpSock}${gid !== null ? ` (gid ${gid}, 0660)` : ""}`);
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");

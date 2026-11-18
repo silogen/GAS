@@ -223,7 +223,7 @@ test("through a broker with an approver socket, an approved turn and its approve
   }
 });
 
-test("through a broker with an approver socket, an approved plan mints its execution lease only when the approver recorded the approval there, also one that needs less than its turn's row", async (t) => {
+test("through a broker with an approver socket, a plan-first turn on a row that needs approval is not held for the approver as a turn, and an approved plan mints its execution lease only when the approver recorded the approval there, also one that needs less than its turn's row", async (t) => {
   for (const [records, needs] of [
     [true, "WriteCapable"],
     [false, "WriteCapable"],
@@ -262,6 +262,9 @@ test("through a broker with an approver socket, an approved plan mints its execu
 
     await gw.classifyRequest({ messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
     assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    await gw.approvalsSettled();
+    assert.equal(approver.pending.size, 0, "a plan-first turn is not held for the approver: only an approved plan widens it");
+    assert.equal(gw.identity.held ?? null, null);
     const held_lease_id = gw.identity.turnLeaseId;
     const submitted = gw.submitPlan({ plan: "1. Patch src/app.py\n2. Run the tests", needs });
     await waitFor(() => [...approver.pending.values()].some((p) => p.approval.kind === "plan"));

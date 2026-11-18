@@ -127,6 +127,12 @@
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).
+#   AXIS_CHANNEL_HTTP_SOCK $AXIS_CHANNEL_DIR/http.sock  where the channel's HTTP listens
+#   GATEWAY_CHANNEL_GID   (unset)          the group that may connect to it (its dir 0710,
+#                                          the socket 0660): the installed sandbox helper's.
+#                                          Needs AXIS_CHANNEL_HTTP_SOCK outside AXIS_CHANNEL_DIR,
+#                                          which axis-channel keeps 0700. Unset, it is this
+#                                          account's alone
 #   HARNESS_IN_VM         1                startHarness in the session VM
 #                                          (needs GATEWAY_CHANNEL=1 and SANDBOX_SOCKET).
 #                                          wrap_agent_axis.sh is not this launch.
