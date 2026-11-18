@@ -441,6 +441,7 @@ export function buildWorkspaceSeed(identity, seed) {
     refused: seed.refused ?? null,
     head_before: seed.head_before ?? null,
     head_advanced: seed.head_advanced ?? false,
+    ...(seed.carried ? { carried: true } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
   };
 }

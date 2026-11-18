@@ -1228,6 +1228,17 @@ export class SqliteSink {
     }
   }
 
+  /** The latest event named `name`, parsed, or null. Never throws. */
+  latestEvent(name) {
+    if (!this.#db || !name) return null;
+    try {
+      const row = this.#db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id DESC LIMIT 1").get(name);
+      return row ? JSON.parse(row.data) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * The authority manifests the broker accepted at its earlier starts, oldest
    * first: [{ version, digest }] from the broker.authority_manifest events.

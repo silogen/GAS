@@ -229,6 +229,7 @@ function resultText(content) {
 const REFUSALS = {
   unknown_tool: "this tool is not offered",
   withdrawn: "its definition changed after it was offered",
+  not_granted: "it was offered after this turn's authority was granted, and the turn could not be admitted again with it",
   tainted: "this session has read untrusted content, so it may not call servers that are not trusted",
   too_large: "its input is too large to check",
   data_rule: "its input carried data that may not leave the box",
@@ -239,6 +240,7 @@ const REFUSALS = {
  * @param {{ servers: object[], env?: object, consult?: Function|null,
  *   routerChecks?: { security: Function }|null, checkDeadlineMs?: number,
  *   isTainted?: () => boolean,
+ *   granted?: (offered: string, tool: { description: string, inputSchema: object }) => boolean,
  *   emit?: (kind: "tools"|"call"|"stop"|"egress", record: object) => void,
  *   log?: Function, connect?: (server: object, how: object) => Promise<object>,
  *   platform?: string,
@@ -249,6 +251,7 @@ const REFUSALS = {
  *   answer; connect returns a connected MCP client (tests pass their own).
  *   personToken asks the credential proxy for one request's token of the
  *   session's user; signinCommand is what that person runs to sign in.
+ *   granted says whether the session's current authority covers the tool.
  *   A desk server (gateway/desk_mcp.js) connects with deskTransport(s), a
  *   fetch that checks every address it connects to, and deskHeaders asks the
  *   credential proxy for its header values, one request at a time.
@@ -260,6 +263,7 @@ export function createOutsideMcp({
   routerChecks = null,
   checkDeadlineMs = 5000,
   isTainted = () => false,
+  granted = () => true,
   emit = () => {},
   log = () => {},
   connect = null,
@@ -535,6 +539,7 @@ export function createOutsideMcp({
     };
     if (!entry) return refuse(record, "unknown_tool");
     if (entry.withdrawn) return refuse(record, "withdrawn");
+    if (!granted(offered, entry)) return refuse(record, "not_granted");
     if (tainted && !entry.trusted) return refuse(record, "tainted");
     if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
     const rules = await rulesVerdict(argsText, outboundConsult, trace);

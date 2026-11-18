@@ -286,7 +286,7 @@ test("the session_start evidence of an aborted start goes to the broker's ledger
   assert.equal(existsSync(env.AUDIT_DB), false);
 
   const db = b.db();
-  const rows = db.prepare("SELECT event, session, data FROM events ORDER BY id").all();
+  const rows = db.prepare("SELECT event, session, data FROM events WHERE event != 'axis.policy.changed' ORDER BY id").all();
   db.close();
   assert.deepEqual(
     rows.map((r) => [r.event, r.session]),

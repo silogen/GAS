@@ -14,16 +14,21 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import net from "node:net";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { startApprover } from "../approver/server.js";
+import { COMMAND_CHARS, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { hasUnshown, shown } from "../approver/show.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
+
+const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -207,6 +212,88 @@ test("a held command waits for the approver; approved, it runs once and its reco
       assert.equal(decided.outcome, "ran");
       assert.equal(decided.run_seq, out.event.command.seq);
       assert.equal(decided.seq + 1, out.event.command.seq, "the approved run is its own tool call");
+    },
+    { env: AMD_RULES },
+  );
+});
+
+test("a held command is listed whole; one too long to list whole is refused, not cut, and does not run", async () => {
+  await withApprover(
+    async ({ approver, admin, approvalRows, gw, logPath }) => {
+      const long = `git filter-branch --force HEAD # ${"x".repeat(COMMAND_CHARS - 64)} end`;
+      const run = gw.runTool(long);
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.command, long);
+      await admin({ op: "deny", approval_id: held.approval_id });
+      assert.equal((await run).ran, false);
+
+      const out = await gw.runTool(`git filter-branch --force HEAD # ${"x".repeat(COMMAND_CHARS)}`);
+      assert.equal(out.ran, false);
+      assert.equal(approver.pending.size, 0, "nothing is held for the approver to see in part");
+      const decided = approvalRows().filter((r) => r.event === "axis.approval.decided" && r.kind === "command").at(-1);
+      assert.equal(decided.outcome, "unavailable");
+      assert.match(decided.reason, /command_too_long/);
+      const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(log.at(-1).type, "refused");
+      assert.equal(log.at(-1).reason, "command_too_long");
+    },
+    { env: AMD_RULES },
+  );
+});
+
+test("every character a terminal shows as nothing is escaped, joiners and variation selectors too", () => {
+  for (const c of [0x0, 0x1b, 0x7f, 0x9b, 0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180e, 0x200b, 0x200d, 0x2028, 0x202e, 0x2060, 0x2066, 0x3164, 0xd800, 0xfe0f, 0xfeff, 0xffa0, 0x1d173, 0xe0001, 0xe0100]) {
+    const text = `./clean${String.fromCodePoint(c)}.sh`;
+    assert.equal(hasUnshown(text), true, c.toString(16));
+    assert.equal(shown(text), `"./clean\\u{${c.toString(16)}}.sh"`);
+  }
+  for (const text of ["./clean.sh", "naïve café", "日本語", "emoji 🙂", "tab-free"]) assert.equal(shown(text), text);
+  assert.equal(shown('echo "a\\b"\r'), String.raw`"echo \"a\\b\"\u{d}"`);
+});
+
+test("several held commands of control characters are all listed, each whole", async () => {
+  await withApprover(async ({ sockets }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const queued = [];
+    readLines(socket, (m) => queued.push(m));
+    // Each escapes to six characters on the wire, about 24 KB a command.
+    const commands = ["\u0000", "\u0001", "\u0002", "\u0003", "\u0004", "\u0005", "\u0006", "\u001b"].map(
+      (c, i) => `${i} ${c.repeat(COMMAND_CHARS - 2)}`,
+    );
+    socket.on("connect", () => {
+      commands.forEach((command, i) =>
+        send(socket, { op: "request", approval: { approval_id: `c${i}`, session: "s", kind: "command", command } }),
+      );
+    });
+    await waitFor(() => queued.length === commands.length);
+    assert.ok(queued.every((m) => m.type === "queued"), JSON.stringify(queued));
+
+    const listed = await requestOnce(sockets.admin, { op: "list" });
+    assert.deepEqual(listed.pending.map((p) => p.command), commands);
+    const { stdout } = await promisify(execFile)(process.execPath, [GAS_APPROVE, "list"], {
+      env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "bob" },
+    });
+    assert.equal(stdout.match(/^ {4}\$ "\d (\\u\{[0-9a-f]+\})+"$/gm)?.length, commands.length, stdout.slice(0, 400));
+    socket.destroy();
+  });
+});
+
+test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
+  await withApprover(
+    async ({ approver, admin, gw, sockets }) => {
+      const run = gw.runTool(`git filter-branch --force HEAD\r# fine\u001b[2K\u202e ${"x".repeat(600)} end`);
+      await waitFor(() => approver.pending.size === 1);
+      const { stdout } = await promisify(execFile)(process.execPath, [GAS_APPROVE, "list"], {
+        env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin },
+      });
+      assert.doesNotMatch(stdout, /[\r\u001b\u202e]/);
+      assert.ok(stdout.includes(String.raw`$ "git filter-branch --force HEAD\u{d}# fine\u{1b}[2K\u{202e} x`), stdout);
+      assert.ok(stdout.includes(` end"\n`), "the whole command is listed");
+      assert.ok(stdout.includes("(quoted: it holds control or invisible characters, shown escaped)"));
+      const [held] = (await admin({ op: "list" })).pending;
+      await admin({ op: "deny", approval_id: held.approval_id });
+      assert.equal((await run).ran, false);
     },
     { env: AMD_RULES },
   );
@@ -704,36 +791,103 @@ test("approved, a turn of another category, or any turn with carry off, ends the
   }
 });
 
-test("a change to the catalog the approval was asked under: the decision mints nothing, and an approved grant does not carry", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "epoch-"));
+// A copy of the catalog whose rows a test edits while the gateway runs.
+async function editableCatalog() {
+  const dir = await mkdtemp(join(tmpdir(), "authority-"));
   const catalog = join(dir, "catalog.json");
-  const original = readFileSync(defaultCatalogPath(), "utf8");
+  const original = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  writeFileSync(catalog, JSON.stringify(original));
+  const edit = (label, change) =>
+    writeFileSync(catalog, JSON.stringify({ ...original, rows: original.rows.map((r) => (r.label === label ? { ...r, ...change } : r)) }));
+  return { catalog, edit, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
+test("an approval is voided only by an edit of its own row: the decision then mints nothing, and an approved grant does not carry", async () => {
+  const c = await editableCatalog();
   try {
-    writeFileSync(catalog, original);
     await withApprover(async ({ gw, approver, admin, approvalRows }) => {
       await gw.classifyRequest(newTurn(FIX));
       await waitFor(() => approver.pending.size === 1);
-      writeFileSync(catalog, `${original}\n`);
+      c.edit("Testing", { envelope: "ReadOnly", axis: [] });
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved", "another row's edit");
+      assert.equal((await gw.runTool("echo x")).event.envelope, "WriteCapable");
+    }, { env: { AXIS_CATALOG: c.catalog } });
+
+    c.edit("Testing", {});
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      c.edit("Remediation", { envelope: "ExecuteLocal" });
       await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
       await gw.approvalsSettled();
       assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "epoch_changed");
       assert.equal((await gw.runTool("echo x")).event.envelope, "ReadOnly");
-    }, { env: { AXIS_CATALOG: catalog } });
+    }, { env: { AXIS_CATALOG: c.catalog } });
 
-    writeFileSync(catalog, original);
+    c.edit("Remediation", {});
     await withApprover(async ({ gw, approver, admin, approvalRows }) => {
       await gw.classifyRequest(newTurn(FIX));
       await waitFor(() => approver.pending.size === 1);
       await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
       await gw.approvalsSettled();
       assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
-      writeFileSync(catalog, `${original}\n`);
+      c.edit("Remediation", { envelope: "ExecuteLocal" });
       await gw.classifyRequest(newTurn("try again"));
-      assert.equal((await gw.runTool("echo next")).event.envelope, "ReadOnly");
+      assert.notEqual((await gw.runTool("echo next")).event.envelope, "WriteCapable");
       assert.deepEqual(carriedRows(approvalRows), []);
-    }, { env: { AXIS_CATALOG: catalog } });
+    }, { env: { AXIS_CATALOG: c.catalog } });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await c.done();
+  }
+});
+
+test("an edit narrowing the approved lease's row: the writer revokes it at the next call, and the turn is admitted again under the narrowed row and asks again", async () => {
+  const c = await editableCatalog();
+  try {
+    await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      c.edit("Testing", { envelope: "ReadOnly", axis: [] });
+      assert.equal((await gw.runTool("echo other")).event.lease_id, approved.event.lease_id, "another row's edit leaves it");
+
+      c.edit("Remediation", { envelope: "ExecuteLocal" });
+      const after = await gw.runTool("echo after");
+      assert.equal(after.ran, true, "run once more on the re-admitted lease");
+      assert.equal(after.event.envelope, "ReadOnly", "held until approved again");
+      assert.notEqual(after.event.lease_id, approved.event.lease_id);
+      const db = new Database(env.AUDIT_DB, { readonly: true });
+      const epochOf = (id) => db.prepare("SELECT lease_epoch FROM leases WHERE lease_id = ?").get(id).lease_epoch;
+      assert.equal(epochOf(after.event.lease_id), epochOf(approved.event.lease_id) + 1, "the re-admitted lease is the next version");
+      const changed = db.prepare("SELECT data FROM events WHERE event = 'axis.authority.changed'").all().map((r) => JSON.parse(r.data));
+      const refused = db
+        .prepare("SELECT data FROM events WHERE event = 'axis.toolcall'")
+        .all()
+        .map((r) => JSON.parse(r.data))
+        .filter((e) => e.block_reason === "authority_changed");
+      db.close();
+      // The turn's lease and its Remediation child: every lease under the narrowed row, and only those.
+      assert.ok(changed.some((x) => x.lease_id === approved.event.lease_id));
+      for (const x of changed) {
+        assert.deepEqual([x.label, x.reason], ["Remediation", "envelope_narrowed"]);
+        assert.deepEqual(x.changed, { field: "envelope", granted: "WriteCapable", current: "ExecuteLocal" });
+      }
+      assert.equal(refused.length, 1);
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal(approvalRows().filter((r) => r.event === "axis.approval.pending").length, 2, "asked again");
+
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo again")).event.envelope, "ExecuteLocal", "no wider than the row is now");
+    }, { env: { AXIS_CATALOG: c.catalog, GAS_HOLD_WAIT_S: "0" } });
+  } finally {
+    await c.done();
   }
 });
 
