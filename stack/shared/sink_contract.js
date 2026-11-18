@@ -137,6 +137,15 @@ export function validateEvent(event) {
     }
   }
 
+  // OpenTelemetry span links: optional, and when present each names a span.
+  if ("links" in event) {
+    const ok = (l) => l && /^[0-9a-f]{32}$/.test(l.trace_id ?? "") && /^[0-9a-f]{16}$/.test(l.span_id ?? "")
+      && l.attributes && typeof l.attributes === "object" && typeof l.attributes["gas.link.type"] === "string";
+    if (!Array.isArray(event.links) || !event.links.length || !event.links.every(ok)) {
+      problems.push("links must be a non-empty array of { trace_id, span_id, attributes: { \"gas.link.type\" } }");
+    }
+  }
+
   const id = event.identity;
   if (id === undefined || id === null || typeof id !== "object") {
     problems.push("identity block is required (session, user, tenant, device)");

@@ -32,7 +32,9 @@ export function resourceBlock(identity) {
   };
 }
 
-export function otelEnvelope({ identity, trace, spanId, parentSpanId }) {
+/** `links`: OpenTelemetry span links ({ trace_id, span_id, attributes }), the
+ *  causal edges that are not the parent; absent when there are none. */
+export function otelEnvelope({ identity, trace, spanId, parentSpanId, links = null }) {
   return {
     event_id: newEventId(),
     schema_version: SCHEMA_VERSION,
@@ -40,6 +42,7 @@ export function otelEnvelope({ identity, trace, spanId, parentSpanId }) {
     trace_id: trace?.trace_id ?? null,
     span_id: spanId ?? null,
     parent_span_id: parentSpanId ?? null,
+    ...(links?.length ? { links } : {}),
     resource: resourceBlock(identity),
   };
 }

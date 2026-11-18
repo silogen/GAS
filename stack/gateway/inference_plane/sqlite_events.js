@@ -206,8 +206,9 @@ export function buildTurnClassified(identity, trace, classification = {}) {
 /** One tool result the proxy screened before the model saw it
  *  (inference_plane/ingress_screen.js). Names the result by digest and the tool
  *  that returned it; never carries its text. `request_seq` is the request it
- *  first arrived in: the llm.request with that request.seq is the call it fed. */
-export function buildLlmIngress(identity, trace, ingress, lineage = null, requestSeq = null) {
+ *  first arrived in: the llm.request with that request.seq is the call it fed.
+ *  `parentSpanId`: the call that returned it, when known; else the turn's root. */
+export function buildLlmIngress(identity, trace, ingress, lineage = null, requestSeq = null, { parentSpanId = null } = {}) {
   return {
     event: "llm.ingress",
     time: nowEpoch(),
@@ -215,7 +216,7 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
       identity,
       trace,
       spanId: newSpanId(),
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: parentSpanId ?? trace?.root_span_id ?? null,
     }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
@@ -250,7 +251,7 @@ export function buildLlmCompaction(identity, trace, compaction, lineage = null, 
 /** The background classifier's verdict on one result the rules let through
  *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
  *  carries the text. */
-export function buildLlmIngressClassified(identity, trace, record, lineage = null, requestSeq = null) {
+export function buildLlmIngressClassified(identity, trace, record, lineage = null, requestSeq = null, { parentSpanId = null } = {}) {
   return {
     event: "llm.ingress_classified",
     time: nowEpoch(),
@@ -258,7 +259,7 @@ export function buildLlmIngressClassified(identity, trace, record, lineage = nul
       identity,
       trace,
       spanId: newSpanId(),
-      parentSpanId: trace?.root_span_id ?? null,
+      parentSpanId: parentSpanId ?? trace?.root_span_id ?? null,
     }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
@@ -313,6 +314,7 @@ export function buildLlmRequest({
   providerRefusal = null,
   release = null,
   refusal = null,
+  links = null,
 }) {
   const spanId = newSpanId();
   const placed = releaseBlock(release);
@@ -333,6 +335,7 @@ export function buildLlmRequest({
       trace,
       spanId,
       parentSpanId: trace?.root_span_id ?? null,
+      links,
     }),
     ...lineageJoin(identity, lineage),
     attributes: {

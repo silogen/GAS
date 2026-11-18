@@ -1748,7 +1748,8 @@ Every event carries an OTEL-shaped envelope (additive — SQLite is the source o
 | `ingest_source` | `axis-mcp` \| `lemonade-proxy` |
 | `trace_id` | 32-hex per-turn trace id |
 | `span_id` | 16-hex this event's span |
-| `parent_span_id` | turn's root span |
+| `parent_span_id` | turn's root span; on the unified gateway, an `axis.toolcall` is under the `llm.request` that asked for it and an `llm.ingress` (or `llm.ingress_classified`) under the call that returned it (§8.2) |
+| `links` | OpenTelemetry span links, absent when there are none: `[{ trace_id, span_id, attributes: { "gas.link.type", … } }]`, the causal edges that are not the parent (§8.2) |
 | `resource` | OTEL Resource (service.name, service.namespace, …) |
 
 **Trace model:** one user prompt + all LLM/tool calls it triggers = one `trace_id`.
@@ -1793,7 +1794,32 @@ Limits: `request.seq` counts per session, so join on session and seq;
 `llm.ingress` is written once per result, by the first request that carries it.
 A result that steers a later turn is linked by its digest instead: `axis.taint`,
 and `admission.evidence` (kind `ingress`) on the later calls (§4).
-`scripts/lineage_report.mjs` checks the links of a ledger.
+`scripts/lineage_report.mjs` checks the links of a ledger;
+`scripts/trace_dag.mjs` draws them as one DAG per ledger (sessions, turns,
+requests, calls, results, and each delegate call's subagent session), as a
+tree, Mermaid, DOT or JSON, says how many of its edges the spans (§8.2)
+confirm and which they contradict, and fails when the keys make a cycle.
+
+### 8.2 The same links as spans (unified gateway)
+
+The keys above are also written as OpenTelemetry span parents and links, as
+the GenAI conventions shape an agent's trace (a tool call is a child of the
+model call that asked for it), so a trace viewer shows the turn as a tree
+without the join. A span has one parent; every other causal edge is a link.
+
+| Row | `parent_span_id` | `links` (`gas.link.type`) |
+|---|---|---|
+| `llm.request` | the turn's root span | `fed_by` each `llm.ingress` span whose result this request carried first, with `gas.tool_use_id` |
+| `axis.toolcall` | the `llm.request` whose `result.tool_use_ids` named its `harness.tool_use_id`; the turn's root when none did | `asked_by` that request instead, when it is in an earlier turn's trace |
+| `llm.ingress`, `llm.ingress_classified` | the `axis.toolcall` that returned the result; else the request that asked for it (a call the harness ran itself); else the turn's root | |
+| `axis.outside_call`, `axis.fetch`, `axis.search`, `axis.subagent.start` | `null`: root spans of the session trace (§8) | `asked_by` the request that asked for the call |
+| a subagent's `axis.session_start` | `null` | `delegated_by` the delegating session's `axis.subagent.start` span |
+
+The delegating gateway hands that span to the subagent's gateway as a W3C
+traceparent in `TRACEPARENT` (OpenTelemetry's environment carrier), read only
+with `AXIS_PARENT_SESSION`. The two planes share the parents in memory, so the
+two-process connector keeps every row under the turn's root, and ledgers
+written before this have no links; §8.1's keys hold in both.
 
 ```sql
 -- One session: each tool call, the request that asked for it,

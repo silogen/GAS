@@ -60,6 +60,13 @@ test("a subagent's gateway never starts its harness on the parent's terminal", (
   assert.equal(env.PATH, "/bin");
 });
 
+test("a subagent's gateway carries the span that started it as TRACEPARENT, never the parent's own", () => {
+  const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
+  const mine = `00-${"a".repeat(32)}-${"b".repeat(16)}-01`;
+  assert.equal(subagentGatewayEnv({ TRACEPARENT: "00-the-parents-own" }, { ...args, traceparent: mine }).TRACEPARENT, mine);
+  assert.equal(subagentGatewayEnv({ TRACEPARENT: "00-the-parents-own" }, args).TRACEPARENT, undefined);
+});
+
 test("a subagent's gateway has no session door: the door is the parent session's", () => {
   const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
   const env = subagentGatewayEnv({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_SESSION_DOOR_GID: "1500", AXIS_USER: "test" }, args);

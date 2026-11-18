@@ -107,6 +107,14 @@ test("validator allows null trace fields but not a null producer", () => {
   assert.ok(validateEvent(sampleEvent({ event_id: "" })).length > 0);
 });
 
+test("validator accepts span links that name a span, and rejects any other links", () => {
+  const link = { trace_id: "a".repeat(32), span_id: "b".repeat(16), attributes: { "gas.link.type": "fed_by" } };
+  assert.deepEqual(validateEvent(sampleEvent({ links: [link] })), []);
+  for (const links of [[], [{ ...link, span_id: "short" }], [{ ...link, attributes: {} }], "fed_by"]) {
+    assert.ok(validateEvent(sampleEvent({ links })).some((p) => p.startsWith("links must be")), JSON.stringify(links));
+  }
+});
+
 test("validator rejects an unknown producer", () => {
   assert.ok(
     validateEvent(sampleEvent({ ingest_source: "somewhere-else" })).some((p) =>

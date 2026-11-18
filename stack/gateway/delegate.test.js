@@ -246,6 +246,10 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     assert.deepEqual([end.subagent.outcome, end.subagent.tool_calls, end.subagent.exit_code, end.subagent.changes], ["answered", 1, 0, null]);
     assert.ok(end.subagent.revoked >= 2);
     assert.equal(JSON.stringify([start, end]).includes("pytest -x"), false, "never the task or the answer");
+    const [subStart] = rows("axis.session_start").filter((e) => e.identity.session === out.session);
+    assert.deepEqual(subStart.links, [{ trace_id: start.trace_id, span_id: start.span_id, attributes: { "gas.link.type": "delegated_by" } }],
+      "the subagent's session links to the span that started it");
+    assert.equal(rows("axis.session_start").find((e) => e.identity.session === "parent").links, undefined);
 
     // The work's head is still the parent's turn: its next turn starts from its own files.
     assert.equal(readHead(env.AXIS_STATE_ROOT, root), turn);
