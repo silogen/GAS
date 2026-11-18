@@ -58,15 +58,32 @@ func TestNamesWindowsWouldReinterpret(t *testing.T) {
 	}
 }
 
-func TestRefusalIgnoresCase(t *testing.T) {
-	for _, p := range []string{".git/hooks/pre-commit", ".GIT/hooks/pre-commit", ".Git/config", "x/.Claude/settings.json",
-		".VSCode/Tasks.json", "sub/.ENVRC", ".mcp.json"} {
+// The lists of export.rs refuses_hooks_config_envrc_and_agent_configs, so the
+// two helpers refuse the same names.
+func TestRefusalMatchesExportRs(t *testing.T) {
+	for _, p := range []string{".git/hooks/pre-commit", "sub/.git/config", ".envrc", "a/.git/info/attributes",
+		".git/commondir", ".git/modules/sub/config", ".git/config.worktree", ".git/worktrees/w/gitdir",
+		".cursor/mcp.json", "pkg/.codex/config.toml", ".gemini/settings.json",
+		".vscode/tasks.json", ".vscode/settings.json", ".vscode/mcp.json", "pkg/.vscode/c_cpp_properties.json",
+		".idea/workspace.xml", ".idea/watcherTasks.xml", "svc/.idea/runConfigurations/App.xml",
+		".run/App.run.xml", "svc/App.run.xml", "proj.code-workspace", "a/b.code-workspace",
+		".claude", ".claude/settings.json", "pkg/.claude/settings.local.json", ".mcp.json", "pkg/.mcp.json",
+		".devcontainer/devcontainer.json", "svc/.devcontainer/Dockerfile", ".mise.toml",
+		".venv", ".venv/lib/python3.12/site-packages/hook.pth", "pkg/.venv/bin/activate", ".venv-py312/pyvenv.cfg",
+		".VENV/pyvenv.cfg", ".VSCODE/settings.json", "pkg/.VSCode/tasks.json", ".v\u017fcode/settings.json",
+		".Idea/watcherTasks.xml", "Proj.Code-Workspace", "proj.code-wor\u212aspace", "svc/App.RUN.XML",
+		".GIT/config", ".Git/hooks/pre-commit", ".CLAUDE/settings.json", ".DevContainer/devcontainer.json",
+		".EnvRC", ".MCP.JSON", ".Mise.Toml", "x/.Claude/settings.json", "sub/.ENVRC"} {
 		parts, _ := SplitRelative(p)
 		if !Refused(parts) {
 			t.Errorf("%q not refused", p)
 		}
 	}
-	for _, p := range []string{".git/objects/ab/cd", ".GIT/HEAD", "src/git/hooks.py", ".vscode/settings.json"} {
+	for _, p := range []string{"src/main.rs", ".github/workflows/ci.yml", "git/hooks.md", ".git/HEAD",
+		".git/objects/ab/cdef", ".git/refs/heads/main", ".git/index", ".GIT/HEAD", ".Git/objects/ab/cdef",
+		"docs/vscode.md", "Docs/VSCode.md", "idea/notes.md", "notes.code-workspace.md", "run.xml", "pom.xml",
+		"CLAUDE.md", "docs/claude/notes.md", "mcp.json", "docs/devcontainer.md", "docs/.venvrc.md", "venv/notes.md",
+		"src/git/hooks.py"} {
 		parts, _ := SplitRelative(p)
 		if Refused(parts) {
 			t.Errorf("%q refused", p)
@@ -133,6 +150,47 @@ func TestSwapInKeepsHostConfigAndInbox(t *testing.T) {
 	siblings, _ := os.ReadDir(filepath.Dir(src))
 	if len(siblings) != 1 {
 		t.Errorf("leftover sync dirs: %v", siblings)
+	}
+}
+
+func TestSyncBackKeepsHostEditorConfigs(t *testing.T) {
+	for _, mode := range []string{"swap", "inplace"} {
+		src := filepath.Join(t.TempDir(), "lease")
+		for p, body := range map[string]string{".vscode/settings.json": "host", "proj.code-workspace": "host", "a.txt": "old"} {
+			os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755)
+			os.WriteFile(filepath.Join(src, p), []byte(body), 0o644)
+		}
+		guest := archive(t,
+			entry{name: "a.txt", body: "new"},
+			entry{name: ".vscode/settings.json", body: "guest"},
+			entry{name: ".vscode/mcp.json", body: "guest"},
+			entry{name: "proj.code-workspace", body: "guest"},
+			entry{name: ".idea/watcherTasks.xml", body: "guest"},
+			entry{name: "svc/App.run.xml", body: "guest"},
+			entry{name: ".venv/lib/hook.pth", body: "guest"},
+		)
+		var err error
+		if mode == "swap" {
+			var discard func()
+			_, discard, err = SwapIn(guest, src, nil)
+			if err == nil {
+				discard()
+			}
+		} else {
+			_, err = SyncInPlace(guest, src, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		read := func(p string) string { b, _ := os.ReadFile(filepath.Join(src, p)); return string(b) }
+		if read("a.txt") != "new" || read(".vscode/settings.json") != "host" || read("proj.code-workspace") != "host" {
+			t.Errorf("%s: a=%q settings=%q workspace=%q", mode, read("a.txt"), read(".vscode/settings.json"), read("proj.code-workspace"))
+		}
+		for _, p := range []string{".vscode/mcp.json", ".idea", "svc/App.run.xml", ".venv"} {
+			if _, err := os.Lstat(filepath.Join(src, p)); err == nil {
+				t.Errorf("%s: the sandbox's %s reached the host", mode, p)
+			}
+		}
 	}
 }
 

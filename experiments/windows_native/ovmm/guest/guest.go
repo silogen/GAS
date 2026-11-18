@@ -9,7 +9,10 @@ package guest
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,6 +36,10 @@ const runnerPort = 10240
 // runnerProtocol is sandbox-protocol's RUNNER_PROTOCOL_VERSION; the runner
 // refuses a request of any other version.
 const runnerProtocol = 2
+
+// staleDrainIdle is how long the channel stays quiet before DrainStale
+// takes it as empty (helper.rs STALE_DRAIN_IDLE).
+const staleDrainIdle = 500 * time.Millisecond
 
 // Image is the shared, read-only part of every VM.
 type Image struct {
@@ -221,6 +229,7 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	cleanups = append(cleanups, func() { conn.Close() })
 	r := bufio.NewReaderSize(conn, 1<<20)
 	var hello struct {
+		Version     int         `json:"version"`
 		Token       string      `json:"token"`
 		Enforcement Enforcement `json:"enforcement"`
 	}
@@ -229,7 +238,13 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 		return nil, fmt.Errorf("hello: %w", err)
 	}
 	conn.SetReadDeadline(time.Time{})
-	if hello.Token != token {
+	// As helper.rs check_hello: a guest built from another tree fails here,
+	// before the sandbox serves anything, not mid-session.
+	if hello.Version != runnerProtocol {
+		return nil, fmt.Errorf("runner protocol %d, helper protocol %d: install the guest image and the helper of one release", hello.Version, runnerProtocol)
+	}
+	presented := strings.TrimRight(strings.SplitN(hello.Token, "\n", 2)[0], "\x00")
+	if subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
 		return nil, errors.New("runner hello carries the wrong token")
 	}
 	if !hello.Enforcement.Enforcing() {
@@ -282,17 +297,36 @@ func (g *Guest) Import(dest string, archive []byte) (files uint64, err error) {
 	return out.Files, nil
 }
 
+// Exported is an export as it came off the runner channel, before its digest
+// is checked.
+type Exported struct {
+	Archive        []byte
+	RunnerSHA256   string // the digest the runner sent with the archive
+	ReceivedSHA256 string // the digest of the bytes read
+}
+
+// Checked returns the archive if it arrived as the runner sent it. The error
+// starts with "extract:", as one that does not extract does, so the caller
+// asks for it again.
+func (e Exported) Checked() ([]byte, error) {
+	if !strings.EqualFold(e.ReceivedSHA256, e.RunnerSHA256) {
+		return nil, fmt.Errorf("extract: archive arrived as sha256 %s, the runner sent %s", e.ReceivedSHA256, e.RunnerSHA256)
+	}
+	return e.Archive, nil
+}
+
 // Export returns a tar of Workspace/path (the whole workspace if path is empty).
-func (g *Guest) Export(path string, maxBytes int64) ([]byte, error) {
+func (g *Guest) Export(path string, maxBytes int64) (Exported, error) {
 	req := map[string]any{"operation": "export", "max_bytes": maxBytes}
 	if path != "" {
 		req["path"] = path
 	}
-	var body []byte
+	var got Exported
 	err := g.roundTrip(req, nil, 5*time.Minute, func(r *bufio.Reader) error {
 		var out struct {
 			reply
-			Bytes int64 `json:"bytes"`
+			Bytes  int64  `json:"bytes"`
+			SHA256 string `json:"sha256"`
 		}
 		if err := readJSON(r, &out); err != nil {
 			return err
@@ -303,11 +337,41 @@ func (g *Guest) Export(path string, maxBytes int64) ([]byte, error) {
 		if out.Bytes < 0 || out.Bytes > maxBytes {
 			return fmt.Errorf("runner announced %d bytes (limit %d)", out.Bytes, maxBytes)
 		}
-		body = make([]byte, out.Bytes)
-		_, err := io.ReadFull(r, body)
-		return err
+		body := make([]byte, out.Bytes)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return err
+		}
+		sum := sha256.Sum256(body)
+		got = Exported{Archive: body, RunnerSHA256: out.SHA256, ReceivedSHA256: hex.EncodeToString(sum[:])}
+		return nil
 	})
-	return body, err
+	return got, err
+}
+
+// DrainStale drops what a corrupt export left on the channel, reading until
+// it is idle for staleDrainIdle, so the next reply starts in step (helper.rs
+// drain_stale). Returns the bytes dropped.
+func (g *Guest) DrainStale() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.broken {
+		return 0
+	}
+	defer g.conn.SetReadDeadline(time.Time{})
+	buf := make([]byte, 64<<10)
+	dropped := 0
+	for {
+		g.conn.SetReadDeadline(time.Now().Add(staleDrainIdle))
+		n, err := g.r.Read(buf)
+		dropped += n
+		if err != nil {
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				g.broken = true
+			}
+			return dropped
+		}
+	}
 }
 
 // Close asks the runner to shut down and tears the VM down.
@@ -352,12 +416,16 @@ func (g *Guest) roundTrip(req map[string]any, body []byte, deadline time.Duratio
 	return err
 }
 
+// readJSON reads one reply line. NUL bytes before it are dropped: a transport
+// that repeats a block can repeat one of an export's zero tail, which then
+// arrives before the next reply, and a reply never starts with NUL
+// (helper.rs reply_line).
 func readJSON(r *bufio.Reader, v any) error {
 	line, err := r.ReadBytes('\n')
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(line, v)
+	return json.Unmarshal(bytes.TrimLeft(line, "\x00"), v)
 }
 
 func writeJSON(w io.Writer, v any) error {
