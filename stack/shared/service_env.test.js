@@ -565,7 +565,8 @@ test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning
   };
   assert.match(refusal(["GAS_HARNESS_TOOLS=planning"]), /needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on/);
   assert.match(refusal(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on", "GAS_PLANNING=off"]), /needs/, "the last --env wins");
-  for (const ok of [[], ["GAS_HARNESS_TOOLS=none"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLAN_FIRST=on"], ["GAS_PLANNING=on"]]) {
+  assert.match(refusal(["GAS_HARNESS_TOOLS='planning'"]), /needs/, "a kept line in quotes, as systemd reads it");
+  for (const ok of [[], ["GAS_HARNESS_TOOLS=none"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLAN_FIRST=on"], ["GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING='on'"], ['GAS_HARNESS_TOOLS="planning"', 'GAS_PLAN_FIRST="on"']]) {
     assert.equal(refusal(ok), "", ok.join(" "));
   }
   const { gateway } = generated({ harness: "vm", harnessArgv: defaultArgvText(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"]), extra: ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"] });
