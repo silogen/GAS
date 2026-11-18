@@ -1040,6 +1040,12 @@ mod tests {
 
     #[test]
     fn sync_back_writes_nothing_when_a_directory_is_not_writable() {
+        struct Restore<'a>(&'a Path, u32);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
         if nix::unistd::geteuid().is_root() {
             eprintln!("skipping: root can write a mode 0555 directory");
             return;
@@ -1057,12 +1063,6 @@ mod tests {
         let locked = source.join("locked");
         let old_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-        struct Restore<'a>(&'a Path, u32);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(self.1));
-            }
-        }
         let _restore = Restore(&locked, old_mode);
         let bytes = archive(|builder| {
             for n in 0..12 {
