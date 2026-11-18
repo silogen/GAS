@@ -559,6 +559,8 @@ done
 # LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.
 LOCAL_MODEL="$(extra_env_value LEMON_MODEL)"
 LOCAL_MODEL="${LOCAL_MODEL:-$(extra_env_value AXIS_SELECTOR_MODEL)}"
+[ -z "$LOCAL_MODEL" ] || model_id_ok "$LOCAL_MODEL" \
+  || die "--env LEMON_MODEL or AXIS_SELECTOR_MODEL: '$LOCAL_MODEL' is not a model id (one line of letters, digits and ._:/@+-)"
 lemonade="$(extra_env_value LEMON_UPSTREAM)"
 lemonade="${lemonade:-http://127.0.0.1:13305}"
 LOCAL_MODEL="${LOCAL_MODEL:-$(lemonade_loaded_model "$lemonade")}"

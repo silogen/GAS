@@ -105,6 +105,14 @@ choose_harness_argv(){ # STACK GATEWAY_ENV
   fi
 }
 
+# Whether $1 can go into gateway.env as a model id: one line of letters,
+# digits and ._:/@+-. The installer may take it from Lemonade's health answer,
+# which anyone on the port can give, and a newline there would add a setting
+# of its own.
+model_id_ok(){
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
+}
+
 # The value the last --env $1=... gives, or nothing.
 extra_env_value(){
   local kv v=""
@@ -211,7 +219,7 @@ gateway_env(){
   # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
   # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
   echo "LEMON_TRANSLATE_LOCAL=1"
-  [ -z "${LOCAL_MODEL:-}" ] || echo "LEMON_MODEL=$LOCAL_MODEL"
+  if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -256,11 +264,14 @@ kept_env(){
     }' "$1"
 }
 
-# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing.
+# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing,
+# also for an answer that is not a model id (model_id_ok).
 lemonade_loaded_model(){
-  curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
-    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null \
+  local model
+  model="$(curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
+    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
     || true
+  if model_id_ok "$model"; then printf '%s' "$model"; fi
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

@@ -264,6 +264,20 @@ test("lemonade_loaded_model reads model_loaded from Lemonade's health, and is em
   assert.equal(loaded(`echo '{"status":"ok","model_loaded":null}'`), "[]");
   assert.equal(loaded("echo not-json"), "[]");
   assert.equal(loaded("return 7"), "[]");
+  assert.equal(loaded(`echo '{"model_loaded":"unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"}'`), "[unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M]");
+  for (const answer of ["m\\nGAS_PROFILE=dev", "m\\rGAS_PROFILE=dev", "a b", "a\\u0027b", "a\\\"b", "$(id)", "-m", "x".repeat(201)]) {
+    assert.equal(loaded(`echo '{"model_loaded":"${answer}"}'`), "[]", answer);
+  }
+});
+
+test("a model id that would add a line to gateway.env is not written there", { skip }, () => {
+  for (const localModel of ["m\nGAS_PROFILE=dev", "m\rGAS_PROFILE=dev", "a b"]) {
+    const { gateway, gatewayText } = generated({ localModel });
+    assert.equal(gateway.LEMON_MODEL, undefined, JSON.stringify(localModel));
+    assert.equal(gateway.GAS_PROFILE, "production", JSON.stringify(localModel));
+    assert.doesNotMatch(gatewayText, /GAS_PROFILE=dev/);
+  }
+  assert.equal(generated({ localModel: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M" }).gateway.LEMON_MODEL, "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
 });
 
 test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
