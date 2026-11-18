@@ -68,7 +68,7 @@ const unixListener = createServer((s) => {
 });
 await new Promise((resolve, reject) => unixListener.once("error", reject).listen(socket, resolve));
 const sessionId = `policy-probe-${randomUUID()}`;
-const sandboxing = sessionSandboxFromEnv(env, { sessionId, stateRoot, log });
+const sandboxing = sessionSandboxFromEnv(env, { sessionId, stateRoot, log, harness: false });
 const ledger = sandboxing.executor ? brokerLedgerFromEnv(env, { production: isProduction(env) }) : null;
 let probeRoot = null;
 const admit = ledger

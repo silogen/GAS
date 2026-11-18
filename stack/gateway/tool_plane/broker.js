@@ -756,6 +756,8 @@ export function detachTerminal(sink, { identity, lease_id, uid, sandbox_id, byte
  * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
  * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
  * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
+ * `plan_digest` stamps an execution lease minted for an approved plan
+ * (gateway/planning.js); catalog children inherit it from the parent.
  * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
  * stops counting and its work expires.
  *
@@ -772,6 +774,7 @@ export function commitTurnChild(sink, {
   egress = [],
   catalog = null,
   category = null,
+  plan_digest = null,
   subagent = false,
   ttl_sec = null,
   env = process.env,
@@ -788,6 +791,7 @@ export function commitTurnChild(sink, {
       parent_lease_id,
       egress,
       category,
+      plan_digest,
       subagent,
       ttl_sec,
       env,
@@ -847,6 +851,8 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    // An execution lease is minted for the approved plan with this digest.
+    ...(typeof plan_digest === "string" && plan_digest ? { plan_digest } : {}),
     ...(depth ? { subagent_depth: depth } : {}),
     ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });

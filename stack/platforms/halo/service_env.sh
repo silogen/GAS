@@ -8,7 +8,14 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, AUTHORITY_MANIFEST,
+# AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+
+# The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
+# group gas-channel-socket) connects to http.sock there; private/ (0700, the
+# gateway's) holds axis-channel's mint socket, cookie and lease sockets. A
+# systemd RuntimeDirectory of the gateway's unit.
+CHANNEL_DIR=/run/gas-channel
 
 # The line gateway_env writes before the --env settings. A re-run keeps every
 # setting below it, and every line whose key the installer never writes.
@@ -30,11 +37,36 @@ broker_owned(){
 # --profile chooses GAS_PROFILE. A later --env line would override it, and
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
-# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read.
+# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read and
+# where the helper finds the gateway's channel.
+# --authority-manifest and --authority-anchors choose what the catalog and
+# policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
+    GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+# The signed authority manifest (shared/authority_manifest.js), the same for the
+# broker and the gateway: both trust the catalog and the policies only as it
+# names them.
+authority_env(){
+  [ -z "${AUTHORITY_MANIFEST:-}" ] && return 0
+  echo "GAS_AUTHORITY_MANIFEST=$AUTHORITY_MANIFEST"
+  echo "GAS_AUTHORITY_ANCHORS=$AUTHORITY_ANCHORS"
+}
+
+# Why --harness-argv $1 cannot be written to gateway.env, or nothing. It goes
+# there single-quoted (HARNESS_ARGV='...'): systemd reads a double quote
+# anywhere in a value as quoting, and the JSON has them. A single quote would
+# end the value and a newline the line. The gateway's start-up check, which the
+# installer asks next, says whether it is a JSON array of strings.
+harness_argv_refusal(){
+  case "$1" in
+    *"'"*) echo "--harness-argv: no single quotes (write one inside a JSON string as \\u0027)" ;;
+    *$'\n'*|*$'\r'*) echo "--harness-argv: one line, no newlines" ;;
   esac
 }
 
@@ -61,6 +93,7 @@ broker_env(){
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  authority_env
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
@@ -81,6 +114,7 @@ gateway_env(){
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
+  authority_env
   echo "AXIS_USER=$DESK_USER"
   echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
   echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
@@ -93,8 +127,22 @@ gateway_env(){
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
   echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
   echo "SANDBOX_PROFILE=high_assurance"
-  # --harness host: Claude Code runs on the host, its tools in the session microVM.
-  [ "$HARNESS" != host ] || echo "HARNESS_IN_VM=0"
+  case "$HARNESS" in
+    # Claude Code runs on the host, its tools in the session microVM.
+    host) echo "HARNESS_IN_VM=0" ;;
+    # The session microVM starts HARNESS_ARGV; the gateway serves only its
+    # channel socket, where the helper splices the guest's HTTP.
+    vm)
+      echo "HARNESS_IN_VM=1"
+      echo "GATEWAY_CHANNEL=1"
+      echo "AXIS_CHANNEL_DIR=$CHANNEL_DIR/private"
+      echo "AXIS_CHANNEL_HTTP_SOCK=$CHANNEL_DIR/http.sock"
+      echo "GATEWAY_CHANNEL_GID=$(gid_of gas-channel-socket)"
+      echo "AXIS_CHANNEL_BIN=$OPT/bin/axis-channel"
+      echo "AXIS_CHANNEL_PRELOAD=$OPT/bin/libaxis_channel.so"
+      [ -z "${HARNESS_ARGV:-}" ] || echo "HARNESS_ARGV='$HARNESS_ARGV'"
+      ;;
+  esac
   if [ "$NO_DC" = 0 ]; then
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$token"
@@ -123,6 +171,7 @@ installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
     EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host
+    AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }

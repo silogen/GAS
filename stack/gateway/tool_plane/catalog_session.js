@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
-import { decideBroker } from "../../shared/catalog_admit.js";
+import { capMintForTaint, decideBroker } from "../../shared/catalog_admit.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
 import { callLlmSelector } from "../../shared/llm_selector.js";
@@ -144,9 +144,12 @@ export async function runCatalogAdmit({
         jev_source: jev.source || (jev.replay ? "replay" : jev.source),
       };
     }
+    // A session tainted before its admit (the unified gateway's project memory
+    // taint) mints nothing a tainted session may not hold.
+    const tainted = Boolean(identity.taint && !identity.taint.cleared);
     const authorities = commitCatalogChildren(sink, {
       parent_lease_id: identity.lineage.lease_id,
-      decisions: decided.decisions,
+      decisions: tainted ? capMintForTaint(decided.decisions) : decided.decisions,
       leaseIdFor: leaseIdFor || leaseIdForFromEnv(env),
       presented_lease_id: identity.presentedLeaseId ?? null,
       env,

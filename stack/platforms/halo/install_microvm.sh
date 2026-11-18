@@ -71,8 +71,9 @@ if [ ! -s "$OUT/rootfs.ext4" ] || [ "$(cat "$OUT/rootfs.inputs" 2>/dev/null)" !=
 else say "rootfs present ($(cut -d' ' -f1 "$OUT/rootfs.ext4.sha256"))"; fi
 sha256sum "$OUT/vmlinux" | cut -d' ' -f1 > "$OUT/vmlinux.sha256"
 
-say "building sandbox-helper"
-cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper
+# axis-channel and libaxis_channel.so: the gateway's channel, for HARNESS_IN_VM=1.
+say "building sandbox-helper and axis-channel"
+cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper --bin axis-channel
 
 # The read-only harness drive for HARNESS_IN_VM=1, packed from this host's
 # claude and node: the helper's backend.harness_source.

@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 
+import { authorityDigest } from "./authority_manifest.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
@@ -64,17 +65,19 @@ export function capabilityDefinitions(doc) {
 }
 
 /**
- * The capability definitions in `dir`, checked against their pin (the sibling
- * axis-capabilities.digest, required). { ok, reason, defs, digest }; a missing
- * file is ok with no definitions, so a platform without one grants none.
+ * The capability definitions in `dir`, checked against the authority manifest
+ * when one is configured, else their pin (the sibling axis-capabilities.digest,
+ * required). { ok, reason, defs, digest }; a missing file is ok with no
+ * definitions, so a platform without one grants none.
  */
-export function loadCapabilities(dir) {
+export function loadCapabilities(dir, env = process.env) {
   const path = capabilitiesPath(dir);
   if (!existsSync(path)) return { ok: true, reason: "none", defs: new Map(), digest: null };
   const actual = digestFile(path);
+  const signed = authorityDigest("axis-capabilities", env);
   const pin = productionAbortIfDigestMismatch({
     actualDigest: actual,
-    expectedDigest: pinnedDigest(path.replace(/\.yaml$/, ".digest")),
+    expectedDigest: signed !== undefined ? signed : pinnedDigest(path.replace(/\.yaml$/, ".digest")),
     required: true,
   });
   if (pin.abort) return { ok: false, reason: `capabilities_${pin.reason}`, defs: new Map(), digest: actual };

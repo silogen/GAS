@@ -184,7 +184,7 @@ export class BrokerRemote {
     return this.#write("terminal.detach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, approval_id = null, parent_lease_id = null, egress = [], catalog = null, category = null, subagent = false, ttl_sec = null, env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, approval_id = null, parent_lease_id = null, egress = [], catalog = null, category = null, plan_digest = null, subagent = false, ttl_sec = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
@@ -196,6 +196,7 @@ export class BrokerRemote {
         egress,
         catalog,
         category,
+        plan_digest,
         subagent: subagent === true,
         ttl_sec,
         env: gatewayEnv(env),

@@ -84,12 +84,21 @@ require_policy_digest_agreed() {
   return 0
 }
 
+# With GAS_AUTHORITY_MANIFEST set, the catalog and the policies must be the
+# files the signed manifest names; their .digest pins are not read.
+require_authority_manifest() {
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  node "$here/verify_authority_manifest.mjs"
+}
+
 # Verify every envelope policy (ReadOnly/ExecuteLocal/WriteCapable) against its
 # sibling .digest pin. Each lease runs under one of these at admission time, so
 # all three must match their pins before any job starts — H0 generalised to the
 # N-policy set. A single mismatch aborts.
 require_envelope_policy_digests() {
   local here dir p yaml pin expected
+  if [ -n "${GAS_AUTHORITY_MANIFEST:-}" ]; then require_authority_manifest; return; fi
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   dir="${AXIS_POLICY_DIR:-$here/../platforms/halo}"
   for p in readonly execlocal writecapable; do
@@ -140,6 +149,7 @@ require_envelope_policies_load() {
 # Catalog is the authority alphabet. Pin it the same way as AXIS yaml (H10).
 require_catalog_digest() {
   local here catalog pin expected required
+  if [ -n "${GAS_AUTHORITY_MANIFEST:-}" ]; then require_authority_manifest; return; fi
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   catalog="${AXIS_CATALOG:-$here/../catalog/deskside.catalog.json}"
   pin="${AXIS_CATALOG_DIGEST:-${catalog%.json}.digest}"

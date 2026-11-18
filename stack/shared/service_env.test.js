@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { authorityFixture } from "./authority_test_support.js";
+import { parseEnvFile } from "./env_file.js";
 import { layaResolvable } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
@@ -23,28 +25,22 @@ const HARNESS_CHECK = fileURLToPath(new URL("../scripts/harness_env_check.mjs", 
 const skip = process.platform === "win32" ? "the installed services are Linux" : false;
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 
-/** KEY=VALUE lines as systemd reads an EnvironmentFile: a later line wins. */
-const envOf = (text) =>
-  Object.fromEntries(
-    text
-      .split("\n")
-      .map((line) => line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/))
-      .filter(Boolean)
-      .map((m) => [m[1], m[2]]),
-  );
+const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", manifest = "", anchors = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
+AUTHORITY_MANIFEST=${q(manifest)} AUTHORITY_ANCHORS=${q(anchors)}
 broker_env ${q(catalog)}
 echo ---
 gateway_env ${q(catalog)} ${q(token)} ${q(servers)}
@@ -283,16 +279,19 @@ done
   }
 });
 
-test("the generated gateway settings pass the production check once it has the selector model", { skip }, () => {
+test("the generated gateway settings pass the production check once it has the selector model and a manifest", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "service-env-"));
   try {
     const token = join(dir, "defenseclaw.token");
     writeFileSync(token, "t");
+    // Without a manifest (the next test gives one) the check names that as well.
     const check = (settings) => {
       const file = join(dir, "gateway.env");
       writeFileSync(file, generated({ token, ...settings }).gatewayText);
       const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
-      return { code: r.status, reasons: r.stdout.split("\n").filter(Boolean) };
+      const reasons = r.stdout.split("\n").filter(Boolean);
+      assert.ok(reasons.includes(UNSIGNED), reasons.join("; "));
+      return { code: r.status, reasons: reasons.filter((why) => why !== UNSIGNED) };
     };
     const laya = layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"];
     const selector = ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"];
@@ -318,6 +317,38 @@ test("the generated gateway settings pass the production check once it has the s
     assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the broker and the gateway get the installed authority manifest, and the production check reads it", { skip }, (t) => {
+  const f = authorityFixture(t, { version: 1 });
+  const token = join(f.dir, "defenseclaw.token");
+  writeFileSync(token, "t");
+  const { broker, gateway, gatewayText } = generated({
+    token,
+    manifest: f.manifest,
+    anchors: f.anchorsPath,
+    extra: ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"],
+  });
+  for (const env of [broker, gateway]) assert.deepEqual([env.GAS_AUTHORITY_MANIFEST, env.GAS_AUTHORITY_ANCHORS], [f.manifest, f.anchorsPath]);
+  const file = join(f.dir, "gateway.env");
+  writeFileSync(file, gatewayText);
+  const reasons = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+  // Production takes anchors only root could have written, and the catalog only through them.
+  const authority = process.getuid() === 0 ? [] : ["authority manifest anchors_insecure", "catalog pin authority_refused"];
+  assert.deepEqual(reasons.filter((r) => /authority|catalog pin/i.test(r)), authority, reasons.join("; "));
+  assert.equal(generated().broker.GAS_AUTHORITY_MANIFEST, undefined, "nothing installed, nothing named");
+});
+
+test("--env cannot set GAS_AUTHORITY_MANIFEST or GAS_AUTHORITY_ANCHORS", { skip }, () => {
+  const { broker, gateway } = generated({
+    manifest: "/etc/gas/authority/authority.manifest.json",
+    anchors: "/etc/gas/trust/authority-anchors.json",
+    extra: ["GAS_AUTHORITY_MANIFEST=/tmp/m.json", "GAS_AUTHORITY_ANCHORS=/tmp/a.json"],
+  });
+  for (const env of [broker, gateway]) {
+    assert.equal(env.GAS_AUTHORITY_MANIFEST, "/etc/gas/authority/authority.manifest.json");
+    assert.equal(env.GAS_AUTHORITY_ANCHORS, "/etc/gas/trust/authority-anchors.json");
   }
 });
 
@@ -354,6 +385,66 @@ test("--env cannot set HARNESS_IN_VM or HARNESS_ARGV; only --harness chooses the
   const { gateway, gatewayText } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${argv}`, "GAS_HARNESS_TOOLS=none"] });
   assert.equal(gateway.HARNESS_IN_VM, "0");
   assert.equal(gateway.HARNESS_ARGV, undefined);
+  assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
+  assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
+});
+
+// What axis_guest_claude_argv prints, with a prompt that has double quotes and a
+// backslash: systemd would read either as quoting or an escape outside single quotes.
+const GUEST_ARGV = JSON.stringify(["/harness/bin/claude", "-p", 'Say "PONG" \\ then stop.', "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
+
+test("--harness vm: the gateway serves its channel to gas-channel-socket, and HARNESS_ARGV goes single-quoted and comes back as written", { skip }, () => {
+  for (const profile of ["production", "dev"]) {
+    const { gateway, gatewayText } = generated({ profile, harness: "vm", harnessArgv: GUEST_ARGV });
+    assert.deepEqual(
+      [gateway.HARNESS_IN_VM, gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.AXIS_CHANNEL_HTTP_SOCK, gateway.GATEWAY_CHANNEL_GID],
+      ["1", "1", "/run/gas-channel/private", "/run/gas-channel/http.sock", "961"],
+      profile,
+    );
+    assert.deepEqual([gateway.AXIS_CHANNEL_BIN, gateway.AXIS_CHANNEL_PRELOAD], ["/opt/gas/bin/axis-channel", "/opt/gas/bin/libaxis_channel.so"]);
+    assert.equal(gateway.SANDBOX_SOCKET, "/run/gas-sandbox/helper.sock");
+    assert.ok(gatewayText.split("\n").includes(`HARNESS_ARGV='${GUEST_ARGV}'`), gatewayText);
+    assert.equal(gateway.HARNESS_ARGV, GUEST_ARGV);
+    assert.deepEqual(JSON.parse(gateway.HARNESS_ARGV)[2], 'Say "PONG" \\ then stop.');
+    assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] }, profile);
+  }
+});
+
+test("--harness vm without an argv, or with one that is not a JSON array of strings, is refused by the gateway's own check", { skip }, () => {
+  assert.deepEqual(harnessCheck(generated({ harness: "vm" }).gatewayText), {
+    code: 1,
+    reasons: ["HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts"],
+  });
+  for (const bad of ['{"argv": "claude"}', "[1, 2]", "[]", "claude -p hi"]) {
+    assert.deepEqual(harnessCheck(generated({ harness: "vm", harnessArgv: bad }).gatewayText), {
+      code: 1,
+      reasons: ["HARNESS_ARGV must be a JSON array of strings"],
+    }, bad);
+  }
+});
+
+test("--harness-argv cannot hold what would end its single-quoted value or its line", { skip }, () => {
+  const refusal = (argv) => {
+    const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", argv], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.equal(refusal(GUEST_ARGV), "");
+  assert.match(refusal(`["claude", "-p", "it's"]`), /no single quotes/);
+  assert.match(refusal(`["claude",\n"-p"]`), /no newlines/);
+  assert.match(refusal(`["claude"]\r`), /no newlines/);
+});
+
+test("--env cannot move the gateway's channel or turn it off; only --harness chooses them", { skip }, () => {
+  const { gateway, gatewayText } = generated({
+    harness: "vm",
+    harnessArgv: GUEST_ARGV,
+    extra: ["GATEWAY_CHANNEL=0", "AXIS_CHANNEL_DIR=/tmp/elsewhere", "AXIS_CHANNEL_HTTP_SOCK=/tmp/http.sock", "GATEWAY_CHANNEL_GID=0", "GAS_HARNESS_TOOLS=none"],
+  });
+  assert.deepEqual(
+    [gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.AXIS_CHANNEL_HTTP_SOCK, gateway.GATEWAY_CHANNEL_GID],
+    ["1", "/run/gas-channel/private", "/run/gas-channel/http.sock", "961"],
+  );
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
 });

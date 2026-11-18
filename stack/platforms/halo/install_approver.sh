@@ -12,6 +12,11 @@
 #   group gas-approvers  the humans who may approve; the gateway user must not be in it
 #   /run/gas-approver/gateway.sock  group = the gateway user's group, mode 0660
 #   /run/gas-approver/admin.sock    group = gas-approvers,           mode 0660
+#   /run/gas-approver/requester.sock  group = $REQUESTER_GROUP,      mode 0660, only with
+#                    REQUESTER_GROUP set (the session door's group): the developer answers
+#                    their session's questions and decides its plans with gas-ask.
+#                    APPROVER_SELF_APPROVE (off, ExecuteLocal or WriteCapable; default off)
+#                    is the most they may approve for their own session's plan.
 #   /var/log/gas-approver/decisions.jsonl  owned by gas-approver
 #   /usr/local/libexec/gas-approver/peercred  root-owned, unless GAS_PEERCRED_BIN names one
 #   systemd unit gas-approver.service
@@ -50,6 +55,17 @@ usermod -aG gas-approvers gas-approver
 for u in "$@"; do usermod -aG gas-approvers "$u"; done
 if id -nG "$GW_USER" | tr ' ' '\n' | grep -qx gas-approvers; then
   echo "$GW_USER is in gas-approvers; remove it (gpasswd -d $GW_USER gas-approvers)" >&2; exit 2
+fi
+SELF_APPROVE="${APPROVER_SELF_APPROVE:-off}"
+case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable) ;; *) echo "APPROVER_SELF_APPROVE is off, ExecuteLocal or WriteCapable" >&2; exit 2 ;; esac
+REQUESTER_ENV=""
+if [ -n "${REQUESTER_GROUP:-}" ]; then
+  getent group "$REQUESTER_GROUP" >/dev/null || { echo "no group $REQUESTER_GROUP" >&2; exit 2; }
+  # The approver sets the socket's group, so it must be in it.
+  usermod -aG "$REQUESTER_GROUP" gas-approver
+  REQUESTER_ENV="Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock
+Environment=APPROVER_REQUESTER_GID=$(getent group "$REQUESTER_GROUP" | cut -d: -f3)
+Environment=APPROVER_SELF_APPROVE=$SELF_APPROVE"
 fi
 
 install -d -o gas-approver -g gas-approver -m 0750 /var/log/gas-approver
@@ -91,6 +107,7 @@ Environment=APPROVER_LOG=/var/log/gas-approver/decisions.jsonl
 Environment=APPROVER_TIMEOUT_S=${APPROVER_TIMEOUT_S:-600}
 Environment=GATEWAY_UID=$(id -u "$GW_USER")
 Environment=GAS_PEERCRED_BIN=$PEERCRED
+$REQUESTER_ENV
 $BROKER_ENV
 ExecStart=$NODE $STACK/approver/approverd.mjs
 Restart=on-failure
@@ -107,3 +124,4 @@ sleep 1
 ls -l /run/gas-approver/
 echo "gateway: APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
 echo "approvers (log in again for the group): APPROVER_ADMIN_SOCKET=/run/gas-approver/admin.sock node $STACK/approver/gas-approve.mjs list"
+[ -z "$REQUESTER_ENV" ] || echo "developers ($REQUESTER_GROUP; self-approve $SELF_APPROVE): node $STACK/approver/gas-ask.mjs watch"
