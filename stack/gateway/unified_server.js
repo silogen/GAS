@@ -794,6 +794,10 @@ export function createUnifiedGateway({
   function requestTurnApproval(turn, heldLeaseId) {
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.category === "consult_veto") return;
+    // Plan first: only an approved plan widens the turn (submitPlan). A broker
+    // holds a plan-first turn whose catalog row needs approval; approving the
+    // turn itself would widen it with no plan.
+    if (planFirst) return;
     if (!approver) {
       holdTurn(turn, cls, "no_approver");
       return;
