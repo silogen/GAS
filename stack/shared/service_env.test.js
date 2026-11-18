@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
+import { harnessLaunchFromEnv } from "./harness_launch.js";
 import { layaResolvable } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
@@ -30,13 +31,13 @@ const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, localModel = "", manifest = "", anchors = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} LOCAL_MODEL=${q(localModel)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -437,11 +438,12 @@ test("a gateway.env without a harness mode is refused for the missing HARNESS_AR
   assert.deepEqual(harnessCheck(old.gatewayText), { code: 1, reasons: ["HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts"] });
 });
 
-test("--env cannot set HARNESS_IN_VM or HARNESS_ARGV; only --harness chooses them", { skip }, () => {
+test("--env cannot set HARNESS_IN_VM, HARNESS_ARGV or its launch record; only --harness chooses them", { skip }, () => {
   const argv = JSON.stringify(["/harness/bin/claude", "-p", "hi"]);
-  const { gateway, gatewayText } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${argv}`, "GAS_HARNESS_TOOLS=none"] });
+  const { gateway, gatewayText } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${argv}`, 'GAS_HARNESS_LAUNCH={"version":1,"tools":[]}', "GAS_HARNESS_TOOLS=none"] });
   assert.equal(gateway.HARNESS_IN_VM, "0");
   assert.equal(gateway.HARNESS_ARGV, undefined);
+  assert.equal(gateway.GAS_HARNESS_LAUNCH, undefined);
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
 });
@@ -481,6 +483,15 @@ function defaultArgvText(extra = [], env = {}) {
   return r.stdout;
 }
 const defaultArgv = (extra, env) => JSON.parse(defaultArgvText(extra, env));
+/** The launch record default_harness makes with that argv. */
+function defaultLaunchText(extra = [], env = {}) {
+  const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); default_harness ${q(STACK)} | sed -n 2p`], {
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
 const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
 
 test("without --harness-argv, --harness vm starts Claude Code from the harness drive with one prompt and GAS's tool lists", { skip }, () => {
@@ -498,8 +509,15 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   const text = defaultArgvText();
   const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", text], { encoding: "utf8" });
   assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
-  const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: text, harnessArgvDefault: 1 });
+  const launch = defaultLaunchText();
+  assert.deepEqual(JSON.parse(launch).tools, ["TodoWrite"], "the default opens Claude Code's todo list, and says so");
+  assert.equal(defaultLaunchText(["GAS_HARNESS_TOOLS=none"]), "", "--env GAS_HARNESS_TOOLS=none: the launch opens nothing");
+  assert.equal(defaultLaunchText([], { GAS_HARNESS_TOOLS: "planning", GAS_PROJECT_MEMORY: "on", GAS_REGISTRY_HOP: "on" }), launch, "nor does the installer's own environment choose the record");
+  const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: text, harnessArgvDefault: 1, harnessLaunch: launch });
   assert.equal(gateway.HARNESS_ARGV, text);
+  assert.equal(gateway.GAS_HARNESS_LAUNCH, launch);
+  assert.deepEqual(harnessLaunchFromEnv(gateway), { version: 1, tools: ["TodoWrite"] }, "the gateway reads the record the default was made with");
+  assert.equal(generated({ harness: "vm", harnessArgv: text, harnessLaunch: `{"version":1,"x":"it's"}` }).gateway.GAS_HARNESS_LAUNCH, undefined, "a record that would end its quotes is not written");
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
   assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");
@@ -509,32 +527,60 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
   const dir = mkdtempSync(join(tmpdir(), "service-env-argv-"));
   try {
     const file = join(dir, "gateway.env");
-    const choose = (given) => {
-      const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); HARNESS_ARGV=${q(given)}; choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s' "$HARNESS_ARGV_DEFAULT" "$HARNESS_ARGV"`], { encoding: "utf8" });
+    const choose = (given, extra = []) => {
+      const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); HARNESS_ARGV=${q(given)}; choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s\\n%s' "$HARNESS_ARGV_DEFAULT" "$HARNESS_ARGV" "$HARNESS_LAUNCH"`], { encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
-      const [isDefault, argv] = r.stdout.split("\n");
-      return { isDefault, argv };
+      const [isDefault, argv, launch] = r.stdout.split("\n");
+      return { isDefault, argv, launch };
     };
     const dflt = defaultArgvText();
+    const dfltLaunch = defaultLaunchText();
     const named = JSON.stringify(["/harness/bin/node", "-e", "1"]);
+    const namedLaunch = JSON.stringify({ version: 1, tools: [] });
 
-    assert.deepEqual(choose(named), { isDefault: "0", argv: named }, "no gateway.env: --harness-argv");
-    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "no gateway.env, no --harness-argv: the default");
+    assert.deepEqual(choose(named), { isDefault: "0", argv: named, launch: "" }, "no gateway.env: --harness-argv, whose record the installer does not know");
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt, launch: dfltLaunch }, "no gateway.env, no --harness-argv: the default, with its record");
 
-    writeFileSync(file, generated({ harness: "vm", harnessArgv: named }).gatewayText);
-    assert.deepEqual(choose(""), { isDefault: "0", argv: named }, "a re-run keeps the argv the last install was given");
+    writeFileSync(file, generated({ harness: "vm", harnessArgv: named, harnessLaunch: namedLaunch }).gatewayText);
+    assert.deepEqual(choose(""), { isDefault: "0", argv: named, launch: namedLaunch }, "a re-run keeps the argv the last install was given, and its record");
     const other = JSON.stringify(["/harness/bin/claude", "-p", "x"]);
-    assert.deepEqual(choose(other), { isDefault: "0", argv: other }, "--harness-argv replaces it");
+    assert.deepEqual(choose(other), { isDefault: "0", argv: other, launch: "" }, "--harness-argv replaces it");
 
     const older = JSON.stringify(["/harness/bin/claude", "-p", "an older default"]);
-    writeFileSync(file, generated({ harness: "vm", harnessArgv: older, harnessArgvDefault: 1 }).gatewayText);
-    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "a default the last install wrote becomes today's default");
+    writeFileSync(file, generated({ harness: "vm", harnessArgv: older, harnessArgvDefault: 1, harnessLaunch: namedLaunch }).gatewayText);
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt, launch: dfltLaunch }, "a default the last install wrote becomes today's default, and its record");
 
     writeFileSync(file, generated({ harness: "host" }).gatewayText);
-    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "from host to vm: the default");
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt, launch: dfltLaunch }, "from host to vm: the default");
+
+    const none = choose("", ["GAS_HARNESS_TOOLS=none"]);
+    assert.deepEqual(none, { isDefault: "1", argv: defaultArgvText(["GAS_HARNESS_TOOLS=none"]), launch: "" }, "a default that opens nothing has no record, not its argv as one");
+    const { gateway } = generated({ harness: "vm", harnessArgv: none.argv, harnessArgvDefault: 1, harnessLaunch: none.launch, extra: ["GAS_HARNESS_TOOLS=none"] });
+    assert.equal(gateway.GAS_HARNESS_LAUNCH, undefined);
+    assert.equal(harnessLaunchFromEnv(gateway), null);
+
+    writeFileSync(file, `HARNESS_IN_VM=1\nGAS_HARNESS_LAUNCH='${namedLaunch}'\n`);
+    assert.deepEqual(choose("", ["GAS_HARNESS_TOOLS=none"]), none, "a record left without its argv does not go with the default");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning, whose permission tool the launch asks", { skip }, () => {
+  const refusal = (extra) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); extra_env_refusal`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.match(refusal(["GAS_HARNESS_TOOLS=planning"]), /needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on/);
+  assert.match(refusal(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on", "GAS_PLANNING=off"]), /needs/, "the last --env wins");
+  assert.match(refusal(["GAS_HARNESS_TOOLS='planning'"]), /needs/, "a kept line in quotes, as systemd reads it");
+  for (const ok of [[], ["GAS_HARNESS_TOOLS=none"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLAN_FIRST=on"], ["GAS_PLANNING=on"], ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING='on'"], ['GAS_HARNESS_TOOLS="planning"', 'GAS_PLAN_FIRST="on"']]) {
+    assert.equal(refusal(ok), "", ok.join(" "));
+  }
+  const { gateway } = generated({ harness: "vm", harnessArgv: defaultArgvText(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"]), extra: ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"] });
+  assert.ok(JSON.parse(gateway.HARNESS_ARGV).includes("mcp__axis__permission"), "the launch that asks the permission tool");
+  assert.equal(gateway.GAS_PLANNING, "on", "goes with the gateway that serves it");
 });
 
 test("--harness vm without an argv, or with one that is not a JSON array of strings, is refused by the gateway's own check", { skip }, () => {
