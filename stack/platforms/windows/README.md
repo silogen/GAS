@@ -88,8 +88,10 @@ Claude Code is offered what a Linux launch offers it, as
 default; `none` or `planning`), and none of its settings, hooks or other MCP
 servers. The gateway records that launch on the session, and refuses a
 session that calls a tool it was not offered (`GAS_UNGOVERNED_TOOLS=refuse`,
-the default here). Set these before `start`; `claude` uses what `start`
-computed. `GAS_PROJECT_MEMORY` and `GAS_REGISTRY_HOP` are not on Windows yet.
+the default here). Its model calls carry the session's token, which the
+gateway requires (`GATEWAY_MODEL_AUTH=token`, the default here), so another
+process on the machine cannot move the session's turns. Set these before
+`start`; `claude` uses what `start` computed. `GAS_PROJECT_MEMORY` and `GAS_REGISTRY_HOP` are not on Windows yet.
 
 `gas.cmd uninstall` stops everything and deletes `%USERPROFILE%\.gas`
 (lease directories and the ledger included).
