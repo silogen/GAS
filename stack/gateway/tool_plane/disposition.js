@@ -72,7 +72,8 @@ import { createHash } from "node:crypto";
 // epoch so it is not produced in this patch. Unmapped reasons are terminal.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. Filled kinds today: policy, envelope, chokepoint, harness when those
-// sources exist, and ingress for each tool result that tainted the session
+// sources exist, memory on every admission (the project memory in force), and
+// ingress for each tool result that tainted the session
 // (shared/ingress.js). skill / retrieve / parent_skill / attach / base_model
 // stay unused until a skill store exists. Not a third identity namespace. Not ground truth.
 
@@ -159,6 +160,8 @@ export const EVIDENCE_KIND = {
   attach: "attach",
   base_model: "base_model",
   ingress: "ingress",
+  memory: "memory",
+  plan: "plan",
 };
 
 export function digestOf(value) {
@@ -167,14 +170,19 @@ export function digestOf(value) {
   return `sha256:${createHash("sha256").update(s).digest("hex")}`;
 }
 
-/** Citations we can back from the live admit path. Omit kinds with no source.
- *  `ingress` is the digests of the tool results that tainted the session; the
- *  newest 16 are cited. Do not invent skill / retrieve / attach / base_model. */
+/** Citations we can back from the live admit path. Omit kinds with no source,
+ *  except `memory`, which every admission cites (shared/harness_launch.js
+ *  memoryEvidence): a digest, or null with the reason, so a record without it
+ *  is one written before the field existed. `ingress` is the digests of the
+ *  tool results that tainted the session; the newest 16 are cited. Do not
+ *  invent skill / retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
   chokepoint = null,
   harness = null,
+  memory = { digest: null, reason: "no_launch_record" },
+  plan = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -192,6 +200,11 @@ export function citeAdmissionEvidence({
       digest: digestOf(version ? `${name}@${version}` : String(name)),
     });
   }
+  const cited = { kind: EVIDENCE_KIND.memory, digest: typeof memory?.digest === "string" ? memory.digest : null };
+  if (memory?.reason) cited.reason = String(memory.reason);
+  out.push(cited);
+  // The approved plan the acting lease was minted for (an execution lease only).
+  if (typeof plan === "string" && plan) out.push({ kind: EVIDENCE_KIND.plan, digest: plan });
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
   }
@@ -230,14 +243,13 @@ function normalizeEvidence(evidence) {
     const kind = item.kind;
     const digest = item.digest ?? null;
     if (!EVIDENCE_KINDS.has(kind)) {
-      throw new Error(
-        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model|ingress, got ${kind}`,
-      );
+      throw new Error(`admission.evidence.kind must be ${[...EVIDENCE_KINDS].join("|")}, got ${kind}`);
     }
     if (digest != null && typeof digest !== "string") {
       throw new Error(`admission.evidence[${i}].digest must be string or null`);
     }
-    return { kind, digest };
+    // Why a citation has no digest, or what its digest stands for (memory: the state when none was passed).
+    return typeof item.reason === "string" && item.reason ? { kind, digest, reason: item.reason.slice(0, 64) } : { kind, digest };
   });
 }
 

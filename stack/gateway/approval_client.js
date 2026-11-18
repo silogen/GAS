@@ -47,6 +47,13 @@ export class ApprovalClient {
     });
   }
 
+  /** Tells the approver what came of a decision's clear_taint:
+   *  { cleared: true } or { cleared: false, why }. */
+  report(approvalId, clearTaint) {
+    const socket = this.#socket;
+    if (socket && !socket.destroyed) send(socket, { op: "applied", approval_id: approvalId, clear_taint: clearTaint });
+  }
+
   close() {
     this.#socket?.destroy();
     this.#socket = null;
