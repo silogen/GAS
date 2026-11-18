@@ -61,6 +61,13 @@
 # GAS_PROFILE: only --profile does, or a later line would turn the production
 # check off.
 #
+# Claude Code asks for claude-* models, and Lemonade serves only its own, so the
+# gateway sends its local model calls (every call, with the router off and no
+# frontier forced) to Lemonade as one Lemonade model: --env LEMON_MODEL, else
+# --env AXIS_SELECTOR_MODEL, else the model Lemonade (--env LEMON_UPSTREAM,
+# default http://127.0.0.1:13305) has loaded when the installer runs. --env
+# LEMON_TRANSLATE_LOCAL=0 forwards them as the harness names them instead.
+#
 # --harness says where the harness runs. vm, the default, has the session
 # microVM start it as uid 10000 when --desk-user starts the session: the
 # command --harness-argv names, a JSON array of strings (scripts/tool_gating.env.sh
@@ -538,6 +545,20 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
 done
+# The local model the gateway asks Lemonade for (service_env.sh): --env
+# LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.
+LOCAL_MODEL="$(extra_env_value LEMON_MODEL)"
+LOCAL_MODEL="${LOCAL_MODEL:-$(extra_env_value AXIS_SELECTOR_MODEL)}"
+lemonade="$(extra_env_value LEMON_UPSTREAM)"
+lemonade="${lemonade:-http://127.0.0.1:13305}"
+LOCAL_MODEL="${LOCAL_MODEL:-$(lemonade_loaded_model "$lemonade")}"
+if [ "$(extra_env_value LEMON_TRANSLATE_LOCAL)" = 0 ]; then
+  say "the gateway forwards local model calls to $lemonade as the harness names them (--env LEMON_TRANSLATE_LOCAL=0)"
+elif [ -n "$LOCAL_MODEL" ]; then
+  say "the gateway sends local model calls to $lemonade as $LOCAL_MODEL"
+else
+  say "no model loaded in Lemonade at $lemonade and no --env AXIS_SELECTOR_MODEL: the gateway will ask it for its default, Qwen3-Coder-30B-A3B-Instruct-GGUF (--env LEMON_MODEL=<id> names another)"
+fi
 # The gateway refuses to start without what its harness mode needs: ask it
 # now, whatever --profile, so a refusal changes nothing.
 harness_check="$(mktemp)"
