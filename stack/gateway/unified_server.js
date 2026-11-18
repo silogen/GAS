@@ -1252,14 +1252,20 @@ export function createUnifiedGateway({
 
   // Approver stop: revoke the session's work-root cone (every turn child and
   // catalog child under it) and destroy the sandbox without sync-back. Later
-  // admits on those leases refuse. The door says who stopped it.
+  // admits on those leases refuse. The door says who stopped it: only a stop
+  // that ended the root, not one that came after it was revoked, completed or
+  // expired.
   let stoppedBy = null;
+  const rootLive = (row) => row?.state === LEASE_STATE.ACTIVE && !(Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000);
   async function onApproverStop(msg) {
     if (msg.session !== identity.session) return;
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
+    const before = root ? sink?.leases?.()?.get?.(root) : null;
     const revoked = root ? retire(root) : [];
-    if (root) stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
+    if (root && revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
+      stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
+    }
     killInFlight(revoked);
     identity.turnLeaseId = null;
     grant = null;

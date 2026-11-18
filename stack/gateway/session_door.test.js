@@ -24,6 +24,7 @@ import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
 import { outsideServersFromEnv } from "./outside_mcp.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
+import { retireLeaseCone } from "./tool_plane/broker.js";
 import { entryDigest } from "../shared/outside_containment.js";
 import { startFakeMcpLauncher } from "../shared/testing/fake_mcp_launcher.js";
 
@@ -1304,6 +1305,21 @@ test("at the door the person lists their own live work, the last active first; o
     r = await askSessionDoor(gw.door.path, { work: true });
     assert.deepEqual(r.body.work.map((w) => w.lease_id), [older], "stopped work is not offered");
     assert.deepEqual(await askSessionDoor(gw.door.path, { start: true, newWork: true }), { status: 409, body: { error: "session_has_work", lease_id: mine } });
+
+    await stop({ session: "gw-work-2", approver: "approver-2", reason: "late" });
+    await gw.approvalsSettled();
+    const late = (await askSessionDoor(gw.door.path, {})).body.work_ended;
+    assert.deepEqual([late.stopped?.by, late.stopped?.reason], ["approver-1", "enough"], "a stop after the work ended does not say it stopped it");
+
+    const ended = await gateway("gw-work-5", 1001);
+    const done = (await askSessionDoor(ended.door.path, { start: true, newWork: true })).body.lease_id;
+    assert.deepEqual(retireLeaseCone(ended.sink, done).includes(done), true);
+    await stop({ session: "gw-work-5", approver: "approver-3", reason: "after" });
+    await ended.approvalsSettled();
+    const after = (await askSessionDoor(ended.door.path, {})).body.work_ended;
+    assert.equal(after.lease_id, done);
+    assert.equal("stopped" in after, false, "the work had already ended: nobody stopped it");
+    await shut(ended);
   } finally {
     for (const g of [...open]) await shut(g).catch(() => {});
     try {
