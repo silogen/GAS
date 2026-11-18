@@ -345,6 +345,43 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     return seedRecord;
   }
 
+  // A carried child's lease takes over its old lease's files, which no other
+  // lease is seeded from; the work's head stays where it is.
+  async function handover(identity, source, target) {
+    const seedRecord = { lease_id: target, source_lease_id: source, source_synced: null, head_before: null, head_advanced: false, carried: true };
+    const dst = workspacePath(stateRoot, target);
+    if (!dst || !holdsNoWork(dst)) return null;
+    let settled = executor ? await executor.settle(source, { reason: "authority_carried" }) : { current: true, inSandbox: false };
+    const release = settled.release ?? (() => {});
+    try {
+      if (!settled.inSandbox && inSandbox(source)) settled = { current: false, inSandbox: false, error: SANDBOX_LOST };
+      if (settled.inSandbox) seedRecord.source_synced = settled.current;
+      if (!settled.current) {
+        seedRecord.refused = notCurrent(settled.error);
+        seedRecord.sync_error = settled.error ?? null;
+      } else {
+        const src = workspacePath(stateRoot, source);
+        if (src && !holdsNoWork(src)) {
+          try {
+            Object.assign(seedRecord, copyWorkTree(src, dst));
+          } catch (e) {
+            seedRecord.refused = "copy_failed";
+            log(`workspace carry ${source} -> ${target}: ${e.message}`);
+          }
+        }
+      }
+    } finally {
+      release();
+    }
+    if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
+    try {
+      record(identity, seedRecord);
+    } catch (e) {
+      log(`workspace seed record for ${target}: ${e.message}`);
+    }
+    return seedRecord;
+  }
+
   return {
     /** This session retired `leaseId` at a turn boundary: it stays a head. */
     retired(leaseId) {
@@ -366,6 +403,25 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         );
       }
       return seeded.get(target);
+    },
+    /** A catalog child `from` was carried to `to` under a re-admitted turn
+     *  (axis.authority.carried): `to` starts from `from`'s files, once a
+     *  sandbox that ran `from` has synced them back. */
+    carry(from, to, identity) {
+      const source = safeLeaseId(from);
+      const target = safeLeaseId(to);
+      if (!source || !target) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        seeded.set(
+          target,
+          handover(identity, source, target).catch((e) => failed(identity, target, e)),
+        );
+      }
+      return seeded.get(target);
+    },
+    /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
+    tracks(leaseId) {
+      return seeded.has(safeLeaseId(leaseId));
     },
     /** Seeds the call's lease once; every call of that lease waits for it. */
     ensure(identity) {

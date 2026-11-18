@@ -76,8 +76,9 @@
 # axis_guest_claude_argv prints Claude's), from the Claude harness tree
 # install_microvm.sh packs beside the microVM artifacts (--microvm). Without
 # --harness-argv it is Claude Code's own interface with GAS's tool lists
-# (default_harness_argv in service_env.sh), on a terminal --desk-user attaches
-# to with `gas claude`. Every harness but a -p run starts on a terminal
+# (default_harness in service_env.sh), on a terminal --desk-user attaches to
+# with `gas claude`, and its launch record (GAS_HARNESS_LAUNCH) goes into
+# gateway.env with it. Every harness but a -p run starts on a terminal
 # (HARNESS_TTY=1, with GAS_UNGOVERNED_TOOLS=refuse). The gateway
 # then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
 # and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
@@ -376,6 +377,8 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+refusal="$(extra_env_refusal)"
+[ -z "$refusal" ] || die "$refusal"
 # A re-run without --harness keeps host if the last install wrote it, and
 # without --harness-argv the argv it wrote, unless that was the default.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \

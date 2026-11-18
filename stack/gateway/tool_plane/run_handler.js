@@ -178,6 +178,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] admission requires approval");
   }
   if (blockReason === "guard_unavailable") return say("[blocked] admission guard unavailable");
+  if (blockReason === BLOCK_REASON.rules_mismatch) {
+    return say("[blocked] admission rules out of step", {
+      why: "this gateway judges calls by other admission rules than the broker's (ADMISSION_RULES); an operator restarts it with the broker's",
+    });
+  }
   if (blockReason === BLOCK_REASON.workspace_not_seeded) {
     return say("[blocked] workspace not seeded", { why: extra.unseeded });
   }
@@ -213,6 +218,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === BLOCK_REASON.principal_mismatch) {
     return say("[blocked] this lease is another account's work");
+  }
+  if (blockReason === BLOCK_REASON.authority_changed) {
+    return say("[blocked] authority changed", {
+      why: "the catalog row this lease was granted under, or the tools offered, changed so that the lease no longer fits, and it was revoked; what still fits carries on, and the gateway admits the rest again under what is in force now (which may ask for approval), retry",
+    });
   }
   if (blockReason === "policy" || Object.hasOwn(LEASE_STATE, blockReason)) {
     const state = LEASE_STATE[blockReason];
@@ -343,6 +353,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
  *   shell?: string | null,
+ *   authorityTools?: string[],
+ *   rulesDigest?: string | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
@@ -355,6 +367,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
  *   workspaceNotSeeded says why the call's lease lacks the work's files
  *   (workspace_seed.js unseededRefusal); the call is then refused.
+ *   rulesDigest is the digest of the admission rules file this gateway judged
+ *   the call by; the writer compares it with its own (rules_mismatch).
  */
 export async function handleRun({
   command,
@@ -383,6 +397,8 @@ export async function handleRun({
   argvRedacted: recordedArgv = null,
   toolName = "run",
   shell = null,
+  authorityTools = [],
+  rulesDigest = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
@@ -551,6 +567,8 @@ export async function handleRun({
         policyDigest,
         approver,
         evidence,
+        tools: authorityTools,
+        rulesDigest,
       })
     : null;
 
