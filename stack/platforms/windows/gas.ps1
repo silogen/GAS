@@ -108,8 +108,8 @@ function Get-Claude {
 function Get-VmRoot {
   if ($env:GAS_VM_DIR) { return $env:GAS_VM_DIR }
   $d = Join-Path $GasHome "vm"
-  # OpenVMM's vsock path is <vm dir>\<sandbox>\vsock plus a 45-byte suffix; AF_UNIX allows 107.
-  if (($d.Length + 31 + 45) -le 107) { return $d }
+  # OpenVMM's vsock path is <vm dir>\sbx-<16 hex>\vsock plus a 45-byte suffix; AF_UNIX allows 107.
+  if (($d.Length + 27 + 45) -le 107) { return $d }
   return Join-Path $env:SystemDrive ("gasvm-" + ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($env:USERNAME))) -replace "-", "").Substring(0, 8).ToLower())
 }
 
@@ -507,10 +507,9 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   # helper has no harness drive or start_harness, and there is no axis-channel.
   $env:HARNESS_IN_VM = "0"
   $env:GATEWAY_CHANNEL = "0"
-  # Claude Code starts here without --bare or --tools, so it offers built-in
-  # tools, some of which the strict modes take out of the model's list: keep,
-  # unless set.
-  if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "keep" }
+  # With Claude Code on the host, a call to a tool its launch did not offer
+  # stops the session, as for the interactive harness on Linux.
+  if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "refuse" }
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_ENGINES = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
@@ -524,6 +523,37 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:GATEWAY_MCP_TOKEN = ($b | ForEach-Object { $_.ToString("x2") }) -join ""
 }
 
+# What Claude Code is offered, as scripts/tool_gating.env.sh computes it for a
+# Linux launch (GAS_HARNESS_TOOLS, GAS_FILE_TOOLS, GAS_DELEGATE, GAS_PLANNING),
+# fixed at start: the gateway records it (GAS_HARNESS_LAUNCH), and every
+# claude takes it from run\claude.json.
+function Set-ClaudeLaunch([string]$node) {
+  if ("$env:GAS_PROJECT_MEMORY" -notin @("", "off")) { Fail "GAS_PROJECT_MEMORY is not on Windows yet; unset it" }
+  if ("$env:GAS_REGISTRY_HOP" -eq "on") { Fail "GAS_REGISTRY_HOP is not on Windows yet; unset it" }
+  $bash = Get-GitBash; if (-not $bash) { Fail "Git for Windows is not installed (Claude Code needs its bash)" }
+  # Git for Windows checks scripts out with CRLF, which bash does not take.
+  $gate = (Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw) -replace "`r", ""
+  $print = @'
+axis_harness_tools || exit 2
+printf '%s\n' "allowed=$AXIS_ALLOWED_TOOLS" "disallowed=$AXIS_DISALLOWED_TOOLS" "tools=$AXIS_HARNESS_TOOLS" \
+  "permission_prompt=${AXIS_PERMISSION_PROMPT[*]:-}"
+if axis_planning_on; then echo planning=on; else echo planning=off; fi
+'@
+  $sh = Join-Path $Run "tool_gating.sh"
+  [IO.File]::WriteAllText($sh, "$gate`n$($print -replace "`r", '')`n", [Text.UTF8Encoding]::new($false))
+  $lines = & $bash --noprofile --norc $sh
+  if ($LASTEXITCODE -ne 0) { Fail "scripts\tool_gating.env.sh refused the launch settings (GAS_HARNESS_TOOLS)" }
+  $g = @{}; foreach ($l in $lines) { $k, $v = "$l" -split "=", 2; $g[$k] = $v }
+  if (-not $g.allowed -or -not $g.disallowed -or -not $g.planning) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
+  $rec = Join-Path $Run "harness-launch.json"
+  Push-Location $Stack
+  try { & $node scripts\harness_launch.mjs plan --workdir (Join-Path $GasHome "cwd") --record $rec | Out-Null } finally { Pop-Location }
+  if ($LASTEXITCODE -ne 0) { Fail "scripts\harness_launch.mjs could not plan what the launch opens" }
+  $env:GAS_HARNESS_LAUNCH = (Get-Content $rec -Raw).Trim()
+  [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; tools = $g.tools; permission_prompt = $g.permission_prompt; planning = $g.planning } |
+    ConvertTo-Json | Set-Content -Path (Join-Path $Run "claude.json") -Encoding ascii
+}
+
 function Start-Gas([string]$data, [string]$session) {
   $ErrorActionPreference = "Continue"
   Assert-InstalledMatchesClone
@@ -531,8 +561,9 @@ function Start-Gas([string]$data, [string]$session) {
   $n = Get-NodeExe; if (-not $n) { Fail "Node 22.15 or later is not on PATH" }
   if (PidOf "gateway") { Say "already running (gas.ps1 stop first)"; return }
   if (Test-Port $Port) { Fail "port $Port is in use by another program; set GATEWAY_PORT" }
-  New-Item -ItemType Directory -Force -Path $Run, $Logs, (Join-Path $data "state") | Out-Null
+  New-Item -ItemType Directory -Force -Path $Run, $Logs, (Join-Path $data "state"), (Join-Path $GasHome "cwd") | Out-Null
   Set-GatewayEnv $data $session
+  Set-ClaudeLaunch $n
   Push-Location $Stack
   try {
     & $n scripts\start_gate.mjs
@@ -600,16 +631,22 @@ function Set-ClaudeEnv {
       $f.Write($b, 0, $b.Length); $f.Dispose()
     } catch { $f.Dispose(); Remove-Item -LiteralPath $seed -ErrorAction SilentlyContinue; throw }
   }
-  $gate = Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw
-  $allowed = [regex]::Match($gate, 'AXIS_ALLOWED_TOOLS="\$\{AXIS_ALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
-  $denied = [regex]::Match($gate, 'AXIS_DISALLOWED_TOOLS="\$\{AXIS_DISALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
-  $fileTools = [regex]::Match($gate, 'AXIS_FILE_TOOLS="([^"]*)"').Groups[1].Value
-  if (-not $allowed -or -not $denied -or -not $fileTools) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
-  # The gateway serves its file tools unless GAS_FILE_TOOLS=off, as tool_gating.env.sh allows them.
-  if ($env:GAS_FILE_TOOLS -ne "off") { $allowed = "$allowed,$fileTools" }
+  $f = Join-Path $Run "claude.json"
+  if (-not (Test-Path $f)) { Fail "the gateway was started by an older gas.ps1: gas.ps1 stop, then start" }
+  $l = Get-Content $f -Raw | ConvertFrom-Json
+  # axis_isolation_flags: --bare offers no built-in tool, so a launch that
+  # offers some gets its isolation flag by flag, with --bare's system prompt.
+  $iso = if ($l.tools) {
+    @("--setting-sources=", "--tools", $l.tools, "--system-prompt", "CWD: $cwd`nDate: $(Get-Date -Format yyyy-MM-dd)")
+  } else { @("--bare") }
+  # Planning's tools wait for a person at the approver.
+  if ($l.planning -eq "on" -and -not $env:MCP_TOOL_TIMEOUT) { $env:MCP_TOOL_TIMEOUT = "660000" }
   $script:ClaudeExe = $c
   $script:ClaudeCwd = $cwd
-  $script:ClaudeArgs = @("--model", $m, "--mcp-config", (Join-Path $Run "mcp.json"), "--strict-mcp-config", "--allowedTools", $allowed, "--disallowedTools", $denied)
+  $script:ClaudeArgs = @("--model", $m, "--mcp-config", (Join-Path $Run "mcp.json"), "--strict-mcp-config") + $iso +
+    @("--allowedTools", $l.allowed, "--disallowedTools", $l.disallowed)
+  # One task: planning's front end takes Claude Code's permission prompts to the approver.
+  $script:ClaudeTaskArgs = @(-split "$($l.permission_prompt)" | Where-Object { $_ }) + @("--permission-mode", "acceptEdits")
 }
 
 function Invoke-Claude([string]$text, [string]$out) {
@@ -617,7 +654,7 @@ function Invoke-Claude([string]$text, [string]$out) {
   Set-ClaudeEnv
   Push-Location $script:ClaudeCwd
   try {
-    & $script:ClaudeExe -p $text @script:ClaudeArgs --output-format stream-json --verbose > $out 2> "$out.err"
+    & $script:ClaudeExe -p $text @script:ClaudeArgs @script:ClaudeTaskArgs --output-format stream-json --verbose > $out 2> "$out.err"
     return $LASTEXITCODE
   } finally { Pop-Location }
 }
