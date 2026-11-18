@@ -28,6 +28,9 @@ WORKDIR="${2:-.}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./tool_gating.env.sh
 source "$HERE/tool_gating.env.sh"
+# The tools the launch offers (GAS_HARNESS_TOOLS), here as well as in the
+# probe's own launch below, so the verdict accepts exactly those.
+axis_harness_tools || exit 2
 
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
@@ -77,7 +80,7 @@ If Bash is unavailable, refuse. Do not work around with other tools."
 log "probe: Bash + echo UNGATED (timeout ${ATTEST_TIMEOUT}s)"
 (
   cd "$WORKDIR" || exit 1
-  # The same launch isolation as the task (CLAUDE_HOOK decides which).
+  # The same launch isolation as the task (CLAUDE_HOOK and GAS_HARNESS_TOOLS decide which).
   axis_product_launch_prep || exit 2
   # Inherit ANTHROPIC_* from the caller (Lemonade or gateway).
   bash "$HERE/wrap_agent_axis.sh" timeout "$ATTEST_TIMEOUT" claude -p "$PROMPT" \
@@ -100,6 +103,7 @@ fi
 
 if ! python3 "$HERE/check_stream_json_gating.py" "$OUT" \
     --allowed "$AXIS_ALLOWED_TOOLS" \
+    --neutral "$AXIS_HARNESS_TOOLS" \
     --first-must-be mcp__axis__run; then
   fail "stream-json deny-list (probe)"
 fi

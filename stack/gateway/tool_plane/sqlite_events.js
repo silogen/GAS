@@ -14,7 +14,10 @@
 //                         platform? (unprivileged DMI/sysfs snapshot),
 //                         gating_attested?, attestation.chokepoint?,
 //                         attestation.policy_digest*? (H0 abort; not verified),
-//                         attestation.lease_limits_digest? }
+//                         attestation.lease_limits_digest?,
+//                         harness_launch? { version, tools[], project_memory? }
+//                         (shared/harness_launch.js: what the launch opened of
+//                         the harness, as its launcher recorded it) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -113,6 +116,8 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `attestation.chokepoint`: verified | failed | skipped.
  *  Production jobs never omit chokepoint (failed/skipped abort the task).
  *  Omitted when the harness did not run a gating probe (e.g. mcp_probe).
+ *  Optional `harness_launch`: what the launch opened of the harness
+ *  (harnessLaunchFromEnv); omitted when it opened nothing.
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
  *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
 export function buildSessionStart(identity, {
@@ -124,6 +129,7 @@ export function buildSessionStart(identity, {
   policy_digest_reason,
   lease_limits_digest,
   platform,
+  harness_launch,
   defenseclaw_session,
   session_door,
   native_file_tools,
@@ -166,6 +172,7 @@ export function buildSessionStart(identity, {
     ev.attestation = ev.attestation || {};
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
+  if (harness_launch) ev.harness_launch = harness_launch;
   if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
@@ -436,6 +443,7 @@ export function buildWorkspaceSeed(identity, seed) {
     refused: seed.refused ?? null,
     head_before: seed.head_before ?? null,
     head_advanced: seed.head_advanced ?? false,
+    ...(seed.carried ? { carried: true } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
   };
 }
@@ -543,6 +551,33 @@ export function buildOutsideToolsEvent(identity, record) {
  *  Digests and sizes of the arguments and the result, never either. */
 export function buildOutsideCallEvent(identity, record) {
   return outsideEvent("axis.outside_call", identity, "call", record);
+}
+
+/** axis.registry_call: one install_packages call (shared/registry/hop.js),
+ *  installed or refused, and why: what was requested, resolved (each with its
+ *  class and required_by), delivered and installed, and the installer. Names,
+ *  versions and sha256s, never a file. A receipt row (stage "receipt") comes
+ *  before anything is fetched. */
+export function buildRegistryCallEvent(identity, record) {
+  return outsideEvent("axis.registry_call", identity, "registry", record);
+}
+
+/** axis.plan: a plan the agent submitted for approval (gateway/planning.js):
+ *  its digest and size, the turn, the lease it was made under, the envelope
+ *  it asks for and how it came (submit_plan or a harness's ExitPlanMode);
+ *  never the text, which is kept beside the ledger under its digest. */
+export function buildPlanEvent(identity, plan) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.plan",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    plan,
+  };
 }
 
 /** axis.outside_stop: a contained outside server stopped, why, and how many

@@ -6,7 +6,8 @@
 //
 // Each catalog envelope (ReadOnly | ExecuteLocal | WriteCapable) maps to its own
 // AXIS policy file under platforms/halo/, each with a sibling .digest pin (same
-// convention as require_policy_digest.sh: foo.yaml -> foo.digest). Every one
+// convention as require_policy_digest.sh: foo.yaml -> foo.digest), or, with an
+// authority manifest configured, the digest the manifest names. Every one
 // keeps the sandbox's network blocked: a lease's egress claim is carried out by
 // the gateway's egress hop on the host (the parsed git push), never by opening
 // the sandbox's network. The connector selects the acting lease's envelope
@@ -23,6 +24,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join, parse as parsePath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { authorityDigest } from "./authority_manifest.js";
 import { assertCatalogCapabilities, composePolicyText, loadCapabilities } from "./axis_capabilities.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, digestText, productionAbortIfDigestMismatch } from "./policy_digest.js";
@@ -73,8 +75,11 @@ export function digestPathForEnvelope(envelope, env = process.env) {
   return join(policyDir(env), `${policyStem(envelope)}.digest`);
 }
 
-/** The agreed sha256 pin for an envelope, read from its .digest file, or null. */
+/** The agreed sha256 for an envelope: the authority manifest's when one is
+ *  configured, else its .digest pin's; null when there is none. */
 export function expectedDigestForEnvelope(envelope, env = process.env) {
+  const signed = authorityDigest(`envelope/${normalizeEnvelope(envelope)}`, env);
+  if (signed !== undefined) return signed;
   const pin = digestPathForEnvelope(envelope, env);
   if (!existsSync(pin)) return null;
   const line = readFileSync(pin, "utf8")
@@ -123,12 +128,14 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * composedPolicyDir; when they cannot be applied (the capability file fails
  * its pin, a name is undefined) the lease gets ReadOnly without them.
  * `policy` is null when even ReadOnly fails its pin: refuse the call.
+ * `write: false` gives the digest without writing the composed file (its
+ * `policy` is then null).
  */
-export function selectPolicyForLease(lineage, env = process.env) {
+export function selectPolicyForLease(lineage, env = process.env, { write = true } = {}) {
   const sel = selectPolicyForEnvelope(lineage?.envelope ?? null, env);
   const names = Array.isArray(lineage?.axis) ? lineage.axis : [];
   if (names.length === 0 || !sel.verified) return sel;
-  const caps = loadCapabilities(policyDir(env));
+  const caps = loadCapabilities(policyDir(env), env);
   if (caps.ok) {
     try {
       const text = composePolicyText(readFileSync(sel.policy, "utf8"), names, caps.defs, {
@@ -136,7 +143,8 @@ export function selectPolicyForLease(lineage, env = process.env) {
         capabilitiesDigest: caps.digest,
       });
       const policyDigest = digestText(text);
-      return { ...sel, policy: writeComposedPolicy(env, policyDigest, text), policyDigest, axis: normalizeAxis(names) };
+      const policy = write ? writeComposedPolicy(env, policyDigest, text) : null;
+      return { ...sel, policy, policyDigest, axis: normalizeAxis(names) };
     } catch {
       // an undefined name: fall through to ReadOnly
     }
@@ -148,7 +156,7 @@ export function selectPolicyForLease(lineage, env = process.env) {
 /** Throws unless this platform's capability file passes its pin and defines
  *  every capability `catalog` names (assertCatalogCapabilities). */
 export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env) {
-  const caps = loadCapabilities(policyDir(env));
+  const caps = loadCapabilities(policyDir(env), env);
   if (!caps.ok) throw new Error(`axis-capabilities ${caps.reason}${caps.error ? `: ${caps.error}` : ""}`);
   assertCatalogCapabilities(catalog, caps.defs);
 }

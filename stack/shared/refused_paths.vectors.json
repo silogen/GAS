@@ -44,7 +44,12 @@
     ".DevContainer/devcontainer.json",
     ".EnvRC",
     ".MCP.JSON",
-    ".Mise.Toml"
+    ".Mise.Toml",
+    ".venv",
+    ".venv/lib/python3.12/site-packages/hook.pth",
+    "pkg/.venv/bin/activate",
+    ".venv-py312/pyvenv.cfg",
+    ".VENV/pyvenv.cfg"
   ],
   "allowed": [
     "src/main.rs",
@@ -65,6 +70,8 @@
     "CLAUDE.md",
     "docs/claude/notes.md",
     "mcp.json",
-    "docs/devcontainer.md"
+    "docs/devcontainer.md",
+    "docs/.venvrc.md",
+    "venv/notes.md"
   ]
 }

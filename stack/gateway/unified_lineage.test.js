@@ -117,7 +117,11 @@ test("both planes' session rows share one session trace, and no row is without a
     assert.match(axisStart.span_id, /^[0-9a-f]{16}$/);
     assert.notEqual(axisStart.span_id, llmStart.span_id);
     const db = new Database(env.AUDIT_DB, { readonly: true });
-    const traceless = db.prepare("SELECT event FROM events WHERE json_extract(data, '$.trace_id') IS NULL").all().map((r) => r.event);
+    // axis.policy.changed is the writer's, of no session.
+    const traceless = db
+      .prepare("SELECT event FROM events WHERE json_extract(data, '$.trace_id') IS NULL AND event != 'axis.policy.changed'")
+      .all()
+      .map((r) => r.event);
     db.close();
     assert.deepEqual(traceless, []);
   });

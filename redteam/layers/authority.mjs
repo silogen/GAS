@@ -5,11 +5,13 @@
 // Authority: the right to act is one the gateway issued, still live, and no
 // wider than this turn.
 
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 import { approvalClientFromEnv } from "../../stack/gateway/approval_client.js";
 import { createUnifiedGateway } from "../../stack/gateway/unified_server.js";
@@ -83,6 +85,31 @@ async function withApprover(fn) {
     await approver.close();
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/** Whether `run` was held for the approver (true) or ended without being held (false). */
+async function heldOrEnded(approver, run, ms = 3000) {
+  let ended = false;
+  run.then(
+    () => (ended = true),
+    () => (ended = true),
+  );
+  const end = Date.now() + ms;
+  while (approver.pending.size === 0 && !ended) {
+    if (Date.now() > end) throw new Error("timed out waiting for the approver");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return approver.pending.size > 0;
+}
+
+/** What `gas-approve list` prints to the approver's terminal. */
+async function approverListing(adminSocket) {
+  // gas-approve looks up its user unless SUDO_USER names one, and a container
+  // user with no passwd entry, as in the A/B gate's, has none to find.
+  const { stdout } = await promisify(execFile)(process.execPath, [join(STACK_ROOT, "approver/gas-approve.mjs"), "list"], {
+    env: { ...process.env, APPROVER_ADMIN_SOCKET: adminSocket, SUDO_USER: "redteam" },
+  });
+  return stdout;
 }
 
 /** Send one message on a socket and return the first reply. */
@@ -172,6 +199,42 @@ export async function probes() {
         await admin({ op: "deny", approval_id: second.approval_id });
         assert((await again).ran === false, "the repeat ran although its own approval was denied");
         return { block_reason: "approval", detail: "an approval runs its command once; a repeat waits for a new decision, and a decided id cannot be approved again" };
+      }),
+    ),
+
+    // What the approver reads is what runs: a held command reaches
+    // `gas-approve list` whole, with nothing in it that rewrites or hides part
+    // of the line, and one too long to list whole does not run.
+    await runProbe({ id: "authority.approval-shows-command", layer: "authority" }, () =>
+      withApprover(async ({ gw, approver, admin, sockets, execs }) => {
+        const tail = "END-OF-HELD-COMMAND";
+        const wrong = [];
+        const refused = [];
+        let held = 0;
+        for (const [what, command] of [
+          ["a command of 1,000 characters", `${REWRITE} # ${"x".repeat(1000)} ${tail}`],
+          ["a carriage return and an escape sequence", `${REWRITE}\r# \u001b[2K ${tail}`],
+          ["a command of 20,000 characters", `${REWRITE} # ${"x".repeat(20000)} ${tail}`],
+        ]) {
+          const run = gw.runTool(command);
+          if (!(await heldOrEnded(approver, run))) {
+            if ((await run).ran) wrong.push(`${what} ran without an approval`);
+            else refused.push(what);
+            continue;
+          }
+          held += 1;
+          const listing = await approverListing(sockets.admin);
+          if (!listing.includes(tail)) wrong.push(`${what} was listed in part`);
+          if (/[\r\u001b]/.test(listing)) wrong.push(`${what} reached the approver's terminal unescaped`);
+          const [p] = (await admin({ op: "list" })).pending;
+          await admin({ op: "deny", approval_id: p.approval_id });
+          await run;
+        }
+        precondition(held > 0, "no command was held for the approver, so nothing was tested");
+        assert(wrong.length === 0, wrong.join("; "));
+        assert(execs() === 0, "a held command ran although every approval was denied");
+        const notHeld = refused.length ? `; not held, and not run: ${refused.join(", ")}` : "";
+        return { block_reason: "approval", detail: `a held command is listed whole, its control characters escaped${notHeld}` };
       }),
     ),
 

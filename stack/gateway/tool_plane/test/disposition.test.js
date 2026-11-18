@@ -44,8 +44,11 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.ledger_state_mismatch, "ledger_state_mismatch");
   assert.equal(BLOCK_REASON.principal_mismatch, "principal_mismatch");
   assert.equal(BLOCK_REASON.workspace_not_seeded, "workspace_not_seeded");
+  assert.equal(BLOCK_REASON.authority_changed, "authority_changed");
+  assert.equal(BLOCK_REASON.rules_mismatch, "rules_mismatch");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
+    "authority_changed",
     "conflicting_intent",
     "cross_lease_state",
     "egress_refused",
@@ -63,6 +66,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "publish_content",
     "publish_mismatch",
     "resume_unresolved",
+    "rules_mismatch",
     "stale_epoch",
     "unknown_lease",
     "workspace_not_seeded",
@@ -153,6 +157,13 @@ test("planAdmission: guard_unavailable beats policy when audit is up", () => {
     guardUnavailable: true,
   });
   assert.equal(blocked.block_reason, BLOCK_REASON.guard_unavailable);
+});
+
+test("planAdmission: rules_mismatch is a deployment fault, after the guard and before any lease or policy opinion", () => {
+  const out = planAdmission({ sinkOk: true, rulesMismatch: true, leaseRevoked: true, requireApproval: true, policyWouldDeny: true });
+  assert.deepEqual([out.run, out.outcome, out.block_reason], [false, "not_run", BLOCK_REASON.rules_mismatch]);
+  assert.equal(out.policyAdmission.reason, "rules_mismatch");
+  assert.equal(planAdmission({ sinkOk: true, rulesMismatch: true, guardUnavailable: true }).block_reason, BLOCK_REASON.guard_unavailable);
 });
 
 test("planAdmission: workspace_not_seeded beats approval and policy, never a lease's own state", () => {
@@ -395,14 +406,14 @@ test("buildPolicyAdmission REJECTS unknown evidence.kind", () => {
 });
 
 test("citeAdmissionEvidence fills policy/envelope/chokepoint/harness and skips skill", () => {
-  assert.deepEqual(citeAdmissionEvidence({}), []);
+  assert.deepEqual(citeAdmissionEvidence({}), [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
   const cited = citeAdmissionEvidence({
     policyDigest: "sha256:pin",
     envelope: "ReadOnly",
     chokepoint: "verified",
     harness: { client: { name: "claude-code", version: "2.1.121" } },
   });
-  assert.equal(cited.length, 4);
+  assert.equal(cited.length, 5);
   assert.equal(cited[0].kind, EVIDENCE_KIND.policy);
   assert.equal(cited[0].digest, "sha256:pin");
   assert.equal(cited[1].kind, EVIDENCE_KIND.envelope);
@@ -410,16 +421,31 @@ test("citeAdmissionEvidence fills policy/envelope/chokepoint/harness and skips s
   assert.equal(cited[2].kind, EVIDENCE_KIND.chokepoint);
   assert.equal(cited[3].kind, EVIDENCE_KIND.harness);
   assert.equal(cited[3].digest, digestOf("claude-code@2.1.121"));
+  assert.equal(cited[4].kind, EVIDENCE_KIND.memory);
   assert.ok(!cited.some((c) => c.kind === "skill"));
 });
 
 test("citeAdmissionEvidence cites the newest 16 tainting tool results as ingress, never as retrieve", () => {
   const digests = Array.from({ length: 17 }, (_, i) => `sha256:${String(i).padStart(64, "0")}`);
-  const cited = citeAdmissionEvidence({ ingress: digests });
+  const cited = citeAdmissionEvidence({ ingress: digests }).filter((c) => c.kind !== EVIDENCE_KIND.memory);
   assert.equal(cited.length, 16);
   assert.ok(cited.every((c) => c.kind === EVIDENCE_KIND.ingress));
   assert.deepEqual(cited.map((c) => c.digest), digests.slice(1));
   assert.deepEqual(buildPolicyAdmission({ decision: "admit", evidence: cited.slice(0, 1) }).evidence, cited.slice(0, 1));
+});
+
+test("citeAdmissionEvidence always cites the project memory in force, and the admission keeps why a citation has no digest", () => {
+  const memoryOf = (memory) => citeAdmissionEvidence({ memory }).filter((c) => c.kind === EVIDENCE_KIND.memory);
+  const text = `sha256:${"a".repeat(64)}`;
+  assert.deepEqual(memoryOf({ digest: text, reason: null }), [{ kind: "memory", digest: text }]);
+  assert.deepEqual(memoryOf({ digest: "sha256:empty", reason: "absent" }), [{ kind: "memory", digest: "sha256:empty", reason: "absent" }]);
+  assert.deepEqual(memoryOf({ digest: null, reason: "no_launch_record" }), [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
+  assert.deepEqual(memoryOf(undefined), [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
+  const admitted = buildPolicyAdmission({ decision: "admit", evidence: memoryOf({ digest: null, reason: "x".repeat(100) }) });
+  assert.deepEqual(admitted.evidence, [{ kind: "memory", digest: null, reason: "x".repeat(64) }]);
+  assert.deepEqual(buildPolicyAdmission({ decision: "admit", evidence: [{ kind: "policy", digest: "sha256:p", other: 1 }] }).evidence, [
+    { kind: "policy", digest: "sha256:p" },
+  ]);
 });
 
 test("planAdmission carries evidence on admit and refuse", () => {

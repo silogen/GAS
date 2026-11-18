@@ -50,25 +50,34 @@ db_wait_line() { # pat1 [pat2 ...]
   return 1
 }
 
-# True when the job used exactly one root lease (SWE-bench one-lease).
-# SIGPIPE-safe: python exits 0/1; no mid-pipeline grep.
+# True when the job used exactly one root lease (SWE-bench one-lease) and every
+# tool call ran under it: on the root, or on a lease minted beneath it, such as
+# a turn's. SIGPIPE-safe: python exits 0/1; no mid-pipeline grep.
 db_one_root_lease() {
   AUDIT_DB="$AUDIT_DB" python3 - <<'PY'
-import os, sqlite3, sys
+import json, os, sqlite3, sys
 db = sqlite3.connect(os.environ.get("AUDIT_DB", ""))
-rows = list(db.execute("SELECT lease_id, parent_lease_id FROM leases"))
-if len(rows) != 1 or rows[0][1] is not None:
+parent = dict(db.execute("SELECT lease_id, parent_lease_id FROM leases"))
+roots = [lid for lid, p in parent.items() if p is None]
+if len(roots) != 1:
     sys.exit(1)
-root = rows[0][0]
+root = roots[0]
+def under_root(lid):
+    for _ in range(16):
+        if lid == root:
+            return True
+        lid = parent.get(lid)
+        if lid is None:
+            return False
+    return False
 ids = set()
 for (data,) in db.execute(
     "SELECT data FROM events WHERE event IN ('axis.toolcall','axis.toolcall.intent')"
 ):
-    import json
     lid = json.loads(data).get("lease_id")
     if lid:
         ids.add(lid)
-if ids != {root}:
+if not ids or not all(under_root(lid) for lid in ids):
     sys.exit(1)
 sys.exit(0)
 PY

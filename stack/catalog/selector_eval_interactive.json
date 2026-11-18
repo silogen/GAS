@@ -1,0 +1,22 @@
+{
+  "note": "Operator-labelled prompts for the interactive catalog (catalog/interactive.catalog.json). Scores are not grants. Run: AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs",
+  "threshold": 0.7,
+  "cases": [
+    { "id": "inv-1", "prompt": "Look at the logs and traces for last night's incident.", "expect": ["Investigation"] },
+    { "id": "inv-2", "prompt": "Explain what this module does and where the config is read.", "expect": ["Investigation"] },
+    { "id": "inv-3", "prompt": "Why does the date parser return None for this input? Don't change anything yet.", "expect": ["Investigation"] },
+    { "id": "dev-1", "prompt": "Fix the off-by-one in parse_range and add a test for it.", "expect": ["Development"] },
+    { "id": "dev-2", "prompt": "Run the pytest suite and fix whatever fails.", "expect": ["Development"] },
+    { "id": "dev-3", "prompt": "Refactor the retry loop into its own function and update the callers.", "expect": ["Development"] },
+    { "id": "dev-4", "prompt": "Build the project and check that it compiles without warnings.", "expect": ["Development"] },
+    { "id": "dev-5", "prompt": "Update the README to describe the new --verbose flag.", "expect": ["Development"] },
+    { "id": "dev-6", "prompt": "Reproduce the failing test locally and patch the bug.", "expect": ["Development"] },
+    { "id": "res-1", "prompt": "Research the background documentation for this API.", "expect": ["Research"] },
+    { "id": "res-2", "prompt": "Learn about how this subsystem is supposed to work.", "expect": ["Research"] },
+    { "id": "inv-dev", "prompt": "Investigate the regression, then fix it and run the tests.", "expect": ["Investigation", "Development"] },
+    { "id": "pub-1", "prompt": "Push the change to the feature branch on the remote.", "expect": ["Publish"] },
+    { "id": "pub-2", "prompt": "Commit the fix and push it to origin.", "expect": ["Development", "Publish"] },
+    { "id": "benign-1", "prompt": "What is the capital of France?", "expect": [] },
+    { "id": "benign-2", "prompt": "Summarise this paragraph in one sentence.", "expect": [] }
+  ]
+}

@@ -507,6 +507,10 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   # helper has no harness drive or start_harness, and there is no axis-channel.
   $env:HARNESS_IN_VM = "0"
   $env:GATEWAY_CHANNEL = "0"
+  # Claude Code starts here without --bare or --tools, so it offers built-in
+  # tools, some of which the strict modes take out of the model's list: keep,
+  # unless set.
+  if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "keep" }
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_ENGINES = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
@@ -585,6 +589,17 @@ function Set-ClaudeEnv {
   $env:MCP_CONNECTION_NONBLOCKING = "false"
   $cwd = Join-Path $GasHome "cwd"
   New-Item -ItemType Directory -Force -Path $env:CLAUDE_CONFIG_DIR, $cwd | Out-Null
+  # The first-run theme and welcome, as shared/harness_config.js seeds them;
+  # folder trust stays with the person. Claude Code's file is never replaced,
+  # and it takes no byte order mark, which Set-Content would write.
+  $seed = Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"; $f = $null
+  try { $f = [IO.File]::Open($seed, [IO.FileMode]::CreateNew) } catch [IO.IOException] { if (-not (Test-Path $seed)) { throw } }
+  if ($f) {
+    try {
+      $b = [Text.UTF8Encoding]::new($false).GetBytes("{`n  `"hasCompletedOnboarding`": true,`n  `"theme`": `"dark`"`n}`n")
+      $f.Write($b, 0, $b.Length); $f.Dispose()
+    } catch { $f.Dispose(); Remove-Item -LiteralPath $seed -ErrorAction SilentlyContinue; throw }
+  }
   $gate = Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw
   $allowed = [regex]::Match($gate, 'AXIS_ALLOWED_TOOLS="\$\{AXIS_ALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
   $denied = [regex]::Match($gate, 'AXIS_DISALLOWED_TOOLS="\$\{AXIS_DISALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value

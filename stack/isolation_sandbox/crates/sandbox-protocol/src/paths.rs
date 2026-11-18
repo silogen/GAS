@@ -6,8 +6,8 @@
 //! and the runner's view neither fills nor clears them. Files that make host
 //! tools execute code: everything in a `.git` directory but objects, refs,
 //! logs, the index and HEAD-like files (so no hooks, config, `commondir` or
-//! modules), a `.git` file (a `gitdir:` redirect), direnv, and agent or
-//! editor configs that start commands.
+//! modules), a `.git` file (a `gitdir:` redirect), direnv, agent or editor
+//! configs that start commands, and the registry hop's virtual environments.
 
 use std::{
     ffi::OsStr,
@@ -47,6 +47,13 @@ fn fold(name: &str) -> String {
     name.to_uppercase().to_lowercase()
 }
 
+/// A virtual environment the registry hop installs into (`.venv`, `.venv-*`):
+/// the packages' code stays in the sandbox and never reaches the host, where
+/// an editor that picks up the environment would run its `.pth` files.
+fn is_virtual_env(part: &str) -> bool {
+    part == ".venv" || part.starts_with(".venv-")
+}
+
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
     let parts: Vec<String> = path
@@ -63,7 +70,9 @@ pub fn is_refused_path(path: &Path) -> bool {
     }) {
         return true;
     }
-    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()))
+    parts
+        .iter()
+        .any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()) || is_virtual_env(part))
         || parts
             .windows(2)
             .any(|pair| pair[0] == ".git" && !GIT_DATA.iter().any(|data| fold(data) == pair[1]))

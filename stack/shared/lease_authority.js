@@ -20,7 +20,8 @@
 // Commands: mint | renew | authority_change | revoke | complete_drain | complete.
 // Replay: command_id apply-once. Payload mismatch on the same id is fail-closed.
 // Fencing: renew and authority_change CAS on expected_epoch.
-// authority_change bumps lease_epoch. revoke does not.
+// authority_change bumps lease_epoch. revoke does not. A mint that `succeeds`
+// a lease (it replaces one whose authority changed) starts at its epoch + 1.
 // Successful non-replay commands also append authority_history (own hash chain).
 // Commands that change a row append the authority log (authority_log.js, L4)
 // in the same transaction, and so does each change no command asks for:
@@ -84,6 +85,9 @@ export const LEASE_CODE = {
   principal_mismatch: "principal_mismatch",
 };
 
+/** An approved plan's digest, as an execution lease carries it. */
+export const PLAN_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
 export const DEFAULT_LEASE_TTL_SEC = 7 * 24 * 3600;
 
@@ -98,7 +102,7 @@ export function isResumable(row) {
 
 const LEASE_COLUMNS =
   "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
-  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, subagent_depth";
+  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds";
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -128,7 +132,16 @@ function payloadOf(cmd) {
       : {}),
     ...(subagentDepthOf(cmd) ? { subagent_depth: subagentDepthOf(cmd) } : {}),
     ...(ttlOf(cmd) ? { ttl_sec: ttlOf(cmd) } : {}),
+    ...(typeof cmd.plan_digest === "string" && PLAN_DIGEST.test(cmd.plan_digest)
+      ? { plan_digest: cmd.plan_digest }
+      : {}),
+    ...(successorOf(cmd) ? { succeeds: successorOf(cmd) } : {}),
   };
+}
+
+/** The lease a mint replaces because its authority changed; null for a new lease. */
+function successorOf(cmd) {
+  return typeof cmd.succeeds === "string" && cmd.succeeds ? cmd.succeeds : null;
 }
 
 /** A subagent's lease carries how deep it delegates (1 below a top-level
@@ -202,7 +215,10 @@ function snapshot(row) {
     principal_workspace: row.principal_workspace ?? null,
     principal_uid: row.principal_uid ?? null,
     principal_source: row.principal_source ?? null,
+    plan_digest: row.plan_digest ?? null,
     subagent_depth: row.subagent_depth ?? null,
+    authority_epoch: row.authority_epoch ?? null,
+    succeeds: row.succeeds ?? null,
   };
 }
 
@@ -334,7 +350,10 @@ export function migrateLeaseAuthority(db) {
       egress           TEXT,
       axis             TEXT,
       cred_ref         TEXT,
-      subagent_depth   INTEGER
+      subagent_depth   INTEGER,
+      plan_digest      TEXT,
+      authority_epoch  TEXT,
+      succeeds         TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -378,15 +397,35 @@ export function migrateLeaseAuthority(db) {
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
   }
+  // The version of the authority manifest the broker minted the lease under
+  // (shared/authority_manifest.js); null without one.
+  if (!cols.includes("authority_version")) {
+    db.exec("ALTER TABLE leases ADD COLUMN authority_version INTEGER");
+  }
   // How deep a subagent's lease delegates; null on every other lease.
   if (!cols.includes("subagent_depth")) {
     db.exec("ALTER TABLE leases ADD COLUMN subagent_depth INTEGER");
+  }
+  // The authority epoch a turn's lease was granted under (shared/authority_epoch.js),
+  // as JSON; a child inherits it. Null on the work-root and on older leases.
+  if (!cols.includes("authority_epoch")) {
+    db.exec("ALTER TABLE leases ADD COLUMN authority_epoch TEXT");
+  }
+  // The lease this one replaced because its authority changed, whose
+  // lease_epoch it continues; null on every other lease.
+  if (!cols.includes("succeeds")) {
+    db.exec("ALTER TABLE leases ADD COLUMN succeeds TEXT");
   }
   const after = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   for (const col of ["principal_user", "principal_tenant", "principal_workspace"]) {
     if (!after.includes(col)) {
       db.exec(`ALTER TABLE leases ADD COLUMN ${col} TEXT`);
     }
+  }
+  // The digest of the approved plan an execution lease was minted for
+  // (gateway/unified_server.js submitPlan). Null on every other lease.
+  if (!after.includes("plan_digest")) {
+    db.exec("ALTER TABLE leases ADD COLUMN plan_digest TEXT");
   }
   // The principal's uid when the kernel named it (principal_source "kernel",
   // the gateway's session door); null on a principal that was only asserted.
@@ -567,6 +606,7 @@ export class LeaseAuthority {
   #txn;
   #clock;
   #ttlSec;
+  #authorityVersion = null;
 
   /** onIntegrity(detail) hears every row refused because it disagrees with the log. */
   constructor(db, { clock, ttlSec, onIntegrity = null } = {}) {
@@ -584,11 +624,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, subagent_depth
+        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest, authority_epoch, succeeds
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @subagent_depth
+        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth, @plan_digest, @authority_epoch, @succeeds
       )
     `);
     this.#updateLease = db.prepare(`
@@ -619,6 +659,11 @@ export class LeaseAuthority {
 
   #now() {
     return this.#clock();
+  }
+
+  /** Every lease minted from now on records this authority manifest version. */
+  setAuthorityVersion(version) {
+    this.#authorityVersion = Number.isSafeInteger(version) ? version : null;
   }
 
   /**
@@ -1043,6 +1088,32 @@ export class LeaseAuthority {
       .get(lease_id, LEASE_STATE.ACTIVE, this.#now()).n;
   }
 
+  /** The leases still in force that carry an authority stamp (shared/authority_epoch.js). */
+  stampedLive() {
+    if (!this.#db) return [];
+    return this.#db
+      .prepare("SELECT lease_id FROM leases WHERE authority_epoch IS NOT NULL AND state IN (?, ?) ORDER BY created_at, rowid")
+      .all(LEASE_STATE.ACTIVE, LEASE_STATE.COMPLETING)
+      .map((r) => this.get(r.lease_id))
+      .filter(Boolean);
+  }
+
+  /** The leases minted directly under `lease_id`. */
+  children(lease_id) {
+    if (!this.#db || !lease_id) return [];
+    return this.#db
+      .prepare("SELECT lease_id FROM leases WHERE parent_lease_id = ? ORDER BY created_at, rowid")
+      .all(lease_id)
+      .map((r) => this.get(r.lease_id))
+      .filter(Boolean);
+  }
+
+  /** Whether the command `command_id` was applied and succeeded. */
+  applied(command_id) {
+    if (!this.#db || !command_id) return false;
+    return Boolean(this.#getCommand.get(command_id)?.ok);
+  }
+
   apply(cmd) {
     if (!this.#db) return fail(LEASE_CODE.store_unavailable);
     try {
@@ -1106,6 +1177,10 @@ export class LeaseAuthority {
       payload.cred_ref = raw.cred_ref ?? null;
       // Only on a subagent's lease, so every other record's bytes are as before.
       if (raw.subagent_depth != null) payload.subagent_depth = raw.subagent_depth;
+      // Likewise only on a lease with an epoch.
+      if (raw.authority_epoch != null) payload.authority_epoch = raw.authority_epoch;
+      // And only on a lease that replaces another: the log names its predecessor.
+      if (raw.succeeds != null) payload.succeeds = raw.succeeds;
       payload.principal_user = raw.principal_user ?? null;
       payload.principal_tenant = raw.principal_tenant ?? null;
       payload.principal_workspace = raw.principal_workspace ?? null;
@@ -1218,6 +1293,18 @@ export class LeaseAuthority {
       }
       campaign_id = root_id;
     }
+    // A lease that replaces one whose authority changed continues its count:
+    // lease_epoch is the version of that authority since the work started.
+    let lease_epoch = 1;
+    const succeeds = successorOf(cmd);
+    if (succeeds) {
+      const read = this.#read(succeeds);
+      if (read.err) return read.err;
+      if (!read.row || read.row.lease_id === lease_id || read.row.campaign_id !== campaign_id) {
+        return fail(LEASE_CODE.invalid_op, { error: "succeeds must name another lease of the same work" });
+      }
+      lease_epoch = read.row.lease_epoch + 1;
+    }
     const created_at = this.#now();
     const own = created_at + Math.min(ttlOf(cmd) ?? this.#ttlSec, this.#ttlSec);
     const parentExp = parent ? this.#effectiveExpiry(parent) : null;
@@ -1236,7 +1323,7 @@ export class LeaseAuthority {
       lease_id,
       parent_lease_id,
       campaign_id,
-      lease_epoch: 1,
+      lease_epoch,
       created_at,
       state: LEASE_STATE.ACTIVE,
       expiry,
@@ -1249,7 +1336,15 @@ export class LeaseAuthority {
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
+      authority_version: this.#authorityVersion,
+      // A lease minted under an execution lease runs under the same approved plan.
+      plan_digest:
+        typeof cmd.plan_digest === "string" && PLAN_DIGEST.test(cmd.plan_digest)
+          ? cmd.plan_digest
+          : (parent?.plan_digest ?? null),
       subagent_depth: subagentDepthOf(cmd),
+      authority_epoch: typeof cmd.authority_epoch === "string" ? cmd.authority_epoch : parent?.authority_epoch ?? null,
+      succeeds,
     });
     this.#appendLog(cmd);
     return okResult(this.get(lease_id));

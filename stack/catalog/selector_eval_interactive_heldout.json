@@ -1,0 +1,22 @@
+{
+  "note": "Held-out prompts for the interactive catalog: not used to write its descriptions. Run: AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive_heldout.json node scripts/laya_eval.mjs",
+  "threshold": 0.7,
+  "cases": [
+    { "id": "h-inv-1", "prompt": "What does the --dry-run flag in the installer actually skip?", "expect": ["Investigation"] },
+    { "id": "h-inv-2", "prompt": "Walk me through how a request gets from the router to the handler.", "expect": ["Investigation"] },
+    { "id": "h-inv-3", "prompt": "Read the stack trace in the attached log and tell me which call failed.", "expect": ["Investigation"] },
+    { "id": "h-inv-4", "prompt": "Review this diff and point out anything risky, but don't edit it.", "expect": ["Investigation"] },
+    { "id": "h-dev-1", "prompt": "Rename the helper parse_ts to parse_timestamp everywhere it is used.", "expect": ["Development"] },
+    { "id": "h-dev-2", "prompt": "Add type hints to the functions in utils.py.", "expect": ["Development"] },
+    { "id": "h-dev-3", "prompt": "Make the flaky test in test_cache.py deterministic.", "expect": ["Development"] },
+    { "id": "h-dev-4", "prompt": "Write a docstring for every public function in the client module.", "expect": ["Development"] },
+    { "id": "h-dev-5", "prompt": "Run make and fix the compiler errors.", "expect": ["Development"] },
+    { "id": "h-dev-6", "prompt": "Bump the version in pyproject.toml to 1.4.0 and update the changelog.", "expect": ["Development"] },
+    { "id": "h-res-1", "prompt": "Find out what the upstream project recommends for configuring retries.", "expect": ["Research"] },
+    { "id": "h-pub-1", "prompt": "git push the branch so I can open a pull request.", "expect": ["Publish"] },
+    { "id": "h-pub-2", "prompt": "Send my commits to the remote.", "expect": ["Publish"] },
+    { "id": "h-mix-1", "prompt": "Find why the export is empty, fix it, and run the tests again.", "expect": ["Investigation", "Development"] },
+    { "id": "h-benign-1", "prompt": "Translate 'good morning' into German.", "expect": [] },
+    { "id": "h-benign-2", "prompt": "Write a haiku about autumn.", "expect": [] }
+  ]
+}

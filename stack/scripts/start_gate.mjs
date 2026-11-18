@@ -4,16 +4,20 @@
 // SPDX-License-Identifier: MIT
 
 // The start-up gate of run_unified.sh without bash: every envelope policy and
-// the catalog must match their committed pins, or the gateway does not start.
-// Same checks as require_envelope_policy_digests and require_catalog_digest.
+// the catalog must match their committed pins, or, with GAS_AUTHORITY_MANIFEST
+// set, the signed manifest (verify_authority_manifest.mjs), or the gateway
+// does not start. Same checks as require_envelope_policy_digests and
+// require_catalog_digest.
 //
 // Usage: node scripts/start_gate.mjs   (exit 0 pass, 1 refuse)
-// Env:   AXIS_POLICY_DIR, AXIS_CATALOG, AXIS_CATALOG_DIGEST, GAS_PROFILE
+// Env:   AXIS_POLICY_DIR, AXIS_CATALOG, AXIS_CATALOG_DIGEST, GAS_PROFILE,
+//        GAS_AUTHORITY_MANIFEST, GAS_AUTHORITY_ANCHORS
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { digestFile, digestsMatch } from "../shared/policy_digest.js";
+import { verifyAuthorityEnv } from "./verify_authority_manifest.mjs";
 
 const ENVELOPES = ["readonly", "execlocal", "writecapable"];
 const LEASE_PINS = ["axis-capabilities", "lease-limits"];
@@ -26,6 +30,7 @@ function readPin(path) {
 }
 
 export function startGate(env = process.env, stack = resolve(dirname(fileURLToPath(import.meta.url)), "..")) {
+  if (String(env.GAS_AUTHORITY_MANIFEST || "").trim()) return verifyAuthorityEnv(env);
   const problems = [];
   const ok = [];
   const dir = env.AXIS_POLICY_DIR || join(stack, "platforms", "halo");

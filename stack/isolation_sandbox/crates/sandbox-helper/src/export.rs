@@ -458,6 +458,11 @@ mod tests {
             ".devcontainer/devcontainer.json",
             "svc/.devcontainer/Dockerfile",
             ".mise.toml",
+            ".venv",
+            ".venv/lib/python3.12/site-packages/hook.pth",
+            "pkg/.venv/bin/activate",
+            ".venv-py312/pyvenv.cfg",
+            ".VENV/pyvenv.cfg",
             ".VSCODE/settings.json",
             "pkg/.VSCode/tasks.json",
             ".v\u{17F}code/settings.json",
@@ -495,6 +500,8 @@ mod tests {
             "docs/claude/notes.md",
             "mcp.json",
             "docs/devcontainer.md",
+            "docs/.venvrc.md",
+            "venv/notes.md",
         ] {
             assert!(!is_refused_path(Path::new(path)), "{path}");
         }

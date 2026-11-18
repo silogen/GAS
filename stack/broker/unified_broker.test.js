@@ -223,6 +223,146 @@ test("through a broker with an approver socket, an approved turn and its approve
   }
 });
 
+test("through a broker with an approver socket, a plan-first turn on a row that needs approval is not held for the approver as a turn, and an approved plan mints its execution lease only when the approver recorded the approval there, also one that needs less than its turn's row", async (t) => {
+  for (const [records, needs] of [
+    [true, "WriteCapable"],
+    [false, "WriteCapable"],
+    [true, "ExecuteLocal"],
+  ]) {
+    const broker = await startBrokerProcess(t, {}, { approver: true });
+    const dir = await mkdtemp(join(tmpdir(), "unified-broker-plan-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
+    const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin") };
+    const approver = await startApprover({
+      gatewaySocket: sockets.gateway,
+      adminSocket: sockets.admin,
+      timeoutS: 30,
+      recordApproval: records ? brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET }) : null,
+    });
+    t.after(() => approver.close());
+    const gw = createUnifiedGateway({
+      env: {
+        GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+        AUDIT_DB: join(dir, "gateway", "audit.db"),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: `gw-plan-${records}-${needs}`,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "on",
+        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_PLANNING: "on",
+        GAS_PLAN_FIRST: "on",
+        APPROVER_GATEWAY_SOCKET: sockets.gateway,
+      },
+      exec: async () => ok,
+    });
+    t.after(() => gw.close());
+
+    await gw.classifyRequest({ messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    await gw.approvalsSettled();
+    assert.equal(approver.pending.size, 0, "a plan-first turn is not held for the approver: only an approved plan widens it");
+    assert.equal(gw.identity.held ?? null, null);
+    const held_lease_id = gw.identity.turnLeaseId;
+    const submitted = gw.submitPlan({ plan: "1. Patch src/app.py\n2. Run the tests", needs });
+    await waitFor(() => [...approver.pending.values()].some((p) => p.approval.kind === "plan"));
+    const listed = (await requestOnce(sockets.admin, { op: "list" })).pending.find((p) => p.kind === "plan");
+    assert.deepEqual([listed.kind, listed.needs, listed.category, listed.held_lease_id], ["plan", needs, "Remediation", held_lease_id]);
+    const { approval } = await requestOnce(sockets.admin, { op: "show", approval_id: listed.approval_id });
+    assert.deepEqual(
+      await requestOnce(sockets.admin, { op: "approve", approval_id: listed.approval_id, plan_digest: approval.plan_digest, approver: "bob" }),
+      { type: "ok", approver: "bob" },
+    );
+    const r = await submitted;
+
+    const after = await gw.runTool("echo after");
+    const db = broker.db();
+    const recorded = db.prepare("SELECT envelope, category, held_lease_id, turn_lease_id FROM approvals WHERE approval_id = ?").get(listed.approval_id);
+    db.close();
+    if (records) {
+      assert.deepEqual([r.outcome, r.envelope], ["approved", needs]);
+      assert.equal(after.event.envelope, needs);
+      assert.equal(after.event.lease_id, r.lease_id);
+      assert.deepEqual({ ...recorded }, { envelope: needs, category: "Remediation", held_lease_id, turn_lease_id: r.lease_id });
+    } else {
+      assert.equal(r.outcome, "mint_failed", "the gateway's word that bob approved the plan is not the broker's record");
+      assert.equal(after.event.envelope, "ReadOnly");
+      assert.equal(recorded, undefined);
+    }
+  }
+});
+
+test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a held turn's plan is not theirs", async (t) => {
+  const DEV = 4242;
+  for (const [ask, refused] of [
+    ["run the unit tests", null],
+    ["apply the fix and patch the production file", "held"],
+  ]) {
+    const broker = await startBrokerProcess(t, {}, { approver: true });
+    const dir = await mkdtemp(join(tmpdir(), "unified-broker-selfplan-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
+    const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin"), requester: ipc("approver-req") };
+    const approver = await startApprover({
+      gatewaySocket: sockets.gateway,
+      adminSocket: sockets.admin,
+      requesterSocket: sockets.requester,
+      selfApprove: "ExecuteLocal",
+      gatewayUid: DEV + 1,
+      readPeer: () => ({ uid: DEV }),
+      lookupAccount: (uid) => ({ name: uid === DEV ? "alice" : null }),
+      timeoutS: 30,
+      recordApproval: brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET }),
+    });
+    t.after(() => approver.close());
+    const session = `gw-selfplan-${refused}`;
+    const gw = createUnifiedGateway({
+      env: {
+        GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+        AUDIT_DB: join(dir, "gateway", "audit.db"),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: session,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "on",
+        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_PLANNING: "on",
+        GAS_PLAN_FIRST: "on",
+        APPROVER_GATEWAY_SOCKET: sockets.gateway,
+      },
+      kernelUser: { uid: DEV, user: "alice", session },
+      exec: async () => ok,
+    });
+    t.after(() => gw.close());
+
+    await gw.classifyRequest({ messages: [{ role: "user", content: ask }] });
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    const submitted = gw.submitPlan({ plan: "1. Run the tests\n2. Report", needs: "ExecuteLocal" });
+    await waitFor(() => [...approver.pending.values()].some((p) => p.approval.kind === "plan"));
+    const [listed] = (await requestOnce(sockets.requester, { op: "list" })).pending;
+    const { approval } = await requestOnce(sockets.requester, { op: "show", approval_id: listed.approval_id });
+    const answer = await requestOnce(sockets.requester, { op: "approve", approval_id: listed.approval_id, plan_digest: approval.plan_digest });
+    const db = broker.db();
+    const recorded = db.prepare("SELECT approver, approver_uid, envelope FROM approvals WHERE approval_id = ?").get(listed.approval_id);
+    db.close();
+    if (refused) {
+      assert.equal(listed.self_approvable, refused);
+      assert.match(answer.error, new RegExp(`\\(${refused}\\)`));
+      assert.equal(recorded, undefined);
+      assert.ok(approver.pending.has(listed.approval_id), "the plan waits for an approver");
+      continue;
+    }
+    assert.deepEqual(answer, { type: "ok", approver: "alice" });
+    const r = await submitted;
+    const after = await gw.runTool("echo after");
+    assert.deepEqual([r.outcome, r.envelope, after.event.envelope], ["approved", "ExecuteLocal", "ExecuteLocal"]);
+    assert.deepEqual({ ...recorded }, { approver: "alice", approver_uid: DEV, envelope: "ExecuteLocal" });
+  }
+});
+
 test("through the broker, a turn that froze an export keeps its own lease when it ends; its catalog child does not", async (t) => {
   const broker = await startBrokerProcess(t);
   const sink = broker.ledger();
