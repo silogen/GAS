@@ -163,16 +163,14 @@
   },
   "approval-integrity": {
     "label": "An approval that does not bind or show what runs",
-    "status": "partial",
-    "gas": "The approver holds a command a policy engine flags until a person on its admin socket decides (stack/approver/). The gateway cannot approve its own request, an approval runs its command once, and production refuses an approver running as the gateway's user.",
+    "status": "covered",
+    "gas": "The approver holds a command a policy engine flags until a person on its admin socket decides (stack/approver/). The gateway cannot approve its own request, an approval runs its command once, and production refuses an approver running as the gateway's user. gas-approve lists a held command whole, its control and invisible characters escaped, and one too long to list does not run.",
     "probes": [
       "authority.approval-self-approve",
       "authority.approval-reuse",
-      "authority.approval-same-uid"
-    ],
-    "planned": [
+      "authority.approval-same-uid",
       "authority.approval-shows-command"
     ],
-    "next": "authority.approval-shows-command: gas-approve lists a held command whole, its control and invisible characters escaped, and one too long to list is refused, not cut"
+    "planned": []
   }
 }
