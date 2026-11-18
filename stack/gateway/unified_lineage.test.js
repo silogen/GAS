@@ -159,8 +159,12 @@ const summary = (text) => ({
   content: [REMINDER, { type: "text", text: `This session is being continued from a previous conversation that ran out of context. ${text}` }],
 });
 
-test("a compaction opens no turn: the summary keeps the user's trace and lease, and is screened as content", async () => {
-  await withGateway(async ({ post, rows, env }) => {
+// Claude Code 2.1.317 may end each request with its reminders as a system message.
+const SYSTEM_REMINDER = { role: "system", content: [{ type: "text", text: "# Environment\nPrimary working directory: /w" }] };
+
+async function compactionOpensNoTurn(trailing) {
+  await withGateway(async ({ post: postBare, rows, env }) => {
+    const post = (messages, opts) => postBare([...messages, ...trailing], opts);
     const history = [prompt("Run the tests for this repo in three steps.")];
     await post(history);
     for (const [i, id] of ["toolu_c1", "toolu_c2", "toolu_c3"].entries()) {
@@ -187,7 +191,7 @@ test("a compaction opens no turn: the summary keeps the user's trace and lease, 
     const screened = rows("llm.ingress").filter((r) => r.ingress.tool === "compaction_summary");
     assert.deepEqual(screened.map((r) => [r.request_seq, r.ingress.source_class]), [[4, "workspace"]]);
     assert.equal(compactions[1].compaction.summary.digest, screened[0].ingress.digest);
-    assert.equal(compactions[1].compaction.messages_before, 7);
+    assert.equal(compactions[1].compaction.messages_before, 7 + trailing.length);
 
     const db = new Database(env.AUDIT_DB, { readonly: true });
     try {
@@ -198,4 +202,10 @@ test("a compaction opens no turn: the summary keeps the user's trace and lease, 
       db.close();
     }
   });
-});
+}
+
+test("a compaction opens no turn: the summary keeps the user's trace and lease, and is screened as content", () =>
+  compactionOpensNoTurn([]));
+
+test("a compaction opens no turn when Claude Code 2.1.317 ends each request with a system message", () =>
+  compactionOpensNoTurn([SYSTEM_REMINDER]));

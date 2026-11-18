@@ -21,7 +21,9 @@ import {
   memoryEvidence,
   projectMemoryMode,
   projectMemoryTaint,
+  skillsEvidence,
 } from "./harness_launch.js";
+import { GAS_PROMPT_VERSION, gasSystemPrompt } from "./harness_prompt.js";
 import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
 import { pinPath, readPin } from "./project_memory.js";
 import { toolSurface } from "../scripts/harness_openings_redteam.mjs";
@@ -49,12 +51,66 @@ test("GAS_PROJECT_MEMORY: off by default, on or off only", () => {
   assert.throws(() => projectMemoryMode({ GAS_PROJECT_MEMORY: "yes" }), /off or on/);
 });
 
-test("a launch opens the todo list by default, and nothing with GAS_HARNESS_TOOLS=none", () => {
+test("a launch opens the todo list and GAS's prompt by default, and nothing with GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal and no skill set", () => {
+  const nothing = { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal" };
   assert.equal(launchOpens({}), true);
-  assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "none" }), false);
-  assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "none", GAS_PROJECT_MEMORY: "off" }), false);
-  assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "bookkeeping" }), true);
-  assert.equal(launchOpens({ GAS_PROJECT_MEMORY: "on" }), true);
+  assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "none" }), true, "GAS's prompt, by default");
+  assert.equal(launchOpens(nothing), false);
+  assert.equal(launchOpens({ ...nothing, GAS_PROJECT_MEMORY: "off", GAS_SKILLS: "auto" }), false, "auto with no set named");
+  assert.equal(launchOpens({ ...nothing, GAS_HARNESS_TOOLS: "bookkeeping" }), true);
+  assert.equal(launchOpens({ ...nothing, GAS_PROJECT_MEMORY: "on" }), true);
+  assert.equal(launchOpens({ ...nothing, GAS_HARNESS_PROMPT: "gas" }), true);
+  assert.equal(launchOpens({ ...nothing, GAS_HARNESS_PROMPT: "native" }), true);
+  assert.equal(launchOpens({ ...nothing, GAS_SKILLS_DIR: "/opt/gas/skills", GAS_SKILLS_DIGEST: `sha256:${"a".repeat(64)}` }), true, "auto finds the set");
+  assert.throws(() => launchOpens({ ...nothing, GAS_SKILLS: "on" }), /GAS_SKILLS_DIR/);
+});
+
+test("the record keeps the prompt, the skill set and the harness release by their known fields only", () => {
+  const out = cleanHarnessLaunch({
+    version: 1,
+    tools: [],
+    prompt: { mode: "gas", version: 1, sha256: "a".repeat(64), bytes: 1500, text: "never kept" },
+    skills: {
+      state: "loaded",
+      dir: "/opt/gas/skills",
+      root: "/skills",
+      pinned: `sha256:${"b".repeat(64)}`,
+      digest: `sha256:${"b".repeat(64)}`,
+      skills: ["fmt", "x".repeat(100)],
+      files: 3,
+      sha256: "c".repeat(64),
+      bytes: 400,
+      consult: { producer: "defenseclaw", class: "clean", rule_ids: [] },
+      text: "never kept",
+    },
+    harness: { name: "claude-code", version: "2.1.283", release: "qualified", user_agent: "dropped" },
+  });
+  assert.deepEqual(out.prompt, { mode: "gas", version: 1, sha256: "a".repeat(64), bytes: 1500 });
+  assert.equal(out.skills.skills[1].length, 64);
+  assert.deepEqual([out.skills.dir, out.skills.root], ["/opt/gas/skills", "/skills"], "where the set is read, and where calls find it");
+  assert.ok(!("text" in out.skills));
+  const without = cleanHarnessLaunch({
+    version: 1,
+    tools: [],
+    skills: {
+      state: "refused",
+      reason: "session_vm_set_refused",
+      vm: { refused: "skills digest mismatch", digest: "nope", extra: "dropped" },
+      confirmed_without: { approver: "carol", answer: "never kept" },
+    },
+  }).skills;
+  assert.deepEqual([without.vm, without.confirmed_without], [{ refused: "skills digest mismatch" }, { approver: "carol" }], "what the helper showed, and who agreed to go on without it");
+  assert.deepEqual(out.harness, { name: "claude-code", version: "2.1.283", release: "qualified" });
+  const odd = cleanHarnessLaunch({ prompt: { mode: "verbose" }, skills: { state: "sideloaded", pinned: "nope" }, harness: { release: "trusted" } });
+  assert.deepEqual([odd.prompt, odd.skills, odd.harness], [{}, { state: "refused" }, {}]);
+});
+
+test("the skill set every admission cites: only when the launch had GAS_SKILLS on", () => {
+  assert.equal(skillsEvidence(null), null);
+  assert.equal(skillsEvidence({ version: 1, tools: [] }), null);
+  assert.deepEqual(skillsEvidence({ version: 1, tools: [], skills: { state: "loaded", sha256: "c".repeat(64) } }), { digest: `sha256:${"c".repeat(64)}`, reason: null });
+  assert.deepEqual(skillsEvidence({ version: 1, tools: [], skills: { state: "withheld" } }), { digest: NO_MEMORY_DIGEST, reason: "withheld" });
+  assert.deepEqual(skillsEvidence({ version: 1, tools: [], skills: { state: "loaded" } }), { digest: null, reason: "loaded_without_digest" });
 });
 
 test("the launcher's lists in tool_gating.env.sh are the gateway's HARNESS_PLANNING_TOOLS and HARNESS_TODO_TOOLS", () => {
@@ -160,7 +216,7 @@ function gating(script, env = {}) {
 }
 
 test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only the gateway's tools", { skip: !haveBash && "no bash" }, () => {
-  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none" });
+  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split("\n"), [SERVED, "--bare"]);
 });
@@ -231,12 +287,60 @@ test("tool_gating.env.sh: project memory alone comes flag by flag with no built-
 
 test("tool_gating.env.sh: planning without the front end is today's launch plus the gateway's planning tools", { skip: !haveBash && "no bash" }, () => {
   for (const setting of [{ GAS_PLANNING: "on" }, { GAS_PLAN_FIRST: "on" }]) {
-    const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${#AXIS_PERMISSION_PROMPT[@]}" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", ...setting });
+    const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${#AXIS_PERMISSION_PROMPT[@]}" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", ...setting });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split("\n"), [SERVED + ",mcp__axis__submit_plan,mcp__axis__ask_user", "0", "--bare"], JSON.stringify(setting));
   }
   const off = gating('axis_planning_on && echo on || echo off', { GAS_PLANNING: "off" });
   assert.equal(off.stdout.trim(), "off");
+});
+
+test("tool_gating.env.sh: every launch it serves has tool search off, whatever the caller set", { skip: !haveBash && "no bash" }, () => {
+  for (const env of [{}, { ENABLE_TOOL_SEARCH: "true" }]) {
+    const r = gating('sh -c \'printf "%s" "$ENABLE_TOOL_SEARCH"\'', env);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "false", "exported to the harness the launcher starts");
+  }
+});
+
+test("tool_gating.env.sh: the native prompt comes flag by flag with no --system-prompt, so Claude Code's own", { skip: !haveBash && "no bash" }, () => {
+  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "native" });
+  assert.equal(r.status, 0, r.stderr);
+  const [allowed, ...flags] = r.stdout.split("\n").slice(0, -1);
+  assert.equal(allowed, SERVED);
+  assert.deepEqual(flags, ["--setting-sources", "", "--strict-mcp-config", "--tools", ""]);
+});
+
+test("tool_gating.env.sh: the GAS prompt is the planned file, or for a probe with no plan the same text from harness_launch.mjs", { skip: !haveBash && "no bash" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-gating-prompt-"));
+  try {
+    writeFileSync(join(dir, "system-prompt.md"), "PLANNED PROMPT");
+    const planned = gating('axis_isolation_flags || exit 9; printf "%s\\n" "${AXIS_ISOLATION[@]}"', {
+      GAS_HARNESS_PROMPT: "gas",
+      GAS_SYSTEM_PROMPT_FILE: join(dir, "system-prompt.md").replace(/\\/g, "/"),
+    });
+    assert.equal(planned.status, 0, planned.stderr);
+    assert.deepEqual(planned.stdout.trim().split("\n").slice(-2), ["--system-prompt", "PLANNED PROMPT"]);
+    const probe = spawnSync("bash", ["-c", `cd "$DIR" && source "$GATING" && axis_isolation_flags && printf '%s' "\${AXIS_ISOLATION[6]}"`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: process.env.HOME ?? "", GATING: GATING.replace(/\\/g, "/"), DIR: dir.replace(/\\/g, "/"), GAS_HARNESS_PROMPT: "gas" },
+    });
+    assert.equal(probe.status, 0, probe.stderr);
+    const cwd = spawnSync("bash", ["-c", 'cd "$DIR" && pwd -P'], { encoding: "utf8", env: { PATH: process.env.PATH, DIR: dir.replace(/\\/g, "/") } }).stdout.trim();
+    const date = spawnSync("bash", ["-c", "date +%F"], { encoding: "utf8" }).stdout.trim();
+    assert.equal(probe.stdout, gasSystemPrompt({ cwd, date }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_gating.env.sh: GAS's skills come flag by flag; an unknown GAS_HARNESS_PROMPT fails the launch", { skip: !haveBash && "no bash" }, () => {
+  const skills = gating('axis_isolation_flags || exit 9; printf "%s\\n" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_SKILLS: "on" });
+  assert.equal(skills.status, 0, skills.stderr);
+  assert.deepEqual(skills.stdout.split("\n").slice(0, 6), ["--setting-sources", "", "--strict-mcp-config", "--tools", "", "--system-prompt"]);
+  const bad = gating("axis_isolation_flags; echo rc=$?", { GAS_HARNESS_PROMPT: "claude" });
+  assert.match(bad.stdout, /rc=2/);
+  assert.match(bad.stderr, /must be minimal, native or gas/);
 });
 
 test("tool_gating.env.sh: an unknown GAS_HARNESS_TOOLS fails the launch, and adding twice adds once", { skip: !haveBash && "no bash" }, () => {
@@ -517,13 +621,55 @@ test("harness_launch.mjs: planning through the stdio connector stops the launch"
   }
 });
 
+test("harness_launch.mjs: GAS's prompt is written mode 600 and cited by digest, and the prompt command prints the same text", async () => {
+  const work = mkdtempSync(join(tmpdir(), "gas-launch-prompt-"));
+  try {
+    const r = await plan(["--workdir", work, "--out", join(work, "out"), "--date", "2026-11-02"], { GAS_HARNESS_PROMPT: "gas" });
+    assert.equal(r.status, 0, r.stderr);
+    const a = assignments(r.stdout);
+    const text = readFileSync(a.GAS_SYSTEM_PROMPT_FILE, "utf8");
+    assert.equal(text, gasSystemPrompt({ cwd: work, date: "2026-11-02" }));
+    if (process.platform !== "win32") assert.equal(statSync(a.GAS_SYSTEM_PROMPT_FILE).mode & 0o777, 0o600);
+    const record = JSON.parse(a.GAS_HARNESS_LAUNCH);
+    assert.deepEqual(record.prompt, {
+      mode: "gas",
+      version: GAS_PROMPT_VERSION,
+      sha256: createHash("sha256").update(text, "utf8").digest("hex"),
+      bytes: Buffer.byteLength(text, "utf8"),
+    });
+    const printed = spawnSync(process.execPath, [join(STACK, "scripts", "harness_launch.mjs"), "prompt", "--cwd", work, "--date", "2026-11-02"], { encoding: "utf8" });
+    assert.equal(printed.stdout, text);
+
+    const native = assignments((await plan(["--workdir", work, "--out", join(work, "native")], { GAS_HARNESS_PROMPT: "native" })).stdout);
+    assert.equal(native.GAS_SYSTEM_PROMPT_FILE, undefined);
+    assert.deepEqual(JSON.parse(native.GAS_HARNESS_LAUNCH).prompt, { mode: "native" });
+    assert.ok(!existsSync(join(work, "native")), "nothing written for the harness's own prompt");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("harness_launch.mjs: the release a launch names is placed against the releases file; a bad skills setting stops the launch", async () => {
+  const pinned = assignments((await plan(["--harness", "claude-code", "--harness-version", "2.1.121 (Claude Code)"], {})).stdout);
+  assert.deepEqual(JSON.parse(pinned.GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.121", release: "pinned" });
+  const newer = await plan(["--harness-version", "2.1.300 (Claude Code)"], {});
+  assert.deepEqual(JSON.parse(assignments(newer.stdout).GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.300", release: "unqualified" });
+  assert.match(newer.stderr, /neither pinned \(2\.1\.121\) nor qualified: a gateway with GAS_HARNESS_QUALIFICATION=enforce refuses/);
+  const unreadable = assignments((await plan(["--harness-version", ""], {})).stdout);
+  assert.deepEqual(JSON.parse(unreadable.GAS_HARNESS_LAUNCH).harness, { name: "claude-code", release: "unidentified" });
+  const skills = await plan([], { GAS_SKILLS: "on", GAS_SKILLS_DIR: "/opt/gas/skills" });
+  assert.equal(skills.status, 2);
+  assert.match(skills.stderr, /GAS_SKILLS_DIGEST/);
+  assert.equal(skills.stdout, "");
+});
+
 test("harness_launch.mjs: an HTTP gateway's config is left as it was, and the record is exported for its launcher", async () => {
   const work = mkdtempSync(join(tmpdir(), "gas-launch-"));
   try {
     const cfg = join(work, "mcp.json");
     const http = { mcpServers: { axis: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer x" } } } };
     writeFileSync(cfg, JSON.stringify(http));
-    const a = assignments((await plan(["--mcp-config", cfg], { GAS_HARNESS_TOOLS: "planning" })).stdout);
+    const a = assignments((await plan(["--mcp-config", cfg], { GAS_HARNESS_TOOLS: "planning", GAS_HARNESS_PROMPT: "minimal" })).stdout);
     assert.deepEqual(JSON.parse(readFileSync(a.GAS_MCP_CONFIG, "utf8")), http);
     assert.deepEqual(JSON.parse(a.GAS_HARNESS_LAUNCH), { version: 1, tools: [...HARNESS_PLANNING_TOOLS] });
     assert.ok(!existsSync(join(work, "out")));

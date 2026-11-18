@@ -132,3 +132,9 @@ test("a system message after the user's (Claude Code's reminders) leaves the tur
   assert.equal(isNewUserTurn(continuation), false);
   assert.equal(isNewUserTurn({ messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, reminder] }), false);
 });
+
+test("messages that are all system or developer ones open no turn: the harness's text alone is not a user's", () => {
+  const reminder = { role: "system", content: [{ type: "text", text: "# Environment\nPrimary working directory: /w" }] };
+  assert.equal(isNewUserTurn({ messages: [reminder] }), false);
+  assert.equal(isNewUserTurn({ messages: [{ role: "developer", content: "fix the bug" }, reminder] }), false);
+});

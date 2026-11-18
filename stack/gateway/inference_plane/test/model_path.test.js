@@ -134,7 +134,7 @@ test("keep (the dev default): the body reaches the frontier as the harness sent 
   });
 });
 
-test("strip (the production default), as before: only another MCP server's tool comes out, and the client's credential", async () => {
+test("strip, as before: only another MCP server's tool comes out, and the client's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
@@ -298,6 +298,27 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
   }
 });
 
+// Production enforces harness qualification: a call whose User-Agent names no
+// pinned release (stack/harness/releases.json) is refused before anything else.
+const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.121 (external, sdk-cli)" };
+
+test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+    assert.equal((await post(OPEN_HARNESS.body, { ...OPEN_HARNESS.headers, ...PINNED_CLAUDE })).status, 200);
+    const [sent] = frontier.seen;
+    assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
+    assert.equal("mcp_servers" in sent.body, false);
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
+    assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219");
+    const { request, decision } = requests().at(-1);
+    assert.equal(decision, "allow");
+    assert.deepEqual(request.tools_removed, ["Bash", "mcp__other__fetch", "web_search"]);
+    assert.deepEqual(request.fields_removed, ["mcp_servers", "container"]);
+    assert.deepEqual(request.betas_removed, ["mcp-client-2025-11-20"]);
+  });
+});
+
 test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () => {
   await withModelPath(
     { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all", GAS_FRONTIER_BETAS: "claude-code-20250219" },
@@ -453,24 +474,39 @@ test("strip-all: a call to a tool the model was not offered is recorded once and
   });
 });
 
+test("GAS_PROFILE=production with nothing set records a call to a tool the model was not offered, and refuses nothing", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path" }, async ({ post, local, requests }) => {
+    assert.equal((await post(RAN_BASH, PINNED_CLAUDE)).status, 200);
+    assert.equal((await post(RAN_BASH, PINNED_CLAUDE)).status, 200);
+    assert.equal(local.seen.length, 2);
+    assert.deepEqual(
+      requests().map((e) => [e.decision, e.request.ungoverned_tool_uses]),
+      [
+        ["allow", ["Bash"]],
+        ["allow", undefined],
+      ],
+    );
+  });
+});
+
 test("refuse: a call to a tool the model was not offered stops the session's model calls, and nothing more goes up", async () => {
   await withModelPath({ GAS_UNGOVERNED_TOOLS: "refuse" }, async ({ post, local, requests }) => {
     const clean = { model: "m", messages: [{ role: "user", content: "fix the failing test" }] };
     assert.equal((await post(clean)).status, 200);
 
     const refused = await post(RAN_BASH);
-    assert.equal(refused.status, 403);
-    assert.equal(refused.body.error.type, "permission_error");
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.error.type, "invalid_request_error");
     assert.match(refused.body.error.message, /not offered \(Bash\)/);
 
-    assert.equal((await post(clean)).status, 403);
+    assert.equal((await post(clean)).status, 400);
     assert.equal(local.seen.length, 1);
     assert.deepEqual(
       requests().map((e) => [e.decision, e.result.status, e.request.ungoverned_tool_uses]),
       [
         ["allow", 200, undefined],
-        ["refused", 403, ["Bash"]],
-        ["refused", 403, undefined],
+        ["refused", 400, ["Bash"]],
+        ["refused", 400, undefined],
       ],
     );
   });

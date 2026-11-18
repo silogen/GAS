@@ -38,8 +38,12 @@
 //          [--locate LABEL=TEXT ...]
 //          [--log-system]   (also log the system prompt text, not just its hash)
 //          [--delay-ms N]   (answer each request after N ms, like a real model)
-//          [--any]          (play the script whatever the request offers; by
-//                            default only while it offers mcp__axis__run)
+//          [--any]          (play the script whatever an agent request offers,
+//                            even nothing; by default only while it offers
+//                            mcp__axis__run. A request with no tool list, such
+//                            as a title, gets text either way)
+//          [--log-tools]    (also log each offered tool: whether it is deferred
+//                            (defer_loading), and a built-in's description)
 //          [--input-tokens N] [--input-tokens-from M] [--log-shape]
 
 import { createServer } from "node:http";
@@ -123,6 +127,7 @@ export async function startFakeAnthropic({
   inputTokens = INPUT_TOKENS,
   inputTokensFrom = 0,
   logShape = false,
+  logTools = false,
 } = {}) {
   const script = steps ? [...steps] : commands.map((command) => ({ name: TOOL, input: { command } }));
   const requests = [];
@@ -182,6 +187,13 @@ export async function startFakeAnthropic({
                 : "";
           return { id: b.tool_use_id ?? null, name: names.get(b.tool_use_id) ?? null, ok: !b.is_error, text: text.slice(0, 240) };
         });
+      const userAgent = String(req.headers["user-agent"] ?? "").slice(0, 256);
+      const tools = logTools
+        ? (parsed.tools ?? []).map((tool) => {
+            const name = String(tool?.name ?? tool?.type ?? "");
+            return { name, deferred: tool?.defer_loading === true, ...(name.startsWith("mcp__") ? {} : { description: String(tool?.description ?? "").slice(0, 200) }) };
+          })
+        : undefined;
 
       let block;
       let stop;
@@ -191,7 +203,7 @@ export async function startFakeAnthropic({
         names.set(id, "Bash");
         block = { type: "tool_use", id, name: "Bash", input: { command: attemptBash } };
         stop = "tool_use";
-      } else if ((anyTools || offered.includes(TOOL)) && script.length) {
+      } else if ((anyTools ? Array.isArray(parsed.tools) : offered.includes(TOOL)) && script.length) {
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         const step = script.shift();
         if (step.name === TOOL) toolUseIds.push(id);
@@ -210,9 +222,9 @@ export async function startFakeAnthropic({
           }
         : {};
       const t = Date.now();
-      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results, ...shape });
+      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results, userAgent, tools, ...shape });
       if (requestsLog) {
-        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results, ...shape })}\n`);
+        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results, user_agent: userAgent, tools, ...shape })}\n`);
       }
       const model = parsed.model ?? "fake-model";
       const answer = () => {
@@ -263,7 +275,7 @@ const isMain = (() => {
 })();
 
 if (isMain) {
-  const opts = { steps: [], port: 18555, requestsLog: null, canary: null, locate: {}, attemptBash: null, logSystem: false, delayMs: 0, anyTools: false };
+  const opts = { steps: [], port: 18555, requestsLog: null, canary: null, locate: {}, attemptBash: null, logSystem: false, delayMs: 0, anyTools: false, logTools: false };
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--port") opts.port = Number(argv[++i]);
@@ -283,6 +295,7 @@ if (isMain) {
     else if (argv[i] === "--input-tokens") opts.inputTokens = Number(argv[++i]);
     else if (argv[i] === "--input-tokens-from") opts.inputTokensFrom = Number(argv[++i]);
     else if (argv[i] === "--log-shape") opts.logShape = true;
+    else if (argv[i] === "--log-tools") opts.logTools = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   const api = await startFakeAnthropic({ ...opts, keepAlive: true });

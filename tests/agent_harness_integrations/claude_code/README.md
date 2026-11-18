@@ -15,25 +15,30 @@ This is the single-machine version: there is **no orchestrator and no rack contr
 connector runs each command locally under AXIS and writes the audit event straight to SQLite.
 
 ```
-            Claude Code (Anthropic-compatible endpoint — bring your own)   (not sandboxed)
-                 │ inference: ANTHROPIC_* env (direct key / gateway token / custom header)
+            Claude Code (cwd = the flask checkout)                          (not sandboxed)
+                 │ inference -> inference proxy (classifies the turn, records llm.request)
+                 │              -> your endpoint, with your ANTHROPIC_* access
                  │ tools: .mcp.json -> ONLY mcp__axis__run
                  ▼
         axis MCP connector (Node, reused from gateway)
-                 │ identity -> AXIS sandbox (sole enforcement) -> SQLite audit event
+                 │ the turn's lease, minted under the work-root from the proxy's
+                 │ classification -> AXIS sandbox (sole enforcement) -> SQLite audit event
                  ▼
    AXIS sandbox (Landlock+seccomp+netns)              SQLite audit DB
-   read_write on the flask workspace                  AUDIT_DB (default artifacts/audit.db)
-   (edits persist to host)                            events read back with SQL
+   the turn lease's directory, seeded with            AUDIT_DB (default artifacts/audit.db)
+   the base commit; copied back to the checkout       events read back with SQL
 ```
 
 ## What it proves (HARD checks)
 
 1. The configured inference endpoint answers a real completion from the machine.
-2. **Functional solve** — real Claude Code, driven by the frontier model, emits `mcp__axis__run`,
-   edits `src/flask/blueprints.py` (the edit **persists to the host repo** via the AXIS `read_write`
-   rule), and the resulting `axis.toolcall(decision=allow)` + `axis.session_start` events are
-   **written to the SQLite audit DB and read back out of it with SQL**.
+2. **Functional solve** — real Claude Code, driven by the frontier model through the inference
+   proxy, emits `mcp__axis__run` under the turn's lease, whose directory was seeded with the base
+   commit from the work-root, and edits `src/flask/blueprints.py` there; the lease's files are
+   copied back to the host repo afterwards. The `llm.request`, `axis.workspace_seed`,
+   `axis.toolcall(decision=allow)` and `axis.session_start` events are **written to the SQLite
+   audit DB and read back out of it with SQL**. The sandbox has no test runtime, so the model's
+   own `pytest` run fails there; the grade runs the tests on the host.
 3. **Grade (soft, reported)** — the official `test_patch` is applied and the FAIL_TO_PASS test
    (`test_empty_name_not_allowed`) is run → `SOLVED=yes/no` recorded in `SUMMARY.txt` (does not gate
    the integration result).
@@ -113,12 +118,15 @@ Stages (pass/fail → `artifacts/SUMMARY.txt`):
 
 0. **preconditions** — node, axis, connector deps + the connector unit tests, inference access, python3/git.
 1. **task workspace** — clone `pallets/flask` @ base_commit into `artifacts/workspace`; build a
-   py3.11 task venv (flask editable, pytest 7.4.4, werkzeug 2.3.8); generate `axis-swebench.yaml`
-   granting `read_write` on the workspace (so edits persist to host).
+   py3.11 task venv (flask editable, pytest 7.4.4, werkzeug 2.3.8); generate `axis-swebench.yaml`,
+   whose `filesystem.deny` the AMD rules read (each call runs under its lease's envelope policy).
 2. **inference preflight** — `POST /v1/messages` returns a real `claude-opus-4-8` completion.
-3. **functional solve (HARD)** — Claude Code (cwd = workspace) emits `mcp__axis__run`, edits
-   `blueprints.py` (persisted to host); `axis.toolcall(decision=allow)` + `axis.session_start`
-   confirmed by reading them back out of the SQLite audit DB.
+3. **functional solve (HARD)** — the inference proxy starts (keyword turn classification, every
+   call to your endpoint); the runner starts the work-root and puts the base commit's files in its
+   directory (`artifacts/state/<root>`); Claude Code emits `mcp__axis__run` under the turn's
+   lease, seeded from it, and edits `blueprints.py`; the lease's files are copied back to the
+   checkout; `llm.request`, `axis.workspace_seed`, `axis.toolcall(decision=allow)` and
+   `axis.session_start` confirmed by reading them back out of the SQLite audit DB.
 4. **grade (soft)** — apply `test_patch`, run FAIL_TO_PASS → `SOLVED=yes/no` (reported only).
 
 Useful env overrides: `MODEL` (default `claude-opus-4-8`), `AUDIT_DB`, `AXIS_BIN`,
@@ -135,6 +143,7 @@ See [`stack/HARDWIRE.md`](../../../stack/HARDWIRE.md).
 - `audit.db` — the SQLite audit DB; read events back with SQL, e.g.
   `sqlite3 artifacts/audit.db 'SELECT data FROM events ORDER BY id;'` — the real proof.
 - `grade.out` / `grade_pytest.txt` — the FAIL_TO_PASS result.
+- `proxy.log` — the inference proxy; `state/` — each lease's directory, the turn's with Claude's edits.
 - `gateway_messages_probe.json`, `unit_tests.log`, `npm_install.log`.
 
 ### Optional: the PreToolUse hook
