@@ -95,13 +95,14 @@ export function extractRequest(body) {
  *    - and it must NOT be a tool_result continuation (content contains a
  *      tool_result block), which is how Claude Code feeds a tool's output back.
  *  Robust to string content (always a human turn) and missing/garbled bodies
- *  (treated as a new turn so a trace always exists). */
+ *  (treated as a new turn so a trace always exists). Messages that are all
+ *  system ones are the harness's alone, with no user's, so they open no turn. */
 export function isNewUserTurn(body) {
   const msgs = body?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) return true;
   let i = msgs.length - 1;
   while (i >= 0 && (msgs[i]?.role === "system" || msgs[i]?.role === "developer")) i -= 1;
-  if (i < 0) return true;
+  if (i < 0) return false;
   const last = msgs[i];
   if (!last || last.role !== "user") return false;
   const content = last.content;
