@@ -39,7 +39,8 @@ which holds the corporate proxy's root; Git's own store does not, and the
 clone fails with "SSL peer certificate ... was not OK".
 
 `install` downloads the release named in [`artifacts.json`](./artifacts.json)
-(the host tools and the guest image) and DefenseClaw 1.0.2, and refuses
+(the host tools and the guest image) and DefenseClaw 1.0.8, the version
+Linux runs ([`versions.json`](./versions.json)), and refuses
 anything whose sha256 differs from the pin. The GAS repo is private, so the
 release download signs in as you: with `GITHUB_TOKEN`, `gh`, or the GitHub
 login Git for Windows stored when you cloned. `gas.cmd install -From <dir>`
