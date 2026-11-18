@@ -330,7 +330,7 @@ inside the sandbox need host AXIS, which waits on MXC.
 | Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
-| DefenseClaw | works | 1.0.2 Windows release: policy engine, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
+| DefenseClaw | works | 1.0.8 Windows release, as on Linux: policy engine, turn consult and ingress screen; measured with 1.0.2, see [above](#with-main-merged-and-defenseclaw) |
 | Semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
 | Gateway unit tests | 847 of 880 pass, 19 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |

@@ -252,12 +252,14 @@ function Install-DefenseClaw {
     $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
     if ($got -ne $v.sha256) { Remove-Item $zip -Force; Fail "DefenseClaw zip sha256 $got, versions.json pins $($v.sha256)" }
   }
-  if (-not (Test-Path $bin)) {
+  $stamp = Join-Path $Dc "bin\version"
+  if (-not (Test-Path $bin) -or "$(Get-Content $stamp -Raw -ErrorAction SilentlyContinue)".Trim() -ne $v.version) {
     Remove-Item -Recurse -Force (Join-Path $Dc "bin") -ErrorAction SilentlyContinue
     Expand-Archive -Path $zip -DestinationPath (Join-Path $Dc "bin")
     $inner = Get-ChildItem -Recurse -Filter defenseclaw-gateway.exe (Join-Path $Dc "bin") | Select-Object -First 1
     if (-not $inner) { Fail "no defenseclaw-gateway.exe in the DefenseClaw zip" }
     if ($inner.DirectoryName -ne (Join-Path $Dc "bin")) { Get-ChildItem $inner.DirectoryName | Move-Item -Destination (Join-Path $Dc "bin") }
+    Set-Content -Path $stamp -Value $v.version -NoNewline -Encoding ascii
   }
   # The release carries no rule packs; they come from the same tag of the source repo.
   $src = Join-Path $Dc "src"
@@ -267,6 +269,10 @@ function Install-DefenseClaw {
     & git -c http.sslBackend=schannel clone -q --filter=blob:none --no-checkout $v.git $src
     if ($LASTEXITCODE -ne 0) { Fail "could not clone $($v.git)" }
     & git -C $src sparse-checkout set policies
+  }
+  if ("$(& git -C $src rev-parse HEAD 2>$null)".Trim() -ne $v.commit) {
+    & git -C $src cat-file -e "$($v.commit)^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) { & git -c http.sslBackend=schannel -C $src fetch -q --filter=blob:none --tags origin }
     & git -c http.sslBackend=schannel -C $src checkout -q $v.commit
     if ($LASTEXITCODE -ne 0) { Fail "could not check out DefenseClaw $($v.commit)" }
   }
