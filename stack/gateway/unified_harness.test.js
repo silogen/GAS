@@ -120,7 +120,13 @@ test("each call and model request names the session's agent and the conversation
     const db = new Database(env.AUDIT_DB, { readonly: true });
     const [request] = db.prepare("SELECT data FROM events WHERE event = 'llm.request'").all().map((r) => JSON.parse(r.data));
     db.close();
-    assert.deepEqual(request.harness, { client: "claude-code", client_version: "2.1.121", agent_id: agent, conversation_id: conversation });
+    assert.deepEqual(request.harness, {
+      client: "claude-code",
+      client_version: "2.1.121",
+      agent_id: agent,
+      conversation_id: conversation,
+      release: { status: "unidentified", harness: null, version: null },
+    });
   } finally {
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();

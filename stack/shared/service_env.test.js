@@ -506,17 +506,32 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
   assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");
 
+  const prompt = argv[argv.indexOf("--system-prompt") + 1];
+  assert.ok(argv.includes("--system-prompt") && prompt.includes("'"), "GAS's prompt, apostrophes and all, once parsed");
+
   const text = defaultArgvText();
+  assert.ok(!text.includes("'") && text.includes("\\u0027"), "each apostrophe written as \\u0027");
   const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", text], { encoding: "utf8" });
   assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
   const launch = defaultLaunchText();
   assert.deepEqual(JSON.parse(launch).tools, ["TodoWrite"], "the default opens Claude Code's todo list, and says so");
-  assert.equal(defaultLaunchText(["GAS_HARNESS_TOOLS=none"]), "", "--env GAS_HARNESS_TOOLS=none: the launch opens nothing");
-  assert.equal(defaultLaunchText([], { GAS_HARNESS_TOOLS: "planning", GAS_PROJECT_MEMORY: "on", GAS_REGISTRY_HOP: "on" }), launch, "nor does the installer's own environment choose the record");
+  assert.equal(JSON.parse(launch).prompt.mode, "gas", "and GAS's prompt");
+  assert.ok(!launch.includes("'"));
+  const toolless = JSON.parse(defaultLaunchText(["GAS_HARNESS_TOOLS=none"]));
+  assert.deepEqual([toolless.tools, toolless.prompt.mode], [[], "gas"], "--env GAS_HARNESS_TOOLS=none: no tool, and GAS's prompt still on the record");
+  assert.equal(defaultLaunchText(["GAS_HARNESS_TOOLS=none", "GAS_HARNESS_PROMPT=minimal"]), "", "with --env GAS_HARNESS_PROMPT=minimal too, the launch opens nothing");
+  const minimal = defaultArgv(["GAS_HARNESS_PROMPT=minimal"]);
+  assert.ok(!minimal[minimal.indexOf("--system-prompt") + 1].includes("GAS"), "--env GAS_HARNESS_PROMPT=minimal: as the gateway reads it");
+  assert.equal(
+    defaultLaunchText([], { GAS_HARNESS_TOOLS: "planning", GAS_HARNESS_PROMPT: "native", GAS_PROJECT_MEMORY: "on", GAS_REGISTRY_HOP: "on", GAS_SKILLS: "on", GAS_SKILLS_DIR: "/opt/gas/skills" }),
+    launch,
+    "nor does the installer's own environment choose the record",
+  );
   const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: text, harnessArgvDefault: 1, harnessLaunch: launch });
   assert.equal(gateway.HARNESS_ARGV, text);
   assert.equal(gateway.GAS_HARNESS_LAUNCH, launch);
-  assert.deepEqual(harnessLaunchFromEnv(gateway), { version: 1, tools: ["TodoWrite"] }, "the gateway reads the record the default was made with");
+  const read = harnessLaunchFromEnv(gateway);
+  assert.deepEqual([read.version, read.tools, read.prompt.mode], [1, ["TodoWrite"], "gas"], "the gateway reads the record the default was made with");
   assert.equal(generated({ harness: "vm", harnessArgv: text, harnessLaunch: `{"version":1,"x":"it's"}` }).gateway.GAS_HARNESS_LAUNCH, undefined, "a record that would end its quotes is not written");
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
@@ -553,14 +568,15 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
     writeFileSync(file, generated({ harness: "host" }).gatewayText);
     assert.deepEqual(choose(""), { isDefault: "1", argv: dflt, launch: dfltLaunch }, "from host to vm: the default");
 
-    const none = choose("", ["GAS_HARNESS_TOOLS=none"]);
-    assert.deepEqual(none, { isDefault: "1", argv: defaultArgvText(["GAS_HARNESS_TOOLS=none"]), launch: "" }, "a default that opens nothing has no record, not its argv as one");
-    const { gateway } = generated({ harness: "vm", harnessArgv: none.argv, harnessArgvDefault: 1, harnessLaunch: none.launch, extra: ["GAS_HARNESS_TOOLS=none"] });
+    const bare = ["GAS_HARNESS_TOOLS=none", "GAS_HARNESS_PROMPT=minimal"];
+    const none = choose("", bare);
+    assert.deepEqual(none, { isDefault: "1", argv: defaultArgvText(bare), launch: "" }, "a default that opens nothing has no record, not its argv as one");
+    const { gateway } = generated({ harness: "vm", harnessArgv: none.argv, harnessArgvDefault: 1, harnessLaunch: none.launch, extra: bare });
     assert.equal(gateway.GAS_HARNESS_LAUNCH, undefined);
     assert.equal(harnessLaunchFromEnv(gateway), null);
 
     writeFileSync(file, `HARNESS_IN_VM=1\nGAS_HARNESS_LAUNCH='${namedLaunch}'\n`);
-    assert.deepEqual(choose("", ["GAS_HARNESS_TOOLS=none"]), none, "a record left without its argv does not go with the default");
+    assert.deepEqual(choose("", bare), none, "a record left without its argv does not go with the default");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

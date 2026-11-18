@@ -14,10 +14,13 @@ import {
   assertCatalogCapabilities,
   capabilityDefinitions,
   composePolicyText,
+  everyLeaseNames,
   loadCapabilities,
   rowCapabilities,
 } from "./axis_capabilities.js";
 import { assertCatalog } from "./catalog.js";
+import { selectPolicyForLease } from "./envelope_policy.js";
+import { digestFile } from "./policy_digest.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
 const DEFS = capabilityDefinitions({
@@ -56,7 +59,7 @@ test("the platform's capability file loads against its pin; a changed or unpinne
   assert.deepEqual([...halo.defs.keys()].sort(), ["rocm"]);
   const dir = await mkdtemp(join(tmpdir(), "axis-caps-"));
   try {
-    assert.deepEqual(loadCapabilities(dir), { ok: true, reason: "none", defs: new Map(), digest: null });
+    assert.deepEqual(loadCapabilities(dir), { ok: true, reason: "none", defs: new Map(), everyLease: [], digest: null });
     await writeFile(join(dir, "axis-capabilities.yaml"), `${await readFile(join(HALO, "axis-capabilities.yaml"), "utf8")}  extra:\n    read_only: [/srv]\n`);
     assert.equal(loadCapabilities(dir).reason, "capabilities_skipped");
     await copyFile(join(HALO, "axis-capabilities.digest"), join(dir, "axis-capabilities.digest"));
@@ -108,4 +111,58 @@ test("composition adds the capabilities' paths to the envelope policy and nothin
   assert.equal(ro.filesystem.read_write.includes("/dev/kfd"), false);
   assert.equal(ro.filesystem.read_only.includes("/sys/class/kfd"), true);
   assert.throws(() => composePolicyText(base, ["logs"], DEFS, { envelope: "ExecuteLocal" }), /unknown AXIS capability logs/);
+});
+
+test("every_lease names defined capabilities that grant no devices", () => {
+  assert.deepEqual(everyLeaseNames({}, DEFS), []);
+  assert.deepEqual(everyLeaseNames({ every_lease: ["rocm", "rocm"] }, DEFS), ["rocm"]);
+  assert.throws(() => everyLeaseNames({ every_lease: ["skills"] }, DEFS), /skills is not defined/);
+  assert.throws(() => everyLeaseNames({ every_lease: ["gpu"] }, DEFS), /grants devices/);
+  assert.throws(() => everyLeaseNames({ every_lease: "rocm" }, DEFS), /axis must be an array/);
+});
+
+// A policy folder like the platform's, with the capability file `caps`.
+async function policyFolder(caps) {
+  const dir = await mkdtemp(join(tmpdir(), "axis-every-"));
+  for (const stem of ["axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable"]) {
+    await copyFile(join(HALO, `${stem}.yaml`), join(dir, `${stem}.yaml`));
+    await copyFile(join(HALO, `${stem}.digest`), join(dir, `${stem}.digest`));
+  }
+  if (caps !== null) {
+    await writeFile(join(dir, "axis-capabilities.yaml"), caps);
+    await writeFile(join(dir, "axis-capabilities.digest"), `${digestFile(join(dir, "axis-capabilities.yaml"))}\n`);
+  }
+  return dir;
+}
+
+test("every_lease: a lease granted nothing gets the platform's every-lease paths; without it, its envelope's policy as before", async () => {
+  const skills = "version: 1\ncapabilities:\n  skills:\n    read_only: [/opt/gas/skills]\n  rocm:\n    read_only: [/opt/rocm]\nevery_lease: [skills]\n";
+  const withEvery = await policyFolder(skills);
+  const without = await policyFolder(skills.replace("every_lease: [skills]\n", ""));
+  try {
+    const env = (dir) => ({ AXIS_POLICY_DIR: dir, AUDIT_DB: join(dir, "audit.db") });
+    const plain = selectPolicyForLease({ envelope: "ReadOnly" }, env(without));
+    assert.equal(plain.policy, join(without, "axis-policy-readonly.yaml"), "no every_lease: the envelope's own file");
+    assert.equal(plain.axis, undefined);
+
+    const every = selectPolicyForLease({ envelope: "ReadOnly" }, env(withEvery));
+    assert.equal(every.verified, true);
+    assert.deepEqual(every.axis, ["skills"]);
+    const doc = parseYaml(await readFile(every.policy, "utf8"));
+    assert.ok(doc.filesystem.read_only.includes("/opt/gas/skills"));
+    assert.ok(!(doc.filesystem.read_write ?? []).includes("/opt/gas/skills"));
+
+    const both = selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm", "skills"] }, env(withEvery));
+    assert.deepEqual(both.axis, ["rocm", "skills"], "a row's own and the platform's, once each");
+    const again = selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env(withEvery));
+    assert.equal(again.policyDigest, both.policyDigest, "the same names give the same policy");
+
+    // A capability file that fails its pin: a lease granted nothing keeps its envelope's policy.
+    await writeFile(join(withEvery, "axis-capabilities.yaml"), `${skills}# changed\n`);
+    const unpinned = selectPolicyForLease({ envelope: "ReadOnly" }, env(withEvery));
+    assert.equal(unpinned.policy, join(withEvery, "axis-policy-readonly.yaml"));
+  } finally {
+    await rm(withEvery, { recursive: true, force: true });
+    await rm(without, { recursive: true, force: true });
+  }
 });

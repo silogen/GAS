@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "harnesses": {
+    "claude-code": {
+      "pinned": "2.1.121",
+      "qualified": []
+    },
+    "codex": {
+      "pinned": "0.166.0",
+      "qualified": []
+    },
+    "opencode": {
+      "pinned": "1.19.5",
+      "qualified": []
+    }
+  }
+}

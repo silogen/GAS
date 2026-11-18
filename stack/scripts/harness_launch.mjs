@@ -3,8 +3,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Launcher side of shared/harness_launch.js: what this launch opens of Claude
-// Code itself. Prints shell assignments to eval before the harness starts:
+// Launcher side of shared/harness_launch.js: what this launch opens of the
+// harness itself. Prints shell assignments to eval before the harness starts:
 //
 //   eval "$(node stack/scripts/harness_launch.mjs plan --workdir "$PWD" --mcp-config "$MCP_JSON")"
 //   claude -p "$PROMPT" ${GAS_PROJECT_MEMORY_FILE:+--append-system-prompt "$(cat "$GAS_PROJECT_MEMORY_FILE")"} \
@@ -13,15 +13,29 @@
 // It exports GAS_HARNESS_LAUNCH, the record, for a gateway started after it
 // (--record FILE also writes it to FILE), and sets GAS_PROJECT_MEMORY_STATE
 // and, when the memory passed the screen, GAS_PROJECT_MEMORY_FILE (mode 600).
+// GAS_HARNESS_PROMPT=gas sets GAS_SYSTEM_PROMPT_FILE, GAS's prompt, which names
+// --prompt-cwd DIR (the directory the harness runs in: a guest's own, for the
+// harness in the session VM), else --workdir; GAS_SKILLS=on
+// sets GAS_SKILLS_STATE and, when the set passed every check, GAS_SKILLS_FILE,
+// its list. These files are what every harness gets; its job script passes
+// them its own way (claude_job.sh: --system-prompt, --append-system-prompt).
 // With --mcp-config it writes FILE.launch.json, the same config with
 // GAS_HARNESS_LAUNCH in the env of a stdio axis server, and sets
-// GAS_MCP_CONFIG to it.
+// GAS_MCP_CONFIG to it. --harness-version TEXT (what the harness's CLI prints
+// for its version; --harness NAME, claude-code by default) names the release
+// in the record and says where it stands (shared/harness_release.js); the
+// gateway is what refuses one.
+//
+//   node stack/scripts/harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD]
+//
+// prints GAS's prompt for a launch in DIR, for a probe that launches the same way.
 //
 // A work's memory commit is pinned in the Claude Code config directory of its
 // conversation: CLAUDE_CONFIG_DIR as work_conversation.mjs planned it, or, for
 // a work whose conversation starts afresh, the one the work is bound to.
-// AUDIT_DB, AXIS_LEASE_ID, AXIS_NEW_WORK and GAS_CONVERSATIONS_DIR come from
-// the environment, or from the axis server of --mcp-config.
+// AUDIT_DB, AXIS_LEASE_ID, AXIS_NEW_WORK, GAS_CONVERSATIONS_DIR, AXIS_POLICY_DIR
+// and SANDBOX_SOCKET come from the environment, or from the axis server of
+// --mcp-config.
 //
 // Memory through a stdio connector needs GAS_PROJECT_MEMORY_REF (the
 // connector has no taint cap); without it the plan stops, exit 2. So does a
@@ -32,14 +46,28 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
+import { approvalClientFromEnv } from "../gateway/approval_client.js";
+import { isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
+import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
+import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
 import { isCommitId, pinPath, pinWork, planProjectMemory } from "../shared/project_memory.js";
+import { askToGoWithoutSkills, asksBeforeWithout, planSkills, skillsConfig } from "../shared/skills.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { conversationsDir, harnessConfigDir, readBinding, safeConversationId } from "../shared/work_conversation.js";
 
-const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR", "GAS_REGISTRY_HOP"];
+const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR", "GAS_REGISTRY_HOP", "AXIS_POLICY_DIR", "SANDBOX_SOCKET"];
 const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 const flag = (v) => /^(1|true|yes|on)$/i.test(String(v ?? "").trim());
+
+/** Today in local time, as date +%F prints it. */
+function today() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** The run tool's name as an MCP harness shows it. */
+const runTool = (env) => `mcp__${String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis"}__run`;
 
 /** The work-root of a presented lease, read-only; the lease itself when the ledger cannot say. */
 function workRoot(auditDb, leaseId) {
@@ -74,16 +102,32 @@ function pins(env, auditDb) {
   return { pins: found.filter(Boolean), pinWrite: own, existingWork };
 }
 
+/** The harness release a launch names, and where the releases file puts it. */
+function placeRelease(name, versionText, env) {
+  const version = harnessVersion(name, versionText);
+  if (!version) return { name, version: null, release: "unidentified" };
+  const registry = loadReleases(releasesPath(env));
+  return { name, version, release: classifyRelease(registry, { name, version }).status, pinned: registry.harnesses.get(name)?.pinned ?? null };
+}
+
 async function main(argv) {
   const [command, ...rest] = argv;
   const opt = (name) => {
     const at = rest.indexOf(name);
     return at >= 0 ? rest[at + 1] : undefined;
   };
+  if (command === "prompt") {
+    process.stdout.write(gasSystemPrompt({ cwd: resolve(opt("--cwd") || process.cwd()), date: opt("--date") || today(), runTool: runTool(process.env) }));
+    return 0;
+  }
   const mcpConfig = opt("--mcp-config");
   const workdir = resolve(opt("--workdir") || process.cwd());
-  if (command !== "plan" || (rest.includes("--mcp-config") && !mcpConfig)) {
-    console.error("usage: harness_launch.mjs plan [--workdir DIR] [--mcp-config FILE] [--out DIR] [--record FILE]");
+  const promptCwd = opt("--prompt-cwd") || workdir;
+  if (command !== "plan" || (rest.includes("--mcp-config") && !mcpConfig) || (rest.includes("--prompt-cwd") && !opt("--prompt-cwd")?.startsWith("/"))) {
+    console.error(
+      "usage: harness_launch.mjs plan [--workdir DIR] [--prompt-cwd /DIR] [--mcp-config FILE] [--out DIR] [--record FILE] [--harness NAME --harness-version TEXT]\n" +
+        "       harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD]",
+    );
     return 2;
   }
   const config = mcpConfig ? JSON.parse(readFileSync(mcpConfig, "utf8")) : null;
@@ -94,9 +138,12 @@ async function main(argv) {
   let tools;
   let toolMode;
   let memoryMode;
+  let prompt;
   try {
     ({ mode: toolMode, tools } = harnessTools(env));
     memoryMode = projectMemoryMode(env);
+    prompt = planPrompt(env, { cwd: promptCwd, date: opt("--date") || today(), runTool: runTool(env) });
+    skillsConfig(env);
   } catch (e) {
     console.error(`[harness-launch] ${e.message}`);
     return 2;
@@ -135,6 +182,17 @@ async function main(argv) {
     return 2;
   }
 
+  let outDir = null;
+  const fileFor = (name, text) => {
+    if (!outDir) {
+      outDir = opt("--out") || mkdtempSync(join(process.env.TMPDIR || tmpdir(), "gas-launch-"));
+      mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    }
+    const file = join(outDir, name);
+    writeFileSync(file, text, { mode: 0o600 });
+    return file;
+  };
+
   const record = { version: HARNESS_LAUNCH_VERSION, tools };
   const out = [];
   let memory = null;
@@ -148,13 +206,41 @@ async function main(argv) {
     const { text, ...kept } = memory;
     record.project_memory = kept;
     out.push(`GAS_PROJECT_MEMORY_STATE=${quote(memory.state)}`);
-    if (text) {
-      const dir = opt("--out") || mkdtempSync(join(process.env.TMPDIR || tmpdir(), "gas-memory-"));
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const file = join(dir, "project-memory.md");
-      writeFileSync(file, text, { mode: 0o600 });
-      out.push(`GAS_PROJECT_MEMORY_FILE=${quote(file)}`);
+    if (text) out.push(`GAS_PROJECT_MEMORY_FILE=${quote(fileFor("project-memory.md", text))}`);
+  }
+  if (prompt.mode !== "minimal") {
+    record.prompt = prompt.record;
+    if (prompt.text) out.push(`GAS_SYSTEM_PROMPT_FILE=${quote(fileFor("system-prompt.md", prompt.text))}`);
+  }
+  let skills = await planSkills({ env });
+  // In the session VM, a set that misses the pin: a person decides, through
+  // GAS's approver, whether this launch goes on without the skills.
+  if (asksBeforeWithout(skills)) {
+    let client;
+    try {
+      client = approvalClientFromEnv(env, { production: isProduction(env) });
+    } catch (e) {
+      console.error(`[harness-launch] ${e.message}`);
+      return 2;
     }
+    const asked = await askToGoWithoutSkills({ plan: skills, env, client });
+    if (!asked.go) {
+      console.error(`[harness-launch] ${asked.why}`);
+      return 2;
+    }
+    console.error(`[harness-launch] skills: ${skills.reason}; launching without them, as ${asked.approver ?? "the approver"} answered`);
+    skills = { ...skills, confirmed_without: { approver: asked.approver } };
+  }
+  if (skills) {
+    const { text, ...kept } = skills;
+    record.skills = kept;
+    out.push(`GAS_SKILLS_STATE=${quote(skills.state)}`);
+    if (text) out.push(`GAS_SKILLS_FILE=${quote(fileFor("skills.md", text))}`);
+  }
+  let harness = null;
+  if (opt("--harness-version") !== undefined) {
+    harness = placeRelease(opt("--harness") || "claude-code", opt("--harness-version"), env);
+    record.harness = { name: harness.name, ...(harness.version ? { version: harness.version } : {}), release: harness.release };
   }
   // The registry hop reads the work's lockfile only at the commit the work
   // started at, so the work is pinned with the hop on, memory or not. Memory
@@ -181,8 +267,18 @@ async function main(argv) {
           (m.commit ? ` at ${m.commit.slice(0, 12)} (${m.pinned_by})` : "") +
           (m.files?.length ? ` files=${m.files.map((f) => f.path).join(",")}` : "") +
           (m.refused_imports?.length ? ` refused_imports=${m.refused_imports.length}` : "")
-        : " memory=off"),
+        : " memory=off") +
+      ` prompt=${prompt.mode}` +
+      (skills ? ` skills=${skills.state}${skills.reason ? ` (${skills.reason})` : ""}${skills.skills?.length ? ` ${skills.skills.join(",")}` : ""}` : "") +
+      (harness ? ` harness=${harness.name}@${harness.version ?? "?"} (${harness.release})` : ""),
   );
+  if (harness && harness.release !== "pinned") {
+    console.error(
+      harness.release === "qualified"
+        ? `[harness-launch] ${harness.name} ${harness.version} is qualified, not pinned (${harness.pinned}): it runs only behind a gateway with GAS_UNGOVERNED_TOOLS=refuse.`
+        : `[harness-launch] ${harness.name} ${harness.version ?? "(unreadable version)"} is neither pinned (${harness.pinned ?? "none"}) nor qualified: a gateway with GAS_HARNESS_QUALIFICATION=enforce refuses its model calls.`,
+    );
+  }
   process.stdout.write(`${out.join("\n")}\n`);
   return 0;
 }
