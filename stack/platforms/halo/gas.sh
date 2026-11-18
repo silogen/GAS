@@ -60,9 +60,16 @@ cmd="${1:-}"
 [ $# -eq 0 ] || shift
 case "$cmd" in
   claude)
-    for a in "$@"; do
-      case "$a" in --new-work | --resume) ;; --*) die "gas claude: unknown option $a (--new-work, or --resume LEASE)" ;; esac
-    done
+    # Nothing, --new-work, or --resume LEASE: anything else is refused, not passed on.
+    case "${1-}" in
+      --new-work) [ $# -eq 1 ] || die "gas claude: --new-work takes nothing after it ($2)" ;;
+      --resume)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --resume needs a LEASE"; fi
+        [ $# -eq 2 ] || die "gas claude: --resume takes one LEASE ($3 is extra)"
+        ;;
+      --*) die "gas claude: unknown option $1 (--new-work, or --resume LEASE)" ;;
+      *) [ $# -eq 0 ] || die "gas claude: $1 is not an option (--new-work, or --resume LEASE)" ;;
+    esac
     if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
     door_ready
     exec "$NODE" "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
