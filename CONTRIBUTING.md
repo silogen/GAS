@@ -38,4 +38,3 @@ Many pull requests opened before these rules do not meet them yet. Merge those f
 
 - DORA: [Working in small batches](https://dora.dev/capabilities/working-in-small-batches/), including its notes on AI-generated changes
 - Atlassian: [WIP limits](https://www.atlassian.com/agile/kanban/wip-limits)
-- NVIDIA OpenShell: [CONTRIBUTING.md](https://github.com/NVIDIA/OpenShell/blob/main/CONTRIBUTING.md), an agent-first project's rules
