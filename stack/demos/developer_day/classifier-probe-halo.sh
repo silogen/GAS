@@ -102,7 +102,15 @@ done
 if [ "${SKIP_LABELLED:-0}" != 1 ]; then
   echo "== Main's labelled set through llm"
   (cd "$STACK" && SELECTOR_EVAL=catalog/selector_eval_large.json node scripts/laya_eval.mjs llm) 2>&1 | tee "$OUT/labelled-llm.log"
-  note "labelled set (selector_eval_large.json, llm): $(head -1 "$OUT/labelled-llm.log")"
+  status=${PIPESTATUS[0]}
+  # laya_eval.mjs exits 1 when a labelled prompt is missed, after its
+  # selector= line: the set is for comparison. Anything else did not finish.
+  result="$(grep -m 1 '^selector=' "$OUT/labelled-llm.log")"
+  if [ -z "$result" ] || { [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; }; then
+    fail "the labelled set did not complete (exit $status; $OUT/labelled-llm.log)"
+  else
+    note "labelled set (selector_eval_large.json, llm, exit $status): $result"
+  fi
 fi
 
 echo
@@ -113,4 +121,4 @@ for mode in "${MODE_LIST[@]}"; do
 done
 echo
 echo "rows as JSON: $OUT/rows-<mode>.json"
-if [ "$problems" -eq 0 ]; then echo "PROBE COMPLETE"; else echo "$problems problem(s) above"; fi
+if [ "$problems" -eq 0 ]; then echo "PROBE COMPLETE"; else echo "$problems problem(s) above"; exit 1; fi

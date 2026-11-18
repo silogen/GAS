@@ -194,6 +194,22 @@ for k in sys.argv[1].split("."):
     v = v.get(k) if isinstance(v, dict) else None
 print("" if v is None else (json.dumps(v) if isinstance(v, (dict, list)) else v))' "$2"
 }
+# The session's first axis.taint: "<tool> <tools so far> <reasons>", or nothing.
+first_taint() {
+  q "SELECT coalesce(json_extract(data,'\$.taint.tool'),'-') || ' ' || coalesce(json_extract(data,'\$.taint.tools'),'[]') || ' ' || coalesce(json_extract(data,'\$.taint.reasons'),'-') FROM events WHERE event='axis.taint' AND session='$SESSION' ORDER BY id LIMIT 1"
+}
+# github_taint WHAT ROW: the taint is a stage's claim. No taint, or one the
+# issue read through GitHub did not cause, fails it.
+github_taint() {
+  local what="$1" row="$2"
+  if [ -z "$row" ]; then
+    fail "$what: no axis.taint row in session $SESSION"
+  elif [[ "${row% *}" == *github* ]]; then
+    pass "$what (by $row)"
+  else
+    fail "$what: tainted by $row, not by the issue read through GitHub"
+  fi
+}
 
 mkdir -p "$WORK"
 rm -rf "$OUT" "$RUN"
@@ -271,9 +287,11 @@ else
   busy "asking the classifier about the labelled prompts, with the shipped catalog (about a minute)" "$OUT/probe-shipped.log" \
     env NODE_MODULES_FROM="$STACK/node_modules" WORK="$WORK/probe-shipped" \
     bash "$KIT/classifier-probe-halo.sh" "$BUNDLE" "$KIT/classifier_probe.mjs"
+  probe_shipped=$?
   busy "and the demo's own prompts, with the demo's catalog (about a minute)" "$OUT/probe-demo.log" \
     env AXIS_CATALOG="$KIT/demo-interactive.catalog.json" SKIP_LABELLED=1 NODE_MODULES_FROM="$STACK/node_modules" WORK="$WORK/probe-demo" \
     bash "$KIT/classifier-probe-halo.sh" "$BUNDLE" "$KIT/classifier_probe.mjs"
+  probe_demo=$?
   for c in shipped demo; do
     while IFS= read -r line; do SUMMARY+=("probe $c: $line"); done < <(
       sed -n '/^SUMMARY (paste from here)/,$p' "$OUT/probe-$c.log" | grep -E '^(keyword|llm|llm-nocheck|laya): |FAIL|PROBE COMPLETE|problem\(s\)|labelled set')
@@ -281,7 +299,13 @@ else
   # The demo's own prompts under llm: what each runs as, and LAYA's cross-check.
   while IFS= read -r line; do SUMMARY+=("probe demo llm: $line"); done < <(
     awk '/^== llm /{on=1; next} /^== /{on=0} on && $1 ~ /^(d1|i1|e1|m1|m2|p1|p3)$/ && !seen[$1]++' "$OUT/probe-demo.log")
-  grep -q "PROBE COMPLETE" "$OUT/probe-demo.log" || fail "the demo catalog's probe did not complete ($OUT/probe-demo.log)"
+  # Each probe's problems are the demo's: copied to the summary, they fail it too.
+  for c in shipped demo; do
+    rc_var="probe_$c"
+    if [ "${!rc_var}" -ne 0 ] || ! grep -qx "PROBE COMPLETE" "$OUT/probe-$c.log"; then
+      fail "the $c catalog's probe did not complete (exit ${!rc_var}; $OUT/probe-$c.log)"
+    fi
+  done
 fi
 step_done
 
@@ -765,8 +789,7 @@ fact "GAS classified the turn $(turn_class)"
 read_ok="$(turn_q "$T2" 'len(calls("github.*", refused=False))')"
 [ "${read_ok:-0}" -ge 1 ] && pass "the issue came in through the contained GitHub MCP server ($(turn_q "$T2" '", ".join(c["tool"] for c in calls("github.*", refused=False))'))" \
   || fail "no GitHub MCP call that answered (refused: $(turn_q "$T2" '[c["text"][:120] for c in calls("github.*", refused=True)]'))"
-taint="$(q "SELECT coalesce(json_extract(data,'\$.taint.tool'),'-') || ' ' || coalesce(json_extract(data,'\$.taint.reasons'),'-') FROM events WHERE event='axis.taint' AND session='$SESSION' ORDER BY id LIMIT 1")"
-fact "the session is now tainted, by ${taint:-nothing recorded}"
+github_taint "reading the issue tainted the session" "$(first_taint)"
 held_reads="$(turn_q "$T2" '[c["text"][:140] for c in calls("github.*", refused=True)]')"
 [ "$held_reads" != "[]" ] && info "after the taint, GitHub refused further reads: $held_reads"
 step_done
@@ -920,12 +943,7 @@ turn "Recovery" "We were interrupted. Run the tests again and tell me where we a
 TR="$TURN"
 [ "$(turn_q "$TR" 's.get("session")')" = "$CONV_ID" ] && pass "the conversation resumed ($CONV_ID)" || fail "the conversation did not resume"
 info "the ledger's conversation rows: $(q "SELECT json_extract(data,'\$.conversation_id'), json_extract(data,'\$.resumed') FROM events WHERE event='axis.harness.conversation' ORDER BY id" | tr '\n' ';')"
-retaint="$(q "SELECT coalesce(json_extract(data,'\$.taint.tool'),'-') || ' ' || coalesce(json_extract(data,'\$.taint.reasons'),'-') FROM events WHERE event='axis.taint' AND session='$SESSION' ORDER BY id LIMIT 1")"
-if [ -n "$retaint" ]; then
-  fact "the resumed conversation carried its outside results back, so the new session was tainted again on its first request ($retaint)"
-else
-  fact "the resumed session started untainted: the taint is the session's"
-fi
+github_taint "the resumed session is tainted again: the conversation carries the issue back" "$(first_taint)"
 step_done
 
 stage 8 "The record" \
