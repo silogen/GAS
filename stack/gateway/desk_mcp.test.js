@@ -10,9 +10,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -372,6 +373,137 @@ test("gas_mcp.mjs with no command exits 2 and prints its usage; a header value o
   assert.match(ran.stderr, /usage: node gas_mcp\.mjs/);
   const value = spawnSync(process.execPath, [script, "add", "--name", "docs", "--url", "https://docs.example/mcp", "--header", "Authorization: Bearer x"], { encoding: "utf8" });
   assert.equal(value.status, 2, "a header is a name; its value is asked for");
+});
+
+/** Runs gas_mcp.mjs against a fake door and a fake credential proxy; resolves { code, stdout, stderr, proxied }. */
+async function runGasMcp(args, { doorAnswer, list = { operator: [], desk: [] }, stdin = "" }) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-mcp-cli-"));
+  const door = doorPath(dir);
+  const sock = process.platform === "win32" ? `${doorPath(dir)}-proxy` : join(dir, "signin.sock");
+  const proxied = [];
+  const readBody = (req) =>
+    new Promise((resolve) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null));
+    });
+  const answer = (res, status, body) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  };
+  const doorServer = createServer(async (req, res) => {
+    const body = await readBody(req);
+    if (req.method === "GET") return answer(res, 200, list);
+    const [status, out] = doorAnswer(body);
+    return answer(res, status, out);
+  });
+  const proxyServer = createServer(async (req, res) => {
+    const body = await readBody(req);
+    proxied.push({ path: req.url, body });
+    if (req.url === "/desk/secret") return answer(res, 200, { ok: true, server: body.server, set_id: "set-1" });
+    return answer(res, 200, { ok: true });
+  });
+  await Promise.all([new Promise((r) => doorServer.listen(door, r)), new Promise((r) => proxyServer.listen(sock, r))]);
+  try {
+    const script = fileURLToPath(new URL("../scripts/gas_mcp.mjs", import.meta.url));
+    const child = spawn(process.execPath, [script, ...args, "--door", door, "--sock", sock], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => (stdout += c));
+    child.stderr.on("data", (c) => (stderr += c));
+    child.stdin.end(stdin);
+    const code = await new Promise((r) => child.on("close", r));
+    return { code, stdout, stderr, proxied };
+  } finally {
+    await Promise.all([new Promise((r) => doorServer.close(r)), new Promise((r) => proxyServer.close(r))]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("gas_mcp.mjs: a listed name is refused before a value is set; a refused add takes back only its own set; a saved one keeps it", async () => {
+  const add = ["add", "--name", "docs", "--url", "https://docs.example/mcp", "--header", "Authorization"];
+  const listed = await runGasMcp(add, { list: { operator: [], desk: [{ name: "docs", url: "https://docs.example/mcp" }] }, stdin: "Bearer new\n", doorAnswer: () => [200, {}] });
+  assert.equal(listed.code, 1);
+  assert.match(listed.stderr, /already_listed/);
+  assert.deepEqual(listed.proxied, [], "the working value of the listed server is not touched");
+  const operator = await runGasMcp(add, { list: { operator: [{ name: "docs", kind: "https" }], desk: [] }, stdin: "Bearer new\n", doorAnswer: () => [200, {}] });
+  assert.deepEqual([operator.code, operator.proxied], [1, []]);
+
+  const raced = await runGasMcp(add, { stdin: "Bearer new\n", doorAnswer: () => [409, { error: "already_listed", detail: "docs is already on your list" }] });
+  assert.equal(raced.code, 1);
+  assert.deepEqual(raced.proxied.map((p) => p.path), ["/desk/secret", "/desk/secret/undo"]);
+  assert.deepEqual(raced.proxied[1].body, { server: "docs", set_id: "set-1" }, "an undo of this set, never a remove of the name");
+
+  const saved = await runGasMcp(add, { stdin: "Bearer new\n", doorAnswer: (b) => [200, { name: b.name, url: b.url, headers: b.headers, pending: true, offered: [] }] });
+  assert.equal(saved.code, 0);
+  assert.deepEqual(saved.proxied.map((p) => p.path), ["/desk/secret", "/desk/secret/commit"]);
+  assert.deepEqual(saved.proxied[1].body, { server: "docs", set_id: "set-1" });
+});
+
+test("a remove asked while an add is connecting waits for it, and the outside client keeps nothing of an add removed mid-connect", async () => {
+  const docs = await checkDeskServer({ name: "docs", url: "https://docs.example/mcp" }, { lookupAll, interfaces: NO_IFACES });
+  let release;
+  let closed = 0;
+  const outside = createOutsideMcp({
+    servers: [],
+    consult: CLEAN,
+    connect: () => new Promise((r) => (release = () => r({ ...fakeTools(), close: async () => void (closed += 1) }))),
+    emit: () => {},
+  });
+  await outside.start();
+  const adding = outside.add(docs, { strict: true, gate: () => null });
+  await new Promise((r) => setImmediate(r));
+  await outside.remove("docs");
+  release();
+  const r = await adding;
+  assert.deepEqual([r.refused, r.offered], ["removed", []]);
+  assert.deepEqual(outside.offered(), [], "no tool of a removed server is offered");
+  assert.equal(closed, 1, "its connection is closed");
+  const again = await (async () => {
+    const p = outside.add({ ...docs }, { strict: true, gate: () => null });
+    await new Promise((res) => setImmediate(res));
+    release();
+    return p;
+  })();
+  assert.deepEqual(again.offered, ["docs__ask"], "added again, it is offered");
+
+  const order = [];
+  let releaseAdd;
+  await withDesk(
+    async ({ ask, ctx }) => {
+      const adding2 = ask("add", DOCS).then((res) => (order.push("add"), res));
+      await new Promise((res) => setImmediate(res));
+      const removing = ask("remove", { name: "docs" }).then((res) => (order.push("remove"), res));
+      await new Promise((res) => setTimeout(res, 20));
+      assert.deepEqual(order, [], "the remove waits for the add in flight");
+      releaseAdd();
+      const [a, rm] = await Promise.all([adding2, removing]);
+      assert.deepEqual([a.status, rm.status, rm.body], [200, 200, { removed: "docs" }]);
+      assert.deepEqual(order, ["add", "remove"]);
+      assert.deepEqual(ctx.store.list(1001), []);
+    },
+    { add: () => new Promise((res) => (releaseAdd = () => res({ pending: false, offered: ["docs__ask"], refusedTools: [] }))) },
+  );
+});
+
+test("the desk list on disk is the old one until the new one replaces it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-save-"));
+  const file = join(dir, "desk-mcp.json");
+  try {
+    const store = createDeskStore({ file });
+    store.add(1001, await checkDeskServer({ name: "docs", url: "https://docs.example/mcp" }, { lookupAll, interfaces: NO_IFACES }));
+    const before = readFileSync(file, "utf8");
+    mkdirSync(`${file}.${process.pid}.tmp`);
+    const more = await checkDeskServer({ name: "more", url: "https://more.example/mcp" }, { lookupAll, interfaces: NO_IFACES });
+    assert.throws(() => store.add(1001, more));
+    assert.equal(readFileSync(file, "utf8"), before, "a write that fails leaves the whole old list");
+    rmSync(`${file}.${process.pid}.tmp`, { recursive: true });
+    store.add(1001, more);
+    assert.deepEqual(store.list(1001).map((r) => r.name), ["docs", "more"]);
+    assert.deepEqual(readdirSync(dir), ["desk-mcp.json"], "no temporary file is left");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the running gateway: a pre-start add is offered at the start; a mid-session add is offered without a restart until the session is tainted", async () => {

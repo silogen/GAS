@@ -52,7 +52,7 @@ test("DeskSecrets: set and status name headers, never values; the gateway gets t
     assert.equal(w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "a\nb" } }).reason, "bad_header_value");
     assert.equal(w.desk.set(1001, { server: "docs", url: URL_, headers: { Host: "x" } }).reason, "bad_headers");
     const set = w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "Bearer s3cret" } });
-    assert.deepEqual(set, { ok: true, server: "docs", url: URL_, headers: ["Authorization"] });
+    assert.deepEqual({ ...set, set_id: typeof set.set_id }, { ok: true, server: "docs", url: URL_, headers: ["Authorization"], set_id: "string" });
     assert.deepEqual(w.desk.status(1001).map((s) => [s.server, s.url, s.headers]), [["docs", URL_, ["Authorization"]]]);
     assert.deepEqual(w.desk.status(1002), []);
     assert.equal(w.logs.join("\n").includes("s3cret"), false, "a value is never logged");
@@ -68,6 +68,36 @@ test("DeskSecrets: set and status name headers, never values; the gateway gets t
 
     assert.deepEqual(w.desk.remove(1001, "docs"), { ok: true, server: "docs", had: true });
     assert.equal((await ask({})).reason, "secret_missing");
+  } finally {
+    w.close();
+  }
+});
+
+test("DeskSecrets: an undo takes back only its own set and restores what it replaced; a commit drops that", async () => {
+  const w = world();
+  try {
+    const value = async () => (await w.desk.headersFor({ server: "docs", url: URL_, lease_id: "root-live", uid: 1001 })).headers?.Authorization ?? null;
+    const first = w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "working" } });
+    assert.equal(w.desk.commit(1001, "docs", first.set_id).committed, true);
+    const second = w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "attempt" } });
+    assert.equal(await value(), "attempt");
+    assert.deepEqual(w.desk.undo(1001, "docs", second.set_id), { ok: true, server: "docs", undone: true });
+    assert.equal(await value(), "working", "the value that was working is back");
+    assert.equal(w.desk.undo(1001, "docs", second.set_id).undone, false, "an undo is once");
+    assert.equal(w.desk.undo(1001, "docs", first.set_id).undone, false, "a committed set is not taken back");
+    assert.equal(w.desk.undo(1001, "docs", undefined).undone, false);
+
+    const a = w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "a" } });
+    const b = w.desk.set(1001, { server: "docs", url: URL_, headers: { Authorization: "b" } });
+    assert.equal(w.desk.undo(1001, "docs", a.set_id).undone, false, "a later set stands: an older attempt's undo does nothing");
+    assert.equal(w.desk.commit(1001, "docs", a.set_id).committed, false);
+    assert.equal(w.desk.undo(1001, "docs", b.set_id).undone, true);
+    assert.equal(await value(), "a");
+
+    const fresh = w.desk.set(1001, { server: "new", url: URL_, headers: { Authorization: "n" } });
+    assert.equal(w.desk.undo(1001, "new", fresh.set_id).undone, true);
+    assert.deepEqual(w.desk.status(1001).map((s) => s.server), ["docs"], "a set with nothing before it is undone to nothing");
+    assert.equal(JSON.stringify(w.desk.status(1001)).includes("working"), false);
   } finally {
     w.close();
   }

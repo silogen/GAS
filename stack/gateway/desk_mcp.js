@@ -56,7 +56,7 @@
 
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
-import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { dirname } from "node:path";
@@ -474,21 +474,44 @@ export function createDeskStore({ file, max = MAX_DESK } = {}) {
     return data;
   }
 
+  // The list on disk is always a whole one, the old or the new: the new one is
+  // written and synced beside it, then renamed over it, which replaces it in
+  // one step. It is never unlinked first.
   function save(data) {
-    mkdirSync(dirname(file), { recursive: true });
+    const dir = dirname(file);
+    mkdirSync(dir, { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    const fd = openSync(tmp, "w", 0o600);
+    try {
+      writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     try {
       chmodSync(tmp, 0o600);
     } catch {
       /* mode is a Unix check */
     }
     try {
-      unlinkSync(file);
+      renameSync(tmp, file);
     } catch (e) {
-      if (e.code !== "ENOENT") throw e;
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* already gone */
+      }
+      throw e;
     }
-    renameSync(tmp, file);
+    let dfd = null;
+    try {
+      dfd = openSync(dir, "r");
+      fsyncSync(dfd);
+    } catch {
+      /* a directory is not opened or synced on Windows */
+    } finally {
+      if (dfd !== null) closeSync(dfd);
+    }
   }
 
   const rowOf = (r) => (r && typeof r === "object" ? { name: r.name, url: r.url, headers: Array.isArray(r.headers) ? [...r.headers] : [] } : null);
@@ -533,14 +556,38 @@ export function entryVerdict(v) {
   return "clean";
 }
 
+const deskLocks = new WeakMap();
+
 /**
  * The door's desk MCP ask, after it has checked the caller's uid.
  * ctx: { store, outside (add, remove, screen), servers (the operator's list),
  *   origins, lookupAll, interfaces, midSession() → boolean,
  *   gate() → null | "session_tainted" | "session_had_egress",
  *   record(row) → void, the axis.desk_mcp row }.
+ *
+ * An add and a remove of one name run one after the other: a remove asked
+ * while an add is connecting waits for it, so it never answers before an add
+ * that then offers the server anyway.
  */
-export async function deskRequest({ op, uid, user = null, body }, ctx) {
+export function deskRequest(ask, ctx) {
+  const name = ask?.op === "add" || ask?.op === "remove" ? ask.body?.name : null;
+  if (typeof name !== "string" || !name) return deskRequestNow(ask, ctx);
+  let byName = deskLocks.get(ctx.store);
+  if (!byName) deskLocks.set(ctx.store, (byName = new Map()));
+  const run = () => deskRequestNow(ask, ctx);
+  const next = (byName.get(name) ?? Promise.resolve()).then(run, run);
+  const tail = next.then(
+    () => {},
+    () => {},
+  );
+  byName.set(name, tail);
+  tail.then(() => {
+    if (byName.get(name) === tail) byName.delete(name);
+  });
+  return next;
+}
+
+async function deskRequestNow({ op, uid, user = null, body }, ctx) {
   const { store, outside, servers = [], origins = [], record = () => {} } = ctx;
   const operatorNames = new Set(servers.map((s) => s.name));
   const mid = typeof ctx.midSession === "function" ? Boolean(ctx.midSession()) : false;

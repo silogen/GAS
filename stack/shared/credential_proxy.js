@@ -796,7 +796,7 @@ function signinServer(signin, { desk = null, peerOf = () => null, ownUid = null,
         return;
       }
       const uid = peer.uid;
-      const isDesk = url === "/desk/status" || url === "/desk/secret" || url === "/desk/secret/remove";
+      const isDesk = ["/desk/status", "/desk/secret", "/desk/secret/undo", "/desk/secret/commit", "/desk/secret/remove"].includes(url);
       if (isDesk ? !desk : !signin) return sendJson(res, 404, { ok: false, reason: "not_found" });
       if (url === "/signin/status" || url === "/desk/status") {
         if (req.method !== "GET") return sendJson(res, 405, { ok: false, reason: "method" });
@@ -810,6 +810,8 @@ function signinServer(signin, { desk = null, peerOf = () => null, ownUid = null,
       else if (url === "/signin/finish") out = await signin.finish(uid, body.signin_id, { redirect: body.redirect ?? null });
       else if (url === "/signout") out = signin.signout(uid, body.server);
       else if (url === "/desk/secret") out = desk.set(uid, { server: body.server, url: body.url, headers: body.headers });
+      else if (url === "/desk/secret/undo") out = desk.undo(uid, body.server, body.set_id);
+      else if (url === "/desk/secret/commit") out = desk.commit(uid, body.server, body.set_id);
       else if (url === "/desk/secret/remove") out = desk.remove(uid, body.server);
       else return sendJson(res, 404, { ok: false, reason: "not_found" });
       return sendJson(res, out.ok ? 200 : 403, { ...out, uid });

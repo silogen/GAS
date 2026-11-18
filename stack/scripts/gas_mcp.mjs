@@ -141,7 +141,28 @@ function unreachable(what, path, e) {
   process.exit(2);
 }
 
+// The header values are set before the door checks the add, so a name already
+// listed is refused here, before anything is set. The proxy keeps what a set
+// replaced until it is committed, and an undo puts back only what this set.
+let setId = null;
+const undoSecret = () => (setId ? askProxy("POST", "/desk/secret/undo", { server: name, set_id: setId }).catch(() => {}) : null);
+
 if (cmd === "add" && headers.length) {
+  let listed;
+  try {
+    listed = await askDeskMcp(door, { op: "list", body: null });
+  } catch (e) {
+    unreachable("the session door at", door, e);
+  }
+  const operator = (listed.body?.operator ?? []).some((s) => s.name === name);
+  if (operator || (listed.body?.desk ?? []).some((s) => s.name === name)) {
+    const refusal = operator
+      ? { error: "operator_server", detail: `${name} is an operator server; a desk user does not replace it` }
+      : { error: "already_listed", detail: `${name} is already on your list; remove it first` };
+    console.log(JSON.stringify(refusal, null, 2));
+    console.error(`[gas-mcp] refused (${refusal.error}): ${refusal.detail}. Nothing was set.`);
+    process.exit(1);
+  }
   const values = {};
   for (const h of headers) {
     const v = (await askHidden(`${h} for ${name}: `)).trim();
@@ -162,6 +183,7 @@ if (cmd === "add" && headers.length) {
     console.error(`[gas-mcp] the credential proxy refused: ${why}`);
     process.exit(1);
   }
+  setId = set.body?.set_id ?? null;
 }
 
 const body = cmd === "list" ? null : cmd === "remove" ? { name } : { name, url, ...(headers.length ? { headers } : {}) };
@@ -169,6 +191,7 @@ let answer;
 try {
   answer = await askDeskMcp(door, { op: cmd, body });
 } catch (e) {
+  await undoSecret();
   unreachable("the session door at", door, e);
 }
 
@@ -185,10 +208,11 @@ if (cmd === "list") {
   console.log(JSON.stringify(answer.body ?? {}, null, 2));
 }
 if (answer.status !== 200) {
-  if (cmd === "add" && headers.length) await askProxy("POST", "/desk/secret/remove", { server: name }).catch(() => {});
+  await undoSecret();
   console.error(`[gas-mcp] refused (${answer.body?.error ?? `HTTP ${answer.status}`}): ${answer.body?.detail ?? ""}`);
   process.exit(1);
 }
+if (setId) await askProxy("POST", "/desk/secret/commit", { server: name, set_id: setId }).catch(() => {});
 if (cmd === "remove") {
   await askProxy("POST", "/desk/secret/remove", { server: name }).catch(() => {});
   console.error(`[gas-mcp] ${answer.body?.removed} was removed, and its header values with it. The gateway stays up.`);

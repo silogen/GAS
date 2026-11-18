@@ -22,6 +22,8 @@
 // Each set, removal and refusal is logged with the uid, the server and the
 // header names; a value never is.
 
+import { randomUUID } from "node:crypto";
+
 import { SERVER_NAME_RE } from "./person_auth.js";
 
 export const MAX_DESK_HEADERS = 16;
@@ -97,7 +99,11 @@ export class DeskSecrets {
     this.#now = now;
   }
 
-  /** Sets uid's header values for one server and URL, replacing what was there. */
+  /**
+   * Sets uid's header values for one server and URL. What was there is kept
+   * beside them until commit(set_id) drops it or undo(set_id) puts it back,
+   * so an add the gateway refuses takes back only the values it set.
+   */
   set(uid, { server, url, headers } = {}) {
     const name = String(server ?? "");
     if (!SERVER_NAME_RE.test(name)) return refused("bad_name");
@@ -123,9 +129,34 @@ export class DeskSecrets {
       }
     }
     const values = Object.fromEntries(names.map((n) => [n, headers[n]]));
-    this.#store.put(uid, KEY(name), { url: parsed.href, headers: values, set_at: Math.floor(this.#now() / 1000) });
+    const before = this.#store.get(uid, KEY(name));
+    const prior = before ? (({ prior: _p, ...row }) => row)(before) : null;
+    const setId = randomUUID();
+    this.#store.put(uid, KEY(name), { url: parsed.href, headers: values, set_at: Math.floor(this.#now() / 1000), set_id: setId, prior });
     this.#log(`desk secret: uid ${uid} ${name}: set ${names.join(", ")} for ${parsed.origin}`);
-    return { ok: true, server: name, url: parsed.href, headers: names };
+    return { ok: true, server: name, url: parsed.href, headers: names, set_id: setId };
+  }
+
+  /** Takes back the set that answered `set_id`, if nothing set since: what it replaced is back, or nothing. */
+  undo(uid, server, setId) {
+    const name = String(server ?? "");
+    if (!SERVER_NAME_RE.test(name)) return refused("bad_name");
+    const row = this.#store.get(uid, KEY(name));
+    if (!row || typeof setId !== "string" || !setId || row.set_id !== setId) return { ok: true, server: name, undone: false };
+    if (row.prior) this.#store.put(uid, KEY(name), row.prior);
+    else this.#store.remove(uid, KEY(name));
+    this.#log(`desk secret: uid ${uid} ${name}: set taken back${row.prior ? ", the values before it restored" : ""}`);
+    return { ok: true, server: name, undone: true };
+  }
+
+  /** Keeps the set that answered `set_id`: what it replaced is dropped, and no undo takes it back. */
+  commit(uid, server, setId) {
+    const name = String(server ?? "");
+    if (!SERVER_NAME_RE.test(name)) return refused("bad_name");
+    const row = this.#store.get(uid, KEY(name));
+    if (!row || typeof setId !== "string" || !setId || row.set_id !== setId) return { ok: true, server: name, committed: false };
+    this.#store.put(uid, KEY(name), { ...row, set_id: null, prior: null });
+    return { ok: true, server: name, committed: true };
   }
 
   remove(uid, server) {
