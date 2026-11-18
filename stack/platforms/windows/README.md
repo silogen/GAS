@@ -55,6 +55,10 @@ stack\platforms\windows\gas.cmd status
 stack\platforms\windows\gas.cmd stop        # syncs every lease back, then stops
 ```
 
+`claude` keeps Claude Code's settings in `%USERPROFILE%\.gas\claude` and
+starts past its first-run theme and welcome; the first interactive session
+asks once whether to trust its folder.
+
 A turn that asks for changes (fix, edit, write, create) is held for approval.
 `claude` waits; in a second terminal:
 

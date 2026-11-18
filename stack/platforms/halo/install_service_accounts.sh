@@ -13,6 +13,7 @@
 #     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
+#     [--self-approve off|ExecuteLocal|WriteCapable] \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog interactive|production|<catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
@@ -32,7 +33,8 @@
 # An upgrade keeps the install: the ledger, the tokens, the GitHub App, the
 # catalog and the server list, and the settings. A flag it is not given keeps
 # its installed value (the desk user, the ledger key and the witness, the TPM
-# handle, the ports, the profile, DefenseClaw or not, the approvers), so
+# handle, the ports, the profile, DefenseClaw or not, the approvers and
+# --self-approve, the most a developer may approve for their own session), so
 # `--upgrade` alone installs this checkout over it, whoever runs it. The
 # microVM artifacts and DefenseClaw come from --microvm and --defenseclaw, or
 # else the desk user's ~/halo-toolchain, the operator's (the sudo caller's),
@@ -220,7 +222,7 @@ TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
 PUBLISH_REPO="" PUBLISH_ID="" PUBLISH_REF=""
 HARNESS="" HARNESS_ARGV="" MANIFEST_SRC="" ANCHORS_SRC="" DESK_SECRETS=""
-APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0
+APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0 SELF_APPROVE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) uninstall; exit 0 ;;
@@ -238,6 +240,7 @@ while [ $# -gt 0 ]; do
     --defenseclaw) DC_TOOLS="$2"; shift 2 ;;
     --no-defenseclaw) NO_DC=1; shift ;;
     --approver) APPROVERS+=("$2"); shift 2 ;;
+    --self-approve) SELF_APPROVE="$2"; shift 2 ;;
     --port) GW_PORT="$2"; shift 2 ;;
     --defenseclaw-port) DC_API_PORT="$2"; shift 2 ;;
     --promote) PROMOTE="$2"; shift 2 ;;
@@ -278,7 +281,7 @@ esac
 # The plan says where each value came from: a flag, the install, or the default.
 declare -A FROM=()
 given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
-given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS
+given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
 [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
 installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
@@ -302,8 +305,9 @@ if [ "$MODE" = upgrade ]; then
     done
     [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=installed
   fi
+  installed SELF_APPROVE "$(sed -n 's/^Environment=APPROVER_SELF_APPROVE=//p' "$UNITS/gas-approver.service" 2>/dev/null | tail -1)"
 fi
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}"
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
@@ -422,6 +426,8 @@ fi
 for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
   [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
 done
+case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable) ;; *) die "--self-approve is off, ExecuteLocal or WriteCapable, not $SELF_APPROVE" ;; esac
+[ "$SELF_APPROVE" = off ] || [ "${#APPROVERS[@]}" -gt 0 ] || die "--self-approve $SELF_APPROVE: the developer approves on the approver service, which needs --approver"
 [ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
 CRED_ENV="$ETC/credential-proxy.env"
 saved(){ [ -r "$CRED_ENV" ] || return 0; sed -n "s/^$1=//p" "$CRED_ENV" | tail -1; }
@@ -625,6 +631,7 @@ plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", Defen
 plan "microVM" "$MICROVM $(src MICROVM)"
 plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
 plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
+[ "${#APPROVERS[@]}" -eq 0 ] || plan "self-approve" "$SELF_APPROVE $(src SELF_APPROVE)"
 if [ -n "$CATALOG_SHOWN" ]; then plan "catalog" "$CATALOG_SHOWN $(src CATALOG)"
 elif [ -s "$ETC/catalog.json" ]; then plan "catalog" "$ETC/catalog.json (installed)"
 else plan "catalog" "none installed: the gateway's own, catalog/deskside.catalog.json (production)"; fi
@@ -1102,7 +1109,7 @@ systemctl daemon-reload
 
 if [ "${#APPROVERS[@]}" -gt 0 ]; then
   say "approver for gas"
-  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" REQUESTER_GROUP=gas-session \
+  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" REQUESTER_GROUP=gas-session APPROVER_SELF_APPROVE="$SELF_APPROVE" \
     APPROVER_BROKER_SOCKET=/run/gas-broker/approver.sock GAS_BROKER_UID="$(uid_of gas-broker)" \
     bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
   systemctl restart gas-approver.service
@@ -1225,7 +1232,7 @@ fi)
               calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
               call gets 403 session_not_started until the session is started, above)
-  upgrade     from a newer checkout: ./install.sh, then
+  upgrade     from a newer checkout: ./install.sh --toolchain, then
               sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
