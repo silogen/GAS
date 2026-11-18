@@ -91,6 +91,29 @@ test("unified: two prompts -> two child leases with two distinct policies", asyn
   });
 });
 
+// ── Claude Code 2.1.317: its reminders as a system message after the user's ──
+test("unified: a prompt followed by Claude Code's system reminder is classified; its tool results are not", async () => {
+  const reminder = { role: "system", content: [{ type: "text", text: "# Environment\nPrimary working directory: /w" }] };
+  await withGateway(async ({ gw, env }) => {
+    const messages = [{ role: "user", content: [{ type: "text", text: "investigate the logs" }] }];
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, true);
+    messages.push(
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: { command: "ls" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] },
+    );
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, false);
+    messages.push(
+      { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      { role: "user", content: [{ type: "text", text: "run the pytest suite and build the project" }] },
+    );
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, true);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db.prepare("SELECT json_extract(data,'$.envelope') e FROM events WHERE event='llm.turn_classified' ORDER BY id").all();
+    db.close();
+    assert.deepEqual(rows.map((r) => r.e), ["ReadOnly", "ExecuteLocal"]);
+  });
+});
+
 test("unified: multiple tool calls in one turn reuse the SAME child (mint once per turn)", async () => {
   await withGateway(async ({ gw }) => {
     await gw.classifyRequest(newTurn("investigate the logs"));
