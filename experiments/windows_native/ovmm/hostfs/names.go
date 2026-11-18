@@ -22,10 +22,16 @@ import (
 var gitData = []string{"HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG",
 	"description", "index", "packed-refs", "objects", "refs", "logs"}
 
-// agentConfigDirs configure tools that run commands.
-var agentConfigDirs = []string{".claude", ".cursor", ".codex", ".gemini", ".devcontainer"}
+// toolConfigDirs configure tools that run commands: agents, dev containers,
+// and editors (a .vscode/settings.json can name an interpreter or a terminal
+// profile, .idea/watcherTasks.xml runs a program when a file changes).
+var toolConfigDirs = []string{".claude", ".cursor", ".codex", ".gemini", ".devcontainer", ".vscode", ".idea"}
 
 var refusedFiles = []string{".envrc", ".mcp.json", ".mise.toml"}
+
+// refusedSuffixes are files that carry editor tasks and run configurations of
+// their own, at any depth.
+var refusedSuffixes = []string{".code-workspace", ".run.xml"}
 
 var (
 	shortName = regexp.MustCompile(`~[0-9]`)
@@ -70,24 +76,40 @@ func PortableName(name string) bool {
 
 // Refused mirrors export.rs is_refused_path, comparing names without case.
 func Refused(parts []string) bool {
-	if len(parts) > 0 && anyFold(refusedFiles, parts[len(parts)-1]) {
-		return true
-	}
-	for i, part := range parts {
-		if anyFold(agentConfigDirs, part) {
+	if len(parts) > 0 {
+		last := fold(parts[len(parts)-1])
+		if anyFold(refusedFiles, last) {
 			return true
 		}
-		if i+1 < len(parts) {
-			next := parts[i+1]
-			if strings.EqualFold(part, ".git") && !anyFold(gitData, next) {
+		for _, s := range refusedSuffixes {
+			if strings.HasSuffix(last, s) {
 				return true
 			}
-			if strings.EqualFold(part, ".vscode") && (strings.EqualFold(next, "tasks.json") || strings.EqualFold(next, "launch.json")) {
-				return true
-			}
+		}
+	}
+	for i, part := range parts {
+		if anyFold(toolConfigDirs, part) || virtualEnv(part) {
+			return true
+		}
+		if i+1 < len(parts) && strings.EqualFold(part, ".git") && !anyFold(gitData, parts[i+1]) {
+			return true
 		}
 	}
 	return false
+}
+
+// virtualEnv mirrors export.rs is_virtual_env: the registry hop installs into
+// .venv or .venv-<name>, and its packages' code stays in the sandbox: on the
+// host, an editor that picks up the environment would run its .pth files.
+func virtualEnv(part string) bool {
+	p := fold(part)
+	return p == ".venv" || strings.HasPrefix(p, ".venv-")
+}
+
+// fold mirrors export.rs fold: upper- then lowercasing also folds a Kelvin
+// sign to k and a long s to s, as a casefolded directory opens them.
+func fold(name string) string {
+	return strings.ToLower(strings.ToUpper(name))
 }
 
 // refusedFile mirrors export.rs is_refused_file: a regular file named .git

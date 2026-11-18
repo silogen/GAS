@@ -214,7 +214,11 @@ func runSession(abs string, slot int, s session, policy string) (rows []row, err
 
 	// Session end: export the lease directory (sync-back) and check the appends.
 	tEnd := time.Now()
-	body, err := g.Export(lease, 64<<20)
+	got, err := g.Export(lease, 64<<20)
+	var body []byte
+	if err == nil {
+		body, err = got.Checked()
+	}
 	if err != nil {
 		fail("export: %v", err)
 		return

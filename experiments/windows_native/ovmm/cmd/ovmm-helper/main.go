@@ -56,7 +56,7 @@ var (
 	roots       = flag.String("roots", "", "workspace roots, ';'-separated: workspace_source must be below one")
 	exportDir   = flag.String("exports", "", "where export writes copies (default <dir>\\exports)")
 	maxSessions = flag.Int("max-sandboxes", 8, "concurrent sandboxes")
-	maxBytes    = flag.Int64("max-export-bytes", 1<<30, "import/export size limit")
+	maxBytes    = flag.Int64("max-export-bytes", 2<<30, "import/export size limit (sandbox-helper's max_export_bytes)")
 	mem         = flag.String("mem", "1G", "guest memory")
 	vcpus       = flag.Int("vcpus", 2, "guest vCPUs")
 	syncMode    = flag.String("sync", "swap", "sync_back: swap (whole tree, two renames, as on Linux) or inplace (changed files only)")
@@ -112,7 +112,8 @@ func main() {
 	if *syncMode != "swap" && *syncMode != "inplace" {
 		fatal(fmt.Errorf("-sync %q: want swap or inplace", *syncMode))
 	}
-	if n := len(filepath.Join(h.vms, "s000-sbx-0123456789abcdef", "vsock")) + 45; n > 107 {
+	// The path guest.Boot checks, for an id as create makes it.
+	if n := len(filepath.Join(h.vms, "sbx-"+strings.Repeat("0", 16), "vsock")) + 45; n > 107 {
 		fatal(fmt.Errorf("-vms %s makes vsock paths of %d bytes; AF_UNIX allows 107", h.vms, n))
 	}
 	fatal(os.MkdirAll(h.vms, 0o755))
@@ -408,7 +409,10 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		result["exit_code"], result["stdout"], result["stderr"], result["timed_out"] = -1, "", re.Message, true
 	case errors.As(err, &re) && re.Kind == "invalid_request":
 		return nil, invalid("%s", re.Message)
-	case errors.As(err, &re) && (re.Kind == "output_too_large" || re.Kind == "spawn_failed"):
+	// The call's own doing: its output, its spawn, or limits the runner will
+	// not run it under. Only the runner itself failing loses the sandbox
+	// (helper.rs exec_refusal).
+	case errors.As(err, &re) && (re.Kind == "output_too_large" || re.Kind == "spawn_failed" || re.Kind == "rejected"):
 		return nil, rejected("%s", re.Message)
 	default:
 		return nil, unavailable("runner: %v", err)
@@ -513,31 +517,74 @@ func (h *helper) syncBack(id string, keep []string, rel *string) (map[string]any
 	}
 	s.tree.Lock()
 	defer s.tree.Unlock()
-	for attempt := 1; ; attempt++ {
+	res, err := reExporting(id, "sync_back", s.g, guestPath, func(archive []byte) (hostfs.Result, error) {
 		t := time.Now()
-		archive, err := s.g.Export(guestPath, *maxBytes)
-		if err != nil {
-			return nil, unavailable("export: %v", err)
-		}
-		exportMs := time.Since(t).Milliseconds()
-		t = time.Now()
 		var res hostfs.Result
+		var err error
 		if *syncMode == "inplace" {
 			res, err = hostfs.SyncInPlace(archive, target, keep)
 		} else {
 			var discard func()
 			res, discard, err = hostfs.SwapIn(archive, target, keep)
-			go discard()
+			if discard != nil {
+				go discard()
+			}
 		}
-		log.Printf("%s sync_back (%s): guest export %d ms (%d bytes), host %d ms %v (%d files)", id, *syncMode, exportMs, len(archive), time.Since(t).Milliseconds(), res.Phases, res.Files)
-		if err != nil && strings.HasPrefix(err.Error(), "extract:") && attempt < syncAttempts {
-			log.Printf("%s sync_back attempt %d did not extract (%v); re-exporting", id, attempt, err)
-			continue
-		}
+		log.Printf("%s sync_back (%s): %d bytes, host %d ms %v (%d files)", id, *syncMode, len(archive), time.Since(t).Milliseconds(), res.Phases, res.Files)
+		return res, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"kind": "synced", "export": res}, nil
+}
+
+// exportRetry mirrors sandbox-protocol ExportRetry: an export that did not
+// arrive as the runner sent it, or did not extract, and was asked for again.
+type exportRetry struct {
+	RunnerSHA256   string `json:"runner_sha256"`
+	ReceivedSHA256 string `json:"received_sha256"`
+	Error          string `json:"error"`
+}
+
+// exportResult is the export a sync_back or export reports, with the ones
+// before it that were asked for again (ExportResult.retries).
+type exportResult struct {
+	hostfs.Result
+	Retries []exportRetry `json:"retries,omitempty"`
+}
+
+// reExporting exports path and applies it; an export whose digest differs
+// from the runner's, or that does not extract, is drained and asked for
+// again, up to syncAttempts in all (helper.rs re_exporting). A corrupt
+// transfer fails before apply touches the host tree.
+func reExporting(id, op string, g *guest.Guest, path string, apply func([]byte) (hostfs.Result, error)) (exportResult, error) {
+	var retries []exportRetry
+	for {
+		t := time.Now()
+		got, err := g.Export(path, *maxBytes)
 		if err != nil {
-			return nil, &apiError{"internal", err.Error()}
+			return exportResult{}, unavailable("export: %v", err)
 		}
-		return map[string]any{"kind": "synced", "export": res}, nil
+		log.Printf("%s %s: guest export %d ms (%d bytes)", id, op, time.Since(t).Milliseconds(), len(got.Archive))
+		archive, err := got.Checked()
+		var res hostfs.Result
+		if err == nil {
+			res, err = apply(archive)
+		}
+		if err == nil {
+			return exportResult{Result: res, Retries: retries}, nil
+		}
+		if !strings.HasPrefix(err.Error(), "extract:") {
+			return exportResult{}, &apiError{"internal", err.Error()}
+		}
+		stale := g.DrainStale()
+		if len(retries)+1 >= syncAttempts {
+			log.Printf("%s %s attempt %d did not extract (%v, %d stale bytes); giving up", id, op, len(retries)+1, err, stale)
+			return exportResult{}, &apiError{"internal", err.Error()}
+		}
+		log.Printf("%s %s attempt %d did not extract (%v, %d stale bytes); re-exporting", id, op, len(retries)+1, err, stale)
+		retries = append(retries, exportRetry{RunnerSHA256: got.RunnerSHA256, ReceivedSHA256: got.ReceivedSHA256, Error: err.Error()})
 	}
 }
 
@@ -546,9 +593,14 @@ func (h *helper) export(id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	archive, err := s.g.Export("", *maxBytes)
+	got, err := s.g.Export("", *maxBytes)
 	if err != nil {
 		return nil, unavailable("export: %v", err)
+	}
+	archive, err := got.Checked()
+	if err != nil {
+		s.g.DrainStale()
+		return nil, &apiError{"internal", err.Error()}
 	}
 	dest := filepath.Join(h.exports, id+"-"+randomHex(4))
 	res, err := hostfs.Extract(archive, dest)
