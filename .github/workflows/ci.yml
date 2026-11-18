@@ -4,11 +4,11 @@
 
 name: CI
 
-# Hermetic tests only: everything here runs on a GitHub-hosted x86 Linux runner
-# with no GPU, no AXIS binary, no Lemonade server, no Splunk and no API keys.
-# The harnesses under tests/agent_harness_integrations/ and tests/lemonade_test/
-# need real hardware or real inference access, and the session-sandbox e2e
-# scripts need KVM, so they are deliberately out of scope.
+# Everything here runs on GitHub-hosted x86 Linux runners with no GPU, no
+# Lemonade server, no Splunk and no API keys. The harnesses under
+# tests/agent_harness_integrations/ and tests/lemonade_test/ need real hardware
+# or real inference access, so they are deliberately out of scope. The microvm
+# job uses the runner's KVM and AXIS's nightly build; it does not block a merge.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and
@@ -56,8 +56,8 @@ jobs:
   # The hermetic red team (redteam/README.md): attacks run end to end, judged
   # by whether the harm happened. Fails on a breach and on a gap that is not in
   # redteam/known_gaps.json; a listed gap that is now contained is a warning.
-  # The live probes need AXIS and KVM on a deskside, so here they report
-  # `skipped`; redteam-live.yml runs them.
+  # The live probes need AXIS and KVM, so here they report `skipped`; the
+  # microvm job runs them, and redteam-live.yml compares a PR with its base.
   redteam:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -274,6 +274,109 @@ jobs:
         with:
           fetch-depth: 0
       - run: bash .github/scripts/windows-release-pin.sh "origin/${{ github.base_ref }}"
+
+  # The session microVM on the runner's KVM: its e2e, then the whole red team
+  # with the live probes (redteam/run_halo.sh). GitHub calls nested
+  # virtualization unsupported, so this stays out of ci-gate until its record
+  # shows it is reliable. The guest kernel takes about 11 minutes to build and
+  # is cached by what it is built from. A pull request reads the default
+  # branch's cache and keeps its own, so a workflow_dispatch run on the default
+  # branch after a kernel change fills the one every pull request reads.
+  microvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          echo "ARTIFACTS=$RUNNER_TEMP/artifacts" >>"$GITHUB_ENV"
+          echo "KERNEL=$RUNNER_TEMP/kernel" >>"$GITHUB_ENV"
+
+      - name: KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor;
+      # bubblewrap (the Firecracker jail) and AXIS need them.
+      - name: Unprivileged user namespaces, bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap gcc libc6-dev >/dev/null
+          bwrap --ro-bind / / true
+
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: AXIS (the nightly release of the pinned commit)
+        run: |
+          . stack/platforms/halo/versions.env
+          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
+          sha256sum -c axis-linux-x86_64.tar.gz.sha256
+          tar -xzf axis-linux-x86_64.tar.gz
+          axis-linux-x86_64/axis --version
+
+      - name: Firecracker
+        run: |
+          . stack/platforms/halo/versions.env
+          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$ARTIFACTS"
+
+      - name: Guest kernel cache key
+        id: kernel
+        run: |
+          key=$({ grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
+                  cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
+                | sha256sum | cut -c1-16)
+          echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: kernel-cache
+        with:
+          path: ${{ runner.temp }}/kernel
+          key: ${{ steps.kernel.outputs.key }}
+      - name: Guest kernel with Landlock (build-kernel.sh)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          . stack/platforms/halo/versions.env
+          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
+            bash stack/isolation_sandbox/guest/build-kernel.sh "$KERNEL"
+      # Over the kernel fetch-firecracker.sh writes, which has no Landlock.
+      - run: cp "$KERNEL"/vmlinux "$KERNEL"/vmlinux.config "$KERNEL"/vmlinux.tag "$ARTIFACTS"/
+
+      - name: Rootfs (build-rootfs.sh)
+        run: AXIS_DIR="$RUNNER_TEMP/axis-linux-x86_64" bash stack/isolation_sandbox/guest/build-rootfs.sh "$ARTIFACTS"
+
+      - name: microVM e2e (e2e-firecracker.sh)
+        run: N=10 bash stack/isolation_sandbox/scripts/e2e-firecracker.sh
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: stack/package-lock.json
+      - run: npm ci
+        working-directory: stack
+
+      # run_halo.sh skips the microVM probes it cannot boot and still passes,
+      # so a skipped or errored probe fails the job here.
+      - name: Red team with the live probes (run_halo.sh)
+        run: |
+          AXIS_BIN="$RUNNER_TEMP/axis-linux-x86_64/axis" bash redteam/run_halo.sh
+          jq -r '.probes | group_by([.mode, .verdict])[] | "\(.[0].mode) \(.[0].verdict): \(length)"' redteam/artifacts/findings.json
+          jq -e '.summary.skipped == 0 and .summary.error == 0' redteam/artifacts/findings.json >/dev/null ||
+            { echo "::error::a live probe was skipped or errored"; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redteam-live-findings
+          path: redteam/artifacts/findings.json
+          if-no-files-found: ignore
 
   # The single required status check. Add THIS to the branch ruleset, not the
   # individual jobs above: a job that is skipped reports success to the

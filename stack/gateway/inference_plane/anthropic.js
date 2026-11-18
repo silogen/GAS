@@ -29,12 +29,30 @@ function contentToText(content) {
   return "";
 }
 
+// Claude Code sends each of its reminders as a text block of its own beside
+// the user's words. A block that is nothing but <system-reminder> elements is
+// the harness's; a tag inside the user's own text is the user's, and is read.
+const REMINDER_BLOCK = /^\s*(?:<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>\s*)+$/;
+
+/** A user message's own words: its text without the blocks that are only reminders. */
+function ownWords(content) {
+  if (!Array.isArray(content)) return contentToText(content).trim();
+  return content
+    .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : ""))
+    .filter((t) => t && !REMINDER_BLOCK.test(t))
+    .join("\n")
+    .trim();
+}
+
+const carriesToolResult = (content) => Array.isArray(content) && content.some((b) => b?.type === "tool_result");
+
 /** Pull model/stream/message-count/prompt text out of a Messages request body.
  *  `promptText` is the whole flattened prompt (for telemetry char counts).
- *  `lastUserText` is just the final user turn's text — the task the agent is
- *  actually asking about — which is what the semantic router should classify.
- *  Classifying the full prompt would embed the agent's huge (~35KB) system
- *  harness on every call, which is slow (CPU embedding) and drowns the signal. */
+ *  `lastUserText` is just the final user turn's own words — the task the agent
+ *  is actually asking about, without the harness's reminders — which is what
+ *  the semantic router and the turn classifier should read. Classifying the
+ *  full prompt would embed the agent's huge (~35KB) system harness on every
+ *  call, which is slow (CPU embedding) and drowns the signal. */
 export function extractRequest(body) {
   const out = {
     model: typeof body?.model === "string" ? body.model : "unknown",
@@ -48,10 +66,15 @@ export function extractRequest(body) {
   if (Array.isArray(body?.messages)) {
     for (const m of body.messages) parts.push(contentToText(m?.content));
     for (let i = body.messages.length - 1; i >= 0; i--) {
-      if (body.messages[i]?.role === "user") {
-        const t = contentToText(body.messages[i].content);
-        if (t) { out.lastUserText = t; break; }
-      }
+      const m = body.messages[i];
+      if (m?.role !== "user") continue;
+      const own = ownWords(m.content);
+      if (own) { out.lastUserText = own; break; }
+      // Text that is all reminders: beside a tool result, the task is in an
+      // earlier message; as a prompt, GAS cannot tell it from the harness's,
+      // so it is read as the model reads it, never an earlier prompt instead.
+      const all = contentToText(m.content).trim();
+      if (all && !carriesToolResult(m.content)) { out.lastUserText = all; break; }
     }
   }
   out.promptText = parts.filter(Boolean).join("\n");
@@ -66,15 +89,21 @@ export function extractRequest(body) {
  *  The trace model groups one user prompt with all the LLM/tool calls it
  *  triggers until the next user prompt. The proxy uses this to mint a new trace
  *  only on a real user turn. Heuristic on the Anthropic Messages shape:
- *    - the LAST message must have role "user";
+ *    - the last message that is not a system one must have role "user" (on
+ *      some models Claude Code 2.1.317 sends its harness reminders as a
+ *      system message after the user's);
  *    - and it must NOT be a tool_result continuation (content contains a
  *      tool_result block), which is how Claude Code feeds a tool's output back.
  *  Robust to string content (always a human turn) and missing/garbled bodies
- *  (treated as a new turn so a trace always exists). */
+ *  (treated as a new turn so a trace always exists). Messages that are all
+ *  system ones are the harness's alone, with no user's, so they open no turn. */
 export function isNewUserTurn(body) {
   const msgs = body?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) return true;
-  const last = msgs[msgs.length - 1];
+  let i = msgs.length - 1;
+  while (i >= 0 && (msgs[i]?.role === "system" || msgs[i]?.role === "developer")) i -= 1;
+  if (i < 0) return false;
+  const last = msgs[i];
   if (!last || last.role !== "user") return false;
   const content = last.content;
   if (typeof content === "string") return true;
@@ -101,12 +130,15 @@ export function offersTools(body) {
 export const COMPACTION_INSTRUCTION = HARNESS_PROFILES["claude-code"].compactionMarker;
 
 /** Is this request the harness asking for a compaction summary? Reads only
- *  the text blocks the harness wrote, never a tool result. `marker` is the
- *  harness profile's; a harness with none never asks for one this way. */
+ *  the text blocks the harness wrote, never a tool result, in the last message
+ *  that is not a system one (as isNewUserTurn). `marker` is the harness
+ *  profile's; a harness with none never asks for one this way. */
 export function isCompactionRequest(body, marker = COMPACTION_INSTRUCTION) {
   if (!marker) return false;
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
-  const last = msgs[msgs.length - 1];
+  let i = msgs.length - 1;
+  while (i >= 0 && (msgs[i]?.role === "system" || msgs[i]?.role === "developer")) i -= 1;
+  const last = msgs[i];
   if (!last || last.role !== "user") return false;
   const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : Array.isArray(last.content) ? last.content : [];
   return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(marker));

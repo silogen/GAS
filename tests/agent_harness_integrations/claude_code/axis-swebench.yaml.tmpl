@@ -19,6 +19,20 @@ filesystem:
     - "@WORK@"
     - /dev
     - "{tmpdir}"
+  # The envelope policies' list. AMD-CRED-PATH reads it from AXIS_POLICY and
+  # refuses to load when it is empty.
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+    - "~/.aws"
+    - "~/.git-credentials"
+    - "~/.netrc"
+    - "~/.docker/config.json"
+    - "~/.kube/config"
+    - "/var/run/docker.sock"
+    - "/run/docker.sock"
+    - "/var/run/containerd/containerd.sock"
+    - "/run/containerd/containerd.sock"
   compatibility: best_effort
 process:
   max_processes: @AXIS_MAX_PROCESSES@

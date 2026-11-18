@@ -11,9 +11,11 @@
 // prompt/completion CHAR COUNTS. The raw prompt and completion text are never
 // stored. This plane has no guardrail integration. Rows go directly to SQLite.
 //
-//   llm.session_start { event, time, identity, policy{id,source}, platform? }
+//   llm.session_start { event, time, identity, policy{id,source}, platform?,
+//                       governance?{ungoverned_tools, harness_qualification{mode,digest,reason}} }
 //   llm.request       { event, time, identity, policy, campaign_id/lease_id when
-//                       bound, request{...}, decision, result{...}, routing{...}, gpu }
+//                       bound, harness{client, client_version, release?}, request{...},
+//                       decision, result{...}, routing{...}, gpu }
 //   llm.ingress       { event, time, identity, turn, ingress{tool, source_class,
 //                       digest, consult, withheld, taint[]} } — one per tool result
 //   llm.ingress_classified { event, time, identity, turn, ingress{tool,
@@ -57,6 +59,16 @@ function llmHarnessBlock(harness) {
       clipHarness(harness?.client_version),
     agent_id: clipHarness(harness?.agentId),
     conversation_id: clipHarness(harness?.conversationId),
+  };
+}
+
+/** The harness release a call's User-Agent names (shared/harness_release.js). */
+function releaseBlock(release) {
+  if (!release) return null;
+  return {
+    status: clipHarness(release.status),
+    harness: clipHarness(release.harness),
+    version: clipHarness(release.version),
   };
 }
 
@@ -132,7 +144,7 @@ function crossCheckBlock(cc) {
 // own span_id, and have no parent (root). Per TELEMETRY_CONTRACT §8, every event
 // must carry non-null trace_id/span_id. The caller passes a shared session trace
 // so start/end correlate; if omitted we mint one so the fields are never null.
-export function buildLlmSessionStart(identity, trace, platform) {
+export function buildLlmSessionStart(identity, trace, platform, governance = null) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
   const snap = platform === undefined ? readPlatformSnapshot() : platform;
   return {
@@ -142,6 +154,7 @@ export function buildLlmSessionStart(identity, trace, platform) {
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
     ...(snap ? { platform: snap } : {}),
+    ...(governance ? { governance } : {}),
   };
 }
 
@@ -269,8 +282,10 @@ function lineageJoin(identity, lineage) {
  *  `decision` is the proxy's final disposition:
  *    allow   — forwarded and completed (upstream status < 400)
  *    unknown — upstream error / no status observed
- *    refused — not forwarded: the session called a tool it was not offered
- *              (GAS_UNGOVERNED_TOOLS=refuse) */
+ *    refused — not forwarded: request.refusal says why. ungoverned_tool: the
+ *              session called a tool it was not offered (GAS_UNGOVERNED_TOOLS=refuse);
+ *              harness_release: the harness release may not run here
+ *              (GAS_HARNESS_QUALIFICATION=enforce) */
 export function buildLlmRequest({
   identity,
   seq,
@@ -295,8 +310,12 @@ export function buildLlmRequest({
   ungovernedToolUses = [],
   namespacesExpanded = [],
   retryOfTurn = null,
+  providerRefusal = null,
+  release = null,
+  refusal = null,
 }) {
   const spanId = newSpanId();
+  const placed = releaseBlock(release);
   const tier = routing?.tier ?? "local";
   const provider = tier === "frontier" ? "frontier" : tier === "responses" ? "responses" : "lemonade";
   const executionLocation = tier === "frontier" || (tier === "responses" && !onThisMachine(routing?.upstream)) ? "cloud" : "deskside";
@@ -330,7 +349,7 @@ export function buildLlmRequest({
     },
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
-    harness: llmHarnessBlock(harness),
+    harness: { ...llmHarnessBlock(harness), ...(placed ? { release: placed } : {}) },
     request: {
       seq,
       model,
@@ -346,6 +365,7 @@ export function buildLlmRequest({
       ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
       ...(namespacesExpanded.length ? { namespaces_expanded: namespacesExpanded } : {}),
       ...(Number.isInteger(retryOfTurn) ? { retry_of_turn: retryOfTurn } : {}),
+      ...(refusal ? { refusal } : {}),
     },
     decision,
     routing: routingBlock(routing),
@@ -362,6 +382,7 @@ export function buildLlmRequest({
           stop_reason: result.stopReason ?? null,
           tokens_measured: tokensMeasured,
           tool_use_ids: toolUseIdList(result.toolUseIds),
+          ...(providerRefusal ? { provider_refusal: providerRefusal } : {}),
         }
       : {
           status: null,

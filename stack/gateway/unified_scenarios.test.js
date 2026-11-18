@@ -91,6 +91,29 @@ test("unified: two prompts -> two child leases with two distinct policies", asyn
   });
 });
 
+// ── Claude Code 2.1.317: its reminders as a system message after the user's ──
+test("unified: a prompt followed by Claude Code's system reminder is classified; its tool results are not", async () => {
+  const reminder = { role: "system", content: [{ type: "text", text: "# Environment\nPrimary working directory: /w" }] };
+  await withGateway(async ({ gw, env }) => {
+    const messages = [{ role: "user", content: [{ type: "text", text: "investigate the logs" }] }];
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, true);
+    messages.push(
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: { command: "ls" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] },
+    );
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, false);
+    messages.push(
+      { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      { role: "user", content: [{ type: "text", text: "run the pytest suite and build the project" }] },
+    );
+    assert.equal((await gw.classifyRequest({ messages: [...messages, reminder] })).classified, true);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db.prepare("SELECT json_extract(data,'$.envelope') e FROM events WHERE event='llm.turn_classified' ORDER BY id").all();
+    db.close();
+    assert.deepEqual(rows.map((r) => r.e), ["ReadOnly", "ExecuteLocal"]);
+  });
+});
+
 test("unified: multiple tool calls in one turn reuse the SAME child (mint once per turn)", async () => {
   await withGateway(async ({ gw }) => {
     await gw.classifyRequest(newTurn("investigate the logs"));
@@ -188,6 +211,49 @@ test("unified: a Remediation turn is HELD (ReadOnly), no WriteCapable child auto
     const wc = db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get();
     assert.equal(wc.n, 0);
     db.close();
+  });
+});
+
+// ── a session's later edit requests: Claude Code's reminders are not the developer's words ──
+test("unified: each edit request in a Claude Code session is classified on the developer's words, not the reminders beside them", async () => {
+  const reminder = (text) => ({ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` });
+  const claudeMd = reminder(
+    "As you answer the user's questions, you can use the following context:\n# claudeMd\n" +
+      "Contents of /work/CLAUDE.md (project instructions, checked into the codebase):\n" +
+      "Read the README and look at docs/ first. Inspect the logs, review the diff and analyse each failure.\n" +
+      "IMPORTANT: this context may or may not be relevant to your tasks.",
+  );
+  const modified = reminder(
+    "Note: /work/src/pricing.py was modified, either by the user or by a linter. Here are the relevant changes:\n     1\tPRICES = {}",
+  );
+  const asks = [
+    "add the comment # prices in EUR above PRICES in src/pricing.py",
+    "Fix src/pricing.py: patch it to add a 10% discount",
+    "The tests fail. Apply a fix and patch src/pricing.py",
+    "edit .envrc to export FOO=1",
+  ];
+  await withGateway(async ({ gw, env }) => {
+    const messages = [{ role: "user", content: [claudeMd, { type: "text", text: "The test suite is failing; fix it." }] }];
+    await gw.classifyRequest({ messages });
+    for (const [i, ask] of asks.entries()) {
+      messages.push(
+        { role: "assistant", content: [{ type: "tool_use", id: `toolu_${i}`, name: "mcp__axis__run", input: { command: "ls" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${i}`, content: "ok" }] },
+        { role: "assistant", content: [{ type: "text", text: "Done." }] },
+        { role: "user", content: [i % 2 ? claudeMd : modified, { type: "text", text: ask }] },
+      );
+      assert.equal((await gw.classifyRequest({ messages })).classified, true, ask);
+    }
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db
+      .prepare("SELECT json_extract(data,'$.category') c, json_extract(data,'$.approval') a FROM events WHERE event='llm.turn_classified' ORDER BY id")
+      .all();
+    db.close();
+    assert.deepEqual(
+      rows.slice(1).map((r) => [r.c, r.a]),
+      asks.map(() => ["Remediation", "require_approval"]),
+      "each edit request is held for approval, not narrowed to ReadOnly",
+    );
   });
 });
 

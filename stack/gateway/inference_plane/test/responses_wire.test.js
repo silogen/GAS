@@ -203,7 +203,7 @@ test("refuse: a call to a tool Codex was not offered stops the session's model c
     assert.equal((await post({ model: "gpt-5", tools: codexTools(), input: called() })).status, 200);
     const input = [...called(), { type: "function_call", call_id: "call_9", name: "spawn_agent", namespace: "multi_agent_v1", arguments: "{}" }];
     const refused = await post({ model: "gpt-5", tools: codexTools(), input });
-    assert.equal(refused.status, 403);
+    assert.equal(refused.status, 400);
     assert.match(refused.json.error.message, /not offered \(multi_agent_v1__spawn_agent\)/);
     assert.equal(up.seen.length, 1);
     assert.deepEqual(requests().map((r) => r.decision), ["allow", "refused"]);
@@ -312,12 +312,14 @@ test("GAS_RESPONSES_NAMESPACES=expand: an upstream with no namespaces sees GAS's
   assert.throws(() => createInferenceProxy({ env: { GAS_RESPONSES_NAMESPACES: "flatten" }, sink: { emit() {}, close() {} } }), /keep\|expand/);
 });
 
-test("without GAS_RESPONSES_UPSTREAM a governed mode still refuses the Responses API, and says how to govern it", async () => {
-  await withResponses({ GAS_RESPONSES_UPSTREAM: "", GAS_UNGOVERNED_TOOLS: "strip-all" }, async ({ post, up, lemonade }) => {
-    const r = await post({ model: "gpt-5", input: prompt() });
-    assert.equal(r.status, 404);
-    assert.match(r.json.error.message, /POST \/v1\/responses is not forwarded: set GAS_RESPONSES_UPSTREAM .* or GAS_UNGOVERNED_TOOLS=keep/);
-    assert.equal(up.seen.length + lemonade.seen.length, 0);
-  });
+test("without GAS_RESPONSES_UPSTREAM every mode, keep included, refuses the Responses API, and says how to govern it", async () => {
+  for (const mode of ["keep", "strip-all"]) {
+    await withResponses({ GAS_RESPONSES_UPSTREAM: "", GAS_UNGOVERNED_TOOLS: mode }, async ({ post, up, lemonade }) => {
+      const r = await post({ model: "gpt-5", input: prompt() });
+      assert.equal(r.status, 404, mode);
+      assert.match(r.json.error.message, /POST \/v1\/responses is not forwarded: set GAS_RESPONSES_UPSTREAM to an upstream that serves it to govern it$/, mode);
+      assert.equal(up.seen.length + lemonade.seen.length, 0, mode);
+    });
+  }
   assert.throws(() => createInferenceProxy({ env: { GAS_RESPONSES_UPSTREAM: "ftp://x" }, sink: { emit() {}, close() {} } }), /must be an http\(s\) URL/);
 });

@@ -86,8 +86,52 @@ if [ "${GAS_CONVERSATION:-on}" != off ]; then
   _CC_CONVERSATION=("$GAS_CONVERSATION_FLAG" "$GAS_HARNESS_CONVERSATION_ID")
 fi
 
+# The Claude Code release. The gateway places every model call by it
+# (stack/shared/harness_release.js); a release other than the pin is named in
+# the launch record below.
+_CC_VERSION="$(claude --version 2>/dev/null | head -1)"
+_CC_PINNED=0
+case "$_CC_VERSION" in "$CLAUDE_KNOWN_GOOD (Claude Code)"*) _CC_PINNED=1 ;; esac
+
+# What the launch opens of Claude Code itself (stack/shared/harness_launch.js):
+# by default its todo list (GAS_HARNESS_TOOLS=bookkeeping; none keeps the launch
+# --bare); GAS_PROJECT_MEMORY=on passes the repository's CLAUDE.md, read from the
+# work's pinned commit and screened; GAS_HARNESS_PROMPT picks the system prompt
+# (GAS's by default), and GAS's pinned skill set is listed when one is installed
+# (GAS_SKILLS, axis_skills_on). GAS writes the same files for
+# any harness; this adapter passes GAS's prompt with --system-prompt and the
+# memory and skills list, in that order, with --append-system-prompt. The record
+# goes to the connector, which writes it on axis.session_start.
+_CC_APPEND=()
+if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] ||
+  [ "${GAS_HARNESS_PROMPT:-gas}" != minimal ] || axis_skills_on || [ "$_CC_PINNED" != 1 ]; then
+  _launch="$(node "$_HERE/../../../stack/scripts/harness_launch.mjs" plan --workdir "$(pwd -P)" --mcp-config "$MCP_JSON" \
+    --harness claude-code --harness-version "$_CC_VERSION")" \
+    || { echo "claude_job: cannot plan what the launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY, GAS_HARNESS_PROMPT, GAS_SKILLS)" >&2; exit 2; }
+  eval "$_launch"
+  MCP_JSON="$GAS_MCP_CONFIG"
+  _append=""
+  for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}"; do
+    [ -n "$_f" ] && _append="${_append:+$_append$'\n\n'}$(cat "$_f")"
+  done
+  [ -n "$_append" ] && _CC_APPEND=(--append-system-prompt "$_append")
+fi
+axis_isolation_flags || exit 2
+for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}" "${GAS_SYSTEM_PROMPT_FILE:-}"; do
+  [ -n "$_f" ] && rm -rf "$(dirname "$_f")"
+done
+
+# Planning through GAS (axis_planning_on): submit_plan, ask_user and the
+# permission tool wait for a person at GAS's approver, so a tool call may wait
+# as long as the approver does.
+if axis_planning_on; then
+  export MCP_TOOL_TIMEOUT="${MCP_TOOL_TIMEOUT:-660000}"
+fi
+
 _CC_GATE=(
   "${AXIS_ISOLATION[@]}"
+  ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"}
+  ${_CC_APPEND[@]+"${_CC_APPEND[@]}"}
   ${_CC_CONVERSATION[@]+"${_CC_CONVERSATION[@]}"}
   --settings "$_CC_SETTINGS"
   --mcp-config "$MCP_JSON"

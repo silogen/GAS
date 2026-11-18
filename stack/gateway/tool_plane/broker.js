@@ -37,12 +37,20 @@ import {
   detachTerminal as detachTerminalChecked,
   liveLease,
 } from "../../broker/checks.js";
-import { capMintToEnvelope, capMintToLease, envelopeWithin, grantsWithin } from "../../shared/catalog_admit.js";
+import {
+  capMintToEnvelope,
+  capMintToLease,
+  childGrantsFromCatalog,
+  envelopeWithin,
+  grantsWithin,
+  turnGrantFromCatalog,
+} from "../../shared/catalog_admit.js";
 import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
+import { STAMP_KIND, authorityId, leaseFits, parseStamp, rowDigest, stampText, toolsAdded } from "../../shared/authority_epoch.js";
 import {
   auditRequired,
   envFlag,
@@ -108,6 +116,7 @@ function blockedAdmit(env, extra = {}) {
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
+    authorityChanged: extra.authorityChanged === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
     leaseCompleting: extra.leaseCompleting === true,
@@ -456,6 +465,8 @@ export function commitRunAdmit(sink, args) {
     policyDigest = null,
     approver = null,
     evidence = [],
+    tools = [],
+    rulesDigest = null,
   } = args;
   const command_id = runCommandId(identity.session, seq, identity.runNonce);
   const lease_id = identity.lineage.lease_id;
@@ -469,6 +480,15 @@ export function commitRunAdmit(sink, args) {
     evidence,
   };
 
+  sweepAuthority(sink, env);
+  // A broker compares the admission rules the gateway judged the call by with
+  // the file its own env names; the gateway as its own writer is the same process.
+  const versions = notePolicyVersions(sink);
+  const rules =
+    sink.rulesAgreement && typeof rulesDigest === "string" && versions?.admission_rules
+      ? { gateway: rulesDigest, writer: versions.admission_rules, match: rulesDigest === versions.admission_rules }
+      : null;
+  const rulesMismatch = rules?.match === false && sink.rulesAgreement === "refuse";
   return sink.runInWriteTx(() => {
     if (!lease_id) {
       return {
@@ -518,6 +538,21 @@ export function commitRunAdmit(sink, args) {
       const completing = renew.code === LEASE_CODE.lease_completing;
       const mismatch = renew.code === LEASE_CODE.state_mismatch;
       const revoked = !stale && !missing && !expired && !completed && !completing && !mismatch;
+      // Revoked because it, or the lease above it, no longer fit: the
+      // gateway may admit the turn again under what is in force now.
+      const byAuthority = revoked ? authorityRevoked(sink.leases(), lease_id) : null;
+      if (byAuthority) {
+        return {
+          authorityStoreOk: true,
+          leaseRevoked: false,
+          authorityChanged: "revoked",
+          authorityRevoked: byAuthority,
+          staleEpoch: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, authorityChanged: true }),
+        };
+      }
       return {
         authorityStoreOk: true,
         leaseRevoked: revoked,
@@ -543,6 +578,25 @@ export function commitRunAdmit(sink, args) {
     }
     bindDerivedCampaign(identity, renew.lease, sink);
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
+
+    // A turn's lease covers the outside tools offered when it was granted. One
+    // offered since is not under it: the lease is revoked here, so nothing
+    // else (a receipt, a child) runs on it either.
+    const stamp = parseStamp(renew.lease.authority_epoch);
+    const added = toolsAdded(stamp, tools);
+    if (added.length) {
+      const revoked = revokeForAuthority(sink, renew.lease, stamp, "tools_added", { seq, added });
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        authorityChanged: "tools_added",
+        authorityRevoked: revoked ? lease_id : null,
+        staleEpoch: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, authorityChanged: true }),
+      };
+    }
 
     let crossLeaseState = false;
     if (shareRequest) {
@@ -574,12 +628,13 @@ export function commitRunAdmit(sink, args) {
       if (!declared.ok) crossLeaseState = true;
     }
 
-    const admission = planAdmission({
+    const planned = planAdmission({
       sinkOk: true,
       auditRequired: auditRequired(env),
       policyWouldDeny:
         policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      rulesMismatch,
       workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
@@ -589,6 +644,10 @@ export function commitRunAdmit(sink, args) {
       approver,
       evidence,
     });
+    const admission = {
+      ...planned,
+      policyAdmission: { ...planned.policyAdmission, authority: admittedUnder(sink, renew.lease, { versions, rules }) },
+    };
 
     if (!admission.run) {
       return {
@@ -756,6 +815,8 @@ export function detachTerminal(sink, { identity, lease_id, uid, sandbox_id, byte
  * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
  * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
  * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
+ * `plan_digest` stamps an execution lease minted for an approved plan
+ * (gateway/planning.js); catalog children inherit it from the parent.
  * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
  * stops counting and its work expires.
  *
@@ -767,28 +828,45 @@ export function commitTurnChild(sink, {
   envelope,
   approval = null,
   approver = null,
+  approval_id = null,
   parent_lease_id = null,
   egress = [],
   catalog = null,
   category = null,
+  plan_digest = null,
   subagent = false,
   ttl_sec = null,
+  tools = [],
+  succeeds = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
+    // The broker process mints from its own catalog, not this one, and
+    // against its own record of approval_id.
     return sink.brokerRemote.commitTurnChild({
       identity,
       envelope,
       approval,
       approver,
+      approval_id,
       parent_lease_id,
       egress,
-      catalog,
       category,
+      plan_digest,
       subagent,
       ttl_sec,
+      tools,
+      succeeds,
       env,
     });
+  }
+  sweepAuthority(sink, env);
+  // What is in force now. After an edit narrowed the catalog, the turn gets
+  // no more than the narrowed row, so it fits from its first call.
+  const now = sink?.authorityCatalog?.current?.() ?? null;
+  if (now) catalog = now.catalog;
+  if (now?.changed && category) {
+    ({ envelope, egress, approval } = turnGrantFromCatalog(catalog, { envelope, egress, category, approval, subagent }));
   }
   // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
   // any require_approval proposal) needs an explicit approver; else downgrade.
@@ -834,6 +912,16 @@ export function commitTurnChild(sink, {
   const axis = held || capped ? [] : within(rowCapabilities(catalog, category, effective), above?.axis, normalizeAxis);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
   const sel = selectPolicyForLease({ envelope: effective, axis }, env);
+  // What this lease is granted under; the writer revokes it once it no longer fits.
+  // A held turn is ReadOnly with nothing of its row until the approval is given.
+  const label = !held && category && catalogRow(catalog, category) ? category : null;
+  const stamp = stampText({
+    kind: subagent ? STAMP_KIND.subagent : STAMP_KIND.turn,
+    label,
+    row: rowDigest(catalog, label),
+    approved: Boolean(approver) && !held,
+    tools,
+  });
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -844,8 +932,12 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    // An execution lease is minted for the approved plan with this digest.
+    ...(typeof plan_digest === "string" && plan_digest ? { plan_digest } : {}),
+    authority_epoch: stamp,
     ...(depth ? { subagent_depth: depth } : {}),
     ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
+    ...(replacesForAuthority(sink, succeeds, parent, { tools, env }) ? { succeeds } : {}),
   });
   if (!mint?.ok) {
     return {
@@ -866,6 +958,260 @@ export function commitTurnChild(sink, {
     policyReason: sel.verified ? null : sel.reason,
     lease: mint.lease,
   };
+}
+
+function catalogRow(catalog, label) {
+  return (Array.isArray(catalog?.rows) ? catalog.rows : []).find((r) => r.label === label) ?? null;
+}
+
+const authorityRevokeId = (lease_id) => `revoke:authority:${lease_id}`;
+
+// Inside a write transaction: revoke a lease that no longer fits, and say
+// what changed: the row version it was granted under and the one in force
+// now, and the field (leaseFits `changed`) as the lease held it and as the
+// row grants it now.
+function revokeForAuthority(sink, lease, stamp, reason, { catalog = null, changed = null, ...extra } = {}) {
+  const revoke = sink.applyLeaseNested({ command_id: authorityRevokeId(lease.lease_id), op: LEASE_OP.revoke, lease_id: lease.lease_id });
+  const now = catalog ?? sink.authorityCatalog?.current?.() ?? null;
+  sink.insertEvent({
+    event: "axis.authority.changed",
+    time: Date.now() / 1000,
+    lease_id: lease.lease_id,
+    campaign_id: lease.campaign_id ?? null,
+    lease_epoch: lease.lease_epoch ?? null,
+    reason,
+    kind: stamp?.kind ?? null,
+    label: stamp?.label ?? null,
+    granted: stamp?.row ?? null,
+    current: stamp?.label ? rowDigest(now?.catalog ?? null, stamp.label) : null,
+    catalog: now?.digest ?? null,
+    changed,
+    ...extra,
+    revoked: revoke.ok === true,
+  });
+  return revoke.ok === true;
+}
+
+/**
+ * Revoke every lease in force that no longer fits the catalog in force
+ * (shared/authority_epoch.js leaseFits), once per change of the catalog file
+ * and once at the writer's start, so a lease minted before a restart is
+ * checked against what the writer loaded. Leases that still fit carry on.
+ * Returns the ids revoked.
+ */
+export function sweepAuthority(sink, env = process.env) {
+  if (sink?.brokerRemote) return [];
+  notePolicyVersions(sink);
+  const holder = sink?.authorityCatalog;
+  if (!holder || typeof sink.runInWriteTx !== "function" || !sink.ok?.()) return [];
+  const now = holder.current();
+  if (sink.authoritySwept === now.digest) return [];
+  const out = sink.runInWriteTx(() => {
+    const revoked = [];
+    for (const lease of sink.leases()?.stampedLive?.() ?? []) {
+      const stamp = parseStamp(lease.authority_epoch);
+      const fit = leaseFits(lease, stamp, now.catalog);
+      if (!fit.ok && revokeForAuthority(sink, lease, stamp, fit.reason, { catalog: now, changed: fit.changed })) revoked.push(lease.lease_id);
+    }
+    return { revoked };
+  });
+  if (!Array.isArray(out?.revoked)) return [];
+  sink.authoritySwept = now.digest;
+  return out.revoked;
+}
+
+/**
+ * The policy files' versions now, as this writer's tracker reads them
+ * (shared/policy_versions.js), after recording any change since the last
+ * one it recorded (axis.policy.changed). Null without a tracker.
+ */
+export function notePolicyVersions(sink) {
+  const tracker = sink?.brokerRemote ? null : sink?.policyVersions;
+  if (!tracker) return null;
+  const { versions, changed } = tracker.check();
+  if (!changed.length) return versions;
+  if (typeof sink.runInWriteTx !== "function" || !sink.ok?.()) return versions;
+  const written = sink.runInWriteTx(() => {
+    sink.insertEvent({ event: "axis.policy.changed", time: Date.now() / 1000, changed, versions });
+    return true;
+  });
+  if (written === true) tracker.accept(versions);
+  return versions;
+}
+
+// What a call's admission record says it ran under besides its policy: the
+// lease's row and the catalog in force, and the admission rules the gateway
+// judged it by against the writer's.
+function admittedUnder(sink, lease, { versions = null, rules = null } = {}) {
+  const stamp = parseStamp(lease?.authority_epoch);
+  return {
+    label: stamp?.label ?? null,
+    row: stamp?.row ?? null,
+    catalog: sink.authorityCatalog?.current?.().digest ?? null,
+    ...(versions?.admission_rules ? { admission_rules: versions.admission_rules } : {}),
+    ...(rules ? { rules } : {}),
+  };
+}
+
+// Whether a new lease under `parent` replaces `lease_id` because its authority
+// changed, and so continues its lease_epoch (lease_authority.js `succeeds`).
+// A caller's claim is only taken for a sibling the writer revoked, or would
+// revoke, for authority.
+function replacesForAuthority(sink, lease_id, parent, { tools = [], env = process.env } = {}) {
+  if (typeof lease_id !== "string" || !lease_id) return false;
+  const store = sink?.leases?.() ?? null;
+  const row = store?.get?.(lease_id) ?? null;
+  if (!row || row.parent_lease_id !== parent) return false;
+  return Boolean(store.applied?.(authorityRevokeId(lease_id))) || !authorityStatus(sink, { lease_id, tools, env }).ok;
+}
+
+// The lease, or the nearest one above it, that is no longer in force because
+// the writer revoked it for authority; null when none was.
+function authorityRevoked(store, lease_id) {
+  let row = store?.get?.(lease_id) ?? null;
+  for (let hops = 0; row && hops < 64; hops += 1) {
+    if (row.state !== LEASE_STATE.ACTIVE && row.state !== LEASE_STATE.COMPLETING) {
+      return store.applied?.(authorityRevokeId(row.lease_id)) ? row.lease_id : null;
+    }
+    row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
+  }
+  return null;
+}
+
+/**
+ * Is `lease_id` still within what it was granted under, as this ledger's
+ * writer sees it now? Not ok only for authority: the lease or one above it
+ * was revoked because it no longer fit (`revoked`), it does not fit now, or
+ * a turn's lease is offered `tools` its stamp lacks (`tools_added`). A lease
+ * revoked for any other reason, or unknown, is ok here.
+ * @returns {{ ok: boolean, reason: string|null, revoked_lease_id?: string, added?: string[] }}
+ */
+export function authorityStatus(sink, { lease_id, tools = [], env = process.env } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.authorityStatus({ lease_id, tools });
+  if (!lease_id) return { ok: true, reason: null };
+  sweepAuthority(sink, env);
+  const store = sink?.leases?.() ?? null;
+  const revoked = authorityRevoked(store, lease_id);
+  if (revoked) return { ok: false, reason: "revoked", revoked_lease_id: revoked };
+  const row = store?.get?.(lease_id) ?? null;
+  const stamp = parseStamp(row?.authority_epoch);
+  if (!row || !stamp) return { ok: true, reason: null };
+  const fit = leaseFits(row, stamp, sink.authorityCatalog?.current?.().catalog ?? null);
+  if (!fit.ok) return fit;
+  const added = toolsAdded(stamp, tools);
+  return added.length ? { ok: false, reason: "tools_added", added } : { ok: true, reason: null };
+}
+
+/** The id of what an approval for the row `label` is asked under now
+ *  (shared/authority_epoch.js authorityId). Null with no catalog in force. */
+export function currentAuthority(sink, { label = null, tools = [] } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, tools });
+  const now = sink?.authorityCatalog?.current?.() ?? null;
+  return { id: authorityId(now?.catalog ?? null, { label, tools }) };
+}
+
+/**
+ * The turn lease `from_lease_id` no longer holds what it was granted under
+ * (authorityStatus, with the `tools` offered now), and `to_lease_id` admits
+ * the turn again. The old lease is revoked for authority if it is not
+ * already. Each catalog child of it that is still in force, still fits, and
+ * is within the new lease is minted under the new one with the same grant
+ * and stamp, and the old child is revoked. A child that does not fit, or a
+ * subagent's lease (its run is bound to its id), ends with the old lease.
+ * One write.
+ * @returns {{ carried: {from: string, to: string, label: string|null}[], dropped: {lease_id: string, label: string|null, reason: string}[], reason?: string }}
+ */
+export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], env = process.env } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.carryChildren({ from_lease_id, to_lease_id, tools });
+  const none = (reason) => ({ carried: [], dropped: [], reason });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return none("store_unavailable");
+  const store = sink.leases();
+  const from = store?.get(from_lease_id) ?? null;
+  const to = store?.get(to_lease_id) ?? null;
+  if (!from || !to) return none("unknown_lease");
+  const status = authorityStatus(sink, { lease_id: from.lease_id, tools, env });
+  if (status.ok) return none("still_granted");
+  if (to.state !== LEASE_STATE.ACTIVE || to.campaign_id !== from.campaign_id || to.parent_lease_id !== from.parent_lease_id) {
+    return none("not_a_readmission");
+  }
+  const catalog = sink.authorityCatalog?.current?.().catalog ?? null;
+  const out = sink.runInWriteTx(() => {
+    const carried = [];
+    const dropped = [];
+    if (status.reason !== "revoked") {
+      revokeForAuthority(sink, from, parseStamp(from.authority_epoch), status.reason, {
+        changed: status.changed ?? null,
+        ...(status.added ? { added: status.added } : {}),
+      });
+    }
+    for (const child of store.children(from.lease_id)) {
+      const stamp = parseStamp(child.authority_epoch);
+      const drop = (reason) => dropped.push({ lease_id: child.lease_id, label: stamp?.label ?? null, reason });
+      if (child.state !== LEASE_STATE.ACTIVE) {
+        if (store.applied?.(authorityRevokeId(child.lease_id))) drop("revoked");
+        continue;
+      }
+      if (child.subagent_depth != null) {
+        drop("subagent");
+        continue;
+      }
+      if (stamp?.kind !== STAMP_KIND.child) {
+        drop("unstamped");
+        continue;
+      }
+      const fit = leaseFits(child, stamp, catalog);
+      if (!fit.ok) {
+        drop(fit.reason);
+        continue;
+      }
+      const egress = child.egress ?? [];
+      const axis = child.axis ?? [];
+      if (
+        !envelopeWithin(to.envelope, child.envelope) ||
+        grantsWithin(to.egress, egress, normalizeEgress).length !== egress.length ||
+        grantsWithin(to.axis, axis, normalizeAxis).length !== axis.length
+      ) {
+        drop("exceeds_parent");
+        continue;
+      }
+      const sel = selectPolicyForLease({ envelope: child.envelope, axis }, env);
+      const granted = sel.verified && sel.envelope === child.envelope;
+      const lease_id = randomUUID();
+      const mint = sink.applyLeaseNested({
+        command_id: `carry:${child.lease_id}:${to.lease_id}`,
+        op: LEASE_OP.mint,
+        lease_id,
+        succeeds: child.lease_id,
+        parent_lease_id: to.lease_id,
+        envelope: child.envelope,
+        egress,
+        policy_digest: granted ? sel.policyDigest : null,
+        axis: granted ? (sel.axis ?? []) : [],
+        authority_epoch: child.authority_epoch,
+      });
+      if (!mint?.ok) {
+        drop(mint?.code || "mint_failed");
+        continue;
+      }
+      sink.applyLeaseNested({ command_id: `retire:${child.lease_id}`, op: LEASE_OP.revoke, lease_id: child.lease_id });
+      sink.insertEvent({
+        event: "axis.authority.carried",
+        time: Date.now() / 1000,
+        lease_id,
+        lease_epoch: mint.lease?.lease_epoch ?? null,
+        from_lease_id: child.lease_id,
+        from_lease_epoch: child.lease_epoch ?? null,
+        parent_lease_id: to.lease_id,
+        from_parent_lease_id: from.lease_id,
+        label: stamp.label,
+        granted: stamp.row,
+        envelope: child.envelope,
+      });
+      carried.push({ from: child.lease_id, to: lease_id, label: stamp.label });
+    }
+    return { carried, dropped };
+  });
+  return Array.isArray(out?.carried) ? out : none("store_unavailable");
 }
 
 /**
@@ -953,7 +1299,13 @@ export function commitCatalogChildren(sink, {
       d?.mint ? { ...d, mint: false, lease_id: null, reason: "unknown_presented_lease" } : { ...d, lease_id: null },
     );
   }
-  const capped = capMintToLease(capMintToEnvelope(decisions, maxEnvelope), presented);
+  sweepAuthority(sink, env);
+  // After an edit narrowed the catalog, each child gets no more than its narrowed row.
+  const now = sink?.authorityCatalog?.current?.() ?? null;
+  const allowed = now?.changed
+    ? childGrantsFromCatalog(now.catalog, decisions, { approved: (d) => d.reason === "approved" })
+    : decisions;
+  const capped = capMintToLease(capMintToEnvelope(allowed, maxEnvelope), presented);
   const apply = typeof sink?.applyLeaseCommand === "function"
     ? (cmd) => sink.applyLeaseCommand(cmd)
     : null;
@@ -978,6 +1330,13 @@ export function commitCatalogChildren(sink, {
       egress: d.egress ?? [],
       policy_digest: granted ? sel.policyDigest : null,
       axis: granted ? (sel.axis ?? []) : [],
+      authority_epoch: stampText({
+        kind: STAMP_KIND.child,
+        label: d.label,
+        row: rowDigest(now?.catalog ?? null, d.label),
+        approved: d.reason === "approved",
+      }),
+      ...(replacesForAuthority(sink, d.succeeds, parent_lease_id, { env }) ? { succeeds: d.succeeds } : {}),
     });
     if (!mint?.ok) {
       return {

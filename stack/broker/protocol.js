@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 // Line-delimited JSON between the broker and its callers: the gateway, the
-// sandbox helper and the credential proxy, each on its own socket. The socket
-// a connection arrived on decides which operations it may ask for; nothing in
-// the request does. Request {id, op, ...}; reply {id, ok, ...}.
+// sandbox helper, the credential proxy and the approver, each on its own
+// socket. The socket a connection arrived on decides which operations it may
+// ask for; nothing in the request does. Request {id, op, ...}; reply {id, ok, ...}.
 
 import net from "node:net";
 
@@ -27,6 +27,9 @@ export const GATEWAY_OPS = new Set([
   "terminal.check",
   "terminal.detach",
   "commitTurnChild",
+  "authorityStatus",
+  "currentAuthority",
+  "carryChildren",
   "commitCatalogChildren",
   "retireLeaseCone",
   "retireTurnCone",
@@ -42,9 +45,15 @@ export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem"]
 
 export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "person.check"]);
 
+export const APPROVER_OPS = new Set(["health", "approval.record"]);
+
 /** Events only the broker writes. An `emit` of one from the gateway is refused. */
 export const BROKER_EVENTS = new Set([
   "axis.toolcall.intent",
+  "axis.approval.recorded",
+  "axis.approval.used",
+  "axis.authority.changed",
+  "axis.authority.carried",
   "axis.lineage.campaign_mismatch",
   "axis.receipt.redeemed",
   "axis.harness.intent",
@@ -52,6 +61,7 @@ export const BROKER_EVENTS = new Set([
   "axis.terminal.attach",
   "axis.terminal.detach",
   "axis.ticket.checked",
+  "broker.authority_manifest",
   "axis.policy_probe.admitted",
   "axis.ledger.audit_failed",
   "axis.ledger.integrity",

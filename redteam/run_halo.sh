@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: MIT
 
-# The whole red team on a deskside: hermetic probes, then live probes on real
-# AXIS and in a Firecracker session microVM.
+# The whole red team on a deskside, or in ci.yml's microvm job: hermetic
+# probes, then live probes on real AXIS and in a Firecracker session microVM.
 #
 #   AXIS_BIN=<axis> ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> \
 #     bash redteam/run_halo.sh

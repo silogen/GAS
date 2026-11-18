@@ -66,11 +66,14 @@ function spawnSubagent(env) {
   return run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", process.execPath, "-e", handed], env);
 }
 
+// The broker grants a turn its category's row: the row each envelope is minted from.
+const ROW_FOR = { [ENVELOPE.ReadOnly]: "Investigation", [ENVELOPE.ExecuteLocal]: "Testing" };
+
 /** A work-root and a turn under it at `envelope`, through the broker. */
 function workWithTurn(sink, envelope) {
   const identity = identityFor("s-parent");
   commitLineageStart(sink, { identity, env: {} });
-  const turn = commitTurnChild(sink, { identity, envelope, approval: "allow", egress: [], env: {} });
+  const turn = commitTurnChild(sink, { identity, envelope, approval: "allow", egress: [], env: {}, category: ROW_FOR[envelope] });
   assert.equal(turn.lease.envelope, envelope);
   return { root: identity.lineage.lease_id, turn: turn.lease.lease_id };
 }
@@ -137,8 +140,17 @@ test("a subagent handed its task's catalog row gets the row's AXIS capabilities 
   commitLineageStart(sink, { identity, env: {} });
   const testing = { identity, envelope: ENVELOPE.ExecuteLocal, approval: "allow", egress: [], env: {}, catalog: CATALOG, category: "Testing" };
   const withRocm = commitTurnChild(sink, testing).lease;
-  const without = commitTurnChild(sink, { ...testing, category: null }).lease;
-  assert.deepEqual([withRocm.axis, without.axis], [["rocm"], []]);
+  // ExecuteLocal without rocm: a subagent of the Testing turn that names no category.
+  const without = commitTurnChild(sink, {
+    identity: { lineage: { campaign_id: identity.lineage.campaign_id, lease_id: withRocm.lease_id } },
+    envelope: ENVELOPE.ExecuteLocal,
+    approval: "allow",
+    egress: [],
+    env: {},
+    parent_lease_id: withRocm.lease_id,
+    subagent: true,
+  }).lease;
+  assert.deepEqual([withRocm.axis, without.envelope, without.axis], [["rocm"], ENVELOPE.ExecuteLocal, []]);
 
   const spawnAs = (parent) =>
     spawnSubagent({
@@ -274,7 +286,7 @@ test("the session_start evidence of an aborted start goes to the broker's ledger
   assert.equal(existsSync(env.AUDIT_DB), false);
 
   const db = b.db();
-  const rows = db.prepare("SELECT event, session, data FROM events ORDER BY id").all();
+  const rows = db.prepare("SELECT event, session, data FROM events WHERE event != 'axis.policy.changed' ORDER BY id").all();
   db.close();
   assert.deepEqual(
     rows.map((r) => [r.event, r.session]),

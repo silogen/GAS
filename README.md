@@ -68,6 +68,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install with your coding agent
 
@@ -86,7 +87,12 @@ its README.md and stack/SETUP.md, and follow them.
 - Never ask me to paste an API key into the chat. If one is needed, have me
   type it in my own terminal with `read -rs`.
 - When the install is done, run stack/platforms/halo/smoke.sh in a shell that
-  has sourced stack/platforms/halo/env.sh, and explain the result.
+  has sourced stack/platforms/halo/env.sh, and explain the result. Where the
+  protected services run, install.sh installs nothing and prints the command
+  that starts a session, or what keeps them from starting one: show me that,
+  then run
+  stack/platforms/halo/probe_service_accounts.sh instead of smoke.sh and
+  explain its result.
 ```
 
 ### Install in your terminal
@@ -111,18 +117,30 @@ sampler service, then runs the unit tests. If the box lacks what an optional com
 | `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
 | `--core` | skip all four |
 | `--check` | show what is installed, the protected services included; install nothing |
+| `--toolchain` | install even on a desk where the protected services run (below) |
 
-Re-running is safe. On a desk where the protected services run, `install.sh`
+Re-running is safe. On a desk where the protected services run, the desk
+user needs nothing installed: the session door runs from `/opt/gas`, so
+`install.sh` installs nothing there and prints the command that starts a
+session (`stack/SETUP.md`, "Who the session is for"). If a service is not
+active, `/opt/gas` is incomplete or the door does not answer you, it says which and
+exits 1 instead. `env.sh` and
+`smoke.sh` need the toolchain it did not install; there
+`bash stack/platforms/halo/probe_service_accounts.sh` checks the services
+instead. With `--toolchain` it
 is the first half of an upgrade: it leaves the services alone and ends with
 the second half, `install_service_accounts.sh --upgrade`, which prints its plan
 and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
-desk"). Node goes to `~/.nvm`, everything else to
+desk"). A desk with no authority pair yet also needs `--authority-manifest`
+and `--authority-anchors`. A catalog or policy this checkout changed must be
+re-signed at a higher version first; the upgrade stops before it replaces
+`/opt/gas` and names the file. Node goes to `~/.nvm`, everything else to
 `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
 shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` at `main` commit `c5023ce`; set `AXIS_REF=main`
+AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
 to follow `main` instead. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after
@@ -181,13 +199,15 @@ session microVM (the default), after `npm ci` in `stack/` and
 ```bash
 source stack/platforms/halo/env.sh
 bash stack/platforms/halo/run_vm_gateway.sh                    # Claude Code on a terminal in the VM
-bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run
+bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run: prints its answer and returns
 ```
 
 It starts a sandbox helper of its own, sets the harness command, sends
 Claude's model calls to the model Lemonade has loaded (`LEMON_MODEL` names
 another), runs the gateway with `GAS_LAYOUT=user`, and prints the command that
-attaches to the terminal. Ctrl-C stops it all. DefenseClaw judges each `run`
+attaches to the terminal. Ctrl-C stops it all. With `--prompt` it prints
+claude's answer once it ends, and stops it all itself; it returns 0 even when
+claude failed, so a script reads the answer, not the status. DefenseClaw judges each `run`
 by default, so it first checks that the DefenseClaw at `DEFENSECLAW_URL`
 takes `DEFENSECLAW_TOKEN_FILE` (`start_defenseclaw.sh` below), and stops if
 not; `GAS_POLICY_ENGINES=amd` judges with the AMD rules only. Underneath it runs
@@ -219,6 +239,50 @@ boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_CUSTOM_HEADERS`, `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/scripts/halo_claude_session_microvm_e2e.sh`
 runs Claude Code with every tool call in one Firecracker VM per session
 ([`stack/isolation_sandbox/`](./stack/isolation_sandbox/README.md)).
+
+**Push a change to GitHub.** The agent never holds a GitHub credential, and a
+push goes out in two steps, from two different leases:
+
+1. **Export, in a turn that can write.** After the agent has written the files
+   (a Remediation turn, say), it runs `export <path> ...` through `run`. That is
+   GAS's own command, not the shell's: the gateway syncs the turn's folder back
+   from the session VM, scans the named files for credentials, and freezes a
+   copy for a later push. Export after the writes, not as the turn's first
+   call: until the turn has run something in the VM there is no folder to sync,
+   and the export is refused.
+2. **`git push`, from the Publish lease.** The push sends what was exported,
+   only to the repository and ref the catalog's Publish row names (the argv's
+   destination is checked against it, never followed), through the credential
+   proxy's GitHub App token. It can come in the same turn as the export, when
+   the turn's approval named Publish as well as Remediation, or in a later turn
+   of the same session.
+
+Publish is held for an approver in the shipped catalog. Under
+`GAS_PROFILE=production` that is the approver service (`gas-approve`): the push
+carries the name of whoever approved its lease there. In dev, `GATEWAY_APPROVER`
+names one instead. A refused push says why: nothing was exported, no approver,
+no destination, a lease that cannot push, no credential proxy.
+
+Setting it up: a GitHub App with Contents read and write on the one
+repository, and the repository's numeric id (GitHub's `GET /repos/{owner}/{repo}`
+answers it as `id`). The shipped catalogs pin no `repository_id`, so the App's
+three flags alone are refused; the three `--publish-*` flags pin the catalog's
+Publish row to the repository, its id and the branch. The install command of
+[`stack/SETUP.md`](./stack/SETUP.md#2-optional-pieces) (Protected services),
+from the repository's root, with all six:
+
+```bash
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
+  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
+  --env AXIS_SELECTOR_MODEL=<the selector model> \
+  --github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
+  --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>
+```
+
+Or give `--catalog <file>` whose Publish row already names the repository with
+its `repository_id`. Details in [`stack/SETUP.md`](./stack/SETUP.md) (GitHub
+App publish).
 
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.
@@ -255,12 +319,13 @@ ANTHROPIC_BASE_URL=https://your-gateway ANTHROPIC_AUTH_TOKEN=<token> bash run_sw
 >
 > This applies to every test below.
 
-Green means: Claude Code emitted `mcp__axis__run`, the edit was persisted to
-the repo under the sandbox, the `axis.toolcall` events are in the SQLite audit
-DB, and the graded FAIL_TO_PASS test passes (`SOLVED=yes`). See
+Green means: Claude Code emitted `mcp__axis__run` under its turn's lease, which
+started with the task's files, the edit came back to the checkout, the
+`axis.toolcall` events are in the SQLite audit DB, and the graded FAIL_TO_PASS
+test passes (`SOLVED=yes`). See
 [`claude_code/README.md`](./tests/agent_harness_integrations/claude_code/README.md).
-Claude Code sends its inference straight to the key's endpoint here, so this
-test governs the tool plane only; `smoke.sh` covers the inference plane.
+Claude Code's model calls go through the standalone inference proxy, which
+classifies the turn and forwards them to the key's endpoint.
 
 ## Quick start B — a gaia agent through the same connector
 

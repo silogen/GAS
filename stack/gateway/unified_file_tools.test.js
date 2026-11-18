@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, linkSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -293,6 +293,36 @@ test("DefenseClaw judges the call as Claude Code's own Read, Write or Edit, in t
       assert.equal(edit.event.admission.engine.verdict, "admit");
       assert.equal(execs.length, 1);
     });
+  });
+});
+
+test("a read of a hard-linked file runs only once DefenseClaw has judged every name it has", { skip: !CAN_RUN && `needs bash and ${PYTHON}` }, async () => {
+  await withDefenseClaw(async (dc, dcEnv) => {
+    await withGateway(dcEnv, async ({ gw, env, execs, rows }) => {
+      assert.equal((await gw.runFileTool("write", { file_path: "keys/id_rsa", content: "PRIVATE\n" })).ran, false, "named, the key is refused");
+      assert.equal((await gw.runFileTool("write", { file_path: "a.txt", content: "shared\n" })).ran, true);
+      const ws = join(env.AXIS_STATE_ROOT, gw.identity.lineage.lease_id);
+      await writeFile(join(ws, "key.pem"), "PRIVATE\n");
+      linkSync(join(ws, "key.pem"), join(ws, "id_rsa"));
+      linkSync(join(ws, "a.txt"), join(ws, "b.txt"));
+      execs.length = 0;
+      dc.requests.length = 0;
+
+      const key = await gw.runFileTool("read", { file_path: "key.pem" });
+      assert.equal(key.ran, false, "its other name is judged and refused, so it is never read");
+      assert.deepEqual(key.event.admission.engine.rule_ids, ["PATH-SSH-KEY"]);
+      assert.equal(execs.length, 1, "the program only looked for the names");
+      const asked = dc.requests.filter((r) => r.body?.tool_name).map((r) => `${r.body.tool_name} ${r.body.tool_input.file_path}`);
+      assert.deepEqual(asked.sort(), ["Read id_rsa", "Read key.pem", "Read key.pem"], "the call, then the call again with its other name");
+      assert.equal(key.mcpText.includes("PRIVATE"), false);
+
+      const shared = await gw.runFileTool("read", { file_path: "a.txt" });
+      assert.equal(shared.ran, true);
+      assert.match(shared.mcpText, /^ {5}1\tshared\n/);
+      assert.equal(execs.length, 3);
+      const reads = rows("axis.toolcall").filter((e) => e.attributes["tool.name"] === "read").slice(-2);
+      assert.deepEqual(reads.map((e) => e.command.argv_redacted), [["read", "a.txt"], ["read", "a.txt", "also_named=b.txt"]]);
+    }, { exec: localExec });
   });
 });
 
