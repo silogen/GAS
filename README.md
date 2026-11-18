@@ -274,7 +274,6 @@ from the repository's root, with all six:
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
-  --harness-argv "$HARNESS_ARGV" \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   --github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
   --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>
