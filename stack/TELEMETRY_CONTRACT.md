@@ -1074,8 +1074,8 @@ lineage fields of the lease acting when the row was written. Never the text.
 
 ### 3.19 `axis.approval.*` for plans and questions
 
-A plan or a question goes to GAS's approver as a held turn does, and is
-recorded the same way: `axis.approval.pending` when it is sent,
+A plan, a question, or the registry hop's amber (§3.10) goes to GAS's approver
+as a held turn does, and is recorded the same way: `axis.approval.pending` when it is sent,
 `axis.approval.decided` when the approver answers or it expires. `approval`
 carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 
@@ -1083,6 +1083,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 |--------|---------|---------|
 | `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
+| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
 inherited by the turn's catalog children), and every call under it cites it
@@ -1090,6 +1091,37 @@ inherited by the turn's catalog children), and every call under it cites it
 approval rows, only its `axis.plan` row, and so does a plan for a turn
 DefenseClaw vetoed, which cannot be approved. Never the plan, the question or
 the answer; the approver's own log keeps the same digests.
+
+### 3.10 `axis.registry_call` (unified gateway, `GAS_REGISTRY_HOP=on`)
+
+One `install_packages` call (`gateway/registry_tool.js`,
+`shared/registry/hop.js`) writes a row with `stage` `receipt` before anything
+is fetched, and one with `stage` `done` whatever came of it. `registry`
+carries `stage`, `lease_id` (the turn's lease whose registry claim it
+fetched under), `turn_lease_id` (the turn's own lease, where it delivered and
+installed), and:
+
+- `receipt`: `receipt` (its id), `kind` (`names` \| `lockfile`), `resolved`,
+  `installer`, `environment`.
+- `done`: `registry` (the catalog row's slot), `scope` (`full` \| `lockfile`,
+  the claim as a tainted session narrows it), `tainted`, `kind`,
+  `environment`, `requested` (the names and versions asked for, or the
+  lockfile's pins), `approvals` (per `stage`: how many items, `decision`,
+  `approver`), `consult` (`verdict` `admit` \| `hold` \| `refuse`, `engine`,
+  `reason`, `rule_ids`), `resolved` (each `name`, `version`, `file`,
+  `sha256`, `class` `green` \| `amber`, `why`, `required_by`), `receipt`,
+  `delivered` (each `name`, `version`, `filename`, `sha256`), `installed`
+  (each `name`, `version`, `sha256`, as pip's report in the sandbox gives
+  them), `installer` (pip's `name`, `version`, `file`, `sha256`), `decision`
+  (`installed` \| `refused` \| `install_failed` \| `installed_unexpected` \|
+  `installed_incomplete`, when pip's report leaves out a delivered package \|
+  `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
+  `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
+  `no_pin`, `no_registry_lease`, `read_only_turn`) and `message`.
+
+The install itself is an ordinary `run` under the turn's lease, with its own
+`axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
+Names, versions and sha256s; never a file.
 
 ---
 
@@ -1368,7 +1400,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
 | `request.namespaces_expanded` | string[] \| absent | A Responses API call under `GAS_RESPONSES_NAMESPACES=expand`: the namespaces sent upstream as plain functions (`mcp__axis`), whose calls went back to the harness in their namespace |
 | `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, `result.status` 403, and every later model call in the session is refused too; or, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, `result.status` 403, and every later model call in the session is refused too; or, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
@@ -1378,6 +1410,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.tokens_measured` | boolean | true when the upstream reported `prompt_tokens` and/or `completion_tokens`; false if both are null. This is **not** node coverage. |
 | `result.total_tokens` | integer \| null | `prompt_tokens + completion_tokens` treating a missing side as 0; **null** when neither was reported. |
 | `result.tool_use_ids` | string[] | The tool calls the response asked for (Anthropic `tool_use` blocks, OpenAI `tool_calls`, streamed or not; on the local translation path, the ids the harness got). Each is the `harness.tool_use_id` of its `axis.toolcall` (§8). Empty when the response asked for none; at most 64. |
+| `result.provider_refusal` | string \| absent | `usage_policy` when the frontier, or the Responses upstream, answered 400 with a usage policy in its error message (`error.message`, or a top-level `message`). The harness gets one line, "The model provider refused this request under its usage policy.", and the tools the gateway had taken out (under `strip` or `strip-all`) when any were. The provider's own text is not forwarded and is not on this row; the gateway log keeps the message, clipped. The call stays `decision=unknown` at status 400 |
 | `harness.client` / `harness.client_version` | string \| null | MCP client name/version once the unified daemon has seen `initialize`. Join key. |
 | `harness.agent_id` / `harness.conversation_id` | string \| null | The harness install and conversation, as on `axis.toolcall` (§4) |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
@@ -1477,7 +1510,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, planning tools `mcp__axis__submit_plan`, `…ask_user`, `…permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, `mcp__axis__install_packages`, `mcp__axis__submit_plan`, `mcp__axis__ask_user`, `mcp__axis__permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |

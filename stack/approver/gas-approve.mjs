@@ -53,6 +53,15 @@ function printProposal(p, { whole = false } = {}) {
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
     return true;
   }
+  if (p.kind === "packages") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${p.registry} (${p.stage}) waiting ${age(p.requested_at)}`);
+    const shown = whole ? p.packages : p.packages.slice(0, 20);
+    for (const k of shown) {
+      console.log(`    ${String(k.class || "").padEnd(5)}  ${k.name}${k.why ? `  ${k.why}` : ""}${k.required_by ? `  (for ${k.required_by})` : ""}`);
+    }
+    if (shown.length < p.packages.length) console.log(`    (${p.packages.length - shown.length} more: gas-approve show ${p.approval_id})`);
+    return true;
+  }
   if (p.kind === "question") {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} question${p.header ? ` [${p.header}]` : ""} waiting ${age(p.requested_at)}`);
     console.log(indent(p.question, whole ? Infinity : 12));

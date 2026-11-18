@@ -13,9 +13,11 @@ import {
   consultTimedOut,
   contentConsult,
   describeTaint,
+  egressForTaint,
   exceedsTaintCap,
   governBetas,
   ingressConfig,
+  narrowForTaint,
   isActionRule,
   ingressDigest,
   ingressPosture,
@@ -117,10 +119,20 @@ test("sourceClass: the workspace tools are workspace; any other tool, or none, i
   const ws = ingressConfig({}).workspaceTools;
   assert.equal(sourceClass("mcp__axis__run", ws), SOURCE_CLASS.workspace);
   assert.equal(sourceClass("mcp__axis__session_info", ws), SOURCE_CLASS.workspace, "the gateway's own session record");
+  assert.equal(sourceClass("mcp__axis__install_packages", ws), SOURCE_CLASS.workspace, "the registry hop's account of what it installed");
   assert.equal(sourceClass("TodoWrite", ws), SOURCE_CLASS.workspace, "the harness's bookkeeping");
   assert.equal(sourceClass("mcp__qa__ask", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass("WebFetch", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass(null, ws), SOURCE_CLASS.outside);
+});
+
+test("an install_packages answer is the gateway's own: it does not taint by its source, and the consult still screens it", () => {
+  const { workspaceTools } = ingressConfig({ GAS_INGRESS: "on" });
+  const source_class = sourceClass("mcp__axis__install_packages", workspaceTools);
+  assert.equal(source_class, SOURCE_CLASS.workspace);
+  assert.deepEqual(taintReasons({ source_class }), []);
+  assert.deepEqual(taintReasons({ source_class, consultClass: "malicious" }), ["consult_veto"]);
+  assert.deepEqual(taintReasons({ source_class, truncated: true }), ["unscanned"]);
 });
 
 test("contentConsult: command and path rules do not count on content; a verdict resting only on them is clean", () => {
@@ -288,6 +300,25 @@ test("exceedsTaintCap: ExecuteLocal and narrower without egress are within; Writ
   assert.equal(exceedsTaintCap({ envelope: "Admin" }), true);
 });
 
+test("a tainted session keeps one egress: a registry claim narrowed to the work's pinned lockfile", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [registry] }), true, "a whole registry claim is over the cap");
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile"] }] }), false);
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile", "names"] }] }), true);
+  assert.equal(exceedsTaintCap({ envelope: "WriteCapable", egress: [{ ...registry, scopes: ["lockfile"] }] }), true);
+  assert.deepEqual(egressForTaint([registry, { audience: "github", repo: "o/r" }]), [{ ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(egressForTaint(null), []);
+});
+
+test("a tainted session keeps its web items beside the narrowed registry claim, and nothing else", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  const web = { audience: "web", scopes: [], sites: ["https://docs.example/"], pages: "allow" };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [web, { ...registry, scopes: ["lockfile"] }] }), false);
+  assert.deepEqual(egressForTaint([web, registry, { audience: "github", repo: "o/r" }]), [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, registry] })?.egress, [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, { audience: "github", repo: "o/r" }] }), null);
+});
+
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {
   assert.equal(ingressConfig({}).enabled, false);
   assert.equal(ingressConfig({}, { production: true }).enabled, true);
@@ -300,6 +331,7 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__run",
       "mcp__axis__delegate",
       "mcp__axis__session_info",
+      "mcp__axis__install_packages",
       "mcp__axis__submit_plan",
       "mcp__axis__ask_user",
       "mcp__axis__permission",

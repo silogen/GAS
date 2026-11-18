@@ -232,7 +232,7 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
-  --harness host \
+  --harness-argv "$HARNESS_ARGV" \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
@@ -350,19 +350,31 @@ lines name the one it took. Run `install_microvm.sh` first if the new commit
 needs new microVM artifacts.
 
 `--harness` says where the harness runs. Its default, `vm`, has the session
-microVM start the harness, and the installed services cannot run that yet:
-the sandbox helper, as `gas-sandbox`, cannot reach the gateway's channel
-socket, and in that mode the gateway binds no TCP port. So the installer
-refuses it, and `--harness host` is the mode to install: Claude Code runs on
-the desk as `--desk-user`, its tool calls in the session microVM
-(`HARNESS_IN_VM=0`). A re-run keeps `host`. Whatever `--profile`, the
-installer asks the gateway's own start-up check about the harness settings
-first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
+microVM start the harness as uid 10000 once the desk user starts the session:
+the command `--harness-argv` names, a JSON array of strings. For Claude Code,
+from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
+
+```bash
+. scripts/tool_gating.env.sh
+axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
+```
+
+The argv cannot hold a single quote or a newline (gateway.env keeps it
+single-quoted). The gateway then binds no TCP port: it serves
+`/run/gas-channel/http.sock`, open to group `gas-channel-socket` (`gas` and
+`gas-sandbox`), and the sandbox helper splices the guest's HTTP to it. The
+installer copies `axis-channel`, `libaxis_channel.so` and the harness tree
+into `/opt/gas` and gives the helper the tree as its read-only harness drive.
+`--harness host` runs Claude Code on the desk as `--desk-user` instead, its
+tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`,
+or the last `--harness-argv`. Whatever `--profile`, the installer asks the
+gateway's own start-up check about the harness settings first, and `--env`
+cannot set `HARNESS_IN_VM`, `HARNESS_ARGV` or the channel's settings.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
 its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
-`gas-broker-proxy`, `gas-broker-approver`, `gas-ticket-socket`): Node cannot see a unix-socket
+`gas-broker-proxy`, `gas-broker-approver`, `gas-ticket-socket`, `gas-channel-socket`): Node cannot see a unix-socket
 caller's uid, so the group is the whole check, and the broker refuses to start
 on a socket group with more in it. The sandbox helper and its Firecracker VMMs
 run as `gas-sandbox`, which cannot open the ledger or the gateway's state
@@ -505,7 +517,10 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
-every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
+every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
+files the host lacks, because that sync-back failed (`head_not_synced`) or the
+sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
+reports it, instead of showing the host's older files as the agent's latest. Resumed work keeps its
 own files: `--project` with `--resume` only brings edits out, into the
 checkout that started the work. `axis.project_in` and `axis.project_out` record
 each transfer (counts and a digest, never content); after each pull that
