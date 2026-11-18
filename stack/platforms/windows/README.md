@@ -18,7 +18,7 @@ Claude Code ─▶ GAS gateway (Node) ─▶ sandbox helper ─▶ OpenVMM (WHP)
 | Windows Hypervisor Platform | `gas.cmd check` asks WHP itself | an administrator runs `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform` once and reboots; virtualization must be on in the firmware |
 | Node 22.15 or later | | `winget install OpenJS.NodeJS.LTS` |
 | Git for Windows | Claude Code needs its bash | `winget install Git.Git` |
-| Claude Code | | `winget install Anthropic.ClaudeCode` |
+| Claude Code | | `install` puts the version Linux runs (`CLAUDE_CODE_VERSION` in [`platforms/halo/versions.env`](../halo/versions.env)) in `%USERPROFILE%\.gas\claude-code`, from npm; a Claude Code on `PATH` is not used |
 | A model | Lemonade on `127.0.0.1:13305` with a model, or an Anthropic-compatible endpoint | [Lemonade](https://lemonade-server.ai) |
 
 No step after enabling WHP needs administrator rights.
@@ -30,7 +30,7 @@ From a terminal (PowerShell or cmd), in the repo:
 ```powershell
 git -c http.sslBackend=schannel clone https://github.com/silogen/GAS.git; cd GAS
 stack\platforms\windows\gas.cmd check      # what is there, what is missing
-stack\platforms\windows\gas.cmd install    # npm deps, host tools, guest image, DefenseClaw
+stack\platforms\windows\gas.cmd install    # npm deps, Claude Code, host tools, guest image, DefenseClaw
 stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh session, then checks the ledger
 ```
 
@@ -103,7 +103,7 @@ Logs are in `%USERPROFILE%\.gas\logs`, the ledger in
 ## Limitations
 
 Tested on one machine: a Ryzen 7 PRO 7840U laptop, Windows 11 24H2 build
-26100.9168, Node 22.23, Claude Code 2.1.220, Lemonade with Qwen3-8B on the
+26100.9168, Node 22.23, Claude Code 2.1.121, Lemonade with Qwen3-8B on the
 Radeon 780M. Not yet tried on another machine, another Windows build or a
 managed device; enterprise policy may forbid virtualization.
 
