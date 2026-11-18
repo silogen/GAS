@@ -357,7 +357,7 @@ bash scripts/e2e-local.sh
 Firecracker (Halo, user in the `kvm` group):
 
 ```bash
-bash guest/fetch-firecracker.sh                  # firecracker (+ a CI kernel without Landlock)
+bash guest/fetch-firecracker.sh                  # firecracker, checked against its pinned sha256 (+ a CI kernel without Landlock)
 bash guest/build-kernel.sh                       # 6.18 guest kernel with Landlock, in a container
 AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha256
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency
