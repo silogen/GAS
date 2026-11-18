@@ -76,7 +76,11 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 			}
 			res["calls"] = calls
 			te := time.Now()
-			body, err := g.Export(lease, 64<<20)
+			got, err := g.Export(lease, 64<<20)
+			var body []byte
+			if err == nil {
+				body, err = got.Checked()
+			}
 			if err != nil {
 				errs = append(errs, "export: "+err.Error())
 				return

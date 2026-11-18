@@ -1,18 +1,18 @@
 {
-  "tag": "windows-v0.4.1",
-  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.4.1",
+  "tag": "windows-v0.4.2",
+  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.4.2",
   "archives": [
     {
-      "name": "gas-windows-host-windows-v0.4.1.tar.gz",
-      "sha256": "7f9e9b986acbda8affe42eb26ab3b21575c72523206bcec19b2e7c0d2adccf63",
+      "name": "gas-windows-host-windows-v0.4.2.tar.gz",
+      "sha256": "6a23151b9ac5b754513d70219284a457a181631c80fd397377ff96876e016ef7",
       "files": {
         "console-interrupt.exe": "3ad83f2b1b5949e88b9450cc6366ac09ef5090667fbb4b411fa5e13773b0d14f",
         "openvmm.exe": "14b85536ec85f9688806cfc1a4a09d90e4f29ebbae7dec8b7fd554ebc196d870",
-        "ovmm-helper.exe": "0ce3cee6780f826a70d585d5a1596e21631f27feacb0e60d532a6b8a6c0de6f7"
+        "ovmm-helper.exe": "696b7cc73eddf21a8ae21c46d5d0d1b9dc34910cc6f152f301dd5e242b093994"
       }
     },
     {
-      "name": "gas-guest-windows-v0.4.1.tar.gz",
+      "name": "gas-guest-windows-v0.4.2.tar.gz",
       "sha256": "6efef33596e029d9e6423e3579e5a8c464bb8171c1e180e2964c52ae43917f19",
       "files": {
         "rootfs.ext4": "614387e2090c7824acf6f0d3cf205065c5d6c133a991c0c78173c9068fd30711",

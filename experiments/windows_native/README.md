@@ -26,13 +26,20 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
 - `hostfs/`: the host-side file rules on NTFS: import packing, and sync-back
   with the export filter (refused paths compared without case, NTFS names
   refused, junctions never followed), either by whole-tree swap or in place.
-  The pinned release's filter does not yet refuse the editor configs
-  `sandbox-helper` does (`.vscode/` beyond `tasks.json` and `launch.json`,
-  `.idea/`, `*.code-workspace`, `*.run.xml`); it follows with the next
-  release.
+  It refuses what `sandbox-helper`'s `export.rs` does: the tool and editor
+  config directories (`.claude/`, `.cursor/`, `.codex/`, `.gemini/`,
+  `.devcontainer/`, `.vscode/`, `.idea/`), `.envrc`, `.mcp.json`,
+  `.mise.toml`, `*.code-workspace`, `*.run.xml`, virtual environments and
+  `.git/` beyond its data.
 - `cmd/ovmm-helper`: speaks `sandbox-helper`'s control protocol on a named
   pipe that only the desk user can open, and checks the caller's SID. The
-  gateway's `isolation_sandbox` client talks to it unchanged.
+  gateway's `isolation_sandbox` client talks to it for `create`, `exec`,
+  `import`, `sync_back`, `export`, `destroy` and `list`, with
+  `sandbox-helper`'s answers: a command the runner refuses is `rejected`, and
+  an export that arrives other than as the runner sent it (sha256) is
+  exported again, up to three times, each retry in the result. It has no
+  `start_harness` or `attach_terminal`, so Claude Code runs on the host
+  (#73), and no `import_archive` or `fetch_archive`.
 - `cmd/ovmm-replay`: the measurement driver used for the tables below; it
   calls `guest/` directly and never writes an export to disk.
 - `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how
@@ -284,8 +291,8 @@ Still open:
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
-   tools and guest image and pins them in `artifacts.json`. `windows-v0.2.0`
-   is a GitHub prerelease: CI builds the host tools, the guest image is
+   tools and guest image and pins them in `artifacts.json`. Each `windows-v*`
+   release is a GitHub prerelease: CI builds the host tools, the guest image is
    attached by hand. `.github/scripts/windows-release-pin.sh` fails a PR
    that changes what they are built from without a new pin.
    `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
@@ -319,7 +326,7 @@ inside the sandbox need host AXIS, which waits on MXC.
 | Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
-| Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
+| Claude Code | works, on the host | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode; in the session VM needs `start_harness` (#73) |
 | Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
