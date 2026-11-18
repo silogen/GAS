@@ -24,13 +24,15 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  *   mints against its own record of it, not against `approver`.
  *   catalog, the gateway's pinned catalog: the broker reads the turn's row from
  *   it (by category) for the AXIS capabilities it grants.
+ *   succeeds, the turn's lease this one replaces because its authority
+ *   changed: the new lease continues its lease_epoch.
  * @returns {{
  *   acted: boolean, minted?: boolean, held?: boolean,
  *   envelope?: string, category?: string|null, lease?: object,
  *   policyDigest?: string|null, reason?: string
  * }}
  */
-export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null }) {
+export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null, tools = [], succeeds = null }) {
   // A session its start did not bind has no root; a claimed campaign id is not one.
   if (!identity?.lineageBound) return { acted: false, reason: "unbound" };
   const resolve =
@@ -57,6 +59,8 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     catalog,
     category: cls.category ?? null,
     plan_digest: cls.plan_digest ?? null,
+    tools,
+    succeeds,
     env,
   });
 

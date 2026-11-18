@@ -280,6 +280,15 @@ test("a model id that would add a line to gateway.env is not written there", { s
   assert.equal(generated({ localModel: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M" }).gateway.LEMON_MODEL, "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
 });
 
+test("the broker reads the catalog the gateway pins, since it stamps each turn's lease with its digest", { skip }, () => {
+  const pinned = generated({ catalog: "/etc/gas/catalog.json" });
+  assert.equal(pinned.broker.AXIS_CATALOG, "/etc/gas/catalog.json");
+  assert.equal(pinned.gateway.AXIS_CATALOG, "/etc/gas/catalog.json");
+  const none = generated();
+  assert.equal(none.broker.AXIS_CATALOG, undefined);
+  assert.equal(generated({ extra: ["ADMISSION_RULES=/etc/gas/rules.yaml"] }).broker.ADMISSION_RULES, "/etc/gas/rules.yaml");
+});
+
 test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
   for (const extra of [["GAS_PROFILE=dev"], ["GAS_PROFILE="], ["GAS_PROFILE=production"]]) {
     const { broker, gateway } = generated({ extra });
