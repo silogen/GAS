@@ -38,6 +38,8 @@
 # root-owned set run only when sudo -n works (run sudo -v first), and the VM
 # arms only with ARTIFACTS and /dev/kvm; otherwise they are skipped and say so.
 set -uo pipefail
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/.." && pwd)"

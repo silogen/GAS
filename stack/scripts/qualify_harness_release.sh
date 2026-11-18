@@ -23,6 +23,8 @@
 # change: copy the record to stack/harness/qualifications/, add the entry this
 # prints to stack/harness/releases.json, and re-pin stack/harness/releases.digest.
 set -uo pipefail
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 RELEASE="${1:?usage: qualify_harness_release.sh RELEASE [OUTDIR]}"
 QUALIFY_ENV="${QUALIFY_ENV:-}"

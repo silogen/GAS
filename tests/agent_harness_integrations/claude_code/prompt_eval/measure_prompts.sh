@@ -31,6 +31,8 @@
 #      INSTANCE (../task/instance.json; the environment built here is
 #      pallets__flask-5014's: pytest 7.4.4, werkzeug 2.3.8, flask from src/)
 set -uo pipefail
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CC="$(cd "$HERE/.." && pwd)"
