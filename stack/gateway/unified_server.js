@@ -477,10 +477,19 @@ export function createUnifiedGateway({
 
   // Boots the session sandbox once the session has its work-root, which starts
   // the guest harness under HARNESS_IN_VM: nothing else would, as the harness
-  // is what makes the calls that would otherwise boot it.
+  // is what makes the calls that would otherwise boot it. A boot that failed
+  // after the work was bound is tried again by the next door start, which
+  // would otherwise find the work bound and boot nothing.
+  let warmFailed = false;
   async function warmSessionSandbox() {
     if (sandboxing.executor && (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))) {
-      await sandboxing.executor.warm();
+      try {
+        await sandboxing.executor.warm();
+        warmFailed = false;
+      } catch (e) {
+        warmFailed = true;
+        throw e;
+      }
     }
   }
 
@@ -1559,6 +1568,7 @@ export function createUnifiedGateway({
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
         if (!first && !identity.lineageBound && startLineage({ newWork, resume })?.ok) await warmSessionSandbox();
+        else if (warmFailed && identity.lineageBound) await warmSessionSandbox();
         await startPersonServers();
         return lineageStart;
       },

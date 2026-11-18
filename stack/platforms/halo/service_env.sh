@@ -8,8 +8,9 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, LOCAL_MODEL, AUTHORITY_MANIFEST,
-# AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT, LOCAL_MODEL,
+# AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of
+# and gid_of.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -68,6 +69,48 @@ harness_argv_refusal(){
     *"'"*) echo "--harness-argv: no single quotes (write one inside a JSON string as \\u0027)" ;;
     *$'\n'*|*$'\r'*) echo "--harness-argv: one line, no newlines" ;;
   esac
+}
+
+# What a --harness vm install starts when neither --harness-argv nor the last
+# install names a harness: Claude Code from the harness drive with one prompt
+# and GAS's tool lists (scripts/tool_gating.env.sh, under the --env settings
+# that change them). The one place the default is chosen. gateway.env marks it,
+# so a re-run writes the default of then rather than keeping this one.
+DEFAULT_HARNESS_PROMPT="List the tools you have in this session, then stop."
+HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
+default_harness_argv(){ # STACK
+  (
+    unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS
+    GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
+    GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
+    # shellcheck source=../../scripts/tool_gating.env.sh
+    . "$1/scripts/tool_gating.env.sh" \
+      && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
+      && printf '%s' "$HARNESS_ARGV"
+  )
+}
+
+# Sets HARNESS_ARGV and HARNESS_ARGV_DEFAULT (1 for the default) for --harness
+# vm: --harness-argv if given, else the one the last install's gateway.env ($2)
+# wrote, unless that was the default, else the default. $1: the stack.
+choose_harness_argv(){ # STACK GATEWAY_ENV
+  HARNESS_ARGV_DEFAULT=0
+  if [ -z "${HARNESS_ARGV:-}" ] && [ -r "$2" ] && ! grep -qxF "$HARNESS_ARGV_DEFAULT_MARK" "$2"; then
+    HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$2" | tail -1)"
+  fi
+  if [ -z "${HARNESS_ARGV:-}" ]; then
+    HARNESS_ARGV="$(default_harness_argv "$1")" || return 1
+    [ -n "$HARNESS_ARGV" ] || return 1
+    HARNESS_ARGV_DEFAULT=1
+  fi
+}
+
+# Whether $1 can go into gateway.env as a model id: one line of letters,
+# digits and ._:/@+-. The installer may take it from Lemonade's health answer,
+# which anyone on the port can give, and a newline there would add a setting
+# of its own.
+model_id_ok(){
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
 }
 
 # The value the last --env $1=... gives, or nothing.
@@ -149,7 +192,10 @@ gateway_env(){
       echo "GATEWAY_CHANNEL_GID=$(gid_of gas-channel-socket)"
       echo "AXIS_CHANNEL_BIN=$OPT/bin/axis-channel"
       echo "AXIS_CHANNEL_PRELOAD=$OPT/bin/libaxis_channel.so"
-      [ -z "${HARNESS_ARGV:-}" ] || echo "HARNESS_ARGV='$HARNESS_ARGV'"
+      if [ -n "${HARNESS_ARGV:-}" ]; then
+        [ "${HARNESS_ARGV_DEFAULT:-0}" = 0 ] || echo "$HARNESS_ARGV_DEFAULT_MARK"
+        echo "HARNESS_ARGV='$HARNESS_ARGV'"
+      fi
       ;;
   esac
   if [ "$NO_DC" = 0 ]; then
@@ -173,7 +219,7 @@ gateway_env(){
   # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
   # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
   echo "LEMON_TRANSLATE_LOCAL=1"
-  [ -z "${LOCAL_MODEL:-}" ] || echo "LEMON_MODEL=$LOCAL_MODEL"
+  if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -218,11 +264,14 @@ kept_env(){
     }' "$1"
 }
 
-# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing.
+# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing,
+# also for an answer that is not a model id (model_id_ok).
 lemonade_loaded_model(){
-  curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
-    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null \
+  local model
+  model="$(curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
+    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
     || true
+  if model_id_ok "$model"; then printf '%s' "$model"; fi
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

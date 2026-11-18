@@ -47,7 +47,11 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
 
-**Point Claude Code at a gateway.** A model call needs the gateway's token
+**Point Claude Code at a gateway.** This is for a Claude Code on the host: a
+gateway you run yourself, or the installed services with `--harness host`.
+Under the installed default, `--harness vm`, the gateway binds no TCP port and
+the session microVM starts Claude Code already pointed at it (`--harness`,
+below). A model call needs the gateway's token
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
 `GAS_PROFILE=production` and so for the installed services. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
@@ -232,8 +236,8 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
-  --harness-argv "$HARNESS_ARGV" \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
+  [--harness-argv "$HARNESS_ARGV"] \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
@@ -367,6 +371,11 @@ from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
 axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
 ```
 
+Without `--harness-argv` the installer writes a default: that claude, prompted
+to list its tools, which answers and exits. Give `--harness-argv` for the
+harness the developer needs. A re-run keeps an argv you gave, and writes the
+default again in place of one it wrote.
+
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves
 `/run/gas-channel/http.sock`, open to group `gas-channel-socket` (`gas` and
@@ -374,8 +383,8 @@ single-quoted). The gateway then binds no TCP port: it serves
 installer copies `axis-channel`, `libaxis_channel.so` and the harness tree
 into `/opt/gas` and gives the helper the tree as its read-only harness drive.
 `--harness host` runs Claude Code on the desk as `--desk-user` instead, its
-tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`,
-or the last `--harness-argv`. Whatever `--profile`, the installer asks the
+tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`.
+Whatever `--profile`, the installer asks the
 gateway's own start-up check about the harness settings first, and `--env`
 cannot set `HARNESS_IN_VM`, `HARNESS_ARGV` or the channel's settings.
 
