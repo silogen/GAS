@@ -402,14 +402,16 @@ PY
       > "$ART/claude_cc.out" 2>"$ART/claude_cc.err" || true
   kill "$PROXY_PID" 2>/dev/null; wait "$PROXY_PID" 2>/dev/null
 
-  # The turn's lease is the work's head; its files, less the lease's own
-  # inbox/ and tmp/ and AXIS's .axis-tmp, go over the checkout. A file the
-  # agent deleted stays in the checkout.
+  # The turn's lease is the work's head. What it changed or deleted since the
+  # work-root comes back into the checkout as the session door's pull does
+  # (scripts/lease_pull.mjs): never into .git, git's hooks or configs, a
+  # tool's config directory, or through a link, which the model controls.
   HEAD_LEASE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["lease_id"])' \
     "$STATE_ROOT.heads/$ROOT.json" 2>/dev/null)"
   if [ -n "$HEAD_LEASE" ] && [ -d "$STATE_ROOT/$HEAD_LEASE" ]; then
-    tar -C "$STATE_ROOT/$HEAD_LEASE" --exclude=./inbox --exclude=./tmp --exclude=./.axis-tmp -cf - . \
-      | tar -C "$WORK" -xf -
+    node "$CSI/scripts/lease_pull.mjs" "$STATE_ROOT/$HEAD_LEASE" "$STATE_ROOT/$ROOT" "$WORK" \
+      > "$ART/lease_pull.json" 2>"$ART/lease_pull.err" \
+      || log "lease_pull failed: $(tail -1 "$ART/lease_pull.err")"
   fi
   log "turn lease ${HEAD_LEASE:-none}: $(git -C "$WORK" diff --name-only | wc -l) files changed in the checkout"
 
