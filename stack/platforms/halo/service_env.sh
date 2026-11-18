@@ -76,6 +76,8 @@ harness_argv_refusal(){
 # and GAS's tool lists (scripts/tool_gating.env.sh, under the --env settings
 # that change them). The one place the default is chosen. gateway.env marks it,
 # so a re-run writes the default of then rather than keeping this one.
+# gateway.env holds it single-quoted, and GAS's prompt in it has apostrophes:
+# each goes in as \u0027, the same JSON once parsed.
 DEFAULT_HARNESS_PROMPT="List the tools you have in this session, then stop."
 HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
 default_harness_argv(){ # STACK
@@ -84,9 +86,10 @@ default_harness_argv(){ # STACK
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
     # shellcheck source=../../scripts/tool_gating.env.sh
+    sq="'" esc='\u0027'
     . "$1/scripts/tool_gating.env.sh" \
       && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
-      && printf '%s' "$HARNESS_ARGV"
+      && printf '%s' "${HARNESS_ARGV//"$sq"/"$esc"}"
   )
 }
 
