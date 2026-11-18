@@ -199,7 +199,7 @@ export function ingressPosture(checks) {
  * GAS_INGRESS_FALLBACK (off|router: when DefenseClaw gives no answer on a
  * WebFetch page from a trusted prefix, the router's check judges it in
  * DefenseClaw's place, by the same deadline; off unless set),
- * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip by default in
+ * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default in
  * production: strip takes other MCP servers' tools out of the tool list the
  * model is offered; strip-all offers the model only what the gateway serves
  * and keeps provider-side tools, fields, betas and the harness's other headers
@@ -217,7 +217,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
   const fallback = String(env.GAS_INGRESS_FALLBACK ?? "").trim() || "off";
   if (!INGRESS_FALLBACK_MODES.includes(fallback)) throw new Error(`GAS_INGRESS_FALLBACK must be off|router, got ${fallback}`);
-  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip" : "keep");
+  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip-all" : "keep");
   if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
     throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
   }

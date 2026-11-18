@@ -134,7 +134,7 @@ test("keep (the dev default): the body reaches the frontier as the harness sent 
   });
 });
 
-test("strip (the production default), as before: only another MCP server's tool comes out, and the client's credential", async () => {
+test("strip, as before: only another MCP server's tool comes out, and the client's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
@@ -298,6 +298,23 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
   }
 });
 
+test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+    assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
+    const [sent] = frontier.seen;
+    assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
+    assert.equal("mcp_servers" in sent.body, false);
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
+    assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219");
+    const { request, decision } = requests().at(-1);
+    assert.equal(decision, "allow");
+    assert.deepEqual(request.tools_removed, ["Bash", "mcp__other__fetch", "web_search"]);
+    assert.deepEqual(request.fields_removed, ["mcp_servers", "container"]);
+    assert.deepEqual(request.betas_removed, ["mcp-client-2025-11-20"]);
+  });
+});
+
 test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () => {
   await withModelPath(
     { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all", GAS_FRONTIER_BETAS: "claude-code-20250219" },
@@ -450,6 +467,21 @@ test("strip-all: a call to a tool the model was not offered is recorded once and
     assert.equal((await post(RAN_BASH)).status, 200);
     assert.equal(local.seen.length, 2);
     assert.deepEqual(requests().map((e) => e.request.ungoverned_tool_uses), [["Bash"], undefined]);
+  });
+});
+
+test("GAS_PROFILE=production with nothing set records a call to a tool the model was not offered, and refuses nothing", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path" }, async ({ post, local, requests }) => {
+    assert.equal((await post(RAN_BASH)).status, 200);
+    assert.equal((await post(RAN_BASH)).status, 200);
+    assert.equal(local.seen.length, 2);
+    assert.deepEqual(
+      requests().map((e) => [e.decision, e.request.ungoverned_tool_uses]),
+      [
+        ["allow", ["Bash"]],
+        ["allow", undefined],
+      ],
+    );
   });
 });
 

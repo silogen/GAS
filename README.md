@@ -68,6 +68,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install with your coding agent
 
@@ -262,11 +263,26 @@ carries the name of whoever approved its lease there. In dev, `GATEWAY_APPROVER`
 names one instead. A refused push says why: nothing was exported, no approver,
 no destination, a lease that cannot push, no credential proxy.
 
-Setting it up: a GitHub App with Contents read and write on the one repository,
-its ids and key given to `install_service_accounts.sh` (`--github-app-id`,
-`--github-app-installation`, `--github-app-key`), and a catalog whose Publish
-row names that repository with its numeric id. Details in
-[`stack/SETUP.md`](./stack/SETUP.md) (GitHub App publish).
+Setting it up: a GitHub App with Contents read and write on the one
+repository, and the repository's numeric id (GitHub's `GET /repos/{owner}/{repo}`
+answers it as `id`). The shipped catalogs pin no `repository_id`, so the App's
+three flags alone are refused; the three `--publish-*` flags pin the catalog's
+Publish row to the repository, its id and the branch. The install command of
+[`stack/SETUP.md`](./stack/SETUP.md#2-optional-pieces) (Protected services),
+from the repository's root, with all six:
+
+```bash
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
+  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
+  --env AXIS_SELECTOR_MODEL=<the selector model> \
+  --github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
+  --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>
+```
+
+Or give `--catalog <file>` whose Publish row already names the repository with
+its `repository_id`. Details in [`stack/SETUP.md`](./stack/SETUP.md) (GitHub
+App publish).
 
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.
@@ -303,12 +319,13 @@ ANTHROPIC_BASE_URL=https://your-gateway ANTHROPIC_AUTH_TOKEN=<token> bash run_sw
 >
 > This applies to every test below.
 
-Green means: Claude Code emitted `mcp__axis__run`, the edit was persisted to
-the repo under the sandbox, the `axis.toolcall` events are in the SQLite audit
-DB, and the graded FAIL_TO_PASS test passes (`SOLVED=yes`). See
+Green means: Claude Code emitted `mcp__axis__run` under its turn's lease, which
+started with the task's files, the edit came back to the checkout, the
+`axis.toolcall` events are in the SQLite audit DB, and the graded FAIL_TO_PASS
+test passes (`SOLVED=yes`). See
 [`claude_code/README.md`](./tests/agent_harness_integrations/claude_code/README.md).
-Claude Code sends its inference straight to the key's endpoint here, so this
-test governs the tool plane only; `smoke.sh` covers the inference plane.
+Claude Code's model calls go through the standalone inference proxy, which
+classifies the turn and forwards them to the key's endpoint.
 
 ## Quick start B — a gaia agent through the same connector
 

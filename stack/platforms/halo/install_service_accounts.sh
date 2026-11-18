@@ -374,6 +374,13 @@ done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
 [ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
+# On Ubuntu 24.04 bwrap jails no microVM until an AppArmor profile is loaded;
+# the install loads it (bwrap_userns.sh exits 3 for that case).
+BWRAP_PROFILE=0
+bwrap_out="$(BWRAP=/usr/bin/bwrap bash "$HALO_DIR/bwrap_userns.sh" 2>&1)" || case $? in
+  3) BWRAP_PROFILE=1 ;;
+  *) die "$bwrap_out" ;;
+esac
 [ -e /dev/kvm ] || die "/dev/kvm is missing"
 command -v cc >/dev/null || die "no C compiler (cc): it builds gas-peercred, which reads the session door's caller"
 [ -n "$LEDGER_KEY" ] || die "--ledger-key <dir with ledger-key.auth and ledger-key.pub.pem> is required"
@@ -632,6 +639,7 @@ plan "profile" "$PROFILE $(src PROFILE)"
 plan "harness" "$HARNESS $(src HARNESS)"
 plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", DefenseClaw $DC_API_PORT-$((DC_API_PORT + 1)) $(src DC_API_PORT)")$([ "$CRED" = 0 ] || echo ", git hop $CRED_PORT")"
 plan "microVM" "$MICROVM $(src MICROVM)"
+[ "$BWRAP_PROFILE" = 0 ] || plan "" "AppArmor blocks bubblewrap's user namespace: loads /etc/apparmor.d/bwrap-userns-restrict"
 plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
 plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
 [ "${#APPROVERS[@]}" -eq 0 ] || plan "self-approve" "$SELF_APPROVE $(src SELF_APPROVE)"
@@ -715,6 +723,11 @@ if [ "$DRY_RUN" = 1 ]; then
   echo
   echo "dry run: nothing changed. The same command without --dry-run does the above."
   exit 0
+fi
+
+if [ "$BWRAP_PROFILE" = 1 ]; then
+  say "AppArmor profile for bubblewrap"
+  bash "$HALO_DIR/bwrap_userns.sh" --install || die "bubblewrap still cannot jail the microVMs (see above)"
 fi
 
 say "accounts"
