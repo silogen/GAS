@@ -506,7 +506,11 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
   assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");
 
+  const prompt = argv[argv.indexOf("--system-prompt") + 1];
+  assert.ok(argv.includes("--system-prompt") && prompt.includes("'"), "GAS's prompt, apostrophes and all, once parsed");
+
   const text = defaultArgvText();
+  assert.ok(!text.includes("'") && text.includes("\\u0027"), "each apostrophe written as \\u0027");
   const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", text], { encoding: "utf8" });
   assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
   const launch = defaultLaunchText();

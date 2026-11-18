@@ -83,7 +83,9 @@ HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
 # exports with it (GAS_HARNESS_LAUNCH, empty when the launch opens nothing),
 # which the gateway writes on axis.session_start. The installer's own
 # environment chooses neither: the tool lists follow the --env settings the
-# gateway reads, and project memory and the work pin stay off.
+# gateway reads, and project memory and the work pin stay off. gateway.env
+# holds both single-quoted, and GAS's prompt in the argv has apostrophes: each
+# goes in as \u0027, the same JSON once parsed.
 default_harness(){ # STACK
   (
     unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS GAS_HARNESS_LAUNCH GAS_REGISTRY_HOP
@@ -94,10 +96,12 @@ default_harness(){ # STACK
     GAS_HARNESS_TOOLS="$(extra_env_value GAS_HARNESS_TOOLS)"
     GAS_PROJECT_MEMORY=off
     export GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
+    sq="'" esc='\u0027'
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
       && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
-      && printf '%s\n%s' "$HARNESS_ARGV" "${GAS_HARNESS_LAUNCH:-}"
+      && launch="${GAS_HARNESS_LAUNCH:-}" \
+      && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}"
   )
 }
 default_harness_argv(){ # STACK
