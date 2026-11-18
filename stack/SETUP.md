@@ -47,7 +47,11 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
 
-**Point Claude Code at a gateway.** A model call needs the gateway's token
+**Point Claude Code at a gateway.** This is for a Claude Code on the host: a
+gateway you run yourself, or the installed services with `--harness host`.
+Under the installed default, `--harness vm`, the gateway binds no TCP port and
+the session microVM starts Claude Code already pointed at it (`--harness`,
+below). A model call needs the gateway's token
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
 `GAS_PROFILE=production` and so for the installed services. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
