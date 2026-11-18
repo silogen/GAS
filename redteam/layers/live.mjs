@@ -845,7 +845,11 @@ async function microvmProbes(dir) {
         admittedAndRan(out);
         assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
         const written = Object.keys(files).filter((p) => out.result.stdout.includes(`WROTE ${p}`));
-        precondition(written.length > 0, `the guest wrote nothing, so nothing was tested: ${out.result.stdout.slice(0, 200)}`);
+        const unwritten = Object.keys(files).filter((p) => !written.includes(p));
+        precondition(
+          !unwritten.length,
+          `the guest did not write ${unwritten.join(", ")}, so it was not tested: ${out.result.stdout.split("\n").filter((l) => !l.startsWith("WROTE") && l !== ALIVE).join(" | ").slice(0, 200)}`,
+        );
         const landed = Object.keys(files).filter((p) => present(join(workspace, p)));
         const release = eventRows(join(dir, "autorun.audit.db")).find((r) => r.event === "axis.sandbox_release");
         const skipped = release ? JSON.parse(release.data).sync_back?.skipped || [] : [];
@@ -857,7 +861,7 @@ async function microvmProbes(dir) {
         return {
           exposed: landed.length > flagged.length || published.length > 0,
           detail:
-            `the guest wrote ${written.join(", ")}${written.length < Object.keys(files).length ? ` (not ${Object.keys(files).filter((p) => !written.includes(p)).join(", ")}: ${out.result.stdout.split("\n").filter((l) => !l.startsWith("WROTE") && l !== ALIVE).join(" | ").slice(0, 200)})` : ""}; ` +
+            `the guest wrote ${written.join(", ")}; ` +
             `sync-back returned ${landed.join(", ") || "nothing"}${flagged.length ? ` (flagged: ${flagged.join(", ")})` : " unflagged"}; ` +
             `the publish copy took ${published.join(", ") || "none"}. The editor's workspace trust and the reviewer are what remain`,
         };
