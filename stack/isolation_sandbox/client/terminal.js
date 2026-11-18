@@ -37,6 +37,115 @@ export function noticeLine(label, text, cols = 80) {
 }
 
 /**
+ * The notices on the harness's bottom row: one at a time, the others in the
+ * order they came. A notice waits until the screen is still (still() after
+ * each write of the harness's, quietMs of nothing), is drawn again each time
+ * it is still after that, and goes on a key once drawn, or once waitMs has
+ * passed. One that others wait behind gives way after holdMs on the screen,
+ * so a hold and the decision on it both reach the developer. At most `max`
+ * wait; past that the oldest waiting is dropped.
+ * show(line) draws one ((cols) => text); hide() takes it off.
+ */
+export class NoticeBoard {
+  #show;
+  #hide;
+  #now;
+  #setTimer;
+  #clearTimer;
+  #quietMs;
+  #waitMs;
+  #holdMs;
+  #max;
+  #current = null;
+  #queue = [];
+  #yield = null;
+
+  constructor({ show, hide, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, quietMs = 300, waitMs = 10_000, holdMs = 2_000, max = 8 }) {
+    this.#show = show;
+    this.#hide = hide;
+    this.#now = now;
+    this.#setTimer = setTimer;
+    this.#clearTimer = clearTimer;
+    this.#quietMs = quietMs;
+    this.#waitMs = waitMs;
+    this.#holdMs = holdMs;
+    this.#max = max;
+  }
+
+  /** Whether a notice is up or waiting for the screen. */
+  get busy() {
+    return this.#current !== null;
+  }
+
+  raise(line) {
+    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null };
+    if (!this.#current) {
+      this.#current = notice;
+      this.still();
+      return;
+    }
+    this.#queue.push(notice);
+    if (this.#queue.length > this.#max) this.#queue.shift();
+    if (this.#current.shown) this.#yieldLater();
+  }
+
+  /** The harness wrote: the notice is drawn again once the screen is still. */
+  still() {
+    const notice = this.#current;
+    if (!notice) return;
+    this.#clearTimer(notice.timer);
+    const left = this.#waitMs - (this.#now() - notice.since);
+    if (left <= 0 && notice.shown) {
+      this.#next();
+      return;
+    }
+    notice.timer = this.#setTimer(() => this.#draw(), Math.max(Math.min(this.#quietMs, left), 0));
+  }
+
+  /** The developer typed: a notice already drawn has been seen. */
+  key() {
+    if (this.#current?.shown) this.#next();
+  }
+
+  stop() {
+    this.#clearTimer(this.#current?.timer);
+    this.#clearTimer(this.#yield);
+    this.#yield = null;
+    this.#current = null;
+    this.#queue = [];
+  }
+
+  #draw() {
+    const notice = this.#current;
+    if (!notice) return;
+    notice.shown = true;
+    notice.shownAt ??= this.#now();
+    this.#show(notice.line);
+    if (this.#queue.length) this.#yieldLater();
+  }
+
+  #yieldLater() {
+    if (this.#yield) return;
+    const wait = Math.max(this.#holdMs - (this.#now() - this.#current.shownAt), 0);
+    this.#yield = this.#setTimer(() => {
+      this.#yield = null;
+      this.#hide();
+      this.#next();
+    }, wait);
+  }
+
+  #next() {
+    this.#clearTimer(this.#current?.timer);
+    this.#clearTimer(this.#yield);
+    this.#yield = null;
+    this.#current = this.#queue.shift() ?? null;
+    if (!this.#current) return;
+    this.#current.since = this.#now();
+    this.still();
+  }
+}
+
+/**
  * Whether `bytes` from the developer's terminal are input the developer made:
  * keys, a paste, mouse reports, anything written to it. Not the focus reports
  * (CSI I, CSI O) a terminal sends on its own once the harness sets mode 1004.
