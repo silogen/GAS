@@ -12,17 +12,14 @@
 import { readFileSync } from "node:fs";
 
 import { harnessStartReasons } from "../gateway/tool_plane/session_sandbox.js";
+import { parseEnvFile } from "../shared/env_file.js";
 
 const [file] = process.argv.slice(2);
 if (!file) {
   console.error("usage: harness_env_check.mjs <env file>");
   process.exit(2);
 }
-const env = {};
-for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
-  const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-  if (m) env[m[1]] = m[2];
-}
+const env = parseEnvFile(readFileSync(file, "utf8"));
 const reasons = harnessStartReasons(env);
 for (const r of reasons) console.log(r);
 process.exit(reasons.length ? 1 : 0);

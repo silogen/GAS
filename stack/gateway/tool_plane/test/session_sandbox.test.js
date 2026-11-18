@@ -10,7 +10,11 @@ import path from "node:path";
 
 import {
   DEFAULT_IDLE_CLOSE_MS,
+  LEASE_ENDED_ON,
+  RELEASE_ON,
+  SANDBOX_LOST,
   SessionSandboxExecutor,
+  inSandboxDir,
   SANDBOX_REFUSED_CODE,
   idleCloseMsFromEnv,
   callLimits,
@@ -20,6 +24,7 @@ import {
   sandboxProfile,
   harnessLaunchFromEnv,
   harnessStartReasons,
+  channelGidFromEnv,
   sessionSandboxFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
@@ -205,11 +210,13 @@ test("SANDBOX_SYNC=each syncs the lease back after every call", async () => {
   assert.deepEqual(only(calls, "sync_back").map((c) => c[2]), ["L2", "L2"]);
 });
 
-test("ulimit caps are applied inside the sandbox too", async () => {
+test("inside the sandbox the memory ulimit applies, and the host-sized process ulimit does not", async () => {
   const root = stateRoot();
   const { ex, calls } = executor(root);
-  await ex.exec({ command: "make", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: { AXIS_ULIMIT_NPROC: "64" } });
-  assert.equal(only(calls, "exec")[0][2], "ulimit -u 64; make");
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "make", workspace, lease: L2, env: { AXIS_ULIMIT_NPROC: "64" } });
+  await ex.exec({ command: "make", workspace, lease: L2, env: { AXIS_ULIMIT_NPROC: "64", AXIS_ULIMIT_AS_KB: "1048576" } });
+  assert.deepEqual(only(calls, "exec").map((c) => c[2]), ["make", "ulimit -v 1048576; make"]);
 });
 
 test("a call outside the lease's own state dir, or without a lease, is refused before the sandbox", async () => {
@@ -296,7 +303,7 @@ test("a sandbox that cannot start fails closed as sandbox_error and is retried",
   assert.equal(only(calls, "exec").length, 0);
 });
 
-test("a lost sandbox releases its leases without sync-back; the next call boots a new one", async () => {
+test("a lost sandbox releases its leases without sync-back; they stay behind, the next lease boots a new one", async () => {
   const root = stateRoot();
   const fake = fakeFactory();
   const { ex, calls, released } = executor(root, {}, fake);
@@ -318,9 +325,102 @@ test("a lost sandbox releases its leases without sync-back; the next call boots 
   );
   assert.equal(only(calls, "sync_back").length, 0);
   lose = false;
+  // L2's host copy lacks what the lost sandbox wrote: it neither runs on it
+  // nor seeds another lease from it.
+  const stale = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(stale.code, SANDBOX_REFUSED_CODE);
+  assert.match(stale.stderr, /refused \(sandbox_lost\)/);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  const other = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  assert.equal(other.sandboxId, "sbx-2");
+  // An operator chose to continue from the host's copy.
+  fs.rmSync(path.join(inSandboxDir(root), "L2"));
   const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
   assert.equal(again.sandboxId, "sbx-2");
-  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L2"]]);
+  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L3"], ["sbx-2", "L2"]]);
+});
+
+test("a sandbox the helper reaped between turns is lost at the turn's settle, not retried; removing the mark lets the host copy seed", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("not_found", 'not found: sandbox "sbx-1"');
+  };
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.reason, r.synced, r.syncError]),
+    [["L2", "sandbox_lost", null, "sandbox_lost"], ["L3", "sandbox_lost", null, "sandbox_lost"]],
+  );
+  assert.equal(ex.ready, null);
+  assert.equal(ex.unsynced.size, 0);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+
+  fs.rmSync(path.join(inSandboxDir(root), "L2"));
+  assert.deepEqual(await ex.settle("L2"), { current: true, inSandbox: false });
+  await ex.close();
+  assert.deepEqual(only(calls, "destroy"), [["destroy", "sbx-1"]]);
+});
+
+test("a released lease whose retry finds its sandbox gone is lost, as is a kept lease's sync", async () => {
+  const root = stateRoot();
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("unavailable", "helper busy");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.deepEqual([...ex.unsynced.keys()], ["L2"]);
+  sandbox.syncBack = async () => {
+    throw new SandboxError("not_found", "reaped");
+  };
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.equal(ex.unsynced.size, 0);
+
+  const kept = executor(stateRoot(), { failSync: "not_found" });
+  await kept.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(kept.ex.stateRoot, "L2"), lease: L2, env: {} });
+  assert.deepEqual(await kept.ex.settle("L2", { keep: true }), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.equal(kept.ex.holds("L2"), false);
+});
+
+test("a lease is marked in-sandbox until its directory comes back, across a gateway restart", async () => {
+  const root = stateRoot();
+  const marked = (id) => fs.existsSync(path.join(inSandboxDir(root), id));
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  assert.equal(marked("L2"), true);
+  assert.equal(fs.statSync(inSandboxDir(root)).mode & 0o777, 0o700);
+  assert.deepEqual(await ex.settle("L2"), { current: true, inSandbox: true });
+  assert.equal(marked("L2"), false);
+  assert.equal(marked("L3"), true);
+
+  // The gateway restarted while L3 ran: the new process does not know it,
+  // but its mark says the host copy may be behind.
+  const { ex: restarted } = executor(root);
+  assert.deepEqual(await restarted.settle("L3"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.deepEqual(await restarted.settle("L2"), { current: true, inSandbox: false });
+});
+
+test("approver stop hands the stopped leases back; one whose sync-back failed earlier stays behind", async () => {
+  const root = stateRoot();
+  const marked = (id) => fs.existsSync(path.join(inSandboxDir(root), id));
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("rejected", "export_too_many");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.equal(await ex.stop(), true);
+  assert.equal(marked("L3"), false);
+  assert.equal(marked("L2"), true);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
 });
 
 test("a call failing for its own reasons keeps the sandbox", async () => {
@@ -437,6 +537,35 @@ test("a released lease whose sync failed keeps its sandbox copy and is retried b
   assert.equal(only(calls, "destroy").length, 1);
 });
 
+test("an unsynced lease whose inbox import fails stays unsynced, and close keeps its sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  const sandbox = await ex.ready;
+  const realSync = sandbox.syncBack;
+  const realImport = sandbox.importPath;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("unavailable", "helper busy");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  sandbox.importPath = async () => {
+    throw new SandboxError("timeout", "import timed out");
+  };
+  const refused = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.notEqual(refused.code, 0);
+  assert.deepEqual([...ex.unsynced.keys()], ["L2"]);
+
+  sandbox.importPath = realImport;
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.code, 0);
+  assert.deepEqual(only(calls, "import").map((c) => c[2]), ["L2", "L2/inbox"], "the sandbox copy is kept, not re-imported");
+  await ex.release("L2", { reason: "lease_revoked" });
+  await ex.close();
+  assert.equal(only(calls, "destroy").length, 0, "a lease that never synced keeps the sandbox");
+  sandbox.syncBack = realSync;
+});
+
 test("settle syncs back and releases a lease the sandbox ran; a lease it never ran is the host's", async () => {
   const root = stateRoot();
   const { ex, calls, released } = executor(root);
@@ -483,6 +612,12 @@ test("syncLease fails closed when the lease was never imported", async () => {
   const missing = await ex.syncLease("L2");
   assert.equal(missing.ok, false);
   assert.equal(missing.reason, "not_imported");
+});
+
+test("a stale epoch releases the lease's sandbox but does not end the lease, which runs again once granted anew", () => {
+  assert.ok(RELEASE_ON.has("stale_epoch"));
+  assert.equal(LEASE_ENDED_ON.has("stale_epoch"), false);
+  assert.deepEqual([...LEASE_ENDED_ON].sort(), ["lease_completed", "lease_expired", "lease_revoked", "unknown_lease"]);
 });
 
 test("syncLease surfaces pack-walk export_escape, not a generic tar error", async () => {
@@ -723,6 +858,17 @@ test("the guest harness on a terminal is started with its size and first-run sta
   assert.ok(logged.some((l) => /pid 9 on a 40x120 terminal in sbx-1: attach with node scripts\/gas_terminal\.mjs attach/.test(l)), logged.join("\n"));
 });
 
+test("GATEWAY_CHANNEL_GID: unset leaves the channel the gateway's; a gid that is not one is a reason not to start", () => {
+  const ok = { HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "1", HARNESS_ARGV: JSON.stringify(["/harness/bin/claude"]), SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock" };
+  assert.equal(channelGidFromEnv({}), null);
+  assert.equal(channelGidFromEnv({ GATEWAY_CHANNEL_GID: " 961 " }), 961);
+  assert.deepEqual(harnessStartReasons({ ...ok, GATEWAY_CHANNEL_GID: "961" }), []);
+  for (const bad of ["gas-channel-socket", "-1", "9.5"]) {
+    assert.throws(() => channelGidFromEnv({ GATEWAY_CHANNEL_GID: bad }), /is not a gid/, bad);
+    assert.deepEqual(harnessStartReasons({ ...ok, GATEWAY_CHANNEL_GID: bad }), [`GATEWAY_CHANNEL_GID ${bad} is not a gid`], bad);
+  }
+});
+
 test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP child", () => {
   const launch = harnessLaunchFromEnv({
     HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "hi"]),
@@ -753,6 +899,15 @@ test("with model auth the harness in the VM presents the session's token, the ga
     { sessionId: "s", stateRoot: stateRoot(), log: () => {}, harnessToken: "session-tok", modelAuth: "token" },
   );
   assert.equal(executor.harnessLaunch.env.ANTHROPIC_API_KEY, "session-tok");
+});
+
+test("harness: false (the start gate's policy probe) starts no harness, whatever HARNESS_IN_VM says", () => {
+  const env = { SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "1", HARNESS_ARGV: JSON.stringify(["/harness/bin/claude"]) };
+  const log = () => {};
+  assert.equal(sessionSandboxFromEnv(env, { sessionId: "s", stateRoot: stateRoot(), log }).executor.harnessInVm, true);
+  const { executor } = sessionSandboxFromEnv(env, { sessionId: "p", stateRoot: stateRoot(), log, harness: false });
+  assert.equal(executor.harnessInVm, false);
+  assert.equal(executor.harnessLaunch, null);
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {

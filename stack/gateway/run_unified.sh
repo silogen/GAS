@@ -62,10 +62,17 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__delegate,mcp__axis__session_info, the file tools,
-#                         TodoWrite,AskUserQuestion,ExitPlanMode
-#                                          the gateway's own tools and the harness's
-#                                          bookkeeping: results trusted as the user's side
+#   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
+#                                          submit_plan, ask_user, permission, the file
+#                                          tools) and the harness's TodoWrite,
+#                                          AskUserQuestion, EnterPlanMode, ExitPlanMode:
+#                                          results trusted as the user's side
+#   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
+#                                          a plan approved through the approver mints the
+#                                          turn's execution lease, bound to its digest
+#   GAS_PLAN_FIRST        off              on: also start every turn ReadOnly, whatever
+#                                          it was classified as (implies GAS_PLANNING)
+#   GAS_PLANS_DIR         <AUDIT_DB>.plans  where plans are kept under their digests
 #   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
 #                                          each down run's path (lease, verdict, receipt,
 #                                          AXIS under the turn's envelope); text only.
@@ -120,6 +127,12 @@
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).
+#   AXIS_CHANNEL_HTTP_SOCK $AXIS_CHANNEL_DIR/http.sock  where the channel's HTTP listens
+#   GATEWAY_CHANNEL_GID   (unset)          the group that may connect to it (its dir 0710,
+#                                          the socket 0660): the installed sandbox helper's.
+#                                          Needs AXIS_CHANNEL_HTTP_SOCK outside AXIS_CHANNEL_DIR,
+#                                          which axis-channel keeps 0700. Unset, it is this
+#                                          account's alone
 #   HARNESS_IN_VM         1                startHarness in the session VM
 #                                          (needs GATEWAY_CHANNEL=1 and SANDBOX_SOCKET).
 #                                          wrap_agent_axis.sh is not this launch.

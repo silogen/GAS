@@ -53,6 +53,7 @@ import {
 } from "../../shared/publish.js";
 import { describeFindings } from "../../shared/publish_scan.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
+import { harnessLaunchFromEnv, memoryEvidence } from "../../shared/harness_launch.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 // A refusal on the lease's state names it.
@@ -108,9 +109,51 @@ const ENVELOPE_LIMIT = {
   [ENVELOPE.WriteCapable]: "no network",
 };
 
-// `[blocked] <what> under <envelope>, and <taint>: <why>; command was not run`.
+const utc = (at) => (Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null);
+
+/** The current turn's approval hold as the model is told it, or null when the
+ *  turn is not held (identity.held). A held turn acts ReadOnly. Pending is the
+ *  only state worth waiting for: after a denial, an expiry, or with no
+ *  approver set, the turn stays ReadOnly. */
+export function describeHold(held) {
+  if (!held) return null;
+  const asked = `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  if (held.state === "pending") {
+    const since = utc(held.since);
+    return `${asked} and is held for approval${since ? ` since ${since}` : ""}: wait for the approver's decision, then try again`;
+  }
+  const why = {
+    no_approver: "which needs an approver's decision, and no approver service is set",
+    denied: "and the approver denied it",
+    expired: "and its approval expired with no decision",
+  }[held.state];
+  return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
+}
+
+/** The current turn's classification timed out, so it runs ReadOnly without a
+ *  hold (identity.classification). Null when the classifier answered. */
+export function describeClassification(classification) {
+  if (!classification) return null;
+  return `turn ${classification.turn}: classification did not answer in time, so this turn is ReadOnly`;
+}
+
+const DENIED = /permission denied|read-only file system|operation not permitted/i;
+
+/** Did this call fail, or was it refused, for want of its lease's power (a
+ *  write the sandbox denied, a push the envelope cannot make)? Such a call
+ *  can succeed once its held turn is approved; any other failure would not,
+ *  nor would one that names a path outside the sandbox (outsidePaths), which
+ *  no envelope reaches. */
+export function shortOfEnvelope(out) {
+  if (!out?.ran) return Object.hasOwn(EGRESS_LIMIT, out?.egressCause ?? "");
+  if (out.outside?.length) return false;
+  const r = out.result;
+  return Boolean(r) && r.code !== 0 && !r.timedOut && DENIED.test(`${r.stderr ?? ""}\n${r.stdout ?? ""}`);
+}
+
+// `[blocked] <what> under <envelope>, and <taint>: <why>; <hold>; command was not run`.
 // The prefix up to <what> stays fixed: tests and the model key on it.
-function refusalText(head, { envelope = null, taint = null, limit = null, why = null, hint = null } = {}) {
+function refusalText(head, { envelope = null, taint = null, held = null, limit = null, why = null, hint = null } = {}) {
   let text = head;
   if (limit) {
     text += `: ${envelope ?? "the lease"} ${limit}${taint ? `, because ${taint}` : ""}`;
@@ -119,7 +162,7 @@ function refusalText(head, { envelope = null, taint = null, limit = null, why = 
     if (taint) text += `, and ${taint}`;
     if (why) text += `: ${why}`;
   }
-  return `${text}; ${hint ? `${hint}; ` : ""}command was not run`;
+  return `${text}; ${hint ? `${hint}; ` : ""}${held ? `${held}; ` : ""}command was not run`;
 }
 
 function blockedText(blockReason, admissionDecision, engine = null, extra = {}) {
@@ -135,6 +178,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] admission requires approval");
   }
   if (blockReason === "guard_unavailable") return say("[blocked] admission guard unavailable");
+  if (blockReason === BLOCK_REASON.workspace_not_seeded) {
+    return say("[blocked] workspace not seeded", { why: extra.unseeded });
+  }
   if (blockReason === BLOCK_REASON.ledger_state_mismatch) {
     return say("[blocked] ledger integrity", {
       why: "this lease's record does not match the authority log",
@@ -175,14 +221,17 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint }, outside = []) {
+function failedRunText(text, result, { envelope, taint, held, classification = null }, outside = []) {
   if (result?.code === 0) return text;
   const where = outside.length
-    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
-      "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
+    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox${held ? ", and no approval changes that" : ""}: ` +
+      "each call runs in this work's workspace, its current directory, and not in the harness's own working directory: " +
+      "give paths relative to the current directory]"
     : "";
+  // Waiting on the hold would not help a call that named such a path.
+  if (outside.length) held = null;
   if (!envelope) return `${text}${where}`;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
 }
 
 // The same inside the sandbox as outside it, so naming one is no host path.
@@ -278,6 +327,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   env?: NodeJS.ProcessEnv,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   workspaceNotSeeded?: string | null,
  *   requireApproval?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
@@ -292,15 +342,19 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   resultBodies?: boolean,
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
+ *   shell?: string | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
- *   (its tool and arguments, contents as digests) and its tool's name; a run
- *   call records its redacted command as bash -c.
+ *   (its tool and arguments, contents as digests), its tool's name, and its
+ *   shell form, where its paths are written out; a run call records its
+ *   redacted command as bash -c.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
+ *   workspaceNotSeeded says why the call's lease lacks the work's files
+ *   (workspace_seed.js unseededRefusal); the call is then refused.
  */
 export async function handleRun({
   command,
@@ -313,6 +367,7 @@ export async function handleRun({
   env = process.env,
   policyWouldDeny = false,
   guardUnavailable = false,
+  workspaceNotSeeded = null,
   requireApproval = false,
   policyDigest = null,
   approver = null,
@@ -327,6 +382,7 @@ export async function handleRun({
   resultBodies = true,
   argvRedacted: recordedArgv = null,
   toolName = "run",
+  shell = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
@@ -334,12 +390,16 @@ export async function handleRun({
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
+    memory: memoryEvidence(harnessLaunchFromEnv(env)),
+    plan: identity.lineage?.plan_digest ?? null,
     ingress: identity.taint?.digests ?? [],
   });
   // A lease without an envelope runs ReadOnly (shared/envelope_policy.js).
   const envelopeAndTaint = (lease = null) => ({
     envelope: identity.lineage?.lease_id ? normalizeEnvelope(lease?.envelope ?? identity.lineage.envelope) : null,
     taint: describeTaint(identity.taint),
+    held: describeHold(identity.held),
+    classification: describeClassification(identity.classification),
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
@@ -366,6 +426,7 @@ export async function handleRun({
         auditRequired: auditRequired(env),
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval:
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
@@ -422,6 +483,7 @@ export async function handleRun({
         principalMismatch,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval:
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
@@ -438,6 +500,7 @@ export async function handleRun({
       leaseCompleted: true,
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       policyDigest,
@@ -452,6 +515,7 @@ export async function handleRun({
       leaseCompleting: true,
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       policyDigest,
@@ -482,6 +546,7 @@ export async function handleRun({
         stateRoot,
         policyWouldDeny,
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval,
         policyDigest,
         approver,
@@ -552,6 +617,7 @@ export async function handleRun({
       auditRequired: auditRequired(env),
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked,
@@ -602,11 +668,12 @@ export async function handleRun({
       event,
       durable,
       receipt: null,
+      ...(egressCause ? { egressCause } : {}),
       mcpText: blockedText(
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
       ),
     };
   };
@@ -1028,6 +1095,8 @@ export async function handleRun({
     fallbackSink: fallback,
     event,
   });
+  const outside =
+    result?.code === 0 ? [] : outsidePaths(shell ?? command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id });
   return {
     ran: true,
     admission,
@@ -1035,11 +1104,7 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: failedRunText(
-      formatToolResult(result, { bodies: resultBodies }),
-      result,
-      ranUnder,
-      result?.code === 0 ? [] : outsidePaths(command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id }),
-    ),
+    outside,
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder, outside),
   };
 }

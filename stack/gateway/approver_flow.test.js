@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { statSync, readFileSync } from "node:fs";
+import { statSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,9 +18,12 @@ import net from "node:net";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
+import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -39,7 +42,7 @@ async function waitFor(pred, ms = 2000) {
 
 async function withApprover(
   fn,
-  { timeoutS = 30, env: extraEnv = {}, approverOpts = {}, prepare = null } = {},
+  { timeoutS = 30, env: extraEnv = {}, approverOpts = {}, prepare = null, gwOpts = {} } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "approver-"));
   const prepared = prepare ? await prepare(dir) : {};
@@ -65,7 +68,7 @@ async function withApprover(
     ...extraEnv,
     ...prepared,
   };
-  const gw = createUnifiedGateway({ env, exec: okExec });
+  const gw = createUnifiedGateway({ env, exec: okExec, ...gwOpts });
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const approvalRows = () => {
     const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -115,6 +118,64 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
     const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.deepEqual(log.map((e) => e.type), ["pending", "decision"]);
   });
+});
+
+test("with a broker to record in, a turn is approved only once the broker recorded it; a held command is not recorded", async () => {
+  const records = [];
+  let brokerUp = false;
+  const recordApproval = async (r) => {
+    records.push(r);
+    return brokerUp ? { ok: true } : { ok: false, error: "broker_unavailable" };
+  };
+  await withApprover(
+    async ({ gw, approver, admin, logPath, sockets }) => {
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await gw.runTool("echo before");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+
+      const refused = await admin({ op: "approve", approval_id: held.approval_id });
+      assert.match(refused.error, /the broker did not record this approval, so it is still pending \(broker_unavailable\)/);
+      assert.equal(approver.pending.size, 1);
+      assert.equal((await gw.runTool("echo still")).event.envelope, "ReadOnly");
+
+      brokerUp = true;
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+      const { decided_at, ...recorded } = records[1];
+      assert.ok(decided_at > 0);
+      assert.deepEqual(recorded, {
+        approval_id: held.approval_id,
+        session: held.session,
+        turn: held.turn,
+        held_lease_id: held.held_lease_id,
+        envelope: "WriteCapable",
+        category: "Remediation",
+        labels: ["Remediation"],
+        approver: "bob",
+        approver_uid: null,
+        approver_source: "claimed",
+      });
+      const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);
+
+      const socket = net.createConnection(sockets.gateway);
+      const replies = [];
+      readLines(socket, (m) => replies.push(m));
+      socket.on("connect", () =>
+        send(socket, { op: "request", approval: { approval_id: "c1", kind: "command", session: "s", command: "git push" } }),
+      );
+      await waitFor(() => replies.length === 1);
+      assert.equal((await admin({ op: "approve", approval_id: "c1" })).type, "ok");
+      await waitFor(() => replies.length === 2);
+      assert.equal(replies[1].decision, "approved");
+      assert.equal(records.length, 2, "a held command is not a turn lease: nothing to record");
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval } },
+  );
 });
 
 const AMD_RULES = {
@@ -279,6 +340,466 @@ test("denied and expired: the turn stays ReadOnly and the decision is recorded",
   );
 });
 
+const deniedWrite = async () => ({
+  code: 1, stdout: "", stderr: "touch: cannot touch 'notes.md': Permission denied", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
+});
+const HELD = /turn \d+ asked for WriteCapable( \([^)]+\))? and is held for approval since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: wait for the approver's decision, then try again\]$/;
+
+test("while a turn waits for its approver, a failed call says it is held and to wait; approved, the note is gone", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const failed = await gw.runTool("touch notes.md", deniedWrite);
+    assert.equal(failed.event.envelope, "ReadOnly");
+    assert.match(failed.mcpText, /\[envelope ReadOnly: read-only workspace, no network; turn \d+ asked for WriteCapable/);
+    assert.match(failed.mcpText, HELD);
+    assert.deepEqual([gw.identity.held.state, gw.identity.held.envelope, gw.identity.held.approval_id], ["pending", "WriteCapable", id]);
+    assert.doesNotMatch((await gw.runTool("echo ok")).mcpText, /held for approval/, "a call that succeeded carries no note");
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(gw.identity.held, null);
+    const after = await gw.runTool("false", deniedWrite);
+    assert.equal(after.event.envelope, "WriteCapable");
+    assert.doesNotMatch(after.mcpText, /held for approval|asked for/);
+  }, { env: { GAS_HOLD_WAIT_S: "0" } });
+});
+
+// First call denied as the ReadOnly sandbox denies a write, later calls succeed.
+const deniedThenOk = () => {
+  const calls = [];
+  const exec = async (cmd) => {
+    calls.push(cmd);
+    return calls.length === 1 ? deniedWrite() : okExec();
+  };
+  return { exec, calls };
+};
+
+test("a write the held lease denies waits for the approver; approved, it runs again on the minted lease", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls } = deniedThenOk();
+    let settled = false;
+    const run = gw.runTool("touch notes.md", exec).finally(() => { settled = true; });
+    await waitFor(() => calls.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(settled, false, "the denied write waits for the decision");
+
+    await admin({ op: "approve", approval_id: id });
+    const out = await run;
+    assert.equal(out.ran, true);
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(calls.length, 2);
+    const decided = approvalRows().find((r) => r.event === "axis.approval.decided");
+    assert.equal(decided.outcome, "approved");
+    assert.equal(out.event.lease_id, decided.lease_id);
+    assert.doesNotMatch(out.mcpText, /held for approval|asked for/);
+  });
+});
+
+// The first call is denied as the ReadOnly sandbox denies a write, but only
+// once release() is called: the decision can land while it runs.
+const deniedWhileRunning = () => {
+  const calls = [];
+  let release;
+  const running = new Promise((r) => { release = r; });
+  const exec = async (cmd) => {
+    calls.push(cmd);
+    if (calls.length > 1) return okExec();
+    await running;
+    return deniedWrite();
+  };
+  return { exec, calls, release };
+};
+
+test("an approval that lands while the denied write still runs: it runs again on the minted lease, as one that waited does", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    release();
+    const out = await run;
+    assert.equal(calls.length, 2);
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    const decided = approvalRows().find((r) => r.event === "axis.approval.decided");
+    assert.equal(out.event.lease_id, decided.lease_id);
+    assert.doesNotMatch(out.mcpText, /held for approval|asked for/);
+  });
+});
+
+test("an approval that lands while the denied write still runs, then a turn that does not carry it: not run again on that turn's lease", async () => {
+  // The approved lease's workspace is seeded, and so its decision settled,
+  // only once seeded() is called.
+  let seeding = null;
+  const leaseCgroups = { quiet: () => seeding ?? true, release: async () => {}, close: async () => {} };
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    let seeded;
+    seeding = new Promise((r) => { seeded = r; });
+    await admin({ op: "approve", approval_id: id });
+    await waitFor(() => approvalRows().some((r) => r.event === "axis.approval.decided"));
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    seeded(true);
+    const out = await run;
+    assert.equal(calls.length, 1);
+    assert.equal(out.event.envelope, "ReadOnly");
+    const next = await gw.runTool("echo next");
+    assert.equal(next.event.envelope, "ReadOnly");
+    assert.notEqual(out.event.lease_id, next.event.lease_id);
+  }, { gwOpts: { leaseCgroups } });
+});
+
+test("a denial that lands while the denied write still runs: not run again, and told the approver denied it, not to wait", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    await gw.approvalsSettled();
+    release();
+    const out = await run;
+    assert.equal(calls.length, 1);
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.doesNotMatch(out.mcpText, /wait for/);
+  });
+});
+
+test("an edit the held lease denies waits for the approver too; approved, it runs again on the minted lease", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const calls = [];
+    const exec = async (cmd) => {
+      calls.push(cmd);
+      return calls.length === 1
+        ? { code: 1, stdout: "", stderr: "calc.py: permission denied (this turn may not do that here)\n", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 }
+        : okExec();
+    };
+    let settled = false;
+    const run = gw
+      .runFileTool("edit", { file_path: "calc.py", old_string: "a - b", new_string: "a + b" }, exec)
+      .finally(() => { settled = true; });
+    await waitFor(() => calls.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(settled, false, "the denied edit waits for the decision");
+
+    await admin({ op: "approve", approval_id: id });
+    const out = await run;
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(calls.length, 2);
+  });
+});
+
+test("the session's user sees the hold at the session door, not through the model: pending, the call waiting, who approved it, and gone with the next turn", async () => {
+  const doorAt =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\gas-test-door-${randomUUID().slice(0, 8)}`
+      : join(tmpdir(), `gas-door-${randomUUID().slice(0, 8)}.sock`);
+  const sessionDoor = {
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null),
+  };
+  await withApprover(
+    async ({ gw, approver, admin }) => {
+      await gw.door.listen();
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+      const held = async () => (await askSessionDoor(gw.door.path)).body.held ?? null;
+      assert.equal(await held(), null);
+
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await waitFor(() => approver.pending.size === 1);
+      const pending = await held();
+      assert.deepEqual(
+        [pending.state, pending.envelope, pending.category, pending.waiting, pending.decided_by],
+        ["pending", "WriteCapable", "Remediation", 0, null],
+      );
+      assert.match(pending.note, /held for approval/);
+      assert.match(holdLine(pending), /^turn \d+ asks for WriteCapable \(Remediation\): held for approval since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+
+      const { exec, calls } = deniedThenOk();
+      const run = gw.runTool("touch notes.md", exec);
+      await waitFor(() => calls.length === 1);
+      let waiting = await held();
+      for (let i = 0; i < 100 && waiting.waiting !== 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+        waiting = await held();
+      }
+      assert.match(holdLine(waiting), /; 1 call waiting for the decision$/);
+
+      await admin({ op: "approve", approval_id: pending.approval_id });
+      await run;
+      const approved = await held();
+      assert.deepEqual([approved.state, approved.decided_by, approved.waiting, approved.note], ["approved", "bob", 0, null]);
+      assert.match(holdLine(approved), /^turn \d+: WriteCapable \(Remediation\) approved by bob at \S+Z$/);
+
+      await gw.classifyRequest(newTurn("run the tests"));
+      assert.equal(await held(), null, "a turn that asks for something else does not carry it");
+    },
+    { env: { GATEWAY_SESSION_DOOR: doorAt, GAS_LAYOUT: "user" }, gwOpts: { sessionDoor } },
+  );
+});
+
+test("a denied write that waited is told the approver denied it, not to wait", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls } = deniedThenOk();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    const out = await run;
+    assert.equal(calls.length, 1, "not run again");
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.doesNotMatch(out.mcpText, /wait for/);
+  });
+});
+
+test("while held, a failure that is not a denied write does not wait, and a wait that runs out returns the held note", async () => {
+  await withApprover(async ({ gw, approver }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const noMatch = async () => ({ code: 1, stdout: "", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+    const t0 = Date.now();
+    const grep = await gw.runTool("grep -r nothing .", noMatch);
+    assert.equal(grep.result.code, 1);
+    assert.ok(Date.now() - t0 < 300, "returned without waiting");
+    assert.equal(approver.pending.size, 1);
+
+    const out = await gw.runTool("touch notes.md", deniedWrite);
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, HELD);
+  }, { env: { GAS_HOLD_WAIT_S: "0.2" } });
+});
+
+test("while held, a call denied a path outside the sandbox does not wait, and is told no approval changes that", async () => {
+  await withApprover(async ({ gw, approver }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const host = "/home/dev1/work/testbed/calc.py";
+    const denied = (stderr) => async () => ({ code: 1, stdout: "", stderr, stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+    const t0 = Date.now();
+    const edit = await gw.runFileTool(
+      "edit",
+      { file_path: host, old_string: "a - b", new_string: "a + b" },
+      denied(`${host}: permission denied (this turn may not do that here)\n`),
+    );
+    const sed = await gw.runTool(`sed -i s/a/b/ ${host}`, denied(`sed: couldn't open temporary file ${host}.tmp: Permission denied`));
+    assert.ok(Date.now() - t0 < 2000, "returned without waiting");
+    assert.equal(approver.pending.size, 1, "the hold is still pending");
+    for (const out of [edit, sed]) {
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.match(out.mcpText, /\/home\/dev1\/work\/testbed\/calc\.py(\.tmp)? is not in this sandbox, and no approval changes that: /);
+      assert.doesNotMatch(out.mcpText, /wait for the approver/);
+    }
+  }, { env: { GAS_HOLD_WAIT_S: "30" } });
+});
+
+test("Claude Code's background request (no tools, after the conversation offered some) opens no turn, so the held turn's approval still applies", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    const tools = [{ name: "mcp__axis__run", input_schema: { type: "object" } }];
+    const first = await gw.classifyRequest({ tools, messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
+    assert.equal(first.classified, true);
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+
+    const side = await gw.classifyRequest({
+      messages: [{ role: "user", content: "Write a 5-10 word title for: apply the fix and patch the production file" }],
+    });
+    assert.equal(side.classified, false);
+    assert.equal(side.turn, first.turn);
+    assert.equal(approver.pending.size, 1, "no second approval");
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+  });
+});
+
+const FIX = "apply the fix and patch the production file";
+const carriedRows = (approvalRows) => approvalRows().filter((r) => r.event === "axis.approval.carried");
+
+test("approved, a \"try again\" that asks for no more keeps the approved lease, and the carry is recorded", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    const first = await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    const approved = await gw.runTool("echo approved");
+    assert.equal(approved.event.envelope, "WriteCapable");
+
+    const next = await gw.classifyRequest(newTurn("try again"));
+    assert.equal(next.turn, first.turn + 1);
+    const after = await gw.runTool("echo again");
+    assert.equal(after.event.envelope, "WriteCapable");
+    assert.equal(after.event.lease_id, approved.event.lease_id);
+    assert.equal(approver.pending.size, 0, "no new approval");
+    const [carried] = carriedRows(approvalRows);
+    assert.deepEqual(
+      [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.envelope, carried.lease_id],
+      [id, "approved", first.turn, next.turn, "WriteCapable", approved.event.lease_id],
+    );
+  });
+});
+
+test("while pending, a \"try again\" keeps the hold, and the approval applies to it instead of going stale", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await gw.classifyRequest(newTurn("try again"));
+    assert.equal(gw.identity.held?.approval_id, id);
+    assert.equal(carriedRows(approvalRows)[0].state, "pending");
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+  });
+});
+
+test("approved, a turn of another category, or any turn with carry off, ends the approved lease as before", async () => {
+  for (const [prompt, env] of [["investigate the logs", {}], ["try again", { GAS_APPROVAL_CARRY_S: "0" }]]) {
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      await gw.classifyRequest(newTurn(prompt));
+      const after = await gw.runTool("echo next");
+      assert.equal(after.event.envelope, "ReadOnly", prompt);
+      assert.notEqual(after.event.lease_id, approved.event.lease_id);
+      assert.deepEqual(carriedRows(approvalRows), []);
+    }, { env });
+  }
+});
+
+test("a change to the catalog the approval was asked under: the decision mints nothing, and an approved grant does not carry", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "epoch-"));
+  const catalog = join(dir, "catalog.json");
+  const original = readFileSync(defaultCatalogPath(), "utf8");
+  try {
+    writeFileSync(catalog, original);
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      writeFileSync(catalog, `${original}\n`);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "epoch_changed");
+      assert.equal((await gw.runTool("echo x")).event.envelope, "ReadOnly");
+    }, { env: { AXIS_CATALOG: catalog } });
+
+    writeFileSync(catalog, original);
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
+      writeFileSync(catalog, `${original}\n`);
+      await gw.classifyRequest(newTurn("try again"));
+      assert.equal((await gw.runTool("echo next")).event.envelope, "ReadOnly");
+      assert.deepEqual(carriedRows(approvalRows), []);
+    }, { env: { AXIS_CATALOG: catalog } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("without tools offered first, a tool-less request is still a turn (as before)", async () => {
+  await withApprover(async ({ gw }) => {
+    const first = await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    const second = await gw.classifyRequest(newTurn("investigate the logs"));
+    assert.equal(second.classified, true);
+    assert.equal(second.turn, first.turn + 1);
+  });
+});
+
+test("denied or expired, a failed call says the turn stays ReadOnly, not to wait; the next turn starts with no hold", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    await gw.approvalsSettled();
+    const failed = await gw.runTool("touch notes.md", deniedWrite);
+    assert.match(failed.mcpText, /asked for WriteCapable( \([^)]+\))?, and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.doesNotMatch(failed.mcpText, /wait for/);
+
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    await gw.runTool("echo next");
+    assert.equal(gw.identity.held, null);
+  });
+  await withApprover(
+    async ({ gw, approver }) => {
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await waitFor(() => approver.pending.size === 1);
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.match((await gw.runTool("touch notes.md", deniedWrite)).mcpText, /and its approval expired with no decision: the turn stays ReadOnly\]$/);
+    },
+    { timeoutS: 0.2 },
+  );
+});
+
+test("with no approver service, a held turn's failed call says it needs one and stays ReadOnly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "no-approver-"));
+  const gw = createUnifiedGateway({
+    env: {
+      AUDIT_DB: join(dir, "audit.db"),
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: `noappr-${randomUUID().slice(0, 8)}`,
+      AXIS_USER: "alice",
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_POLICY_ENGINES: "none",
+    },
+    exec: okExec,
+  });
+  try {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    const failed = await gw.runTool("touch notes.md", deniedWrite);
+    assert.equal(failed.event.envelope, "ReadOnly");
+    assert.match(failed.mcpText, /asked for WriteCapable( \([^)]+\))?, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
+    assert.equal(gw.identity.held.state, "no_approver");
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("an approval for a turn the user has moved past is stale and mints nothing", async () => {
   await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
@@ -292,6 +813,57 @@ test("an approval for a turn the user has moved past is stale and mints nothing"
     assert.equal(db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get().n, 0);
     db.close();
   });
+});
+
+test("a held turn the harness re-sends stays the one held turn: no second hold, no second approval request", async () => {
+  const api = await startFakeAnthropic();
+  const upstream = { LEMON_UPSTREAM: api.url, LEMON_TRANSLATE_LOCAL: "0", DEVICE_SAMPLE_INTERVAL_MS: "0" };
+  try {
+    await withApprover(
+      async ({ gw, env, approver, admin, approvalRows }) => {
+        await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+        const post = async () => {
+          const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "m", max_tokens: 16, messages: [{ role: "user", content: "apply the fix and patch the production file" }] }),
+          });
+          await res.text();
+          return res.status;
+        };
+        try {
+          assert.equal(await post(), 200);
+          const held = gw.identity.turnLeaseId;
+          await waitFor(() => approver.pending.size === 1);
+          assert.equal(await post(), 200);
+          assert.equal(gw.identity.turnLeaseId, held);
+          assert.equal((await gw.runTool("echo attempt")).event.envelope, "ReadOnly");
+          assert.equal(approver.pending.size, 1);
+          assert.deepEqual(approvalRows().map((r) => [r.event, r.held_lease_id]), [["axis.approval.pending", held]]);
+          const db = new Database(env.AUDIT_DB, { readonly: true });
+          try {
+            const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").get().lease_id;
+            assert.deepEqual(db.prepare("SELECT lease_id, envelope FROM leases WHERE parent_lease_id = ?").all(root), [{ lease_id: held, envelope: "ReadOnly" }]);
+            assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE event = 'llm.turn_classified'").get().n, 1);
+          } finally {
+            db.close();
+          }
+
+          // The approval asked for on the first send still decides that turn.
+          const [id] = approver.pending.keys();
+          await admin({ op: "approve", approval_id: id });
+          await gw.approvalsSettled();
+          assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+          assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+        } finally {
+          await new Promise((r) => gw.httpServer.close(r));
+        }
+      },
+      { env: upstream },
+    );
+  } finally {
+    await api.close();
+  }
 });
 
 test("stop revokes the session's leases; the next call refuses", async () => {
@@ -329,6 +901,78 @@ test("a gateway connection closing abandons its pending requests", async () => {
     socket.destroy();
     await waitFor(() => approver.pending.size === 0);
   });
+});
+
+test("--clear-taint is refused on a held command or fetch and on a cleared taint, and an approve is answered with what the gateway did with it", async () => {
+  await withApprover(
+    async ({ admin, sockets }) => {
+      const taint = { taint_id: "t", since_turn: 2, reasons: ["outside_source"], tools: ["mcp__qa__ask"], rule_ids: [], evidence: [] };
+      const reports = { t1: { cleared: true }, t2: { cleared: false, why: "the session's taint was already cleared" } };
+      const socket = net.createConnection(sockets.gateway);
+      const queued = new Set();
+      readLines(socket, (msg) => {
+        if (msg.type === "queued") queued.add(msg.approval_id);
+        if (msg.type === "decision" && msg.clear_taint && reports[msg.approval_id]) {
+          send(socket, { op: "applied", approval_id: msg.approval_id, clear_taint: reports[msg.approval_id] });
+        }
+      });
+      await new Promise((r) => socket.on("connect", r));
+      const ask = (approval) => send(socket, { op: "request", approval: { session: "s", turn: 3, taint, ...approval } });
+      ask({ approval_id: "c1", kind: "command", command: "rm -rf build" });
+      ask({ approval_id: "f1", kind: "web_fetch", url: "https://example.com/" });
+      ask({ approval_id: "t0", envelope: "WriteCapable", taint: { ...taint, cleared: { by: "bob", reason: "read it: docs", turn: 2, at: 1 } } });
+      for (const id of ["t1", "t2", "t3"]) ask({ approval_id: id, envelope: "WriteCapable" });
+      await waitFor(() => queued.size === 6);
+
+      const clear = (id) => admin({ op: "approve", approval_id: id, clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.match((await clear("c1")).error, /this is a held command, and a taint is cleared on a held turn/);
+      assert.match((await clear("f1")).error, /this is a held fetch, and a taint is cleared on a held turn/);
+      const listed = (await admin({ op: "list" })).pending.find((p) => p.approval_id === "t0");
+      assert.deepEqual(listed.taint.cleared, { by: "bob", reason: "read it: docs", turn: 2, at: 1 });
+      assert.match((await clear("t0")).error, /already cleared, by bob/);
+
+      assert.deepEqual((await clear("t1")).clear_taint, { cleared: true, why: null });
+      assert.deepEqual((await clear("t2")).clear_taint, { cleared: false, why: "the session's taint was already cleared" });
+      assert.deepEqual((await clear("t3")).clear_taint, { cleared: null, why: "the gateway did not say whether it cleared the taint" });
+      assert.deepEqual(await admin({ op: "approve", approval_id: "c1" }), { type: "ok", approver: "bob" }, "without --clear-taint it is approved");
+      socket.destroy();
+    },
+    { approverOpts: { clearReportS: 0.2 } },
+  );
+});
+
+test("with a broker to record in, an approve that clears a taint is still answered with what the gateway did", async () => {
+  const records = [];
+  const recordApproval = async (r) => {
+    records.push(r.approval_id);
+    return { ok: true };
+  };
+  await withApprover(
+    async ({ admin, sockets }) => {
+      const taint = { taint_id: "t", since_turn: 2, reasons: ["outside_source"], tools: ["mcp__qa__ask"], rule_ids: [], evidence: [] };
+      const socket = net.createConnection(sockets.gateway);
+      let queued = false;
+      readLines(socket, (msg) => {
+        if (msg.type === "queued") queued = true;
+        if (msg.type === "decision" && msg.clear_taint) send(socket, { op: "applied", approval_id: msg.approval_id, clear_taint: { cleared: true } });
+      });
+      await new Promise((r) => socket.on("connect", r));
+      const cleared = { ...taint, cleared: { by: "bob", reason: "read it: docs", turn: 2, at: 1 } };
+      send(socket, { op: "request", approval: { approval_id: "t0", session: "s", turn: 2, envelope: "WriteCapable", taint: cleared } });
+      await waitFor(() => queued);
+      queued = false;
+      const refused = await admin({ op: "approve", approval_id: "t0", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.match(refused.error, /already cleared/);
+      assert.deepEqual(records, [], "a refused clear is not recorded with the broker");
+      send(socket, { op: "request", approval: { approval_id: "t1", session: "s", turn: 3, envelope: "WriteCapable", taint } });
+      await waitFor(() => queued);
+      const reply = await admin({ op: "approve", approval_id: "t1", clear_taint: { reason: "read the answer: plain documentation" } });
+      assert.deepEqual(reply, { type: "ok", approver: "bob", clear_taint: { cleared: true, why: null } });
+      assert.deepEqual(records, ["t1"]);
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval, clearReportS: 0.2 } },
+  );
 });
 
 test("production refuses an approver socket owned by the gateway's own uid", { skip: process.platform === "win32" && "no uids; on Windows the approver runs as the desk user" }, async () => {

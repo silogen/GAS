@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | ledger_state_mismatch |
-//                           guard_unavailable |
+//                           guard_unavailable | workspace_not_seeded |
 //                           conflicting_intent | principal_mismatch |
 //                           lease_revoked | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
@@ -31,7 +31,8 @@ import { createHash } from "node:crypto";
 //   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
 //   principal_mismatch > lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
-//   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
+//   resume_unresolved > stale_epoch > cross_lease_state > workspace_not_seeded >
+//   require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
@@ -61,6 +62,9 @@ import { createHash } from "node:crypto";
 // (`..`, absolute, mount EXDEV). export_symlink is freeze: a named export
 // path is a symlink or crosses a recorded pack skip. The packer skips links
 // (never follows) so session-end still gets the rest of the tree.
+// workspace_not_seeded is the turn's lease without the work's latest files:
+// they are behind a sandbox that has not handed them back (workspace_seed.js).
+// An approval would be asked for a call that cannot run, so it comes first.
 // export_too_many is the inode cap. These are not a generic tar failure.
 // writer_lease_revoked / writer_ancestor_revoked / writer_walk_truncated are
 // grant-mint liveness: the authority behind the freeze bytes, not the caller.
@@ -68,7 +72,8 @@ import { createHash } from "node:crypto";
 // epoch so it is not produced in this patch. Unmapped reasons are terminal.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. Filled kinds today: policy, envelope, chokepoint, harness when those
-// sources exist, and ingress for each tool result that tainted the session
+// sources exist, memory on every admission (the project memory in force), and
+// ingress for each tool result that tainted the session
 // (shared/ingress.js). skill / retrieve / parent_skill / attach / base_model
 // stay unused until a skill store exists. Not a third identity namespace. Not ground truth.
 
@@ -77,6 +82,7 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
+  workspace_not_seeded: "workspace_not_seeded",
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
@@ -154,6 +160,8 @@ export const EVIDENCE_KIND = {
   attach: "attach",
   base_model: "base_model",
   ingress: "ingress",
+  memory: "memory",
+  plan: "plan",
 };
 
 export function digestOf(value) {
@@ -162,14 +170,19 @@ export function digestOf(value) {
   return `sha256:${createHash("sha256").update(s).digest("hex")}`;
 }
 
-/** Citations we can back from the live admit path. Omit kinds with no source.
- *  `ingress` is the digests of the tool results that tainted the session; the
- *  newest 16 are cited. Do not invent skill / retrieve / attach / base_model. */
+/** Citations we can back from the live admit path. Omit kinds with no source,
+ *  except `memory`, which every admission cites (shared/harness_launch.js
+ *  memoryEvidence): a digest, or null with the reason, so a record without it
+ *  is one written before the field existed. `ingress` is the digests of the
+ *  tool results that tainted the session; the newest 16 are cited. Do not
+ *  invent skill / retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
   chokepoint = null,
   harness = null,
+  memory = { digest: null, reason: "no_launch_record" },
+  plan = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -187,6 +200,11 @@ export function citeAdmissionEvidence({
       digest: digestOf(version ? `${name}@${version}` : String(name)),
     });
   }
+  const cited = { kind: EVIDENCE_KIND.memory, digest: typeof memory?.digest === "string" ? memory.digest : null };
+  if (memory?.reason) cited.reason = String(memory.reason);
+  out.push(cited);
+  // The approved plan the acting lease was minted for (an execution lease only).
+  if (typeof plan === "string" && plan) out.push({ kind: EVIDENCE_KIND.plan, digest: plan });
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
   }
@@ -225,14 +243,13 @@ function normalizeEvidence(evidence) {
     const kind = item.kind;
     const digest = item.digest ?? null;
     if (!EVIDENCE_KINDS.has(kind)) {
-      throw new Error(
-        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model|ingress, got ${kind}`,
-      );
+      throw new Error(`admission.evidence.kind must be ${[...EVIDENCE_KINDS].join("|")}, got ${kind}`);
     }
     if (digest != null && typeof digest !== "string") {
       throw new Error(`admission.evidence[${i}].digest must be string or null`);
     }
-    return { kind, digest };
+    // Why a citation has no digest, or what its digest stands for (memory: the state when none was passed).
+    return typeof item.reason === "string" && item.reason ? { kind, digest, reason: item.reason.slice(0, 64) } : { kind, digest };
   });
 }
 
@@ -292,6 +309,7 @@ function infraAdmission(reason, evidence = []) {
  *   auditRequired: boolean,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
  *   leaseExpired?: boolean,
@@ -314,6 +332,7 @@ export function planAdmission({
   auditRequired: required,
   policyWouldDeny = false,
   guardUnavailable = false,
+  workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
   leaseExpired = false,
@@ -501,6 +520,15 @@ export function planAdmission({
         approver: null,
         evidence,
       }),
+    };
+  }
+  if (workspaceNotSeeded) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.workspace_not_seeded,
+      policyAdmission: infraAdmission("workspace_not_seeded", evidence),
     };
   }
   if (requireApproval) {

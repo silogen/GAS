@@ -86,8 +86,34 @@ if [ "${GAS_CONVERSATION:-on}" != off ]; then
   _CC_CONVERSATION=("$GAS_CONVERSATION_FLAG" "$GAS_HARNESS_CONVERSATION_ID")
 fi
 
+# What the launch opens of Claude Code itself (stack/shared/harness_launch.js):
+# by default its todo list (GAS_HARNESS_TOOLS=bookkeeping; none keeps the launch
+# --bare), and with GAS_PROJECT_MEMORY=on the repository's CLAUDE.md, read from
+# the work's pinned commit and screened, in the system prompt. The record goes
+# to the connector, which writes it on axis.session_start.
+_CC_MEMORY=()
+if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
+  _launch="$(node "$_HERE/../../../stack/scripts/harness_launch.mjs" plan --workdir "$(pwd -P)" --mcp-config "$MCP_JSON")" \
+    || { echo "claude_job: cannot plan what the launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY)" >&2; exit 2; }
+  eval "$_launch"
+  MCP_JSON="$GAS_MCP_CONFIG"
+  if [ -n "${GAS_PROJECT_MEMORY_FILE:-}" ]; then
+    _CC_MEMORY=(--append-system-prompt "$(cat "$GAS_PROJECT_MEMORY_FILE")")
+    rm -rf "$(dirname "$GAS_PROJECT_MEMORY_FILE")"
+  fi
+fi
+
+# Planning through GAS (axis_planning_on): submit_plan, ask_user and the
+# permission tool wait for a person at GAS's approver, so a tool call may wait
+# as long as the approver does.
+if axis_planning_on; then
+  export MCP_TOOL_TIMEOUT="${MCP_TOOL_TIMEOUT:-660000}"
+fi
+
 _CC_GATE=(
   "${AXIS_ISOLATION[@]}"
+  ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"}
+  ${_CC_MEMORY[@]+"${_CC_MEMORY[@]}"}
   ${_CC_CONVERSATION[@]+"${_CC_CONVERSATION[@]}"}
   --settings "$_CC_SETTINGS"
   --mcp-config "$MCP_JSON"

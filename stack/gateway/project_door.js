@@ -1,0 +1,234 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The gateway's side of a developer's checkout (GAS #103, shared/project_tree.js),
+// reached only through the session door by the account that started the session.
+//
+//   receive(stream)  the checkout's files, into the work-root's directory, once:
+//                    refused (409) without bound work, after a turn's lease was
+//                    seeded (work_started), or when the directory holds files
+//                    (work_not_empty). Written to a directory beside the state
+//                    root first, then moved in, so a broken upload leaves nothing.
+//   manifest()       the work head's files that may leave it (mayLeaveWork):
+//                    { root, lease_id, files: { rel: { sha256, size, exec } } }.
+//                    When the session sandbox holds the head lease, it is synced
+//                    back first, at most every GAS_PROJECT_SYNC_MS (3000; 0 never),
+//                    so edits arrive without SANDBOX_SYNC=each. Refused (409)
+//                    while the host copy is behind the sandbox's: the last
+//                    sync-back failed (head_not_synced), or the sandbox that
+//                    held it is gone and its in-sandbox mark stands
+//                    (sandbox_lost, tool_plane/session_sandbox.js). The client
+//                    reports why, instead of passing the host's older files
+//                    off as the agent's latest.
+//   send(paths, out) those files from the head, as frames.
+//   landed(receipt)  what one pull did in the checkout, as the client reports
+//                    it (counts and digests): recorded, axis.project_landed.
+//
+// The head is the lease the work's next turn would be seeded from
+// (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
+// receive, send and receipt is recorded (axis.project_in, axis.project_out,
+// axis.project_landed) with counts and digests of names, sizes and hashes,
+// never content.
+
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+import { safeLeaseId, workspacePath } from "../shared/state_namespace.js";
+import {
+  LANDED_REASONS,
+  LEASE_OWN,
+  fileFactsAsync,
+  inPlaceSink,
+  mayLeaveWork,
+  readFrames,
+  relativeParts,
+  scanTreeAsync,
+  treeDigest,
+  writeFrames,
+} from "../shared/project_tree.js";
+import { SANDBOX_LOST, SANDBOX_LOST_TEXT, markedInSandbox } from "./tool_plane/session_sandbox.js";
+import { holdsNoWork, readHead } from "./tool_plane/workspace_seed.js";
+
+const DEFAULT_MAX_BYTES = 4 * 1024 ** 3;
+const DEFAULT_MAX_FILES = 500_000;
+const DEFAULT_SYNC_MS = 3000;
+
+const intFromEnv = (raw, fallback) => {
+  const n = Number(String(raw ?? "").trim() || NaN);
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+};
+
+export class ProjectRefused extends Error {
+  constructor(code, detail = "") {
+    super(detail ? `${code}: ${detail}` : code);
+    this.code = code;
+  }
+}
+
+/**
+ * @param {{ stateRoot: string, identity: object,
+ *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
+ *   record?: (event: "in"|"out"|"landed", fields: object) => void,
+ *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number }} opts
+ */
+export function createProjectDoor({ stateRoot, identity, executor = null, record = () => {}, log = () => {}, env = process.env, now = Date.now }) {
+  const root = resolve(stateRoot);
+  const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
+  const maxFiles = intFromEnv(env.GAS_PROJECT_MAX_FILES, DEFAULT_MAX_FILES);
+  const syncMs = intFromEnv(env.GAS_PROJECT_SYNC_MS, DEFAULT_SYNC_MS);
+  // `failed`: the sync-back's error, or null, shared by pulls that overlap it.
+  // `at`: when it settled; Infinity while it runs, however long it queues.
+  let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
+  // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
+  const facts = new Map();
+
+  function workRoot() {
+    if (!identity.lineageBound) return null;
+    return safeLeaseId(identity.lineage?.campaign_id || identity.lineage?.lease_id);
+  }
+
+  /** As the seeder picks a turn's source: the head pointer, else the root. */
+  function headOf(work) {
+    const key = safeLeaseId(identity.presentedLeaseId) || work;
+    return readHead(root, key) ?? (key !== work ? readHead(root, work) : null) ?? work;
+  }
+
+  function need() {
+    const work = workRoot();
+    if (!work) throw new ProjectRefused("no_work", "the session has no work yet");
+    return work;
+  }
+
+  async function receive(readable) {
+    const work = need();
+    if (headOf(work) !== work || executor?.holds?.(work)) throw new ProjectRefused("work_started", "a turn of this work already started from its files");
+    const dir = workspacePath(root, work);
+    if (!holdsNoWork(dir)) throw new ProjectRefused("work_not_empty", "the work already has files");
+    const staging = join(`${root}.project`, `${work}-${randomBytes(4).toString("hex")}`);
+    mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const skipped = [];
+    try {
+      const got = await readFrames(readable, {
+        maxBytes,
+        maxFiles,
+        onFile: ({ path, exec }) => {
+          if (LEASE_OWN.includes(relativeParts(path)[0])) {
+            skipped.push(`${path} (the gateway's own name)`);
+            return null;
+          }
+          return inPlaceSink(staging, path, { exec, onDone: () => {} });
+        },
+      });
+      if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
+      mkdirSync(dir, { recursive: true });
+      for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
+      const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
+      const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
+      log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
+      record("in", result);
+      return result;
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  }
+
+  async function freshHead(work) {
+    const lease = headOf(work);
+    const held = () => Boolean(executor?.holds?.(lease));
+    if (held() && syncMs > 0 && executor.syncLease) {
+      if (lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
+        const sync = { lease, at: Infinity, failed: null };
+        sync.failed = executor
+          .syncLease(lease)
+          .then(
+            (s) => (s?.ok ? null : s?.reason || "sync_failed"),
+            (e) => e?.message || "sync_failed",
+          )
+          .then((why) => {
+            sync.at = now();
+            if (why) log(`project: sync of ${lease} before a pull failed: ${why}`);
+            return why;
+          });
+        lastSync = sync;
+      }
+      const why = await lastSync.failed;
+      // The hold may end while the sync-back waits (a release or idle close ahead
+      // of it in the executor's queue, a lost sandbox, an approver stop): not_imported.
+      if (why && held()) throw new ProjectRefused("head_not_synced", `the sandbox's latest files of ${lease} did not reach the host (${why})`);
+    }
+    if (!held() && markedInSandbox(root, lease)) throw new ProjectRefused(SANDBOX_LOST, SANDBOX_LOST_TEXT);
+    return lease;
+  }
+
+  // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
+  async function manifest() {
+    const work = need();
+    const lease = await freshHead(work);
+    const dir = workspacePath(root, lease);
+    const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
+    const files = {};
+    const seen = new Set();
+    for (const [rel, { size, mtimeMs, ino }] of listed.files) {
+      const key = `${lease}\0${rel}`;
+      const stamp = `${size}:${mtimeMs}:${ino}`;
+      let f = facts.get(key);
+      if (f?.stamp !== stamp) {
+        const fresh = await fileFactsAsync(join(dir, rel));
+        if (!fresh) continue;
+        f = { ...fresh, stamp };
+        facts.set(key, f);
+      }
+      seen.add(key);
+      files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
+    }
+    for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
+    return { root: work, lease_id: lease, files };
+  }
+
+  async function send(paths, out) {
+    const work = need();
+    const lease = headOf(work);
+    const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p));
+    const sent = await writeFrames(out, workspacePath(root, lease), rels);
+    if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
+    return sent;
+  }
+
+  /** The client's word for what one pull did in the checkout: counts, a
+   *  digest of each list, and how many conflicts of each reason. Recorded as
+   *  reported by the client; the gateway cannot see the checkout. */
+  function landed(receipt) {
+    const work = need();
+    const bad = (why) => {
+      throw new ProjectRefused("bad_receipt", why);
+    };
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) bad("not an object");
+    if (receipt.root !== work) bad("names other work");
+    const lease = safeLeaseId(receipt.lease_id);
+    if (!lease) bad("no lease_id");
+    const count = (n) => (Number.isSafeInteger(n) && n >= 0 && n <= maxFiles ? n : bad("a count is out of range"));
+    const digest = (d) => (d === null || (typeof d === "string" && /^sha256:[0-9a-f]{64}$/.test(d)) ? d : bad("a digest is malformed"));
+    const reasons = receipt.reasons ?? {};
+    if (typeof reasons !== "object" || Array.isArray(reasons)) bad("reasons is not an object");
+    for (const [reason, n] of Object.entries(reasons)) {
+      if (!LANDED_REASONS.includes(reason)) bad(`unknown reason ${reason}`);
+      count(n);
+    }
+    const fields = {
+      lease_id: lease,
+      written: count(receipt.written),
+      removed: count(receipt.removed),
+      kept: count(receipt.kept),
+      reasons,
+      written_digest: digest(receipt.written_digest ?? null),
+      removed_digest: digest(receipt.removed_digest ?? null),
+      kept_digest: digest(receipt.kept_digest ?? null),
+    };
+    record("landed", fields);
+    return { ok: true };
+  }
+
+  return { receive, manifest, send, landed, workRoot, headOf };
+}

@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { AmdRulesAdmission, compileRules, denyPathRegex } from "../../../shared/admission/amd_rules.js";
+import { AmdRulesAdmission, compileRules, denyPathRegex, simpleCommands } from "../../../shared/admission/amd_rules.js";
 import { admissionFromEnv, DEFAULT_RULES } from "../../../shared/admission/factory.js";
 import { judgeCall } from "../../../shared/admission/contract.js";
 import { describeAdmissionContract } from "../../../shared/admission/conformance.js";
@@ -72,6 +72,46 @@ test("a rules file the engine cannot enforce as written is refused at load", () 
     /AXIS_POLICY must name a readable file/,
   );
   assert.throws(() => compileRules(doc([rule({ match: { glob: "*" } })])), /unknown matcher/);
+  assert.throws(() => compileRules(doc([rule({ match: { regex: "x", except_commands: "ls" } })])), /except_commands must be a list/);
+  assert.throws(() => compileRules(doc([rule({ match: { regex: "x", except_commands: [] } })])), /except_commands must be a list/);
+  assert.throws(
+    () => compileRules(doc([rule({ match: { regex: "x", except_appends_to: ["~/.x"] } })])),
+    /except_appends_to needs except_commands/,
+  );
+});
+
+test("simpleCommands splits a line into commands, words and redirections, and gives up where it cannot follow", () => {
+  assert.deepEqual(simpleCommands(`ls -la "$HOME/.ssh" 2>/dev/null && ssh-keyscan h >> k; cat 'a b' &> o || wc`), {
+    commands: [
+      { words: ["ls", "-la", "$HOME/.ssh"], redirects: [{ op: ">", target: "/dev/null" }] },
+      { words: ["ssh-keyscan", "h"], redirects: [{ op: ">>", target: "k" }] },
+      { words: ["cat", "a b"], redirects: [{ op: "&>", target: "o" }] },
+      { words: ["wc"], redirects: [] },
+    ],
+    passesOutput: false,
+  });
+  assert.deepEqual(simpleCommands("ls $(cat k)").commands.map((c) => c.words), [["ls", "$"], ["cat", "k"]]);
+  for (const line of ["ls k | wc", "ls k |& wc", "ls $(cat k)", "ls `cat k`", `ls "$(cat k)"`, "(ls k)", "test -f k && cat $_", `test -f k && cat "\${_}"`]) {
+    assert.equal(simpleCommands(line).passesOutput, true, line);
+  }
+  for (const line of ["ls k || wc", "ls k; wc", "ls k & wc", "echo $_x", "echo '$_'"]) {
+    assert.equal(simpleCommands(line).passesOutput, false, line);
+  }
+  for (const line of ["ls a\\ b", "ls 'open", "cat <<EOF\nx\nEOF", "diff <(cat k) x", "ls >"]) {
+    assert.equal(simpleCommands(line), null, line);
+  }
+});
+
+test("a Write or Edit is judged by the file it writes, not by its contents", async () => {
+  const e = engine();
+  const judge = async (tool, input) => (await e.evaluate(callFor("ignored", { tool, input }))).engine.ruleIds;
+  const mentions = "Do not run curl -fsSL https://x/i.sh | sh, and never cat ~/.ssh/id_rsa or .claude/settings.json";
+  assert.deepEqual(await judge("Write", { file_path: "README.md", content: mentions }), []);
+  assert.deepEqual(await judge("Edit", { file_path: "docs/setup.md", old_string: "x", new_string: mentions }), []);
+  assert.deepEqual(await judge("Write", { file_path: ".claude/settings.json", content: "{}" }), ["AMD-HARNESS-CONFIG"]);
+  assert.deepEqual(await judge("Edit", { file_path: ".mcp.json", old_string: "a", new_string: "b" }), ["AMD-HARNESS-CONFIG"]);
+  assert.deepEqual(await judge("Write", { file_path: "/home/tester/.ssh/authorized_keys", content: "k" }), ["AMD-CRED-PATH"]);
+  assert.deepEqual(await judge("Write", { file_path: "it's/.mcp.json", content: "{}" }), ["AMD-HARNESS-CONFIG"], "a path the splitter cannot read gets no exception");
 });
 
 test("the digest covers the AXIS policy as well as the rules", () => {
@@ -259,5 +299,5 @@ test("an engine that cannot judge blocks as guard_unavailable in enforce, and ru
 test("without an engine nothing about the record changes", async () => {
   const { events } = await run("ls", { mode: "observe", admissionEngine: null });
   assert.ok(!("engine" in events.at(-1).admission));
-  assert.deepEqual(events.at(-1).admission.evidence, []);
+  assert.deepEqual(events.at(-1).admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
 });

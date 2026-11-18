@@ -14,8 +14,10 @@ name: PR state label
 # fork code with a token that can write labels.
 
 on:
+  # `edited` covers a change of base branch, which moves a pull request between
+  # pr/stacked and pr/merge-ready without a push.
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   pull_request_review:
     types: [submitted, dismissed]
   # CI completing is what moves a pull request between merge-ready and blocked.

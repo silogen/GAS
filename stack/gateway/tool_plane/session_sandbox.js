@@ -42,7 +42,7 @@
 // whose backend is weaker than a microVM or that does not report AXIS
 // enforcing, and never falls back to host AXIS.
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
@@ -60,6 +60,9 @@ export const SANDBOX_REFUSED_CODE = 125;
 export const PACK_BLOCK_REASONS = new Set(["export_escape", "export_symlink", "export_too_many"]);
 /** Refusals after which the lease can never run again: release it. */
 export const RELEASE_ON = new Set(["lease_revoked", "lease_expired", "lease_completed", "stale_epoch", "unknown_lease"]);
+/** The refusals after which a lease never runs again. A stale epoch is not
+ *  one: the lease stays ACTIVE, and runs again once it is granted anew. */
+export const LEASE_ENDED_ON = new Set([...RELEASE_ON].filter((reason) => reason !== "stale_epoch"));
 
 export function packBlockReason(error) {
   const text = `${error?.kind || ""} ${error?.message || ""}`;
@@ -85,6 +88,25 @@ export function idleCloseMsFromEnv(env) {
 function syncError(e) {
   return packBlockReason(e) || e?.message || "sync_failed";
 }
+
+/** Holds `<lease id>` from a lease's first import into a session sandbox
+ *  until its directory came back. While it does, the host copy may be behind
+ *  the sandbox's, even once that sandbox, or the gateway, is gone. Beside
+ *  the state root, so no sandbox sees it. */
+export function inSandboxDir(stateRoot) {
+  return `${resolve(stateRoot)}.in-sandbox`;
+}
+
+/** Whether `leaseId` holds an in-sandbox mark under `stateRoot`. */
+export function markedInSandbox(stateRoot, leaseId) {
+  const id = safeLeaseId(leaseId);
+  return Boolean(id) && existsSync(join(inSandboxDir(stateRoot), id));
+}
+
+/** Why a lease whose host copy is behind a lost sandbox does not run. */
+export const SANDBOX_LOST = "sandbox_lost";
+export const SANDBOX_LOST_TEXT =
+  "the sandbox that ran this lease is gone and its latest files never reached the host, so nothing ran";
 
 /** Names, sizes and mtimes under dir; "" when it does not exist. */
 export function treeFingerprint(dir) {
@@ -184,10 +206,12 @@ export function harnessStartReasons(env = process.env) {
   const reasons = [];
   if (flag(env.GATEWAY_CHANNEL) && !envFlagOn(env.GATEWAY_CHANNEL)) reasons.push("HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1");
   if (!flag(env.SANDBOX_SOCKET)) reasons.push("HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper");
-  try {
-    harnessLaunchFromEnv(env);
-  } catch (e) {
-    reasons.push(e.message);
+  for (const check of [channelGidFromEnv, harnessLaunchFromEnv]) {
+    try {
+      check(env);
+    } catch (e) {
+      reasons.push(e.message);
+    }
   }
   return reasons;
 }
@@ -221,6 +245,17 @@ function firstRunState(cwd, mcp, apiKey) {
     customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
     projects: { [cwd]: { hasTrustDialogAccepted: true, ...(mcp ? { enabledMcpjsonServers: ["axis"] } : {}) } },
   });
+}
+
+/** GATEWAY_CHANNEL_GID: the group that may connect to the channel's http.sock,
+ *  the installed sandbox helper's (gas-channel-socket, which holds gas and
+ *  gas-sandbox). Null when unset: the channel directory is the gateway's alone.
+ *  Throws on a gid that is not one. */
+export function channelGidFromEnv(env = process.env) {
+  const raw = String(env.GATEWAY_CHANNEL_GID || "").trim();
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw)) throw new Error(`GATEWAY_CHANNEL_GID ${raw} is not a gid`);
+  return Number(raw);
 }
 
 /** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
@@ -314,7 +349,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -322,7 +357,9 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   if (!profile.hostFallback && !env.SANDBOX_SOCKET) {
     log("SANDBOX_PROFILE=high_assurance without SANDBOX_SOCKET: every run is refused");
   }
-  const harnessInVm = envFlagOn(env.HARNESS_IN_VM);
+  // harness: false for a session that only runs calls (the start gate's
+  // policy probe), whatever HARNESS_IN_VM says; it has no receipt for one.
+  const harnessInVm = harness && envFlagOn(env.HARNESS_IN_VM);
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,
@@ -488,11 +525,20 @@ export class SessionSandboxExecutor {
       this.log(`session sandbox not created: ${e.message}`);
       return refusedResult(errorKind(e), e.message);
     }
+    if (!this.leases.has(leaseId) && !this.unsynced.has(leaseId) && this.#held(leaseId)) {
+      return refusedResult(
+        SANDBOX_LOST,
+        SANDBOX_LOST_TEXT,
+      );
+    }
     let result;
     try {
       await this.#bringIn(sandbox, leaseId, dir);
       result = await sandbox.exec({
-        command: ulimitPrefix(env) + command,
+        // AXIS_ULIMIT_NPROC is sized from the host's processes, above the
+        // guest's hard limit: bash would refuse it and say so on every call.
+        // The lease's call cgroup caps the call's tasks here.
+        command: ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command,
         cwd: dir,
         policy,
         limits,
@@ -527,11 +573,23 @@ export class SessionSandboxExecutor {
     const inbox = treeFingerprint(join(this.stateRoot, dir, "inbox"));
     const seen = this.leases.get(leaseId);
     if (!seen && this.unsynced.has(leaseId)) {
-      this.unsynced.delete(leaseId);
+      // Until the inbox is in, the lease stays unsynced, so a failure here
+      // neither loses track of its sandbox copy nor lets close() destroy it.
       await sandbox.importPath(`${dir}/inbox`);
+      this.unsynced.delete(leaseId);
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (!seen) {
-      await sandbox.importPath(dir);
+      const heldBefore = this.#held(leaseId);
+      this.#hold(leaseId);
+      try {
+        await sandbox.importPath(dir);
+      } catch (e) {
+        // No command has run: the host copy is still the lease's only copy,
+        // so a transient failure must not leave a mark that reads as a lost
+        // sandbox. A mark an earlier sandbox left stays: its copy may be ahead.
+        if (!heldBefore) this.#handBack(leaseId);
+        throw e;
+      }
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (inbox !== seen.inboxSeen) {
       await sandbox.importPath(`${dir}/inbox`);
@@ -571,6 +629,11 @@ export class SessionSandboxExecutor {
     }
   }
 
+  /** Whether this sandbox runs the lease: its directory may be ahead of the host's. */
+  holds(leaseId) {
+    return this.leases.has(leaseId);
+  }
+
   /** Syncs the lease's directory back to the host without releasing it. */
   syncLease(leaseId) {
     return this.#serial(() => this.#syncLease(leaseId));
@@ -593,9 +656,12 @@ export class SessionSandboxExecutor {
         skipped: Array.isArray(synced?.skipped) ? synced.skipped : [],
       };
     } catch (e) {
-      const reason = packBlockReason(e) || e.message || "sync_failed";
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      return { ok: false, reason };
+      if (e.kind === "not_found") {
+        await this.#lost(sandbox);
+        return { ok: false, reason: SANDBOX_LOST };
+      }
+      return { ok: false, reason: packBlockReason(e) || e.message || "sync_failed" };
     }
   }
 
@@ -619,8 +685,14 @@ export class SessionSandboxExecutor {
     } catch {
       return { released: false, synced: null, error: null };
     }
-    const { synced, error } = await this.#syncBack(sandbox, leaseId, lease.dir);
-    if (!synced) this.unsynced.set(leaseId, lease.dir);
+    const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    if (gone) {
+      this.#emitRelease(sandbox, leaseId, SANDBOX_LOST, null, SANDBOX_LOST);
+      await this.#lost(sandbox);
+      return { released: true, synced: null, error: SANDBOX_LOST };
+    }
+    if (synced) this.#handBack(leaseId);
+    else this.unsynced.set(leaseId, lease.dir);
     this.log(`released ${leaseId} from sandbox ${sandbox.handle?.sandbox_id} (${reason})`);
     this.#emitRelease(sandbox, leaseId, reason, synced, error);
     return { released: true, synced, error };
@@ -629,18 +701,25 @@ export class SessionSandboxExecutor {
   async #syncBack(sandbox, leaseId, dir) {
     try {
       const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
-      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false };
+      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false };
     } catch (e) {
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind) };
+      // The helper no longer has the sandbox (reaped, or it restarted);
+      // unavailable may pass, so the lease waits for a retry instead.
+      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind), gone: e.kind === "not_found" };
     }
   }
 
   /** Before another lease copies this lease's directory: releases it with
    *  sync-back if this sandbox ran it. `current` is false when the sandbox
-   *  holds work of the lease that did not reach the host. */
-  settle(leaseId, { reason = "turn_end" } = {}) {
+   *  holds work of the lease that did not reach the host. With `keep`, a
+   *  lease the sandbox runs is synced back but not released: it may run on. */
+  settle(leaseId, { reason = "turn_end", keep = false } = {}) {
     return this.#serial(async () => {
+      if (this.leases.has(leaseId) && keep) {
+        const synced = await this.#syncLease(leaseId);
+        return synced.ok ? { current: true, inSandbox: true } : { current: false, inSandbox: true, error: synced.reason };
+      }
       if (this.leases.has(leaseId)) {
         const { synced, error } = await this.#releaseLease(leaseId, reason);
         return synced ? { current: true, inSandbox: true } : { current: false, inSandbox: true, error };
@@ -648,10 +727,11 @@ export class SessionSandboxExecutor {
       if (this.unsynced.has(leaseId)) {
         const sandbox = this.ready ? await this.ready.catch(() => null) : null;
         if (sandbox) await this.#retryUnsynced(sandbox, reason, [leaseId]);
-        return this.unsynced.has(leaseId)
-          ? { current: false, inSandbox: true, error: "sync_failed" }
-          : { current: true, inSandbox: true };
+        if (this.unsynced.has(leaseId)) return { current: false, inSandbox: true, error: "sync_failed" };
+        if (this.#held(leaseId)) return { current: false, inSandbox: true, error: SANDBOX_LOST };
+        return { current: true, inSandbox: true };
       }
+      if (this.#held(leaseId)) return { current: false, inSandbox: true, error: SANDBOX_LOST };
       return { current: true, inSandbox: false };
     });
   }
@@ -662,9 +742,14 @@ export class SessionSandboxExecutor {
     for (const leaseId of ids) {
       const dir = this.unsynced.get(leaseId);
       if (!dir) continue;
-      const { synced, error } = await this.#syncBack(sandbox, leaseId, dir);
+      const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, dir);
+      if (gone) {
+        await this.#lost(sandbox);
+        return;
+      }
       if (synced) {
         this.unsynced.delete(leaseId);
+        this.#handBack(leaseId);
         this.#emitRelease(sandbox, leaseId, reason, synced, null);
       } else {
         this.#emitSyncFailed(sandbox, leaseId, reason, error);
@@ -684,8 +769,9 @@ export class SessionSandboxExecutor {
       if (ready) sandbox = await ready.catch(() => null);
       if (sandbox) await this.#retryUnsynced(sandbox, reason);
       for (const leaseId of [...this.leases.keys()]) await this.#release(leaseId, reason);
+      const lost = !this.ready;
       this.ready = null;
-      if (!sandbox) return;
+      if (!sandbox || lost) return;
       if (this.unsynced.size) {
         this.log(
           `keeping session sandbox ${sandbox.handle?.sandbox_id} for the helper: ` +
@@ -724,7 +810,10 @@ export class SessionSandboxExecutor {
     const failed = results.filter(([, r]) => !r.synced);
     if (failed.length) {
       for (const [leaseId, r] of results) {
-        if (r.synced && this.unsynced.delete(leaseId)) this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+        if (r.synced && this.unsynced.delete(leaseId)) {
+          this.#handBack(leaseId);
+          this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+        }
       }
       for (const [leaseId, r] of failed) this.#emitSyncFailed(sandbox, leaseId, "idle", r.error);
       this.log(
@@ -733,7 +822,10 @@ export class SessionSandboxExecutor {
       );
       return;
     }
-    for (const [leaseId, r] of results) this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+    for (const [leaseId, r] of results) {
+      this.#handBack(leaseId);
+      this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+    }
     this.leases.clear();
     this.unsynced.clear();
     this.ready = null;
@@ -755,7 +847,9 @@ export class SessionSandboxExecutor {
 
   /** Approver stop: destroys the sandbox now, without waiting for the running
    *  command and without sync-back, so nothing the stopped work wrote lands on
-   *  the host. The next call boots a fresh sandbox. */
+   *  the host. The next call boots a fresh sandbox. The stopped leases' host
+   *  copies are their work as the approver left it; a lease released earlier
+   *  whose sync-back failed stays behind. */
   async stop({ reason = "approver_stop" } = {}) {
     const ready = this.ready;
     if (!ready) return false;
@@ -769,6 +863,7 @@ export class SessionSandboxExecutor {
     }
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
+      this.#handBack(leaseId);
       this.#emitRelease(sandbox, leaseId, reason, null, "discarded");
     }
     this.unsynced.clear();
@@ -776,8 +871,38 @@ export class SessionSandboxExecutor {
     return true;
   }
 
+  /** The sandbox holds `leaseId`'s directory, which the host may lack. */
+  #hold(leaseId) {
+    const id = safeLeaseId(leaseId);
+    if (!id) throw new Error(`no in-sandbox mark for lease id ${JSON.stringify(leaseId)}`);
+    const dir = inSandboxDir(this.stateRoot);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, id);
+    writeFileSync(`${file}.tmp`, `${JSON.stringify({ session_id: this.sessionId, at: Date.now() / 1000 })}\n`, {
+      mode: 0o600,
+    });
+    renameSync(`${file}.tmp`, file);
+  }
+
+  #held(leaseId) {
+    return markedInSandbox(this.stateRoot, leaseId);
+  }
+
+  /** `leaseId`'s directory came back, or the approver discarded it. */
+  #handBack(leaseId) {
+    const id = safeLeaseId(leaseId);
+    if (!id) return;
+    try {
+      rmSync(join(inSandboxDir(this.stateRoot), id), { force: true });
+    } catch (e) {
+      this.log(`in-sandbox mark of ${leaseId}: ${e.message}`);
+    }
+  }
+
   /** The helper tore the sandbox down (crash, idle reap) or cannot reach it.
-   *  Its leases are released without sync-back; the next call boots anew. */
+   *  Its leases are released without sync-back; the next call boots anew.
+   *  Their in-sandbox marks stay: their host copies may be behind, so they
+   *  neither run nor seed another lease. */
   async #lost(sandbox) {
     if (!this.ready) return;
     this.ready = null;

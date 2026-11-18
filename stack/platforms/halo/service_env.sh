@@ -8,7 +8,15 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, DESK, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+# CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT, LOCAL_MODEL,
+# AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of
+# and gid_of.
+
+# The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
+# group gas-channel-socket) connects to http.sock there; private/ (0700, the
+# gateway's) holds axis-channel's mint socket, cookie and lease sockets. A
+# systemd RuntimeDirectory of the gateway's unit.
+CHANNEL_DIR=/run/gas-channel
 
 # The line gateway_env writes before the --env settings. A re-run keeps every
 # setting below it, and every line whose key the installer never writes.
@@ -30,18 +38,96 @@ broker_owned(){
 # --profile chooses GAS_PROFILE. A later --env line would override it, and
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
-# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read.
+# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read and
+# where the helper finds the gateway's channel.
+# --authority-manifest and --authority-anchors choose what the catalog and
+# policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
+    GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
 }
 
+# The signed authority manifest (shared/authority_manifest.js), the same for the
+# broker and the gateway: both trust the catalog and the policies only as it
+# names them.
+authority_env(){
+  [ -z "${AUTHORITY_MANIFEST:-}" ] && return 0
+  echo "GAS_AUTHORITY_MANIFEST=$AUTHORITY_MANIFEST"
+  echo "GAS_AUTHORITY_ANCHORS=$AUTHORITY_ANCHORS"
+}
+
+# Why --harness-argv $1 cannot be written to gateway.env, or nothing. It goes
+# there single-quoted (HARNESS_ARGV='...'): systemd reads a double quote
+# anywhere in a value as quoting, and the JSON has them. A single quote would
+# end the value and a newline the line. The gateway's start-up check, which the
+# installer asks next, says whether it is a JSON array of strings.
+harness_argv_refusal(){
+  case "$1" in
+    *"'"*) echo "--harness-argv: no single quotes (write one inside a JSON string as \\u0027)" ;;
+    *$'\n'*|*$'\r'*) echo "--harness-argv: one line, no newlines" ;;
+  esac
+}
+
+# What a --harness vm install starts when neither --harness-argv nor the last
+# install names a harness: Claude Code from the harness drive with one prompt
+# and GAS's tool lists (scripts/tool_gating.env.sh, under the --env settings
+# that change them). The one place the default is chosen. gateway.env marks it,
+# so a re-run writes the default of then rather than keeping this one.
+DEFAULT_HARNESS_PROMPT="List the tools you have in this session, then stop."
+HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
+default_harness_argv(){ # STACK
+  (
+    unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS
+    GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
+    GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
+    # shellcheck source=../../scripts/tool_gating.env.sh
+    . "$1/scripts/tool_gating.env.sh" \
+      && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
+      && printf '%s' "$HARNESS_ARGV"
+  )
+}
+
+# Sets HARNESS_ARGV and HARNESS_ARGV_DEFAULT (1 for the default) for --harness
+# vm: --harness-argv if given, else the one the last install's gateway.env ($2)
+# wrote, unless that was the default, else the default. $1: the stack.
+choose_harness_argv(){ # STACK GATEWAY_ENV
+  HARNESS_ARGV_DEFAULT=0
+  if [ -z "${HARNESS_ARGV:-}" ] && [ -r "$2" ] && ! grep -qxF "$HARNESS_ARGV_DEFAULT_MARK" "$2"; then
+    HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$2" | tail -1)"
+  fi
+  if [ -z "${HARNESS_ARGV:-}" ]; then
+    HARNESS_ARGV="$(default_harness_argv "$1")" || return 1
+    [ -n "$HARNESS_ARGV" ] || return 1
+    HARNESS_ARGV_DEFAULT=1
+  fi
+}
+
+# Whether $1 can go into gateway.env as a model id: one line of letters,
+# digits and ._:/@+-. The installer may take it from Lemonade's health answer,
+# which anyone on the port can give, and a newline there would add a setting
+# of its own.
+model_id_ok(){
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
+}
+
+# The value the last --env $1=... gives, or nothing.
+extra_env_value(){
+  local kv v=""
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
+  done
+  printf '%s' "$v"
+}
+
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
+# $1: the catalog the gateway pins (empty for none): the broker mints the
+# catalog's children from the same one.
 broker_env(){
-  local kv
+  local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "GAS_PROFILE=production"
@@ -49,13 +135,17 @@ broker_env(){
   echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
   echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
   echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_APPROVER_SOCKET=/run/gas-broker/approver.sock"
   echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
   echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
   echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "BROKER_APPROVER_GID=$(gid_of gas-broker-approver)"
   echo "GATEWAY_UID=$(uid_of gas)"
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
+  [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  authority_env
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
@@ -76,6 +166,7 @@ gateway_env(){
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
+  authority_env
   echo "AXIS_USER=$DESK_USER"
   echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
   echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
@@ -88,8 +179,25 @@ gateway_env(){
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
   echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
   echo "SANDBOX_PROFILE=high_assurance"
-  # --harness host: Claude Code runs on the host, its tools in the session microVM.
-  [ "$HARNESS" != host ] || echo "HARNESS_IN_VM=0"
+  case "$HARNESS" in
+    # Claude Code runs on the host, its tools in the session microVM.
+    host) echo "HARNESS_IN_VM=0" ;;
+    # The session microVM starts HARNESS_ARGV; the gateway serves only its
+    # channel socket, where the helper splices the guest's HTTP.
+    vm)
+      echo "HARNESS_IN_VM=1"
+      echo "GATEWAY_CHANNEL=1"
+      echo "AXIS_CHANNEL_DIR=$CHANNEL_DIR/private"
+      echo "AXIS_CHANNEL_HTTP_SOCK=$CHANNEL_DIR/http.sock"
+      echo "GATEWAY_CHANNEL_GID=$(gid_of gas-channel-socket)"
+      echo "AXIS_CHANNEL_BIN=$OPT/bin/axis-channel"
+      echo "AXIS_CHANNEL_PRELOAD=$OPT/bin/libaxis_channel.so"
+      if [ -n "${HARNESS_ARGV:-}" ]; then
+        [ "${HARNESS_ARGV_DEFAULT:-0}" = 0 ] || echo "$HARNESS_ARGV_DEFAULT_MARK"
+        echo "HARNESS_ARGV='$HARNESS_ARGV'"
+      fi
+      ;;
+  esac
   if [ "$NO_DC" = 0 ]; then
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$token"
@@ -107,6 +215,12 @@ gateway_env(){
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
   if [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"; fi
+  # Claude Code asks for claude-*, and Lemonade answers 404 for a model it does
+  # not serve: the gateway sends its local calls as LOCAL_MODEL, in Lemonade's
+  # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
+  # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
+  echo "LEMON_TRANSLATE_LOCAL=1"
+  if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -118,7 +232,8 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
@@ -148,6 +263,16 @@ kept_env(){
             || (!marked && k == "GAS_MCP_SERVERS" && last[k] != k "=" servers)) print last[k]
       }
     }' "$1"
+}
+
+# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing,
+# also for an answer that is not a model id (model_id_ok).
+lemonade_loaded_model(){
+  local model
+  model="$(curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
+    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
+    || true
+  if model_id_ok "$model"; then printf '%s' "$model"; fi
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

@@ -104,6 +104,7 @@ function blockedAdmit(env, extra = {}) {
     auditRequired: auditRequired(env),
     policyWouldDeny: extra.policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
     guardUnavailable: extra.guardUnavailable === true,
+    workspaceNotSeeded: Boolean(extra.workspaceNotSeeded),
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
@@ -450,6 +451,7 @@ export function commitRunAdmit(sink, args) {
     stateRoot = null,
     policyWouldDeny = false,
     guardUnavailable = false,
+    workspaceNotSeeded = null,
     requireApproval = false,
     policyDigest = null,
     approver = null,
@@ -460,6 +462,7 @@ export function commitRunAdmit(sink, args) {
   const flags = {
     policyWouldDeny,
     guardUnavailable,
+    workspaceNotSeeded,
     requireApproval,
     policyDigest,
     approver,
@@ -577,6 +580,7 @@ export function commitRunAdmit(sink, args) {
       policyWouldDeny:
         policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked: false,
@@ -752,6 +756,8 @@ export function detachTerminal(sink, { identity, lease_id, uid, sandbox_id, byte
  * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
  * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
  * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
+ * `plan_digest` stamps an execution lease minted for an approved plan
+ * (gateway/planning.js); catalog children inherit it from the parent.
  * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
  * stops counting and its work expires.
  *
@@ -763,24 +769,29 @@ export function commitTurnChild(sink, {
   envelope,
   approval = null,
   approver = null,
+  approval_id = null,
   parent_lease_id = null,
   egress = [],
   catalog = null,
   category = null,
+  plan_digest = null,
   subagent = false,
   ttl_sec = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
+    // The broker process mints from its own catalog, not this one, and
+    // against its own record of approval_id.
     return sink.brokerRemote.commitTurnChild({
       identity,
       envelope,
       approval,
       approver,
+      approval_id,
       parent_lease_id,
       egress,
-      catalog,
       category,
+      plan_digest,
       subagent,
       ttl_sec,
       env,
@@ -840,6 +851,8 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    // An execution lease is minted for the approved plan with this digest.
+    ...(typeof plan_digest === "string" && plan_digest ? { plan_digest } : {}),
     ...(depth ? { subagent_depth: depth } : {}),
     ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });
@@ -884,6 +897,46 @@ export function retireLeaseCone(sink, lease_id) {
     if (r?.ok) revoked.push(id);
   }
   return revoked;
+}
+
+/**
+ * Revoke a turn's lease and every descendant but the leases of `keep` that froze
+ * an export, and the leases between those and the turn's: the push, in a later
+ * turn, needs its writer and the writer's ancestors ACTIVE (walkForPublish).
+ * Nothing is kept on a path with a subagent's lease on it, whose run would go on.
+ */
+export function retireTurnCone(sink, lease_id, keep = []) {
+  const none = { revoked: [], kept: [] };
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep) : none;
+  if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return none;
+  const store = typeof sink.leases === "function" ? sink.leases() : null;
+  const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
+  const inCone = new Set(ids);
+  const kept = new Set();
+  for (const id of new Set(Array.isArray(keep) ? keep : [])) {
+    if (!inCone.has(id) || typeof sink.hasFrozenExport !== "function" || !sink.hasFrozenExport(id)) continue;
+    const path = [];
+    let row = store?.get?.(id);
+    while (row && inCone.has(row.lease_id) && !path.includes(row.lease_id)) {
+      path.push(row.lease_id);
+      if (row.lease_id === lease_id) break;
+      row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
+    }
+    if (path[path.length - 1] !== lease_id) continue;
+    if (path.some((p) => store.get(p)?.subagent_depth != null)) continue;
+    for (const p of path) kept.add(p);
+  }
+  const revoked = [];
+  for (const id of ids) {
+    if (kept.has(id)) continue;
+    const r = sink.applyLeaseCommand({
+      command_id: `retire:${id}`,
+      op: LEASE_OP.revoke,
+      lease_id: id,
+    });
+    if (r?.ok) revoked.push(id);
+  }
+  return { revoked, kept: [...kept] };
 }
 
 /**

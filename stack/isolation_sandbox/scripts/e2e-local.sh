@@ -90,3 +90,8 @@ if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --work
   exit 1
 fi
 node "$HERE/archive_check.mjs" --socket "$work/helper.sock" --tree-bin "$BIN/sandbox-helper"
+if [ "${STRESS_ROUNDS:-3}" -gt 0 ]; then
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-3}"
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-3}" \
+    --tree-bin "$BIN/sandbox-helper"
+fi

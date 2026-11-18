@@ -17,7 +17,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { askDeskMcp, askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, holdLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -45,7 +45,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -68,6 +68,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     env,
     ...(signinRequired ? { signinRequired } : {}),
     ...(deskMcp ? { deskMcp } : {}),
+    ...(hold ? { hold } : {}),
   });
   await door.listen();
   try {
@@ -288,6 +289,45 @@ test("both answers list the outside servers the session goes without until its u
       assert.deepEqual((await ask(false)).body.signin_required, needed);
     },
     { signinRequired: () => needed },
+  );
+});
+
+test("both answers carry the current turn's hold while there is one", async () => {
+  let current = null;
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.held, undefined, "with none, the answer leaves it out");
+      current = { turn: 2, envelope: "WriteCapable", category: "Remediation", state: "pending", waiting: 0 };
+      assert.deepEqual((await ask(true)).body.held, current);
+      assert.deepEqual((await ask(false)).body.held, current);
+    },
+    { hold: () => current },
+  );
+});
+
+test("holdLine words the hold for the session's user", () => {
+  const h = { turn: 3, envelope: "WriteCapable", category: "Remediation", since: "2026-11-12T12:01:07Z" };
+  assert.equal(holdLine(null), "no turn is held for approval");
+  assert.equal(
+    holdLine({ ...h, state: "pending", waiting: 2 }),
+    "turn 3 asks for WriteCapable (Remediation): held for approval since 2026-11-12T12:01:07Z; 2 calls waiting for the decision",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "approved", decided_by: "bob", decided_at: "2026-11-12T12:01:38Z" }),
+    "turn 3: WriteCapable (Remediation) approved by bob at 2026-11-12T12:01:38Z",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "denied", decided_by: "bob", decided_at: "2026-11-12T12:01:38Z" }),
+    "turn 3: WriteCapable (Remediation) denied by bob at 2026-11-12T12:01:38Z: the turn stays ReadOnly",
+  );
+  assert.equal(
+    holdLine({ ...h, category: null, state: "no_approver" }),
+    "turn 3 asks for WriteCapable, which needs an approver, and no approver service is set: the turn stays ReadOnly",
+  );
+  assert.equal(
+    holdLine({ ...h, state: "expired", decided_at: "2026-11-12T12:11:07Z" }),
+    "turn 3: WriteCapable (Remediation) not approved (expired) at 2026-11-12T12:11:07Z: the turn stays ReadOnly",
   );
 });
 
@@ -804,6 +844,106 @@ test("beside live work of the user's the start binds none and names it; new work
     db.close();
   } finally {
     for (const gw of [...open]) await shut(gw).catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("the session sandbox (and with it a guest harness) boots when the session gets its work, on a later start too", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-warm-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  try {
+    const before = createUnifiedGateway({ env: { ...base, AXIS_SESSION: "gw-live" }, exec: okExec });
+    open.push(before);
+    await before.ensureSession();
+    const kernel = fakeKernel();
+    kernel.set({ uid: 1001, gid: 1001, pid: 950 });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: "gw-warm", GATEWAY_SESSION_DOOR: doorPath(dir), SANDBOX_SOCKET: join(dir, "helper.sock"), SANDBOX_PREWARM: "1" },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    let warms = 0;
+    gw.sandbox.warm = async () => {
+      warms += 1;
+      return null;
+    };
+    await gw.door.listen();
+    let r = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(r.body.unbound?.code, "resume_unresolved");
+    assert.equal(warms, 0, "no work, no sandbox");
+    r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.ok(r.body.lease_id);
+    assert.equal(warms, 1, "the start that bound the work booted it");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("a session sandbox that failed to boot after the work was bound boots on the next door start, and only then", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-rewarm-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  try {
+    const before = createUnifiedGateway({ env: { ...base, AXIS_SESSION: "gw-live" }, exec: okExec });
+    open.push(before);
+    await before.ensureSession();
+    const kernel = fakeKernel();
+    kernel.set({ uid: 1001, gid: 1001, pid: 950 });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: "gw-rewarm", GATEWAY_SESSION_DOOR: doorPath(dir), SANDBOX_SOCKET: join(dir, "helper.sock"), SANDBOX_PREWARM: "1" },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    let warms = 0;
+    gw.sandbox.warm = async () => {
+      warms += 1;
+      if (warms === 1) throw new Error("the microVM did not boot");
+      return null;
+    };
+    await gw.door.listen();
+    let r = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(r.body.unbound?.code, "resume_unresolved");
+    r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.equal(r.body.error, "session_start_failed");
+    assert.equal(warms, 1);
+    r = await askSessionDoor(gw.door.path, { start: true });
+    assert.ok(r.body.lease_id, JSON.stringify(r.body));
+    assert.equal(warms, 2, "the next start boots it again");
+    r = await askSessionDoor(gw.door.path, { start: true });
+    assert.ok(r.body.lease_id);
+    assert.equal(warms, 2, "a start after a boot that succeeded boots nothing");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     } catch (e) {

@@ -100,6 +100,10 @@ export class SessionIdentity {
     // The first lease this session bound that names egress. One object, so a
     // call's view (forCall) records into the session's.
     this.egressSeen = { lease_id: null, at: null };
+    // The current turn when it asked for more than it acts with (the unified
+    // gateway's approval hold): { turn, envelope, category, state, since,
+    // approval_id }. null when the turn is not held.
+    this.held = null;
   }
 
   /** This session as one tool call sees it. The lineage is the call's own, so
@@ -157,6 +161,8 @@ export class SessionIdentity {
     // Never carried over from the previously bound lease: a lease without the
     // field has no capabilities, and why another lease was narrowed is not this one's.
     this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
+    // The approved plan an execution lease was minted for; none on any other lease.
+    this.lineage.plan_digest = typeof lease.plan_digest === "string" && lease.plan_digest ? lease.plan_digest : null;
     if (!sameLease) this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
   }

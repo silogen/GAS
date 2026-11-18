@@ -65,6 +65,13 @@ fn fold(name: &str) -> String {
     name.to_uppercase().to_lowercase()
 }
 
+/// A virtual environment the registry hop installs into (`.venv`, `.venv-*`):
+/// the packages' code stays in the sandbox and never reaches the host, where
+/// an editor that picks up the environment would run its `.pth` files.
+fn is_virtual_env(part: &str) -> bool {
+    part == ".venv" || part.starts_with(".venv-")
+}
+
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
     let parts: Vec<String> = path
@@ -81,7 +88,9 @@ pub fn is_refused_path(path: &Path) -> bool {
     }) {
         return true;
     }
-    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()))
+    parts
+        .iter()
+        .any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()) || is_virtual_env(part))
         || parts
             .windows(2)
             .any(|pair| pair[0] == ".git" && !GIT_DATA.iter().any(|data| fold(data) == pair[1]))
@@ -124,6 +133,7 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
         files: 0,
         bytes: 0,
         skipped: Vec::new(),
+        retries: Vec::new(),
     };
     let mut tar = tar::Archive::new(archive);
     for entry in tar.entries()? {
@@ -523,6 +533,11 @@ mod tests {
             ".devcontainer/devcontainer.json",
             "svc/.devcontainer/Dockerfile",
             ".mise.toml",
+            ".venv",
+            ".venv/lib/python3.12/site-packages/hook.pth",
+            "pkg/.venv/bin/activate",
+            ".venv-py312/pyvenv.cfg",
+            ".VENV/pyvenv.cfg",
             ".VSCODE/settings.json",
             "pkg/.VSCode/tasks.json",
             ".v\u{17F}code/settings.json",
@@ -560,6 +575,8 @@ mod tests {
             "docs/claude/notes.md",
             "mcp.json",
             "docs/devcontainer.md",
+            "docs/.venvrc.md",
+            "venv/notes.md",
         ] {
             assert!(!is_refused_path(Path::new(path)), "{path}");
         }

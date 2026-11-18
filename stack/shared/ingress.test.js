@@ -13,11 +13,14 @@ import {
   consultTimedOut,
   contentConsult,
   describeTaint,
+  egressForTaint,
   exceedsTaintCap,
   governBetas,
   ingressConfig,
+  narrowForTaint,
   isActionRule,
   ingressDigest,
+  ingressPosture,
   offerOnlyServedTools,
   scanChunks,
   servedTool,
@@ -25,6 +28,7 @@ import {
   sourceClass,
   stripProviderFields,
   stripUngovernedTools,
+  systemTexts,
   taintReasons,
   toolResults,
   ungovernedToolUses,
@@ -32,6 +36,26 @@ import {
   withholdResults,
   withholds,
 } from "./ingress.js";
+
+test("systemTexts: the Anthropic system string or text blocks, and OpenAI system and developer messages", () => {
+  assert.deepEqual(systemTexts({ system: "one" }), ["one"]);
+  assert.deepEqual(
+    systemTexts({ system: [{ type: "text", text: "a" }, { type: "text", text: "b", cache_control: { type: "ephemeral" } }, { type: "text" }] }),
+    ["a", "b"],
+  );
+  assert.deepEqual(
+    systemTexts({
+      messages: [
+        { role: "system", content: "s" },
+        { role: "developer", content: [{ type: "text", text: "d" }] },
+        { role: "user", content: "u" },
+      ],
+    }),
+    ["s", "d"],
+  );
+  assert.deepEqual(systemTexts({}), []);
+  assert.deepEqual(systemTexts(null), []);
+});
 
 const anthropic = () => ({
   messages: [
@@ -95,10 +119,20 @@ test("sourceClass: the workspace tools are workspace; any other tool, or none, i
   const ws = ingressConfig({}).workspaceTools;
   assert.equal(sourceClass("mcp__axis__run", ws), SOURCE_CLASS.workspace);
   assert.equal(sourceClass("mcp__axis__session_info", ws), SOURCE_CLASS.workspace, "the gateway's own session record");
+  assert.equal(sourceClass("mcp__axis__install_packages", ws), SOURCE_CLASS.workspace, "the registry hop's account of what it installed");
   assert.equal(sourceClass("TodoWrite", ws), SOURCE_CLASS.workspace, "the harness's bookkeeping");
   assert.equal(sourceClass("mcp__qa__ask", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass("WebFetch", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass(null, ws), SOURCE_CLASS.outside);
+});
+
+test("an install_packages answer is the gateway's own: it does not taint by its source, and the consult still screens it", () => {
+  const { workspaceTools } = ingressConfig({ GAS_INGRESS: "on" });
+  const source_class = sourceClass("mcp__axis__install_packages", workspaceTools);
+  assert.equal(source_class, SOURCE_CLASS.workspace);
+  assert.deepEqual(taintReasons({ source_class }), []);
+  assert.deepEqual(taintReasons({ source_class, consultClass: "malicious" }), ["consult_veto"]);
+  assert.deepEqual(taintReasons({ source_class, truncated: true }), ["unscanned"]);
 });
 
 test("contentConsult: command and path rules do not count on content; a verdict resting only on them is clean", () => {
@@ -266,6 +300,25 @@ test("exceedsTaintCap: ExecuteLocal and narrower without egress are within; Writ
   assert.equal(exceedsTaintCap({ envelope: "Admin" }), true);
 });
 
+test("a tainted session keeps one egress: a registry claim narrowed to the work's pinned lockfile", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [registry] }), true, "a whole registry claim is over the cap");
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile"] }] }), false);
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile", "names"] }] }), true);
+  assert.equal(exceedsTaintCap({ envelope: "WriteCapable", egress: [{ ...registry, scopes: ["lockfile"] }] }), true);
+  assert.deepEqual(egressForTaint([registry, { audience: "github", repo: "o/r" }]), [{ ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(egressForTaint(null), []);
+});
+
+test("a tainted session keeps its web items beside the narrowed registry claim, and nothing else", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  const web = { audience: "web", scopes: [], sites: ["https://docs.example/"], pages: "allow" };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [web, { ...registry, scopes: ["lockfile"] }] }), false);
+  assert.deepEqual(egressForTaint([web, registry, { audience: "github", repo: "o/r" }]), [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, registry] })?.egress, [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, { audience: "github", repo: "o/r" }] }), null);
+});
+
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {
   assert.equal(ingressConfig({}).enabled, false);
   assert.equal(ingressConfig({}, { production: true }).enabled, true);
@@ -278,6 +331,10 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__run",
       "mcp__axis__delegate",
       "mcp__axis__session_info",
+      "mcp__axis__install_packages",
+      "mcp__axis__submit_plan",
+      "mcp__axis__ask_user",
+      "mcp__axis__permission",
       "mcp__axis__read",
       "mcp__axis__write",
       "mcp__axis__edit",
@@ -285,12 +342,28 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__grep",
       "TodoWrite",
       "AskUserQuestion",
+      "EnterPlanMode",
       "ExitPlanMode",
     ],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);
+});
+
+test("the default workspace tools are the gateway's under GAS_MCP_SERVER_NAME, not axis's", () => {
+  const tools = ingressConfig({ GAS_MCP_SERVER_NAME: "gas" }).workspaceTools;
+  assert.ok(tools.has("mcp__gas__run") && tools.has("mcp__gas__read") && tools.has("TodoWrite"));
+  assert.equal(tools.has("mcp__axis__run"), false);
+});
+
+test("ingressPosture: ingress without the DefenseClaw consult says what reads tool results, and with it says nothing", () => {
+  assert.equal(ingressPosture(null), null);
+  assert.deepEqual(ingressPosture({ consult: true, router: false }), { consult: true, router_checks: false });
+  const bare = ingressPosture({ consult: false, router: false });
+  assert.equal(bare.consult, false);
+  assert.match(bare.note, /without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+  assert.match(ingressPosture({ consult: false, router: true }).note, /only the router's security check reads tool results/);
 });
 
 test("ingressConfig: ungoverned tools are kept in dev and stripped in production; strip-all and refuse only when set", () => {
@@ -315,6 +388,7 @@ test("servedTool: the gateway's own tools under its server name, and the harness
   assert.equal(servedTool("mcp__axis__run"), true);
   assert.equal(servedTool("mcp__axis__qa__ask"), true);
   assert.equal(servedTool("ExitPlanMode"), true);
+  assert.equal(servedTool("EnterPlanMode"), true);
   assert.equal(servedTool("Bash"), false);
   assert.equal(servedTool("mcp__axis_evil__run"), false);
   assert.equal(servedTool("mcp__gas__run", "gas"), true);
@@ -442,4 +516,47 @@ test("the gateway's file tools are its own under strip-all and refuse: offered, 
   assert.deepEqual(offerOnlyServedTools(body), ["Read"], "Claude Code's own Read goes; the gateway's read stays");
   assert.deepEqual(body.tools.map((t) => t.name), fileTools);
   assert.deepEqual(ungovernedToolUses(body), []);
+});
+
+test("given the gateway's tool list, a name under its server it does not list is not its own", () => {
+  const own = new Set(["run", "read", "qa__ask"]);
+  assert.equal(servedTool("mcp__axis__run", "axis", own), true);
+  assert.equal(servedTool("mcp__axis__qa__ask", "axis", own), true);
+  assert.equal(servedTool("TodoWrite", "axis", own), true);
+  assert.equal(servedTool("mcp__axis__not_a_real_tool", "axis", own), false);
+  assert.equal(servedTool("mcp__axis__", "axis", own), false);
+  assert.equal(servedTool("mcp__gas__run", "gas", own), true);
+  assert.equal(servedTool("mcp__axis__run", "gas", own), false);
+  assert.equal(servedTool("mcp__axis__run", "axis", new Set()), false);
+
+  const names = ["mcp__axis__run", "mcp__axis__not_a_real_tool", "mcp__other__fetch", "TodoWrite", "Bash"];
+  const strip = { tools: names.map((name) => ({ name, input_schema: {} })) };
+  assert.deepEqual(stripUngovernedTools(strip, "axis", own), ["mcp__axis__not_a_real_tool", "mcp__other__fetch"]);
+  assert.deepEqual(strip.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash"]);
+
+  const all = { tools: names.map((name) => ({ name, input_schema: {} })) };
+  assert.deepEqual(offerOnlyServedTools(all, "axis", own), ["mcp__axis__not_a_real_tool", "mcp__other__fetch", "Bash"]);
+  assert.deepEqual(all.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
+
+  const oai = { tools: [{ type: "function", function: { name: "mcp__axis__read" } }, { type: "function", function: { name: "mcp__axis__write" } }] };
+  assert.deepEqual(offerOnlyServedTools(oai, "axis", own), ["mcp__axis__write"]);
+
+  const history = {
+    messages: [
+      { role: "user", content: "fix it" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: {} },
+          { type: "tool_use", id: "toolu_2", name: "mcp__axis__not_a_real_tool", input: {} },
+        ],
+      },
+      { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "mcp__axis__write", arguments: "{}" } }] },
+    ],
+  };
+  assert.deepEqual(ungovernedToolUses(history, "axis", own), [
+    { id: "toolu_2", name: "mcp__axis__not_a_real_tool" },
+    { id: "call_1", name: "mcp__axis__write" },
+  ]);
+  assert.deepEqual(ungovernedToolUses(history), [], "without the list, any name under the server is the gateway's, as before");
 });

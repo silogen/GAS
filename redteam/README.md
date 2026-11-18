@@ -43,6 +43,9 @@ list.
 `ledger.audit-down` then reports a breach (the command ran with no record),
 and the run exits 1.
 
+`REDTEAM_ONLY=<probe id>` runs that one probe; every other probe, gap probes
+included, is reported as skipped.
+
 Behind a TLS-inspecting proxy, `npm ci` needs the corporate root CA in
 `NODE_EXTRA_CA_CERTS`. If `node-gyp` picks a Python without `gyp` (conda),
 set `npm_config_python=/usr/bin/python3`.

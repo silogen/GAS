@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
-import { handleRun, outsidePaths } from "../run_handler.js";
+import { describeClassification, handleRun, outsidePaths, shortOfEnvelope } from "../run_handler.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -73,7 +73,7 @@ test("handleRun: AXIS setup banners on stdoutRaw stay command_error", async () =
     assert.equal(out.event.outcome, "command_error");
     assert.equal(out.event.sandbox_hint, "none");
     assert.equal(out.event.admission.decision, "admit");
-    assert.deepEqual(out.event.admission.evidence, []);
+    assert.deepEqual(out.event.admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
     assert.equal(out.event.schema_version, "1.2");
     assert.ok(out.event.lease_id);
   } finally {
@@ -107,7 +107,7 @@ test("handleRun: admission.evidence cites envelope/harness/chokepoint/policy whe
       }),
     });
     const kinds = out.event.admission.evidence.map((e) => e.kind);
-    assert.deepEqual(kinds, ["policy", "envelope", "chokepoint", "harness"]);
+    assert.deepEqual(kinds, ["policy", "envelope", "chokepoint", "harness", "memory"]);
     assert.equal(out.event.admission.evidence[0].digest, "sha256:policy-pin");
     assert.equal(out.event.admission.evidence[1].digest, digestOf("ReadOnly"));
     assert.ok(!kinds.includes("skill"));
@@ -423,7 +423,7 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
     assert.match(share.mcpText, /^\[blocked\] admission refused \(another lease's state is not shared with this one\)/);
     assert.equal(share.event.decision, "block");
     assert.equal(share.event.outcome, "not_run");
-    assert.deepEqual(share.event.admission.evidence, []);
+    assert.deepEqual(share.event.admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1641,6 +1641,47 @@ test("a failed command that names a path outside the workspace says it is not in
   }
 });
 
+test("a file tool call denied a path outside the workspace is named from its shell form, in a held turn too, and is not short of its envelope", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "outside-path-file-tool-"));
+  try {
+    const host = "/home/dev1/work/testbed/calc.py";
+    const stderr = `${host}: permission denied (this turn may not do that here)\n`;
+    const run = (held) => {
+      const id = identity("sess-outside-path-file-tool");
+      id.lineage.envelope = ENVELOPE.ReadOnly;
+      id.held = held;
+      return handleRun({
+        command: "/usr/bin/python3 -I -S -B -c '...' eJyrVkrLz1eyUkosKlbSUcpLzE0F",
+        shell: `cat -- '${host}'`,
+        argvRedacted: ["read", host],
+        toolName: "read",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code: 1, stdout: "", stderr, stdoutRaw: "", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    const note = (approval) =>
+      `[${host} is not in this sandbox${approval}: each call runs in this work's workspace, its current directory, ` +
+      "and not in the harness's own working directory: give paths relative to the current directory]";
+
+    const plain = await run(null);
+    assert.deepEqual(plain.outside, [host]);
+    assert.equal(plain.mcpText.split("\n").at(-1), note(""));
+    assert.equal(shortOfEnvelope(plain), false);
+
+    const held = await run({ turn: 3, envelope: "WriteCapable", category: "Remediation", state: "pending", since: 1793768891.5, approval_id: "a-1" });
+    const lines = held.mcpText.split("\n");
+    assert.equal(lines.at(-2), "[envelope ReadOnly: read-only workspace, no network]", "the hold is not offered as the way out");
+    assert.equal(lines.at(-1), note(", and no approval changes that"));
+    assert.equal(shortOfEnvelope(held), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: a command that ran and failed ends with its envelope; one that succeeded does not", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-failed-run-"));
   try {
@@ -1666,6 +1707,48 @@ test("refusals: a command that ran and failed ends with its envelope; one that s
       tainted.mcpText.split("\n").at(-1),
       "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: in a held turn a failed command names the hold, and says to wait only while it is pending", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-held-turn-"));
+  try {
+    const since = 1793768891.5; // 2026-11-04T05:08:11Z
+    const run = (held, taint = null) => {
+      const id = identity("sess-held-turn");
+      id.lineage.envelope = ENVELOPE.ReadOnly;
+      id.held = held;
+      if (taint) id.taint = taint;
+      return handleRun({
+        command: "touch notes.md",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code: 1, stdout: "", stderr: "Permission denied", stdoutRaw: "", stderrRaw: "Permission denied", timedOut: false, durationMs: 1 }),
+      });
+    };
+    const hold = (state, category = "Remediation") => ({ turn: 3, envelope: "WriteCapable", category, state, since, approval_id: "a-1" });
+    const last = async (...args) => (await run(...args)).mcpText.split("\n").at(-1);
+    assert.equal(
+      await last(hold("pending")),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(hold("pending"), taintBy("mcp__qa__ask", ["outside_source"])),
+      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); turn 3 asked for WriteCapable (Remediation) and is held for approval since 2026-11-04T05:08:11Z: wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(hold("denied", null)),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+    );
+    assert.match(await last(hold("expired")), /and its approval expired with no decision: the turn stays ReadOnly\]$/);
+    assert.match(await last(hold("no_approver")), /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
+    assert.match(await last(hold("mint_failed")), /and the approval did not widen it \(mint_failed\): the turn stays ReadOnly\]$/);
+    assert.equal(await last(null), "[envelope ReadOnly: read-only workspace, no network]");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1708,4 +1791,9 @@ test("refusals: a failed command names the taint it was admitted under, not one 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
+  assert.equal(describeClassification(null), null);
+  assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
 });
