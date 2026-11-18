@@ -577,22 +577,32 @@ function Set-ClaudeLaunch([string]$node) {
   $gate = (Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw) -replace "`r", ""
   $print = @'
 axis_harness_tools || exit 2
+axis_harness_prompt || exit 2
 printf '%s\n' "allowed=$AXIS_ALLOWED_TOOLS" "disallowed=$AXIS_DISALLOWED_TOOLS" "tools=$AXIS_HARNESS_TOOLS" \
-  "permission_prompt=${AXIS_PERMISSION_PROMPT[*]:-}"
+  "permission_prompt=${AXIS_PERMISSION_PROMPT[*]:-}" "prompt=$AXIS_HARNESS_PROMPT"
 if axis_planning_on; then echo planning=on; else echo planning=off; fi
+if axis_skills_on; then echo skills=on; else echo skills=off; fi
 '@
   $sh = Join-Path $Run "tool_gating.sh"
   [IO.File]::WriteAllText($sh, "$gate`n$($print -replace "`r", '')`n", [Text.UTF8Encoding]::new($false))
   $lines = & $bash --noprofile --norc $sh
-  if ($LASTEXITCODE -ne 0) { Fail "scripts\tool_gating.env.sh refused the launch settings (GAS_HARNESS_TOOLS)" }
+  if ($LASTEXITCODE -ne 0) { Fail "scripts\tool_gating.env.sh refused the launch settings (GAS_HARNESS_TOOLS, GAS_HARNESS_PROMPT)" }
   $g = @{}; foreach ($l in $lines) { $k, $v = "$l" -split "=", 2; $g[$k] = $v }
-  if (-not $g.allowed -or -not $g.disallowed -or -not $g.planning) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
+  if (-not $g.allowed -or -not $g.disallowed -or -not $g.planning -or -not $g.prompt -or -not $g.skills) { Fail "could not read the launch settings from scripts\tool_gating.env.sh" }
+  # GAS's skills are listed only for a harness in the session VM, which Windows does not run yet.
+  if ($g.skills -eq "on") { Fail "GAS_SKILLS is not on Windows yet; unset GAS_SKILLS and GAS_SKILLS_DIR" }
   $rec = Join-Path $Run "harness-launch.json"
+  $out = Join-Path $Run "launch"
+  Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
+  $plan = @("scripts\harness_launch.mjs", "plan", "--workdir", (Join-Path $GasHome "cwd"), "--record", $rec, "--out", $out)
+  $c = Get-Claude
+  $v = if ($c) { "$(& $c --version 2>$null)".Trim() } else { "" }
+  if ($v) { $plan += @("--harness", "claude-code", "--harness-version", $v) }
   Push-Location $Stack
-  try { & $node scripts\harness_launch.mjs plan --workdir (Join-Path $GasHome "cwd") --record $rec | Out-Null } finally { Pop-Location }
+  try { & $node @plan | Out-Null } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { Fail "scripts\harness_launch.mjs could not plan what the launch opens" }
   $env:GAS_HARNESS_LAUNCH = (Get-Content $rec -Raw).Trim()
-  [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; tools = $g.tools; permission_prompt = $g.permission_prompt; planning = $g.planning } |
+  [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; tools = $g.tools; permission_prompt = $g.permission_prompt; planning = $g.planning; prompt = $g.prompt } |
     ConvertTo-Json | Set-Content -Path (Join-Path $Run "claude.json") -Encoding ascii
 }
 
@@ -658,6 +668,9 @@ function Set-ClaudeEnv {
   $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
   $env:CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
   $env:DISABLE_AUTOUPDATER = "1"
+  # As tool_gating.env.sh: the gateway serves no tool search, and a release
+  # that defers tools until one would hide run from the model.
+  $env:ENABLE_TOOL_SEARCH = "false"
   # In -p mode Claude Code otherwise starts before the gateway's tools are listed.
   $env:MCP_CONNECTION_NONBLOCKING = "false"
   $cwd = Join-Path $GasHome "cwd"
@@ -676,15 +689,31 @@ function Set-ClaudeEnv {
   $f = Join-Path $Run "claude.json"
   if (-not (Test-Path $f)) { Fail "the gateway was started by an older gas.ps1: gas.ps1 stop, then start" }
   $l = Get-Content $f -Raw | ConvertFrom-Json
-  # axis_isolation_flags: --bare offers no built-in tool, so a launch that
-  # offers some gets its isolation flag by flag, with --bare's system prompt.
-  $iso = if ($l.tools) {
-    @("--setting-sources=", "--tools", $l.tools, "--system-prompt", "CWD: $cwd`nDate: $(Get-Date -Format yyyy-MM-dd)")
-  } else { @("--bare") }
+  # axis_isolation_flags: --bare offers no built-in tool and has its own
+  # minimal prompt, so a launch that offers some, or another prompt, gets its
+  # isolation flag by flag, with the prompt GAS_HARNESS_PROMPT names.
+  # Windows PowerShell drops an empty argument, hence --tools=.
+  $bare = -not $l.tools -and $l.prompt -eq "minimal"
+  $iso = if ($bare) { @("--bare") } else {
+    $p = switch ($l.prompt) {
+      "minimal" { @("--system-prompt", "CWD: $cwd`nDate: $(Get-Date -Format yyyy-MM-dd)") }
+      "native" { @() }
+      "gas" {
+        $pf = Join-Path $Run "launch\system-prompt.md"
+        if (-not (Test-Path $pf)) { Fail "GAS_HARNESS_PROMPT=gas, and GAS's prompt was not planned: gas.ps1 stop, then start" }
+        $t = [IO.File]::ReadAllText($pf)
+        # Windows PowerShell passes neither intact to a program.
+        if ($t.Contains('"') -or $t.EndsWith("\")) { Fail "GAS's prompt has a double quote or ends in a backslash, which Windows PowerShell cannot pass to Claude Code" }
+        @("--system-prompt", $t)
+      }
+      default { Fail "gas.ps1 start wrote an unknown prompt ($($l.prompt)): gas.ps1 stop, then start" }
+    }
+    @("--setting-sources=", "--tools=$($l.tools)") + $p
+  }
   # The session's token, which the gateway's model calls need; --bare takes
   # only ANTHROPIC_API_KEY.
   $tok = ((Get-Content (Join-Path $Run "mcp.json") -Raw | ConvertFrom-Json).mcpServers.axis.headers.Authorization) -replace '^Bearer ', ''
-  if ($l.tools) { $env:ANTHROPIC_AUTH_TOKEN = $tok } else { $env:ANTHROPIC_API_KEY = $tok }
+  if ($bare) { $env:ANTHROPIC_API_KEY = $tok } else { $env:ANTHROPIC_AUTH_TOKEN = $tok }
   # Planning's tools wait for a person at the approver.
   if ($l.planning -eq "on" -and -not $env:MCP_TOOL_TIMEOUT) { $env:MCP_TOOL_TIMEOUT = "660000" }
   $script:ClaudeExe = $c
