@@ -79,6 +79,17 @@ with the AMD rules alone). `GAS_HOME` moves everything (default
 `%USERPROFILE%\.gas`); `GATEWAY_PORT` (13400) and `DEFENSECLAW_PORT` (18970)
 move the ports; `LEMON_CLASSIFY_MODE` picks the turn classifier.
 
+Claude Code is offered what a Linux launch offers it, as
+`scripts/tool_gating.env.sh` computes it in Git for Windows' bash when
+`start` runs: the gateway's tools (`run`, `web_fetch`, the file tools unless
+`GAS_FILE_TOOLS=off`, `delegate` with `GAS_DELEGATE=on`, planning's with
+`GAS_PLANNING=on`), its todo list (`GAS_HARNESS_TOOLS=bookkeeping`, the
+default; `none` or `planning`), and none of its settings, hooks or other MCP
+servers. The gateway records that launch on the session, and refuses a
+session that calls a tool it was not offered (`GAS_UNGOVERNED_TOOLS=refuse`,
+the default here). Set these before `start`; `claude` uses what `start`
+computed. `GAS_PROJECT_MEMORY` and `GAS_REGISTRY_HOP` are not on Windows yet.
+
 `gas.cmd uninstall` stops everything and deletes `%USERPROFILE%\.gas`
 (lease directories and the ledger included).
 
@@ -93,6 +104,11 @@ Tested on one machine: a Ryzen 7 PRO 7840U laptop, Windows 11 24H2 build
 Radeon 780M. Not yet tried on another machine, another Windows build or a
 managed device; enterprise policy may forbid virtualization.
 
+- **Claude Code runs on the host.** On Linux it runs in the session microVM
+  (`HARNESS_IN_VM=1`); here it runs as you and reaches the gateway over
+  loopback with a bearer token, because the Go helper has no `start_harness`
+  yet (#73). Its own tools that touch the machine are disallowed, and its
+  commands and file tools still run in the VM.
 - **Linux commands only.** Commands run in the Linux guest; Windows tools
   (PowerShell, MSVC, .NET) are not available inside the sandbox. That needs
   host AXIS on Windows, which waits on MXC (see
@@ -130,14 +146,11 @@ managed device; enterprise policy may forbid virtualization.
 - **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.
-- **The development profile, with the model's tools as Claude Code offers
-  them.** `gas.ps1` never sets `GAS_PROFILE=production`, which would refuse to
-  start here anyway (no broker, the keyword classifier), so the production
-  default `GAS_UNGOVERNED_TOOLS=strip-all` does not apply: `gas.ps1` sets
-  `keep` unless you set another value. Claude Code starts without `--bare` or
-  `--tools`, so it offers its remaining built-in tools (with 2.1.121:
-  `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `TaskOutput`,
-  `TodoWrite`), some of which `strip-all` takes out of the model's list.
+- **The development profile.** `gas.ps1` never sets `GAS_PROFILE=production`,
+  which would refuse to start here anyway (no broker, the keyword
+  classifier). In its place `gas.ps1` sets what Linux's interactive harness
+  needs: `GAS_UNGOVERNED_TOOLS=refuse` unless you set another value, with
+  Claude Code offered only the gateway's tools and its todo list (above).
 - **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
   first command waits for it.
 - **Not wired yet:** the Claude Code hook (`CLAUDE_HOOK=log`), the credential
