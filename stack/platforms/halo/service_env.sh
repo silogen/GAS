@@ -9,7 +9,8 @@
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
 # CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT, LOCAL_MODEL,
-# APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
+# AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of
+# and gid_of.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -40,12 +41,23 @@ broker_owned(){
 # --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read and
 # where the helper finds the gateway's channel; --harness-argv whether it runs
 # on a terminal (HARNESS_TTY).
+# --authority-manifest and --authority-anchors choose what the catalog and
+# policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# The signed authority manifest (shared/authority_manifest.js), the same for the
+# broker and the gateway: both trust the catalog and the policies only as it
+# names them.
+authority_env(){
+  [ -z "${AUTHORITY_MANIFEST:-}" ] && return 0
+  echo "GAS_AUTHORITY_MANIFEST=$AUTHORITY_MANIFEST"
+  echo "GAS_AUTHORITY_ANCHORS=$AUTHORITY_ANCHORS"
 }
 
 # Why --harness-argv $1 cannot be written to gateway.env, or nothing. It goes
@@ -103,6 +115,14 @@ choose_harness_argv(){ # STACK GATEWAY_ENV
   fi
 }
 
+# Whether $1 can go into gateway.env as a model id: one line of letters,
+# digits and ._:/@+-. The installer may take it from Lemonade's health answer,
+# which anyone on the port can give, and a newline there would add a setting
+# of its own.
+model_id_ok(){
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
+}
+
 # The value the last --env $1=... gives, or nothing.
 extra_env_value(){
   local kv v=""
@@ -114,8 +134,10 @@ extra_env_value(){
 
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
+# $1: the catalog the gateway pins (empty for none): the broker mints the
+# catalog's children from the same one.
 broker_env(){
-  local kv
+  local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "GAS_PROFILE=production"
@@ -123,13 +145,17 @@ broker_env(){
   echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
   echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
   echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_APPROVER_SOCKET=/run/gas-broker/approver.sock"
   echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
   echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
   echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "BROKER_APPROVER_GID=$(gid_of gas-broker-approver)"
   echo "GATEWAY_UID=$(uid_of gas)"
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
+  [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  authority_env
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
@@ -150,6 +176,7 @@ gateway_env(){
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
+  authority_env
   echo "AXIS_USER=$DESK_USER"
   echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
   echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
@@ -209,7 +236,7 @@ gateway_env(){
   # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
   # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
   echo "LEMON_TRANSLATE_LOCAL=1"
-  [ -z "${LOCAL_MODEL:-}" ] || echo "LEMON_MODEL=$LOCAL_MODEL"
+  if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -221,8 +248,8 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production LOCAL_MODEL=model
-    HARNESS=host
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
     HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
     gateway_env catalog token servers
@@ -256,11 +283,14 @@ kept_env(){
     }' "$1"
 }
 
-# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing.
+# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing,
+# also for an answer that is not a model id (model_id_ok).
 lemonade_loaded_model(){
-  curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
-    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null \
+  local model
+  model="$(curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
+    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
     || true
+  if model_id_ok "$model"; then printf '%s' "$model"; fi
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

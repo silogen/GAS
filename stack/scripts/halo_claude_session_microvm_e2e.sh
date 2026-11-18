@@ -104,15 +104,19 @@ else
   GW_PID=$!
   sleep 2
   echo "inference proxy pid=$GW_PID on :13399; stdio tool plane per claude process"
-  node -e '
+  ROOT=$(node -e '
 import("'"$ROOTDIR"'/gateway/tool_plane/sqlite_events.js").then(async(m)=>{
   const {SessionIdentity}=await import("'"$ROOTDIR"'/gateway/tool_plane/identity.js");
   const b=await import("'"$ROOTDIR"'/gateway/tool_plane/broker.js");
   const s=new m.SqliteEventSink({dbPath:process.env.AUDIT_DB});
   const id=new SessionIdentity(process.env); b.commitLineageStart(s,{identity:id,env:process.env});
   if (typeof id.rememberWallet==="function") id.rememberWallet({lease_id:id.lineage.lease_id});
-  s.close();
-});'
+  process.stdout.write(id.lineage.lease_id); s.close();
+});')
+  echo "root=$ROOT"
+  # Resume is explicit: each claude process's stdio tool plane refuses every
+  # call (resume_unresolved) unless it is given the root's id.
+  export AXIS_LEASE_ID="$ROOT"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:13399"
   cat > "$D/.mcp.json" <<JSON
 {"mcpServers":{"axis":{"command":"node","args":["$ROOTDIR/gateway/tool_plane/server.js"]}}}

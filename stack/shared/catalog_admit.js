@@ -6,7 +6,7 @@
 // Jev never authors envelopes. Selector scores are not a grant.
 
 import { catalogByLabel, normalizeAxis, normalizeEgress } from "./catalog.js";
-import { exceedsTaintCap } from "./ingress.js";
+import { exceedsTaintCap, narrowForTaint } from "./ingress.js";
 
 // "unreachable" is only produced when the consult is configured fail-closed.
 const VETO_CLASSES = new Set(["malicious", "HIGH", "CRITICAL", "unreachable"]);
@@ -254,13 +254,83 @@ export function capMintToEnvelope(decisions, maxEnvelope) {
 }
 
 /** A session tainted by untrusted content (shared/ingress.js) mints no catalog
- *  child with egress or wider than ExecuteLocal. The turn is capped the same
- *  way by the gateway. */
+ *  child with egress or wider than ExecuteLocal, but for a row whose only
+ *  egress is a registry: that one is minted with its claim narrowed to the
+ *  work's pinned lockfile. The turn is capped the same way by the gateway. */
 export function capMintForTaint(decisions) {
   if (!Array.isArray(decisions)) return decisions || [];
-  return decisions.map((d) =>
-    d?.mint && exceedsTaintCap(d) ? { ...d, mint: false, action: "skip", reason: "tainted" } : d,
-  );
+  return decisions.map((d) => {
+    if (!d?.mint || !exceedsTaintCap(d)) return d;
+    const narrowed = narrowForTaint(d);
+    return narrowed ? { ...narrowed, taint_narrowed: true } : { ...d, mint: false, action: "skip", reason: "tainted" };
+  });
+}
+
+/** The items of a row's list the request also names. A malformed request names none. */
+function requested(granted, request, normalize) {
+  let names;
+  try {
+    names = new Set(normalize(Array.isArray(request) ? request : []).map((item) => JSON.stringify(item)));
+  } catch {
+    return [];
+  }
+  return granted.filter((item) => names.has(JSON.stringify(item)));
+}
+
+function rowsByLabel(catalog) {
+  return new Map((Array.isArray(catalog?.rows) ? catalog.rows : []).map((row) => [row.label, row]));
+}
+
+/**
+ * The broker's grant for a turn lease, from its own catalog. The proposed
+ * envelope is capped at the row the turn's category names (ReadOnly when no
+ * row does), and only that row's egress is kept, where the proposal asks for
+ * it. A row that needs approval holds the turn without an approver. A
+ * subagent's lease without a category is capped only by the lease it is minted
+ * under, which this catalog granted; the writer caps it there.
+ */
+export function turnGrantFromCatalog(catalog, { envelope = null, egress = [], category = null, approval = null, subagent = false } = {}) {
+  const row = category ? rowsByLabel(catalog).get(category) ?? null : null;
+  const proposed = Object.hasOwn(ENVELOPE_RANK, envelope ?? "") ? envelope : "ReadOnly";
+  const ceiling = row?.envelope ?? (subagent && !category ? proposed : "ReadOnly");
+  const granted = ENVELOPE_RANK[proposed] <= (ENVELOPE_RANK[ceiling] ?? 0) ? proposed : ceiling;
+  return {
+    envelope: granted,
+    approval: row?.approval === "require_approval" ? "require_approval" : approval,
+    egress: row && granted === row.envelope ? requested(normalizeEgress(row.egress), egress, normalizeEgress) : [],
+  };
+}
+
+/**
+ * The broker's grant for catalog children, from its own catalog. A mint
+ * decision gets its row's envelope, and the row's egress and AXIS capabilities
+ * it asks for. A label the catalog lacks or a row without its own authority
+ * boundary is not minted, nor is a row needing approval unless `approved(d)`
+ * says the broker holds an approval for that label. Decisions come over the
+ * gateway's socket, so an "approved" reason on one is only the gateway's claim.
+ */
+export function childGrantsFromCatalog(catalog, decisions, { approved = () => false } = {}) {
+  if (!Array.isArray(decisions)) return [];
+  const rows = rowsByLabel(catalog);
+  return decisions.map((d) => {
+    if (!d?.mint) return d;
+    const row = rows.get(d.label);
+    if (!row) return { ...d, mint: false, action: "skip", reason: "unknown_catalog_row" };
+    if (row.authority_boundary !== true) {
+      return { ...d, mint: false, action: "fold", reason: "no_authority_boundary" };
+    }
+    if (row.approval === "require_approval" && !approved(d)) {
+      return { ...d, mint: false, action: "require_approval", reason: "catalog_require_approval" };
+    }
+    return {
+      ...d,
+      role_id: row.role_id,
+      envelope: row.envelope,
+      authority_boundary: true,
+      egress: requested(normalizeEgress(row.egress), d.egress, normalizeEgress),
+      axis: requested(normalizeAxis(row.axis), d.axis, normalizeAxis),
+    };
+  });
 }
 
 /**

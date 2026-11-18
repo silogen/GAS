@@ -84,6 +84,9 @@ export const LEASE_CODE = {
   principal_mismatch: "principal_mismatch",
 };
 
+/** An approved plan's digest, as an execution lease carries it. */
+export const PLAN_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
 export const DEFAULT_LEASE_TTL_SEC = 7 * 24 * 3600;
 
@@ -98,7 +101,7 @@ export function isResumable(row) {
 
 const LEASE_COLUMNS =
   "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
-  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, subagent_depth";
+  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest";
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -128,6 +131,9 @@ function payloadOf(cmd) {
       : {}),
     ...(subagentDepthOf(cmd) ? { subagent_depth: subagentDepthOf(cmd) } : {}),
     ...(ttlOf(cmd) ? { ttl_sec: ttlOf(cmd) } : {}),
+    ...(typeof cmd.plan_digest === "string" && PLAN_DIGEST.test(cmd.plan_digest)
+      ? { plan_digest: cmd.plan_digest }
+      : {}),
   };
 }
 
@@ -202,6 +208,7 @@ function snapshot(row) {
     principal_workspace: row.principal_workspace ?? null,
     principal_uid: row.principal_uid ?? null,
     principal_source: row.principal_source ?? null,
+    plan_digest: row.plan_digest ?? null,
     subagent_depth: row.subagent_depth ?? null,
   };
 }
@@ -334,7 +341,8 @@ export function migrateLeaseAuthority(db) {
       egress           TEXT,
       axis             TEXT,
       cred_ref         TEXT,
-      subagent_depth   INTEGER
+      subagent_depth   INTEGER,
+      plan_digest      TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -378,6 +386,11 @@ export function migrateLeaseAuthority(db) {
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
   }
+  // The version of the authority manifest the broker minted the lease under
+  // (shared/authority_manifest.js); null without one.
+  if (!cols.includes("authority_version")) {
+    db.exec("ALTER TABLE leases ADD COLUMN authority_version INTEGER");
+  }
   // How deep a subagent's lease delegates; null on every other lease.
   if (!cols.includes("subagent_depth")) {
     db.exec("ALTER TABLE leases ADD COLUMN subagent_depth INTEGER");
@@ -387,6 +400,11 @@ export function migrateLeaseAuthority(db) {
     if (!after.includes(col)) {
       db.exec(`ALTER TABLE leases ADD COLUMN ${col} TEXT`);
     }
+  }
+  // The digest of the approved plan an execution lease was minted for
+  // (gateway/unified_server.js submitPlan). Null on every other lease.
+  if (!after.includes("plan_digest")) {
+    db.exec("ALTER TABLE leases ADD COLUMN plan_digest TEXT");
   }
   // The principal's uid when the kernel named it (principal_source "kernel",
   // the gateway's session door); null on a principal that was only asserted.
@@ -567,6 +585,7 @@ export class LeaseAuthority {
   #txn;
   #clock;
   #ttlSec;
+  #authorityVersion = null;
 
   /** onIntegrity(detail) hears every row refused because it disagrees with the log. */
   constructor(db, { clock, ttlSec, onIntegrity = null } = {}) {
@@ -584,11 +603,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, subagent_depth
+        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, plan_digest
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @subagent_depth
+        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth, @plan_digest
       )
     `);
     this.#updateLease = db.prepare(`
@@ -619,6 +638,11 @@ export class LeaseAuthority {
 
   #now() {
     return this.#clock();
+  }
+
+  /** Every lease minted from now on records this authority manifest version. */
+  setAuthorityVersion(version) {
+    this.#authorityVersion = Number.isSafeInteger(version) ? version : null;
   }
 
   /**
@@ -1256,6 +1280,12 @@ export class LeaseAuthority {
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
+      authority_version: this.#authorityVersion,
+      // A lease minted under an execution lease runs under the same approved plan.
+      plan_digest:
+        typeof cmd.plan_digest === "string" && PLAN_DIGEST.test(cmd.plan_digest)
+          ? cmd.plan_digest
+          : (parent?.plan_digest ?? null),
       subagent_depth: subagentDepthOf(cmd),
     });
     this.#appendLog(cmd);

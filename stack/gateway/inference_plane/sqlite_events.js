@@ -295,6 +295,7 @@ export function buildLlmRequest({
   ungovernedToolUses = [],
   namespacesExpanded = [],
   retryOfTurn = null,
+  providerRefusal = null,
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -362,6 +363,7 @@ export function buildLlmRequest({
           stop_reason: result.stopReason ?? null,
           tokens_measured: tokensMeasured,
           tool_use_ids: toolUseIdList(result.toolUseIds),
+          ...(providerRefusal ? { provider_refusal: providerRefusal } : {}),
         }
       : {
           status: null,

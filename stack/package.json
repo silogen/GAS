@@ -5,7 +5,8 @@
   "type": "module",
   "description": "AMD Deskside Agent Gateway: a single unified daemon (gateway/unified_server.js) that governs both the tool plane (AXIS-sandboxed tool calls) and the inference plane (Lemonade/frontier LLM routing) under one wallet, identity, and audit log.",
   "scripts": {
-    "test": "node --test 'gateway/**/*.test.js' 'shared/**/*.test.js' 'broker/**/*.test.js' 'witness/**/*.test.js' 'mcp_launcher/**/*.test.js' 'platforms/**/*.test.js'",
+    "pretest": "node scripts/node_floor.mjs",
+    "test": "node --test --test-timeout=60000 'gateway/**/*.test.js' 'shared/**/*.test.js' 'broker/**/*.test.js' 'witness/**/*.test.js' 'mcp_launcher/**/*.test.js' 'platforms/**/*.test.js'",
     "start": "node gateway/unified_server.js"
   },
   "dependencies": {
@@ -19,6 +20,6 @@
     "undici": "^6.29.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }
