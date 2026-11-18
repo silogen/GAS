@@ -86,7 +86,12 @@ its README.md and stack/SETUP.md, and follow them.
 - Never ask me to paste an API key into the chat. If one is needed, have me
   type it in my own terminal with `read -rs`.
 - When the install is done, run stack/platforms/halo/smoke.sh in a shell that
-  has sourced stack/platforms/halo/env.sh, and explain the result.
+  has sourced stack/platforms/halo/env.sh, and explain the result. Where the
+  protected services run, install.sh installs nothing and prints the command
+  that starts a session, or what keeps them from starting one: show me that,
+  then run
+  stack/platforms/halo/probe_service_accounts.sh instead of smoke.sh and
+  explain its result.
 ```
 
 ### Install in your terminal
@@ -111,8 +116,17 @@ sampler service, then runs the unit tests. If the box lacks what an optional com
 | `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
 | `--core` | skip all four |
 | `--check` | show what is installed, the protected services included; install nothing |
+| `--toolchain` | install even on a desk where the protected services run (below) |
 
-Re-running is safe. On a desk where the protected services run, `install.sh`
+Re-running is safe. On a desk where the protected services run, the desk
+user needs nothing installed: the session door runs from `/opt/gas`, so
+`install.sh` installs nothing there and prints the command that starts a
+session (`stack/SETUP.md`, "Who the session is for"). If a service is not
+active, `/opt/gas` is incomplete or the door does not answer you, it says which and
+exits 1 instead. `env.sh` and
+`smoke.sh` need the toolchain it did not install; there
+`bash stack/platforms/halo/probe_service_accounts.sh` checks the services
+instead. With `--toolchain` it
 is the first half of an upgrade: it leaves the services alone and ends with
 the second half, `install_service_accounts.sh --upgrade`, which prints its plan
 and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
