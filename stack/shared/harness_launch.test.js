@@ -650,11 +650,11 @@ test("harness_launch.mjs: GAS's prompt is written mode 600 and cited by digest, 
 });
 
 test("harness_launch.mjs: the release a launch names is placed against the releases file; a bad skills setting stops the launch", async () => {
-  const pinned = assignments((await plan(["--harness", "claude-code", "--harness-version", "2.1.121 (Claude Code)"], {})).stdout);
-  assert.deepEqual(JSON.parse(pinned.GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.121", release: "pinned" });
-  const newer = await plan(["--harness-version", "2.1.300 (Claude Code)"], {});
-  assert.deepEqual(JSON.parse(assignments(newer.stdout).GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.300", release: "unqualified" });
-  assert.match(newer.stderr, /neither pinned \(2\.1\.121\) nor qualified: a gateway with GAS_HARNESS_QUALIFICATION=enforce refuses/);
+  const pinned = assignments((await plan(["--harness", "claude-code", "--harness-version", "2.1.317 (Claude Code)"], {})).stdout);
+  assert.deepEqual(JSON.parse(pinned.GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.317", release: "pinned" });
+  const newer = await plan(["--harness-version", "2.1.400 (Claude Code)"], {});
+  assert.deepEqual(JSON.parse(assignments(newer.stdout).GAS_HARNESS_LAUNCH).harness, { name: "claude-code", version: "2.1.400", release: "unqualified" });
+  assert.match(newer.stderr, /neither pinned \(2\.1\.317\) nor qualified: a gateway with GAS_HARNESS_QUALIFICATION=enforce refuses/);
   const unreadable = assignments((await plan(["--harness-version", ""], {})).stdout);
   assert.deepEqual(JSON.parse(unreadable.GAS_HARNESS_LAUNCH).harness, { name: "claude-code", release: "unidentified" });
   const skills = await plan([], { GAS_SKILLS: "on", GAS_SKILLS_DIR: "/opt/gas/skills" });
