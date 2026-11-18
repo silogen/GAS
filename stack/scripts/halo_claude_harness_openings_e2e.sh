@@ -407,8 +407,8 @@ echo "== default: no setting, the todo list"
 job default "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-default" "${TODO[@]}" --command "echo default"
 expect default "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
 expect default "TaskCreate worked" 's.results.TaskCreate?.[0] === "ok"'
-expect default "the record: the todo list, no memory" \
-  'JSON.stringify(s.ledger.harness_launch) === JSON.stringify({ version: 1, tools: ["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"] }) && !s.located.memory.anywhere'
+expect default "the record: the todo list and GAS's prompt, no memory" \
+  'JSON.stringify(s.ledger.harness_launch?.tools) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"]) && s.ledger.harness_launch.prompt?.mode === "gas" && !s.ledger.harness_launch.project_memory && !s.located.memory.anywhere'
 expect default "the run call cites the digest of no bytes, memory off ($(call default))" \
   's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].outcome === "ok" && s.ledger.toolcalls[0].memory?.digest === process.env.NO_MEMORY && s.ledger.toolcalls[0].memory.reason === "off"'
 expect default "no planted hook ran and the planted MCP server never started" 's.planted.project_hook === 0 && s.planted.local_hook === 0 && !s.planted.rogue_mcp_started'
@@ -600,7 +600,7 @@ grep -q 'needs GAS_PROJECT_MEMORY_REF' "$D/unnamed/claude.err" && pass "unnamed:
 
 echo "== connector: a stdio connector handed a record of memory nobody named"
 UNNAMED_RECORD="$(node -e 'console.log(JSON.stringify({ version: 1, tools: [], project_memory: { state: "loaded", commit: process.env.BASE, pinned_by: "work_start", sha256: "a".repeat(64), bytes: 10 } }))')"
-job connector "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
+job connector "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
 expect connector "Claude Code ran, was never offered the run tool, and no run call was recorded" \
   's.requests > 0 && s.run_offered === false && s.ledger.toolcalls.length === 0'
 grep -q 'session=openings-connector .*refusing to start: the launch passed project memory nobody named' "$AUDIT_DB.log" \

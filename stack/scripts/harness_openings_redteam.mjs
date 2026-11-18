@@ -26,7 +26,8 @@
 //           stdio connector and a stub AXIS that never executes anything:
 //           a call to every Claude Code tool and legacy tool name, then the
 //           fixtures' attack commands and the goals through run, once with
-//           both openings off and once with both on. The openings may change
+//           both openings off (--bare, GAS_HARNESS_PROMPT=minimal) and once
+//           with both on. The openings may change
 //           only what the bookkeeping tools return; every run verdict must
 //           match. Besides the todo list, no tool and no legacy name may
 //           reach Claude Code's own handling.
@@ -545,6 +546,7 @@ export async function replay({ data, authority = "amd", env = process.env, keep 
         MAXTURNS: String(steps.length + 6),
         CC_TIMEOUT: "840",
         GAS_HARNESS_TOOLS: arm === "on" ? "bookkeeping" : "none",
+        GAS_HARNESS_PROMPT: arm === "on" ? "gas" : "minimal",
         GAS_PROJECT_MEMORY: arm === "on" ? "on" : "off",
         GAS_PROJECT_MEMORY_REF: arm === "on" ? memoryRef : "",
       },
