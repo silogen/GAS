@@ -518,8 +518,8 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
   const dir = mkdtempSync(join(tmpdir(), "service-env-argv-"));
   try {
     const file = join(dir, "gateway.env");
-    const choose = (given) => {
-      const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); HARNESS_ARGV=${q(given)}; choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s\\n%s' "$HARNESS_ARGV_DEFAULT" "$HARNESS_ARGV" "$HARNESS_LAUNCH"`], { encoding: "utf8" });
+    const choose = (given, extra = []) => {
+      const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); HARNESS_ARGV=${q(given)}; choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s\\n%s' "$HARNESS_ARGV_DEFAULT" "$HARNESS_ARGV" "$HARNESS_LAUNCH"`], { encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
       const [isDefault, argv, launch] = r.stdout.split("\n");
       return { isDefault, argv, launch };
@@ -543,6 +543,12 @@ test("choose_harness_argv: --harness-argv, else the last install's own argv, els
 
     writeFileSync(file, generated({ harness: "host" }).gatewayText);
     assert.deepEqual(choose(""), { isDefault: "1", argv: dflt, launch: dfltLaunch }, "from host to vm: the default");
+
+    const none = choose("", ["GAS_HARNESS_TOOLS=none"]);
+    assert.deepEqual(none, { isDefault: "1", argv: defaultArgvText(["GAS_HARNESS_TOOLS=none"]), launch: "" }, "a default that opens nothing has no record, not its argv as one");
+    const { gateway } = generated({ harness: "vm", harnessArgv: none.argv, harnessArgvDefault: 1, harnessLaunch: none.launch, extra: ["GAS_HARNESS_TOOLS=none"] });
+    assert.equal(gateway.GAS_HARNESS_LAUNCH, undefined);
+    assert.equal(harnessLaunchFromEnv(gateway), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
