@@ -128,8 +128,10 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * composedPolicyDir; when they cannot be applied (the capability file fails
  * its pin, a name is undefined) the lease gets ReadOnly without them.
  * `policy` is null when even ReadOnly fails its pin: refuse the call.
+ * `write: false` gives the digest without writing the composed file (its
+ * `policy` is then null).
  */
-export function selectPolicyForLease(lineage, env = process.env) {
+export function selectPolicyForLease(lineage, env = process.env, { write = true } = {}) {
   const sel = selectPolicyForEnvelope(lineage?.envelope ?? null, env);
   const names = Array.isArray(lineage?.axis) ? lineage.axis : [];
   if (names.length === 0 || !sel.verified) return sel;
@@ -141,7 +143,8 @@ export function selectPolicyForLease(lineage, env = process.env) {
         capabilitiesDigest: caps.digest,
       });
       const policyDigest = digestText(text);
-      return { ...sel, policy: writeComposedPolicy(env, policyDigest, text), policyDigest, axis: normalizeAxis(names) };
+      const policy = write ? writeComposedPolicy(env, policyDigest, text) : null;
+      return { ...sel, policy, policyDigest, axis: normalizeAxis(names) };
     } catch {
       // an undefined name: fall through to ReadOnly
     }
