@@ -137,6 +137,44 @@ test("enforce behind refuse: a qualified release gets its calls too, an unqualif
   });
 });
 
+test("enforce under GAS_HARNESS=codex: codex's pinned release gets its call, Claude Code's does not", async () => {
+  const folder = releasesFolder();
+  writeFileSync(folder.file, JSON.stringify({ version: 1, harnesses: { "claude-code": { pinned: "2.1.121", qualified: [] }, codex: { pinned: "0.166.0", qualified: [] } } }));
+  writeFileSync(join(folder.dir, "releases.digest"), `${digestFile(folder.file)}\n`);
+  try {
+    await withGate(
+      { GAS_HARNESS: "codex", GAS_HARNESS_QUALIFICATION: "enforce", GAS_UNGOVERNED_TOOLS: "strip-all", GAS_HARNESS_QUALIFICATION_FILE: folder.file },
+      async ({ post, upstream, requests }) => {
+        assert.equal((await post("codex_exec/0.166.0 (Linux Unknown; x86_64) xterm-256color (codex_exec; 0.166.0)")).status, 200);
+        const claude = await post(PINNED);
+        assert.equal(claude.status, 403);
+        assert.match(claude.body.error.message, /names claude-code 2\.1\.121, and this gateway runs codex \(GAS_HARNESS\)/);
+        assert.equal((await post("codex_exec/0.167.0")).status, 403, "a codex release nobody pinned or qualified");
+        assert.equal(upstream.seen.length, 1);
+        assert.deepEqual(
+          requests().map((e) => [e.decision, e.harness.release.status, e.harness.release.harness]),
+          [
+            ["allow", "pinned", "codex"],
+            ["refused", "other_harness", "claude-code"],
+            ["refused", "unqualified", "codex"],
+          ],
+        );
+      },
+    );
+  } finally {
+    rmSync(folder.dir, { recursive: true, force: true });
+  }
+});
+
+test("enforce under GAS_HARNESS=copilot-cli: its calls name no release, so none gets a call", async () => {
+  await withGate({ GAS_HARNESS: "copilot-cli", GAS_HARNESS_QUALIFICATION: "enforce", GAS_UNGOVERNED_TOOLS: "strip-all" }, async ({ post, upstream }) => {
+    const r = await post("Anthropic/JS 0.94.0");
+    assert.equal(r.status, 403);
+    assert.match(r.body.error.message, /cannot tell copilot-cli's release from its model calls/);
+    assert.equal(upstream.seen.length, 0);
+  });
+});
+
 test("enforce with a releases file that changed after its pin: no release gets a call", async () => {
   const folder = releasesFolder();
   try {
