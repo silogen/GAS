@@ -122,7 +122,7 @@ Re-running is safe. On a desk where the protected services run, the desk
 user needs nothing installed: the session door runs from `/opt/gas`, so
 `install.sh` installs nothing there and prints the command that starts a
 session (`stack/SETUP.md`, "Who the session is for"). If a service is not
-active, `/opt/gas` is incomplete or the door is not there, it says which and
+active, `/opt/gas` is incomplete or the door does not answer you, it says which and
 exits 1 instead. `env.sh` and
 `smoke.sh` need the toolchain it did not install; there
 `bash stack/platforms/halo/probe_service_accounts.sh` checks the services

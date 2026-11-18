@@ -27,7 +27,7 @@
 # On a desk where the protected services run (install_service_accounts.sh),
 # the desk user needs nothing from this: the session door runs from /opt/gas.
 # There it installs nothing and prints how to start a session, or, when a
-# service is not active, /opt/gas is incomplete or the door is not there,
+# service is not active, /opt/gas is incomplete or the door does not answer,
 # says which and exits 1. Unless --toolchain: then it is the first half of an
 # upgrade, updates the toolchain in your home without touching the services,
 # and names the second half,
@@ -155,8 +155,15 @@ if services_installed && [ "$want_toolchain" = 0 ]; then
   say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
   echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
   echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock"
-  echo "  then point Claude Code at the gateway (stack/SETUP.md, \"Point Claude Code at a gateway\")."
-  echo "  bash stack/platforms/halo/probe_service_accounts.sh checks the services, as smoke.sh does a toolchain."
+  # gateway.env is root's; /run/gas-channel is there only with --harness vm.
+  if [ -d /run/gas-channel ]; then
+    echo "  The harness then starts in the session microVM (--harness vm): there is no gateway port"
+    echo "  to point a client at. bash stack/platforms/halo/probe_service_accounts.sh checks the services."
+  else
+    echo "  then point Claude Code at the gateway (stack/SETUP.md, \"Point Claude Code at a gateway\")."
+    echo "  GAS_PORT=<the --port it was installed with, 13400 by default> \\"
+    echo "    bash stack/platforms/halo/probe_service_accounts.sh checks the services."
+  fi
   echo "  ./install.sh --check shows what runs. ./install.sh --toolchain installs the toolchain in your"
   echo "  home anyway: the first half of an upgrade to this checkout ($HEAD_REF), or a development setup."
   exit 0
