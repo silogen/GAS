@@ -17,7 +17,7 @@
 // has to say (a hold, a file kept) goes the same way, through the handle
 // runTerminal returns.
 
-import { detachKey, keyFrames, ModeTracker, noticeLine, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
+import { detachKey, keyFrames, ModeTracker, NoticeBoard, noticeLine, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
 
 // One notice for a burst of refusals (a hook, retried; a command's pipeline).
 const NOTICE_EVERY_MS = 2_000;
@@ -60,7 +60,6 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   let done = false;
   let refused = 0;
   let noticed = 0;
-  let notice = null;
   let typed = false;
   let titled = null;
   let refusedTitle = false;
@@ -83,36 +82,24 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   // scroll carries it into what the harness draws next.
   let drawn = false;
   const bottomRow = (text) => `\x1b7\x1b[${sizeNow().rows};1H\x1b[2K\x1b[0m${text}\x1b8`;
-  const showNotice = () => {
-    if (!notice) return;
-    notice.shown = true;
-    drawn = true;
-    process.stdout.write(bottomRow(notice.line(sizeNow().cols)));
-  };
   const eraseNotice = () => {
     if (!drawn) return;
     drawn = false;
     process.stdout.write(bottomRow(""));
   };
-  // A new notice takes the place of one not yet taken off.
-  const raise = (line) => {
-    eraseNotice();
-    clearTimeout(notice?.timer);
-    notice = { line, since: Date.now(), timer: null, shown: false };
-    awaitStill();
-  };
-  const awaitStill = () => {
-    if (!notice) return;
-    clearTimeout(notice.timer);
-    const left = NOTICE_WAIT_MS - (Date.now() - notice.since);
-    if (left <= 0 && notice.shown) notice = null;
-    else notice.timer = setTimeout(showNotice, Math.max(Math.min(NOTICE_QUIET_MS, left), 0));
-  };
+  // A notice raised while another is up waits behind it.
+  const notices = new NoticeBoard({
+    show: (line) => {
+      drawn = true;
+      process.stdout.write(bottomRow(line(sizeNow().cols)));
+    },
+    hide: eraseNotice,
+    quietMs: NOTICE_QUIET_MS,
+    waitMs: NOTICE_WAIT_MS,
+  });
   const keyPressed = () => {
     eraseNotice();
-    if (!notice?.shown) return;
-    clearTimeout(notice.timer);
-    notice = null;
+    notices.key();
   };
 
   const show = (frames) => {
@@ -121,7 +108,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
         eraseNotice();
         modes.push(frame.bytes);
         process.stdout.write(frame.bytes);
-        awaitStill();
+        notices.still();
       } else if (frame.kind === "refused") {
         // Claude Code shows only "Interrupted"; this says why, in the title,
         // which the harness cannot set, and on its bottom row.
@@ -131,9 +118,9 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
         if (!typed) continue;
         refusedTitle = true;
         process.stdout.write(titleNow());
-        if (!notice && Date.now() - noticed >= NOTICE_EVERY_MS) {
+        if (!notices.busy && Date.now() - noticed >= NOTICE_EVERY_MS) {
           noticed = Date.now();
-          raise((cols) => refusedNotice(label, cols));
+          notices.raise((cols) => refusedNotice(label, cols));
         }
       } else if (frame.kind === "exit") {
         code = frame.code;
@@ -147,7 +134,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     if (done) return;
     done = true;
     clearTimeout(redraw);
-    clearTimeout(notice?.timer);
+    notices.stop();
     if (raw) process.stdin.setRawMode(false);
     process.stdin.pause();
     // Leaving an alternate screen puts the cursor back where it was before
@@ -198,7 +185,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
 
   return {
     notify(text) {
-      if (!done) raise((cols) => noticeLine(label, text, cols));
+      if (!done) notices.raise((cols) => noticeLine(label, text, cols));
     },
     titleNote(text) {
       if (done) return;
