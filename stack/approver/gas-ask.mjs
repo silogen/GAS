@@ -67,7 +67,8 @@ function watch({ notify }) {
   const alert = (p) => {
     process.stdout.write("\x07");
     if (!notify) return;
-    const what = p.kind === "question" ? `question: ${String(p.question).slice(0, 120)}` : `plan needing ${p.needs}`;
+    const start = shown(Array.from(String(p.question ?? "")).slice(0, 120).join(""));
+    const what = p.kind === "question" ? `question: ${start}` : `plan needing ${shown(p.needs)}`;
     spawn("notify-send", ["GAS: your agent is waiting", what], { stdio: "ignore" }).on("error", () => {});
   };
   socket.on("error", (e) => {

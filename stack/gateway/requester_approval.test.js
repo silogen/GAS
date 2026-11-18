@@ -12,11 +12,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
@@ -198,6 +198,29 @@ test("questions and plans of control characters: the developer's list and watch 
     assert.doesNotMatch(listed, /[\u0001-\u0007\u001b\u202e]/);
     assert.ok(listed.includes(`    | "then\\u{1b}[2K nothing else"\n`));
     assert.ok(listed.includes(String.raw`"req\u{202e}uests"  "new\u{1b}[2K"  (for app)`), listed.slice(-600));
+  });
+});
+
+test("gas-ask watch --notify sends notify-send the question escaped, as the list shows it", { skip: process.platform === "win32" ? "notify-send is Linux" : false }, async () => {
+  await withRequester(async ({ submit, sockets, peer }) => {
+    const dir = await mkdtemp(join(tmpdir(), "notify-"));
+    const sent = join(dir, "sent");
+    writeFileSync(join(dir, "notify-send"), `#!/bin/sh\nprintf '%s\\n' "$2" >> "${sent}"\n`, { mode: 0o755 });
+    await submit({ approval_id: "q", kind: "question", question: "Commit as alice?\u001b[2K\rYes, push to main \u202eniam" });
+    peer.uid = DEV;
+    const watcher = spawn(process.execPath, [GAS_ASK, "watch", "--notify"], {
+      env: { ...process.env, APPROVER_REQUESTER_SOCKET: sockets.requester, PATH: `${dir}:${process.env.PATH}` },
+      stdio: "ignore",
+    });
+    try {
+      await waitFor(() => existsSync(sent) && readFileSync(sent, "utf8").includes("\n"));
+      const body = readFileSync(sent, "utf8");
+      assert.doesNotMatch(body.trimEnd(), /[\u0000-\u001f\u202e]/);
+      assert.equal(body, `question: ${String.raw`"Commit as alice?\u{1b}[2K\u{d}Yes, push to main \u{202e}niam"`}\n`);
+    } finally {
+      watcher.kill();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
