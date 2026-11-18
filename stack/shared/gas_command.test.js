@@ -44,6 +44,28 @@ test("gas claude: only the door's own options, and only on a terminal", { skip }
   assert.match(piped.err, /needs a terminal/);
 });
 
+test("gas claude: nothing, --new-work or --resume LEASE; a stray or missing argument is refused, not ignored", { skip }, () => {
+  for (const [args, why] of [
+    [["typo"], /gas claude: typo is not an option/],
+    [[""], /gas claude:  is not an option/],
+    [["--new-work", "typo"], /--new-work takes nothing after it \(typo\)/],
+    [["--new-work", "--resume", "lease-1"], /--new-work takes nothing after it/],
+    [["--resume"], /--resume needs a LEASE/],
+    [["--resume", ""], /--resume needs a LEASE/],
+    [["--resume", "--new-work"], /--resume needs a LEASE/],
+    [["--resume", "lease-1", "typo"], /--resume takes one LEASE \(typo is extra\)/],
+    [["--resume", "lease-1", "--new-work"], /--resume takes one LEASE/],
+  ]) {
+    const r = gas(["claude", ...args]);
+    assert.equal(r.code, 2, JSON.stringify(args));
+    assert.match(r.err, why, JSON.stringify(args));
+    assert.doesNotMatch(r.err, /needs a terminal/, `${JSON.stringify(args)} is refused before anything else`);
+  }
+  for (const args of [[], ["--new-work"], ["--resume", "lease-1"]]) {
+    assert.match(gas(["claude", ...args]).err, /needs a terminal/, `${JSON.stringify(args)} parses`);
+  }
+});
+
 test("gas approve: refused, and says why, without an approver to ask", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "gas-command-"));
   try {
