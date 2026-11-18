@@ -516,6 +516,9 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   # With Claude Code on the host, a call to a tool its launch did not offer
   # stops the session, as for the interactive harness on Linux.
   if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "refuse" }
+  # The port is loopback TCP, open to every process on the machine: only the
+  # holder of the session's token moves its turns (gateway/model_auth.js).
+  if (-not $env:GATEWAY_MODEL_AUTH) { $env:GATEWAY_MODEL_AUTH = "token" }
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_ENGINES = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
@@ -616,7 +619,6 @@ function Set-ClaudeEnv {
   $env:CLAUDE_CONFIG_DIR = Join-Path $GasHome "claude"
   $env:CLAUDE_CODE_GIT_BASH_PATH = Get-GitBash
   $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$Port"
-  $env:ANTHROPIC_AUTH_TOKEN = "gas-local"
   foreach ($k in "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL") { Set-Item "Env:$k" $m }
   $env:API_TIMEOUT_MS = "1200000"
   $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
@@ -645,6 +647,10 @@ function Set-ClaudeEnv {
   $iso = if ($l.tools) {
     @("--setting-sources=", "--tools", $l.tools, "--system-prompt", "CWD: $cwd`nDate: $(Get-Date -Format yyyy-MM-dd)")
   } else { @("--bare") }
+  # The session's token, which the gateway's model calls need; --bare takes
+  # only ANTHROPIC_API_KEY.
+  $tok = ((Get-Content (Join-Path $Run "mcp.json") -Raw | ConvertFrom-Json).mcpServers.axis.headers.Authorization) -replace '^Bearer ', ''
+  if ($l.tools) { $env:ANTHROPIC_AUTH_TOKEN = $tok } else { $env:ANTHROPIC_API_KEY = $tok }
   # Planning's tools wait for a person at the approver.
   if ($l.planning -eq "on" -and -not $env:MCP_TOOL_TIMEOUT) { $env:MCP_TOOL_TIMEOUT = "660000" }
   $script:ClaudeExe = $c
