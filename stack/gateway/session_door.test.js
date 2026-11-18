@@ -1004,6 +1004,59 @@ test("the session sandbox (and with it a guest harness) boots when the session g
   }
 });
 
+test("a session sandbox that failed to boot after the work was bound boots on the next door start, and only then", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-rewarm-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  try {
+    const before = createUnifiedGateway({ env: { ...base, AXIS_SESSION: "gw-live" }, exec: okExec });
+    open.push(before);
+    await before.ensureSession();
+    const kernel = fakeKernel();
+    kernel.set({ uid: 1001, gid: 1001, pid: 950 });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: "gw-rewarm", GATEWAY_SESSION_DOOR: doorPath(dir), SANDBOX_SOCKET: join(dir, "helper.sock"), SANDBOX_PREWARM: "1" },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    let warms = 0;
+    gw.sandbox.warm = async () => {
+      warms += 1;
+      if (warms === 1) throw new Error("the microVM did not boot");
+      return null;
+    };
+    await gw.door.listen();
+    let r = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(r.body.unbound?.code, "resume_unresolved");
+    r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.equal(r.body.error, "session_start_failed");
+    assert.equal(warms, 1);
+    r = await askSessionDoor(gw.door.path, { start: true });
+    assert.ok(r.body.lease_id, JSON.stringify(r.body));
+    assert.equal(warms, 2, "the next start boots it again");
+    r = await askSessionDoor(gw.door.path, { start: true });
+    assert.ok(r.body.lease_id);
+    assert.equal(warms, 2, "a start after a boot that succeeded boots nothing");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
 test("the person resumes their own work at the door; another account's is refused and recorded, and that start can still ask for new work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "session-door-resume-"));
   const auditDb = join(dir, "audit.db");

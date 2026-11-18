@@ -47,7 +47,11 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
 
-**Point Claude Code at a gateway.** A model call needs the gateway's token
+**Point Claude Code at a gateway.** This is for a Claude Code on the host: a
+gateway you run yourself, or the installed services with `--harness host`.
+Under the installed default, `--harness vm`, the gateway binds no TCP port and
+the session microVM starts Claude Code already pointed at it (`--harness`,
+below). A model call needs the gateway's token
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
 `GAS_PROFILE=production` and so for the installed services. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
@@ -177,8 +181,8 @@ with `repository_ids` to the catalog dest. The Publish github egress row needs
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
-it up. The shipped catalog has no `repository_id`, so point `CATALOG_PATH` at a
-row that does. Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
+it up. The shipped catalogs have no `repository_id`, so point `CATALOG_PATH` at a
+row that does; the installed services pin it for you (`--publish-repo`, below). Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
 `GITHUB_APP_PRIVATE_KEY_FILE` (mode 600, not a symlink). `GITHUB_APP_PRIVATE_KEY`
 (env PEM) is refused. There is no `GITHUB_PAT` fallback; missing App material
 exits before the proxy listens.
@@ -231,22 +235,83 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--harness-argv "$HARNESS_ARGV"] \
-  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
+  [--catalog interactive|production|<json>] \
+  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
+   --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
   [--mcp-servers <servers.json>] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
+
+The broker runs `GAS_PROFILE=production` on every install, including
+`--profile dev`, and mints nothing without a signed authority manifest.
+`--authority-manifest` is that file, with its `.sig` beside it, and
+`--authority-anchors` the keys that may sign it. A re-run keeps the installed
+pair when the two flags are left off. A desk that has none yet, including one
+installed before this, stops until it is given a pair. On a desk you control,
+from `stack/`:
+
+```bash
+node scripts/sign_authority_manifest.mjs --new-key "$HOME/gas-authority-test"
+AXIS_POLICY_DIR=platforms/halo node scripts/sign_authority_manifest.mjs \
+  --key "$HOME/gas-authority-test/authority-signing-key.pem" --key-id gas-authority-test \
+  --version 1 --out "$HOME/gas-authority-test/authority.manifest.json"
+```
+
+That signs the catalog, the three envelope policies, `axis-capabilities.yaml`
+and `lease-limits.yaml` as this tree has them. A later change to any of those
+needs a higher `--version` before the broker will start. When the install
+keeps a catalog already on the desk, sign with
+`AXIS_CATALOG=/etc/gas/catalog.json` as well. Production anchors come from
+the signing service. A `--new-key` pair is for a desk you control, not the
+anchors a production desk trusts.
 
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
-defaults instead, for a test install. A service that does not get ready fails
+defaults instead, for a test install; it still requires the pair, because the
+broker stays production. Before anything changes, the installer also checks
+the catalog it will keep and the policies in this tree against the manifest,
+and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
+
+**Which catalog.** The profile says which controls hold; the catalog says
+which work waits for an approver. Every installed desk runs the production
+profile, and the operator picks the catalog with `--catalog`:
+
+| `--catalog` | For | Without an approver | Waits for one |
+|---|---|---|---|
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
+| a file | the operator's own rows | as its rows say | as its rows say |
+
+Under either, DefenseClaw and the AMD rules still hold the commands they
+hold, and a tainted session still narrows. The interactive catalog's
+Development row is ExecuteLocal: inside the session microVM WriteCapable
+grants nothing more, and nothing leaves the VM, so its edits reach the
+checkout at sync-back without an approver; the push is where a person looks.
+The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
+pinned); the operator re-runs the installer with another `--catalog`. An
+upgrade keeps the installed catalog, and a desk installed before the
+interactive catalog keeps the production one until `--catalog` says otherwise.
+With a GitHub App, `--publish-repo`, `--publish-repository-id` and
+`--publish-ref` pin the catalog's Publish row to the repository and branch
+(remote `origin`), so no hand-written catalog is needed. The selector's label
+set is the catalog's: measure it on the interactive one with
+`AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
+With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
+a Development turn's too. For the developer to approve such a plan
+themselves, run the installer as `sudo APPROVER_SELF_APPROVE=ExecuteLocal
+NODE=... bash platforms/halo/install_service_accounts.sh ...`, on an upgrade
+as well: the installer does not keep it. A push's plan stays an approver's
+(Publish holds for approval; `APPROVER_SELF_APPROVE` in
+[README.md](./README.md)).
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
@@ -264,6 +329,14 @@ sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_account
 sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
 bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
 ```
+
+`--upgrade` keeps an authority pair already installed. A desk that has none
+yet needs `--authority-manifest` and `--authority-anchors` on that command.
+The check runs first, including on `--dry-run`: a catalog or policy in this
+checkout that the manifest does not name stops the upgrade before `/opt/gas`
+changes, and names the file. Re-sign it from `stack/` at a higher
+`--version` (with `AXIS_CATALOG=/etc/gas/catalog.json` when the desk keeps
+its catalog) and pass that pair.
 
 The plan names the commit `/opt/gas` moves from and to, where each value came
 from (a flag, the install, or the default), the settings kept, set or dropped
@@ -319,7 +392,7 @@ cannot set `HARNESS_IN_VM`, `HARNESS_ARGV`, `HARNESS_TTY` or the channel's setti
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
 its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
-`gas-broker-proxy`, `gas-ticket-socket`, `gas-channel-socket`): Node cannot see a unix-socket
+`gas-broker-proxy`, `gas-broker-approver`, `gas-ticket-socket`, `gas-channel-socket`): Node cannot see a unix-socket
 caller's uid, so the group is the whole check, and the broker refuses to start
 on a socket group with more in it. The sandbox helper and its Firecracker VMMs
 run as `gas-sandbox`, which cannot open the ledger or the gateway's state
@@ -479,7 +552,10 @@ replaced), and a file only you have is never touched: the watcher reports it
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
 it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
-every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
+every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
+files the host lacks, because that sync-back failed (`head_not_synced`) or the
+sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
+reports it, instead of showing the host's older files as the agent's latest. Resumed work keeps its
 own files: `--project` with `--resume` only brings edits out, into the
 checkout that started the work. `axis.project_in` and `axis.project_out` record
 each transfer (counts and a digest, never content); after each pull that
