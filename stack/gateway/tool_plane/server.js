@@ -40,6 +40,7 @@ import {
 import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
 import { sessionHarness } from "../../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -165,6 +166,27 @@ function bindConversation() {
   }
 }
 
+// This connector has no taint cap (the unified gateway has one): a launch
+// whose record says it passed project memory nobody named by
+// GAS_PROJECT_MEMORY_REF would need one, so it does not start.
+if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
+  log(
+    "refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF, " +
+      "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
+  );
+  process.exit(2);
+}
+// Planning is the unified gateway's: this connector has no approver and
+// serves no planning tools, so it cannot hold a turn to an approved plan.
+const planningAsked = ["GAS_PLANNING", "GAS_PLAN_FIRST"].filter((k) => String(process.env[k] || "").trim() === "on");
+if (planningAsked.length) {
+  log(
+    `refusing to start: ${planningAsked.join(" and ")} ${planningAsked.length > 1 ? "need" : "needs"} the unified gateway, ` +
+      "which has GAS's approver; this connector has none",
+  );
+  process.exit(2);
+}
+
 let admission;
 try {
   if (sessionEnabled(process.env)) {
@@ -200,6 +222,8 @@ async function ensureSessionStarted() {
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
       const limitsDigest = leaseLimitsDigest(process.env);
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
+      const launch = harnessLaunchFromEnv(process.env);
+      if (launch) extra.harness_launch = launch;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,

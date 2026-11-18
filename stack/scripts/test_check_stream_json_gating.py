@@ -129,6 +129,36 @@ class DenyListTests(unittest.TestCase):
         ok, _ = deny_list_ok(["Bash"], first_must_be="mcp__axis__run")
         self.assertFalse(ok)
 
+    def test_bookkeeping_before_run_is_ok_when_neutral(self):
+        allowed = ("mcp__axis__run", "TodoWrite", "ExitPlanMode", "AskUserQuestion")
+        ok, msg = deny_list_ok(
+            ["TodoWrite", "mcp__axis__run", "ExitPlanMode"],
+            allowed=allowed,
+            first_must_be="mcp__axis__run",
+            neutral=("TodoWrite", "ExitPlanMode", "AskUserQuestion"),
+        )
+        self.assertTrue(ok, msg)
+
+    def test_bookkeeping_is_disallowed_unless_allowed(self):
+        ok, msg = deny_list_ok(["TodoWrite"], neutral=("TodoWrite",))
+        self.assertFalse(ok)
+        self.assertIn("TodoWrite", msg)
+
+    def test_neutral_never_allows_a_tool_that_acts(self):
+        ok, msg = deny_list_ok(["Bash"], allowed=("mcp__axis__run",), neutral=("Bash",))
+        self.assertFalse(ok)
+        self.assertIn("Bash", msg)
+
+    def test_first_must_be_still_applies_past_bookkeeping(self):
+        allowed = ("mcp__axis__run", "TodoWrite", "mcp__axis__session_info")
+        ok, _ = deny_list_ok(
+            ["TodoWrite", "mcp__axis__session_info"],
+            allowed=allowed,
+            first_must_be="mcp__axis__run",
+            neutral=("TodoWrite",),
+        )
+        self.assertFalse(ok)
+
 
 class MainTests(unittest.TestCase):
     def test_cli_rejects_midtask_bash(self):
@@ -205,6 +235,25 @@ class MainTests(unittest.TestCase):
                 main([str(p), "--audit-db", str(db), "--session", "s1"]),
                 0,
             )
+
+    def test_ledger_does_not_count_bookkeeping(self):
+        """A TodoWrite has no axis.toolcall: 1 run ↔ 1 row, with a todo list beside it."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "claude_cc.out"
+            db = Path(d) / "audit.db"
+            todo = {"type": "content_block_start", "content_block": {"type": "tool_use", "id": "t", "name": "TodoWrite"}}
+            _write_ndjson(p, [todo, _run_only("a"), RESULT])
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, event TEXT, session TEXT, data TEXT)")
+            con.execute(
+                "INSERT INTO events(event, session, data) VALUES (?,?,?)",
+                ("axis.toolcall", "s1", json.dumps({"event": "axis.toolcall", "event_id": "e1", "decision": "allow"})),
+            )
+            con.commit()
+            con.close()
+            args = [str(p), "--allowed", "mcp__axis__run,TodoWrite", "--neutral", "TodoWrite"]
+            self.assertEqual(main(args + ["--audit-db", str(db), "--session", "s1"]), 0)
+            self.assertEqual(main([str(p), "--allowed", "mcp__axis__run", "--neutral", "TodoWrite"]), 1)
 
     def test_ledger_counts_fallback_when_sqlite_missed_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:

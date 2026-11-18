@@ -53,6 +53,7 @@ import {
 } from "../../shared/publish.js";
 import { describeFindings } from "../../shared/publish_scan.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
+import { harnessLaunchFromEnv, memoryEvidence } from "../../shared/harness_launch.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 // A refusal on the lease's state names it.
@@ -140,9 +141,12 @@ const DENIED = /permission denied|read-only file system|operation not permitted/
 
 /** Did this call fail, or was it refused, for want of its lease's power (a
  *  write the sandbox denied, a push the envelope cannot make)? Such a call
- *  can succeed once its held turn is approved; any other failure would not. */
+ *  can succeed once its held turn is approved; any other failure would not,
+ *  nor would one that names a path outside the sandbox (outsidePaths), which
+ *  no envelope reaches. */
 export function shortOfEnvelope(out) {
   if (!out?.ran) return Object.hasOwn(EGRESS_LIMIT, out?.egressCause ?? "");
+  if (out.outside?.length) return false;
   const r = out.result;
   return Boolean(r) && r.code !== 0 && !r.timedOut && DENIED.test(`${r.stderr ?? ""}\n${r.stdout ?? ""}`);
 }
@@ -220,9 +224,12 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
 function failedRunText(text, result, { envelope, taint, held, classification = null }, outside = []) {
   if (result?.code === 0) return text;
   const where = outside.length
-    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
-      "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
+    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox${held ? ", and no approval changes that" : ""}: ` +
+      "each call runs in this work's workspace, its current directory, and not in the harness's own working directory: " +
+      "give paths relative to the current directory]"
     : "";
+  // Waiting on the hold would not help a call that named such a path.
+  if (outside.length) held = null;
   if (!envelope) return `${text}${where}`;
   return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
 }
@@ -335,11 +342,13 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   resultBodies?: boolean,
  *   argvRedacted?: string[] | null,
  *   toolName?: string,
+ *   shell?: string | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
- *   (its tool and arguments, contents as digests) and its tool's name; a run
- *   call records its redacted command as bash -c.
+ *   (its tool and arguments, contents as digests), its tool's name, and its
+ *   shell form, where its paths are written out; a run call records its
+ *   redacted command as bash -c.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
@@ -373,6 +382,7 @@ export async function handleRun({
   resultBodies = true,
   argvRedacted: recordedArgv = null,
   toolName = "run",
+  shell = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
@@ -380,6 +390,8 @@ export async function handleRun({
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
+    memory: memoryEvidence(harnessLaunchFromEnv(env)),
+    plan: identity.lineage?.plan_digest ?? null,
     ingress: identity.taint?.digests ?? [],
   });
   // A lease without an envelope runs ReadOnly (shared/envelope_policy.js).
@@ -1083,6 +1095,8 @@ export async function handleRun({
     fallbackSink: fallback,
     event,
   });
+  const outside =
+    result?.code === 0 ? [] : outsidePaths(shell ?? command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id });
   return {
     ran: true,
     admission,
@@ -1090,11 +1104,7 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: failedRunText(
-      formatToolResult(result, { bodies: resultBodies }),
-      result,
-      ranUnder,
-      result?.code === 0 ? [] : outsidePaths(command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id }),
-    ),
+    outside,
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder, outside),
   };
 }

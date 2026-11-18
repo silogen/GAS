@@ -218,7 +218,7 @@ export class LeaseCgroups {
  *  { cgroups, required, reason }: required without cgroups means do not start. */
 export function leaseCgroupsForProcess(env = process.env, { forProcess = () => LeaseCgroups.forProcess() } = {}) {
   if (!hostAxisRuns(env)) return { cgroups: null, required: false, reason: "no host AXIS calls here" };
-  const loaded = loadLeaseLimits(policyDir(env));
+  const loaded = loadLeaseLimits(policyDir(env), env);
   if (!leaseLimitsRequired(loaded, env)) return { cgroups: null, required: false, reason: "no lease limits here" };
   if (!loaded.ok) {
     return { cgroups: null, required: true, reason: `lease limits ${loaded.reason}${loaded.error ? `: ${loaded.error}` : ""}` };
@@ -229,7 +229,7 @@ export function leaseCgroupsForProcess(env = process.env, { forProcess = () => L
 /** For session_start: the digest of the limits file this platform's leases
  *  run under, or null where they run without limits. */
 export function leaseLimitsDigest(env = process.env) {
-  const loaded = loadLeaseLimits(policyDir(env));
+  const loaded = loadLeaseLimits(policyDir(env), env);
   return leaseLimitsRequired(loaded, env) ? loaded.digest : null;
 }
 
@@ -239,7 +239,7 @@ export function leaseLimitsDigest(env = process.env) {
  * (limits_unavailable) where it sets limits that cannot be read.
  */
 export function leaseLimitsFor(env, envelope) {
-  const loaded = loadLeaseLimits(policyDir(env));
+  const loaded = loadLeaseLimits(policyDir(env), env);
   if (!leaseLimitsRequired(loaded, env)) return { values: null, refused: null };
   const values = loaded.ok ? loaded.limits.get(envelope) : null;
   if (!values) return { values: null, refused: refusedResult("limits_unavailable", `lease limits ${loaded.reason}`) };
