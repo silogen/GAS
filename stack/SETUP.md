@@ -372,9 +372,11 @@ axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
 ```
 
 Without `--harness-argv` the installer writes a default: that claude, prompted
-to list its tools, which answers and exits. Give `--harness-argv` for the
-harness the developer needs. A re-run keeps an argv you gave, and writes the
-default again in place of one it wrote.
+to list its tools, which answers and exits, and with it the launch record
+(`GAS_HARNESS_LAUNCH`) that `axis.session_start` carries. Give `--harness-argv`
+for the harness the developer needs; the installer does not know what that
+launch opens, so it writes no record. A re-run keeps an argv you gave, and
+writes the default again in place of one it wrote.
 
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves

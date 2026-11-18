@@ -74,7 +74,8 @@
 # axis_guest_claude_argv prints Claude's), from the Claude harness tree
 # install_microvm.sh packs beside the microVM artifacts (--microvm). Without
 # --harness-argv it is Claude Code with a fixed prompt and GAS's tool lists
-# (default_harness_argv in service_env.sh), which answers and exits. The gateway
+# (default_harness in service_env.sh), which answers and exits, and its launch
+# record (GAS_HARNESS_LAUNCH) goes into gateway.env with it. The gateway
 # then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
 # and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
 # the guest's HTTP to it. host runs Claude Code on this machine as --desk-user,
