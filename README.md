@@ -88,7 +88,8 @@ its README.md and stack/SETUP.md, and follow them.
 - When the install is done, run stack/platforms/halo/smoke.sh in a shell that
   has sourced stack/platforms/halo/env.sh, and explain the result. Where the
   protected services run, install.sh installs nothing and prints the command
-  that starts a session: show me that command, then run
+  that starts a session, or what keeps them from starting one: show me that,
+  then run
   stack/platforms/halo/probe_service_accounts.sh instead of smoke.sh and
   explain its result.
 ```
@@ -120,7 +121,9 @@ sampler service, then runs the unit tests. If the box lacks what an optional com
 Re-running is safe. On a desk where the protected services run, the desk
 user needs nothing installed: the session door runs from `/opt/gas`, so
 `install.sh` installs nothing there and prints the command that starts a
-session (`stack/SETUP.md`, "Who the session is for"). `env.sh` and
+session (`stack/SETUP.md`, "Who the session is for"). If a service is not
+active, `/opt/gas` is incomplete or the door is not there, it says which and
+exits 1 instead. `env.sh` and
 `smoke.sh` need the toolchain it did not install; there
 `bash stack/platforms/halo/probe_service_accounts.sh` checks the services
 instead. With `--toolchain` it

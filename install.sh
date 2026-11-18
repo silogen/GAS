@@ -26,9 +26,11 @@
 #
 # On a desk where the protected services run (install_service_accounts.sh),
 # the desk user needs nothing from this: the session door runs from /opt/gas.
-# There it installs nothing and prints how to start a session, unless
-# --toolchain: then it is the first half of an upgrade, updates the toolchain
-# in your home without touching the services, and names the second half,
+# There it installs nothing and prints how to start a session, or, when a
+# service is not active, /opt/gas is incomplete or the door is not there,
+# says which and exits 1. Unless --toolchain: then it is the first half of an
+# upgrade, updates the toolchain in your home without touching the services,
+# and names the second half,
 # install_service_accounts.sh --upgrade. A desk with no authority pair yet also
 # needs --authority-manifest and --authority-anchors, and a catalog or policy
 # this checkout changed has to be re-signed at a higher version first
@@ -49,7 +51,7 @@ for a in "$@"; do
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
     --toolchain) want_toolchain=1 ;;
-    -h|--help) sed -n '6,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -58,7 +60,7 @@ say(){ printf '\n\033[1;35m[install]\033[0m %s\n' "$*"; }
 row(){ printf '  %-14s %-8s %s\n' "$1" "$2" "$3"; }
 
 # The protected services, if install_service_accounts.sh installed them.
-SERVICE_UNITS="gas-broker gas-sandbox gas-policy gas-cred gas-gateway gas-approver"
+source "$HALO_DIR/installed_desk.sh"
 services_installed(){ [ -f /etc/systemd/system/gas-gateway.service ]; }
 service_active(){ systemctl is-active --quiet "$1.service" 2>/dev/null; }
 HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"
@@ -141,6 +143,15 @@ check(){
 if [ "$check_only" = 1 ]; then check; exit $?; fi
 
 if services_installed && [ "$want_toolchain" = 0 ]; then
+  unready="$(installed_desk_unready)"
+  if [ -n "$unready" ]; then
+    say "the protected services are installed on this desk (/opt/gas at $OPT_REF), but cannot start a session:"
+    sed 's/^/  - /' <<<"$unready"
+    echo "  ./install.sh --check shows each service, and journalctl -u <unit> why one stopped."
+    echo "  sudo systemctl start <unit> starts a stopped one. An install that did not finish is"
+    echo "  repaired by ./install.sh --toolchain, then $UPGRADE_CMD"
+    exit 1
+  fi
   say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
   echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
   echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock"
