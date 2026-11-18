@@ -480,3 +480,11 @@ test("the planning tools are served only with GAS_PLANNING=on, and answer over M
   });
   assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan", "web_fetch"]);
 });
+
+test("of the file tools, plan mode may call read, glob and grep; write and edit are not marked read-only", async () => {
+  let readOnly = null;
+  await servedTools({ GAS_PLANNING: "on", GAS_FILE_TOOLS: "on" }, async (client) => {
+    readOnly = (await client.listTools()).tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort();
+  });
+  assert.deepEqual(readOnly, ["ask_user", "glob", "grep", "read", "session_info", "submit_plan"]);
+});

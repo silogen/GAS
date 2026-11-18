@@ -112,6 +112,7 @@ test("the five tools, each standing for Claude Code's own tool of the same job",
     ["glob", "Glob"],
     ["grep", "Grep"],
   ]);
+  assert.deepEqual(defs.filter((d) => d.readOnly).map((d) => d.name), ["read", "glob", "grep"], "write and edit change the workspace");
   for (const d of defs) {
     assert.match(d.description, /under the current turn's lease/);
     assert.ok("authority" in d.shape, `${d.name} takes authority, as run does`);

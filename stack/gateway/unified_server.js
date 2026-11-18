@@ -2540,7 +2540,7 @@ export function createUnifiedGateway({
     }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
-        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+        mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
           const out = await runFileTool(
             def.name,
             args,
@@ -2557,8 +2557,8 @@ export function createUnifiedGateway({
       }
     }
     // session_info, submit_plan and ask_user change nothing in the workspace and
-    // say so (readOnlyHint): Claude Code's plan mode refuses every other tool,
-    // and a plan is made with these.
+    // say so (readOnlyHint), as read, glob and grep do: Claude Code's plan mode
+    // refuses every other tool, and a plan is made with these.
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, { readOnlyHint: true }, async () => {
       await ensureSession();
       return {
