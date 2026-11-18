@@ -66,6 +66,8 @@ export const LEASE_FIELDS = [
   "axis",
   "cred_ref",
   "subagent_depth",
+  "authority_epoch",
+  "succeeds",
   ...PRINCIPAL_FIELDS,
 ];
 
@@ -435,6 +437,8 @@ export class AuthorityFold {
           axis: p.axis ?? null,
           cred_ref: p.cred_ref ?? null,
           subagent_depth: p.subagent_depth ?? null,
+          authority_epoch: p.authority_epoch ?? null,
+          succeeds: p.succeeds ?? null,
           expiry: p.expiry ?? null,
           expiry_at: [row.seq, 0],
         };
@@ -528,7 +532,7 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
     ? db
         .prepare(
           `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress,
-                  axis, cred_ref, subagent_depth, principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
+                  axis, cred_ref, subagent_depth, authority_epoch, succeeds, principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
              FROM leases ORDER BY created_at, rowid`,
         )
         .all()
@@ -554,6 +558,8 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
           cred_ref: raw.cred_ref ?? null,
           // Only on a subagent's lease, so every other record's bytes are as before.
           ...(raw.subagent_depth != null ? { subagent_depth: raw.subagent_depth } : {}),
+          ...(raw.authority_epoch != null ? { authority_epoch: raw.authority_epoch } : {}),
+          ...(raw.succeeds != null ? { succeeds: raw.succeeds } : {}),
           principal_user: raw.principal_user ?? null,
           principal_tenant: raw.principal_tenant ?? null,
           principal_workspace: raw.principal_workspace ?? null,

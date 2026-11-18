@@ -220,36 +220,7 @@ axis_guest_claude_argv() {
     echo "[gating] FAIL: axis_guest_claude_argv needs the prompt the guest claude runs (-p)" >&2
     return 2
   fi
-  axis_harness_tools || return 2
-  local memory="" session="" timeout="" plan conv_dir="" launch
-  local -a isolation=(--bare)
-  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
-    isolation=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
-      --system-prompt "$(printf 'CWD: %s\nDate: %s' "${HARNESS_CWD:-/home/harness}" "$(date +%F)")")
-  fi
-  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
-    if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
-      plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
-        echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
-        return 2
-      }
-      conv_dir="$(eval "$plan"; printf '%s' "$CLAUDE_CONFIG_DIR")"
-      session="$(eval "$plan"; printf '%s' "$GAS_HARNESS_CONVERSATION_ID")"
-      export GAS_HARNESS_CONVERSATION_ID="$session"
-    fi
-    launch="$(CLAUDE_CONFIG_DIR="$conv_dir" GAS_HARNESS_CONVERSATION_ID="$session" \
-      node "$_AXIS_SCRIPTS/harness_launch.mjs" plan --workdir "${WORKDIR:-$(pwd -P)}")" || {
-      echo "[gating] FAIL: cannot plan what the guest launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY)" >&2
-      return 2
-    }
-    GAS_PROJECT_MEMORY_FILE=""
-    eval "$launch"
-    if [ -n "$GAS_PROJECT_MEMORY_FILE" ]; then
-      memory="$(cat "$GAS_PROJECT_MEMORY_FILE")"
-      rm -rf "$(dirname "$GAS_PROJECT_MEMORY_FILE")"
-    fi
-  fi
-  axis_planning_on && timeout="${MCP_TOOL_TIMEOUT:-660000}"
+  axis_guest_launch || return 2
   HARNESS_ARGV="$(python3 -c 'import json, sys
 prompt, allowed, disallowed, memory, session, timeout = sys.argv[1:7]
 argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[7:]]
@@ -262,17 +233,59 @@ if timeout:
 argv += ["--mcp-config", "/home/harness/.mcp.json",
   "--allowedTools", allowed, "--disallowedTools", disallowed,
   "--permission-mode", "acceptEdits"]
-print(json.dumps(argv, ensure_ascii=False))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$memory" "$session" "$timeout" \
-    "${isolation[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
+print(json.dumps(argv, ensure_ascii=False))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" \
+    "$AXIS_GUEST_MEMORY" "$AXIS_GUEST_SESSION" "$AXIS_GUEST_TIMEOUT" \
+    "${AXIS_GUEST_ISOLATION[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV
 }
 
-# HARNESS_ARGV for HARNESS_IN_VM=1 with HARNESS_TTY=1: the same claude and
-# tool lists without a prompt, so it starts Claude Code's own interface, in
-# the permission mode the developer names (default: default), never
-# bypassPermissions. --strict-mcp-config: the gateway's server, from
-# --mcp-config, is its only one, and it does not take the .mcp.json the runner
-# writes in its working directory for a project's, to approve.
+# What a guest launch opens of Claude Code, the same for both guest launchers:
+# sets AXIS_GUEST_ISOLATION, AXIS_GUEST_MEMORY, AXIS_GUEST_SESSION and
+# AXIS_GUEST_TIMEOUT, and exports GAS_HARNESS_LAUNCH and
+# GAS_HARNESS_CONVERSATION_ID as harness_launch.mjs and work_conversation.mjs
+# plan them. A launch that opens nothing is --bare and has no record.
+axis_guest_launch() {
+  axis_harness_tools || return 2
+  local plan conv_dir="" launch
+  AXIS_GUEST_MEMORY="" AXIS_GUEST_SESSION="" AXIS_GUEST_TIMEOUT=""
+  AXIS_GUEST_ISOLATION=(--bare)
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
+    AXIS_GUEST_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
+      --system-prompt "$(printf 'CWD: %s\nDate: %s' "${HARNESS_CWD:-/home/harness}" "$(date +%F)")")
+  fi
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
+    if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
+      plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
+        echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
+        return 2
+      }
+      conv_dir="$(eval "$plan"; printf '%s' "$CLAUDE_CONFIG_DIR")"
+      AXIS_GUEST_SESSION="$(eval "$plan"; printf '%s' "$GAS_HARNESS_CONVERSATION_ID")"
+      export GAS_HARNESS_CONVERSATION_ID="$AXIS_GUEST_SESSION"
+    fi
+    launch="$(CLAUDE_CONFIG_DIR="$conv_dir" GAS_HARNESS_CONVERSATION_ID="$AXIS_GUEST_SESSION" \
+      node "$_AXIS_SCRIPTS/harness_launch.mjs" plan --workdir "${WORKDIR:-$(pwd -P)}")" || {
+      echo "[gating] FAIL: cannot plan what the guest launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY)" >&2
+      return 2
+    }
+    GAS_PROJECT_MEMORY_FILE=""
+    eval "$launch"
+    if [ -n "$GAS_PROJECT_MEMORY_FILE" ]; then
+      AXIS_GUEST_MEMORY="$(cat "$GAS_PROJECT_MEMORY_FILE")"
+      rm -rf "$(dirname "$GAS_PROJECT_MEMORY_FILE")"
+    fi
+  fi
+  if axis_planning_on; then AXIS_GUEST_TIMEOUT="${MCP_TOOL_TIMEOUT:-660000}"; fi
+}
+
+# HARNESS_ARGV for HARNESS_IN_VM=1 with HARNESS_TTY=1: the same claude, tool
+# lists and launch (axis_guest_launch: GAS_HARNESS_TOOLS, project memory,
+# planning, and the record it exports) without a prompt, so it starts Claude
+# Code's own interface, in the permission mode the developer names (default:
+# default), never bypassPermissions. --strict-mcp-config: the gateway's
+# server, from --mcp-config, is its only one, and it does not take the
+# .mcp.json the runner writes in its working directory for a project's, to
+# approve.
 #   axis_guest_claude_tty_argv [<permission mode>]
 axis_guest_claude_tty_argv() {
   local mode="${1:-default}"
@@ -280,11 +293,25 @@ axis_guest_claude_tty_argv() {
     echo "[gating] FAIL: the harness's own interface never runs in bypassPermissions" >&2
     return 2
   fi
+  axis_guest_launch || return 2
   HARNESS_ARGV="$(python3 -c 'import json, sys
-mode, allowed, disallowed = sys.argv[1:4]
-print(json.dumps(["/harness/bin/claude",
-  "--bare", "--mcp-config", "/home/harness/.mcp.json", "--strict-mcp-config",
-  "--allowedTools", allowed, "--disallowedTools", disallowed,
-  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+mode, allowed, disallowed, memory, session, timeout, n = sys.argv[1:8]
+isolation = sys.argv[8:8 + int(n)]
+prompt_tool = sys.argv[8 + int(n):]
+argv = ["/harness/bin/claude", *isolation]
+if memory:
+    argv += ["--append-system-prompt", memory]
+if session:
+    argv += ["--session-id", session]
+if timeout:
+    argv += ["--settings", json.dumps({"env": {"MCP_TOOL_TIMEOUT": timeout}})]
+argv += ["--mcp-config", "/home/harness/.mcp.json"]
+if "--strict-mcp-config" not in isolation:
+    argv += ["--strict-mcp-config"]
+argv += ["--allowedTools", allowed, "--disallowedTools", disallowed, *prompt_tool,
+  "--permission-mode", mode]
+print(json.dumps(argv, ensure_ascii=False))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" \
+    "$AXIS_GUEST_MEMORY" "$AXIS_GUEST_SESSION" "$AXIS_GUEST_TIMEOUT" "${#AXIS_GUEST_ISOLATION[@]}" \
+    "${AXIS_GUEST_ISOLATION[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV
 }

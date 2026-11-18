@@ -68,6 +68,11 @@ export function verifyCatalogPin(catalogPath, { required = false, env = process.
   });
 }
 
+/** The catalog file this process reads: `path`, else AXIS_CATALOG, else the shipped one. */
+export function catalogPathFromEnv(env = process.env, path = null) {
+  return String(path || env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+}
+
 /** This process's one copy of the catalog, read and pin-checked once at start:
  *  the broker mints from it, the gateway proposes from it, and the effect
  *  services (`path`, their own setting) take their destinations from it.
@@ -75,7 +80,7 @@ export function verifyCatalogPin(catalogPath, { required = false, env = process.
  *  (null when nothing did), unless an authority manifest is configured: a
  *  catalog it refuses is not used. */
 export function loadPinnedCatalog(env = process.env, { log = () => {}, path = null } = {}) {
-  const catalogPath = String(path || env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+  const catalogPath = catalogPathFromEnv(env, path);
   try {
     const catalog = loadCatalogFile(catalogPath);
     const pin = verifyCatalogPin(catalogPath, { required: isProduction(env), env });
@@ -200,8 +205,7 @@ export function productionGuard(env = process.env) {
     const authority = loadAuthority(env);
     if (!authority.ok) reasons.push(`authority manifest ${authority.reason}`);
   }
-  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-  const pin = verifyCatalogPin(catalogPath, { required: true, env });
+  const pin = verifyCatalogPin(catalogPathFromEnv(env), { required: true, env });
   if (pin.abort) reasons.push(`catalog pin ${pin.reason}`);
 
   return { ok: reasons.length === 0, reasons, selector: mode };

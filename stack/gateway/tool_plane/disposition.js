@@ -11,9 +11,9 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | ledger_state_mismatch |
-//                           guard_unavailable | workspace_not_seeded |
+//                           guard_unavailable | rules_mismatch | workspace_not_seeded |
 //                           conflicting_intent | principal_mismatch |
-//                           lease_revoked | lease_expired |
+//                           lease_revoked | authority_changed | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | writer_lease_revoked |
@@ -28,8 +28,8 @@ import { createHash } from "node:crypto";
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
-//   principal_mismatch > lease_revoked > lease_expired > lease_completed > lease_completing >
+//   audit_unavailable > ledger_state_mismatch > guard_unavailable > rules_mismatch >
+//   conflicting_intent > principal_mismatch > authority_changed > lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > workspace_not_seeded >
 //   require_approval > policy
@@ -82,10 +82,12 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
+  rules_mismatch: "rules_mismatch",
   workspace_not_seeded: "workspace_not_seeded",
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
+  authority_changed: "authority_changed",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
   lease_completing: "lease_completing",
@@ -309,9 +311,11 @@ function infraAdmission(reason, evidence = []) {
  *   auditRequired: boolean,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   rulesMismatch?: boolean,
  *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   authorityChanged?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
  *   leaseCompleting?: boolean,
@@ -332,9 +336,11 @@ export function planAdmission({
   auditRequired: required,
   policyWouldDeny = false,
   guardUnavailable = false,
+  rulesMismatch = false,
   workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
+  authorityChanged = false,
   leaseExpired = false,
   leaseCompleted = false,
   leaseCompleting = false,
@@ -378,6 +384,17 @@ export function planAdmission({
       policyAdmission: infraAdmission("guard_unavailable", evidence),
     };
   }
+  // The gateway judged the call by other admission rules than the writer's:
+  // a deployment out of step, not a policy verdict.
+  if (rulesMismatch) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.rules_mismatch,
+      policyAdmission: infraAdmission("rules_mismatch", evidence),
+    };
+  }
   if (conflictingIntent) {
     return {
       run: false,
@@ -403,6 +420,21 @@ export function planAdmission({
         reason: "principal_mismatch",
         policy_digest: policyDigest,
         approver: null,
+      }),
+    };
+  }
+  if (authorityChanged) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.authority_changed,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "authority_changed",
+        policy_digest: policyDigest,
+        approver: null,
+        evidence,
       }),
     };
   }

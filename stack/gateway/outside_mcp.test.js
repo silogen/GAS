@@ -148,7 +148,8 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, contain
 
 test("an outside call's check names its turn to DefenseClaw as a traceparent", async () => {
   await withOutside(async ({ call, rows, post, dc }) => {
-    await post({ messages: [{ role: "user", content: "how do I parse dates?" }] });
+    // A harness connected to the gateway offers its tools on every turn.
+    await post({ tools: [{ name: "mcp__axis__qa__ask", input_schema: { type: "object" } }], messages: [{ role: "user", content: "how do I parse dates?" }] });
     await call("qa__ask", { question: "How do I parse ISO 8601 dates in Python?" });
     const [turn] = rows("llm.turn_classified");
     const check = dc.requests.filter((r) => r.url === "/api/v1/inspect/tool").at(-1);
@@ -582,6 +583,43 @@ test("a result longer than MAX_RESULT_CHARS is not passed on; the call is record
   assert.match(res.content[0].text, /did not pass on docs's result: it was longer than/);
   const call = records.find((r) => r.kind === "call");
   assert.deepEqual([call.decision, call.reasons, call.result_chars, call.is_error], ["sent", ["rules_off", "result_too_large"], MAX_RESULT_CHARS + 1, true]);
+});
+
+test("a tool the session's authority does not cover is refused, recorded, and never sent", async () => {
+  const records = [];
+  let sent = 0;
+  const asked = [];
+  const fake = {
+    listTools: async () => ({ tools: [{ name: "ask", description: "Ask.", inputSchema: { type: "object" } }] }),
+    callTool: async () => {
+      sent += 1;
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+    setNotificationHandler() {},
+    close: async () => {},
+  };
+  let covered = false;
+  const outside = createOutsideMcp({
+    servers: outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"https://docs.example/mcp"}]' }),
+    consult: null,
+    connect: async () => fake,
+    granted: (offered, tool) => {
+      asked.push([offered, tool.description]);
+      return covered;
+    },
+    emit: (kind, record) => records.push({ kind, ...record }),
+  });
+  await outside.start();
+  const res = await outside.call("docs__ask", { q: "x" });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /offered after this turn's authority was granted/);
+  assert.equal(sent, 0);
+  assert.deepEqual(asked, [["docs__ask", "Ask."]]);
+  assert.deepEqual(records.find((r) => r.kind === "call").reasons, ["not_granted"]);
+  covered = true;
+  assert.equal((await outside.call("docs__ask", { q: "x" })).isError, false);
+  assert.equal(sent, 1);
+  await outside.close();
 });
 
 test("guardedFetch: a redirect is an error, and a response past the cap fails instead of filling memory", async () => {

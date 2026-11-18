@@ -22,6 +22,8 @@ import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
   attachTerminal,
+  authorityStatus,
+  carryChildren,
   checkTerminal,
   commitCatalogChildren,
   commitHarnessStart,
@@ -32,11 +34,13 @@ import {
   commitRunAdmit,
   commitTurnChild,
   consumePublishGrant,
+  currentAuthority,
   detachTerminal,
   freezePublishExport,
   listResumableWork,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
+import { parseStamp, toolId } from "../shared/authority_epoch.js";
 import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
@@ -67,8 +71,8 @@ writeFileSync(
 );
 const startBroker = (t) => startBrokerProcess(t, { AXIS_CATALOG: CATALOG });
 
-function identityFor(session) {
-  return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1" });
+function identityFor(session, user = "dev") {
+  return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: user, AXIS_TENANT: "t1" });
 }
 
 function admit(sink, identity, seq) {
@@ -107,9 +111,89 @@ test("the gateway admits through the broker process and the helper redeems the r
   assert.equal(handle.session, "s-redeem");
   assert.ok(handle.redeemed_at > 0);
   assert.equal(handle.redeemed_policy, READONLY);
-  const events = db.prepare("SELECT event FROM events ORDER BY id").all().map((r) => r.event);
+  const events = db.prepare("SELECT event FROM events WHERE event != 'axis.policy.changed' ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.toolcall.intent", "axis.receipt.redeemed"]);
   db.close();
+});
+
+// Two rows the broker grants from its own catalog file, each a turn of its own.
+function twoRowCatalog(dir) {
+  const catalog = join(dir, "catalog.json");
+  const rows = [role(0, "Build", ENVELOPE.ExecuteLocal, "allow", []), role(1, "Check", ENVELOPE.ExecuteLocal, "allow", [])];
+  writeFileSync(catalog, JSON.stringify({ rows }));
+  const edit = (change) => writeFileSync(catalog, JSON.stringify({ rows: rows.map((r) => change(r) ?? r) }));
+  return { catalog, edit };
+}
+
+// Each session its own user: a user has one live work-root at a time.
+function turnOn(sink, session, category, tools = []) {
+  const identity = identityFor(session, `dev-${session}`);
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const minted = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], category, tools, env: {} });
+  assert.equal(minted.minted, true);
+  const call = identity.forCall();
+  call.bindLease(minted.lease);
+  const run = (seq, more = tools) => commitRunAdmit(sink, { identity: call, seq, env: {}, argvRedacted: ["true"], evidence: [], tools: more });
+  return { identity, minted, run };
+}
+
+test("the broker stamps each lease from its own catalog, and an edit of one row ends only that row's leases", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-authority-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { catalog, edit } = twoRowCatalog(dir);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: catalog });
+  const sink = b.ledger();
+  const QA = toolId("qa__ask", { description: "Ask QA", inputSchema: { type: "object" } });
+  const build = turnOn(sink, "s-build", "Build", [QA]);
+  const check = turnOn(sink, "s-check", "Check", [QA]);
+  const db = b.db();
+  const stamp = parseStamp(db.prepare("SELECT authority_epoch FROM leases WHERE lease_id = ?").get(build.minted.lease.lease_id).authority_epoch);
+  db.close();
+  assert.deepEqual([stamp.kind, stamp.label, stamp.tools], ["turn", "Build", [QA]]);
+  assert.match(stamp.row, /^sha256:/);
+  const before = currentAuthority(sink, { label: "Check", tools: [QA] }).id;
+  assert.match(before, /^sha256:/, "the broker answers what an approval is asked under");
+
+  assert.equal(build.run(0).admission.run, true);
+  edit((r) => (r.label === "Build" ? { ...r, envelope: ENVELOPE.ReadOnly } : null));
+  const refused = build.run(1);
+  assert.equal(refused.admission.block_reason, "authority_changed");
+  assert.equal(check.run(0).admission.run, true, "Check is not under the Build row");
+  assert.equal(currentAuthority(sink, { label: "Check", tools: [QA] }).id, before, "nor is an approval for Check");
+  assert.equal(authorityStatus(sink, { lease_id: build.minted.lease.lease_id, tools: [QA] }).reason, "revoked");
+  assert.equal(authorityStatus(sink, { lease_id: check.minted.lease.lease_id, tools: [QA] }).ok, true);
+
+  const db2 = b.db();
+  const changed = db2.prepare("SELECT data FROM events WHERE event = 'axis.authority.changed'").all().map((r) => JSON.parse(r.data));
+  db2.close();
+  assert.deepEqual(changed.map((e) => [e.lease_id, e.reason, e.label]), [[build.minted.lease.lease_id, "envelope_narrowed", "Build"]]);
+  assert.deepEqual(changed[0].changed, { field: "envelope", granted: ENVELOPE.ExecuteLocal, current: ENVELOPE.ReadOnly });
+  assert.equal(changed[0].granted, stamp.row);
+  assert.notEqual(changed[0].current, stamp.row);
+  const other = b.ledger();
+  other.emit({ event: "axis.authority.changed", time: 3, identity: { session: "s-build" }, lease_id: "x" });
+  assert.equal(other.ok(), false, "only the broker writes it");
+});
+
+test("after a row is narrowed on disk, the broker grants a new turn the narrowed row", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-authority-narrow-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { catalog, edit } = twoRowCatalog(dir);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: catalog });
+  const sink = b.ledger();
+  const first = turnOn(sink, "s-narrow", "Build");
+  assert.equal(first.minted.envelope, ENVELOPE.ExecuteLocal);
+  edit((r) => (r.label === "Build" ? { ...r, envelope: ENVELOPE.ReadOnly } : null));
+  assert.equal(first.run(0).admission.block_reason, "authority_changed");
+  const again = commitTurnChild(sink, { identity: first.identity, envelope: ENVELOPE.ExecuteLocal, egress: [], category: "Build", env: {} });
+  assert.equal(again.minted, true);
+  assert.equal(again.envelope, ENVELOPE.ReadOnly, "no wider than the row as it is now");
+  const moved = carryChildren(sink, { from_lease_id: first.minted.lease.lease_id, to_lease_id: again.lease.lease_id });
+  assert.deepEqual([moved.carried, moved.dropped], [[], []], "a turn with no catalog children carries nothing");
+  edit(() => null);
+  const wider = turnOn(sink, "s-wider", "Check");
+  edit((r) => (r.label === "Check" ? { ...r, envelope: ENVELOPE.WriteCapable } : null));
+  assert.equal(wider.run(0).admission.run, true, "a widening revokes nothing");
 });
 
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
@@ -385,7 +469,7 @@ test("the gateway cannot write an event the broker owns", async (t) => {
   sink.emit({ event: "axis.toolcall.intent", time: 2, identity: { session: "s-ev" }, command_id: "run:s-ev:0" });
   assert.equal(sink.ok(), false);
   const db = b.db();
-  assert.deepEqual(db.prepare("SELECT event FROM events").all().map((r) => r.event), ["axis.session_start"]);
+  assert.deepEqual(db.prepare("SELECT event FROM events WHERE event != 'axis.policy.changed'").all().map((r) => r.event), ["axis.session_start"]);
   db.close();
 });
 
