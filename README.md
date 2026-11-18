@@ -263,11 +263,26 @@ carries the name of whoever approved its lease there. In dev, `GATEWAY_APPROVER`
 names one instead. A refused push says why: nothing was exported, no approver,
 no destination, a lease that cannot push, no credential proxy.
 
-Setting it up: a GitHub App with Contents read and write on the one repository,
-its ids and key given to `install_service_accounts.sh` (`--github-app-id`,
-`--github-app-installation`, `--github-app-key`), and a catalog whose Publish
-row names that repository with its numeric id. Details in
-[`stack/SETUP.md`](./stack/SETUP.md) (GitHub App publish).
+Setting it up: a GitHub App with Contents read and write on the one
+repository, and the repository's numeric id (GitHub's `GET /repos/{owner}/{repo}`
+answers it as `id`). The shipped catalogs pin no `repository_id`, so the App's
+three flags alone are refused; the three `--publish-*` flags pin the catalog's
+Publish row to the repository, its id and the branch. The install command of
+[`stack/SETUP.md`](./stack/SETUP.md#2-optional-pieces) (Protected services),
+from the repository's root, with all six:
+
+```bash
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
+  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
+  --env AXIS_SELECTOR_MODEL=<the selector model> \
+  --github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
+  --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>
+```
+
+Or give `--catalog <file>` whose Publish row already names the repository with
+its `repository_id`. Details in [`stack/SETUP.md`](./stack/SETUP.md) (GitHub
+App publish).
 
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.
