@@ -235,7 +235,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
 | `native_file_tools` | object \| omitted | Under `GAS_NATIVE_FILE_TOOLS=staged` only: `{ mode: "staged", baseline_digest, baseline_entries }`, the digest (`sha256:<hex>`, as its `.digest` pin) and length of the native baseline the session's commits take as the harness's own (`catalog/<name>.native-baseline.json`, beside the catalog, its owner's; §6.12). Omitted when the setting is off. |
-| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none` and `GAS_PROJECT_MEMORY=off`); the default launch records its todo list. `tools`: the Claude Code tools offered besides the gateway's (`TodoWrite` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; `TodoWrite`, `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. |
+| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TodoWrite` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; `TodoWrite`, `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
@@ -556,7 +556,10 @@ session when it starts, before its first turn lease (reason `project_memory`),
 and a GAS memory block in a request's system prompt that the record does not
 account for, byte for byte, taints it (reason `project_memory_unrecorded`).
 Both rows have `tool` `null`, `source_class` `project_memory` and the
-memory's `digest`. The standalone inference proxy and the stdio connector
+memory's `digest`. A GAS skills list (`shared/skills.js`) in a system prompt
+that the record does not account for taints it the same way (reason
+`skills_unrecorded`, `source_class` `skills`); the set the record names was
+pinned by the operator and screened, and taints nothing. The standalone inference proxy and the stdio connector
 have no cap and write no `axis.taint`; the stdio connector refuses to start
 on a launch record of memory nobody named, and the launcher does not plan
 one (`scripts/harness_launch.mjs`).
@@ -750,6 +753,43 @@ the network said; the model is told only GAS's own wording). Never the page.
 }
 ```
 
+### 3.9.4 `axis.search.intent`, `axis.search` (unified gateway, a catalog `search` row and `GAS_WEBSEARCH_KEY_FILE`)
+
+WebSearch (`gateway/web_search.js`). `axis.search.intent` is written once
+every check has passed, before the query leaves; `axis.search` records how
+the call ended, refused calls included, so a query that left has both.
+`search` carries `tool_use_id` (the harness's id for the call; its result's
+`llm.ingress` row has the same id), `tainted` (the session was tainted at the
+call), `lease_id` and `provider` (the lease whose `search` item allowed the
+search, and the host it names), `query_redacted` (the query's first 512
+characters, redacted as a command is, §4 `command`), `query_digest`,
+`query_chars`, `decision` (`admitted` on the intent; `sent` \| `refused` \|
+`failed`), `reasons` (`no_search`, `empty`, `too_long`, `control_chars`,
+`url`, `credential`, `session_limit`, `data_rule`, `rules_unreachable`, `no_approver`,
+`not_approved` refuse it, the last two after what held it: `confirm`, `row`,
+`tainted`; `lease_changed` refuses one whose lease ended, or whose turn moved
+to another lease, while it was checked or held; `rules_unavailable`,
+`rules_off` are recorded on a query that went out), `rule_ids` (DefenseClaw's
+data rules that matched), `consult` (`class`,
+`policy_digest`), `approval` once it was held (`approval_id`, `held_for`,
+`decision`, `approver`), and, once sent, `results`, `urls` (the results'
+links), `result_digest`, `result_chars`, `dropped` (results not passed on,
+counted by reason: `not_https`, `credentials`, `ip_address`, `provider_link`,
+`not_a_url`, `url_too_long`, `off_sites`, `over_count`, `over_size`),
+`ignored_fields` (what of the provider's answer was not read, a summary among
+them) and `latency_ms`; on `failed`, `reason`. Never the results' text.
+
+```json
+{
+  "event": "axis.search",
+  "search": { "tool_use_id": "toolu_01Ab", "tainted": false, "lease_id": "6f1c…", "provider": "api.search.brave.com",
+              "query_redacted": "asyncio gather timeout", "query_digest": "sha256:…", "query_chars": 22,
+              "decision": "sent", "reasons": [], "rule_ids": [], "consult": { "class": "clean", "policy_digest": "sha256:…" },
+              "results": 1, "urls": ["https://docs.python.org/3/library/asyncio.html"], "result_digest": "sha256:…",
+              "result_chars": 131, "dropped": { "not_https": 1 }, "ignored_fields": ["summarizer"], "latency_ms": 412 }
+}
+```
+
 ### 3.8 `axis.harness.conversation`
 
 Once per session, when the broker has bound the work-root and the launcher
@@ -830,9 +870,10 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
 `approver_role` `requester`. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
-  for a held page; absent for a held turn), `session`, `turn`, for a turn
+  for a held page; `search` for a held query, §3.9.4; absent for a held turn), `session`, `turn`, for a turn
   `envelope`, `category`, `labels`, `egress`, `held_lease_id`, for a call
-  `seq`, `lease_id`, `rule_ids`, for a page `lease_id`, `url` (the redacted
+  `seq`, `lease_id`, `rule_ids`, for a query `lease_id`, `provider`, `rule_ids`,
+  `reason` (what held it: `confirm`, `row`, `tainted`), for a page `lease_id`, `url` (the redacted
   form §3.9.1 keeps; the approver is shown the URL that leaves, up to
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
@@ -890,7 +931,8 @@ for another session, category, parent, or a narrower envelope, or that has
 expired or was used, is minted held; the gateway's `decided` row then says
 `mint_failed`.
 
-The approver sees the redacted command; these rows never carry it. A held
+The approver sees the redacted command or query; these rows never carry it.
+Approving a query approves that query only, and clears no taint. A held
 page's row carries the redacted URL, not the URL the approver is shown.
 
 ### 3.13 `axis.sandbox_sync_failed`
@@ -1269,7 +1311,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by, or, with both engines, `admission.engine.policy_digest`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. `plan`, on every admission under a lease an approved plan minted or its children (§3.9): the plan's `sha256:`, as on the lease row (`leases.plan_digest`); absent under any other lease. A row without a `memory` citation was written before the field existed. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` and `memory` are additive). Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. `plan`, on every admission under a lease an approved plan minted or its children (§3.9): the plan's `sha256:`, as on the lease row (`leases.plan_digest`); absent under any other lease. A row without a `memory` citation was written before the field existed. `skill` is on every admission of a launch that had `GAS_SKILLS=on`: the `sha256:` of GAS's skills list passed in the system prompt (§3.1 `harness_launch.skills.sha256`), or the digest of no bytes with `reason` the set's state when it passed none; absent otherwise (`shared/harness_launch.js` `skillsEvidence`). Unused until a skill store exists: `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress`, `memory`, `plan` and `skill` are additive). Not ground truth. |
 | `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does); `agent_identity_id` and `agent_instance_id` when it names the agent identity and session instance it derived for the call (DefenseClaw's `agt-…` and `ais-…`, on its hook route from 1.0.6; DefenseClaw's own ids, not GAS's `harness.agent_id` and `harness.conversation_id`). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
 | `admission.authority` | object \| absent | What the writer admitted the call under besides its policy (§17): `label` and `row` (the lease stamp's catalog row and that row's version at the mint; null for none), `catalog` (the digest of the catalog file in force, null without one), `admission_rules` (the writer's admission rules version, as in `axis.policy.changed`), and, when the gateway sent its own, `rules` `{gateway, writer, match}`. Absent on a call refused before admission. Additive: no schema bump. |
 
@@ -1447,7 +1489,9 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
 | `request.namespaces_expanded` | string[] \| absent | A Responses API call under `GAS_RESPONSES_NAMESPACES=expand`: the namespaces sent upstream as plain functions (`mcp__axis`), whose calls went back to the harness in their namespace |
 | `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, `result.status` 403, and every later model call in the session is refused too; or, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded, `result.status` 400; Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate. API Error: 403" and drops the message, so the refusal is a 400 that carries it. `request.refusal` says why: `ungoverned_tool`, under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, and every later model call in the session is refused too; `harness_release`, under `GAS_HARNESS_QUALIFICATION=enforce` the harness release may not run here, `harness.release` says where it stands; or, with no `request.refusal`, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
+| `request.refusal` | string \| absent | On `decision=refused`, the reason when it has one: `ungoverned_tool` or `harness_release` |
+| `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
@@ -1476,6 +1520,13 @@ prompt and completion text are **never** stored — only their character counts.
 | `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier`, and for `responses` whether `routing.upstream` is on this machine |
 | `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
+
+**`llm.session_start.governance`** says what this gateway enforced for the
+session: `ungoverned_tools` (`GAS_UNGOVERNED_TOOLS`: `keep`, `strip`,
+`strip-all`, `refuse`) and `harness_qualification` (`mode` `record` or `enforce`,
+the `digest` of the releases file in force, and `reason` `ok`, or why it could
+not be used). A qualified harness release runs under `enforce` only when
+`ungoverned_tools` is `refuse` (`shared/harness_release.js`).
 
 **Routing never retries.** The router fails open: off, unreachable, or erroring
 means `local`. A frontier recommendation without a frontier key also runs
@@ -1762,7 +1813,7 @@ as two requests of a session overlap):
 |---|---|
 | Prompt to its requests | `trace_id`; the turn opens with `llm.turn_classified` |
 | Request to the calls it asked for | `llm.request.result.tool_use_ids` |
-| Call id to the tool call | `axis.toolcall.harness.tool_use_id` (`axis.outside_call.call.tool_use_id`) |
+| Call id to the tool call | `axis.toolcall.harness.tool_use_id` (`axis.outside_call.call.tool_use_id`, `axis.search.search.tool_use_id`) |
 | Tool call to its result | `llm.ingress.ingress.tool_use_id` |
 | Result to the request it fed | `llm.ingress.request_seq` = `llm.request.request.seq`, in the same session |
 | That request to the next calls | its `result.tool_use_ids`, until the next prompt opens a new `trace_id` |
@@ -2347,6 +2398,7 @@ sent with it off as well. Every request made in a turn carries that turn's
 | `axis.taint` (§3.5), reason `defenseclaw_chain` (on) | Nothing of its own: the chain was found on a run's check or report | the `security.finding` of the `chain.*` rule | through the call it was found on: the `chain.*` rule id in `taint.rule_ids` is also in that call's `axis.toolcall` `admission.engine.rule_ids` or its `post_run` row's `consult.rule_ids`, which join as above |
 | `axis.outside_tools` (§3.6), `axis.outside_call` (§3.7) | Each outside tool's definition, and each outside call's arguments, as a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
 | `axis.fetch.intent`, `axis.fetch` (§3.9.1) | The URL, as a message on the inspect route, before the GET | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id; `tool_use_id` joins the page's `llm.ingress` |
+| `axis.search` (§3.9.4) | Each query, as a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
 | `axis.approval.*` (§3.12) | Nothing | for a command DefenseClaw held (`confirm`), that call's `enforcement.action`; for a turn the catalog held, none; for a held page, none of its own | a held command's `seq` names its `axis.toolcall` in the same session, which joins by `evaluation_id` and `tool_use_id` |
 | A turn's end (no ledger row of its own) | On: `Stop`, once the next prompt has opened a new turn, or at the session's end | `agent.lifecycle` `turn_end` | the ended turn's `trace_id`; session id |
 | `axis.session_end` (§3.3) | On: `SessionEnd`, with the session's trace | `agent.lifecycle` `session_end` | session id; `trace_id` = the session's trace |

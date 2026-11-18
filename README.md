@@ -140,7 +140,7 @@ shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` at `main` commit `c5023ce`; set `AXIS_REF=main`
+AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
 to follow `main` instead. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after

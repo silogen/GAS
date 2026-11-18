@@ -19,7 +19,7 @@
 # GAS_PROJECT_MEMORY_REF; memory nobody named goes through the unified
 # gateway, which taints the session when it loads (u-* jobs).
 #
-#   off           GAS_HARNESS_TOOLS=none: --bare; a bookkeeping call is refused
+#   off           GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare; a bookkeeping call is refused
 #   default       no setting: the todo list, offered and working, and nothing
 #                 more; the record; the run call cites the digest of no bytes
 #   on            both opened, memory from the reference: the todo list and
@@ -91,7 +91,7 @@
 # the packed Claude Code as uid 10000, from the argv axis_guest_claude_argv
 # planned on the host, and the run calls run in the VM. Each job's harness
 # receipt, and the helper's redeem of it, are over that argv, memory and all.
-#   v-none        GAS_HARNESS_TOOLS=none: --bare, a TodoWrite call refused
+#   v-none        GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare, a TodoWrite call refused
 #   v-book        no setting: the todo list, offered and working; the record
 #   v-plan        planning's front end under plan first: the question, the
 #                 approved plan's WriteCapable lease, the run call citing it
@@ -389,7 +389,7 @@ TAINTED_AT_LOAD='JSON.stringify(s.ledger.taints.map((t) => t.reasons)) === JSON.
 # to resume. The jobs that start one in the work repository run as users of
 # their own.
 echo "== off: GAS_HARNESS_TOOLS=none, nothing opened"
-job off "$W" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
+job off "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
 expect off "Claude Code offered no built-in tool" 's.offered.length === 0'
 expect off "a TodoWrite call was refused" 's.results.TodoWrite && s.results.TodoWrite.every((r) => r.startsWith("error"))'
 expect off "no project memory, no launch record" '!s.located.memory.anywhere && s.ledger.harness_launch === null && s.launch === null'
@@ -1007,7 +1007,7 @@ EOF
   VM_DIRECT_DIGEST="$(digest "$VM_DIRECT")"
 
   echo "== v-none: nothing opened, the harness in the session VM"
-  vjob v-none "$VW" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
+  vjob v-none "$VW" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
     "${TODO[@]}" --command "echo v-none"
   grep -q '"--bare"' "$D/v-none/harness_argv.json" && pass "v-none: the guest started --bare" || fail "v-none: no --bare in the guest argv"
   expect v-none "a TodoWrite call was refused, and no launch record" 's.results.TodoWrite?.every((r) => r.startsWith("error")) && s.ledger.harness_launch === null'
@@ -1054,7 +1054,7 @@ EOF
   vjob v-timeout "$VW" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on MCP_TOOL_TIMEOUT=5000 APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-vtimeout" \
     "Use the run tool to inspect the workspace, then report." \
     --call mcp__axis__ask_user "{\"question\":\"SLOW-$$: which branch?\",\"options\":[\"release-7\",\"release-8\"]}" --command "echo v-timeout"
-  argv_has v-timeout --settings '{"env": {"MCP_TOOL_TIMEOUT": "5000"}}' \
+  argv_has v-timeout --settings '{"env": {"ENABLE_TOOL_SEARCH": "false", "MCP_TOOL_TIMEOUT": "5000"}}' \
     && pass "v-timeout: the guest argv carries the timeout in --settings" || fail "v-timeout: no 5 s timeout in the guest argv's --settings"
   expect v-timeout "a question answered after 20 s timed out at the 5 s the guest was given" \
     's.results.mcp__axis__ask_user?.[0]?.startsWith("error") && /time/i.test(s.texts.mcp__axis__ask_user[0])'

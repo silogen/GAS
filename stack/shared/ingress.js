@@ -46,6 +46,7 @@ import { createHash } from "node:crypto";
 
 import { harnessProfile, namesMcpByPrefix, namingOf, toolNaming } from "./harness_profile.js";
 import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
+import { SEARCH_AUDIENCE, WEB_SEARCH_TOOL } from "./web_search.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
@@ -199,7 +200,8 @@ export function ingressPosture(checks) {
 /**
  * GAS_INGRESS (off|on; on by default in production), GAS_WORKSPACE_TOOLS (comma
  * list of tool names whose results are the user's side; it replaces the
- * default), GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;
+ * default, and may not name WebSearch's tool, whose results always taint),
+ * GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;
  * the rest taints), GAS_ROUTER_CHECKS (off|on: the semantic router's jailbreak
  * check on tool results and outside tool definitions; experimental, off unless
  * set, in production too), GAS_ROUTER_CHECK_DEADLINE_MS (how long the next
@@ -251,6 +253,10 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (fetchTool) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
   }
+  const searchTool = naming.names(WEB_SEARCH_TOOL).find((n) => listed.includes(n));
+  if (searchTool) {
+    throw new Error(`GAS_WORKSPACE_TOOLS may not name ${searchTool}: search results are outside content and always taint`);
+  }
   const native = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
   if (!NATIVE_FILE_TOOL_MODES.includes(native)) throw new Error(`GAS_NATIVE_FILE_TOOLS must be off|staged, got ${native}`);
   const nativeFileTools = native === "staged";
@@ -265,6 +271,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
     routerFallback: fallback === "router",
+    ungovernedTools: ungoverned,
     stripUngoverned: ungoverned === "strip",
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",
@@ -670,12 +677,13 @@ const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 export const isLockfileOnly = (item) =>
   item?.audience === "registry" && Array.isArray(item.scopes) && item.scopes.length === 1 && item.scopes[0] === "lockfile";
 
-// A web item stays on a tainted session's lease: WebFetch then takes only
-// trusted prefixes (gateway/web_fetch.js).
-const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE || isLockfileOnly(item);
-const narrowable = (item) => item?.audience === WEB_AUDIENCE || item?.audience === "registry";
+// A web or search item stays on a tainted session's lease: WebFetch then takes
+// only trusted prefixes (gateway/web_fetch.js), and every query WebSearch would
+// send waits for the approver (gateway/web_search.js).
+const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE || item?.audience === SEARCH_AUDIENCE || isLockfileOnly(item);
+const narrowable = (item) => item?.audience === WEB_AUDIENCE || item?.audience === SEARCH_AUDIENCE || item?.audience === "registry";
 
-/** `egress` as a tainted session may hold it: its web items, its registry claims narrowed to the pinned lockfile, and nothing else. */
+/** `egress` as a tainted session may hold it: its web and search items, its registry claims narrowed to the pinned lockfile, and nothing else. */
 export function egressForTaint(egress = []) {
   return (Array.isArray(egress) ? egress : [])
     .filter(narrowable)
@@ -687,8 +695,8 @@ export function exceedsTaintCap({ envelope = null, egress = [] } = {}) {
   return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.some((e) => !keptAfterTaint(e)));
 }
 
-/** A classification or catalog decision whose only egress is registry claims
- *  and web items, as a tainted session may hold it: the registry claims
+/** A classification or catalog decision whose only egress is registry claims,
+ *  web items and search items, as a tainted session may hold it: the registry claims
  *  narrowed to the pinned lockfile. Null when it holds other egress, has no
  *  registry claim to narrow, or is still over the cap. */
 export function narrowForTaint(d) {

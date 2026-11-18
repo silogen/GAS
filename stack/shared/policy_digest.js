@@ -16,8 +16,12 @@ export function canonicalPolicyBytes(buf) {
 }
 
 export function digestFile(path) {
-  const buf = canonicalPolicyBytes(readFileSync(path));
-  return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
+  return digestBytes(readFileSync(path));
+}
+
+/** digestFile of bytes already read, so a caller can check and parse the same read. */
+export function digestBytes(bytes) {
+  return `sha256:${createHash("sha256").update(canonicalPolicyBytes(bytes)).digest("hex")}`;
 }
 
 /** The sha256:<hex> line of a .digest pin file, or null when it has none. */

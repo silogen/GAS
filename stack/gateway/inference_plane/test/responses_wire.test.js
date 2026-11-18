@@ -203,7 +203,7 @@ test("refuse: a call to a tool Codex was not offered stops the session's model c
     assert.equal((await post({ model: "gpt-5", tools: codexTools(), input: called() })).status, 200);
     const input = [...called(), { type: "function_call", call_id: "call_9", name: "spawn_agent", namespace: "multi_agent_v1", arguments: "{}" }];
     const refused = await post({ model: "gpt-5", tools: codexTools(), input });
-    assert.equal(refused.status, 403);
+    assert.equal(refused.status, 400);
     assert.match(refused.json.error.message, /not offered \(multi_agent_v1__spawn_agent\)/);
     assert.equal(up.seen.length, 1);
     assert.deepEqual(requests().map((r) => r.decision), ["allow", "refused"]);
