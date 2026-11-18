@@ -112,6 +112,21 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   assert.equal(fix.approval, "require_approval");
 });
 
+test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "turn-cls-cat-"));
+  try {
+    const env = { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: join(dir, "missing.catalog.json") };
+    assert.equal((await classifyTurn("investigate the logs", env)).source, "fail_closed");
+    const catalog = loadCatalogFile(defaultCatalogPath());
+    const r = await classifyTurn("investigate the logs", env, { catalog });
+    assert.equal(r.source, "keyword");
+    assert.equal(r.category, "Investigation");
+    assert.equal((await classifyTurn("investigate the logs", env, { catalog: null })).source, "fail_closed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("the selector classifies the visible prompt; the consult sees the whole of it", async () => {
   const env = { LEMON_CLASSIFY_MODE: "keyword" };
   let consulted = null;

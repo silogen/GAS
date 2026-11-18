@@ -40,6 +40,7 @@ import {
 import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
 import { sessionHarness } from "../../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -55,10 +56,9 @@ import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
-import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
-import { assertPlatformReady } from "../../shared/gas_profile.js";
+import { catalogRoleHelp } from "../../shared/catalog.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
@@ -111,23 +111,19 @@ if (standingIntent.length) {
   );
 }
 
-function tryLoadCatalog(env) {
-  let catalog;
-  try {
-    catalog = loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
-  } catch (e) {
-    log("catalog load failed:", e.message || e);
-    return null;
-  }
-  // A lease from a row naming a capability this platform does not define runs under ReadOnly.
-  try {
-    assertCatalogCapabilitiesFromEnv(catalog, env);
-  } catch (e) {
-    log("catalog AXIS capabilities:", e.message || e);
-  }
-  return catalog;
+let gatewayCatalog;
+try {
+  gatewayCatalog = loadPinnedCatalog(process.env, { log });
+} catch (e) {
+  log(e.message || e);
+  process.exit(2);
 }
-const gatewayCatalog = tryLoadCatalog(process.env);
+// A lease from a row naming a capability this platform does not define runs under ReadOnly.
+try {
+  if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, process.env);
+} catch (e) {
+  log("catalog AXIS capabilities:", e.message || e);
+}
 const roleHelp = catalogRoleHelp(gatewayCatalog);
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
@@ -170,6 +166,27 @@ function bindConversation() {
   }
 }
 
+// This connector has no taint cap (the unified gateway has one): a launch
+// whose record says it passed project memory nobody named by
+// GAS_PROJECT_MEMORY_REF would need one, so it does not start.
+if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
+  log(
+    "refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF, " +
+      "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
+  );
+  process.exit(2);
+}
+// Planning is the unified gateway's: this connector has no approver and
+// serves no planning tools, so it cannot hold a turn to an approved plan.
+const planningAsked = ["GAS_PLANNING", "GAS_PLAN_FIRST"].filter((k) => String(process.env[k] || "").trim() === "on");
+if (planningAsked.length) {
+  log(
+    `refusing to start: ${planningAsked.join(" and ")} ${planningAsked.length > 1 ? "need" : "needs"} the unified gateway, ` +
+      "which has GAS's approver; this connector has none",
+  );
+  process.exit(2);
+}
+
 let admission;
 try {
   if (sessionEnabled(process.env)) {
@@ -205,6 +222,8 @@ async function ensureSessionStarted() {
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
       const limitsDigest = leaseLimitsDigest(process.env);
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
+      const launch = harnessLaunchFromEnv(process.env);
+      if (launch) extra.harness_launch = launch;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,
@@ -231,6 +250,7 @@ async function ensureSessionStarted() {
           sink,
           identity,
           env: process.env,
+          catalog: gatewayCatalog,
         });
       }
       if (identity.catalogAdmit?.error) {

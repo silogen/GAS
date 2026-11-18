@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { layaResolvable } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
@@ -24,11 +25,12 @@ const HARNESS_CHECK = fileURLToPath(new URL("../scripts/harness_env_check.mjs", 
 const skip = process.platform === "win32" ? "the installed services are Linux" : false;
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, localModel = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, localModel = "", manifest = "", anchors = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
@@ -38,7 +40,8 @@ HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harn
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
-broker_env
+AUTHORITY_MANIFEST=${q(manifest)} AUTHORITY_ANCHORS=${q(anchors)}
+broker_env ${q(catalog)}
 echo ---
 gateway_env ${q(catalog)} ${q(token)} ${q(servers)}
 echo ---
@@ -175,6 +178,18 @@ test("by default the broker and the gateway both run the production profile, the
   assert.equal(gateway.GAS_LAYOUT, "system");
   assert.equal(broker.GATEWAY_UID, "990");
   assert.equal(broker.LEDGER_WITNESS_PUBKEY_FILE, "/etc/gas/witness-key.pub.pem");
+  assert.deepEqual(
+    [broker.BROKER_APPROVER_SOCKET, broker.BROKER_APPROVER_GID],
+    ["/run/gas-broker/approver.sock", "961"],
+    "the broker always opens the approver's socket, so it never mints on an approval the gateway only names",
+  );
+});
+
+test("the broker mints from the catalog the gateway pins", { skip }, () => {
+  const { broker, gateway } = generated({ catalog: "/etc/gas/catalog.json" });
+  assert.equal(broker.AXIS_CATALOG, "/etc/gas/catalog.json");
+  assert.equal(broker.AXIS_CATALOG, gateway.AXIS_CATALOG);
+  assert.equal(generated().broker.AXIS_CATALOG, undefined, "no installed catalog: both read the stack's own");
 });
 
 test("the installed gateway serves the session door, with the helper that names its caller", { skip }, () => {
@@ -249,6 +264,20 @@ test("lemonade_loaded_model reads model_loaded from Lemonade's health, and is em
   assert.equal(loaded(`echo '{"status":"ok","model_loaded":null}'`), "[]");
   assert.equal(loaded("echo not-json"), "[]");
   assert.equal(loaded("return 7"), "[]");
+  assert.equal(loaded(`echo '{"model_loaded":"unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"}'`), "[unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M]");
+  for (const answer of ["m\\nGAS_PROFILE=dev", "m\\rGAS_PROFILE=dev", "a b", "a\\u0027b", "a\\\"b", "$(id)", "-m", "x".repeat(201)]) {
+    assert.equal(loaded(`echo '{"model_loaded":"${answer}"}'`), "[]", answer);
+  }
+});
+
+test("a model id that would add a line to gateway.env is not written there", { skip }, () => {
+  for (const localModel of ["m\nGAS_PROFILE=dev", "m\rGAS_PROFILE=dev", "a b"]) {
+    const { gateway, gatewayText } = generated({ localModel });
+    assert.equal(gateway.LEMON_MODEL, undefined, JSON.stringify(localModel));
+    assert.equal(gateway.GAS_PROFILE, "production", JSON.stringify(localModel));
+    assert.doesNotMatch(gatewayText, /GAS_PROFILE=dev/);
+  }
+  assert.equal(generated({ localModel: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M" }).gateway.LEMON_MODEL, "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M");
 });
 
 test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
@@ -298,16 +327,19 @@ done
   }
 });
 
-test("the generated gateway settings pass the production check once it has the selector model", { skip }, () => {
+test("the generated gateway settings pass the production check once it has the selector model and a manifest", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "service-env-"));
   try {
     const token = join(dir, "defenseclaw.token");
     writeFileSync(token, "t");
+    // Without a manifest (the next test gives one) the check names that as well.
     const check = (settings) => {
       const file = join(dir, "gateway.env");
       writeFileSync(file, generated({ token, ...settings }).gatewayText);
       const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
-      return { code: r.status, reasons: r.stdout.split("\n").filter(Boolean) };
+      const reasons = r.stdout.split("\n").filter(Boolean);
+      assert.ok(reasons.includes(UNSIGNED), reasons.join("; "));
+      return { code: r.status, reasons: reasons.filter((why) => why !== UNSIGNED) };
     };
     const laya = layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"];
     const selector = ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"];
@@ -333,6 +365,38 @@ test("the generated gateway settings pass the production check once it has the s
     assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the broker and the gateway get the installed authority manifest, and the production check reads it", { skip }, (t) => {
+  const f = authorityFixture(t, { version: 1 });
+  const token = join(f.dir, "defenseclaw.token");
+  writeFileSync(token, "t");
+  const { broker, gateway, gatewayText } = generated({
+    token,
+    manifest: f.manifest,
+    anchors: f.anchorsPath,
+    extra: ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"],
+  });
+  for (const env of [broker, gateway]) assert.deepEqual([env.GAS_AUTHORITY_MANIFEST, env.GAS_AUTHORITY_ANCHORS], [f.manifest, f.anchorsPath]);
+  const file = join(f.dir, "gateway.env");
+  writeFileSync(file, gatewayText);
+  const reasons = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+  // Production takes anchors only root could have written, and the catalog only through them.
+  const authority = process.getuid() === 0 ? [] : ["authority manifest anchors_insecure", "catalog pin authority_refused"];
+  assert.deepEqual(reasons.filter((r) => /authority|catalog pin/i.test(r)), authority, reasons.join("; "));
+  assert.equal(generated().broker.GAS_AUTHORITY_MANIFEST, undefined, "nothing installed, nothing named");
+});
+
+test("--env cannot set GAS_AUTHORITY_MANIFEST or GAS_AUTHORITY_ANCHORS", { skip }, () => {
+  const { broker, gateway } = generated({
+    manifest: "/etc/gas/authority/authority.manifest.json",
+    anchors: "/etc/gas/trust/authority-anchors.json",
+    extra: ["GAS_AUTHORITY_MANIFEST=/tmp/m.json", "GAS_AUTHORITY_ANCHORS=/tmp/a.json"],
+  });
+  for (const env of [broker, gateway]) {
+    assert.equal(env.GAS_AUTHORITY_MANIFEST, "/etc/gas/authority/authority.manifest.json");
+    assert.equal(env.GAS_AUTHORITY_ANCHORS, "/etc/gas/trust/authority-anchors.json");
   }
 });
 

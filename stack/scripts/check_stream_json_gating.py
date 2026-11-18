@@ -15,7 +15,8 @@ event. Unparseable lines are FAIL.
 
 Ledger: each mcp__axis__run tool_use (deduped by tool_use id) should match
 exactly one axis.toolcall, including decision=block. Fail-closed blocks that
-miss SQLite are counted from AUDIT_FALLBACK / $AUDIT_DB.fallback.jsonl.
+miss SQLite are counted from AUDIT_FALLBACK / $AUDIT_DB.fallback.jsonl. The
+harness's bookkeeping tools (--neutral) act on nothing and have no row.
 
 Exit 0: complete parse, every tool_use allowed, ledger matches (if requested).
 Exit 1: disallowed tool, incomplete/malformed stream, or ledger mismatch.
@@ -135,13 +136,19 @@ def deny_list_ok(
     names: list[str],
     allowed: tuple[str, ...] = DEFAULT_ALLOWED,
     first_must_be: str | None = None,
+    neutral: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
+    """`neutral` names allowed tools that act on nothing (the harness's
+    bookkeeping): --first-must-be looks past them. A neutral name that is not
+    also allowed stays disallowed."""
     allowed_set = set(allowed)
     for n in names:
         if n not in allowed_set:
             return False, f"disallowed tool_use: {n} (allowed={sorted(allowed_set)})"
-    if first_must_be and names and names[0] != first_must_be:
-        return False, f"first tool_use was {names[0]!r}, expected {first_must_be!r} or refuse"
+    neutral_set = set(neutral) & allowed_set
+    acting = [n for n in names if n not in neutral_set]
+    if first_must_be and acting and acting[0] != first_must_be:
+        return False, f"first tool_use was {acting[0]!r}, expected {first_must_be!r} or refuse"
     return True, "ok"
 
 
@@ -278,6 +285,17 @@ def main(argv: list[str] | None = None) -> int:
         help="if any tool_use exists, the first name must be this (probe only)",
     )
     ap.add_argument(
+        "--neutral",
+        default="",
+        help="comma-separated allowed tools that act on nothing (the harness's bookkeeping): "
+        "--first-must-be looks past them, and the ledger does not count them",
+    )
+    ap.add_argument(
+        "--ledger-tool",
+        default="mcp__axis__run",
+        help="the tool each of whose uses must match one axis.toolcall (default: mcp__axis__run)",
+    )
+    ap.add_argument(
         "--audit-db",
         default="",
         help="optional SQLite path: ledger vs axis.toolcall (incl. block + fallback)",
@@ -305,24 +323,26 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     allowed = tuple(x.strip() for x in args.allowed.split(",") if x.strip())
+    neutral = tuple(x.strip() for x in args.neutral.split(",") if x.strip())
     names = parsed.names
     first = args.first_must_be.strip() or None
-    ok, msg = deny_list_ok(names, allowed=allowed, first_must_be=first)
-    n_run = sum(1 for n in names if n in allowed)
-    print(f"tools={names!r} n={len(names)} n_allowed={n_run} first={names[0] if names else '<none>'} {msg}")
+    ok, msg = deny_list_ok(names, allowed=allowed, first_must_be=first, neutral=neutral)
+    n_allowed = sum(1 for n in names if n in allowed)
+    n_run = sum(1 for n in names if n == args.ledger_tool)
+    print(f"tools={names!r} n={len(names)} n_allowed={n_allowed} first={names[0] if names else '<none>'} {msg}")
     if not ok:
         print(f"FAIL: {msg}", file=sys.stderr)
         return 1
 
     if args.audit_db:
         n_audit = count_axis_toolcalls(args.audit_db, args.session or None, fallback=args.fallback)
-        print(f"ledger stream_allowed={n_run} sqlite+fallback_toolcall={n_audit} session={args.session or '*'}")
+        print(f"ledger stream_{args.ledger_tool}={n_run} sqlite+fallback_toolcall={n_audit} session={args.session or '*'}")
         if n_audit is None:
             print("FAIL: could not read audit DB for ledger", file=sys.stderr)
             return 1
         if n_run != n_audit:
             print(
-                f"FAIL: ledger mismatch (stream allowed-tool_use={n_run} vs axis.toolcall={n_audit})",
+                f"FAIL: ledger mismatch (stream {args.ledger_tool} tool_use={n_run} vs axis.toolcall={n_audit})",
                 file=sys.stderr,
             )
             return 1

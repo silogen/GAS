@@ -1,0 +1,91 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Turn approvals as the broker holds them. The approver service records each
+// turn it approves over its own broker socket, before it tells the gateway.
+// The gateway then names that approval when it asks for the turn lease and
+// for the turn's catalog children whose rows need approval; the broker mints
+// against its own record, never against an approver name or an "approved"
+// reason in the gateway's request. A record is good for one turn lease, under
+// the same parent as the lease it was held at, no wider than what was
+// approved, and for each approved label's catalog child once, under that turn
+// lease.
+
+import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
+
+/** How long after it is recorded an approval can still mint its turn lease. */
+export const APPROVAL_USE_TTL_S = 300;
+
+const ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function text(v, max = 256) {
+  return typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+}
+
+/**
+ * The record to store from an approver's `approval.record` request, or the
+ * reason it is refused. The held lease must be in the ledger.
+ */
+export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttlS = APPROVAL_USE_TTL_S } = {}) {
+  const approval_id = text(msg?.approval_id, 128);
+  if (!approval_id || !ID.test(approval_id)) return { ok: false, reason: "invalid_approval_id" };
+  const session = text(msg.session, 128);
+  if (!session) return { ok: false, reason: "invalid_session" };
+  const held_lease_id = text(msg.held_lease_id, 128);
+  if (!held_lease_id || !sink.leases()?.get(held_lease_id)) return { ok: false, reason: "unknown_held_lease" };
+  const envelope = text(msg.envelope, 32);
+  if (!envelope || !Object.hasOwn(ENVELOPE_RANK, envelope)) return { ok: false, reason: "invalid_envelope" };
+  const approver = text(msg.approver);
+  if (!approver) return { ok: false, reason: "invalid_approver" };
+  const labels = Array.isArray(msg.labels) ? [...new Set(msg.labels.map((l) => text(l, 128)).filter(Boolean))] : [];
+  return {
+    ok: true,
+    row: {
+      approval_id,
+      session,
+      turn: Number.isInteger(msg.turn) ? msg.turn : null,
+      held_lease_id,
+      envelope,
+      category: text(msg.category, 128),
+      labels,
+      approver,
+      approver_uid: Number.isInteger(msg.approver_uid) && msg.approver_uid >= 0 ? msg.approver_uid : null,
+      approver_source: text(msg.approver_source, 64),
+      decided_at: Number.isFinite(msg.decided_at) ? msg.decided_at : null,
+      recorded_at: now,
+      expires_at: now + ttlS,
+    },
+  };
+}
+
+/**
+ * Whether approval `approval_id` lets the turn lease asked for mint: the same
+ * session and category, no wider than approved, under the parent the held
+ * lease had, not expired and not spent. Returns the record or the reason.
+ */
+export function checkTurnApproval(sink, approval_id, { session, parent, envelope, category, now = Date.now() / 1000 }) {
+  const rec = sink.approval(approval_id);
+  if (!rec) return { ok: false, reason: "approval_unknown" };
+  if (rec.turn_lease_id) return { ok: false, reason: "approval_used" };
+  if (now > rec.expires_at) return { ok: false, reason: "approval_expired" };
+  if (rec.session !== session) return { ok: false, reason: "approval_other_session" };
+  if ((rec.category ?? null) !== (category ?? null)) return { ok: false, reason: "approval_other_category" };
+  if (!envelopeWithin(rec.envelope, envelope)) return { ok: false, reason: "approval_narrower" };
+  const held = sink.leases()?.get(rec.held_lease_id);
+  if (!held || held.parent_lease_id !== parent) return { ok: false, reason: "approval_other_parent" };
+  return { ok: true, approval: rec };
+}
+
+/**
+ * Whether decision `d` (a catalog child whose row needs approval) names an
+ * approval that minted `parent` as its turn lease, approved d's label, and has
+ * not minted that label yet.
+ */
+export function childApproved(sink, d, parent) {
+  const id = text(d?.approval_id, 128);
+  if (!id || !parent) return false;
+  const rec = sink.approval(id);
+  if (!rec || rec.turn_lease_id !== parent || !rec.labels.includes(d.label)) return false;
+  return !rec.children.some((c) => c.label === d.label);
+}
