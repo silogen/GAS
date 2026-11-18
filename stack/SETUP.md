@@ -61,14 +61,17 @@ whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
 such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
 services every model call, with the token or without, gets 403
-`session_not_started` until the desk user starts the session at the door
-("Who the session is for", below). Send the token as `ANTHROPIC_AUTH_TOKEN`:
+`session_not_started` until a desk user starts the session at the door
+("Who the session is for", below). The token there is the session's own: the
+start writes it to `$XDG_RUNTIME_DIR/gas-session-token` (0600), and from then
+on no other token is one, so another desk user cannot call into the session.
+Send the token as `ANTHROPIC_AUTH_TOKEN`:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
-export ANTHROPIC_AUTH_TOKEN="$(cat /etc/gas/mcp-token)"  # the installed services (group gas-users)
-# a gateway you run yourself: the GATEWAY_MCP_TOKEN you gave it, the file in
-# GATEWAY_MCP_TOKEN_FILE, or the token it prints at start when neither is set
+export ANTHROPIC_BASE_URL=http://127.0.0.1:13400                    # GATEWAY_PORT, or the installer's --port
+export ANTHROPIC_AUTH_TOKEN="$(cat "$XDG_RUNTIME_DIR/gas-session-token")"  # the installed services, after the start
+# a gateway you run yourself without a session door: the GATEWAY_MCP_TOKEN you
+# gave it, the file in GATEWAY_MCP_TOKEN_FILE, or the token it prints at start
 ```
 
 The same token is the `/mcp` bearer token in the client's `mcp.json`.
@@ -561,6 +564,10 @@ account as verified (`identity.user_source=kernel`, `identity.uid`,
 `principal_uid`). Until then it runs nothing. One gateway is one session: the
 first desk user to start it owns it, and another account is refused and
 recorded while that session is live, and so are root and `gas` itself.
+The start gives its owner the session's token (`--token-file`, else
+`$XDG_RUNTIME_DIR/gas-session-token`), and from then on `/mcp` and model
+calls take that token alone: the installer's `/etc/gas/mcp-token` is root's,
+and opens nothing once the session has started.
 `/etc/gas/desk-users` names every account that may start it. The gateway reads
 that file on every start (`GATEWAY_DESK_USERS_FILE`), so another desk user
 does not take a re-install or a gateway restart:

@@ -156,7 +156,8 @@
 #                       (0600, systemd reads them), desk-users (0644: one account
 #                       per line, read on every session start),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
-#                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
+#                       in --ledger-key is removed), mcp-token (root, 0600: the gateway
+#                       reads it as a credential; it opens nothing once a session starts),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
 #                       the --github-app-key file is removed), credential-proxy.env,
 #                       catalog.json and its pin, mcp-servers.json; authority/ and trust/
@@ -172,9 +173,9 @@
 #   accounts            gas (gateway), gas-broker (the broker: the ledger's only writer;
 #                       joins the TPM group), gas-sandbox (sandbox helper and its
 #                       Firecracker VMMs; joins the kvm group), gas-policy (DefenseClaw),
-#                       gas-cred (the credential proxy); groups gas-users (may read the
-#                       /mcp token) and gas-audit (may read snapshots), both given to
-#                       every --desk-user
+#                       gas-cred (the credential proxy); group gas-audit (may read
+#                       snapshots), given to every --desk-user. gas-users, which an
+#                       earlier install gave them for the /mcp token, is emptied.
 #   socket groups       one per socket, holding its server and its one client:
 #                       gas-helper-socket (helper; gas), gas-broker-gateway (broker; gas),
 #                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
@@ -330,15 +331,14 @@ add_desk_users(){
   if [ "$DRY_RUN" = 1 ]; then
     echo "dry run: desk users would be: ${merged[*]}"
     if [ "${#added[@]}" -eq 0 ]; then echo "dry run: ${ADD_DESK_USERS[*]} already a desk user"
-    else echo "dry run: would add ${added[*]} to gas-session, gas-users, gas-audit, and gas-signin when that group exists"; fi
+    else echo "dry run: would add ${added[*]} to gas-session, gas-audit, and gas-signin when that group exists"; fi
     echo "dry run: nothing changed. The same command without --dry-run does the above."
     exit 0
   fi
   getent group gas-session >/dev/null || die "no group gas-session: the install is incomplete"
-  getent group gas-users >/dev/null || die "no group gas-users: the install is incomplete"
   getent group gas-audit >/dev/null || die "no group gas-audit: the install is incomplete"
   for u in "${merged[@]}"; do
-    usermod -aG gas-session,gas-users,gas-audit "$u"
+    usermod -aG gas-session,gas-audit "$u"
     if getent group gas-signin >/dev/null; then usermod -aG gas-signin "$u"; fi
   done
   install -d -m 0755 "$ETC"
@@ -836,7 +836,12 @@ if [ "$BWRAP_PROFILE" = 1 ]; then
 fi
 
 say "accounts"
-getent group gas-users >/dev/null || groupadd --system gas-users
+# Earlier installs let every desk user read the gateway's /mcp token through
+# gas-users. With more than one desk user that is a way into another's
+# session, so the group is emptied: a session's token comes from the door.
+if getent group gas-users >/dev/null; then
+  for u in $(getent group gas-users | cut -d: -f4 | tr ',' ' '); do gpasswd -d "$u" gas-users >/dev/null; done
+fi
 getent group gas-audit >/dev/null || groupadd --system gas-audit
 id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin gas
 id gas-broker >/dev/null 2>&1 || useradd --system --home-dir "$BROKER" --no-create-home --shell /usr/sbin/nologin gas-broker
@@ -894,7 +899,7 @@ for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   # Earlier installs gave the gateway's account the VMMs' group and the TPM's.
   if id -nG gas | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d gas "$g" >/dev/null; fi
 done
-for u in "${DESK_USERS[@]}"; do usermod -aG gas-users,gas-audit "$u"; done
+for u in "${DESK_USERS[@]}"; do usermod -aG gas-audit "$u"; done
 
 say "stopping the services while their files change"
 systemctl stop gas-gateway.service gas-cred.service gas-sandbox.service gas-policy.service 2>/dev/null || true
@@ -965,7 +970,7 @@ fi
 chown root:root "$AUTHORITY_MANIFEST" "$AUTHORITY_MANIFEST.sig" "$AUTHORITY_ANCHORS"
 chmod 0644 "$AUTHORITY_MANIFEST" "$AUTHORITY_MANIFEST.sig" "$AUTHORITY_ANCHORS"
 token(){ [ -s "$1" ] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$1"); }
-token "$ETC/mcp-token"; chown root:gas-users "$ETC/mcp-token"; chmod 0640 "$ETC/mcp-token"
+token "$ETC/mcp-token"; chown root:root "$ETC/mcp-token"; chmod 0600 "$ETC/mcp-token"
 if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/defenseclaw.token"; chmod 0600 "$ETC/defenseclaw.token"; fi
 if [ -n "$CATALOG" ]; then install -m 0644 "$CATALOG" "$ETC/catalog.json.new"; mv "$ETC/catalog.json.new" "$ETC/catalog.json"; fi
 if [ -s "$ETC/catalog.json" ]; then
@@ -1353,10 +1358,12 @@ fi)
               and the session is the account the kernel names; --new-work for new work
               or --resume <root> for one of that account's while the ledger holds live work.
               One gateway is one session: another desk user is refused while it is live)
-  /mcp token  $ETC/mcp-token (group gas-users: a desk user logs in again to read it); model
-              calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
+  token       the start above writes the session's own token to \$XDG_RUNTIME_DIR/gas-session-token
+              (0600; --token-file to choose). It is the /mcp bearer, and model calls need
+              it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat \$XDG_RUNTIME_DIR/gas-session-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
-              call gets 403 session_not_started until the session is started, above)
+              call gets 403 session_not_started until the session is started, above).
+              Another desk user gets no token for this session, and $ETC/mcp-token opens nothing
   another     sudo bash $OPT/stack/platforms/halo/install_service_accounts.sh --add-desk-user <user>
               adds a desk user without a re-install; that account logs in again
   upgrade     from a newer checkout: ./install.sh --toolchain, then

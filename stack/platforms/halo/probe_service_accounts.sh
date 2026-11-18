@@ -212,8 +212,11 @@ seen="$(/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs show --door "$
 [ "$seen" = "$(id -u) $(id -un)" ] && ok "the session door names this caller uid $(id -u) ($(id -un)), from the kernel" \
   || bad "the session door named this caller '${seen:-nothing}', not uid $(id -u) ($(id -un))"
 
+denied "cannot read the gateway's own /mcp token (a session's comes from the door)" head -c1 /etc/gas/mcp-token
+id -nG | tr ' ' '\n' | grep -qx gas-users && bad "$(id -un) is still in gas-users (log in again after the install)" \
+  || ok "$(id -un) is not in gas-users"
+
 echo "== what the desk user still needs =="
-allowed "can read the /mcp token (gas-users; log in again after the install)" head -c1 /etc/gas/mcp-token
 if [ -e /var/lib/gas-audit/audit.db ]; then
   allowed "can read the ledger snapshot (gas-audit)" sh -c 'head -c 15 /var/lib/gas-audit/audit.db | grep -q "SQLite format"'
 else

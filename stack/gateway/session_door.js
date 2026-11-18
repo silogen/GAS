@@ -496,6 +496,9 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // a timed-out classification, for `classification`
+ *   // The session's bearer for /mcp and model calls, in a start's answer only:
+ *   // only the account that started the session gets one.
+ *   sessionToken?: () => string|null,
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -516,6 +519,7 @@ export function createSessionDoor({
   deskMcp = null,
   hold = () => null,
   classification = () => null,
+  sessionToken = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -752,7 +756,8 @@ export function createSessionDoor({
         ? { code: started.code ?? null, candidates: (started.candidates || []).map((c) => c?.lease_id).filter(Boolean) }
         : null;
     if (unbound) log(`session ${identity.session} has no work: ${unbound.code}${unbound.candidates.length ? ` (live: ${unbound.candidates.join(", ")})` : ""}`);
-    return reply(200, sessionView());
+    const token = sessionToken();
+    return reply(200, { ...sessionView(), ...(token ? { token } : {}) });
   }
 
   // POST /session/terminal with Upgrade: everything is checked, and the

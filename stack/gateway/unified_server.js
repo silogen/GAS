@@ -124,7 +124,15 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { LEASE_ENDED_ON, RELEASE_ON, channelGidFromEnv, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import {
+  LEASE_ENDED_ON,
+  RELEASE_ON,
+  channelGidFromEnv,
+  harnessLaunchFromEnv as guestHarnessLaunch,
+  harnessStartReasons,
+  routeExec,
+  sessionSandboxFromEnv,
+} from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -499,6 +507,12 @@ export function createUnifiedGateway({
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  // With a door, the bearer for /mcp and model calls once the session is bound:
+  // minted then, and handed only to the account the kernel named at the door.
+  // The pinned token stops being one, so another desk user who can read it
+  // cannot call into this session.
+  let sessionToken = null;
+  const currentToken = () => (door && door.isBound() ? sessionToken : cfg.mcpToken);
   let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
 
   // Bind the session's work-root. The session door's ask is for this start
@@ -1653,6 +1667,10 @@ export function createUnifiedGateway({
         return lineageStart;
       },
       onBound: (who) => {
+        sessionToken = randomBytes(32).toString("base64url");
+        if (sandboxing.executor?.harnessLaunch) {
+          sandboxing.executor.harnessLaunch = guestHarnessLaunch(env, { token: sessionToken, modelAuth: cfg.modelAuth });
+        }
         infProxy.identity.adoptKernelUser(who);
         if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
       },
@@ -1688,6 +1706,7 @@ export function createUnifiedGateway({
       hold: holdView,
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
+      sessionToken: () => sessionToken,
     });
   }
 
@@ -2828,8 +2847,10 @@ export function createUnifiedGateway({
   function tokenOk(req) {
     const m = /^Bearer\s+(.+)$/i.exec(String(req.headers["authorization"] || ""));
     if (!m) return false;
+    const token = currentToken();
+    if (!token) return false;
     const got = Buffer.from(m[1]);
-    const want = Buffer.from(cfg.mcpToken);
+    const want = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
   }
 
@@ -2915,7 +2936,7 @@ export function createUnifiedGateway({
       if (notStarted()) return;
       if (cfg.modelAuth === "token") {
         const presented = presentedCredentials(req.headers);
-        if (!credentialOk(presented, cfg.mcpToken)) {
+        if (!credentialOk(presented, currentToken())) {
           refuseModelCall(req, res, url, presented);
           return;
         }
@@ -3235,6 +3256,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }
@@ -3255,6 +3277,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }
