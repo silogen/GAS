@@ -53,6 +53,7 @@ import {
   buildOutsideEgressEvent,
   buildFetchEvent,
   buildSessionDoorRefused,
+  buildSearchEvent,
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
@@ -97,6 +98,8 @@ import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
 import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
+import { createWebSearch } from "./web_search.js";
+import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -1280,6 +1283,20 @@ export function createUnifiedGateway({
     return null;
   }
 
+  // The search item this turn holds (gateway/web_search.js): on its lease, or
+  // on one of its catalog children, while that lease is active.
+  function searchGrant() {
+    const leases = sink.leases?.();
+    const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).map((a) => a?.lease_id)];
+    for (const id of ids) {
+      const lease = id ? leases?.get?.(id) : null;
+      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
+      const item = (lease.egress ?? []).find((e) => e?.audience === SEARCH_AUDIENCE);
+      if (item) return { lease_id: id, item };
+    }
+    return null;
+  }
+
   function turnSource() {
     const source = turnState.source();
     if (!isTainted() && !planFirst) return source;
@@ -1784,6 +1801,21 @@ export function createUnifiedGateway({
       });
     }
   }
+
+  // WebSearch (gateway/web_search.js): offered when a catalog row names a
+  // search provider and the gateway holds its key (GAS_WEBSEARCH_KEY_FILE).
+  const webSearch = createWebSearch({
+    env: sessionEnv,
+    catalog: gatewayCatalog,
+    approver,
+    isTainted,
+    grantOf: searchGrant,
+    approvalContext: () => ({ session: identity.session, turn: currentTurn, taint: taintSummary(identity.taint) }),
+    emit: (phase, record) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSearchEvent(identity, phase, record) }),
+    onApproval: emitApproval,
+    log,
+  });
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -2633,6 +2665,25 @@ export function createUnifiedGateway({
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
           return webFetch.call({ url }, {
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            trace: infProxy.traceState.ensure(),
+          });
+        },
+      );
+    }
+    if (webSearch.offered) {
+      mcp.tool(
+        WEB_SEARCH_TOOL,
+        "Search the web for pages you cannot name yet: an error message, the documentation for an API, what changed " +
+          "in a release. Returns titles, links and snippets as text, written by the sites, not by GAS. The query leaves " +
+          "this machine for a search provider: never put secrets, credentials, customer or internal project names, or " +
+          `code in it. One query of at most ${SEARCH_LIMITS.query_chars} characters, with no URL.`,
+        { query: z.string().describe(`What to search for: at most ${SEARCH_LIMITS.query_chars} characters, no URL.`) },
+        async ({ query }, extra) => {
+          await ensureSession();
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return webSearch.call({ query }, {
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });

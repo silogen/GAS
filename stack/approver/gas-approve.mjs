@@ -3,8 +3,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// gas-approve: decide held turns, held commands and plans, and answer the
-// agent's questions, on the approver's admin socket.
+// gas-approve: decide held turns, held commands, held searches and plans, and
+// answer the agent's questions, on the approver's admin socket. A search's
+// approval approves that query only.
 //
 //   gas-approve list
 //   gas-approve show <approval_id>           the whole plan, with its digest, or question
@@ -157,6 +158,13 @@ try {
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} fetch [${rules}] waiting ${age(p.requested_at)}`);
         console.log(`    ${shown(p.url)}`);
         printTaint(p.taint, p.approval_id, "web_fetch");
+        continue;
+      }
+      if (p.kind === "search") {
+        const why = [p.reason, ...(p.rule_ids ?? [])].filter(Boolean).join(",") || "held";
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} search via ${p.provider} [${why}] waiting ${age(p.requested_at)}`);
+        console.log(`    ? ${p.query}`);
+        printTaint(p.taint, p.approval_id);
         continue;
       }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
