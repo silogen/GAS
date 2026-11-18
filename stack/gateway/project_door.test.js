@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { askSessionDoor, createSessionDoor, projectManifest, reportProjectLanded, sendProject, sessionDoorFromEnv } from "./session_door.js";
 import { createProjectDoor } from "./project_door.js";
 import { bringIn, pull, watch } from "./project_client.js";
+import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 import { writeHead } from "./tool_plane/workspace_seed.js";
 
 const ACCOUNTS = { 990: "gas", 1001: "alice", 1002: "bob" };
@@ -348,4 +349,125 @@ test("a pull first syncs the head lease back from the session sandbox, at most e
     },
     { executor, env: { GAS_PROJECT_SYNC_MS: "1500" } },
   );
+});
+
+test("a pull is refused while the sync-back of the held head fails, and goes on once one succeeds", async (t) => {
+  let stateRootSeen = null;
+  let fail = true;
+  const executor = {
+    holds: (lease) => lease === "L-turn-1",
+    syncLease: async (lease) => {
+      if (fail) return { ok: false, reason: "pack_too_large" };
+      put(join(stateRootSeen, lease), "src/live.c", "synced\n");
+      return { ok: true };
+    },
+  };
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv }) => {
+      stateRootSeen = stateRoot;
+      put(checkout, "a.txt", "a\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      put(turn(stateRoot, ROOT, "L-turn-1"), "src/old.c", "before the sandbox\n");
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "head_not_synced" && e.status === 409 && /pack_too_large/.test(e.message));
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "head_not_synced", "still refused within GAS_PROJECT_SYNC_MS");
+      assert.equal(existsSync(join(checkout, "src")), false);
+      fail = false;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual(r.written.sort(), ["src/live.c", "src/old.c"]);
+    },
+    { executor, env: { GAS_PROJECT_SYNC_MS: "200" } },
+  );
+});
+
+test("pulls during a sync-back that outlasts GAS_PROJECT_SYNC_MS share it, and the next waits GAS_PROJECT_SYNC_MS after it settles", async (t) => {
+  const synced = [];
+  let finish = null;
+  let stateRootSeen = null;
+  const executor = {
+    holds: (lease) => lease === "L-turn-1",
+    syncLease: (lease) => {
+      synced.push(lease);
+      return new Promise((resolve) => {
+        finish = () => {
+          put(join(stateRootSeen, lease), "src/live.c", `edit ${synced.length}\n`);
+          resolve({ ok: true });
+        };
+      });
+    },
+  };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv }) => {
+      stateRootSeen = stateRoot;
+      put(checkout, "a.txt", "a\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      turn(stateRoot, ROOT, "L-turn-1");
+      const first = projectManifest(door);
+      while (!synced.length) await sleep(10);
+      await sleep(300);
+      const second = projectManifest(door);
+      await sleep(100);
+      assert.equal(synced.length, 1, "a pull past GAS_PROJECT_SYNC_MS waits for the running sync-back");
+      finish();
+      const [a, b] = await Promise.all([first, second]);
+      assert.deepEqual([a.files["src/live.c"].size, b.files["src/live.c"].size], [7, 7]);
+      await pull(door, checkout, { env: clientEnv });
+      assert.equal(synced.length, 1, "not again within GAS_PROJECT_SYNC_MS of it settling");
+    },
+    { executor, env: { GAS_PROJECT_SYNC_MS: "200" } },
+  );
+});
+
+test("a pull whose sync-back finds the head released ahead of it serves the host copy, or sandbox_lost if its mark stands", async (t) => {
+  let held = true;
+  let lost = false;
+  let stateRootSeen = null;
+  const executor = {
+    holds: (lease) => held && lease === "L-turn-1",
+    // As the executor's queue runs a release (or a lost sandbox) before this sync-back.
+    syncLease: async (lease) => {
+      held = false;
+      if (lost) put(inSandboxDir(stateRootSeen), lease, "{}\n");
+      else put(join(stateRootSeen, lease), "src/live.c", "released\n");
+      return { ok: false, reason: "not_imported" };
+    },
+  };
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv }) => {
+      stateRootSeen = stateRoot;
+      put(checkout, "a.txt", "a\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      turn(stateRoot, ROOT, "L-turn-1");
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual(r.written, ["src/live.c"]);
+
+      [held, lost] = [true, true];
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "sandbox_lost" && e.status === 409);
+    },
+    { executor, env: { GAS_PROJECT_SYNC_MS: "50" } },
+  );
+});
+
+test("a head whose sandbox is gone with its in-sandbox mark is refused (sandbox_lost) until the mark is cleared", async (t) => {
+  await withProject(t, async ({ stateRoot, checkout, door, clientEnv }) => {
+    put(checkout, "a.txt", "a\n");
+    await askSessionDoor(door, { start: true });
+    await bringIn(door, checkout, { env: clientEnv });
+    put(turn(stateRoot, ROOT, "L-turn-1"), "b.txt", "b\n");
+    const mark = join(inSandboxDir(stateRoot), "L-turn-1");
+    put(inSandboxDir(stateRoot), "L-turn-1", "{}\n");
+    await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "sandbox_lost" && e.status === 409);
+    assert.equal(existsSync(join(checkout, "b.txt")), false);
+    rmSync(mark);
+    const r = await pull(door, checkout, { env: clientEnv });
+    assert.deepEqual(r.written, ["b.txt"]);
+  });
 });

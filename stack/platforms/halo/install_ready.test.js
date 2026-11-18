@@ -13,8 +13,11 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { authorityFixture } from "../../shared/authority_test_support.js";
+
 const WAIT = fileURLToPath(new URL("./wait_http.sh", import.meta.url));
 const INSTALL = fileURLToPath(new URL("./install_service_accounts.sh", import.meta.url));
+const VERIFY = fileURLToPath(new URL("../../scripts/verify_authority_manifest.mjs", import.meta.url));
 const skip = process.platform === "win32" ? "the installed services are Linux" : false;
 
 function waitHttp(url, attempts = 5, live = "") {
@@ -93,4 +96,27 @@ test("the installer waits for DefenseClaw /health before it starts the gateway",
   assert.ok(startPolicy >= 0 && waitHealth >= 0 && startGw >= 0, "policy start, /health wait, and gateway start");
   assert.ok(startPolicy < waitHealth && waitHealth < startGw, "wait sits between gas-policy and gas-gateway");
   assert.match(text, /not_ready gas-policy/);
+});
+
+test("the installer checks the new tree against the manifest before it changes anything, for every profile", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const verifyAt = text.indexOf('"$STACK/scripts/verify_authority_manifest.mjs"');
+  const profileAt = text.indexOf('if [ "$PROFILE" = production ]');
+  const accountsAt = text.indexOf('say "accounts"');
+  assert.ok(verifyAt > 0, "the pre-check runs verify_authority_manifest.mjs");
+  assert.ok(profileAt > verifyAt, "the check is not only the production gateway guard");
+  assert.ok(accountsAt > verifyAt, "the check is before any account or file is written");
+  assert.match(text, /AXIS_POLICY_DIR="\$HALO_DIR"/);
+});
+
+test("a policy rewritten with its pin is the refusal the installer names", (t) => {
+  const f = authorityFixture(t, { version: 1 });
+  const run = () =>
+    spawnSync(process.execPath, [VERIFY], { encoding: "utf8", env: { ...process.env, ...f.env } });
+  const held = run();
+  assert.equal(held.status, 0, held.stderr);
+  f.tamper(f.policy("axis-policy-readonly"));
+  const refused = run();
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /\[authority\] FATAL: envelope\/ReadOnly mismatch/);
 });

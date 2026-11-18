@@ -427,8 +427,8 @@ command runs changes.
 - **Release.** `lease_revoked`, `stale_epoch` and `unknown_lease` blocks sync
   the lease back on its next call and stop using its directory; the VM stays
   up for the session's other leases. Session end syncs every lease back and
-  destroys the VM. A VM the helper lost is released too (`sandbox_lost`): the
-  next call boots a new one. A command already running is not interrupted.
+  destroys the VM. A VM the helper lost (a call, or a turn's sync-back, finds
+  it `not_found`) is released too (`sandbox_lost`): the next call boots a new one. A command already running is not interrupted.
   Each lease release is an `axis.sandbox_release` ledger event.
 - **Behind the VM.** From a lease's first import until its directory comes
   back, `<state root>.in-sandbox/<lease_id>` says the host copy may lack what
@@ -444,6 +444,8 @@ command runs changes.
   even without a mark (`source_not_active`; that turn's calls are blocked
   too): its files stay in its own directory under the state root, for an
   operator to recover by hand, and `AXIS_NEW_WORK` starts anew.
+  `scripts/sync_loss_halo_probe.mjs` runs the lost turn and its recovery
+  with the real helper.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which
