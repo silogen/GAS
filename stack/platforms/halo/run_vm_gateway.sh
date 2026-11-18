@@ -20,7 +20,9 @@
 # With --prompt the helper does not report when the detached claude ends, so
 # this asks the VM, as the harness user, every 2 s; once claude is gone it
 # prints the VM's /home/harness/harness.log, where claude -p writes the
-# answer, and stops the gateway and the helper.
+# answer, and stops the gateway and the helper. It returns 0 once claude has
+# ended, failed or not: the runner does not keep a detached harness's exit
+# status, so a failed run (a refused key, a crash) shows in that output only.
 #
 # Needs: npm ci in stack/; install_microvm.sh's artifacts in MICROVM_ARTIFACTS
 # (firecracker, vmlinux, rootfs.ext4, claude-harness); /dev/kvm; cargo; and a
@@ -196,22 +198,36 @@ if [ -z "$PROMPT" ]; then
   exit
 fi
 
+# Every probe asks the session's own VM: with GAS_DELEGATE=on a subagent's VM
+# joins it on the same helper, so the session's is pinned (SANDBOX_ID) while
+# it is still the only one.
+sandbox_ids(){ node "$STACK/scripts/guest_sandbox_ctl.mjs" list 2>/dev/null \
+  | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{for(const h of JSON.parse(s).handles||[])console.log(h.sandbox_id)}catch{}})'; }
+pin_sandbox(){
+  local ids; ids="$(sandbox_ids)"
+  [ -n "$ids" ] && [ "$(wc -l <<<"$ids")" = 1 ] || return 1
+  export SANDBOX_ID="$ids"
+}
+unset SANDBOX_ID
 # The harness user's view of the VM: claude in its processes, and its log.
 probe(){ HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 node "$STACK/scripts/guest_sandbox_ctl.mjs" harness /usr/local/bin/axis-channel harness-probe "$@" 2>/dev/null; }
-# claude_runs: 0 it runs, 1 it does not, 2 the VM did not answer.
-claude_runs(){ local p; p="$(probe procs)" || return 2; grep -qw claude <<<"$p"; }
+# claude_runs: 0 it runs, 1 it does not, 2 the VM did not answer. A Node
+# harness is named node until Claude Code renames its process claude.
+claude_runs(){ local p; p="$(probe procs)" || return 2; grep -qwE 'claude|node' <<<"$p"; }
 # The runner creates harness.log as it starts claude, so it is there even
 # after a claude that wrote nothing has ended.
 launched(){ probe cat /home/harness/harness.log >/dev/null; }
 # The runner takes one request at a time, so a probe waits behind a running
 # tool call; the helper drops a VM whose runner fails, so one it lists is alive.
-listed(){ node "$STACK/scripts/guest_sandbox_ctl.mjs" list 2>/dev/null | grep -q '"sandbox_id"'; }
+listed(){ sandbox_ids | grep -qxF "$SANDBOX_ID"; }
 gw_alive(){ kill -0 "$GW_PID" 2>/dev/null || die "the gateway exited before claude -p finished; see its output above"; }
 start_s="${PROMPT_START_S:-300}" started=0
 start_by=$((SECONDS + start_s))
 while [ "$SECONDS" -lt "$start_by" ]; do
   gw_alive
-  if claude_runs || launched; then started=1; break; fi
+  if [ -n "${SANDBOX_ID:-}" ] || pin_sandbox; then
+    if claude_runs || launched; then started=1; break; fi
+  fi
   sleep 2
 done
 [ "$started" = 1 ] || die "claude -p did not start in the VM within ${start_s}s (PROMPT_START_S)"

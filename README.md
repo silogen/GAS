@@ -191,7 +191,8 @@ It starts a sandbox helper of its own, sets the harness command, sends
 Claude's model calls to the model Lemonade has loaded (`LEMON_MODEL` names
 another), runs the gateway with `GAS_LAYOUT=user`, and prints the command that
 attaches to the terminal. Ctrl-C stops it all. With `--prompt` it prints
-claude's answer once it ends, and stops it all itself. DefenseClaw judges each `run`
+claude's answer once it ends, and stops it all itself; it returns 0 even when
+claude failed, so a script reads the answer, not the status. DefenseClaw judges each `run`
 by default, so it first checks that the DefenseClaw at `DEFENSECLAW_URL`
 takes `DEFENSECLAW_TOKEN_FILE` (`start_defenseclaw.sh` below), and stops if
 not; `GAS_POLICY_ENGINES=amd` judges with the AMD rules only. Underneath it runs
