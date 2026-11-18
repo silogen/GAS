@@ -54,8 +54,8 @@
 # a --catalog is pinned when it is installed. --profile dev runs the
 # gateway with the development defaults instead, for a test install; the
 # broker stays production. --env goes to gateway.env, and a setting the broker
-# enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
-# LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
+# enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, ADMISSION_RULES,
+# BROKER_RECEIPT_TTL_S, LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
 # GAS_PROFILE: only --profile does, or a later line would turn the production
 # check off.
 #
