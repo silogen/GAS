@@ -4,12 +4,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  HARNESS_ADAPTERS,
   classifyRelease,
   createReleaseGate,
   harnessVersion,
@@ -22,6 +23,7 @@ import {
   releaseMode,
   releasesPath,
 } from "./harness_release.js";
+import { HARNESS_PROFILES } from "./harness_profile.js";
 import { digestFile } from "./policy_digest.js";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,7 +36,35 @@ test("a harness is known by its User-Agent and its version output", () => {
   }
   assert.equal(harnessVersion("claude-code", "2.1.121 (Claude Code)\n"), "2.1.121");
   assert.equal(harnessVersion("claude-code", "2.1.121"), null);
-  assert.equal(harnessVersion("codex", "codex-cli 0.1.0"), null);
+  assert.deepEqual(identifyHarness("codex_exec/0.166.0 (Linux Unknown; x86_64) xterm-256color (codex_exec; 0.166.0)"), { name: "codex", version: "0.166.0" });
+  assert.deepEqual(identifyHarness("opencode/1.19.5 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4"), { name: "opencode", version: "1.19.5" });
+  for (const ua of ["Anthropic/JS 0.94.0", "OpenAI/JS 5.20.1", "codex_exec/0.166", "opencode/1.19.5beta"]) {
+    assert.equal(identifyHarness(ua), null, `${ua}: Copilot CLI's calls carry its SDK's User-Agent, not its own`);
+  }
+  assert.equal(harnessVersion("codex", "codex-cli 0.166.0\n"), "0.166.0");
+  assert.equal(harnessVersion("opencode", "1.19.5\n"), "1.19.5");
+  assert.equal(harnessVersion("copilot-cli", "GitHub Copilot CLI 1.0.110."), null);
+});
+
+const CAPTURES = join(STACK, "harness", "captures");
+const captures = () => readdirSync(CAPTURES).filter((f) => f.endsWith(".json")).map((f) => ({ file: f, ...JSON.parse(readFileSync(join(CAPTURES, f), "utf8")) }));
+
+test("each adapter is a harness profile's, and reads its harness's captured model calls and version", () => {
+  for (const name of Object.keys(HARNESS_ADAPTERS)) assert.ok(HARNESS_PROFILES[name], `${name} is a GAS_HARNESS profile`);
+  const seen = new Set();
+  for (const c of captures()) {
+    const version = harnessVersion(c.harness, c.version);
+    const calls = c.requests.filter((r) => r.method === "POST");
+    if (!HARNESS_ADAPTERS[c.harness]) {
+      assert.ok(calls.every((r) => identifyHarness(r.user_agent) === null), `${c.file}: no adapter, so no call of it is placed`);
+      continue;
+    }
+    assert.match(String(version), /^\d+\.\d+\.\d+$/, `${c.file}: ${c.version}`);
+    assert.ok(calls.length, c.file);
+    for (const r of calls) assert.deepEqual(identifyHarness(r.user_agent), { name: c.harness, version }, `${c.file}: ${r.user_agent}`);
+    seen.add(c.harness);
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(HARNESS_ADAPTERS).sort(), "every adapter has a capture");
 });
 
 test("GAS_HARNESS_QUALIFICATION: record by default, enforce by default in production, nothing else", () => {
@@ -53,7 +83,7 @@ test("the releases file names an adapter's harness, a pinned release and qualifi
   const q = (over) => ({ version: 1, harnesses: { "claude-code": { pinned: "2.1.121", qualified: [{ version: "2.1.283", record: "q.json", sha256: `sha256:${"a".repeat(64)}`, ...over }] } } });
   for (const [doc, pattern] of [
     [{ version: 2, harnesses: {} }, /version 1/],
-    [{ version: 1, harnesses: { codex: { pinned: null } } }, /no adapter for codex/],
+    [{ version: 1, harnesses: { "copilot-cli": { pinned: null } } }, /no adapter for copilot-cli/],
     [{ version: 1, harnesses: { "claude-code": { pinned: "latest" } } }, /pinned must be/],
     [q({ version: "2.1" }), /needs a release/],
     [q({ record: "/etc/passwd" }), /inside the releases folder/],
@@ -71,6 +101,11 @@ test("the repository's releases file passes its pin, pins the release tool_gatin
   assert.match(readFileSync(join(STACK, "scripts", "tool_gating.env.sh"), "utf8"), new RegExp(`CLAUDE_KNOWN_GOOD="\\$\\{CLAUDE_KNOWN_GOOD:-${pinned.replace(/\./g, "\\.")}\\}"`));
   assert.match(readFileSync(join(STACK, "platforms", "halo", "versions.env"), "utf8"), new RegExp(`CLAUDE_CODE_VERSION:=${pinned.replace(/\./g, "\\.")}\\}`));
   assert.deepEqual(loaded.dropped, [], "every qualified entry's record is the one reviewed");
+  for (const [name, h] of loaded.harnesses) {
+    if (name === "claude-code") continue;
+    const captured = captures().filter((c) => c.harness === name).map((c) => harnessVersion(name, c.version));
+    assert.ok(captured.includes(h.pinned), `${name} is pinned at a release its captures hold (${captured.join(", ")})`);
+  }
 });
 
 // A releases folder: the file, its pin, and qualification records.
@@ -199,6 +234,19 @@ test("pinned runs as before; qualified only behind refuse; the rest only under r
   assert.match(refusalMessage(at("2.1.283"), "qualified_needs_refuse"), /claude-code 2\.1\.283 is not the pinned release \(2\.1\.121\).*GAS_UNGOVERNED_TOOLS=refuse/);
   assert.match(refusalMessage(at("2.1.300"), "unqualified"), /neither the pinned release \(2\.1\.121\) nor qualified/);
   assert.match(refusalMessage(at(null), "unidentified"), /names no harness GAS knows/);
+});
+
+test("a call is placed for the harness GAS_HARNESS names: another known harness is other_harness, refused under enforce", () => {
+  const registry = { harnesses: new Map([["claude-code", { pinned: "2.1.121", qualified: [] }], ["codex", { pinned: "0.166.0", qualified: [] }]]) };
+  const claude = { name: "claude-code", version: "2.1.121" };
+  assert.equal(classifyRelease(registry, claude, "claude-code").status, "pinned");
+  assert.equal(classifyRelease(registry, claude).status, "pinned", "no harness named: any");
+  const other = classifyRelease(registry, claude, "codex");
+  assert.deepEqual(other, { status: "other_harness", harness: "claude-code", version: "2.1.121", pinned: "0.166.0" });
+  assert.deepEqual(releaseDecision(other, { mode: "record", refuse: true }), { allow: true, reason: null });
+  assert.deepEqual(releaseDecision(other, { mode: "enforce", refuse: true }), { allow: false, reason: "other_harness" });
+  assert.match(refusalMessage(other, "other_harness", "codex"), /names claude-code 2\.1\.121, and this gateway runs codex \(GAS_HARNESS\)/);
+  assert.match(refusalMessage(classifyRelease(registry, null, "copilot-cli"), "unidentified", "copilot-cli"), /cannot tell copilot-cli's release from its model calls/);
 });
 
 test("the gateway's gate: a registry it cannot use refuses every call under enforce, and is only recorded otherwise", () => {

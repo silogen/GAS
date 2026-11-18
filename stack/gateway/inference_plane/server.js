@@ -517,7 +517,7 @@ export function createInferenceProxy({
         release: placed.release, refusal: "harness_release",
       });
       res.writeHead(403, { "content-type": "application/json" });
-      res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: refusalMessage(placed.release, placed.reason) } }));
+      res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: refusalMessage(placed.release, placed.reason, releases.harness) } }));
       return;
     }
 
