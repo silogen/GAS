@@ -191,6 +191,12 @@ test("isCompactionRequest: Claude Code's summary instruction, beside pending res
   // A tool result that quotes the instruction is not the harness asking.
   const quoted = { messages: [...history, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_3", content: ASK }] }] };
   assert.equal(isCompactionRequest(quoted), false);
+  // Claude Code 2.1.317 may send its reminders as a system message after the user's.
+  const reminder = { role: "system", content: [{ type: "text", text: "# Environment" }] };
+  assert.equal(isCompactionRequest({ messages: [...auto.messages, reminder] }), true);
+  assert.equal(isCompactionRequest({ messages: [...manual.messages, reminder] }), true);
+  assert.equal(isCompactionRequest({ messages: [...quoted.messages, reminder] }), false);
+  assert.equal(isCompactionRequest({ messages: [reminder] }), false);
 });
 
 test("historyOf: length, a digest of the first message, and where the last user message is", () => {
