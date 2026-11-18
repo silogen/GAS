@@ -15,10 +15,13 @@ import {
   FrameReader,
   MAX_FRAME,
   ModeTracker,
+  NoticeBoard,
   attachTerminal,
   detachKey,
   encodeFrame,
   keyFrames,
+  noticeLine,
+  plainText,
   refusedNotice,
   resizeFrame,
   terminalSize,
@@ -168,6 +171,97 @@ test("the window title names GAS while attached, and the old one comes back on l
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
   assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
+  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07", "no second push on the title stack");
+  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-] detaches)\x07");
+  // What the gateway words never ends the title early or starts a sequence of its own.
+  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-] detaches)\x07");
+  assert.equal(title.note("x".repeat(500)).length, title.note("x".repeat(120)).length, "a title note is cut");
+});
+
+test("a notice from the client's caller is one row, with no control character", () => {
+  assert.equal(noticeLine("[session-door]", "kept yours: src/main.c (changed_in_checkout)", 200), "[session-door] kept yours: src/main.c (changed_in_checkout)");
+  assert.equal(noticeLine("[session-door]", "a\r\nb\x1b[2Jc\x9b", 200), "[session-door] a b [2Jc");
+  const cut = noticeLine("[session-door]", "y".repeat(200), 40);
+  assert.equal(cut.length, 39);
+  assert.match(cut, /…$/);
+  assert.equal(plainText(null), "");
+});
+
+/** A NoticeBoard on a clock the test moves: `screen` is what was drawn and taken off, in order. */
+function noticeBoard(opts = {}) {
+  let now = 0;
+  let timers = [];
+  let seq = 0;
+  const screen = [];
+  const board = new NoticeBoard({
+    show: (line) => screen.push(line()),
+    hide: () => screen.push("-"),
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const t = { fn, at: now + ms, id: (seq += 1) };
+      timers.push(t);
+      return t;
+    },
+    clearTimer: (t) => {
+      timers = timers.filter((x) => x !== t);
+    },
+    quietMs: 300,
+    waitMs: 10_000,
+    holdMs: 2_000,
+    ...opts,
+  });
+  const advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const due = timers.filter((t) => t.at <= until).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!due) break;
+      timers = timers.filter((t) => t !== due);
+      now = due.at;
+      due.fn();
+    }
+    now = until;
+  };
+  return { board, screen, advance };
+}
+
+test("notices close together wait in turn: none takes the place of another", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "held: the turn waits for an approver");
+  advance(100);
+  board.raise(() => "approved: the turn goes on");
+  advance(300);
+  assert.deepEqual(screen, ["held: the turn waits for an approver"], "the first is drawn once the screen is still");
+  advance(1_700);
+  assert.deepEqual(screen, ["held: the turn waits for an approver"], "and stays its time on the screen");
+  advance(300 + 300);
+  assert.deepEqual(screen, ["held: the turn waits for an approver", "-", "approved: the turn goes on"], "then the second takes its turn");
+  assert.equal(board.busy, true);
+
+  const keyed = noticeBoard();
+  keyed.board.raise(() => "a");
+  keyed.advance(300);
+  keyed.board.raise(() => "b");
+  keyed.board.key();
+  keyed.advance(300);
+  assert.deepEqual(keyed.screen, ["a", "b"], "a key after the first is drawn moves on to the next");
+  keyed.board.key();
+  assert.equal(keyed.board.busy, false);
+
+  const busy = noticeBoard();
+  busy.board.raise(() => "a");
+  busy.board.still();
+  busy.advance(200);
+  busy.board.raise(() => "b");
+  busy.board.still();
+  busy.advance(200);
+  assert.deepEqual(busy.screen, [], "nothing is drawn while the harness writes");
+  busy.advance(100);
+  assert.deepEqual(busy.screen, ["a"]);
+
+  const many = noticeBoard({ max: 2 });
+  for (const n of ["1", "2", "3", "4"]) many.board.raise(() => n);
+  many.advance(60_000);
+  assert.deepEqual(many.screen.filter((s) => s !== "-"), ["1", "3", "4"], "past the cap the oldest waiting is dropped");
 });
 
 test("the refused notice names the client it came through and fits on one row", () => {

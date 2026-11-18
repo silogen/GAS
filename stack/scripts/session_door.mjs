@@ -40,7 +40,10 @@
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
 // against the work's lease and records it, and Ctrl-] (or GAS_DETACH_KEY) detaches while the
-// harness goes on (scripts/terminal_client.mjs); --quiet leaves the answer's
+// harness goes on (scripts/terminal_client.mjs). While attached, the turn's
+// hold is said on the bottom row of the harness's screen each time its state
+// changes, and in the window title while it waits for a decision; with
+// --project, so is each file kept yours, as the log has it. --quiet leaves the answer's
 // JSON out of that terminal (platforms/halo/gas.sh). --door defaults to
 // GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
 // each outside MCP server the session goes without because you have not
@@ -52,7 +55,7 @@
 import { appendFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { askSessionDoor, holdLine, openDoorTerminal } from "../gateway/session_door.js";
+import { askSessionDoor, holdKey, holdLine, holdTitle, keptLine, openDoorTerminal } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
@@ -226,6 +229,8 @@ function workLines(work, most = Infinity) {
 }
 // How much of your work a start lists, and gas status.
 const START_TOP = 5;
+// How often an attached terminal asks the door for the turn's hold, as watch does.
+const HOLD_EVERY_MS = 1_000;
 
 /** Your work, as the door lists it; null when it does not. */
 async function listWork() {
@@ -320,11 +325,45 @@ if (cmd === "start" && checkout) {
     process.exit(1);
   }
 }
+// The harness's screen, once attached; what was to be said before then waits for it.
+let screen = null;
+let unsaid = null;
+const toScreen = (text) => (screen ? screen.notify(text) : (unsaid = text));
 if (interactive && checkout) {
   const log = `${baselinePath(checkout).replace(/\.json$/, "")}.log`;
   const note = (text) => appendFileSync(log, `${new Date().toISOString()} ${text}\n`);
   console.error(`[session-door] project: the agent's edits go into ${checkout} while you are attached (log ${log})`);
-  watch(door, checkout, { report: (r) => note(pulled(r)), fail: (e) => note(`[session-door] project: ${e.message || e}`) });
+  watch(door, checkout, {
+    report: (r) => {
+      note(pulled(r));
+      if (r.conflicts.length) toScreen(keptLine(r.conflicts, log));
+    },
+    fail: (e) => note(`[session-door] project: ${e.message || e}`),
+  });
+}
+
+/** The current turn's hold, as the door keeps it, on the screen: each new decision once, and in the title while it waits. */
+async function followHold() {
+  let seen = null;
+  let title = null;
+  for (let first = true; ; first = false) {
+    try {
+      const answer = await askSessionDoor(door, { timeoutMs: 5_000 });
+      if (answer.status === 200) {
+        const held = answer.body?.held ?? null;
+        const key = holdKey(held);
+        // An attach shows a hold still waiting, not one decided before it.
+        if (held && key !== seen && (!first || held.state === "pending")) screen.notify(holdLine(held));
+        seen = key;
+        const now = holdTitle(held);
+        if (now !== title) screen.titleNote(now);
+        title = now;
+      }
+    } catch {
+      // The door answers again, or the terminal closes and this process with it.
+    }
+    await new Promise((r) => setTimeout(r, HOLD_EVERY_MS).unref());
+  }
 }
 const ended = answer.body?.work_ended;
 if (cmd === "start" && ended) {
@@ -342,5 +381,7 @@ if (interactive) {
     console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}${next ? `; ${next}` : ""}`);
     process.exit(e.status ? 1 : 2);
   }
-  runTerminal(attached, { label: "[session-door]", detach });
+  screen = runTerminal(attached, { label: "[session-door]", detach });
+  if (unsaid) screen.notify(unsaid);
+  followHold();
 }
