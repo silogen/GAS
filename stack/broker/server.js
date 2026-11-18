@@ -46,7 +46,9 @@ import { isMainThread } from "node:worker_threads";
 import { authorityConfigured, loadAuthority } from "../shared/authority_manifest.js";
 import { checkAuthorityFiles } from "../shared/authority_files.js";
 import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
-import { brokerProductionGuard, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
+import { authorityCatalog } from "../shared/authority_epoch.js";
+import { policyTracker } from "../shared/policy_versions.js";
+import { brokerProductionGuard, catalogPathFromEnv, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
@@ -202,6 +204,16 @@ export async function startBroker({
     // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
     acceptAuthority(sink, env, log);
     catalog = loadPinnedCatalog(env, { log });
+    // What this process grants under: the catalog it verified, narrowed by
+    // any later edit of the file (shared/authority_epoch.js). The leases a
+    // restart finds are checked against it before anything else is written.
+    if (catalog) sink.authorityCatalog = authorityCatalog(catalog, { path: catalogPathFromEnv(env) });
+    // The rules each call runs under, against the versions the ledger last
+    // recorded (shared/policy_versions.js); a gateway whose admission rules
+    // are not these is refused in production, recorded otherwise.
+    sink.policyVersions = policyTracker(env, { since: sink.latestEvent("axis.policy.changed")?.versions ?? {} });
+    sink.rulesAgreement = production ? "refuse" : "record";
+    writers.sweepAuthority(sink, env);
   } catch (e) {
     await ledger?.checkpointer?.halt();
     await sink.close();
@@ -210,6 +222,8 @@ export async function startBroker({
   // AXIS_CATALOG_LEASE_MAP lets a test name catalog children; production mints its own ids.
   const gatewayLeaseIds = !isProduction(env);
   const gatewayApproves = !production && !approverSocket;
+  // The catalog in force: the one loaded, narrowed by any later edit of the file.
+  const inForce = () => sink.authorityCatalog?.current().catalog ?? catalog;
 
   const recorded = (fn) => {
     const before = sink.health().dropped;
@@ -260,6 +274,8 @@ export async function startBroker({
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
         evidence: Array.isArray(args.evidence) ? args.evidence : [],
+        tools: Array.isArray(args.tools) ? args.tools : [],
+        rulesDigest: str(args.rulesDigest),
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },
@@ -280,7 +296,7 @@ export async function startBroker({
     commitTurnChild: ({ args = {} }) => {
       const category = str(args.category);
       const subagent = args.subagent === true;
-      const grant = turnGrantFromCatalog(catalog, {
+      const grant = turnGrantFromCatalog(inForce(), {
         envelope: str(args.envelope),
         egress: args.egress,
         category,
@@ -318,6 +334,8 @@ export async function startBroker({
         plan_digest: str(args.plan_digest),
         subagent,
         ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
+        tools: Array.isArray(args.tools) ? args.tools : [],
+        succeeds: str(args.succeeds),
         env: callEnv(env, args.env),
       });
       if (approval_id && !approvalRefused && result?.minted && !result.held) {
@@ -325,6 +343,23 @@ export async function startBroker({
       }
       return { ok: true, result: approvalRefused && result ? { ...result, approval_refused: approvalRefused } : result };
     },
+    authorityStatus: ({ args = {} }) => ({
+      ok: true,
+      result: writers.authorityStatus(sink, { lease_id: str(args.lease_id), tools: Array.isArray(args.tools) ? args.tools : [], env }),
+    }),
+    currentAuthority: ({ args = {} }) => ({
+      ok: true,
+      result: writers.currentAuthority(sink, { label: str(args.label), tools: Array.isArray(args.tools) ? args.tools : [] }),
+    }),
+    carryChildren: ({ args = {} }) => ({
+      ok: true,
+      result: writers.carryChildren(sink, {
+        from_lease_id: str(args.from_lease_id),
+        to_lease_id: str(args.to_lease_id),
+        tools: Array.isArray(args.tools) ? args.tools : [],
+        env,
+      }),
+    }),
     commitCatalogChildren: ({ args = {} }) => {
       const parent = str(args.parent_lease_id);
       // A catalog child is never wider than the lease it is minted under.
@@ -340,7 +375,7 @@ export async function startBroker({
             return true;
           };
       const decisions = Array.isArray(args.decisions)
-        ? capMintToEnvelope(childGrantsFromCatalog(catalog, args.decisions, { approved }), parentEnvelope)
+        ? capMintToEnvelope(childGrantsFromCatalog(inForce(), args.decisions, { approved }), parentEnvelope)
         : null;
       const ids = gatewayLeaseIds && args.leaseIds && typeof args.leaseIds === "object" ? args.leaseIds : null;
       const result = writers.commitCatalogChildren(sink, {
@@ -402,6 +437,7 @@ export async function startBroker({
   const helper = {
     health: () => ({ ok: true }),
     "receipt.redeem": (msg) => {
+      writers.sweepAuthority(sink, env);
       const out = redeemReceipt(sink, msg, { env, ttlS: receiptTtlS });
       if (!out.ok) log(`receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
       return out.ok
@@ -409,6 +445,7 @@ export async function startBroker({
         : { ok: false, error: out.reason };
     },
     "harness.redeem": (msg) => {
+      writers.sweepAuthority(sink, env);
       const out = redeemHarness(sink, msg, { ttlS: receiptTtlS });
       if (!out.ok) log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
       return out.ok ? { ok: true, lease_id: out.lease_id } : { ok: false, error: out.reason };
@@ -436,11 +473,13 @@ export async function startBroker({
   const proxy = {
     health: () => ({ ok: true }),
     "ticket.check": (msg) => {
+      writers.sweepAuthority(sink, env);
       const out = checkTicket(sink, msg);
       checked("ticket", msg, out);
       return out.ok ? { ok: true, scope: out.scope } : { ok: false, error: out.reason };
     },
     "file.check": (msg) => {
+      writers.sweepAuthority(sink, env);
       const out = checkFileGrant(sink, msg);
       checked("file", msg, out);
       return out.ok ? { ok: true } : { ok: false, error: out.reason };

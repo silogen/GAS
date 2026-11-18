@@ -652,7 +652,9 @@ its result's `llm.ingress` row has the same id), `tainted` (the session was
 tainted at the call), `args_digest`,
 `args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
 (`tainted` for a server not marked trusted in a tainted session, `data_rule`,
-`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
+`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it, and
+`not_granted` for a tool offered after the turn's lease was granted when the
+turn could not be admitted again with it;
 `rules_unavailable`, `rules_off` are recorded on a call that went out;
 `result_too_large` on one whose result, longer than 1,048,576 characters, was
 not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
@@ -832,20 +834,21 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), `taint` (the session's taint summary, §3.5), for a turn `epoch` (a
-  digest of what the approval is asked under: the catalog file, the
-  envelope's policy file, the lease limits and the outside tools offered),
-  and `requested_at`. A plan also carries `classified` (what the user's
-  request was classified as) and `held` (whether the turn was held for a
-  person), from which the approver decides whether its requester may approve
-  it (`APPROVER_SELF_APPROVE`).
+  door), `taint` (the session's taint summary, §3.5), for a turn `authority_id`
+  (what it is asked under: the turn's catalog row as it is in force and the
+  outside tools offered, §17; an edit of another row does not change it),
+  and `requested_at`. A plan also
+  carries `classified` (what the user's request was classified as) and
+  `held` (whether the turn was held for a person), from which the approver
+  decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
-  `outcome` (`stale`, `epoch_changed` when the turn's `epoch` is no longer the
-  gateway's, `taint_changed` when the session's taint is no longer the `taint`
-  the approver was shown (the turn is then asked again, with the current
-  taint), `mint_failed`, `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  `outcome` (`stale`, `epoch_changed` when the turn's `authority_id` is no
+  longer the one it was asked under, `taint_changed` when the session's taint
+  is no longer the `taint` the approver was shown (the turn is then asked
+  again, with the current taint), `mint_failed`, `ran`, or a `block_reason`),
+  `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
   a question `approver_role` (`requester` for the developer whose session
   asked, on the approver's requester socket; `approver` otherwise), `reason`,
@@ -854,7 +857,8 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
 - **carried:** a new turn kept the current turn's lease and approval instead
   of ending them: it asked for no wider envelope, no other category and no
   other egress, the session is not tainted, its classifier did not fail, the
-  `epoch` is unchanged, and the approval is pending or was approved within
+  lease still fits and the approval's `authority_id` is still the one in
+  force, and the approval is pending or was approved within
   `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
   `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
   `lease_id`.
@@ -904,7 +908,40 @@ Written by the broker process itself, in the transaction they record:
   kernel named them, when it is live.
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
-  `lease_epoch`, `policy_digest` (the policy the call runs under).
+  `lease_epoch`, `policy_digest` (the policy the call runs under). The
+  policy must be one the lease is entitled to now: the ReadOnly floor, or its
+  envelope's or envelope and capabilities' verified policy as the files are
+  now, not the digest it was minted with (`policy_not_entitled`).
+- **`axis.authority.changed`:** the ledger's writer revoked a lease because
+  it no longer fits what is in force (§17, lease stamp). `lease_id`,
+  `campaign_id`, `lease_epoch` (unchanged: a revoke does not bump it),
+  `reason` (`row_removed` \| `no_authority_boundary` \| `approval_required`
+  \| `envelope_narrowed` \| `egress_narrowed` \| `axis_narrowed` \|
+  `tools_added`), `kind` and `label` (the stamp's), `granted` (the row
+  version the lease was minted under) and `current` (that row's version in
+  force now, null once removed), `catalog` (the digest of the catalog file in
+  force), `changed` (`{field, granted, current}`: the field that no longer
+  fits, as the lease holds it and as the row grants it now; null for
+  `tools_added`), `added` (up to 16 tool ids, for `tools_added`), `seq`
+  (when a call found it), `revoked`. Its calls are refused
+  `block_reason=authority_changed`; leases that still fit carry on.
+- **`axis.authority.carried`:** a re-admitted turn's catalog child that
+  still fits was minted under the new turn lease with the same envelope,
+  egress, capabilities and stamp, and the old one revoked. `lease_id` and
+  `lease_epoch` (the new lease's: the old one's + 1), `from_lease_id` and
+  `from_lease_epoch`, `parent_lease_id` (the new turn lease),
+  `from_parent_lease_id`, `label`, `granted` (the row version it holds),
+  `envelope`. The new lease starts from the old one's files
+  (`axis.workspace_seed` with `carried: true`).
+- **`axis.policy.changed`:** the ledger's writer found a policy file at a
+  version other than the last one it recorded (§17, policy versions).
+  `changed` (`{file, from, to}` for each file that moved: `from` null the
+  first time the ledger records it), `versions` (every file's version now).
+  Files: `policy:<Envelope>` (each envelope's AXIS policy), `axis_capabilities`,
+  `lease_limits`, `admission_rules`. A version is the file's `sha256:`, or
+  `unreadable[:code]`. Recorded when the writer first sees the change and at
+  its start against the last event; no lease is revoked and `lease_epoch`
+  does not move.
 - **`axis.harness.intent`:** the broker issued a receipt to start the
   session's harness in its sandbox, under the lease the session is bound to.
   `identity`, `command_id`, `handle_id`, `lease_id`, `campaign_id`,
@@ -1184,9 +1221,11 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `rules_mismatch` | The broker runs `GAS_PROFILE=production` and the gateway judged the call by admission rules other than the file the broker's `ADMISSION_RULES` names (`admission.authority.rules.match=false`). A deployment out of step, not a policy verdict: `admission.decision` stays `admit`, `admission.reason=rules_mismatch`. Outside production the call runs and the mismatch is only recorded. |
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
+| `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
@@ -1229,6 +1268,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. `plan`, on every admission under a lease an approved plan minted or its children (§3.9): the plan's `sha256:`, as on the lease row (`leases.plan_digest`); absent under any other lease. A row without a `memory` citation was written before the field existed. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` and `memory` are additive). Not ground truth. |
 | `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does); `agent_identity_id` and `agent_instance_id` when it names the agent identity and session instance it derived for the call (DefenseClaw's `agt-…` and `ais-…`, on its hook route from 1.0.6; DefenseClaw's own ids, not GAS's `harness.agent_id` and `harness.conversation_id`). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
+| `admission.authority` | object \| absent | What the writer admitted the call under besides its policy (§17): `label` and `row` (the lease stamp's catalog row and that row's version at the mint; null for none), `catalog` (the digest of the catalog file in force, null without one), `admission_rules` (the writer's admission rules version, as in `axis.policy.changed`), and, when the gateway sent its own, `rules` `{gateway, writer, match}`. Absent on a call refused before admission. Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -2028,7 +2068,9 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
 `mint`, `renew`, `authority_change`, `revoke`, `complete_drain`.
 
 - `renew` / `authority_change` CAS on `expected_epoch`.
-- `authority_change` bumps `lease_epoch`. `revoke` does not.
+- `authority_change` bumps `lease_epoch`. `revoke` does not. A `mint` with
+  `succeeds` (another lease of the same work, replaced because its authority
+  changed) starts at that lease's `lease_epoch` + 1, else at 1.
 - Child renew succeeds only if the parent is `ACTIVE`.
 - `revoke(L2)` → L2 `DRAINING`; L3 next renew refuses; new mint under L2 refuses;
   sibling L4 continues; in-flight AXIS call N is not killed.
@@ -2280,7 +2322,8 @@ joining COMPLETED (`op: join`), or EXPIRED (`op: expire`) · `admission` key
 gate), `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
 `payload_sha256`, plus `payload` (canonical JSON: campaign_id, envelope,
 policy_digest, egress, axis, cred_ref, principal_*, expiry and `ttl_sec` on
-mint/hop, and a subagent's `subagent_depth` on its hop; grant digests on
+mint/hop, a subagent's `subagent_depth` on its hop, `authority_epoch` on
+a lease that has one, and `succeeds` on a lease that replaces another; grant digests on
 admission), `record` (the exact L4Record bytes) and
 `head` (`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the
 STATE change. The per-call `renew` that fences an admit changes nothing and
@@ -2300,12 +2343,82 @@ written for its readers; checkpoints cover `authority_log`.
 
 **STATE vs log.** The lease authority replays the log and compares every row
 it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
-policy_digest, egress, axis, cred_ref, subagent_depth, principal_*, expiry). The expiry it
+policy_digest, egress, axis, cred_ref, subagent_depth, authority_epoch, succeeds, principal_*, expiry). The expiry it
 expects is the latest of the log's (mint, touch) and the intents' for that
 lease, ordered by `(log seq, event id)`. A row that disagrees refuses
 (`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
 outcome disagree reads as absent, so nothing publishes on it. At open,
 `sink.integrity()` reports every mismatch; production refuses to start on one.
+
+**Lease stamp** (`shared/authority_epoch.js`). The ledger's writer (the
+broker process, or the gateway when it opens `AUDIT_DB` itself) stamps every
+lease it mints with what it was granted under, `leases.authority_epoch` (the
+column name the authority log format keeps; JSON `{v: 2, kind, label, row,
+approved, tools}`): `kind` `turn` \| `child` \| `subagent`, `label` the catalog
+row it came from (null for none), `row` that row's digest as it was in force
+at the mint, `approved` whether it was minted on an approval, and on a turn's
+lease `tools`, the outside MCP tools the gateway offered, each
+`name@digest` of its definition.
+
+What is in force is the catalog the writer loaded and pin-verified at start,
+narrowed by the file as it is now: each row both have, at the narrower
+envelope, with the egress and capabilities both grant, needing approval if
+either does. A narrowing takes effect at once; a widening once a writer loads
+it at its next start. A file that does not parse grants no row. A lease fits
+while its row is there, its envelope, egress and capabilities are within what
+that row grants (egress and capabilities only at the row's own envelope), a
+catalog child's row still has an authority boundary, and it was approved if
+the row now needs approval. The writer checks every stamped lease in force
+once per change of the file and once at its start, before any admit, mint or
+redeem, and revokes only those that no longer fit (`axis.authority.changed`,
+which names the row version granted and in force and the field that changed).
+A run admit on a turn's lease also revokes it when a tool is offered that its
+stamp lacks (a withdrawn tool is fine). An edit of one row leaves the leases
+of every other row alone: with Investigation and Testing children, narrowing
+Testing ends Testing's lease and Investigation carries on.
+
+When the turn's own lease no longer fits, the gateway mints a new turn lease
+under what is in force (asking for approval again if the row now needs it)
+and asks the writer to carry (`carryChildren`): each catalog child that still
+fits and is within the new lease is minted under it with the same grant and
+stamp, and the old one is revoked (`axis.authority.carried`). A child that no
+longer fits, and a subagent's lease, end with the old turn lease. When only a
+child was revoked, the gateway admits that label again under the turn's
+lease. A call refused for this runs again once on what replaced its lease.
+
+Three numbers are distinct. `lease_epoch` is the version of a lease's
+authority since its work started, and fences its receipts. A lease revoked
+because it no longer fits keeps its epoch; what replaces it (the turn
+admitted again, a carried or re-admitted child) is a new lease id minted with
+`succeeds` naming the old one, at the old one's epoch + 1: L100 at epoch 1, a
+catalog edit, L200 at epoch 2, another, L300 at epoch 3. The lease row
+(`leases.succeeds`) and the authority log's mint or hop record (`succeeds` in
+its payload) name the predecessor, so an epoch above 1 is read with that link:
+a reader or export that keeps `lease_epoch` keeps `succeeds` too, and the
+writer takes `succeeds` only for a lease it revoked, or would revoke, for
+authority. A new turn, or an approval replacing a held turn's lease, starts a
+new count at 1. The stamp's `row` is the
+version of the catalog row a lease holds. An approval's `authority_id` is the
+turn's row as it is in force and the tools offered: the gateway applies or
+carries an approval only while it is unchanged (`epoch_changed`).
+
+**Policy versions** (`shared/policy_versions.js`). Envelope policies, AXIS
+capability definitions, lease limits and the admission rules are not stamped:
+they are read on every call, so an edit applies at once without revoking a
+lease, and `lease_epoch` does not move. The helper's redeem accepts only the
+policy the lease is entitled to now. The writer records each file's version
+when it changes (`axis.policy.changed`), so two calls on one lease that ran
+under different rules are told apart by the versions between them; each call
+names the version it ran under (`attestation.policy_digest`,
+`admission.engine.policy_digest`, `admission.authority`). So a lease's
+authority has three version lines: `lease_epoch` (its replacements), the
+stamp's `row` (the catalog row it holds), and the policy files' versions.
+
+The gateway loads the admission rules once per start and sends their digest
+with each call; a production broker refuses a call judged by other rules
+than its own (`rules_mismatch`), and outside production records both
+(`admission.authority.rules`). Not covered: a subagent's lease is not carried. The work-root and leases minted
+before this column have no stamp and are not checked.
 
 **Checkpoints** (`ledger_checkpoints`, `shared/ledger_checkpoint.js`).
 `authority_log` (record bytes by seq), `events` (stored `data` by id) and

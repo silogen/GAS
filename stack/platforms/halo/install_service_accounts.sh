@@ -13,6 +13,7 @@
 #     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
+#     [--self-approve off|ExecuteLocal|WriteCapable] \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog interactive|production|<catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
@@ -31,7 +32,8 @@
 # An upgrade keeps the install: the ledger, the tokens, the GitHub App, the
 # catalog and the server list, and the settings. A flag it is not given keeps
 # its installed value (the desk user, the ledger key and the witness, the TPM
-# handle, the ports, the profile, DefenseClaw or not, the approvers), so
+# handle, the ports, the profile, DefenseClaw or not, the approvers and
+# --self-approve, the most a developer may approve for their own session), so
 # `--upgrade` alone installs this checkout over it, whoever runs it. The
 # microVM artifacts and DefenseClaw come from --microvm and --defenseclaw, or
 # else the desk user's ~/halo-toolchain, the operator's (the sudo caller's),
@@ -72,13 +74,17 @@
 # microVM start it as uid 10000 when --desk-user starts the session: the
 # command --harness-argv names, a JSON array of strings (scripts/tool_gating.env.sh
 # axis_guest_claude_argv prints Claude's), from the Claude harness tree
-# install_microvm.sh packs beside the microVM artifacts (--microvm). The gateway
+# install_microvm.sh packs beside the microVM artifacts (--microvm). Without
+# --harness-argv it is Claude Code with a fixed prompt and GAS's tool lists
+# (default_harness in service_env.sh), which answers and exits, and its launch
+# record (GAS_HARNESS_LAUNCH) goes into gateway.env with it. The gateway
 # then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
 # and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
 # the guest's HTTP to it. host runs Claude Code on this machine as --desk-user,
 # its tool calls in the session microVM (HARNESS_IN_VM=0). A re-run without
 # --harness keeps host if the last install wrote it, and without --harness-argv
-# keeps the last one. --env cannot set HARNESS_IN_VM, HARNESS_ARGV or the
+# keeps the last one it named; a default it wrote becomes the default of the
+# re-run's stack. --env cannot set HARNESS_IN_VM, HARNESS_ARGV or the
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
@@ -209,7 +215,7 @@ TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
 PUBLISH_REPO="" PUBLISH_ID="" PUBLISH_REF=""
 HARNESS="" HARNESS_ARGV="" MANIFEST_SRC="" ANCHORS_SRC=""
-APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0
+APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0 SELF_APPROVE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) uninstall; exit 0 ;;
@@ -227,6 +233,7 @@ while [ $# -gt 0 ]; do
     --defenseclaw) DC_TOOLS="$2"; shift 2 ;;
     --no-defenseclaw) NO_DC=1; shift ;;
     --approver) APPROVERS+=("$2"); shift 2 ;;
+    --self-approve) SELF_APPROVE="$2"; shift 2 ;;
     --port) GW_PORT="$2"; shift 2 ;;
     --defenseclaw-port) DC_API_PORT="$2"; shift 2 ;;
     --promote) PROMOTE="$2"; shift 2 ;;
@@ -266,7 +273,7 @@ esac
 # The plan says where each value came from: a flag, the install, or the default.
 declare -A FROM=()
 given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
-given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS
+given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS SELF_APPROVE
 [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
 installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
@@ -289,8 +296,9 @@ if [ "$MODE" = upgrade ]; then
     done
     [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=installed
   fi
+  installed SELF_APPROVE "$(sed -n 's/^Environment=APPROVER_SELF_APPROVE=//p' "$UNITS/gas-approver.service" 2>/dev/null | tail -1)"
 fi
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}"
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${SELF_APPROVE:=off}"
 
 # --- the settings: what gateway.env kept, then this run's --env ---
 for k in ${UNSET[@]+"${UNSET[@]}"}; do
@@ -364,20 +372,29 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+refusal="$(extra_env_refusal)"
+[ -z "$refusal" ] || die "$refusal"
 # A re-run without --harness keeps host if the last install wrote it, and
-# without --harness-argv the argv it wrote.
+# without --harness-argv the argv it wrote, unless that was the default.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
   && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
   installed HARNESS host
 fi
 HARNESS="${HARNESS:-vm}"
+HARNESS_ARGV_DEFAULT=0
 case "$HARNESS" in
   host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
   vm)
-    if [ -z "$HARNESS_ARGV" ] && [ -r "$ETC/gateway.env" ]; then
-      HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$ETC/gateway.env" | tail -1)"
+    given_argv="$HARNESS_ARGV"
+    choose_harness_argv "$STACK" "$ETC/gateway.env" \
+      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3); give --harness-argv '<JSON array>', or --harness host"
+    if [ -n "$given_argv" ]; then
+      say "the session microVM starts the harness --harness-argv names"
+    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
+      say "the session microVM starts the default harness: Claude Code, prompted \"$DEFAULT_HARNESS_PROMPT\" (--harness-argv names another)"
+    else
+      say "the session microVM starts the harness the last install named (--harness-argv names another)"
     fi
-    [ -n "$HARNESS_ARGV" ] || die "--harness vm (the default) needs --harness-argv '<JSON array>', the command the session microVM starts as uid 10000 (e.g. what axis_guest_claude_argv in scripts/tool_gating.env.sh prints). Or --harness host: Claude Code runs on this machine as $DESK_USER, its tool calls in the session microVM"
     refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
     [ -z "$refusal" ] || die "$refusal"
     CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
@@ -401,6 +418,8 @@ fi
 for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
   [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
 done
+case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable) ;; *) die "--self-approve is off, ExecuteLocal or WriteCapable, not $SELF_APPROVE" ;; esac
+[ "$SELF_APPROVE" = off ] || [ "${#APPROVERS[@]}" -gt 0 ] || die "--self-approve $SELF_APPROVE: the developer approves on the approver service, which needs --approver"
 [ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
 CRED_ENV="$ETC/credential-proxy.env"
 saved(){ [ -r "$CRED_ENV" ] || return 0; sed -n "s/^$1=//p" "$CRED_ENV" | tail -1; }
@@ -549,6 +568,8 @@ done
 # LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.
 LOCAL_MODEL="$(extra_env_value LEMON_MODEL)"
 LOCAL_MODEL="${LOCAL_MODEL:-$(extra_env_value AXIS_SELECTOR_MODEL)}"
+[ -z "$LOCAL_MODEL" ] || model_id_ok "$LOCAL_MODEL" \
+  || die "--env LEMON_MODEL or AXIS_SELECTOR_MODEL: '$LOCAL_MODEL' is not a model id (one line of letters, digits and ._:/@+-)"
 lemonade="$(extra_env_value LEMON_UPSTREAM)"
 lemonade="${lemonade:-http://127.0.0.1:13305}"
 LOCAL_MODEL="${LOCAL_MODEL:-$(lemonade_loaded_model "$lemonade")}"
@@ -600,6 +621,7 @@ plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", Defen
 plan "microVM" "$MICROVM $(src MICROVM)"
 plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
 plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
+[ "${#APPROVERS[@]}" -eq 0 ] || plan "self-approve" "$SELF_APPROVE $(src SELF_APPROVE)"
 if [ -n "$CATALOG_SHOWN" ]; then plan "catalog" "$CATALOG_SHOWN $(src CATALOG)"
 elif [ -s "$ETC/catalog.json" ]; then plan "catalog" "$ETC/catalog.json (installed)"
 else plan "catalog" "none installed: the gateway's own, catalog/deskside.catalog.json (production)"; fi
@@ -1076,7 +1098,7 @@ systemctl daemon-reload
 
 if [ "${#APPROVERS[@]}" -gt 0 ]; then
   say "approver for gas"
-  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" REQUESTER_GROUP=gas-session \
+  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" REQUESTER_GROUP=gas-session APPROVER_SELF_APPROVE="$SELF_APPROVE" \
     APPROVER_BROKER_SOCKET=/run/gas-broker/approver.sock GAS_BROKER_UID="$(uid_of gas-broker)" \
     bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
   systemctl restart gas-approver.service
@@ -1196,7 +1218,7 @@ fi)
               calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
               call gets 403 session_not_started until the session is started, above)
-  upgrade     from a newer checkout: ./install.sh, then
+  upgrade     from a newer checkout: ./install.sh --toolchain, then
               sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
