@@ -851,6 +851,53 @@ test("beside live work of the user's the start binds none and names it; new work
   }
 });
 
+test("the session sandbox (and with it a guest harness) boots when the session gets its work, on a later start too", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-warm-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  try {
+    const before = createUnifiedGateway({ env: { ...base, AXIS_SESSION: "gw-live" }, exec: okExec });
+    open.push(before);
+    await before.ensureSession();
+    const kernel = fakeKernel();
+    kernel.set({ uid: 1001, gid: 1001, pid: 950 });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: "gw-warm", GATEWAY_SESSION_DOOR: doorPath(dir), SANDBOX_SOCKET: join(dir, "helper.sock"), SANDBOX_PREWARM: "1" },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    let warms = 0;
+    gw.sandbox.warm = async () => {
+      warms += 1;
+      return null;
+    };
+    await gw.door.listen();
+    let r = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(r.body.unbound?.code, "resume_unresolved");
+    assert.equal(warms, 0, "no work, no sandbox");
+    r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.ok(r.body.lease_id);
+    assert.equal(warms, 1, "the start that bound the work booted it");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
 test("the person resumes their own work at the door; another account's is refused and recorded, and that start can still ask for new work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "session-door-resume-"));
   const auditDb = join(dir, "audit.db");
