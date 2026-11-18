@@ -842,12 +842,13 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   `held` (whether the turn was held for a person), from which the approver
   decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
-  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `epoch_changed`
-  when the turn's `authority_id` is no longer the one it was asked under,
-  `taint_changed` when the session's taint is no longer the
-  `taint` the approver was shown (the turn is then asked again, with the
-  current taint), `mint_failed`, `ran`,
-  or a `block_reason`), `approver`, `approver_uid` and
+  (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
+  could not be reached or refused the request, `reason` saying why),
+  `outcome` (`stale`, `epoch_changed` when the turn's `authority_id` is no
+  longer the one it was asked under, `taint_changed` when the session's taint
+  is no longer the `taint` the approver was shown (the turn is then asked
+  again, with the current taint), `mint_failed`, `ran`, or a `block_reason`),
+  `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
   a question `approver_role` (`requester` for the developer whose session
   asked, on the approver's requester socket; `approver` otherwise), `reason`,
@@ -866,7 +867,10 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
 
 A refused approve leaves the request waiting and is in the approver's own log
 (`refused`, with the approver's uid and the reason), not in these rows. So is
-a turn approve the broker did not record (`unrecorded`, below).
+a turn approve the broker did not record (`unrecorded`, below). A held
+command longer than the approver lists whole (4,096 characters) is refused
+before it waits: the approver's log has `refused` with `command_too_long`, and
+the decided row has `unavailable` and the command stays blocked.
 
 With a broker approver socket, a turn approval, or a plan's (`envelope` is
 what the plan needs, `labels` empty), is recorded by the broker before the

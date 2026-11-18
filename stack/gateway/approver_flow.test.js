@@ -14,16 +14,21 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import net from "node:net";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { startApprover } from "../approver/server.js";
+import { COMMAND_CHARS, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { hasUnshown, shown } from "../approver/show.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
+
+const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -207,6 +212,88 @@ test("a held command waits for the approver; approved, it runs once and its reco
       assert.equal(decided.outcome, "ran");
       assert.equal(decided.run_seq, out.event.command.seq);
       assert.equal(decided.seq + 1, out.event.command.seq, "the approved run is its own tool call");
+    },
+    { env: AMD_RULES },
+  );
+});
+
+test("a held command is listed whole; one too long to list whole is refused, not cut, and does not run", async () => {
+  await withApprover(
+    async ({ approver, admin, approvalRows, gw, logPath }) => {
+      const long = `git filter-branch --force HEAD # ${"x".repeat(COMMAND_CHARS - 64)} end`;
+      const run = gw.runTool(long);
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.command, long);
+      await admin({ op: "deny", approval_id: held.approval_id });
+      assert.equal((await run).ran, false);
+
+      const out = await gw.runTool(`git filter-branch --force HEAD # ${"x".repeat(COMMAND_CHARS)}`);
+      assert.equal(out.ran, false);
+      assert.equal(approver.pending.size, 0, "nothing is held for the approver to see in part");
+      const decided = approvalRows().filter((r) => r.event === "axis.approval.decided" && r.kind === "command").at(-1);
+      assert.equal(decided.outcome, "unavailable");
+      assert.match(decided.reason, /command_too_long/);
+      const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(log.at(-1).type, "refused");
+      assert.equal(log.at(-1).reason, "command_too_long");
+    },
+    { env: AMD_RULES },
+  );
+});
+
+test("every character a terminal shows as nothing is escaped, joiners and variation selectors too", () => {
+  for (const c of [0x0, 0x1b, 0x7f, 0x9b, 0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180e, 0x200b, 0x200d, 0x2028, 0x202e, 0x2060, 0x2066, 0x3164, 0xd800, 0xfe0f, 0xfeff, 0xffa0, 0x1d173, 0xe0001, 0xe0100]) {
+    const text = `./clean${String.fromCodePoint(c)}.sh`;
+    assert.equal(hasUnshown(text), true, c.toString(16));
+    assert.equal(shown(text), `"./clean\\u{${c.toString(16)}}.sh"`);
+  }
+  for (const text of ["./clean.sh", "naïve café", "日本語", "emoji 🙂", "tab-free"]) assert.equal(shown(text), text);
+  assert.equal(shown('echo "a\\b"\r'), String.raw`"echo \"a\\b\"\u{d}"`);
+});
+
+test("several held commands of control characters are all listed, each whole", async () => {
+  await withApprover(async ({ sockets }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const queued = [];
+    readLines(socket, (m) => queued.push(m));
+    // Each escapes to six characters on the wire, about 24 KB a command.
+    const commands = ["\u0000", "\u0001", "\u0002", "\u0003", "\u0004", "\u0005", "\u0006", "\u001b"].map(
+      (c, i) => `${i} ${c.repeat(COMMAND_CHARS - 2)}`,
+    );
+    socket.on("connect", () => {
+      commands.forEach((command, i) =>
+        send(socket, { op: "request", approval: { approval_id: `c${i}`, session: "s", kind: "command", command } }),
+      );
+    });
+    await waitFor(() => queued.length === commands.length);
+    assert.ok(queued.every((m) => m.type === "queued"), JSON.stringify(queued));
+
+    const listed = await requestOnce(sockets.admin, { op: "list" });
+    assert.deepEqual(listed.pending.map((p) => p.command), commands);
+    const { stdout } = await promisify(execFile)(process.execPath, [GAS_APPROVE, "list"], {
+      env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "bob" },
+    });
+    assert.equal(stdout.match(/^ {4}\$ "\d (\\u\{[0-9a-f]+\})+"$/gm)?.length, commands.length, stdout.slice(0, 400));
+    socket.destroy();
+  });
+});
+
+test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
+  await withApprover(
+    async ({ approver, admin, gw, sockets }) => {
+      const run = gw.runTool(`git filter-branch --force HEAD\r# fine\u001b[2K\u202e ${"x".repeat(600)} end`);
+      await waitFor(() => approver.pending.size === 1);
+      const { stdout } = await promisify(execFile)(process.execPath, [GAS_APPROVE, "list"], {
+        env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin },
+      });
+      assert.doesNotMatch(stdout, /[\r\u001b\u202e]/);
+      assert.ok(stdout.includes(String.raw`$ "git filter-branch --force HEAD\u{d}# fine\u{1b}[2K\u{202e} x`), stdout);
+      assert.ok(stdout.includes(` end"\n`), "the whole command is listed");
+      assert.ok(stdout.includes("(quoted: it holds control or invisible characters, shown escaped)"));
+      const [held] = (await admin({ op: "list" })).pending;
+      await admin({ op: "deny", approval_id: held.approval_id });
+      assert.equal((await run).ran, false);
     },
     { env: AMD_RULES },
   );

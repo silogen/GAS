@@ -29,6 +29,8 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, held_lease_id, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
+//      command is the one that runs, redacted, and is listed whole: one
+//      longer than COMMAND_CHARS is refused (command_too_long), never cut.
 //   -> {op:"request", approval:{approval_id, kind:"web_fetch", session, turn, url, rule_ids, reason, lease_id}}
 //      url is the page that will leave, up to the fetch row's url_chars, with
 //      known credential shapes masked. The ledger keeps the redacted form.
@@ -47,7 +49,8 @@
 //   -> {op:"applied", approval_id, clear_taint:{cleared, why}}
 //      what the gateway did with a decision's clear_taint: cleared, or not and why.
 // Admin protocol (approver: the client's name, used only without readPeer):
-//   -> {op:"list"}                                   <- {type:"list", pending:[...]} (plans clipped, no digest)
+//   -> {op:"list"}                                   <- {type:"list_item", approval} per held request
+//                                                       (plans clipped, no digest), then {type:"list_end", count}
 //   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan whole, with its digest)
 //   -> {op:"approve", approval_id, approver?, plan_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
@@ -74,7 +77,7 @@
 //                   gateway's own account and root are never a requester here.
 // Requester protocol: list, show, approve (a plan, with plan_digest; never
 // clear_taint), deny, answer, as on the admin socket, and
-//   -> {op:"watch"}  <- {type:"list", pending}, then as they happen
+//   -> {op:"watch"}  <- the list, as list_item lines and a list_end, then as they happen
 //                    <- {type:"pending", approval} (listed form)
 //                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
 //      for the caller's own plans and questions, until the connection closes.
@@ -125,12 +128,23 @@ export function selfApprovable(approval, limit) {
   return null;
 }
 
+// What the approver reads is what runs, so a held command is kept whole, and
+// one longer than a person can review is refused rather than shortened.
+export const COMMAND_CHARS = 4096;
+
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
 }
 
 function strs(v, max = 64, n = 8) {
   return Array.isArray(v) ? v.map((s) => str(s, max)).filter(Boolean).slice(0, n) : [];
+}
+
+// One line per request, then list_end: a few whole requests together would
+// pass protocol.js's 64 KB line limit. requestOnce reads them as one list.
+function sendList(socket, approvals) {
+  for (const approval of approvals) send(socket, { type: "list_item", approval });
+  send(socket, { type: "list_end", count: approvals.length });
 }
 
 const textDigest = (text) => `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
@@ -440,6 +454,19 @@ export async function startApprover({
       return;
     }
     const kind = KINDS.has(a.kind) ? a.kind : "turn";
+    if (kind === "command" && !(typeof a.command === "string" && a.command)) {
+      send(socket, { type: "error", approval_id: id, error: "a held command needs its command" });
+      return;
+    }
+    if (kind === "command" && a.command.length > COMMAND_CHARS) {
+      record({ type: "refused", approval_id: id, session: str(a.session), reason: "command_too_long", chars: a.command.length });
+      send(socket, {
+        type: "error",
+        approval_id: id,
+        error: `a held command is listed whole, and this one is longer than ${COMMAND_CHARS} characters (command_too_long)`,
+      });
+      return;
+    }
     // What is approved is the text shown, whole, under its own digest: a plan
     // is refused, never clipped, and its digest is computed here.
     if (kind === "plan" && (typeof a.plan !== "string" || !a.plan || a.plan.length > PLAN_MAX_CHARS || a.plan_digest !== textDigest(a.plan))) {
@@ -476,7 +503,7 @@ export async function startApprover({
       taint: taintOf(a.taint),
       ...(kind === "command"
         ? {
-            command: str(a.command, 512),
+            command: a.command,
             rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),
@@ -538,8 +565,7 @@ export async function startApprover({
   function onAdminRequest(socket, msg, peer) {
     switch (msg?.op) {
       case "list":
-        send(socket, { type: "list", pending: [...pending.values()].map((p) => view(p.approval)) });
-        return;
+        return sendList(socket, [...pending.values()].map((p) => view(p.approval)));
       case "show": {
         const p = pending.get(str(msg.approval_id, 128));
         return send(socket, p ? { type: "approval", approval: view(p.approval, { whole: true }) } : { type: "error", error: "unknown approval_id" });
@@ -624,13 +650,13 @@ export async function startApprover({
     const mine = () => [...pending.values()].filter((q) => yours(q.approval, who)).map((q) => withVerdict(view(q.approval), q.approval));
     switch (msg?.op) {
       case "list":
-        return send(socket, { type: "list", pending: mine() });
+        return sendList(socket, mine());
       case "watch": {
         if ([...watchers].some((w) => w.socket === socket)) return;
         const w = { socket, who };
         watchers.add(w);
         socket.once("close", () => watchers.delete(w));
-        return send(socket, { type: "list", pending: mine() });
+        return sendList(socket, mine());
       }
       case "show":
         return send(socket, own ? { type: "approval", approval: withVerdict(view(own.approval, { whole: true }), own.approval) } : unknown);
