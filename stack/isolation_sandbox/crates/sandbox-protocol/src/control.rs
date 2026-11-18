@@ -132,9 +132,11 @@ pub enum ControlOperation {
     },
     /// Replace the workspace source with the sandbox workspace. Entries named
     /// in `keep` (top-level, host-authoritative, e.g. `inbox`) stay as they are
-    /// on the host. The swap is two renames, so readers never see a partial
-    /// tree. With `path`, only that directory is replaced, on both sides, and
-    /// `keep` names entries directly below it.
+    /// on the host. The directory itself is not renamed: a file that differs
+    /// is renamed into place, and a file whose bytes already match is left
+    /// alone, so a watch on the lease folder stays attached. With `path`,
+    /// only that directory is updated, on both sides, and `keep` names
+    /// entries directly below it.
     SyncBack {
         sandbox_id: String,
         #[serde(default)]

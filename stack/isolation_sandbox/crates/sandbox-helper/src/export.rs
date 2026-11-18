@@ -23,7 +23,7 @@ use std::{
     io::{self, Read},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -224,8 +224,12 @@ pub fn check_archive(archive: &[u8]) -> io::Result<()> {
 }
 
 /// Extracts the sandbox archive next to `source`, carries the host copies of
-/// `keep` and of refused entries over, then swaps it in with two renames and
-/// drops the old tree.
+/// `keep` and of refused entries into that tree, then applies it into
+/// `source`. The directory itself is not renamed, so a watch on the lease
+/// folder stays attached. A file whose bytes already match is left in place.
+/// The apply is not one step: if it fails part way, each file is the host's
+/// or the sandbox's whole, nothing has been removed yet, and the host copies
+/// of `keep` and of refused entries are back in place.
 pub fn swap_in_archive(
     archive: &[u8],
     source: &Path,
@@ -247,11 +251,8 @@ pub fn swap_in_archive(
         SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let fresh = parent.join(format!(".{name}.sync-{tag}"));
-    let old = parent.join(format!(".{name}.old-{tag}"));
-    for stale in [&fresh, &old] {
-        if fs::symlink_metadata(stale).is_ok() {
-            fs::remove_dir_all(stale).map_err(|error| internal("stale sync dir", error))?;
-        }
+    if fs::symlink_metadata(&fresh).is_ok() {
+        fs::remove_dir_all(&fresh).map_err(|error| internal("stale sync dir", error))?;
     }
     let mut result = match extract_untrusted(archive, &fresh) {
         Ok(result) => result,
@@ -314,18 +315,264 @@ pub fn swap_in_archive(
         }
         carried.push(entry);
     }
-    if let Err(error) = fs::rename(source, &old) {
+    if let Err(error) = apply_tree(&fresh, source) {
         restore(&carried);
-        return Err(internal("swap", error));
+        return Err(internal("apply", error));
     }
-    if let Err(error) = fs::rename(&fresh, source) {
-        let _ = fs::rename(&old, source);
-        restore(&carried);
-        return Err(internal("swap", error));
-    }
-    let _ = fs::remove_dir_all(&old);
+    let _ = fs::remove_dir_all(&fresh);
     result.path = source.to_string_lossy().into_owned();
     Ok(result)
+}
+
+/// The relative path of every file and directory under `dir`.
+fn collect_relative(dir: &Path, relative: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = relative.join(entry.file_name());
+        out.push(child.clone());
+        if fs::symlink_metadata(entry.path())?.is_dir() {
+            collect_relative(&entry.path(), &child, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_any(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// True when both paths are regular files of equal length and equal bytes.
+/// A file that cannot be read is treated as different, so it is replaced.
+fn same_bytes(from: &Path, to: &Path) -> io::Result<bool> {
+    if fs::symlink_metadata(from)?.len() != fs::symlink_metadata(to)?.len() {
+        return Ok(false);
+    }
+    let Ok(mut left) = fs::File::open(from) else {
+        return Ok(false);
+    };
+    let Ok(mut right) = fs::File::open(to) else {
+        return Ok(false);
+    };
+    let mut left_buf = [0_u8; 8192];
+    let mut right_buf = [0_u8; 8192];
+    loop {
+        let read = left.read(&mut left_buf)?;
+        let mut got = 0;
+        while got < read {
+            let n = right.read(&mut right_buf[got..read])?;
+            if n == 0 {
+                return Ok(false);
+            }
+            got += n;
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+        if left_buf[..read] != right_buf[..read] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Moves `fresh` into the existing directory `source`. A directory that
+/// already exists is updated in place, so its inode stays. A file whose
+/// bytes match is left alone; one that differs is renamed over.
+fn place_tree(fresh: &Path, source: &Path) -> io::Result<()> {
+    let entries: Vec<PathBuf> = fs::read_dir(fresh)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    for from in entries {
+        let name = from.file_name().ok_or_else(|| {
+            io::Error::other(format!("sync entry has no name: {}", from.display()))
+        })?;
+        let to = source.join(name);
+        let from_meta = fs::symlink_metadata(&from)?;
+        if from_meta.is_dir() {
+            match fs::symlink_metadata(&to) {
+                Ok(meta) if meta.is_dir() => place_tree(&from, &to)?,
+                Ok(meta) => {
+                    remove_any(&to, &meta)?;
+                    fs::rename(&from, &to)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::rename(&from, &to)?;
+                }
+                Err(error) => return Err(error),
+            }
+        } else if from_meta.is_file() {
+            match fs::symlink_metadata(&to) {
+                // A file with another name is replaced, not chmod'd: setting
+                // the mode in place would change it under every name.
+                Ok(meta) if meta.is_file() && meta.nlink() <= 1 && same_bytes(&from, &to)? => {
+                    let want = from_meta.permissions().mode() & 0o777;
+                    let have = meta.permissions().mode() & 0o777;
+                    if want != have {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(want);
+                        fs::set_permissions(&to, perms)?;
+                    }
+                }
+                Ok(meta) if meta.is_dir() => {
+                    fs::remove_dir_all(&to)?;
+                    fs::rename(&from, &to)?;
+                }
+                Ok(_) => {
+                    fs::remove_file(&to)?;
+                    fs::rename(&from, &to)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::rename(&from, &to)?;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            return Err(io::Error::other(format!(
+                "sync archive produced {}",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Removes entries of `dir` whose relative path is not in `wanted`.
+fn prune_tree(dir: &Path, relative: &Path, wanted: &[PathBuf]) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = relative.join(entry.file_name());
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if !wanted.iter().any(|item| item == &child) {
+            remove_any(&path, &meta)?;
+            continue;
+        }
+        if meta.is_dir() {
+            prune_tree(&path, &child, wanted)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies `fresh` into `source` without renaming `source`.
+///
+/// Every directory the apply would write is checked first. A refusal leaves
+/// `source` untouched. A failure after that check has started (a rename that
+/// fails part way) can still leave a partial tree; the check removes the
+/// permission failure, which is the one a read-only directory causes.
+fn apply_tree(fresh: &Path, source: &Path) -> io::Result<()> {
+    let mut wanted = Vec::new();
+    collect_relative(fresh, Path::new(""), &mut wanted)?;
+    preflight_apply(fresh, source, &wanted)?;
+    place_tree(fresh, source)?;
+    prune_tree(source, Path::new(""), &wanted)
+}
+
+/// True when this process may create or remove entries in `dir`.
+/// Mode bits only: a directory granted by an ACL and not by its mode is
+/// reported as not writable, and the apply then refuses before it writes.
+fn directory_writable(dir: &Path) -> io::Result<bool> {
+    let meta = fs::metadata(dir)?;
+    let uid = nix::unistd::geteuid();
+    if uid.is_root() {
+        return Ok(true);
+    }
+    let mode = meta.permissions().mode();
+    if meta.uid() == uid.as_raw() {
+        return Ok(mode & 0o200 != 0);
+    }
+    let gid = meta.gid();
+    let groups = nix::unistd::getgroups().map_err(io::Error::other)?;
+    let in_group = gid == nix::unistd::getegid().as_raw()
+        || groups.iter().any(|group| group.as_raw() == gid);
+    let bit = if in_group { 0o020 } else { 0o002 };
+    Ok((mode & bit) != 0)
+}
+
+/// `set_permissions` needs the file's owner, or root.
+fn can_change_mode(meta: &fs::Metadata) -> bool {
+    let uid = nix::unistd::geteuid().as_raw();
+    uid == 0 || uid == meta.uid()
+}
+
+fn require_writable(dir: &Path) -> io::Result<()> {
+    if directory_writable(dir)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Permission denied: {}", dir.display()),
+        ))
+    }
+}
+
+/// The writes `place_tree` and `prune_tree` would make, checked without making them.
+fn preflight_apply(fresh: &Path, source: &Path, wanted: &[PathBuf]) -> io::Result<()> {
+    preflight_place(fresh, source)?;
+    preflight_prune(source, Path::new(""), wanted)
+}
+
+fn preflight_place(fresh: &Path, source: &Path) -> io::Result<()> {
+    let entries: Vec<PathBuf> = fs::read_dir(fresh)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    for from in entries {
+        let name = from.file_name().ok_or_else(|| {
+            io::Error::other(format!("sync entry has no name: {}", from.display()))
+        })?;
+        let to = source.join(name);
+        let from_meta = fs::symlink_metadata(&from)?;
+        if from_meta.is_dir() {
+            match fs::symlink_metadata(&to) {
+                Ok(meta) if meta.is_dir() => preflight_place(&from, &to)?,
+                Ok(_) => require_writable(source)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => require_writable(source)?,
+                Err(error) => return Err(error),
+            }
+        } else if from_meta.is_file() {
+            match fs::symlink_metadata(&to) {
+                Ok(meta) if meta.is_file() && meta.nlink() <= 1 && same_bytes(&from, &to)? => {
+                    let want = from_meta.permissions().mode() & 0o777;
+                    let have = meta.permissions().mode() & 0o777;
+                    if want != have && !can_change_mode(&meta) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("Permission denied: {}", to.display()),
+                        ));
+                    }
+                }
+                Ok(_) => require_writable(source)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => require_writable(source)?,
+                Err(error) => return Err(error),
+            }
+        } else {
+            return Err(io::Error::other(format!(
+                "sync archive produced {}",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_prune(dir: &Path, relative: &Path, wanted: &[PathBuf]) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = relative.join(entry.file_name());
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if !wanted.iter().any(|item| item == &child) {
+            require_writable(dir)?;
+            continue;
+        }
+        if meta.is_dir() {
+            preflight_prune(&path, &child, wanted)?;
+        }
+    }
+    Ok(())
 }
 
 /// Host entries under `root/relative` that export refuses, outermost only,
@@ -687,6 +934,53 @@ mod tests {
     }
 
     #[test]
+    fn sync_back_that_fails_part_way_loses_no_host_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = temp("apply-fail");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join("inbox")).unwrap();
+        fs::create_dir_all(source.join("locked")).unwrap();
+        fs::write(source.join("inbox/env-1"), "host").unwrap();
+        fs::write(source.join(".envrc"), "host\n").unwrap();
+        fs::write(source.join("a.txt"), "old\n").unwrap();
+        fs::write(source.join("gone.txt"), "x").unwrap();
+        fs::write(source.join("locked/old.txt"), "old\n").unwrap();
+        fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(source.join("locked/probe"), "x").is_ok() {
+            // Running as root: the directory cannot refuse the apply.
+            let _ = fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let dir_id = fs::metadata(&source).unwrap().ino();
+        let bytes = archive(|builder| {
+            file(builder, "a.txt", b"new\n");
+            file(builder, "b.txt", b"added\n");
+            file(builder, "locked/old.txt", b"old\n");
+            file(builder, "locked/new.txt", b"blocked\n");
+            file(builder, "inbox/forged", b"vm\n");
+            file(builder, ".envrc", b"evil\n");
+        });
+        assert!(swap_in_archive(&bytes, &source, &["inbox".into()]).is_err());
+        fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let read = |path: &str| fs::read_to_string(source.join(path)).ok();
+        assert_eq!(fs::metadata(&source).unwrap().ino(), dir_id, "the lease directory stays");
+        assert!(
+            matches!(read("a.txt").as_deref(), Some("old\n" | "new\n")),
+            "a file is the host's or the sandbox's whole, never cut: {:?}",
+            read("a.txt")
+        );
+        assert_eq!(read("gone.txt").as_deref(), Some("x"), "nothing is removed before every entry is placed");
+        assert_eq!(read("locked/old.txt").as_deref(), Some("old\n"));
+        assert_eq!(read("locked/new.txt"), None);
+        assert_eq!(read("inbox/env-1").as_deref(), Some("host"), "the kept inbox is the host's");
+        assert_eq!(read("inbox/forged"), None);
+        assert_eq!(read(".envrc").as_deref(), Some("host\n"), "a refused entry keeps the host copy");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync dir left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn sync_back_swaps_tree_and_keeps_host_inbox() {
         let root = temp("swap");
         let source = root.join("L1");
@@ -704,6 +998,119 @@ mod tests {
         assert!(!source.join("inbox/forged").exists());
         assert!(!source.join("deleted-in-vm").exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_back_keeps_the_lease_directory_and_unchanged_files() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("swap-inode");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/same.txt"), "same\n").unwrap();
+        fs::write(source.join("src/changed.txt"), "old\n").unwrap();
+        fs::write(source.join("gone.txt"), "x").unwrap();
+        let dir_id = fs::metadata(&source).unwrap().ino();
+        let nested_id = fs::metadata(source.join("src")).unwrap().ino();
+        let same_id = fs::metadata(source.join("src/same.txt")).unwrap().ino();
+        let bytes = archive(|builder| {
+            file(builder, "src/same.txt", b"same\n");
+            file(builder, "src/changed.txt", b"new\n");
+            file(builder, "src/added.txt", b"added\n");
+        });
+        swap_in_archive(&bytes, &source, &[]).unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().ino(), dir_id, "lease directory was renamed");
+        assert_eq!(
+            fs::metadata(source.join("src")).unwrap().ino(),
+            nested_id,
+            "nested directory was renamed"
+        );
+        assert_eq!(
+            fs::metadata(source.join("src/same.txt")).unwrap().ino(),
+            same_id,
+            "unchanged file was replaced"
+        );
+        assert_eq!(fs::read_to_string(source.join("src/changed.txt")).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(source.join("src/added.txt")).unwrap(), "added\n");
+        assert_eq!(fs::read_to_string(source.join("src/same.txt")).unwrap(), "same\n");
+        assert!(!source.join("gone.txt").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync dir left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_back_writes_nothing_when_a_directory_is_not_writable() {
+        struct Restore<'a>(&'a Path, u32);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: root can write a mode 0555 directory");
+            return;
+        }
+        let root = temp("swap-ro");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join("locked")).unwrap();
+        for n in 0..12 {
+            fs::write(source.join(format!("early-{n}.txt")), "host").unwrap();
+        }
+        fs::write(source.join("locked/kept.txt"), "host").unwrap();
+        for n in 0..14 {
+            fs::write(source.join(format!("late-{n}.txt")), "host").unwrap();
+        }
+        let locked = source.join("locked");
+        let old_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = Restore(&locked, old_mode);
+        let bytes = archive(|builder| {
+            for n in 0..12 {
+                file(builder, &format!("early-{n}.txt"), b"vm");
+            }
+            file(builder, "locked/kept.txt", b"vm");
+            for n in 0..14 {
+                file(builder, &format!("late-{n}.txt"), b"vm");
+            }
+        });
+        let error = swap_in_archive(&bytes, &source, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains("Permission denied"),
+            "{error}"
+        );
+        for n in 0..12 {
+            assert_eq!(fs::read_to_string(source.join(format!("early-{n}.txt"))).unwrap(), "host");
+        }
+        assert_eq!(fs::read_to_string(source.join("locked/kept.txt")).unwrap(), "host");
+        for n in 0..14 {
+            assert_eq!(fs::read_to_string(source.join(format!("late-{n}.txt"))).unwrap(), "host");
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync dir left");
+    }
+
+    #[test]
+    fn sync_back_replaces_a_file_that_has_another_name() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("swap-nlink");
+        let source = root.join("L1");
+        fs::create_dir_all(&source).unwrap();
+        let shared = source.join("same.txt");
+        fs::write(&shared, "same\n").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        let other = root.join("other-name");
+        fs::hard_link(&shared, &other).unwrap();
+        let other_id = fs::metadata(&other).unwrap().ino();
+        let bytes = archive(|builder| file(builder, "same.txt", b"same\n"));
+        swap_in_archive(&bytes, &source, &[]).unwrap();
+        assert_ne!(
+            fs::metadata(&shared).unwrap().ino(),
+            other_id,
+            "a file with another name was changed in place"
+        );
+        assert_eq!(fs::metadata(&other).unwrap().ino(), other_id);
+        assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "same\n");
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "same\n");
         let _ = fs::remove_dir_all(&root);
     }
 
