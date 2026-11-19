@@ -1,12 +1,12 @@
 ---
 name: gas-developer-e2e
-description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover.
+description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), a shared host without root, the scripted checks to run first, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
 # GAS developer journey, end to end, by hand
 
 This is how we tested GAS on 5 and 12 November 2026 (results in `TEST_FINDINGS_2026-11-05.md` and
-`PRIORITIES_2026-11-12.md` beside this folder). It is written so another team can repeat the same runs and get
+`PRIORITIES_2026-11-12.md`, in #61). It is written so another team can repeat the same runs and get
 numbers that compare.
 
 ## Principles
@@ -36,7 +36,8 @@ numbers that compare.
 - Accounts: `gas` (services), `dev1` and `dev2` (developers), `approver1` (approvers group). One more operator
   account (`ubuntu`) runs installs.
 - Toolchain: `stack/platforms/halo` and `tool_gating.env.sh` as the README says; Node 22; the Claude Code version
-  GAS pins (`platforms/halo/versions.env`).
+  GAS pins (`CLAUDE_CODE_VERSION` in `platforms/halo/versions.env`, the same release as `harness/releases.json`).
+  A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
 - Model route: a local LiteLLM on `127.0.0.1:4000` in front of the frontier model (we used Bedrock Sonnet 5.5),
   plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
@@ -59,9 +60,60 @@ When several people or agents share a host: give each lane a port range and a na
 `/tmp/<prefix>/`), and one owner for the installed services. Never bind the installed ports (13400-13499,
 18970-18971) from a dev-mode run.
 
+### A shared host where you have no root
+
+Only the dev-mode layout runs there. What that leaves out, and why:
+
+| Needs | Journeys |
+|---|---|
+| Runs as one user, dev-mode | J3-J9, J11, J12, J14, J15 |
+| Root, or several accounts | J1, J2 (installs), J13 (two developers) |
+| A test repository and a GitHub App | J10 |
+
+- Work in a private directory of your own, with `TMPDIR` inside it, and give every run its own state dir,
+  `AUDIT_DB`, door socket and approver sockets there.
+- `source stack/platforms/halo/env.sh` in each shell. From a checkout the gateway starts only with
+  `GAS_LAYOUT=user`. Point `AXIS_BIN` at the AXIS binary by its full path.
+- The default policy engines are `defenseclaw,amd` (`GAS_POLICY_ENGINES`). With no DefenseClaw answering on
+  `DEFENSECLAW_URL`, every call is refused `guard_unavailable`. Start a stand-in on a port of your own
+  (`shared/testing/fake_defenseclaw_marker.js --port P --marker M`, with `DEFENSECLAW_URL` and
+  `DEFENSECLAW_TOKEN_FILE` pointing at it), or set `GAS_POLICY_ENGINES=amd`, and record which.
+- With one account the developer is also the approver. `APPROVER_SELF_APPROVE` (`off`, `ExecuteLocal`,
+  `WriteCapable`) sets the most a developer may approve for their own plan; say in the report which you used,
+  since a desk with a separate approver behaves differently.
+- Keep model keys in files the scripts read on the host (`GW_ENV=<file>` for the scripts that take one); never
+  print them.
+
+## Scripted checks first
+
+`stack/scripts/halo_*` already drive real Claude Code through a dev-mode gateway and check the ledger: most
+with a real model (`GW_ENV=<file>` names the route), the harness ones with a scripted model
+(`shared/testing/fake_anthropic.js`, no key). Run the one for the area a change touches before the interactive
+journey: a failure there is cheaper to read. Each script's header says what it needs.
+
+| Area | Script |
+|---|---|
+| Per-turn classification and leases | `halo_claude_perturn_e2e.sh`, `halo_claude_unified_e2e.sh` |
+| Session microVM, harness in the VM | `halo_claude_session_microvm_e2e.sh`, `halo_claude_harness_vm_e2e.sh` |
+| Terminal and door (J12) | `halo_claude_terminal_e2e.sh` |
+| Revocation | `halo_claude_revoke_e2e.sh`, `halo_claude_sibling_revoke_e2e.sh`, `halo_claude_sibling_revoke_liveb.sh` |
+| Ingress and taint (J11) | `halo_claude_ingress_e2e.sh` |
+| Model auth | `halo_claude_model_auth_e2e.sh` |
+| What a launch opens: prompt, skills, tools, memory | `halo_claude_harness_adapter_e2e.sh`, `halo_claude_harness_openings_e2e.sh`, `halo_claude_harness_vm_skills_e2e.sh` |
+| Subagents | `halo_claude_delegate_e2e.sh` |
+| Other harnesses (J17) | `halo_codex_unified_e2e.sh` |
+| Installed gateway, each switch | `platforms/halo/smoke.sh` |
+| The sandbox itself, and the live red team | `isolation_sandbox/scripts/e2e-firecracker.sh`, `redteam/run_halo.sh` |
+
 ## Driving Claude Code through tmux
 
-`scripts/tmux-drive.sh` holds the helpers. The pattern:
+`scripts/tmux-drive.sh` holds the helpers. Write the launcher for a dev-mode gateway first:
+`scripts/claude-tty.sh STACK RUN_DIR WORK_DIR PORT TOKEN_FILE [MODEL]`, where `STACK` is the `stack/` of the
+build under test. It takes the tool lists, isolation flags and environment from that build's
+`scripts/tool_gating.env.sh`, so the run offers what that build's own launch offers (including
+`ENABLE_TOOL_SEARCH=false`, without which releases after 2.1.121 hold the gateway's tools back). It starts
+Claude Code in the `default` permission mode, as the product's terminal launch does; 2.1.317 otherwise starts in
+auto mode, whose status line has no "for shortcuts". `CC_PERMISSION_MODE` picks another (record it). The pattern:
 
 ```bash
 source scripts/tmux-drive.sh
@@ -81,9 +133,10 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
   (the dialogs themselves are a finding for developer desks).
 - **Approvals in a second pane:** run `node scripts/session_door.mjs watch --door SOCK` in its own tmux session
   with timestamps (`scripts/door-watch.sh`) so the hold, the waiting call and the approver are on record.
-- **Interactive terminal in the VM:** for `HARNESS_IN_VM=1` journeys, attach with
+- **Interactive terminal in the VM:** for `HARNESS_IN_VM=1` journeys, the product default, attach with
   `session_door.mjs start --new-work --project DIR --interactive` inside a tmux session; detach and reattach
-  with tmux to test redraws (`td_resize` to change size).
+  with tmux to test redraws (`td_resize` to change size). On an installed desk this is what `gas claude`
+  runs (`platforms/halo/gas.sh`: `start --interactive --quiet`).
 
 ## Approver
 
@@ -170,10 +223,16 @@ what we expected. Include a per-run table when an engineer asked for specific fi
 ## Pitfalls we hit
 
 - **Never kill by pattern** (`pkill -f`, `killall`, `kill $(pgrep ...)`). On a shared host one such command
-  killed every lane's sessions and a tmux server. Record PIDs you start and kill only those, after
-  `ps -o pid,user,cmd -p PID`.
+  killed every lane's sessions and a tmux server. A pattern sent over ssh also matches the remote shell that
+  runs it, so it kills itself. Record PIDs you start and kill only those, after `ps -o pid,user,cmd -p PID`.
 - **The sandbox helper takes 20-50 s to listen** (it builds its snapshot template). Wait for the socket, up to
   120 s, before starting a gateway.
+- **A gateway on a port already taken exits** (`EADDRINUSE`), and a script that goes on talks to whatever holds
+  the port: on a desk with installed services, the installed gateway, which refuses the run's token (401).
+  Wait for the gateway's listen line (`[gateway] unified daemon on <host>:<port>`) before the first turn, and
+  keep dev-mode ports outside 13400-13499.
+- **No DefenseClaw, every call refused:** with the default engines a missing DefenseClaw is
+  `guard_unavailable` on every call, which looks like a GAS bug. See the shared-host section.
 - **The local selector under load fails closed** (90 s, then ReadOnly). Don't share one small local model
   between many parallel runs; exclude such runs and say why.
 - **Claude Code shows its own working directory in the prompt.** On the dev-mode host path the model sometimes

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# claude-tty.sh RUN_DIR WORK_DIR GATEWAY_PORT MCP_TOKEN_FILE [MODEL]
+# claude-tty.sh GAS_STACK_DIR RUN_DIR WORK_DIR GATEWAY_PORT MCP_TOKEN_FILE [MODEL]
 # Writes a launcher RUN_DIR/claude-tty.run for an interactive Claude Code against a dev-mode GAS gateway:
-# a pre-seeded config dir (no first-run dialogs; say so in the run notes), GAS's MCP endpoint only, and
-# Claude Code's built-in tools disallowed so every action goes through GAS. Start it with:
+# a pre-seeded config dir (no first-run dialogs; say so in the run notes), GAS's MCP endpoint only, and the
+# tool lists, isolation flags and environment of GAS_STACK_DIR/scripts/tool_gating.env.sh, the build under
+# test, so the run offers what that build's own launch offers. Start it with:
 #   td_start cc-RUN 170 50 "bash RUN_DIR/claude-tty.run"
 # Set CC_HINT to append a system-prompt line (record it). The token is read from a file on the host.
+# CC_PERMISSION_MODE is Claude Code's permission mode, default as the product's own terminal launch has it
+# (axis_guest_claude_tty_argv); without one, 2.1.317 starts in auto mode. Never bypassPermissions.
 set -eu
-R=${1:?run dir}; W=${2:?work dir}; P=${3:?gateway port}; TOKF=${4:?mcp token file}; MODEL=${5:-claude-sonnet-5-5}
+case "${CC_PERMISSION_MODE:-default}" in bypassPermissions) echo "CC_PERMISSION_MODE=bypassPermissions is refused" >&2; exit 2 ;; esac
+STACK=${1:?gas stack dir}; R=${2:?run dir}; W=${3:?work dir}; P=${4:?gateway port}; TOKF=${5:?mcp token file}
+MODEL=${6:-claude-sonnet-5-5}
+STACK=$(cd "$STACK" && pwd)
+[ -f "$STACK/scripts/tool_gating.env.sh" ] || { echo "no $STACK/scripts/tool_gating.env.sh" >&2; exit 2; }
 mkdir -p "$R/cc-config"
 python3 - "$R" "$W" "$P" "$TOKF" <<'PY'
 import json, sys, os
@@ -21,12 +28,15 @@ path = os.path.join(r, "mcp.json")
 json.dump(mcp, open(path, "w")); os.chmod(path, 0o600)
 PY
 cat > "$R/claude-tty.run" <<X
+source "$STACK/scripts/tool_gating.env.sh"
 cd "$W"
-DIS="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch"
+axis_isolation_flags || exit 2
+case " \${AXIS_ISOLATION[*]} " in *" --strict-mcp-config "*) STRICT=() ;; *) STRICT=(--strict-mcp-config) ;; esac
 export CLAUDE_CONFIG_DIR="$R/cc-config" ANTHROPIC_BASE_URL="http://127.0.0.1:$P" DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export ANTHROPIC_AUTH_TOKEN="\$(cat "$TOKF")"
-exec claude --bare \${CC_HINT:+--append-system-prompt "\$CC_HINT"} --model "$MODEL" \\
-  --allowedTools "mcp__axis__run,mcp__axis__read,mcp__axis__edit,mcp__axis__write,mcp__axis__glob,mcp__axis__grep" \\
-  --disallowedTools "\$DIS" --mcp-config "$R/mcp.json" --strict-mcp-config
+exec claude "\${AXIS_ISOLATION[@]}" \${CC_HINT:+--append-system-prompt "\$CC_HINT"} --model "$MODEL" \\
+  --permission-mode "${CC_PERMISSION_MODE:-default}" \\
+  --allowedTools "\$AXIS_ALLOWED_TOOLS" --disallowedTools "\$AXIS_DISALLOWED_TOOLS" \\
+  --mcp-config "$R/mcp.json" \${STRICT[@]+"\${STRICT[@]}"}
 X
 echo "$R/claude-tty.run"

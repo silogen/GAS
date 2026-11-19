@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # tmux-drive.sh: drive an interactive program (Claude Code) through tmux. Source it, then call the td_* functions.
 #   td_start SESSION COLS ROWS CMD      start CMD in a detached session of that size
 #   td_send SESSION TEXT                type TEXT literally, then Enter
