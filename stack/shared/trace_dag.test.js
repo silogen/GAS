@@ -253,7 +253,7 @@ test("authority: an approval under its turn, the revoke that ended a turn and th
       approval: { approval_id: "ap1", turn: 0, envelope: "WriteCapable" } },
     { event: "axis.taint", time: 101.7, identity: { session: S }, taint: { reasons: ["consult_veto"], source_class: "workspace", digest: "sha256:toolu_a", turn: 0 } },
     { event: "axis.taint", time: 99.5, identity: { session: S }, taint: { reasons: ["project_memory"], source_class: "project_memory", digest: "sha256:mem", turn: 0 } },
-    // The writer's row: no session, only the lease.
+    // The broker's row: no session, only the lease.
     { event: "axis.authority.changed", time: 102.5, lease_id: "L1", reason: "row_narrowed", revoked: true },
     { event: "axis.authority.changed", time: 102.6, lease_id: "L-unknown", reason: "row_removed", revoked: true },
     { event: "axis.turn_end", time: 103, identity: { session: S }, trace_id: "t1", parent_span_id: ROOT,
@@ -274,7 +274,7 @@ test("authority: an approval under its turn, the revoke that ended a turn and th
   assert.equal(dag.edges.find((e) => e.kind === "approval").span, "agree");
   assert.ok(has(dag, `T:${S}:t1`, ended.id, "revoked"));
   assert.ok(has(dag, ended.id, `C:${S}:toolu_z`, "stopped"));
-  assert.equal(changed.session, S, "the writer's row is placed by the lease it names");
+  assert.equal(changed.session, S, "the broker's row is placed by the lease it names");
   assert.ok(has(dag, `T:${S}:t1`, changed.id, "revoked"));
   assert.ok(has(dag, changed.id, `C:${S}:toolu_z`, "stopped"));
   assert.deepEqual([unknown.session, unknown.loose], [null, true]);
@@ -285,7 +285,7 @@ test("authority: an approval under its turn, the revoke that ended a turn and th
   assert.match(text, /revoked turn 0 ended \(next_turn\): 1 lease\(s\) revoked  \[authority\]/);
   assert.match(text, /^ {4}approval pending  \[authority\]$/m);
   assert.match(text, /nodes \(6 of authority\)/);
-  assert.match(formatDagMermaid(dag).join("\n"), /subgraph s\d+\["the ledger's writer, no session"\]/);
+  assert.match(formatDagMermaid(dag).join("\n"), /subgraph s\d+\["the broker's rows, no session"\]/);
 
   const work = selectLayers(dag, ["work"]);
   const bare = await dagOf(events.filter((e) => layerOf(e.event) === "work"));
