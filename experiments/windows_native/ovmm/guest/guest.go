@@ -51,6 +51,15 @@ type Image struct {
 	VCPUs     int
 	// DenseDisk copies the workspace template byte for byte (for comparison).
 	DenseDisk bool
+	// Harness is the read-only harness drive every VM shares, the guest's
+	// /dev/vdd mounted at /harness; "" attaches none.
+	Harness string
+	// HarnessDial, when set, connects each guest connection on harnessPort
+	// to the gateway; nil leaves the port closed.
+	HarnessDial func() (net.Conn, error)
+	// WorkspaceDisk, when set, is attached as the workspace in place of a
+	// copy of Workspace, and outlives the VM.
+	WorkspaceDisk string
 }
 
 // ImageIn returns the image laid out as the experiment ships it in dir.
@@ -128,6 +137,8 @@ type Guest struct {
 	Enforcement Enforcement
 	DiskMs      float64
 	BootMs      float64
+	// Terminal is the harness's terminal port; nil without a harness drive.
+	Terminal *Terminal
 
 	mu      sync.Mutex
 	conn    net.Conn
@@ -162,12 +173,16 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	}()
 
 	tDisk := time.Now()
-	copyDisk := copySparse
-	if img.DenseDisk {
-		copyDisk = copyDense
-	}
-	if err := copyDisk(img.Workspace, filepath.Join(vmDir, "workspace.ext4")); err != nil {
-		return nil, fmt.Errorf("workspace disk: %w", err)
+	workspace := img.WorkspaceDisk
+	if workspace == "" {
+		workspace = filepath.Join(vmDir, "workspace.ext4")
+		copyDisk := copySparse
+		if img.DenseDisk {
+			copyDisk = copyDense
+		}
+		if err := copyDisk(img.Workspace, workspace); err != nil {
+			return nil, fmt.Errorf("workspace disk: %w", err)
+		}
 	}
 	tok := make([]byte, 32)
 	if _, err := rand.Read(tok); err != nil {
@@ -182,20 +197,42 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	diskMs := ms(time.Since(tDisk))
 
 	base := filepath.Join(vmDir, "vsock")
-	ln, err := net.Listen("unix", fmt.Sprintf("%s_%08x-facb-11e6-bd58-64006a7986d3", base, runnerPort))
+	ln, err := net.Listen("unix", vsockPath(base, runnerPort))
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
 	cleanups = append(cleanups, func() { ln.Close() })
+	if img.HarnessDial != nil {
+		hl, err := net.Listen("unix", vsockPath(base, harnessPort))
+		if err != nil {
+			return nil, fmt.Errorf("listen harness: %w", err)
+		}
+		cleanups = append(cleanups, func() { hl.Close() })
+		go forwardHarness(hl, img.HarnessDial)
+	}
+	var term *Terminal
+	if img.Harness != "" {
+		tl, err := net.Listen("unix", vsockPath(base, terminalPort))
+		if err != nil {
+			return nil, fmt.Errorf("listen terminal: %w", err)
+		}
+		term = ListenTerminal(token, tl)
+		cleanups = append(cleanups, term.Close)
+	}
 	args := []string{"-k", img.Kernel,
 		"-c", "console=ttyS0 reboot=k panic=-1 quiet ro root=/dev/vda init=/sbin/sandbox-init i8042.noaux i8042.nomux i8042.dumbkbd",
 		"-m", img.Mem, "-p", fmt.Sprint(img.VCPUs), "--no-vmbus", "--com1", "file=" + filepath.Join(vmDir, "com1.log"),
 		"--pcie-root-complex", "rc0",
 		"--pcie-root-port", "rc0:rp0", "--pcie-root-port", "rc0:rp1", "--pcie-root-port", "rc0:rp2", "--pcie-root-port", "rc0:rp3",
 		"--virtio-blk", "file:" + img.Rootfs + ",ro,pcie_port=rp0",
-		"--virtio-blk", "file:" + filepath.Join(vmDir, "workspace.ext4") + ",pcie_port=rp1",
+		"--virtio-blk", "file:" + workspace + ",pcie_port=rp1",
 		"--virtio-blk", "file:" + filepath.Join(vmDir, "token.img") + ",ro,pcie_port=rp2",
 		"--virtio-vsock-bus", "pcie:rp3", "--virtio-vsock-path", base}
+	// sandbox-init names the drives in this order: the harness drive must be
+	// the fourth virtio-blk device, vdd.
+	if img.Harness != "" {
+		args = append(args, "--pcie-root-port", "rc0:rp4", "--virtio-blk", "file:"+img.Harness+",ro,pcie_port=rp4")
+	}
 	tBoot := time.Now()
 	vm := exec.Command(img.OpenVMM, args...)
 	logf, err := os.Create(filepath.Join(vmDir, "ovmm.out"))
@@ -250,7 +287,7 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	if !hello.Enforcement.Enforcing() {
 		return nil, fmt.Errorf("runner not enforcing: %+v", hello.Enforcement)
 	}
-	return &Guest{Enforcement: hello.Enforcement, DiskMs: diskMs, BootMs: ms(time.Since(tBoot)),
+	return &Guest{Enforcement: hello.Enforcement, DiskMs: diskMs, BootMs: ms(time.Since(tBoot)), Terminal: term,
 		conn: conn, r: r, cleanup: cleanup}, nil
 }
 
@@ -391,13 +428,25 @@ func (g *Guest) Close() {
 // A transport failure or timeout leaves the channel out of step, so it is
 // marked broken and later requests fail fast.
 func (g *Guest) roundTrip(req map[string]any, body []byte, deadline time.Duration, read func(*bufio.Reader) error) error {
+	return g.exchange(req, body, deadline, nil, read)
+}
+
+// exchange is roundTrip that first tells before the request's id; an error
+// from before sends nothing.
+func (g *Guest) exchange(req map[string]any, body []byte, deadline time.Duration, before func(string) error, read func(*bufio.Reader) error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.broken {
 		return errors.New("runner channel is broken")
 	}
 	g.seq++
-	req["version"], req["request_id"] = runnerProtocol, fmt.Sprintf("r%d", g.seq)
+	id := fmt.Sprintf("r%d", g.seq)
+	if before != nil {
+		if err := before(id); err != nil {
+			return err
+		}
+	}
+	req["version"], req["request_id"] = runnerProtocol, id
 	g.conn.SetDeadline(time.Now().Add(deadline))
 	defer g.conn.SetDeadline(time.Time{})
 	err := writeJSON(g.conn, req)
@@ -449,3 +498,9 @@ func removeDir(dir string) {
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// vsockPath is where OpenVMM's hybrid vsock connects a guest dialing port:
+// base, then the port as the first field of an AF_VSOCK service GUID.
+func vsockPath(base string, port uint32) string {
+	return fmt.Sprintf("%s_%08x-facb-11e6-bd58-64006a7986d3", base, port)
+}

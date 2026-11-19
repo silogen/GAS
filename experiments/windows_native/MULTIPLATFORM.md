@@ -20,7 +20,8 @@ is the design: everything security-relevant inside the VM is shared.
   (`exec`, `import`, `export`, `shutdown`, and `start_harness` for the
   harness in the VM), the token drive and the enforcement hello. A host-side
   implementation in another language (the Go driver here) interoperated with
-  the unmodified runner without changes; it does not send `start_harness`.
+  the unmodified runner without changes, `start_harness` and the harness's
+  terminal included.
 - **Gateway**: tool plane, inference plane, ledger schema, policies. Almost
   all of it is plain JavaScript.
 - **Host-side security logic in `sandbox-helper`**: import packing, the export

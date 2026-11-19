@@ -252,7 +252,9 @@ export function harnessStartReasons(env = process.env) {
   const flag = (v) => String(v || "").trim();
   if (/^(0|false|off|no)$/i.test(flag(env.HARNESS_IN_VM))) return [];
   const reasons = [];
-  if (flag(env.GATEWAY_CHANNEL) && !envFlagOn(env.GATEWAY_CHANNEL)) reasons.push("HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1");
+  if (flag(env.GATEWAY_CHANNEL) && !envFlagOn(env.GATEWAY_CHANNEL) && !flag(env.GATEWAY_PIPE)) {
+    reasons.push("HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1 (GATEWAY_PIPE on Windows)");
+  }
   if (!flag(env.SANDBOX_SOCKET)) reasons.push("HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper");
   for (const check of [channelGidFromEnv, harnessLaunchFromEnv]) {
     try {

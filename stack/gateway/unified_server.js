@@ -3304,10 +3304,25 @@ export function harnessInVmEnabled(env = process.env) {
   return true;
 }
 
+/** GATEWAY_PIPE, Windows' stand-in for the channel's HTTP socket: the
+ *  gateway serves on this named pipe instead of TCP, and the session VM's
+ *  harness reaches it through the helper (ovmm-helper -harness-pipe). There
+ *  is no mint: SCM_RIGHTS and the preload are Linux's. Null when unset. */
+export function gatewayPipe(env = process.env, platform = process.platform) {
+  const pipe = String(env.GATEWAY_PIPE || "").trim();
+  if (!pipe) return null;
+  if (platform !== "win32") throw new Error("GATEWAY_PIPE is Windows' (a named pipe); on Linux use GATEWAY_CHANNEL=1");
+  if (!/^\\\\\.\\pipe\\[A-Za-z0-9._-]{1,200}$/.test(pipe)) {
+    throw new Error(`GATEWAY_PIPE ${JSON.stringify(pipe)} is not \\\\.\\pipe\\<name> of [A-Za-z0-9._-]`);
+  }
+  if (envFlagOn(env.GATEWAY_CHANNEL)) throw new Error("GATEWAY_PIPE and GATEWAY_CHANNEL=1 are two ways to serve the harness; set one");
+  return pipe;
+}
+
 export function applyProductHarnessDefaults(env = process.env) {
   if (!harnessInVmEnabled(env)) return env;
   if (!String(env.HARNESS_IN_VM || "").trim()) env.HARNESS_IN_VM = "1";
-  if (!String(env.GATEWAY_CHANNEL || "").trim()) env.GATEWAY_CHANNEL = "1";
+  if (!String(env.GATEWAY_CHANNEL || "").trim() && !String(env.GATEWAY_PIPE || "").trim()) env.GATEWAY_CHANNEL = "1";
   if (!String(env.SANDBOX_PROFILE || "").trim()) env.SANDBOX_PROFILE = "high_assurance";
   env.SANDBOX_PREWARM = "1";
   return env;
@@ -3383,6 +3398,13 @@ if (invokedAsMain()) {
     assertPlatformReady(process.env);
   } catch (e) {
     console.error("[gateway]", e.message);
+    process.exit(2);
+  }
+  let pipe;
+  try {
+    pipe = gatewayPipe(process.env);
+  } catch (e) {
+    console.error(`[gateway] FAIL: ${e.message}`);
     process.exit(2);
   }
   applyProductHarnessDefaults(process.env);
@@ -3523,6 +3545,24 @@ if (invokedAsMain()) {
         if (harnessInVmEnabled(process.env)) {
           gw.ensureSession().then(async () => {
             await gw.bindLeaseChannels(dir);
+            console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
+          }).catch((e) => {
+            console.error("[gateway] FAIL: guest harness session:", e.message || e);
+            process.exit(2);
+          });
+        }
+      });
+    } else if (pipe) {
+      gw.httpServer.listen(pipe, () => {
+        console.error(`[gateway] unified daemon on ${pipe} (no TCP) admission=${gw.cfg.admission} layout=${layout.layout}`);
+        if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
+        else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.cfg.modelAuth === "token") {
+          console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
+        }
+        logWitness();
+        if (harnessInVmEnabled(process.env)) {
+          gw.ensureSession().then(() => {
             console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
           }).catch((e) => {
             console.error("[gateway] FAIL: guest harness session:", e.message || e);

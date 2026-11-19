@@ -91,6 +91,25 @@ func TestRefusalMatchesExportRs(t *testing.T) {
 	}
 }
 
+// Every character that export.rs fold (Rust's to_uppercase then
+// to_lowercase) turns into ASCII, and what it turns it into: a name made of
+// them must be refused here when export.rs refuses it.
+func TestFoldIsExportRsFold(t *testing.T) {
+	for in, want := range map[string]string{
+		"\u00df": "ss", "\u0131": "i", "\u017f": "s", "\u212a": "k",
+		"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st",
+		".VSCODE": ".vscode", "\u0130": "i\u0307",
+	} {
+		if got := fold(in); got != want {
+			t.Errorf("fold(%q) = %q, want %q", in, got, want)
+		}
+	}
+	parts, _ := SplitRelative(".\u0131dea/workspace.xml")
+	if !Refused(parts) {
+		t.Error("a dotless i in .idea is not refused")
+	}
+}
+
 func TestExtractCreatesOnlyFilesAndDirsInside(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "out")
 	res, err := Extract(archive(t,
