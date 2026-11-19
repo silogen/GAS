@@ -14,6 +14,16 @@
 //   KillShell                    -> TaskStop
 //   AgentOutputTool, BashOutputTool -> TaskOutput
 //   Brief                        -> SendUserMessage
+//
+// Only that release has this table. Another harness, or another release of
+// Claude Code, may have a tool by one of these names, so the proxy renames
+// only for the harness and release the operator runs: GAS_HARNESS (claude-code
+// unless set) at GAS_HARNESS_RELEASE (unless set, the release
+// harness/releases.json pins for it). What the harness says about itself
+// picks nothing.
+
+import { loadReleases, releasesPath } from "./harness_release.js";
+import { DEFAULT_HARNESS } from "./work_conversation.js";
 
 export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
   Task: "Agent",
@@ -23,50 +33,71 @@ export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
   Brief: "SendUserMessage",
 });
 
+/** Each harness and release that runs a legacy tool name, as harness@release. */
+export const LEGACY_TOOL_NAMES = Object.freeze({ "claude-code@2.1.121": CLAUDE_CODE_LEGACY_TOOL_NAMES });
+
+/** The release harness/releases.json (GAS_HARNESS_QUALIFICATION_FILE) pins for
+ *  `harness`, or "" when it cannot be read or pins none. */
+export function pinnedRelease(env = {}, harness = DEFAULT_HARNESS) {
+  const releases = loadReleases(releasesPath(env));
+  return (releases.ok && releases.harnesses.get(harness)?.pinned) || "";
+}
+
+/** The legacy names to rename for the harness and release `env` names, or null
+ *  when that release runs no legacy name. */
+export function legacyToolNamesFor(env = {}) {
+  const harness = String(env.GAS_HARNESS ?? "").trim() || DEFAULT_HARNESS;
+  const release = String(env.GAS_HARNESS_RELEASE ?? "").trim() || pinnedRelease(env, harness);
+  return Object.hasOwn(LEGACY_TOOL_NAMES, `${harness}@${release}`) ? LEGACY_TOOL_NAMES[`${harness}@${release}`] : null;
+}
+
 /** Rename legacy tool_use names in a Messages response or one SSE event.
  *  Mutates `node` and appends each legacy name to `renamed`. `input` is not
  *  walked: an argument that mentions a tool name is the model's, not a call. */
-export function renameLegacyToolUses(node, renamed = []) {
+export function renameLegacyToolUses(node, renamed = [], names = CLAUDE_CODE_LEGACY_TOOL_NAMES) {
   if (!node || typeof node !== "object") return renamed;
   if (Array.isArray(node)) {
-    for (const item of node) renameLegacyToolUses(item, renamed);
+    for (const item of node) renameLegacyToolUses(item, renamed, names);
     return renamed;
   }
   const blocks = [];
   if (node.type === "tool_use") blocks.push(node);
   if (node.content_block?.type === "tool_use") blocks.push(node.content_block);
   for (const block of blocks) {
-    const current = CLAUDE_CODE_LEGACY_TOOL_NAMES[block.name];
+    const current = Object.hasOwn(names, block.name) ? names[block.name] : null;
     if (!current) continue;
     renamed.push(block.name);
     block.name = current;
   }
   for (const [key, value] of Object.entries(node)) {
     if (key === "input" || key === "content_block") continue;
-    if (value && typeof value === "object") renameLegacyToolUses(value, renamed);
+    if (value && typeof value === "object") renameLegacyToolUses(value, renamed, names);
   }
   return renamed;
 }
 
-function rewriteDataLine(line) {
+function rewriteDataLine(line, names) {
   if (!line.startsWith("data:")) return line;
   const payload = line.slice(5).trim();
   if (!payload || payload === "[DONE]") return line;
   try {
     const event = JSON.parse(payload);
-    if (!renameLegacyToolUses(event).length) return line;
+    if (!renameLegacyToolUses(event, [], names).length) return line;
     return `data: ${JSON.stringify(event)}`;
   } catch {
     return line;
   }
 }
 
-function rewriteSse(block) {
-  return block.split("\n").map(rewriteDataLine).join("\n");
+function rewriteSse(block, names) {
+  return block
+    .split("\n")
+    .map((line) => rewriteDataLine(line, names))
+    .join("\n");
 }
 
 /** A whole JSON body. No legacy name, or not JSON: the bytes as they came. */
-export function renameLegacyJson(raw) {
+export function renameLegacyJson(raw, names = CLAUDE_CODE_LEGACY_TOOL_NAMES) {
   const text = String(raw ?? "");
   let body;
   try {
@@ -74,14 +105,16 @@ export function renameLegacyJson(raw) {
   } catch {
     return text;
   }
-  if (!renameLegacyToolUses(body).length) return text;
+  if (!renameLegacyToolUses(body, [], names).length) return text;
   return JSON.stringify(body);
 }
 
 /** Stream rewriter ({ push, end }). `sse` rewrites each event as it completes;
  *  a JSON body is renamed once, at the end. A body with no legacy name is
- *  handed on unchanged. */
-export function legacyToolRewriter({ sse = false } = {}) {
+ *  handed on unchanged. No `names` (a release with no legacy name): null, so
+ *  the body is not buffered or parsed at all. */
+export function legacyToolRewriter({ sse = false, names = CLAUDE_CODE_LEGACY_TOOL_NAMES } = {}) {
+  if (!names) return null;
   let pending = "";
   if (!sse) {
     return {
@@ -92,7 +125,7 @@ export function legacyToolRewriter({ sse = false } = {}) {
       end() {
         const raw = pending;
         pending = "";
-        return renameLegacyJson(raw);
+        return renameLegacyJson(raw, names);
       },
     };
   }
@@ -105,13 +138,13 @@ export function legacyToolRewriter({ sse = false } = {}) {
       pending = pending.slice(cut + 2);
       return whole
         .split("\n\n")
-        .map((block) => (block ? rewriteSse(block) : block))
+        .map((block) => (block ? rewriteSse(block, names) : block))
         .join("\n\n");
     },
     end() {
       const rest = pending;
       pending = "";
-      return rest ? rewriteSse(rest) : "";
+      return rest ? rewriteSse(rest, names) : "";
     },
   };
 }

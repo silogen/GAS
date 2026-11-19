@@ -4,8 +4,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { legacyToolRewriter, renameLegacyJson, renameLegacyToolUses } from "./legacy_tools.js";
+import { CLAUDE_CODE_LEGACY_TOOL_NAMES, legacyToolNamesFor, legacyToolRewriter, pinnedRelease, renameLegacyJson, renameLegacyToolUses } from "./legacy_tools.js";
 
 const message = () => ({
   type: "message",
@@ -71,4 +74,39 @@ test("a JSON rewriter holds the body until it ends, and leaves a body with no le
   const rewriter = legacyToolRewriter({ sse: false });
   assert.equal(rewriter.push(raw.slice(0, 8)), "");
   assert.equal(rewriter.push(raw.slice(8)) + rewriter.end(), raw);
+});
+
+test("only Claude Code 2.1.121 renames: the pin unless GAS_HARNESS_RELEASE names another, and no other harness", () => {
+  assert.equal(legacyToolNamesFor({}), null, "claude-code at the release harness/releases.json pins, which has no legacy name");
+  assert.equal(legacyToolNamesFor({ GAS_HARNESS: " claude-code ", GAS_HARNESS_RELEASE: " 2.1.121 " }), CLAUDE_CODE_LEGACY_TOOL_NAMES);
+  assert.equal(legacyToolNamesFor({ GAS_HARNESS_RELEASE: "2.1.317" }), null, "a newer Claude Code");
+  assert.equal(legacyToolNamesFor({ GAS_HARNESS: "codex" }), null);
+  assert.equal(legacyToolNamesFor({ GAS_HARNESS: "codex", GAS_HARNESS_RELEASE: "2.1.121" }), null, "the release is the harness's own");
+  assert.equal(legacyToolNamesFor({ GAS_HARNESS: "constructor" }), null);
+});
+
+test("the pin is harness/releases.json's: a file that pins 2.1.121 renames, an unreadable one does not", () => {
+  const dir = mkdtempSync(join(tmpdir(), "legacy-tools-"));
+  try {
+    const file = join(dir, "releases.json");
+    writeFileSync(file, JSON.stringify({ version: 1, harnesses: { "claude-code": { pinned: "2.1.121", qualified: [] } } }));
+    assert.equal(pinnedRelease({ GAS_HARNESS_QUALIFICATION_FILE: file }), "2.1.121");
+    assert.equal(legacyToolNamesFor({ GAS_HARNESS_QUALIFICATION_FILE: file }), CLAUDE_CODE_LEGACY_TOOL_NAMES);
+    assert.equal(legacyToolNamesFor({ GAS_HARNESS_QUALIFICATION_FILE: file, GAS_HARNESS_RELEASE: "2.1.317" }), null);
+    assert.equal(legacyToolNamesFor({ GAS_HARNESS_QUALIFICATION_FILE: join(dir, "missing.json") }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("with no names, no rewriter: a Task or Brief another release serves is never renamed", () => {
+  assert.equal(legacyToolRewriter({ sse: true, names: null }), null);
+  assert.equal(legacyToolRewriter({ sse: false, names: null }), null);
+  const body = { content: [{ type: "tool_use", name: "Task", input: {} }, { type: "tool_use", name: "Brief", input: {} }] };
+  assert.deepEqual(renameLegacyToolUses(body, [], {}), []);
+  assert.deepEqual(
+    body.content.map((b) => b.name),
+    ["Task", "Brief"],
+  );
+  assert.deepEqual(renameLegacyToolUses({ type: "tool_use", name: "toString", input: {} }), [], "a name on Object's prototype is no legacy name");
 });

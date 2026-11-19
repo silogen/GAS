@@ -54,7 +54,7 @@ import { conversationDigest, extractResponseJson, offersTools, parseAnthropicSSE
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
-import { chainRewriters, legacyToolRewriter, renameLegacyToolUses } from "../../shared/legacy_tools.js";
+import { chainRewriters, legacyToolNamesFor, legacyToolRewriter, renameLegacyToolUses } from "../../shared/legacy_tools.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
@@ -229,6 +229,8 @@ export function createInferenceProxy({
   }
   if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
   const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
+  // The legacy tool names GAS_HARNESS at GAS_HARNESS_RELEASE runs (shared/legacy_tools.js), or null.
+  const legacyNames = legacyToolNamesFor(env);
 
   function requestLineage() {
     if (typeof lineageOf !== "function") return null;
@@ -872,8 +874,8 @@ export function createInferenceProxy({
           if (src.completionText) parsed.completionText = src.completionText;
         }
       }
-      const forHarness = legacyToolRewriter({ sse: upstreamIsSSE });
-      const handed = forHarness.push(clientBody) + forHarness.end();
+      const forHarness = legacyToolRewriter({ sse: upstreamIsSSE, names: legacyNames });
+      const handed = forHarness ? forHarness.push(clientBody) + forHarness.end() : clientBody;
       if (handed !== clientBody) {
         clientBody = handed;
         try {
@@ -891,7 +893,7 @@ export function createInferenceProxy({
       let body = text;
       try {
         const restored = restoreNamespaces(JSON.parse(text), namespaceAliases);
-        renameLegacyToolUses(restored);
+        if (legacyNames) renameLegacyToolUses(restored, [], legacyNames);
         body = JSON.stringify(restored);
       } catch {
         /* not JSON: hand it on as it came */
@@ -915,16 +917,17 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      // A legacy tool name (KillShell, and the others in shared/legacy_tools.js)
-      // is renamed to the tool Claude Code 2.1.121 runs for it, before these
-      // bytes reach the harness. The launch's tool check then applies; it
-      // does not apply to the legacy name.
+      // Under Claude Code 2.1.121, a legacy tool name (KillShell, and the others
+      // in shared/legacy_tools.js) is renamed to the tool it runs for it, before
+      // these bytes reach the harness. The launch's tool check then applies; it
+      // does not apply to the legacy name. Any other harness or release gets the
+      // bytes as they came.
       raw = await streamAndCollect(
         upstream,
         res,
         chainRewriters(
           namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null,
-          legacyToolRewriter({ sse: upstreamIsSSE }),
+          legacyToolRewriter({ sse: upstreamIsSSE, names: legacyNames }),
         ),
       );
       try {
