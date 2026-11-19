@@ -57,18 +57,22 @@ Under the installed default, `--harness vm`, the gateway binds no TCP port and
 the session microVM starts Claude Code already pointed at it (`--harness`,
 below). A model call needs the gateway's token
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
-`GAS_PROFILE=production` and so for the installed services. Without it the
+`GAS_PROFILE=production`, and always behind a session door, so for the
+installed services under either `--profile`. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
 such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
 services every model call, with the token or without, gets 403
-`session_not_started` until the desk user starts the session at the door
-("Who the session is for", below). Send the token as `ANTHROPIC_AUTH_TOKEN`:
+`session_not_started` until a desk user starts the session at the door
+("Who the session is for", below). The token there is the session's own: the
+start writes it to `$XDG_RUNTIME_DIR/gas-session-token` (0600), and from then
+on no other token is one, so another desk user cannot call into the session.
+Send the token as `ANTHROPIC_AUTH_TOKEN`:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
-export ANTHROPIC_AUTH_TOKEN="$(cat /etc/gas/mcp-token)"  # the installed services (group gas-users)
-# a gateway you run yourself: the GATEWAY_MCP_TOKEN you gave it, the file in
-# GATEWAY_MCP_TOKEN_FILE, or the token it prints at start when neither is set
+export ANTHROPIC_BASE_URL=http://127.0.0.1:13400                    # GATEWAY_PORT, or the installer's --port
+export ANTHROPIC_AUTH_TOKEN="$(cat "$XDG_RUNTIME_DIR/gas-session-token")"  # the installed services, after the start
+# a gateway you run yourself without a session door: the GATEWAY_MCP_TOKEN you
+# gave it, the file in GATEWAY_MCP_TOKEN_FILE, or the token it prints at start
 ```
 
 The same token is the `/mcp` bearer token in the client's `mcp.json`.
@@ -238,7 +242,7 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
-  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --desk-user "$USER" [--desk-user <another>] --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
   --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--harness-argv "$HARNESS_ARGV"] \
@@ -365,7 +369,7 @@ The installer prints which. `--env LEMON_TRANSLATE_LOCAL=0` forwards the calls
 as the harness names them, for an upstream that serves those names.
 
 `--harness` says where the harness runs. Its default, `vm`, has the session
-microVM start the harness as uid 10000 once the desk user starts the session:
+microVM start the harness as uid 10000 once a desk user starts the session:
 the command `--harness-argv` names, a JSON array of strings. For Claude Code,
 from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
 
@@ -374,15 +378,17 @@ from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
 axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
 ```
 
-Without `--harness-argv` the installer writes a default: that claude, prompted
-to list its tools, which answers and exits, and with it the launch record
-(`GAS_HARNESS_LAUNCH`) that `axis.session_start` carries. Give `--harness-argv`
-for the harness the developer needs; the installer does not know what that
-launch opens, so it writes no record. A re-run keeps an argv you gave, and
-writes the default again in place of one it wrote. `--env GAS_HARNESS_TOOLS`
-changes the default's tools; the installer refuses `planning` without
-`--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the gateway serves the
-permission tool that launch asks only with planning on.
+Without `--harness-argv` the installer writes a default: that claude's own
+interface, on a terminal the desk user attaches to with `gas claude` (below),
+and with it the launch record (`GAS_HARNESS_LAUNCH`) that `axis.session_start`
+carries. Every harness but a `-p` run starts on a terminal: the installer writes
+`HARNESS_TTY=1` and `GAS_UNGOVERNED_TOOLS=refuse` with it. Give
+`--harness-argv` for the harness the developer needs; the installer does not
+know what that launch opens, so it writes no record. A re-run keeps an argv you
+gave, and writes the default again in place of one it wrote.
+`--env GAS_HARNESS_TOOLS` changes the default's tools; the installer refuses
+`planning` without `--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the
+gateway serves the permission tool that launch asks only with planning on.
 
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves
@@ -390,11 +396,12 @@ single-quoted). The gateway then binds no TCP port: it serves
 `gas-sandbox`), and the sandbox helper splices the guest's HTTP to it. The
 installer copies `axis-channel`, `libaxis_channel.so` and the harness tree
 into `/opt/gas` and gives the helper the tree as its read-only harness drive.
-`--harness host` runs Claude Code on the desk as `--desk-user` instead, its
-tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`.
+`--harness host` runs Claude Code on the desk as the desk user who started
+the session instead, its tool calls in the session microVM
+(`HARNESS_IN_VM=0`). A re-run keeps `host`.
 Whatever `--profile`, the installer asks the
 gateway's own start-up check about the harness settings first, and `--env`
-cannot set `HARNESS_IN_VM`, `HARNESS_ARGV` or the channel's settings.
+cannot set `HARNESS_IN_VM`, `HARNESS_ARGV`, `HARNESS_TTY` or the channel's settings.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
@@ -418,7 +425,7 @@ checks the same separation with a made-up token and a pretend GitHub.
 `/etc/gas/mcp-servers.json`, which the gateway and the credential proxy both
 read. When it has an HTTP server with `"auth": "person"`, `gas-cred` runs
 with or without an App and holds each person's tokens for it in
-`/var/lib/gas-cred`. The desk user signs in once per server, before the
+`/var/lib/gas-cred`. Each desk user signs in once per server, before the
 session that uses it:
 
 ```bash
@@ -427,7 +434,7 @@ session that uses it:
 ```
 
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
-`gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
+`gas-signin` (`gas-cred` and the desk users), and the proxy reads who signs in
 from the kernel, as the session door does.
 
 **A desk user's own MCP servers.** The desk user adds an HTTPS server of
@@ -544,10 +551,25 @@ with a tombstone that nothing reopens. Auditors in the `gas-audit` group read
 checkpoints, never the live ledger.
 
 **Who the session is for.** The installed gateway runs as `gas`, so its own
-account says nothing about the person. Its session starts only when the desk
+account says nothing about the person. Its session starts only when a desk
 user asks for it at the session door, `/run/gas-session/door.sock` (group
-`gas-session`: `gas` and `--desk-user`; log in again after the install to
-join it):
+`gas-session`: `gas` and every `--desk-user`; log in again after the install
+to join it):
+
+```bash
+gas claude
+```
+
+`gas claude` starts the session, or gets it again, and puts this terminal on
+Claude Code in the session microVM, through the door: the broker checks the
+attach against the work's lease and records it. Ctrl-] detaches and Claude
+Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
+German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
+never reaches Claude Code. `gas status` shows the services and
+the session, and an approver decides held turns with `gas approve`. The
+installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
+(`platforms/halo/gas.sh`), unless another `gas` is there. Without the
+terminal, the door alone starts the session:
 
 ```bash
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
@@ -557,20 +579,46 @@ The gateway reads that caller's uid from the kernel (`SO_PEERCRED`, through
 `/opt/gas/bin/gas-peercred`, which the installer builds from
 `shared/peercred.c`), and the session's events and leases record that
 account as verified (`identity.user_source=kernel`, `identity.uid`,
-`principal_uid`). Until then it runs nothing. One gateway is one session: a
-second account is refused and recorded, and so are root and `gas` itself.
-`AXIS_USER=--desk-user` in `gateway.env` names the one account that may start
-it.
+`principal_uid`). Until then it runs nothing. One gateway is one session: the
+first desk user to start it owns it, and another account is refused and
+recorded while that session is live, and so are root and `gas` itself.
+The start gives its owner the session's token (`--token-file`, else
+`$XDG_RUNTIME_DIR/gas-session-token` when that directory exists, else
+`~/.gas-session-token`, mode 0600), and from then on `/mcp` and model
+calls take that token alone: the installer's `/etc/gas/mcp-token` is root's,
+and opens nothing once the session has started.
+`/etc/gas/desk-users` names every account that may start it. The gateway reads
+that file on every start (`GATEWAY_DESK_USERS_FILE`), so another desk user
+does not take a re-install or a gateway restart:
+
+```bash
+sudo bash /opt/gas/stack/platforms/halo/install_service_accounts.sh --add-desk-user <user>
+```
+
+That account logs in again, so the session door's group applies. On an
+upgrade, `--desk-user` adds to the accounts already installed.
+`AXIS_USER` in `gateway.env` stays the first desk user.
+
+To take a desk user away, delete that account's line from
+`/etc/gas/desk-users` (root's; keep at least one name, since a list that
+names nobody refuses every start, `desk_users_missing`) and take it out of
+the groups `--add-desk-user` gave it: `sudo gpasswd -d <user> gas-session`,
+and the same for `gas-audit` and `gas-signin`. Its next start is
+refused (`user_mismatch`). A session it already started stays its own until
+that gateway stops: `sudo systemctl restart gas-gateway` ends it.
 
 Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
-(`unbound`) and the session runs nothing. Start new work from the door, or
-resume one of the roots it named:
+(`unbound`) and the session runs nothing. `gas work` lists it, the last
+active first, with when each piece started, was last active and expires
+(`gas status` and a start beside it show the five last active). Start new work from the door, or resume
+one of the roots it named:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
+gas work
+gas claude --new-work
+gas claude --resume <root>
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
@@ -614,7 +662,9 @@ beside its target and renamed over it, so open editors and file watchers keep
 working. A file you changed since the last pull is never overwritten or
 deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
-(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+(`kept yours`), and with `start --interactive` so does the bottom row of
+Claude Code's screen, once per file, beside the turn's hold as the door keeps
+it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
@@ -626,6 +676,10 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
+`gas claude` says so, and by whom for a stop. That gateway takes no other
+work: restart it (`sudo systemctl restart gas-gateway`) for a new session.
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

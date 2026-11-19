@@ -127,6 +127,7 @@ import {
   commitLineageStart,
   commitTurnChild,
   currentAuthority,
+  listResumableWork,
   retireLeaseCone,
   retireTurnCone,
   sweepAuthority,
@@ -140,6 +141,7 @@ import {
   LEASE_ENDED_ON,
   RELEASE_ON,
   channelGidFromEnv,
+  harnessLaunchFromEnv as guestHarnessLaunch,
   harnessStartReasons,
   nativeFileToolsStartReasons,
   routeExec,
@@ -374,7 +376,7 @@ export function createUnifiedGateway({
     );
   }
   if (cfg.modelAuth === "token" && String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") {
-    log("GATEWAY_MODEL_AUTH=off ignored: a subagent's session always needs its token on model calls");
+    log("GATEWAY_MODEL_AUTH=off ignored: under production, in a subagent's session and behind a session door, model calls always need the session's token");
   }
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });
@@ -534,6 +536,12 @@ export function createUnifiedGateway({
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  // With a door, the bearer for /mcp and model calls once the session is bound:
+  // minted then, and handed only to the account the kernel named at the door.
+  // The pinned token stops being one, so another desk user who can read it
+  // cannot call into this session.
+  let sessionToken = null;
+  const currentToken = () => (door && door.isBound() ? sessionToken : cfg.mcpToken);
   let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
 
   // Bind the session's work-root. The session door's ask is for this start
@@ -1289,12 +1297,20 @@ export function createUnifiedGateway({
 
   // Approver stop: revoke the session's work-root cone (every turn child and
   // catalog child under it) and destroy the sandbox without sync-back. Later
-  // admits on those leases refuse.
+  // admits on those leases refuse. The door says who stopped it: only a stop
+  // that ended the root, not one that came after it was revoked, completed or
+  // expired.
+  let stoppedBy = null;
+  const rootLive = (row) => row?.state === LEASE_STATE.ACTIVE && !(Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000);
   async function onApproverStop(msg) {
     if (msg.session !== identity.session) return;
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
+    const before = root ? sink?.leases?.()?.get?.(root) : null;
     const revoked = root ? retire(root) : [];
+    if (root && revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
+      stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
+    }
     killInFlight(revoked);
     identity.turnLeaseId = null;
     grant = null;
@@ -1798,6 +1814,10 @@ export function createUnifiedGateway({
         return lineageStart;
       },
       onBound: (who) => {
+        sessionToken = randomBytes(32).toString("base64url");
+        if (sandboxing.executor?.harnessLaunch) {
+          sandboxing.executor.harnessLaunch = guestHarnessLaunch(env, { token: sessionToken, modelAuth: cfg.modelAuth });
+        }
         infProxy.identity.adoptKernelUser(who);
         if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
       },
@@ -1833,6 +1853,33 @@ export function createUnifiedGateway({
       hold: holdView,
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
+      sessionToken: () => sessionToken,
+      // As a start would offer it to `who`: the kernel's uid and its account, in this session's tenant.
+      listWork: ({ uid, user }) =>
+        listResumableWork(sink, {
+          identity: {
+            session: identity.session,
+            user,
+            userSource: "kernel",
+            uid,
+            tenant: identity.tenant ?? null,
+            workspace: identity.workspace ?? null,
+            lineageBound: false,
+            lineage: {},
+          },
+        }),
+      workEnded: () => {
+        const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+        const row = root ? sink?.leases?.()?.get?.(root) : null;
+        if (!row) return null;
+        const expired = row.state === LEASE_STATE.ACTIVE && Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000;
+        if (row.state === LEASE_STATE.ACTIVE && !expired) return null;
+        return {
+          lease_id: root,
+          state: expired ? LEASE_STATE.EXPIRED : row.state,
+          ...(stoppedBy && [LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) ? { stopped: stoppedBy } : {}),
+        };
+      },
     });
   }
 
@@ -3005,8 +3052,10 @@ export function createUnifiedGateway({
   function tokenOk(req) {
     const m = /^Bearer\s+(.+)$/i.exec(String(req.headers["authorization"] || ""));
     if (!m) return false;
+    const token = currentToken();
+    if (!token) return false;
     const got = Buffer.from(m[1]);
-    const want = Buffer.from(cfg.mcpToken);
+    const want = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
   }
 
@@ -3092,7 +3141,7 @@ export function createUnifiedGateway({
       if (notStarted()) return;
       if (cfg.modelAuth === "token") {
         const presented = presentedCredentials(req.headers);
-        if (!credentialOk(presented, cfg.mcpToken)) {
+        if (!credentialOk(presented, currentToken())) {
           refuseModelCall(req, res, url, presented);
           return;
         }
@@ -3428,6 +3477,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }
@@ -3448,6 +3498,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }

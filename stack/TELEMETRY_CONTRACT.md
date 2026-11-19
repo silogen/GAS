@@ -1045,7 +1045,10 @@ Written by the broker process itself, in the transaction they record:
   the session door read from the kernel when the session started (the lease's
   `principal_uid`, with `principal_source=kernel`). `identity.session`,
   `lease_id` (the work's root), `lease_epoch`, `uid`, `sandbox_id`, `size`
-  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row.
+  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row
+  and no other: the gateway attaches on the sandbox helper first, so a
+  terminal the helper refused (`terminal_in_use`) never reaches the broker,
+  and one the broker refused is let go before anything is relayed.
 - **`axis.terminal.detach`:** that terminal's end. `identity.session`,
   `lease_id`, `uid`, `sandbox_id`, `bytes_out` (the harness's screen, after
   the sandbox helper's filter), `bytes_in` (the person's keys), `dropped`
@@ -1106,9 +1109,13 @@ One row per start the session door refused (`gateway/session_door.js`).
 `refused` carries `reason`, `peer_uid` and `peer_pid` (the caller as the
 kernel named it, `null` when it could not be read) and `peer_user` (that
 uid's account, or `null`). Reasons: `session_belongs_to_another_user` (the
-session was started by another uid), `user_mismatch` (`AXIS_USER` names
-another account), `peer_is_root`, `peer_is_the_gateway` (the gateway's own
-account, in the system layout), `peer_has_no_account`, `peer_unreadable`. The
+session was started by another uid), `user_mismatch` (the caller's account
+is not in `GATEWAY_DESK_USERS_FILE`, or, without that file, is not the one
+`AXIS_USER` names), `desk_users_missing` (`GATEWAY_DESK_USERS_FILE` is set
+and the file is missing or names nobody), `desk_users_unreadable` (it cannot
+be read, or a line in it is not one account name), `peer_is_root`,
+`peer_is_the_gateway` (the gateway's own account, in the system layout),
+`peer_has_no_account`, `peer_unreadable`. The
 identity block is the session's own: before the session starts it is still
 the asserted one. Lineage fields only once the session has a lease. A start
 the door accepts is the `axis.session_start` that follows, with

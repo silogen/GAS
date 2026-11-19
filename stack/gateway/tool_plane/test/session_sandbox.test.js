@@ -876,6 +876,7 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(plain.env.TERM, undefined);
   assert.equal(plain.claudeJson, undefined, "a -p run shows no first-run screen");
   assert.equal(plain.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL, undefined);
+  assert.equal(plain.env.PATH, "/harness/bin:/usr/local/bin:/usr/bin:/bin");
 
   const onTty = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY });
   assert.deepEqual(onTty.tty, { rows: 40, cols: 120 });
@@ -885,6 +886,9 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(onTty.env.COLORTERM, "truecolor");
   assert.equal(onTty.env.CLAUDE_CODE_AUTO_CONNECT_IDE, "false");
   assert.equal(onTty.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL, "1");
+  assert.equal(onTty.env.DISABLE_INSTALLATION_CHECKS, "1", "no native-install notice in a VM that has none");
+  assert.equal(plain.env.DISABLE_INSTALLATION_CHECKS, undefined);
+  assert.equal(onTty.env.PATH, "/harness/bin:/usr/local/bin:/usr/bin:/bin:/home/harness/.local/bin", "~/.local/bin last, for its install check");
   // Claude Code's interface opens at its prompt: no onboarding, key, trust or MCP screen.
   assert.deepEqual(JSON.parse(onTty.claudeJson), {
     hasCompletedOnboarding: true,

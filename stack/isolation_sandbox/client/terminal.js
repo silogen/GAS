@@ -16,13 +16,164 @@ import { CONTROL_PROTOCOL_VERSION, SandboxError } from "./isolation_sandbox.js";
 
 export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4, REFUSED: 5 });
 
-/** What the client says when the harness was refused a new process. */
-export const REFUSED_NOTICE =
-  "[gas-terminal] refused: the harness tried to start a process, and in the session VM it can start none: " +
-  "a ! command, a hook or the status line does not run here";
+/**
+ * What the client says when the harness was refused a new process, cut to
+ * one row of `cols`: a line that wraps scrolls the harness's screen under it.
+ */
+export function refusedNotice(label, cols = 80) {
+  return noticeLine(label, "refused a process start: in the session VM a ! command, a hook or the status line does not run", cols);
+}
+
+/** `text` with no control character, one line: what the gateway words never moves the cursor or sets a title. */
+export function plainText(text) {
+  return String(text ?? "").replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+}
+
+/** `label` and `text` as one row of `cols`, cut as refusedNotice is. */
+export function noticeLine(label, text, cols = 80) {
+  const line = `${label} ${plainText(text)}`;
+  const room = Math.max(cols - 1, 1);
+  return line.length <= room ? line : `${line.slice(0, Math.max(room - 1, 0))}…`;
+}
+
+/**
+ * The notices on the harness's bottom row: one at a time, the others in the
+ * order they came. A notice waits until the screen is still (still() after
+ * each write of the harness's, quietMs of nothing), is drawn again each time
+ * it is still after that, and goes on a key once drawn, or once waitMs has
+ * passed. One that others wait behind gives way after holdMs on the screen,
+ * so a hold and the decision on it both reach the developer. At most `max`
+ * wait; past that the oldest waiting is dropped.
+ * show(line) draws one ((cols) => text); hide() takes it off.
+ */
+export class NoticeBoard {
+  #show;
+  #hide;
+  #now;
+  #setTimer;
+  #clearTimer;
+  #quietMs;
+  #waitMs;
+  #holdMs;
+  #max;
+  #current = null;
+  #queue = [];
+  #yield = null;
+
+  constructor({ show, hide, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, quietMs = 300, waitMs = 10_000, holdMs = 2_000, max = 8 }) {
+    this.#show = show;
+    this.#hide = hide;
+    this.#now = now;
+    this.#setTimer = setTimer;
+    this.#clearTimer = clearTimer;
+    this.#quietMs = quietMs;
+    this.#waitMs = waitMs;
+    this.#holdMs = holdMs;
+    this.#max = max;
+  }
+
+  /** Whether a notice is up or waiting for the screen. */
+  get busy() {
+    return this.#current !== null;
+  }
+
+  raise(line) {
+    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null };
+    if (!this.#current) {
+      this.#current = notice;
+      this.still();
+      return;
+    }
+    this.#queue.push(notice);
+    if (this.#queue.length > this.#max) this.#queue.shift();
+    if (this.#current.shown) this.#yieldLater();
+  }
+
+  /** The harness wrote: the notice is drawn again once the screen is still. */
+  still() {
+    const notice = this.#current;
+    if (!notice) return;
+    this.#clearTimer(notice.timer);
+    const left = this.#waitMs - (this.#now() - notice.since);
+    if (left <= 0 && notice.shown) {
+      this.#next();
+      return;
+    }
+    notice.timer = this.#setTimer(() => this.#draw(), Math.max(Math.min(this.#quietMs, left), 0));
+  }
+
+  /** The developer typed: a notice already drawn has been seen. */
+  key() {
+    if (this.#current?.shown) this.#next();
+  }
+
+  stop() {
+    this.#clearTimer(this.#current?.timer);
+    this.#clearTimer(this.#yield);
+    this.#yield = null;
+    this.#current = null;
+    this.#queue = [];
+  }
+
+  #draw() {
+    const notice = this.#current;
+    if (!notice) return;
+    notice.shown = true;
+    notice.shownAt ??= this.#now();
+    this.#show(notice.line);
+    if (this.#queue.length) this.#yieldLater();
+  }
+
+  #yieldLater() {
+    if (this.#yield) return;
+    const wait = Math.max(this.#holdMs - (this.#now() - this.#current.shownAt), 0);
+    this.#yield = this.#setTimer(() => {
+      this.#yield = null;
+      this.#hide();
+      this.#next();
+    }, wait);
+  }
+
+  #next() {
+    this.#clearTimer(this.#current?.timer);
+    this.#clearTimer(this.#yield);
+    this.#yield = null;
+    this.#current = this.#queue.shift() ?? null;
+    if (!this.#current) return;
+    this.#current.since = this.#now();
+    this.still();
+  }
+}
+
+/**
+ * Whether `bytes` from the developer's terminal are input the developer made:
+ * keys, a paste, mouse reports, anything written to it. Not the focus reports
+ * (CSI I, CSI O) a terminal sends on its own once the harness sets mode 1004.
+ */
+export function userInput(bytes) {
+  return Buffer.from(bytes).toString("latin1").replace(/\x1b\[[IO]/g, "").length > 0;
+}
 export const MAX_FRAME = 64 * 1024;
 export const MAX_TTY_SIDE = 1000;
 const MAX_ANSWER_BYTES = 64 * 1024;
+
+/**
+ * The key that detaches a terminal, from GAS_DETACH_KEY's text: ctrl- and a
+ * letter or one of @ \ ] ^ _, Ctrl-] when empty. Not Ctrl-[ (Escape begins
+ * the arrow keys' own sequences), Ctrl-I, Ctrl-J or Ctrl-M (Tab and Enter),
+ * or Ctrl-C (the harness's interrupt). The key never reaches the harness.
+ * Returns { byte, name }, or { error }.
+ */
+export function detachKey(spec) {
+  const text = String(spec ?? "").trim();
+  const m = /^ctrl-([a-z@\\\]^_])$/i.exec(text || "ctrl-]");
+  const why = !m
+    ? "give ctrl- and a letter, or one of @ \\ ] ^ _"
+    : { i: "Ctrl-I is Tab", j: "Ctrl-J is Enter", m: "Ctrl-M is Enter", c: "Ctrl-C is the harness's interrupt" }[m[1].toLowerCase()];
+  if (why) return { error: `GAS_DETACH_KEY=${text}: ${why} (unset, it is ctrl-])` };
+  const key = m[1].toUpperCase();
+  return { byte: key.charCodeAt(0) & 0x1f, name: `Ctrl-${key}` };
+}
 
 /** `rows` and `cols` as a terminal size, each 1..MAX_TTY_SIDE; else 24x80. */
 export function terminalSize(rows, cols) {
@@ -191,11 +342,13 @@ export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), t
  * title in use is pushed on the terminal's title stack and popped on leaving;
  * a terminal with no stack is left saying the client detached.
  */
-export function titleSequences(sandboxId) {
+export function titleSequences(sandboxId, key = "Ctrl-]") {
   const id = String(sandboxId ?? "").replace(/[^\w.-]/g, "");
   return {
-    attach: `\x1b[22;0t\x1b]0;GAS: ${id} (Ctrl-] detaches)\x07`,
-    refused: `\x1b]0;GAS: ${id}: refused a process start (Ctrl-] detaches)\x07`,
+    attach: `\x1b[22;0t\x1b]0;GAS: ${id} (${key} detaches)\x07`,
+    plain: `\x1b]0;GAS: ${id} (${key} detaches)\x07`,
+    refused: `\x1b]0;GAS: ${id}: refused a process start (${key} detaches)\x07`,
+    note: (text) => `\x1b]0;GAS: ${id}: ${plainText(text).slice(0, 120)} (${key} detaches)\x07`,
     leave: `\x1b]0;GAS: detached from ${id}\x07\x1b[23;0t`,
   };
 }

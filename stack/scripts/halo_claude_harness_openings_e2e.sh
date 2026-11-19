@@ -311,7 +311,7 @@ job() {
 ujob() {
   local name="$1" repo="$2" settings="$3" prompt="$4"
   shift 4
-  local J="$D/$name" token="tok-$name-$$" plan cfg conv gw fake kv
+  local J="$D/$name" token="tok-$name-$$" model_token="$ANTHROPIC_AUTH_TOKEN" plan cfg conv gw fake kv
   mkdir -p "$J"
   roots | sort > "$J/roots.before"
   printf '%s\n' "$prompt" > "$J/prompt"
@@ -339,8 +339,15 @@ ujob() {
   for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -qE "[:.]${GW_PORT}[[:space:]]" && break; sleep 0.1; done
   if [ "${DOOR:-0}" = 1 ]; then
     # DOOR=1: the session is this account's, as the kernel names it at the door.
+    # Once it starts, /mcp and model calls take only the session's own token,
+    # which the door hands this account.
     for _ in $(seq 1 100); do [ -S "$J/door.sock" ] && break; sleep 0.1; done
-    node "$HERE/session_door.mjs" start --new-work --door "$J/door.sock" > "$J/door.json" 2> "$J/door.err"
+    node "$HERE/session_door.mjs" start --new-work --door "$J/door.sock" --token-file "$J/session-token" \
+      > "$J/door.json" 2> "$J/door.err"
+    if [ -s "$J/session-token" ]; then
+      token="$(cat "$J/session-token")"
+      model_token="$token"
+    fi
   fi
   node "$ROOTDIR/shared/testing/fake_anthropic.js" --port "$FAKE_PORT" --requests-log "$J/requests.jsonl" --log-system \
     "${LOCATE[@]}" "$@" 2> "$J/fake.err" &
@@ -350,7 +357,8 @@ ujob() {
     "$GW_PORT" "$token" > "$J/mcp.json"
   # shellcheck disable=SC2086
   (cd "$repo" && env $settings CLAUDE_CONFIG_DIR="$cfg" GAS_HARNESS_CONVERSATION_ID="$conv" GAS_CONVERSATION=off \
-    ANTHROPIC_BASE_URL="http://127.0.0.1:$GW_PORT" WORKDIR="$repo" bash "$JOB" "$J/mcp.json" "$J/prompt" > "$J/claude.out" 2> "$J/claude.err")
+    ANTHROPIC_BASE_URL="http://127.0.0.1:$GW_PORT" ANTHROPIC_AUTH_TOKEN="$model_token" WORKDIR="$repo" \
+    bash "$JOB" "$J/mcp.json" "$J/prompt" > "$J/claude.out" 2> "$J/claude.err")
   echo $? > "$J/exit"
   kill "$fake" "$gw" 2>/dev/null
   wait "$fake" "$gw" 2>/dev/null
