@@ -594,6 +594,13 @@ export function buildOutsideEgressEvent(identity, record) {
   return outsideEvent("axis.outside_egress", identity, "egress", record);
 }
 
+/** axis.desk_mcp: a desk user added, removed or was refused one of their own
+ *  HTTPS MCP servers (gateway/desk_mcp.js), or one was not loaded at the
+ *  session's start. Header names, never values. */
+export function buildDeskMcpEvent(identity, record) {
+  return outsideEvent("axis.desk_mcp", identity, "desk", record);
+}
+
 /** axis.fetch.intent, written before a GET leaves, and axis.fetch, how
  *  the call ended, refused ones included (gateway/web_fetch.js). The URL
  *  redacted as a command is, with its digest; the page's digest and size,

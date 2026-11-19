@@ -104,7 +104,7 @@ source stack/platforms/halo/env.sh        # puts what it installed on PATH, in e
 bash stack/platforms/halo/smoke.sh        # checks the gateway end to end
 ```
 
-`install.sh` installs Node 22, Claude Code 2.1.121, Go, Rust, AXIS, the npm
+`install.sh` installs Node 22, Claude Code 2.1.317, Go, Rust, AXIS, the npm
 deps, the semantic router, DefenseClaw, the session microVM and the device
 sampler service, then runs the unit tests. If the box lacks what an optional component needs (for the microVM,
 `/dev/kvm`), that component is skipped and the install says what to add.

@@ -17,6 +17,7 @@
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog interactive|production|<catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
+#     [--desk-secrets on|off] \
 #     [--publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
 #     [--profile production|dev] [--harness vm|host] [--harness-argv '<JSON array>'] \
 #     [--unset KEY]... [--fresh | --upgrade] [--dry-run]
@@ -127,6 +128,12 @@
 # (scripts/gas_signin.mjs), and gas-cred keeps the tokens in /var/lib/gas-cred,
 # with or without an App.
 #
+# --desk-secrets on lets the desk user give header values (an API key) for the
+# HTTPS MCP servers they add themselves (scripts/gas_mcp.mjs,
+# gateway/desk_mcp.js): gas-cred keeps them beside people's tokens, set on the
+# same sign-in socket, and the gateway gets them one request at a time. Off,
+# a desk server takes no header. A re-run keeps the installed value.
+#
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
 #                       node_modules, Node, sandbox-helper, the microVM artifacts,
@@ -147,7 +154,8 @@
 #   /var/lib/gas-sandbox gas-sandbox, 0700: the microVMs' disks and the snapshot template
 #   /var/lib/gas-audit  gas-broker:gas-audit, 2750: read-only ledger snapshots
 #   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
-#   /var/lib/gas-cred   gas-cred, 0700: people's tokens for "auth": "person" servers
+#   /var/lib/gas-cred   gas-cred, 0700: people's tokens for "auth": "person" servers, and
+#                       with --desk-secrets on the header values of desk users' own servers
 #   accounts            gas (gateway), gas-broker (the broker: the ledger's only writer;
 #                       joins the TPM group), gas-sandbox (sandbox helper and its
 #                       Firecracker VMMs; joins the kvm group), gas-policy (DefenseClaw),
@@ -169,10 +177,10 @@
 #                       SO_PEERCRED through /opt/gas/bin/gas-peercred (built here from
 #                       stack/shared/peercred.c). The session is that account's.
 #   sign-in             /run/gas-cred/signin.sock (gas-cred:gas-signin, 0660), with a person
-#                       server: gas-signin holds gas-cred and --desk-user, and the proxy
-#                       reads who signs in the same way
+#                       server or --desk-secrets on: gas-signin holds gas-cred and
+#                       --desk-user, and the proxy reads who signs in the same way
 #   units               gas-broker, gas-sandbox, gas-policy, gas-gateway, gas-cred with an
-#                       App or a person server, and gas-approver (install_approver.sh)
+#                       App, a person server or --desk-secrets on, and gas-approver (install_approver.sh)
 #                       when --approver is given
 #
 # The sandbox helper cannot open the gateway's state tree: the gateway packs a
@@ -214,7 +222,7 @@ DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC
 TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
 PUBLISH_REPO="" PUBLISH_ID="" PUBLISH_REF=""
-HARNESS="" HARNESS_ARGV="" MANIFEST_SRC="" ANCHORS_SRC=""
+HARNESS="" HARNESS_ARGV="" MANIFEST_SRC="" ANCHORS_SRC="" DESK_SECRETS=""
 APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0 SELF_APPROVE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -250,6 +258,7 @@ while [ $# -gt 0 ]; do
     --publish-ref) PUBLISH_REF="$2"; shift 2 ;;
     --cred-port) CRED_PORT="$2"; shift 2 ;;
     --mcp-servers) SERVERS_FILE="$2"; shift 2 ;;
+    --desk-secrets) DESK_SECRETS="$2"; shift 2 ;;
     --authority-manifest) MANIFEST_SRC="$2"; shift 2 ;;
     --authority-anchors) ANCHORS_SRC="$2"; shift 2 ;;
     *) die "unknown option $1 (see the header of $0)" ;;
@@ -273,7 +282,7 @@ esac
 # The plan says where each value came from: a flag, the install, or the default.
 declare -A FROM=()
 given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
-given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS SELF_APPROVE
+given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
 [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
 installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
@@ -290,6 +299,7 @@ if [ "$MODE" = upgrade ]; then
   [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
   if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
   if [ "$(env_last "$OLD_GW" GAS_PROFILE)" = production ]; then installed PROFILE production; else installed PROFILE dev; fi
+  if grep -qx 'Environment=CREDENTIAL_DESK_SECRETS=on' "$UNITS/gas-cred.service" 2>/dev/null; then installed DESK_SECRETS on; else installed DESK_SECRETS off; fi
   if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
     for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
       [ "$u" = gas-approver ] || APPROVERS+=("$u")
@@ -298,7 +308,8 @@ if [ "$MODE" = upgrade ]; then
   fi
   installed SELF_APPROVE "$(sed -n 's/^Environment=APPROVER_SELF_APPROVE=//p' "$UNITS/gas-approver.service" 2>/dev/null | tail -1)"
 fi
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${SELF_APPROVE:=off}"
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
+case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
 for k in ${UNSET[@]+"${UNSET[@]}"}; do
@@ -534,9 +545,11 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
 done
 PERSON=0
 if [ -n "$servers_src" ] && has_person "$servers_src"; then PERSON=1; fi
-# gas-cred runs for the App, for people's sign-in, or both.
-PROXY=0
-if [ "$CRED" = 1 ] || [ "$PERSON" = 1 ]; then PROXY=1; fi
+# gas-cred runs for the App, for people's sign-in, for desk servers' header
+# values, or any of them; the sign-in socket for the last two.
+PROXY=0 SIGNIN=0
+if [ "$PERSON" = 1 ] || [ "$DESK" = 1 ]; then SIGNIN=1; fi
+if [ "$CRED" = 1 ] || [ "$SIGNIN" = 1 ]; then PROXY=1; fi
 SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket"
 for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
   if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
@@ -635,6 +648,7 @@ elif [ -s "$ETC/catalog.json" ]; then plan "catalog" "$ETC/catalog.json (install
 else plan "catalog" "none installed: the gateway's own, catalog/deskside.catalog.json (production)"; fi
 plan "publish" "$([ "$CRED" = 1 ] && echo "GitHub App $APP_ID" || echo "no GitHub App")"
 plan "MCP servers" "$([ -n "$servers_src" ] && echo "$SERVERS$([ -z "$SERVERS_FILE" ] || echo " from $SERVERS_FILE")" || echo none)"
+plan "desk secrets" "$DESK_SECRETS $(src DESK_SECRETS)"
 kept_keys="$(keys_of ${KEPT[@]+"${KEPT[@]}"})"
 plan "settings" "kept: ${kept_keys:-none}"
 [ "${#NEW_ENV[@]}" -eq 0 ] || plan "" "set by --env: $(keys_of "${NEW_ENV[@]}")"
@@ -647,7 +661,7 @@ if [ "$MODE" = upgrade ]; then
     [ "$was" = "$now" ] || plan "" "the installer's $k: ${was:-unset} -> ${now:-unset}"
   done
   plan "services" "stopped while their files change, then started: ${UNIT_LIST[*]}"
-  [ "$PROXY" = 1 ] || [ ! -f "$UNITS/gas-cred.service" ] || plan "" "gas-cred is removed: no GitHub App and no person server"
+  [ "$PROXY" = 1 ] || [ ! -f "$UNITS/gas-cred.service" ] || plan "" "gas-cred is removed: no GitHub App, no person server and --desk-secrets off"
 else
   plan "services" "${UNIT_LIST[*]}"
 fi
@@ -764,7 +778,7 @@ fi
 # The session door's group says who may reach it; the kernel says who asked.
 socket_group gas-session gas "$DESK_USER"
 # The same for the credential proxy's sign-in socket.
-[ "$PERSON" = 0 ] || socket_group gas-signin gas-cred "$DESK_USER"
+[ "$SIGNIN" = 0 ] || socket_group gas-signin gas-cred "$DESK_USER"
 for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
@@ -1052,7 +1066,7 @@ fi
 if [ "$PROXY" = 1 ]; then
 cat > "$UNITS/gas-cred.service" <<EOF
 [Unit]
-Description=GAS credential proxy (the GitHub App key, and people's sign-ins to outside MCP servers)
+Description=GAS credential proxy (the GitHub App key, people's sign-ins to outside MCP servers, desk servers' header values)
 Wants=network-online.target gas-broker.service
 After=network-online.target gas-broker.service
 
@@ -1061,7 +1075,7 @@ User=gas-cred
 Group=gas-cred
 RuntimeDirectory=gas-cred
 RuntimeDirectoryMode=0711
-$([ "$PERSON" = 0 ] || printf 'StateDirectory=gas-cred\nStateDirectoryMode=0700')
+$([ "$SIGNIN" = 0 ] || printf 'StateDirectory=gas-cred\nStateDirectoryMode=0700')
 $([ "$CRED" = 0 ] || echo "EnvironmentFile=$CRED_ENV")
 $(cred_env | sed 's/^/Environment=/')
 ExecStart=$OPT/bin/node $OPT/stack/scripts/credential_proxy_server.mjs
@@ -1157,7 +1171,7 @@ if [ "$NO_DC" = 0 ]; then
 fi
 if [ "$PROXY" = 1 ]; then
   systemctl enable --now gas-cred.service || true
-  cred_ready(){ [ -S /run/gas-cred/ticket.sock ] && { [ "$PERSON" = 0 ] || [ -S /run/gas-cred/signin.sock ]; }; }
+  cred_ready(){ [ -S /run/gas-cred/ticket.sock ] && { [ "$SIGNIN" = 0 ] || [ -S /run/gas-cred/signin.sock ]; }; }
   if ! wait_for gas-cred 75 test -S /run/gas-cred/ticket.sock; then not_ready gas-cred "no /run/gas-cred/ticket.sock"
   elif ! wait_for gas-cred 75 cred_ready; then not_ready gas-cred "no /run/gas-cred/signin.sock"; fi
 fi
@@ -1223,6 +1237,9 @@ $(if [ "$PERSON" = 1 ]; then
   echo "              $OPT/bin/node $OPT/stack/scripts/gas_signin.mjs <server>   (and --status, --signout <server>)"
   echo "              (group gas-signin: log in again first; gas-cred keeps the tokens in /var/lib/gas-cred)"
 fi)
+  desk MCP    as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/gas_mcp.mjs add --name <name> --url https://...$([ "$DESK" = 0 ] || echo " [--header <name>]")
+              (and list, remove --name <name>); a mid-session add needs GAS_DESK_MCP_ORIGINS in gateway.env (--env)$([ "$DESK" = 1 ] || echo "
+              --desk-secrets on lets a desk server take a header such as an API key")
   session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,
               and the session is the account the kernel names; --new-work for new work

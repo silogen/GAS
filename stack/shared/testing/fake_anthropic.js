@@ -173,7 +173,9 @@ export async function startFakeAnthropic({
         system.text = parsed.system ?? null;
         system.first_message = parsed.messages?.[0] ?? null;
       }
-      const last = parsed.messages?.[parsed.messages.length - 1];
+      // Claude Code may send its reminders as a system message after the user's.
+      const turn = (parsed.messages ?? []).filter((m) => m?.role !== "system");
+      const last = turn[turn.length - 1];
       const results = (Array.isArray(last?.content) ? last.content : [])
         .filter((b) => b?.type === "tool_result")
         .map((b) => {

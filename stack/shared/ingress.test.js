@@ -5,8 +5,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { HARNESS_PROFILES } from "./harness_profile.js";
 import {
   FILE_TOOLS,
+  HARNESS_BOOKKEEPING_TOOLS,
   SOURCE_CLASS,
   combineConsults,
   consultMatched,
@@ -342,11 +344,16 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__glob",
       "mcp__axis__grep",
       "TodoWrite",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
       "AskUserQuestion",
       "EnterPlanMode",
       "ExitPlanMode",
     ],
   );
+  assert.deepEqual(HARNESS_PROFILES["claude-code"].bookkeeping, HARNESS_BOOKKEEPING_TOOLS);
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);

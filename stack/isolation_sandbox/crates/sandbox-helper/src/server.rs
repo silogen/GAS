@@ -289,6 +289,9 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             .view_apply(caller, &sandbox_id, &lease, scan_id, entries, baseline, reset, policy)
             .await
             .map(|apply| ControlResult::ViewApplied { apply }),
+        ControlOperation::Describe => Ok(ControlResult::Described {
+            helper: helper.describe(),
+        }),
         // It keeps its connection, so `handle_connection` serves it.
         ControlOperation::AttachTerminal { .. } => Err(HelperError::InvalidRequest(
             "attach_terminal needs its own connection to the control socket".into(),

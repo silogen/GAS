@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { harnessLaunchFromEnv } from "./harness_launch.js";
+import { HARNESS_TODO_TOOLS } from "./ingress.js";
 import { layaResolvable } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
@@ -514,7 +515,7 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", text], { encoding: "utf8" });
   assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
   const launch = defaultLaunchText();
-  assert.deepEqual(JSON.parse(launch).tools, ["TodoWrite"], "the default opens Claude Code's todo list, and says so");
+  assert.deepEqual(JSON.parse(launch).tools, [...HARNESS_TODO_TOOLS], "the default opens Claude Code's todo list, and says so");
   assert.equal(JSON.parse(launch).prompt.mode, "gas", "and GAS's prompt");
   assert.ok(!launch.includes("'"));
   const toolless = JSON.parse(defaultLaunchText(["GAS_HARNESS_TOOLS=none"]));
@@ -531,7 +532,7 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   assert.equal(gateway.HARNESS_ARGV, text);
   assert.equal(gateway.GAS_HARNESS_LAUNCH, launch);
   const read = harnessLaunchFromEnv(gateway);
-  assert.deepEqual([read.version, read.tools, read.prompt.mode], [1, ["TodoWrite"], "gas"], "the gateway reads the record the default was made with");
+  assert.deepEqual([read.version, read.tools, read.prompt.mode], [1, [...HARNESS_TODO_TOOLS], "gas"], "the gateway reads the record the default was made with");
   assert.equal(generated({ harness: "vm", harnessArgv: text, harnessLaunch: `{"version":1,"x":"it's"}` }).gateway.GAS_HARNESS_LAUNCH, undefined, "a record that would end its quotes is not written");
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });

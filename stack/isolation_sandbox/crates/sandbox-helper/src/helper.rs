@@ -20,10 +20,10 @@ use std::{
 
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
-    ExportResult, ExportRetry, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport, ViewFillReport,
-    ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, GUEST_PROJECT_PATH,
-    MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
+    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport,
+    ViewFillReport, ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID,
+    GUEST_PROJECT_PATH, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -126,6 +126,16 @@ impl Helper {
     #[must_use]
     pub const fn config(&self) -> &HelperConfig {
         &self.config
+    }
+
+    /// What every sandbox of this helper boots. Host-attributed, like a handle's.
+    #[must_use]
+    pub fn describe(&self) -> HelperInfo {
+        HelperInfo {
+            backend: self.backend.name().into(),
+            assurance: self.backend.assurance().into(),
+            image: self.backend.image(),
+        }
     }
 
     pub async fn create(

@@ -168,6 +168,11 @@ export class PersonTokenStore {
     return row ? { ...row } : null;
   }
 
+  /** The names uid holds a row under. */
+  keys(uid) {
+    return Object.keys(this.#data.people[String(uid)] ?? {});
+  }
+
   put(uid, server, row) {
     const key = String(uid);
     this.#data.people[key] = { ...(this.#data.people[key] ?? {}), [server]: { ...row } };

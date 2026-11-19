@@ -55,6 +55,9 @@ pub const GUEST_VIEW_PATH: &str = "/work/view";
 pub const VIEW_DRIVE_LABEL: &str = "gas-view";
 /// Guest-proxy origin the harness must use. Anything else is refused.
 pub const GUEST_HARNESS_BASE_URL: &str = "http://127.0.0.1:13400";
+/// Read-only skill set (`vde`), when the helper has one (`skills_source`).
+/// Outside every lease directory; a call reads it only where its policy grants it.
+pub const GUEST_SKILLS_ROOT: &str = "/skills";
 
 /// What the runner measured about AXIS before accepting any work.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

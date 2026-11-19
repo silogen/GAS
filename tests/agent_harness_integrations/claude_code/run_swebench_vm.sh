@@ -146,6 +146,8 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock"
 
 hdr="$ANTHROPIC_CUSTOM_HEADERS"
+# The model the gateway serves, which the guest is told too (axis_guest_claude_argv).
+export MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 GW=(AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$STATE" AXIS_TRACE_STATE="$D/trace.json" AXIS_SESSION=swe-vm
   AXIS_USER="${USER:-test}" AXIS_TENANT=t AXIS_CATALOG="$CSI/catalog/deskside.catalog.json"
   AXIS_BIN="${AXIS_BIN:-$(command -v axis)}" AXIS_POLICY_DIR="$CSI/platforms/halo"
@@ -153,7 +155,7 @@ GW=(AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$STATE" AXIS_TRACE_STATE="$D/trace.j
   LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=swe-eval
   HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 AXIS_CHANNEL_DIR="$CHANNEL" GATEWAY_MCP_TOKEN="swe-vm-$(date +%s)-$$"
   SANDBOX_SOCKET="$SANDBOX_SOCKET" SANDBOX_PROFILE=high_assurance SANDBOX_PREWARM=1
-  LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
+  LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" FRONTIER_MODEL="$MODEL"
   FRONTIER_AUTH_HEADER="${hdr%%:*}" FRONTIER_AUTH_KEY="${hdr#*: }"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 start_gateway() { # LOG [NAME=VALUE]...

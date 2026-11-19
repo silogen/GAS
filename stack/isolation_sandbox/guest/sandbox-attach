@@ -35,6 +35,19 @@ if [ -b /dev/vdd ]; then
   if mountpoint -q /harness; then umount /harness; fi
   mount -t ext4 -o nosuid,nodev,ro /dev/vdd /harness
 fi
+# GAS's skill set, when the helper has one (skills_source). Read-only on the
+# VMM side too; a call reads it only where its lease's policy grants /skills.
+# It is vde, the fifth drive, and is taken only by its label: with a view and
+# no skill set, vde is the view.
+skills=$(blkid -c /dev/null -L skills || true)
+if [ -n "$skills" ]; then
+  if [ "$skills" != /dev/vde ]; then
+    echo "sandbox-attach: the skills label is on $skills" >&2
+    exit 1
+  fi
+  if mountpoint -q /skills; then umount /skills; fi
+  mount -t ext4 -o nosuid,nodev,ro "$skills" /skills
+fi
 # CLAUDE_CONFIG_DIR storage. Not a Stage 3 enforcement route. noexec: what
 # the harness writes is neither run nor mapped executable (its profile).
 if ! mountpoint -q /home/harness; then
@@ -44,11 +57,11 @@ fi
 # The view, where the helper attaches one (VIEW_DRIVE_LABEL in
 # sandbox-protocol): the harness's own copy of the project, which the runner
 # binds at /work/project in the harness's namespace. noexec: nothing written
-# there runs. It is never one of the four drives above.
+# there runs. It is never one of the four drives above, nor the skill set's.
 view=$(blkid -c /dev/null -L gas-view || true)
 if [ -n "$view" ]; then
   case "$view" in
-    /dev/vda | /dev/vdb | /dev/vdc | /dev/vdd)
+    /dev/vda | /dev/vdb | /dev/vdc | /dev/vdd | "$skills")
       echo "sandbox-attach: the view label is on $view" >&2
       exit 1
       ;;
