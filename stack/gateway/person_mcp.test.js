@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { request } from "node:http";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,10 +42,10 @@ const sockPath = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-${name}-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, `${name}.sock`);
 const script = (name) => fileURLToPath(new URL(`../scripts/${name}`, import.meta.url));
 
-/** Runs a script; `onOut` sees its stdout as it comes. Resolves { code, stdout, stderr }. */
-function run(file, args, { onOut = () => {} } = {}) {
+/** Runs a script; `onOut` sees its stdout as it comes, `env` is added to this process's. Resolves { code, stdout, stderr }. */
+function run(file, args, { onOut = () => {}, env = {} } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [file, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [file, ...args], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (c) => {
@@ -154,7 +154,9 @@ async function world() {
     await gw.personReady();
     const harness = new Client({ name: "harness", version: "0.1.0" });
     await harness.connect(
-      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), { requestInit: { headers: { Authorization: "Bearer tok" } } }),
+      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${started?.body?.token ?? "tok"}` } },
+      }),
     );
     clients.push(harness);
     const call = async () => {
@@ -364,9 +366,28 @@ test("session_door.mjs names, on stderr, each server the session goes without an
   const w = await world();
   try {
     const c = await w.gateway(1003, "s-carol");
-    const again = await run(script("session_door.mjs"), ["start", "--door", c.gw.door.path]);
+    const again = await run(script("session_door.mjs"), ["start", "--door", c.gw.door.path, "--token-file", join(w.dir, "session-token")]);
     assert.equal(again.code, 0, again.stderr);
     assert.match(again.stderr, /\[session-door\] docs: not offered in this session, you have not signed in to it; sign in with: .*gas_signin\.mjs docs/);
+  } finally {
+    await w.close();
+  }
+});
+
+test("session_door.mjs keeps the session's token in the home file when $XDG_RUNTIME_DIR is set but does not exist", async () => {
+  const w = await world();
+  try {
+    const c = await w.gateway(1003, "s-carol-home");
+    const home = join(w.dir, "home");
+    mkdirSync(home);
+    const again = await run(script("session_door.mjs"), ["start", "--door", c.gw.door.path], {
+      env: { XDG_RUNTIME_DIR: join(w.dir, "no-such-runtime-dir"), HOME: home, USERPROFILE: home, GAS_SESSION_TOKEN_FILE: "" },
+    });
+    assert.equal(again.code, 0, again.stderr);
+    const file = join(home, ".gas-session-token");
+    assert.equal(readFileSync(file, "utf8").trim(), c.started.body.token);
+    if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.ok(!again.stdout.includes(c.started.body.token), "the token is never printed");
   } finally {
     await w.close();
   }

@@ -23,14 +23,17 @@
 //                               "auth": "person"; a person approves a device
 //                               code at the verification URI with &login=<them>
 //   tools <port>                the gateway's /mcp tool names, as the harness sees them
-//   call <port> <tool>          one call: {"isError", "text"}; both use MCP_TOKEN, else
-//                               serve's gateways' token
+//   call <port> <tool>          one call: {"isError", "text"}. Both send MCP_TOKEN,
+//                               else the token in the file MCP_TOKEN_FILE names
+//                               (session_door.mjs start --token-file), else the
+//                               pinned token, which a gateway refuses once its
+//                               session has started at the door
 //   token <sock> <server> <url> <lease> <uid>
 //                               ask the ticket socket for a person's token as the
 //                               gateway would; prints the answer, never the token
 
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -51,7 +54,8 @@ const TOKEN = "probe";
 
 async function harness(port, fn) {
   const client = new Client({ name: "halo-probe", version: "0.1.0" });
-  const token = String(process.env.MCP_TOKEN || "").trim() || TOKEN;
+  const tokenFile = String(process.env.MCP_TOKEN_FILE || "").trim();
+  const token = String(process.env.MCP_TOKEN || "").trim() || (tokenFile ? readFileSync(tokenFile, "utf8").trim() : "") || TOKEN;
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   try {
     return await fn(client);

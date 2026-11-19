@@ -230,6 +230,8 @@ gateway_env(){
   echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
   echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
   echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
+  # Read on every start, so --add-desk-user changes who may start without a restart.
+  echo "GATEWAY_DESK_USERS_FILE=$ETC/desk-users"
   # Only places the wallet and state tree: the ledger is the broker's.
   echo "AUDIT_DB=$VAR/audit.db"
   echo "GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock"
@@ -370,4 +372,44 @@ cred_env(){
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
     echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   fi
+}
+
+# Names in a desk-users file: one account per line, # comments and blank lines
+# ignored. A missing file prints nothing. A symlink, or a line that is not one
+# account name, fails. The session door accepts the same names.
+desk_users_in(){
+  [ -e "$1" ] || return 0
+  if [ -L "$1" ]; then echo "desk-users file $1 is a symlink" >&2; return 1; fi
+  awk '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      if ($0 !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/) {
+        print "not a desk user name: " $0 > "/dev/stderr"
+        bad = 1
+        next
+      }
+      if (!seen[$0]++) print
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$1"
+}
+
+# $1 is the file; the other arguments are the account names, in order. The
+# gateway reads it on every start (GATEWAY_DESK_USERS_FILE).
+write_desk_users(){
+  local dest="$1" tmp name; shift
+  if [ -L "$dest" ]; then echo "desk-users file $dest is a symlink" >&2; return 1; fi
+  tmp="${dest}.new.$$"
+  echo "# Desk users who may start a session at this gateway. One account per line." > "$tmp"
+  for name in "$@"; do
+    if ! [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+      echo "not a desk user name: $name" >&2
+      rm -f "$tmp"
+      return 1
+    fi
+    printf '%s\n' "$name" >> "$tmp"
+  done
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dest"
 }
