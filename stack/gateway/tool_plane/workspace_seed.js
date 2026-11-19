@@ -52,13 +52,14 @@
 // A session with no turn leases (LEMON_CLASSIFY=off) runs its calls on the
 // catalog children AXIS_TASK minted at its start. Each is seeded before its
 // first call from the work's head, or from the work-root when that head is
-// another work's. A head that is no longer ACTIVE refuses the seed, as for a
-// turn lease (source_lost, source_not_active), so the earlier edits stay the
-// head and a later pull cannot write the original files back. A head the
-// session sandbox runs stays in it.
-// Only the one child whose envelope may change files takes the head, so the
-// work's edits stay in one place; a ReadOnly sibling never does. A refused
-// seed is tried again on the child's next call, since no next turn would.
+// another work's. A child that takes the head is refused when that head is no
+// longer ACTIVE, as for a turn lease (source_lost, source_not_active), so the
+// earlier edits stay the head and a later pull cannot write the original files
+// back. A ReadOnly child never takes the head, so the same refusal does not
+// stop it: it starts from the work-root. A head the session sandbox runs stays
+// in it. Only the one child whose envelope may change files takes the head, so
+// the work's edits stay in one place. A refused seed is tried again on the
+// child's next call, since no next turn would.
 
 import { createHash } from "node:crypto";
 import {
@@ -301,9 +302,14 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     const key = headKey || root;
     const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
     let head = pointed && pointed !== target ? pointed : root;
-    // Another work's head is not this work's files. A head that is no longer
-    // ACTIVE is refused below, as for a turn lease, so its edits stay the head.
-    if (catalogChild && head !== root && refusal(head, root) === "cross_work") head = root;
+    // Another work's head is not this work's files. A child that takes the
+    // head is refused below when that head is no longer ACTIVE, so its edits
+    // stay the head. A ReadOnly child never takes the head, so the same
+    // refusal does not stop it: it starts from the work-root.
+    if (catalogChild && head !== root) {
+      const why = refusal(head, root);
+      if (why === "cross_work" || (why && !takeHead)) head = root;
+    }
     const seedRecord = {
       lease_id: target,
       source_lease_id: head,

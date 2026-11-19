@@ -445,6 +445,27 @@ test("session catalog children: only the one that may change files takes the hea
   }
 });
 
+test("a ReadOnly catalog child starts from the work-root when the head is revoked", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["L102", "L103"]) t.mint(id, root);
+    t.write("R", "src/main.c", "int main(void) { return 0; }\n");
+    const s = t.seeder();
+    await s.ensure(t.call("L103"), { catalogChild: true, takeHead: true });
+    t.write("L103", "src/main.c", "int main(void) { return 1; }\n");
+    t.sink.applyLeaseCommand({ command_id: "revoke:L103", op: LEASE_OP.revoke, lease_id: "L103" });
+
+    const sibling = await s.ensure(t.call("L102"), { catalogChild: true });
+    assert.equal(sibling.refused, undefined);
+    assert.equal(sibling.source_lease_id, "R", "a child that never takes the head is not stopped by the revoked one");
+    assert.equal(t.read("L102", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(readHead(t.stateRoot, root), "L103", "the revoked head stays, so a pull cannot write the original files back");
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test("a session catalog child that takes the head starts from the head an earlier session left", async () => {
   const t = await setup();
   try {
