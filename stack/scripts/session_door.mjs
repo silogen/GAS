@@ -7,7 +7,7 @@
 // whoever runs this: the gateway reads this process's uid from the kernel and
 // the session is that account's.
 //
-//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH]   start it, or get it again
+//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
 //   node scripts/session_door.mjs work  [--top N] [--door PATH]                                        your work you can resume
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
@@ -51,9 +51,16 @@
 // Exits 0 on success; 1 when the gateway refuses, or the session started
 // without work (the reason on stderr); 2 when the door cannot be reached. With
 // --interactive, as gas_terminal.mjs does once attached.
+//
+// start's answer carries the session's token, the bearer for /mcp and the
+// ANTHROPIC_AUTH_TOKEN of model calls; no other token is one once the session
+// has started. It is not printed: it goes to --token-file (default
+// GAS_SESSION_TOKEN_FILE, else $XDG_RUNTIME_DIR/gas-session-token when that
+// directory exists, else ~/.gas-session-token), 0600, and the path goes to stderr.
 
-import { appendFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSync, statSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { askSessionDoor, holdKey, holdLine, holdTitle, keptLine, openDoorTerminal } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
@@ -71,6 +78,7 @@ const resume = valueOf("--resume");
 const interactive = rest.includes("--interactive");
 const interval = Number(valueOf("--interval") ?? 1);
 const projectArg = valueOf("--project");
+const tokenFileArg = valueOf("--token-file");
 const every = valueOf("--every");
 const projectCmd = cmd === "project" ? rest[0] : null;
 const isDir = (p) => {
@@ -92,13 +100,15 @@ if (
   resume === "" ||
   !(interval > 0) ||
   projectArg === "" ||
+  tokenFileArg === "" ||
+  (cmd !== "start" && tokenFileArg !== null) ||
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
   (cmd === "project" && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
   (every !== null && !(Number(every) >= 100)) ||
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
@@ -281,12 +291,42 @@ try {
   console.error(`[session-door] ${door}: ${e.message || e}`);
   process.exit(2);
 }
-if (!quiet || answer.status !== 200) console.log(JSON.stringify(answer.body ?? {}, null, 2));
+const { token, ...shown } = answer.body ?? {};
+if (!quiet || answer.status !== 200) console.log(JSON.stringify(shown, null, 2));
+if (typeof token === "string" && token) {
+  // $XDG_RUNTIME_DIR can be set and not exist (su, sudo -u, WSL, ssh without
+  // pam_systemd): the home file then.
+  const runtimeDir = String(process.env.XDG_RUNTIME_DIR || "").trim();
+  const file = resolve(
+    tokenFileArg ??
+      (String(process.env.GAS_SESSION_TOKEN_FILE || "").trim() ||
+        (runtimeDir && isDir(runtimeDir) ? join(runtimeDir, "gas-session-token") : join(homedir(), ".gas-session-token"))),
+  );
+  try {
+    const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      fchmodSync(fd, 0o600);
+      writeSync(fd, `${token}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    console.error(`[session-door] this session's token is in ${file}: send it as the /mcp bearer and as ANTHROPIC_AUTH_TOKEN`);
+  } catch (e) {
+    console.error(`[session-door] cannot write the session's token to ${file}: ${e.message || e}`);
+    process.exit(1);
+  }
+}
 for (const s of answer.body?.signin_required ?? []) {
   console.error(`[session-door] ${s.server}: not offered in this session, you have not signed in to it; sign in with: ${s.command}`);
 }
 if (answer.status !== 200) {
-  console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`);
+  const hint = {
+    user_mismatch: "this account is not a desk user of this gateway. An operator adds one with install_service_accounts.sh --add-desk-user, and the account logs in again",
+    session_belongs_to_another_user: "this gateway already has a session for another desk user. One gateway is one session",
+    desk_users_missing: "the gateway's desk-user list is missing or empty",
+    desk_users_unreadable: "the gateway cannot read its desk-user list",
+  }[answer.body?.error];
+  console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}${hint ? `; ${hint}` : ""}`);
   process.exit(1);
 }
 const unbound = answer.body?.unbound;

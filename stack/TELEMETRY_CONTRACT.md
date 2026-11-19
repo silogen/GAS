@@ -1112,9 +1112,13 @@ One row per start the session door refused (`gateway/session_door.js`).
 `refused` carries `reason`, `peer_uid` and `peer_pid` (the caller as the
 kernel named it, `null` when it could not be read) and `peer_user` (that
 uid's account, or `null`). Reasons: `session_belongs_to_another_user` (the
-session was started by another uid), `user_mismatch` (`AXIS_USER` names
-another account), `peer_is_root`, `peer_is_the_gateway` (the gateway's own
-account, in the system layout), `peer_has_no_account`, `peer_unreadable`. The
+session was started by another uid), `user_mismatch` (the caller's account
+is not in `GATEWAY_DESK_USERS_FILE`, or, without that file, is not the one
+`AXIS_USER` names), `desk_users_missing` (`GATEWAY_DESK_USERS_FILE` is set
+and the file is missing or names nobody), `desk_users_unreadable` (it cannot
+be read, or a line in it is not one account name), `peer_is_root`,
+`peer_is_the_gateway` (the gateway's own account, in the system layout),
+`peer_has_no_account`, `peer_unreadable`. The
 identity block is the session's own: before the session starts it is still
 the asserted one. Lineage fields only once the session has a lease. A start
 the door accepts is the `axis.session_start` that follows, with

@@ -551,7 +551,9 @@ test("the running gateway: a pre-start add is offered at the start; a mid-sessio
     assert.deepEqual([added.status, added.body.pending], [200, true]);
     assert.equal(connects.length, 0, "saved, not connected, and no restart");
 
-    assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+    const started = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(started.status, 200);
+    assert.ok(started.body.token, "the start gives its owner the session's own token");
     await gw.outsideReady();
     assert.deepEqual(connects, ["docs"]);
 
@@ -564,7 +566,7 @@ test("the running gateway: a pre-start add is offered at the start; a mid-sessio
     assert.deepEqual(connects, ["docs", "more"], "connected on the gateway that is already up");
 
     harness = new Client({ name: "harness", version: "0.1.0" });
-    await harness.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), { requestInit: { headers: { Authorization: "Bearer tok" } } }));
+    await harness.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${started.body.token}` } } }));
     const names = (await harness.listTools()).tools.map((t) => t.name);
     assert.ok(names.includes("docs__ask") && names.includes("more__ask"), names.join(","));
 

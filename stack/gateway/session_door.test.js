@@ -12,13 +12,13 @@ import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { connect as connectSocket, createServer as createNetServer } from "node:net";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-import { askDeskMcp, askSessionDoor, createSessionDoor, holdKey, holdLine, holdTitle, keptLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, holdKey, holdLine, holdTitle, keptLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -91,12 +91,17 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
 test("sessionDoorFromEnv: off without GATEWAY_SESSION_DOOR; AXIS_USER names the desk; the system layout keeps the gateway's own account out", () => {
   assert.equal(sessionDoorFromEnv({}), null);
   assert.deepEqual(sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_SESSION_DOOR_GID: "977", AXIS_USER: "alice" }), {
-    path: "/run/gas-session/door.sock", gid: 977, deskUser: "alice", refuseOwnUid: true,
+    path: "/run/gas-session/door.sock", gid: 977, deskUser: "alice", deskUsersFile: null, refuseOwnUid: true,
   });
   const dev = sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/tmp/d.sock", GAS_LAYOUT: "user" });
   assert.equal(dev.gid, null);
   assert.equal(dev.deskUser, null);
+  assert.equal(dev.deskUsersFile, null);
   assert.equal(dev.refuseOwnUid, false);
+  assert.equal(
+    sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/d.sock", GATEWAY_DESK_USERS_FILE: "  /etc/gas/desk-users  " }).deskUsersFile,
+    "/etc/gas/desk-users",
+  );
   assert.throws(() => sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/tmp/d.sock", GATEWAY_SESSION_DOOR_GID: "gas-session" }), /not a gid/);
 });
 
@@ -334,6 +339,80 @@ test("holdLine words the hold for the session's user", () => {
     holdLine({ ...h, state: "expired", decided_at: "2026-11-12T12:11:07Z" }),
     "turn 3: WriteCapable (Remediation) not approved (expired) at 2026-11-12T12:11:07Z: the turn stays ReadOnly",
   );
+});
+
+test("deskUserNames and loadDeskUsers: comments and blanks ignored, a bad line or a missing file refuses", () => {
+  assert.deepEqual(deskUserNames("# desk\n\nalice\nbob\nalice\n"), { names: ["alice", "bob"] });
+  assert.deepEqual(deskUserNames(""), { error: "desk_users_missing" });
+  assert.deepEqual(deskUserNames("# only a comment\n"), { error: "desk_users_missing" });
+  assert.deepEqual(deskUserNames("alice bob\n"), { error: "desk_users_unreadable" });
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  try {
+    assert.equal(loadDeskUsers(join(dir, "missing")).error, "desk_users_missing");
+    const file = join(dir, "desk-users");
+    writeFileSync(file, "alice\n");
+    assert.deepEqual(loadDeskUsers(file), { names: ["alice"] });
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      chmodSync(file, 0);
+      try {
+        assert.equal(loadDeskUsers(file).error, "desk_users_unreadable");
+      } finally {
+        chmodSync(file, 0o644);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a desk-users file names every account that may start, and the next start reads a rewrite", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  const file = join(dir, "desk-users");
+  writeFileSync(file, "alice\n");
+  try {
+    await withDoor(async ({ door, kernel, ask }) => {
+      kernel.set({ uid: 1002, pid: 4 });
+      let r = await ask(true);
+      assert.equal(r.status, 403);
+      assert.equal(r.body.error, "user_mismatch", "AXIS_USER does not add an account the file leaves out");
+      assert.equal(door.isBound(), false);
+      writeFileSync(file, "# desk users\n\nalice\nbob\n");
+      r = await ask(true);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.user, "bob");
+      assert.equal(r.body.uid, 1002);
+    }, { env: { AXIS_USER: "alice", GATEWAY_DESK_USERS_FILE: file } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a second listed desk user is refused while the first caller's session is live", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  const file = join(dir, "desk-users");
+  writeFileSync(file, "alice\nbob\n");
+  try {
+    await withDoor(async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, pid: 5 });
+      assert.equal((await ask(true)).status, 200);
+      kernel.set({ uid: 1002, pid: 6 });
+      const r = await ask(true);
+      assert.equal(r.status, 403);
+      assert.equal(r.body.error, "session_belongs_to_another_user");
+    }, { env: { GATEWAY_DESK_USERS_FILE: file } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing desk-users file refuses the start, including AXIS_USER", async () => {
+  await withDoor(async ({ door, kernel, ask }) => {
+    kernel.set({ uid: 1001, pid: 7 });
+    const r = await ask(true);
+    assert.equal(r.status, 403);
+    assert.equal(r.body.error, "desk_users_missing");
+    assert.equal(door.isBound(), false);
+  }, { env: { AXIS_USER: "alice", GATEWAY_DESK_USERS_FILE: join(tmpdir(), `no-desk-users-${process.pid}`) } });
 });
 
 test("an attached terminal titles a hold only while it waits, and says each decision once", () => {
@@ -755,11 +834,16 @@ test("the gateway runs nothing until the session's user is bound, then records t
     assert.deepEqual([started.body.user, started.body.uid, started.body.user_source], ["alice", 1001, "kernel"]);
     assert.ok(started.body.lease_id);
     assert.equal(started.body.campaign_id, started.body.lease_id);
-    assert.notEqual((await mcp({ authorization: "Bearer tok" })).status, 403);
+    assert.ok(started.body.token && started.body.token !== "tok", "the start gives its owner the session's own token");
+    assert.equal((await mcp({ authorization: "Bearer tok" })).status, 401, "once the session starts, the pinned token is not one");
+    const own = (await mcp({ authorization: `Bearer ${started.body.token}` })).status;
+    assert.ok(own !== 401 && own !== 403, `the session's token is: ${own}`);
     assert.equal(gw.identity.uid, 1001);
 
     kernel.set({ uid: 1002, gid: 1002, pid: 888 });
-    assert.equal((await askSessionDoor(gw.door.path, { start: true })).body.error, "session_belongs_to_another_user");
+    const other = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(other.body.error, "session_belongs_to_another_user");
+    assert.equal(other.body.token, undefined);
 
     // A classified turn, as the inference plane records one, so the call mints its turn's lease.
     gw.turnState.set(gw.identity.session, 0, { envelope: "ReadOnly", category: "Investigation" });
@@ -787,6 +871,116 @@ test("the gateway runs nothing until the session's user is bound, then records t
   } finally {
     if (!closed) await gw.close();
     await new Promise((r) => gw.httpServer.close(() => r()));
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("another desk user cannot call into a live session: no token at the door, and the pinned one opens neither /mcp nor model calls, under any profile", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-token-"));
+  const kernel = fakeKernel();
+  const deskUsers = join(dir, "desk-users");
+  writeFileSync(deskUsers, "alice\nbob\n");
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-token",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+    GATEWAY_MODEL_AUTH: "off",
+    GATEWAY_DESK_USERS_FILE: deskUsers,
+    GATEWAY_SESSION_DOOR: doorPath(dir),
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec, sessionDoor: { readPeer: kernel.readPeer, lookupAccount } });
+  await gw.door.listen();
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${gw.httpServer.address().port}`;
+  const mcp = (token) =>
+    fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+  const model = (token) =>
+    fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: "m", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+    });
+  try {
+    kernel.set({ uid: 1001, gid: 1001, pid: 41 });
+    const alice = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(alice.status, 200);
+    const token = alice.body.token;
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal((await askSessionDoor(gw.door.path, { start: true })).body.token, token, "the owner gets the same token again");
+    assert.equal((await askSessionDoor(gw.door.path)).body.token, undefined, "show never carries it");
+
+    kernel.set({ uid: 1002, gid: 1002, pid: 42 });
+    const bob = await askSessionDoor(gw.door.path, { start: true });
+    assert.deepEqual([bob.status, bob.body.error, bob.body.token], [403, "session_belongs_to_another_user", undefined]);
+    assert.equal((await askSessionDoor(gw.door.path)).body.token, undefined);
+
+    // Bob holds what a desk user could read before: the pinned token.
+    assert.equal((await mcp("tok")).status, 401, "the pinned token does not reach the session's tools");
+    assert.equal((await model("tok")).status, 401, "nor its model calls, whatever GATEWAY_MODEL_AUTH says");
+    assert.equal((await mcp("")).status, 401);
+
+    const tools = await mcp(token);
+    assert.ok(![401, 403].includes(tools.status), `the session's token reaches its tools: ${tools.status}`);
+    assert.notEqual((await model(token)).status, 401, "and its model calls");
+  } finally {
+    await gw.close().catch(() => {});
+    await new Promise((r) => gw.httpServer.close(() => r()));
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("the guest harness is launched with the session's token, minted when the door binds the session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-guest-token-"));
+  const kernel = fakeKernel();
+  kernel.set({ uid: 1001, gid: 1001, pid: 43 });
+  const gw = createUnifiedGateway({
+    env: {
+      AUDIT_DB: join(dir, "audit.db"),
+      GAS_POLICY_ENGINES: "none",
+      GAS_LAYOUT: "user",
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: "gw-guest-token",
+      AXIS_USER: "alice",
+      LEMON_CLASSIFY: "off",
+      GATEWAY_MCP_TOKEN: "tok",
+      GATEWAY_MODEL_AUTH: "token",
+      GATEWAY_SESSION_DOOR: doorPath(dir),
+      SANDBOX_SOCKET: join(dir, "helper.sock"),
+      HARNESS_IN_VM: "1",
+      HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "hi"]),
+    },
+    exec: okExec,
+    sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+  });
+  gw.sandbox.warm = async () => null;
+  const bearer = () => JSON.parse(gw.sandbox.harnessLaunch.mcpJson).mcpServers.axis.headers.Authorization;
+  try {
+    assert.equal(bearer(), "Bearer tok", "before the start, the launch has the pinned token, which opens nothing in a session");
+    await gw.door.listen();
+    const r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.equal(r.status, 200);
+    assert.equal(bearer(), `Bearer ${r.body.token}`);
+    assert.equal(gw.sandbox.harnessLaunch.env.ANTHROPIC_API_KEY, r.body.token, "its model calls carry it too");
+  } finally {
+    await gw.close().catch(() => {});
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     } catch (e) {

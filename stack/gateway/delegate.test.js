@@ -276,8 +276,10 @@ test("behind a session door, a subagent acts as the user the kernel named: its c
   const desk = { uid: 2001, gid: 2001, pid: 4242 };
   await withDelegation(
     async ({ gw, post, rows, lease }) => {
-      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
-      assert.equal(await post(conversation("run the tests")), 200);
+      const started = await askSessionDoor(gw.door.path, { start: true });
+      assert.equal(started.status, 200);
+      assert.equal(await post(conversation("run the tests")), 401, "behind a door, model calls need the session's token");
+      assert.equal(await post(conversation("run the tests"), { authorization: `Bearer ${started.body.token}` }), 200);
       await gw.runTool("pytest -q");
 
       const out = await gw.delegate("run the tests RUN<<pytest -x>>");

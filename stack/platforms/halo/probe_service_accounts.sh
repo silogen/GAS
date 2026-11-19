@@ -14,6 +14,8 @@
 # and gas-sandbox: then the desk user must not reach it, and no TCP port either;
 # the session door's answer below is what shows the gateway up.
 set -uo pipefail
+# shellcheck source=service_env.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/service_env.sh"
 
 [ "$(id -u)" != 0 ] || { echo "run as the desk user, not root" >&2; exit 2; }
 PORT="${GAS_PORT:-13400}"
@@ -127,9 +129,19 @@ if [ -e /etc/systemd/system/gas-approver.service ]; then
 else
   expect_group gas-broker-approver gas-broker
 fi
-expect_group gas-session gas "$(id -un)"
-! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
 [ "$VM" = 0 ] || expect_group gas-channel-socket gas gas-sandbox
+# gas-session holds gas and every desk user. An install from before desk-users
+# held gas and the one account running this probe.
+if [ -r /etc/gas/desk-users ]; then
+  mapfile -t desks < <(desk_users_in /etc/gas/desk-users)
+  if [ "${#desks[@]}" -gt 0 ]; then ok "desk users: ${desks[*]}"; else bad "/etc/gas/desk-users names no desk user"; fi
+  expect_group gas-session gas "${desks[@]}"
+  if printf '%s\n' "${desks[@]}" | grep -qx "$(id -un)"; then ok "$(id -un) is a desk user"; else bad "$(id -un) is not listed in /etc/gas/desk-users"; fi
+  ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "${desks[@]}"
+else
+  expect_group gas-session gas "$(id -un)"
+  ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
+fi
 in_group=0
 for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
@@ -200,8 +212,11 @@ seen="$(/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs show --door "$
 [ "$seen" = "$(id -u) $(id -un)" ] && ok "the session door names this caller uid $(id -u) ($(id -un)), from the kernel" \
   || bad "the session door named this caller '${seen:-nothing}', not uid $(id -u) ($(id -un))"
 
+denied "cannot read the gateway's own /mcp token (a session's comes from the door)" head -c1 /etc/gas/mcp-token
+id -nG | tr ' ' '\n' | grep -qx gas-users && bad "$(id -un) is still in gas-users (log in again after the install)" \
+  || ok "$(id -un) is not in gas-users"
+
 echo "== what the desk user still needs =="
-allowed "can read the /mcp token (gas-users; log in again after the install)" head -c1 /etc/gas/mcp-token
 if [ -e /var/lib/gas-audit/audit.db ]; then
   allowed "can read the ledger snapshot (gas-audit)" sh -c 'head -c 15 /var/lib/gas-audit/audit.db | grep -q "SQLite format"'
 else

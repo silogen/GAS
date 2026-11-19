@@ -92,7 +92,7 @@ function kept(text) {
 
 test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
   const keys = sh("installer_keys").split("\n").filter(Boolean);
-  for (const k of ["GAS_LAYOUT", "GAS_PROFILE", "AXIS_USER", "GATEWAY_PORT", "DEFENSECLAW_URL", "DEFENSECLAW_CONSULT", "GAS_POLICY_ENGINES", "APPROVER_GATEWAY_SOCKET", "AXIS_CATALOG", "GAS_MCP_SERVERS", "GATEWAY_CREDENTIAL_PROXY", "GAS_SIGNIN_SOCK", "HARNESS_IN_VM"]) {
+  for (const k of ["GAS_LAYOUT", "GAS_PROFILE", "AXIS_USER", "GATEWAY_DESK_USERS_FILE", "GATEWAY_PORT", "DEFENSECLAW_URL", "DEFENSECLAW_CONSULT", "GAS_POLICY_ENGINES", "APPROVER_GATEWAY_SOCKET", "AXIS_CATALOG", "GAS_MCP_SERVERS", "GATEWAY_CREDENTIAL_PROXY", "GAS_SIGNIN_SOCK", "HARNESS_IN_VM"]) {
     assert.ok(keys.includes(k), k);
   }
   for (const k of ["FRONTIER_AUTH_KEY", "FRONTIER_UPSTREAM", "AXIS_SELECTOR_MODEL", "GAS_HARNESS_TOOLS", "AXIS_POLICY"]) {
@@ -200,6 +200,7 @@ test("the installed gateway serves the session door, with the helper that names 
     assert.equal(gateway.GATEWAY_SESSION_DOOR, "/run/gas-session/door.sock", profile);
     assert.equal(gateway.GATEWAY_SESSION_DOOR_GID, "961", profile);
     assert.equal(gateway.GAS_PEERCRED_BIN, "/opt/gas/bin/gas-peercred", profile);
+    assert.equal(gateway.GATEWAY_DESK_USERS_FILE, "/etc/gas/desk-users", profile);
   }
 });
 
@@ -633,6 +634,26 @@ test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning
   const { gateway } = generated({ harness: "vm", harnessArgv: defaultArgvText(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"]), extra: ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"] });
   assert.ok(JSON.parse(gateway.HARNESS_ARGV).includes("mcp__axis__permission"), "the launch that asks the permission tool");
   assert.equal(gateway.GAS_PLANNING, "on", "goes with the gateway that serves it");
+});
+
+test("the desk-users file keeps one account per line, and a bad line or a symlink fails", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  const file = join(dir, "desk-users");
+  try {
+    assert.equal(sh(`desk_users_in ${q(join(dir, "missing"))}`), "");
+    assert.equal(sh(`write_desk_users ${q(file)} alice bob alice; desk_users_in ${q(file)}`), "alice\nbob\n");
+    const bad = spawnSync("bash", ["-c", `set -euo pipefail\n. ${q(SERVICE_ENV)}\nwrite_desk_users ${q(file)} 'alice bob'`], { encoding: "utf8" });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /not a desk user name/);
+    assert.equal(sh(`desk_users_in ${q(file)}`), "alice\nbob\n", "a refused write leaves the file");
+    const link = join(dir, "linked");
+    spawnSync("bash", ["-c", `ln -s ${q(file)} ${q(link)}`], { encoding: "utf8" });
+    const linked = spawnSync("bash", ["-c", `set -euo pipefail\n. ${q(SERVICE_ENV)}\ndesk_users_in ${q(link)}`], { encoding: "utf8" });
+    assert.notEqual(linked.status, 0);
+    assert.match(linked.stderr, /symlink/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("--harness vm without an argv, or with one that is not a JSON array of strings, is refused by the gateway's own check", { skip }, () => {
