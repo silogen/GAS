@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -22,49 +23,82 @@ func currentUser() (*windows.SID, error) {
 }
 
 // pipeSDDL grants the pipe to sid alone: no inherited ACEs, no SYSTEM, no
-// Administrators. Remote clients are rejected by go-winio by default.
+// Administrators. Remote clients are rejected by go-winio by default. Its
+// low label lets sid's processes at low integrity write to it too: gas.ps1
+// runs the gateway there, so that it cannot write the ledger or reach the
+// pipes it is not for, which keep the default medium label.
 func pipeSDDL(sid *windows.SID) string {
-	return "D:P(A;;GA;;;" + sid.String() + ")"
+	return "D:P(A;;GA;;;" + sid.String() + ")S:(ML;;NW;;;LW)"
 }
 
-// peerSID is the Windows counterpart of SO_PEERCRED: the user of the process
-// at the other end of the pipe, read from its token rather than trusted from
-// the request.
-func peerSID(conn net.Conn) (*windows.SID, uint32, error) {
-	return pipeEndSID(conn, "client", windows.GetNamedPipeClientProcessId)
+// pipeEnd is who is at one end of a pipe: the user and integrity level of
+// that process, read from its token rather than trusted from the request.
+type pipeEnd struct {
+	sid       *windows.SID
+	integrity uint32
+	pid       uint32
 }
 
-// serverSID is the user of the process serving the pipe conn is connected
-// to, so a client does not talk to a pipe someone else created first.
-func serverSID(conn net.Conn) (*windows.SID, uint32, error) {
-	return pipeEndSID(conn, "server", windows.GetNamedPipeServerProcessId)
+// peer is the Windows counterpart of SO_PEERCRED: the process at the other
+// end of the pipe.
+func peer(conn net.Conn) (pipeEnd, error) {
+	return pipeEndOf(conn, "client", windows.GetNamedPipeClientProcessId)
 }
 
-func pipeEndSID(conn net.Conn, end string, pidOf func(windows.Handle, *uint32) error) (*windows.SID, uint32, error) {
+// server is the process serving the pipe conn is connected to, so a client
+// does not talk to a pipe someone else created first.
+func server(conn net.Conn) (pipeEnd, error) {
+	return pipeEndOf(conn, "server", windows.GetNamedPipeServerProcessId)
+}
+
+func pipeEndOf(conn net.Conn, end string, pidOf func(windows.Handle, *uint32) error) (pipeEnd, error) {
+	var e pipeEnd
 	fd, ok := conn.(interface{ Fd() uintptr })
 	if !ok {
-		return nil, 0, errors.New("pipe connection exposes no handle")
+		return e, errors.New("pipe connection exposes no handle")
 	}
-	var pid uint32
-	if err := pidOf(windows.Handle(fd.Fd()), &pid); err != nil {
-		return nil, 0, fmt.Errorf("%s pid: %w", end, err)
+	if err := pidOf(windows.Handle(fd.Fd()), &e.pid); err != nil {
+		return e, fmt.Errorf("%s pid: %w", end, err)
 	}
-	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, e.pid)
 	if err != nil {
-		return nil, pid, fmt.Errorf("open %s: %w", end, err)
+		return e, fmt.Errorf("open %s: %w", end, err)
 	}
 	defer windows.CloseHandle(proc)
 	var token windows.Token
 	if err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &token); err != nil {
-		return nil, pid, fmt.Errorf("%s token: %w", end, err)
+		return e, fmt.Errorf("%s token: %w", end, err)
 	}
 	defer token.Close()
 	user, err := token.GetTokenUser()
 	if err != nil {
-		return nil, pid, err
+		return e, err
 	}
-	sid, err := user.User.Sid.Copy()
-	return sid, pid, err
+	if e.sid, err = user.User.Sid.Copy(); err != nil {
+		return e, err
+	}
+	e.integrity, err = integrityLevel(token)
+	return e, err
+}
+
+// integrityLevel is the RID of token's mandatory label (0x1000 low, 0x2000
+// medium, 0x3000 high).
+func integrityLevel(token windows.Token) (uint32, error) {
+	var n uint32
+	windows.GetTokenInformation(token, windows.TokenIntegrityLevel, nil, 0, &n)
+	if n < uint32(unsafe.Sizeof(windows.Tokenmandatorylabel{})) {
+		return 0, errors.New("token has no integrity level")
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(token, windows.TokenIntegrityLevel, &buf[0], n, &n); err != nil {
+		return 0, fmt.Errorf("integrity level: %w", err)
+	}
+	sid := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0])).Label.Sid
+	count := sid.SubAuthorityCount()
+	if count == 0 {
+		return 0, errors.New("integrity label has no RID")
+	}
+	return sid.SubAuthority(uint32(count - 1)), nil
 }
 
 // ownedBy reports whether path's owner is sid, as the Linux helper requires

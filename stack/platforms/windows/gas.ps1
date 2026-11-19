@@ -13,16 +13,23 @@
                     verify the host tools, the guest image and DefenseClaw,
                     and build the harness drive: the Claude Code Linux runs,
                     for the session VM (also for the host, for HARNESS_IN_VM=0)
-  gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway,
-                    which starts Claude Code in the session VM, on a terminal
+  gas.ps1 start     start DefenseClaw, the broker, the approver, the sandbox
+                    helper and the gateway (at low integrity), which starts
+                    Claude Code in the session VM, on a terminal. While the
+                    ledger holds work you can resume, say which:
+                    -NewWork, or -Resume <root>
+                    (the start lists them otherwise)
   gas.ps1 claude    attach to Claude Code in the session VM (Ctrl-] detaches;
                     it goes on); -Prompt types one task into it and waits for it
   gas.ps1 approve   decide held turns and commands, from a second terminal:
                     approve [list] | approve approve <id> | approve deny <id> |
                     approve stop <session>
   gas.ps1 status    what is running, and where the results are
-  gas.ps1 stop      stop the gateway (syncs leases back), the helper, DefenseClaw
+  gas.ps1 stop      stop the gateway (syncs leases back), the helper, the
+                    approver, DefenseClaw, then the broker
   gas.ps1 e2e       two Claude Code turns in a fresh session, then check the ledger
+                    and what the gateway, at low integrity, can reach
+                    and what the gateway, at low integrity, can reach
   gas.ps1 check     what install would do; installs nothing
   gas.ps1 uninstall stop everything and delete GAS home (the repo stays)
 
@@ -37,6 +44,8 @@ param(
   [string]$From = "",
   [string]$Model = "",
   [string]$Upstream = "",
+  [string]$Resume = "",
+  [switch]$NewWork,
   [switch]$NoDefenseClaw,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -64,8 +73,17 @@ $GwPipe = "\\.\pipe\gas-gateway-$env:USERNAME"
 $Harness = Join-Path $Vmm "harness.ext4"
 # Claude Code runs in the session VM unless HARNESS_IN_VM=0 asks for the host.
 $InVm = "$env:HARNESS_IN_VM".Trim() -ne "0"
+# The gateway runs at low integrity and reaches only $Pipe, $GwPipe (its own)
+# and the two pipes the helper relays at low ($ApproverPipe, $BrokerPipe);
+# the approver and the broker serve them on the medium pipes behind.
 $ApproverPipe = "\\.\pipe\gas-approver-gateway-$env:USERNAME"
+$ApproverPrivate = "\\.\pipe\gas-approver-relayed-$env:USERNAME"
 $AdminPipe = "\\.\pipe\gas-approver-admin-$env:USERNAME"
+$BrokerPipe = "\\.\pipe\gas-broker-gateway-$env:USERNAME"
+$BrokerPrivate = "\\.\pipe\gas-broker-relayed-$env:USERNAME"
+$BrokerHelperPipe = "\\.\pipe\gas-broker-helper-$env:USERNAME"
+$BrokerApproverPipe = "\\.\pipe\gas-broker-approver-$env:USERNAME"
+$BrokerProxyPipe = "\\.\pipe\gas-broker-proxy-$env:USERNAME"
 $Lemonade = if ($Upstream) { $Upstream } elseif ($env:LEMON_UPSTREAM) { $env:LEMON_UPSTREAM } else { "http://127.0.0.1:13305" }
 
 function Say($m) { Write-Host "[gas] $m" }
@@ -436,8 +454,10 @@ function Wait-Until([scriptblock]$ok, [int]$seconds, [int]$watchPid, [string]$wh
 # Start-Process hands the child every inheritable handle we hold, the
 # caller's stdout pipe included, so a daemon started that way keeps the
 # caller of gas.ps1 start waiting until it exits. This passes only NUL and
-# the two log files.
-function Start-Daemon([string]$exe, [string[]]$argv, [string]$out, [string]$err, [string]$cwd) {
+# the two log files. -Low starts it at low integrity, as Linux runs the
+# gateway under an account of its own: it can then write only what is
+# labelled low, and reach only pipes that are (Set-LowLabel, the helper's).
+function Start-Daemon([string]$exe, [string[]]$argv, [string]$out, [string]$err, [string]$cwd, [switch]$Low) {
   if (-not ("GasSpawn" -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
@@ -462,15 +482,43 @@ public static class GasSpawn {
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern IntPtr CreateFileW(string name, uint access, uint share, ref SECURITY_ATTRIBUTES sa, uint disposition, uint flags, IntPtr template);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] struct SID_AND_ATTRIBUTES { public IntPtr sid; public int attrs; }
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, int access, out IntPtr tok);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool DuplicateTokenEx(IntPtr tok, int access, IntPtr sa, int level, int type, out IntPtr dup);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSidW(string s, out IntPtr sid);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern int GetLengthSid(IntPtr sid);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr tok, int cls, ref SID_AND_ATTRIBUTES info, int len);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcessAsUserW(IntPtr tok, string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+  // This process's token at low integrity (S-1-16-4096).
+  static IntPtr LowToken() {
+    IntPtr tok, dup, sid;
+    // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
+    const int access = 0x1 | 0x2 | 0x8 | 0x80;
+    if (!OpenProcessToken(GetCurrentProcess(), access, out tok)) throw new Win32Exception();
+    try {
+      // SecurityImpersonation, TokenPrimary
+      if (!DuplicateTokenEx(tok, access, IntPtr.Zero, 2, 1, out dup)) throw new Win32Exception();
+    } finally { CloseHandle(tok); }
+    if (!ConvertStringSidToSidW("S-1-16-4096", out sid)) throw new Win32Exception();
+    try {
+      // TokenIntegrityLevel, SE_GROUP_INTEGRITY
+      var label = new SID_AND_ATTRIBUTES { sid = sid, attrs = 0x20 };
+      if (!SetTokenInformation(dup, 25, ref label, Marshal.SizeOf(typeof(SID_AND_ATTRIBUTES)) + GetLengthSid(sid))) throw new Win32Exception();
+    } finally { LocalFree(sid); }
+    return dup;
+  }
   static IntPtr Open(string path, uint access, uint disposition) {
     var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), inherit = true };
     IntPtr h = CreateFileW(path, access, 3, ref sa, disposition, 0x80, IntPtr.Zero);
     if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
     return h;
   }
-  public static int Start(string exe, string cmdline, string cwd, string outPath, string errPath) {
+  public static int Start(string exe, string cmdline, string cwd, string outPath, string errPath, bool low) {
     IntPtr[] hs = { Open("NUL", 0x80000000, 3), Open(outPath, 0x40000000, 2), Open(errPath, 0x40000000, 2) };
-    IntPtr size = IntPtr.Zero, list = IntPtr.Zero, arr = Marshal.AllocHGlobal(IntPtr.Size * 3);
+    IntPtr size = IntPtr.Zero, list = IntPtr.Zero, arr = Marshal.AllocHGlobal(IntPtr.Size * 3), tok = IntPtr.Zero;
     try {
       for (int i = 0; i < 3; i++) Marshal.WriteIntPtr(arr, i * IntPtr.Size, hs[i]);
       InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
@@ -484,10 +532,19 @@ public static class GasSpawn {
       si.attrs = list;
       PROCESS_INFORMATION pi;
       // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE (hidden): console-interrupt needs a console to send Ctrl+C to.
-      if (!CreateProcessW(exe, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x80010, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception(Marshal.GetLastWin32Error(), exe);
+      const int flags = 0x80010;
+      bool ok;
+      if (low) {
+        tok = LowToken();
+        ok = CreateProcessAsUserW(tok, exe, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref si, out pi);
+      } else {
+        ok = CreateProcessW(exe, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref si, out pi);
+      }
+      if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), exe);
       CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
       return pi.pid;
     } finally {
+      if (tok != IntPtr.Zero) CloseHandle(tok);
       if (list != IntPtr.Zero) { DeleteProcThreadAttributeList(list); Marshal.FreeHGlobal(list); }
       Marshal.FreeHGlobal(arr);
       foreach (var h in hs) CloseHandle(h);
@@ -499,8 +556,55 @@ public static class GasSpawn {
   $q = { param($a) if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a } }
   $line = (@($exe) + @($argv) | ForEach-Object { & $q $_ }) -join " "
   if (-not $cwd) { $cwd = (Get-Location).Path }
-  $id = [GasSpawn]::Start($exe, $line, $cwd, $out, $err)
+  $id = [GasSpawn]::Start($exe, $line, $cwd, $out, $err, [bool]$Low)
   return [pscustomobject]@{ Id = $id }
+}
+
+# Lets a low-integrity process (the gateway) write below $dir, existing
+# files included; everything else of the desk user's stays medium.
+function Set-LowLabel([string]$dir) {
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  # What is created below a labelled directory inherits the label.
+  if ("$(& icacls $dir)" -match "Mandatory Label\\Low Mandatory Level:\(OI\)\(CI\)") { return }
+  & icacls $dir /setintegritylevel "(OI)(CI)L" /T /C /Q | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "could not label $dir low (icacls exit $LASTEXITCODE)" }
+}
+
+# The state root: lease directories, with the gateway's marks beside it
+# (<root>.heads, .in-sandbox, .project), all in the directory the gateway may
+# write. The ledger stays outside it, in $data.
+function Get-StateRoot([string]$data) { Join-Path $data "gateway\state" }
+
+# The work this session's start offered to resume instead of binding
+# (axis.lineage.resume_offer), one line each; nothing when it offered none.
+function Get-ResumeOffer([string]$ledger, [string]$session) {
+  # No double quote: Windows PowerShell does not pass one to a program intact.
+  $q = @'
+const db = new (require('better-sqlite3'))(process.argv[1], { readonly: true });
+const row = db.prepare(`SELECT data FROM events WHERE event = 'axis.lineage.resume_offer' AND json_extract(data, '$.identity.session') = ? ORDER BY id DESC LIMIT 1`).get(process.argv[2]);
+const when = (s) => (Number.isFinite(s) ? new Date(s * 1000).toISOString().slice(0, 16).replace('T', ' ') : '?');
+for (const c of row ? JSON.parse(row.data).candidates ?? [] : []) console.log(`${c.lease_id}  last active ${when(c.last_active)}, started ${when(c.started_at)}`);
+'@
+  Push-Location $Stack
+  try { return @(& (Get-NodeExe) -e $q $ledger $session) } finally { Pop-Location }
+}
+
+# An earlier gas.ps1 kept the gateway's files beside the ledger, in $data:
+# the state root and its marks, and what it keeps beside its AUDIT_DB (the
+# agent id, composed policies, the resume wallet).
+function Move-GatewayFiles([string]$data) {
+  $gw = Join-Path $data "gateway"
+  New-Item -ItemType Directory -Force -Path $gw | Out-Null
+  $moved = @()
+  foreach ($name in "state", "state.heads", "state.in-sandbox", "state.project", "audit.agents", "audit.policies", "audit.wallet.json") {
+    $old = Join-Path $data $name; $new = Join-Path $gw $name
+    if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $new)) {
+      Move-Item -LiteralPath $old -Destination $new -ErrorAction Stop
+      $moved += $name
+    }
+  }
+  if ($moved) { Say "moved the gateway's $($moved -join ', ') from $data to $gw" }
+  New-Item -ItemType Directory -Force -Path (Get-StateRoot $data) | Out-Null
 }
 
 function Test-Port($p) {
@@ -571,7 +675,8 @@ function Start-Helper([string]$state) {
   if (PidOf "helper") { return }
   $vr = New-VmRoot
   $log = Join-Path $Logs "helper.log"
-  $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace")
+  $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace",
+    "-broker", $BrokerHelperPipe, "-relay", "$BrokerPipe=$BrokerPrivate", "-relay", "$ApproverPipe=$ApproverPrivate")
   # Each VM mounts the harness drive, and the guest's 127.0.0.1:13400 reaches
   # the gateway's pipe through the helper.
   if ($InVm) { $hargs += @("-harness", $Harness, "-harness-pipe", $GwPipe) }
@@ -581,23 +686,53 @@ function Start-Helper([string]$state) {
   Say "sandbox helper on $Pipe (pid $($p.Id))"
 }
 
+# Linux runs the broker as its own user (platforms/halo/install_broker.sh),
+# the ledger's only writer. Creating a user needs an administrator, so here it
+# runs as the desk user and the gateway runs below it, at low integrity: the
+# gateway cannot write the ledger, and reaches only the broker's gateway pipe,
+# through the helper's relay. Its helper and approver pipes stay medium.
+function Start-Broker([string]$data) {
+  if (PidOf "broker") { return }
+  $n = Get-NodeExe
+  $saved = @{}
+  $benv = @{ BROKER_AUDIT_DB = (Join-Path $data "audit.db"); BROKER_GATEWAY_SOCKET = $BrokerPrivate; BROKER_HELPER_SOCKET = $BrokerHelperPipe
+    BROKER_APPROVER_SOCKET = $BrokerApproverPipe; BROKER_PROXY_SOCKET = $BrokerProxyPipe }
+  foreach ($k in $benv.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); Set-Item "Env:$k" $benv[$k] }
+  $log = Join-Path $Logs "broker.log"
+  try {
+    $p = Start-Daemon $n @("broker\brokerd.mjs") (Join-Path $Logs "broker.out") $log $Stack
+  } finally {
+    foreach ($k in $saved.Keys) {
+      if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $saved[$k] }
+    }
+  }
+  Set-Content -Path (Join-Path $Run "broker.pid") -Value $p.Id
+  Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "broker listening" } 60 $p.Id "broker" $log
+  Say "broker (pid $($p.Id)), the ledger's only writer: $(Join-Path $data 'audit.db')"
+}
+
 # Linux runs the approver as its own user so the gateway cannot approve its
 # own turns; creating that user needs an administrator, so here it runs as
-# the desk user. Commands in the VM cannot reach its pipes.
+# the desk user, above the low-integrity gateway: the gateway reaches its
+# gateway pipe only (through the helper's relay), not its admin pipe, and a
+# turn is approved only once the approver has recorded it with the broker.
+# Commands in the VM cannot reach its pipes.
 function Start-Approver {
   if (PidOf "approver") { return }
   $n = Get-NodeExe
   $dir = Join-Path $GasHome "approver"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
-  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPrivate
   $env:APPROVER_ADMIN_SOCKET = $AdminPipe
+  $env:APPROVER_BROKER_SOCKET = $BrokerApproverPipe
   $env:APPROVER_LOG = Join-Path $dir "decisions.jsonl"
   if (-not $env:APPROVER_TIMEOUT_S) { $env:APPROVER_TIMEOUT_S = "600" }
   $log = Join-Path $Logs "approver.log"
   $p = Start-Daemon $n @("approver\approverd.mjs") (Join-Path $Logs "approver.out") $log $Stack
   Set-Content -Path (Join-Path $Run "approver.pid") -Value $p.Id
   Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "approver listening" } 30 $p.Id "approver" $log
-  Remove-Item Env:APPROVER_ADMIN_SOCKET, Env:APPROVER_LOG -ErrorAction SilentlyContinue
+  Remove-Item Env:APPROVER_ADMIN_SOCKET, Env:APPROVER_LOG, Env:APPROVER_BROKER_SOCKET -ErrorAction SilentlyContinue
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   Say "approver on $AdminPipe (pid $($p.Id)); held turns: gas.ps1 approve list"
 }
 
@@ -610,9 +745,22 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:AXIS_POLICY_DIR = Join-Path $Stack "platforms\halo"
   $env:AXIS_POLICY = Join-Path $Stack "platforms\halo\axis-policy-readonly.yaml"
   $env:AXIS_CATALOG = Join-Path $Stack "catalog\deskside.catalog.json"
-  $env:AUDIT_DB = Join-Path $data "audit.db"
-  $env:AXIS_STATE_ROOT = Join-Path $data "state"
+  # The broker writes the ledger, $data\audit.db, and the gateway never opens
+  # it: its AUDIT_DB only places its own files (fallback, debug log, plans)
+  # in a directory it can write at low integrity.
+  $env:GAS_BROKER_SOCKET = $BrokerPipe
+  $env:AUDIT_DB = Join-Path $data "gateway\audit.db"
+  $env:AXIS_STATE_ROOT = Get-StateRoot $data
   $env:AXIS_SESSION = $session
+  # Resume is explicit, as on Linux (gas claude --new-work | --resume): for
+  # this start only, never standing configuration.
+  Remove-Item Env:AXIS_NEW_WORK, Env:AXIS_LEASE_ID -ErrorAction SilentlyContinue
+  if ($NewWork -and $Resume) { Fail "-NewWork and -Resume <root> exclude each other" }
+  if ($NewWork) { $env:AXIS_NEW_WORK = "1" }
+  if ($Resume) {
+    if ($Resume -notmatch '^[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}$') { Fail "-Resume $Resume is not a lease id" }
+    $env:AXIS_LEASE_ID = $Resume
+  }
   $env:AXIS_USER = $env:USERNAME
   $env:AXIS_TENANT = "client-deskside"
   $env:LEMON_UPSTREAM = $Lemonade
@@ -751,7 +899,8 @@ function Start-Gas([string]$data, [string]$session) {
   if ($InVm) {
     if (-not (Get-HarnessVersion)) { Fail "no harness drive built for this release: run gas.ps1 install" }
   } elseif (Test-Port $Port) { Fail "port $Port is in use by another program; set GATEWAY_PORT" }
-  New-Item -ItemType Directory -Force -Path $Run, $Logs, (Join-Path $data "state"), (Join-Path $GasHome "cwd") | Out-Null
+  New-Item -ItemType Directory -Force -Path $Run, $Logs, $data, (Join-Path $GasHome "cwd") | Out-Null
+  Move-GatewayFiles $data
   Set-GatewayEnv $data $session
   Set-ClaudeLaunch $n
   Push-Location $Stack
@@ -760,16 +909,40 @@ function Start-Gas([string]$data, [string]$session) {
     if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
   } finally { Pop-Location }
   if (-not $NoDefenseClaw) { Start-DefenseClaw }
+  Start-Broker $data
   Start-Approver
-  Start-Helper (Join-Path $data "state")
+  Start-Helper (Get-StateRoot $data)
+  # What the low-integrity gateway may write: its own files, the state root
+  # (lease directories, shared with the helper) and what it keeps beside it,
+  # and its temporary files.
+  $gw = Join-Path $data "gateway"
+  Set-LowLabel $gw
+  New-Item -ItemType Directory -Force -Path (Join-Path $gw "tmp") | Out-Null
+  $tmp = @($env:TEMP, $env:TMP)
+  $env:TEMP = $env:TMP = Join-Path $gw "tmp"
   $log = Join-Path $Logs "gateway.log"
-  $p = Start-Daemon $n @("gateway\unified_server.js") (Join-Path $Logs "gateway.out") $log $Stack
+  try {
+    $p = Start-Daemon $n @("gateway\unified_server.js") (Join-Path $Logs "gateway.out") $log $Stack -Low
+  } finally { $env:TEMP, $env:TMP = $tmp }
   Set-Content -Path (Join-Path $Run "gateway.pid") -Value $p.Id
+  $ledger = Join-Path $data "audit.db"
   if ($InVm) {
-    # The gateway boots the session VM before it says Claude Code is up there.
-    Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
+    # The gateway boots the session VM before it says Claude Code is up there,
+    # once the session is bound to its work. While the ledger holds work to
+    # resume, a start that names none binds none, and boots nothing.
+    Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-|guest harness start requested" } 300 $p.Id "Claude Code in the session VM" $log
+    if ((Get-Content $log -Raw) -notmatch "terminal in sbx-") {
+      $offer = Get-ResumeOffer $ledger $session
+      if ($offer) {
+        Stop-Gas
+        Say "the ledger holds work you can resume (the last active first):"
+        $offer | ForEach-Object { Say "  $_" }
+        Fail "start again with -Resume <root> to go on with one, or -NewWork"
+      }
+      Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
+    }
     @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
-    Say "gateway on $GwPipe (pid $($p.Id)), session $session, ledger $env:AUDIT_DB"
+    Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
     return
   }
@@ -777,7 +950,7 @@ function Start-Gas([string]$data, [string]$session) {
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
   @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
-  Say "gateway on 127.0.0.1:$Port (pid $($p.Id)), session $session, ledger $env:AUDIT_DB"
+  Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, ledger $ledger"
 }
 
 # What the running session was started with: Claude Code in the session VM
@@ -817,6 +990,14 @@ function Stop-Gas {
   foreach ($name in "helper", "approver", "defenseclaw") {
     $p = PidOf $name
     if ($p) { Stop-Process -Id $p -Force; Remove-Item (Join-Path $Run "$name.pid") -Force; Say "$name stopped" }
+  }
+  # Last, once nothing writes to it any more; Ctrl+C lets it close the ledger.
+  $b = PidOf "broker"
+  if ($b) {
+    & (Join-Path $Vmm "console-interrupt.exe") $b | Out-Null
+    for ($i = 0; $i -lt 100 -and (Get-Process -Id $b -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    if (Get-Process -Id $b -ErrorAction SilentlyContinue) { Stop-Process -Id $b -Force; Say "broker did not stop in 10 s; killed" } else { Say "broker stopped" }
+    Remove-Item (Join-Path $Run "broker.pid") -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -909,7 +1090,7 @@ function Show-Result([string]$jsonl) {
 }
 
 function Show-Status {
-  foreach ($name in "defenseclaw", "approver", "helper", "gateway") {
+  foreach ($name in "defenseclaw", "broker", "approver", "helper", "gateway") {
     $p = PidOf $name
     Say ("{0,-12} {1}" -f $name, $(if ($p) { "running (pid $p)" } else { "stopped" }))
   }
@@ -917,7 +1098,7 @@ function Show-Status {
   if ((PidOf "gateway") -and (Test-Path $sf)) {
     $s = Get-Content $sf -Raw | ConvertFrom-Json
     Say "session $($s.session), model $($s.model) at $($s.upstream), Claude Code $(if ($s.harness -eq 'vm') { 'in the session VM (gas.ps1 claude attaches)' } else { 'on the host' })"
-    Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Join-Path $s.data 'state')"
+    Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Get-StateRoot $s.data)"
   }
 }
 
@@ -1005,25 +1186,52 @@ switch ($Command) {
     if ($InVm) {
       # Typed into Claude Code's own interface in the session VM, one turn each.
       Say "turns 1 (an investigation: ReadOnly) and 2 (a local build step: ExecuteLocal), typed into Claude Code in the session VM"
-      $r = Invoke-VmTasks @($t1, $t2) $env:AUDIT_DB (Join-Path $d "terminal.bin") -RequireToolcall
+      $r = Invoke-VmTasks @($t1, $t2) (Join-Path $d "audit.db") (Join-Path $d "terminal.bin") -RequireToolcall
       Say "  terminal_task exit $r"
     } else {
       Say "turn 1 (an investigation: ReadOnly)"; $r1 = Invoke-Claude $t1 (Join-Path $d "turn1.jsonl"); Say "  claude exit $r1"
       Say "turn 2 (a local build step: ExecuteLocal)"; $r2 = Invoke-Claude $t2 (Join-Path $d "turn2.jsonl"); Say "  claude exit $r2"
     }
-    $before = Get-ChildItem -Recurse -Filter results.txt (Join-Path $d "state") -ErrorAction SilentlyContinue | Select-Object -First 1
+    $before = Get-ChildItem -Recurse -Filter results.txt (Get-StateRoot $d) -ErrorAction SilentlyContinue | Select-Object -First 1
+    $n = Get-NodeExe
+    $check = Join-Path $Here "isolation_check.mjs"
+    $ledger = Join-Path $d "audit.db"
+    # What the gateway, at low integrity, can reach; then receipts the broker did not mint.
+    Say "isolation: a low-integrity process (as the gateway runs) and the helper's receipts"
+    $lowOut = Join-Path $d "isolation-low.out"
+    $deny = @($BrokerHelperPipe, $BrokerApproverPipe, $BrokerPrivate, $ApproverPrivate, $AdminPipe) -join ","
+    $reach = @($Pipe, $BrokerPipe, $ApproverPipe) -join ","
+    $lp = Start-Daemon $n @($check, "low", "--ledger", $ledger, "--deny", $deny, "--reach", $reach) $lowOut (Join-Path $d "isolation-low.err") $Stack -Low
+    # Its answer counts only while everything it asks about still runs.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ((Get-Process -Id $lp.Id -ErrorAction SilentlyContinue) -and $clock.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+    $lowDone = -not (Get-Process -Id $lp.Id -ErrorAction SilentlyContinue)
+    if (-not $lowDone) { Stop-Process -Id $lp.Id -Force -ErrorAction SilentlyContinue; Say "  FAIL the low-integrity check did not finish in 120 s" }
+    $lowText = Get-Content $lowOut -Raw -ErrorAction SilentlyContinue
+    $lowText -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Say "  $_" }
+    Say "  (low-integrity check: $([int]$clock.Elapsed.TotalSeconds) s)"
+    $isoFail = [int](-not $lowDone -or -not $lowText -or $lowText -match "FAIL")
+    Push-Location $Stack
+    try { & $n $check receipts --helper $Pipe | ForEach-Object { Say "  $_" }; if ($LASTEXITCODE -ne 0) { $isoFail = 1 } } finally { Pop-Location }
     $g = PidOf "gateway"
     & (Join-Path $Vmm "console-interrupt.exe") $g | Out-Null
     for ($i = 0; $i -lt 300 -and (Get-Process -Id $g -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
     Remove-Item (Join-Path $Run "gateway.pid") -Force -ErrorAction SilentlyContinue
-    $n = Get-NodeExe
     $client = "file:///" + ((Join-Path $Stack "isolation_sandbox\client\isolation_sandbox.js") -replace '\\', '/')
     $live = & $n -e "import(process.argv[1]).then(async m => { const b = await m.controlRequest(process.argv[2], {operation:'list'}); process.stdout.write(String(b.handles.length)); })" $client $Pipe
     Stop-Gas
+    # The broker's ledger, not the gateway's AUDIT_DB.
+    $env:AUDIT_DB = $ledger
     $env:PLANE = "unified"; $env:E2E_BACKENDS = "openvmm"
     $env:E2E_RESULTS_BEFORE_END = $(if ($before) { "present" } else { "" }); $env:E2E_LIVE_SANDBOXES = "$live"
     & $n (Join-Path $Stack "scripts\verify_claude_session_microvm.mjs")
     $rc = $LASTEXITCODE
+    Push-Location $Stack
+    try {
+      & $n $check ledger --ledger $ledger --harness $(if ($InVm) { "1" } else { "0" }) | ForEach-Object { Say "  $_" }
+      if ($LASTEXITCODE -ne 0) { $isoFail = 1 }
+    } finally { Pop-Location }
+    if ($rc -eq 0 -and $isoFail -ne 0) { Say "isolation checks FAILED"; $rc = 1 }
     Say "e2e $(if ($rc -eq 0) { 'PASSED' } else { 'FAILED' }); logs in $d"
     exit $rc
   }
