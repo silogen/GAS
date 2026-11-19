@@ -50,8 +50,8 @@
 # installed rather than replacing them. Another account later, without a
 # re-install and without restarting the gateway:
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --add-desk-user <user>
-# It puts the account in the session door's group, and in sign-in, the /mcp
-# token's group and the audit snapshots' group, and appends it to
+# It puts the account in the session door's group, the audit snapshots'
+# group and, when it exists, sign-in's, and appends it to
 # /etc/gas/desk-users, which the running gateway reads on the next start. The
 # account logs in again first, so the new group applies. One gateway is still
 # one session: while another desk user's session is live, a start is refused.

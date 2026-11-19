@@ -566,7 +566,8 @@ account as verified (`identity.user_source=kernel`, `identity.uid`,
 first desk user to start it owns it, and another account is refused and
 recorded while that session is live, and so are root and `gas` itself.
 The start gives its owner the session's token (`--token-file`, else
-`$XDG_RUNTIME_DIR/gas-session-token`), and from then on `/mcp` and model
+`$XDG_RUNTIME_DIR/gas-session-token` when that directory exists, else
+`~/.gas-session-token`, mode 0600), and from then on `/mcp` and model
 calls take that token alone: the installer's `/etc/gas/mcp-token` is root's,
 and opens nothing once the session has started.
 `/etc/gas/desk-users` names every account that may start it. The gateway reads
@@ -580,6 +581,14 @@ sudo bash /opt/gas/stack/platforms/halo/install_service_accounts.sh --add-desk-u
 That account logs in again, so the session door's group applies. On an
 upgrade, `--desk-user` adds to the accounts already installed.
 `AXIS_USER` in `gateway.env` stays the first desk user.
+
+To take a desk user away, delete that account's line from
+`/etc/gas/desk-users` (root's; keep at least one name, since a list that
+names nobody refuses every start, `desk_users_missing`) and take it out of
+the groups `--add-desk-user` gave it: `sudo gpasswd -d <user> gas-session`,
+and the same for `gas-audit` and `gas-signin`. Its next start is
+refused (`user_mismatch`). A session it already started stays its own until
+that gateway stops: `sudo systemctl restart gas-gateway` ends it.
 
 Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live

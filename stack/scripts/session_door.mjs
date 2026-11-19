@@ -47,8 +47,8 @@
 // start's answer carries the session's token, the bearer for /mcp and the
 // ANTHROPIC_AUTH_TOKEN of model calls; no other token is one once the session
 // has started. It is not printed: it goes to --token-file (default
-// GAS_SESSION_TOKEN_FILE, else $XDG_RUNTIME_DIR/gas-session-token, else
-// ~/.gas-session-token), 0600, and the path goes to stderr.
+// GAS_SESSION_TOKEN_FILE, else $XDG_RUNTIME_DIR/gas-session-token when that
+// directory exists, else ~/.gas-session-token), 0600, and the path goes to stderr.
 
 import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
@@ -193,10 +193,13 @@ try {
 const { token, ...shown } = answer.body ?? {};
 console.log(JSON.stringify(shown, null, 2));
 if (typeof token === "string" && token) {
+  // $XDG_RUNTIME_DIR can be set and not exist (su, sudo -u, WSL, ssh without
+  // pam_systemd): the home file then.
+  const runtimeDir = String(process.env.XDG_RUNTIME_DIR || "").trim();
   const file = resolve(
     tokenFileArg ??
       (String(process.env.GAS_SESSION_TOKEN_FILE || "").trim() ||
-        (process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, "gas-session-token") : join(homedir(), ".gas-session-token"))),
+        (runtimeDir && isDir(runtimeDir) ? join(runtimeDir, "gas-session-token") : join(homedir(), ".gas-session-token"))),
   );
   try {
     const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
