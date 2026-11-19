@@ -255,15 +255,22 @@ test("a broken authority log chain is refused: nothing from the break is shipped
 });
 
 test("an authority log replaced under its watermark is refused; a ledger without one ships none, unless its watermark says one was shipped", async () => {
-  const { hec, dbPath, splunk, cleanup } = await fixture();
+  const { dir, hec, dbPath, splunk, cleanup } = await fixture();
   try {
+    // A ledger file from before the authority log: no such table at all.
+    const bare = join(dir, "bare.db");
+    const old = new Database(bare);
+    old.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT)");
+    old.close();
+    assert.deepEqual(await shipAuthorityLog({ dbPath: bare, splunk, sinkOptions: fast }), { shipped: 0, seq: 0, absent: true, error: null });
+    await writeFile(authorityWatermarkPath(bare), `3 ${"a".repeat(64)}\n`);
+    await assert.rejects(shipAuthorityLog({ dbPath: bare, splunk, sinkOptions: fast }), /has no authority log, but .* says 3 record\(s\) of one were shipped/);
+
     commit(dbPath, 1);
-    assert.deepEqual(await shipAuthorityLog({ dbPath, splunk, sinkOptions: fast }), { shipped: 0, seq: 0, absent: true, error: null });
     logLeases(dbPath, 3);
     await shipAuthorityLog({ dbPath, splunk, sinkOptions: fast });
     for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) await rm(f, { force: true });
     commit(dbPath, 1);
-    await assert.rejects(shipAuthorityLog({ dbPath, splunk, sinkOptions: fast }), /has no authority log, but .* says 3 record\(s\) of one were shipped/);
     logLeases(dbPath, 4);
     await assert.rejects(shipAuthorityLog({ dbPath, splunk, sinkOptions: fast }), /does not hold authority log record 3 with head/);
     assert.equal(hec.events("axis").length, 3);
