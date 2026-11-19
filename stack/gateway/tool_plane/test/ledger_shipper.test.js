@@ -117,6 +117,35 @@ test("a ledger replaced under an old watermark is refused, not shipped from the 
   }
 });
 
+test("shipping only the work layer leaves authority, ledger and unknown rows out whole; the watermark names the layers, and a run with others is refused", async () => {
+  const { hec, dbPath, splunk, cleanup } = await fixture();
+  const commitAs = (...events) => {
+    const ledger = new SqliteSink({ dbPath });
+    for (const event of events) {
+      seq += 1;
+      ledger.emit(sampleEvent({ event, event_id: `00000000-0000-0000-0000-${String(seq).padStart(12, "0")}`, time: 1_700_000_000 + seq }));
+    }
+    ledger.close();
+  };
+  const work = new Set(["work"]);
+  try {
+    commitAs("axis.toolcall", "axis.approval.decided", "axis.ledger.integrity", "axis.something_new", "llm.request");
+    assert.deepEqual(await shipLedger({ dbPath, splunk, sinkOptions: fast, layers: work }), { shipped: 2, withheld: 3, watermark: 5, error: null });
+    const all = ledgerEvents(dbPath);
+    assert.deepEqual(hec.events("axis"), [all[0], all[4]], "the work rows, each as written");
+    assert.equal(await readFile(watermarkPath(dbPath), "utf8"), `5 ${all[4].event_id} work\n`);
+
+    await assert.rejects(shipLedger({ dbPath, splunk, sinkOptions: fast }), /shipped with layers work, not all/);
+    await assert.rejects(shipLedger({ dbPath, splunk, sinkOptions: fast, layers: new Set(["work", "authority"]) }), /not work,authority/);
+
+    commitAs("axis.turn_end", "axis.session_end");
+    assert.deepEqual(await shipLedger({ dbPath, splunk, sinkOptions: fast, layers: work }), { shipped: 1, withheld: 1, watermark: 7, error: null });
+    assert.deepEqual(hec.events("axis").map((e) => e.event), ["axis.toolcall", "llm.request", "axis.session_end"]);
+  } finally {
+    await cleanup();
+  }
+});
+
 test("ship_ledger.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it cannot use", async () => {
   const { dir, hec, dbPath, cleanup } = await fixture();
   const tokenFile = join(dir, "hec.token");
@@ -133,6 +162,9 @@ test("ship_ledger.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting 
     assert.equal((await run({ SPLUNK_HEC_TOKEN_FILE: "" })).status, 2);
     assert.equal((await run({ SPLUNK_HEC_URL: "splunk:8088" })).status, 2);
     assert.equal((await run({ AUDIT_DB: join(dir, "missing.db") })).status, 2);
+    const unknown = await run({ SPLUNK_SHIP_LAYERS: "work,audit" });
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /SPLUNK_SHIP_LAYERS: unknown layer audit/);
 
     hec.failWith(403, { text: "Invalid token", code: 4 });
     const refused = await run();

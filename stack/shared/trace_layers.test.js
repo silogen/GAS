@@ -1,0 +1,72 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { LAYERS, layerOf, parseLayers } from "./trace_layers.js";
+import { BROKER_EVENTS } from "../broker/protocol.js";
+import { APPROVAL_EVENTS, SUBAGENT_EVENTS } from "../gateway/tool_plane/sqlite_events.js";
+
+const STACK = fileURLToPath(new URL("..", import.meta.url));
+
+function sources(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
+    const at = join(dir, d.name);
+    if (d.isDirectory()) return d.name === "node_modules" || d.name === "testing" ? [] : sources(at);
+    return /\.(m?js)$/.test(d.name) && !/\.test\.m?js$/.test(d.name) ? [at] : [];
+  });
+}
+
+// Every name the code writes as an event, as a literal.
+function writtenEvents() {
+  const names = new Set([...BROKER_EVENTS, ...SUBAGENT_EVENTS.map((k) => `axis.subagent.${k}`), ...APPROVAL_EVENTS.map((k) => `axis.approval.${k}`)]);
+  for (const dir of ["gateway", "shared", "broker", "claude_code_hook", "approver"]) {
+    let files = [];
+    try {
+      files = sources(join(STACK, dir));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      const text = readFileSync(file, "utf8");
+      // `event: "…"`, `#emit("…"`, a builder given its name (outsideEvent("…")), and either side of a ternary that picks one.
+      for (const m of text.matchAll(/(?:event:\s*|#emit\(\s*|Event\(\s*)"([a-z_]+(?:\.[a-z_]+)+)"/g)) names.add(m[1]);
+      for (const m of text.matchAll(/\?\s*"((?:axis|llm)\.[a-z_]+(?:\.[a-z_]+)*)"\s*:\s*"((?:axis|llm)\.[a-z_]+(?:\.[a-z_]+)*)"/g)) {
+        names.add(m[1]);
+        names.add(m[2]);
+      }
+    }
+  }
+  return [...names].sort();
+}
+
+test("every event the code writes has a layer", () => {
+  const names = writtenEvents();
+  for (const n of ["axis.outside_call", "axis.fetch.intent", "axis.project_out", "axis.sandbox_release", "axis.subagent.end", "llm.request"]) {
+    assert.ok(names.includes(n), `the scan missed ${n}`);
+  }
+  assert.deepEqual(names.filter((n) => !layerOf(n)), []);
+});
+
+test("each layer holds what it says: the work, what it was allowed, the record's integrity", () => {
+  const of = (...names) => names.map(layerOf);
+  assert.deepEqual(of("axis.session_start", "llm.request", "axis.toolcall", "axis.subagent.end", "axis.project_landed", "axis.sandbox_release"), Array(6).fill("work"));
+  assert.deepEqual(
+    of("axis.approval.decided", "axis.approval.recorded", "axis.turn_end", "axis.authority.changed", "axis.taint", "axis.lineage.resume_offer", "axis.policy.changed"),
+    Array(7).fill("authority"),
+  );
+  assert.deepEqual(of("axis.ledger.integrity", "broker.authority_manifest"), ["ledger", "ledger"]);
+  assert.equal(layerOf("axis.something_new"), null, "a name no rule knows has no layer");
+});
+
+test("a layers setting names layers or all, and nothing else", () => {
+  assert.deepEqual([...parseLayers(undefined)], LAYERS);
+  assert.deepEqual([...parseLayers("all")], LAYERS);
+  assert.deepEqual([...parseLayers(" work , ledger")], ["work", "ledger"]);
+  assert.throws(() => parseLayers("work,audit"), /unknown layer audit/);
+});

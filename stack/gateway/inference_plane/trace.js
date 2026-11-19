@@ -53,6 +53,12 @@ export function spanLink(span, type, attributes = {}) {
   return { trace_id: span.trace_id, span_id: span.span_id, attributes: { "gas.link.type": type, ...attributes } };
 }
 
+/** Links of one type to each span that has ids; null when none has. */
+export function linksTo(type, ...spans) {
+  const out = spans.filter((s) => s?.trace_id && s?.span_id).map((s) => spanLink(s, type));
+  return out.length ? out : null;
+}
+
 // Enough for the calls of the turns in flight; the oldest is forgotten first.
 const SPAN_MEMORY = 1024;
 

@@ -200,12 +200,16 @@ export function buildSessionDoorRefused(identity, refused) {
 }
 
 /** session_end — emitted once per session. `telemetry` is proxy coverage for
- *  this session (llm.request counts), not node-level completeness. */
-export function buildSessionEnd(identity, telemetry = null) {
+ *  this session (llm.request counts), not node-level completeness.
+ *  `started`: the session's axis.session_start, which this row links to (`ends`). */
+export function buildSessionEnd(identity, telemetry = null, started = null) {
+  const links = started?.span_id
+    ? [{ trace_id: started.trace_id, span_id: started.span_id, attributes: { "gas.link.type": "ends" } }]
+    : null;
   const ev = {
     event: "axis.session_end",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null, links }),
     ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
   };
@@ -477,13 +481,14 @@ export function buildProjectTransfer(identity, direction, moved) {
 
 /** project_landed — what one pull did in the developer's checkout, as the
  *  session door's client reports it (gateway/project_door.js landed): counts,
- *  a digest of each list, conflicts by reason. Never names or content. */
-export function buildProjectLanded(identity, landed) {
+ *  a digest of each list, conflicts by reason. Never names or content.
+ *  `links`: `landed_from` the axis.project_out that sent those files. */
+export function buildProjectLanded(identity, landed, links = null) {
   const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
   return {
     event: "axis.project_landed",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     lease_id: landed.lease_id,
     identity: identity.identityBlock(),
@@ -495,6 +500,25 @@ export function buildProjectLanded(identity, landed) {
     written_digest: landed.written_digest,
     removed_digest: landed.removed_digest,
     kept_digest: landed.kept_digest,
+  };
+}
+
+/** The project door's recorder: builds each transfer's row and hands it to
+ *  `emit`; a pull's axis.project_landed links to the axis.project_out that
+ *  last sent that lease's files. */
+export function projectRecorder(identity, emit) {
+  const sentOut = new Map();
+  return (direction, moved) => {
+    let event;
+    if (direction === "landed") {
+      const out = sentOut.get(moved.lease_id);
+      const links = out ? [{ trace_id: out.trace_id, span_id: out.span_id, attributes: { "gas.link.type": "landed_from" } }] : null;
+      event = buildProjectLanded(identity, moved, links);
+    } else {
+      event = buildProjectTransfer(identity, direction, moved);
+      if (direction === "out") sentOut.set(moved.lease_id, event);
+    }
+    return emit(event);
   };
 }
 
@@ -649,8 +673,9 @@ export function buildSubagentEvent(identity, kind, subagent, links = null) {
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "carried", "stop"]);
 
 /** axis.approval.{pending,decided,carried,stop}. `approval` carries ids, the requested
- *  envelope and labels, the decision, the approver name, and latency; never the prompt. */
-export function buildApprovalEvent(identity, kind, approval) {
+ *  envelope and labels, the decision, the approver name, and latency; never the prompt.
+ *  `links`: `for_turn` the root span of the turn it is about. */
+export function buildApprovalEvent(identity, kind, approval, links = null) {
   if (!APPROVAL_EVENTS.includes(kind)) throw new Error(`unknown approval event ${kind}`);
   const lineage = identity.lineageFields
     ? identity.lineageFields()
@@ -658,7 +683,7 @@ export function buildApprovalEvent(identity, kind, approval) {
   return {
     event: `axis.approval.${kind}`,
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineage,
     identity: identity.identityBlock(),
     approval,

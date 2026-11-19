@@ -16,11 +16,27 @@
 // call, a request links to the results it carried, a subagent's session to the
 // row that started it); `spans` counts the edges they confirm and names the
 // ones they contradict. Reads `events` only.
+//
+// Around the turns, the session's lifecycle: its end, the earlier session of
+// the same work it continues (a resume binds the same root lease), a
+// subagent's end answering the call that delegated to it, and the effects that
+// land after a turn (files sent out of the work, what landed in the checkout,
+// a lease's files synced back). And the authority layer (trace_layers.js):
+// approvals, the revoke that ended a turn or a lease whose grant changed and
+// the calls it then stopped, and taint with what caused it (a result, or
+// project memory). Authority nodes point at the work, never the reverse, so
+// selectLayers(dag, ["work"]) is still the whole of the work.
 
+const AUTHORITY = [
+  "axis.turn_end", "axis.authority.changed", "axis.authority.carried", "axis.taint",
+  "axis.approval.pending", "axis.approval.decided", "axis.approval.carried", "axis.approval.stop",
+];
+const EFFECTS = ["axis.project_out", "axis.project_landed", "axis.sandbox_release"];
 const EVENTS = [
   "axis.session_start", "llm.session_start", "llm.turn_classified", "llm.request", "llm.compaction",
   "axis.toolcall", "axis.outside_call", "axis.fetch", "axis.search",
   "axis.subagent.start", "axis.subagent.end", "axis.subagent.refused", "llm.ingress",
+  "axis.session_end", "llm.session_end", ...EFFECTS, ...AUTHORITY,
 ];
 
 // Rows that record a call, and where each keeps the harness's tool_use_id.
@@ -35,7 +51,11 @@ const CALL_ROWS = {
 };
 
 // Edges that do not mean "happened inside": left out when cutting a subgraph.
-const CROSS = new Set(["next_turn", "cited"]);
+const CROSS = new Set(["next_turn", "cited", "continued", "stopped"]);
+// Edges drawn dashed: placed by turn or session only, or not "inside".
+const DASHED = new Set(["in_turn", "in_session", "cited", "continued", "stopped"]);
+// A call a revoke refused.
+const STOPPED_BY = new Set(["lease_revoked", "authority_changed"]);
 
 const clip = (s, n) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -57,7 +77,8 @@ function callLabel(n) {
   const a = n.attrs;
   switch (n.via) {
     case "axis.toolcall":
-      return `${a.tool ?? "run"}: ${clip((a.argv ?? []).join(" "), 60)} [${a.outcome ?? a.decision ?? "?"}]`;
+      return `${a.tool ?? "run"}: ${clip((a.argv ?? []).join(" "), 60)} ` +
+        `[${a.decision === "block" ? `refused: ${a.block_reason ?? "?"}` : (a.outcome ?? a.decision ?? "?")}]`;
     case "axis.outside_call":
       return `outside ${a.server ?? "?"}/${a.offered ?? "?"} [${a.decision ?? "?"}]`;
     case "axis.fetch":
@@ -68,6 +89,30 @@ function callLabel(n) {
       return `delegate to ${a.subagent_session ?? "?"} ${a.envelope ?? ""} [${a.outcome ?? a.reason ?? "running"}]`;
     default:
       return `${a.tool ?? "call"} ${n.tool_use_id ?? ""} (not recorded by the gateway)`;
+  }
+}
+
+function effectLabel(n) {
+  const a = n.attrs;
+  if (n.via === "axis.project_out") return `sent out of the work: ${a.files ?? "?"} files`;
+  if (n.via === "axis.project_landed") return `landed in the checkout: ${a.written ?? 0} written, ${a.removed ?? 0} removed, ${a.kept ?? 0} kept`;
+  return `synced back from the sandbox: ${a.files ?? "?"} files`;
+}
+
+function authorityLabel(n) {
+  const a = n.attrs;
+  switch (n.via) {
+    case "axis.turn_end":
+      return `turn ${a.turn ?? "?"} ended (${a.reason ?? "?"}): ${a.revoked.length} lease(s) revoked`;
+    case "axis.authority.changed":
+      return `authority changed (${a.reason ?? "?"}): lease ${a.lease_id ?? "?"}${a.revoked.length ? " revoked" : ""}`;
+    case "axis.authority.carried":
+      return `authority carried: ${a.label ?? "?"} from ${a.from_lease_id ?? "?"} to ${a.lease_id ?? "?"}`;
+    case "axis.taint":
+      return `taint: ${a.reasons.join("+") || "?"}${a.source_class ? ` (${a.source_class})` : ""}${a.cleared ? ", cleared" : ""}`;
+    default:
+      return `approval ${n.via.slice("axis.approval.".length)}${a.approval_kind ? ` ${a.approval_kind}` : ""}` +
+        `${a.decision ? `: ${a.decision}` : a.state ? `: ${a.state}` : ""}`;
   }
 }
 
@@ -118,6 +163,17 @@ export function traceDag(db) {
     s.attrs.client ??= r.e.harness?.client ?? null;
     s.attrs.parent_lease_id ??= r.e.parent_lease_id ?? null;
     s.attrs.user ??= r.e.identity?.user ?? null;
+    if (r.e.lease_id) {
+      s.attrs.lease_id ??= r.e.lease_id;
+      s.attrs.campaign_id ??= r.e.campaign_id ?? null;
+    }
+  }
+  for (const r of rows.filter((x) => x.event.endsWith("session_end") && x.session)) {
+    const n = node(`E:${r.session}`, { kind: "end", session: r.session, time: r.e.time });
+    n.rows.push(r.id);
+    span(n, r);
+    if (r.e.time > n.time) n.time = r.e.time;
+    if (r.e.telemetry) n.attrs.llm_requests = r.e.telemetry.llm_requests ?? null;
   }
 
   for (const r of rows.filter((x) => x.event === "llm.turn_classified" && x.session && x.e.trace_id)) {
@@ -179,6 +235,7 @@ export function traceDag(db) {
         decision: r.e.decision ?? null,
         outcome: r.e.outcome ?? null,
         block_reason: r.e.block_reason ?? null,
+        lease_id: r.e.lease_id ?? null,
         cites: (r.e.admission?.evidence ?? []).filter((x) => x?.kind === "ingress" && x.digest).map((x) => x.digest),
       });
     } else if (delegate) {
@@ -246,6 +303,98 @@ export function traceDag(db) {
     }
   }
 
+  // The session's lifecycle around its turns.
+  const sessions = [...nodes.values()].filter((n) => n.kind === "session");
+  for (const s of sessions) edge(s.id, `E:${s.session}`, "ended");
+  const works = new Map();
+  for (const s of sessions) {
+    if (!s.attrs.lease_id || s.attrs.lease_id !== s.attrs.campaign_id) continue;
+    if (!works.has(s.attrs.lease_id)) works.set(s.attrs.lease_id, []);
+    works.get(s.attrs.lease_id).push(s);
+  }
+  for (const list of works.values()) {
+    list.sort((a, b) => a.time - b.time);
+    for (let k = 1; k < list.length; k += 1) {
+      const before = nodes.get(`E:${list[k - 1].session}`) ?? list[k - 1];
+      edge(before.id, list[k].id, "continued");
+    }
+  }
+  for (const c of nodes.values()) {
+    if (c.kind !== "call" || !c.attrs.subagent_session || !c.tool_use_id) continue;
+    edge(`E:${c.attrs.subagent_session}`, resultId(c.session, c.tool_use_id), "answered");
+  }
+
+  // Which turn held each lease, from the rows that name both.
+  const turnOfLease = new Map();
+  const holds = (lease, s, trace) => {
+    const t = lease && s && trace && nodes.get(turnId(s, trace));
+    if (t && !turnOfLease.has(lease)) turnOfLease.set(lease, t);
+  };
+  for (const r of rows) {
+    if (r.event === "axis.toolcall") holds(r.e.lease_id, r.session, r.e.trace_id);
+    if (r.event === "axis.turn_end") holds(r.e.turn_end?.lease_id, r.session, r.e.trace_id);
+  }
+
+  const lastOut = new Map();
+  for (const r of rows.filter((x) => EFFECTS.includes(x.event) && x.session)) {
+    if (r.event === "axis.sandbox_release" && r.e.synced !== true) continue;
+    const lease = r.e.lease_id ?? r.e.sandbox?.lease_id ?? null;
+    const x = node(`X:${r.session}:${r.id}`, { kind: "effect", via: r.event, session: r.session, time: r.e.time });
+    x.rows.push(r.id);
+    span(x, r);
+    Object.assign(x.attrs, {
+      lease_id: lease, files: r.e.files ?? r.e.sync_back?.files ?? null,
+      written: r.e.written ?? null, removed: r.e.removed ?? null, kept: r.e.kept ?? null,
+    });
+    const turn = turnOfLease.get(lease);
+    if (r.event === "axis.project_landed" && lastOut.has(lease)) edge(lastOut.get(lease).id, x.id, "landed");
+    else if (turn) edge(turn.id, x.id, r.event === "axis.project_out" ? "sent_out" : r.event === "axis.project_landed" ? "landed" : "synced_back");
+    if (r.event === "axis.project_out") lastOut.set(lease, x);
+  }
+
+  const turnNumbered = (s, turn) =>
+    turn == null ? null : [...nodes.values()].find((n) => n.kind === "turn" && n.session === s && n.attrs.turn === turn) ?? null;
+  for (const r of rows.filter((x) => AUTHORITY.includes(x.event))) {
+    const lease = r.e.lease_id ?? null;
+    const sessionOf = r.session ?? turnOfLease.get(r.event === "axis.authority.carried" ? r.e.from_lease_id : lease)?.session ?? null;
+    const a = node(`A:${sessionOf ?? "ledger"}:${r.id}`, { kind: "authority", via: r.event, session: sessionOf, time: r.e.time, layer: "authority" });
+    a.rows.push(r.id);
+    span(a, r);
+    const at = (t, kind) => t && edge(t.id, a.id, kind);
+    if (r.event === "axis.turn_end") {
+      const te = r.e.turn_end ?? {};
+      Object.assign(a.attrs, { turn: te.turn ?? null, reason: te.reason ?? null, revoked: te.revoked ?? [] });
+      at(r.e.trace_id && nodes.get(turnId(sessionOf, r.e.trace_id)), "revoked");
+    } else if (r.event === "axis.authority.changed") {
+      Object.assign(a.attrs, { reason: r.e.reason ?? null, lease_id: lease, revoked: r.e.revoked === true ? [lease] : [] });
+      at(turnOfLease.get(lease), "revoked");
+    } else if (r.event === "axis.authority.carried") {
+      Object.assign(a.attrs, { lease_id: lease, from_lease_id: r.e.from_lease_id ?? null, label: r.e.label ?? null });
+      at(turnOfLease.get(r.e.from_lease_id), "carried");
+    } else if (r.event === "axis.taint") {
+      const t = r.e.taint ?? {};
+      Object.assign(a.attrs, { reasons: t.reasons ?? [], source_class: t.source_class ?? null, cleared: Boolean(t.cleared) });
+      if (t.source_class === "project_memory" || t.source_class === "skills") at(nodes.get(`S:${sessionOf}`), "memory");
+      else for (const i of byDigest.get(t.digest) ?? []) if (i.session === sessionOf && i.time <= a.time) edge(i.id, a.id, "tainted");
+      if (!edges.some((e) => e.to === a.id)) at(turnNumbered(sessionOf, t.turn), "tainted");
+    } else {
+      const ap = r.e.approval ?? {};
+      Object.assign(a.attrs, {
+        approval_kind: ap.kind ?? null, state: ap.state ?? null, decision: ap.decision ?? null, approval_id: ap.approval_id ?? null,
+      });
+      const forTurn = (r.e.links ?? []).find((l) => l?.attributes?.["gas.link.type"] === "for_turn");
+      const t = (forTurn && nodes.get(turnId(sessionOf, forTurn.trace_id))) || turnNumbered(sessionOf, ap.turn);
+      at(t ?? (r.event === "axis.approval.stop" ? nodes.get(`S:${sessionOf}`) : null), "approval");
+    }
+    // The calls the revoke refused afterwards.
+    for (const lid of a.attrs.revoked ?? []) {
+      for (const c of nodes.values()) {
+        if (c.kind === "call" && c.attrs.lease_id === lid && c.attrs.decision === "block" &&
+          STOPPED_BY.has(c.attrs.block_reason) && c.time >= a.time) edge(a.id, c.id, "stopped");
+      }
+    }
+  }
+
   // Turns in order within a session; whatever no key reached hangs off its
   // turn, or its session.
   const turnsBySession = new Map();
@@ -263,6 +412,11 @@ export function traceDag(db) {
   const ordered = [...nodes.values()].sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
   for (const n of ordered) {
     if (n.kind === "session" || n.kind === "turn" || hasParent.has(n.id)) continue;
+    if (!n.session) {
+      // A writer's row about a lease no turn of this ledger names.
+      n.loose = true;
+      continue;
+    }
     const turn = n.trace_id && nodes.get(turnId(n.session, n.trace_id));
     if (n.kind === "request" && turn) {
       edge(turn.id, n.id, "prompted");
@@ -275,7 +429,11 @@ export function traceDag(db) {
   checkSpans(nodes, edges, spansOf);
 
   for (const n of nodes.values()) {
+    n.layer ??= "work";
     if (n.kind === "call") n.label = callLabel(n);
+    else if (n.kind === "end") n.label = `end of session ${n.session}`;
+    else if (n.kind === "effect") n.label = effectLabel(n);
+    else if (n.kind === "authority") n.label = authorityLabel(n);
     else if (n.kind === "session") n.label = `session ${n.session}${n.attrs.client ? ` (${n.attrs.client})` : ""}`;
     else if (n.kind === "turn") n.label = `turn ${n.attrs.turn ?? "?"}${n.attrs.envelope ? ` ${n.attrs.envelope}` : ""}${n.attrs.inferred ? " (from its trace)" : ""}`;
     else if (n.kind === "request") {
@@ -306,6 +464,8 @@ function checkSpans(nodes, edges, spansOf) {
   const linked = (id, type) => new Set(of(id).links.filter((l) => l.attributes?.["gas.link.type"] === type).map((l) => l.span_id));
   const askers = new Map();
   for (const e of edges) if (e.kind === "asked") askers.set(e.to, [...(askers.get(e.to) ?? []), e.from]);
+  const calls = new Map();
+  for (const e of edges) if (e.kind === "returned") calls.set(e.to, e.from);
   const verdict = (agree, named, expected) => {
     if (agree) return "agree";
     return [...named].some((sp) => owner.has(sp) && !expected.has(owner.get(sp))) ? "disagree" : null;
@@ -315,8 +475,9 @@ function checkSpans(nodes, edges, spansOf) {
     if (e.kind === "asked") {
       v = verdict(meet(of(e.from).own, of(e.to).parents), of(e.to).parents, new Set([e.from]));
     } else if (e.kind === "returned") {
-      // A call the gateway did not record has no span: its result hangs under the request that asked for it.
-      const under = of(e.from).own.size ? [e.from] : (askers.get(e.from) ?? []);
+      // Under the call, or under the request that asked for it when the call has
+      // no span in the result's trace (not recorded, or a row of the session's trace).
+      const under = [e.from, ...(askers.get(e.from) ?? [])];
       const want = new Set(under.flatMap((id) => [...of(id).own]));
       v = verdict(meet(want, of(e.to).parents), of(e.to).parents, new Set(under));
     } else if (e.kind === "fed") {
@@ -325,6 +486,21 @@ function checkSpans(nodes, edges, spansOf) {
     } else if (e.kind === "delegated") {
       const by = linked(e.to, "delegated_by");
       v = meet(of(e.from).own, by) ? "agree" : by.size ? verdict(false, by, new Set([e.from])) : null;
+    } else if (e.kind === "ended") {
+      const by = linked(e.to, "ends");
+      v = meet(of(e.from).own, by) ? "agree" : by.size ? verdict(false, by, new Set([e.from])) : null;
+    } else if (e.kind === "landed" && nodes.get(e.from)?.kind === "effect") {
+      const by = linked(e.to, "landed_from");
+      v = meet(of(e.from).own, by) ? "agree" : by.size ? verdict(false, by, new Set([e.from])) : null;
+    } else if (e.kind === "answered") {
+      // The subagent's end is a row of the call that delegated to it.
+      const call = calls.get(e.to);
+      const by = call ? linked(call, "returned_by") : new Set();
+      v = meet(of(e.from).own, by) ? "agree" : by.size ? verdict(false, by, new Set([e.from])) : null;
+    } else if (e.kind === "approval" && nodes.get(e.from)?.kind === "turn") {
+      const traces = of(e.to).links.filter((l) => l.attributes?.["gas.link.type"] === "for_turn").map((l) => l.trace_id);
+      const turnTraces = new Set([...nodes.values()].filter((n) => n.kind === "turn").map((n) => n.trace_id));
+      v = traces.includes(nodes.get(e.from).trace_id) ? "agree" : traces.some((t) => turnTraces.has(t)) ? "disagree" : null;
     }
     if (v) e.span = v;
   }
@@ -400,6 +576,14 @@ export function subDag(dag, rootIds) {
   return finish(nodes, edges);
 }
 
+/** Only the nodes of these layers (trace_layers.js), e.g. ["work"]. */
+export function selectLayers(dag, layers) {
+  const keep = new Set(layers);
+  const nodes = dag.nodes.filter((n) => keep.has(n.layer));
+  const ids = new Set(nodes.map((n) => n.id));
+  return finish(nodes, dag.edges.filter((e) => ids.has(e.from) && ids.has(e.to)));
+}
+
 /** The nodes of one session (with its subagents) or one turn, by session id or trace id. */
 export function selectDag(dag, { session = null, trace = null } = {}) {
   if (!session && !trace) return dag;
@@ -438,7 +622,8 @@ export function formatDagText(dag) {
     }
     printed.add(id);
     const cited = cites.has(id) ? `  [cites: ${cites.get(id).join("; ")}]` : "";
-    lines.push(`${pad}${arrow}${n.label}${n.loose ? "  [no key links it]" : ""}${cited}`);
+    const layer = n.layer === "work" ? "" : `  [${n.layer}]`;
+    lines.push(`${pad}${arrow}${n.label}${layer}${n.loose ? "  [no key links it]" : ""}${cited}`);
     for (const e of children.get(id) ?? []) walk(e.to, depth + 1, e.kind);
   };
   for (const id of dag.roots) walk(id, 0, null);
@@ -446,7 +631,8 @@ export function formatDagText(dag) {
   const g = dag.gaps;
   lines.push(
     "",
-    `${dag.nodes.length} nodes, ${dag.edges.length} edges, ${dag.acyclic ? "acyclic" : `NOT acyclic: ${dag.cycle.join(", ")}`}`,
+    `${dag.nodes.length} nodes (${dag.nodes.filter((n) => n.layer === "authority").length} of authority), ` +
+      `${dag.edges.length} edges, ${dag.acyclic ? "acyclic" : `NOT acyclic: ${dag.cycle.join(", ")}`}`,
     `calls the gateway did not record: ${g.not_recorded.length}; calls with no result row: ${g.no_result.length}; ` +
       `results that name no request: ${g.result_not_fed.length}; placed by turn or session only: ${g.loose.length}`,
     dag.spans.edges
@@ -457,8 +643,11 @@ export function formatDagText(dag) {
   return lines;
 }
 
+const groupName = (s) => (s ? `session ${s}` : "the ledger's writer, no session");
+
 const SHAPES = {
   session: ["([", "])"], turn: ["{{", "}}"], request: ["[", "]"], call: ["[[", "]]"], result: ["(", ")"],
+  end: ["((", "))"], effect: [">", "]"], authority: ["{", "}"],
 };
 
 /** A Mermaid flowchart, one subgraph a session. */
@@ -473,7 +662,7 @@ export function formatDagMermaid(dag) {
   }
   let k = 0;
   for (const [s, list] of bySession) {
-    lines.push(`  subgraph s${k++}["${esc(`session ${s}`)}"]`);
+    lines.push(`  subgraph s${k++}["${esc(groupName(s))}"]`);
     for (const n of list) {
       const [a, b] = SHAPES[n.kind];
       lines.push(`    ${short.get(n.id)}${a}"${esc(n.label)}"${b}`);
@@ -481,8 +670,7 @@ export function formatDagMermaid(dag) {
     lines.push("  end");
   }
   for (const e of dag.edges) {
-    const arrow = e.kind === "in_turn" || e.kind === "in_session" || e.kind === "cited" ? "-.->" : "-->";
-    lines.push(`  ${short.get(e.from)} ${arrow}|${e.kind}| ${short.get(e.to)}`);
+    lines.push(`  ${short.get(e.from)} ${DASHED.has(e.kind) ? "-.->" : "-->"}|${e.kind}| ${short.get(e.to)}`);
   }
   return lines;
 }
@@ -490,7 +678,10 @@ export function formatDagMermaid(dag) {
 /** Graphviz DOT, one cluster a session. */
 export function formatDagDot(dag) {
   const q = (s) => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-  const shape = { session: "oval", turn: "hexagon", request: "box", call: "component", result: "note" };
+  const shape = {
+    session: "oval", turn: "hexagon", request: "box", call: "component", result: "note",
+    end: "doublecircle", effect: "cds", authority: "diamond",
+  };
   const lines = ["digraph trace {", "  rankdir=TB;", "  node [fontname=Helvetica, fontsize=10];"];
   const bySession = new Map();
   for (const n of dag.nodes) {
@@ -499,13 +690,12 @@ export function formatDagDot(dag) {
   }
   let k = 0;
   for (const [s, list] of bySession) {
-    lines.push(`  subgraph cluster_${k++} {`, `    label=${q(`session ${s}`)};`);
+    lines.push(`  subgraph cluster_${k++} {`, `    label=${q(groupName(s))};`);
     for (const n of list) lines.push(`    ${q(n.id)} [label=${q(n.label)}, shape=${shape[n.kind]}${n.loose ? ", style=dashed" : ""}];`);
     lines.push("  }");
   }
   for (const e of dag.edges) {
-    const dashed = e.kind === "in_turn" || e.kind === "in_session" || e.kind === "cited";
-    lines.push(`  ${q(e.from)} -> ${q(e.to)} [label=${q(e.kind)}${dashed ? ", style=dashed" : ""}];`);
+    lines.push(`  ${q(e.from)} -> ${q(e.to)} [label=${q(e.kind)}${DASHED.has(e.kind) ? ", style=dashed" : ""}];`);
   }
   lines.push("}");
   return lines;
