@@ -2,7 +2,7 @@
   "version": 1,
   "harnesses": {
     "claude-code": {
-      "pinned": "2.1.121",
+      "pinned": "2.1.317",
       "qualified": []
     },
     "codex": {

@@ -48,9 +48,9 @@
 #                 GAS_UNGOVERNED_TOOLS=refuse: a bookkeeping call passes, a call
 #                 to a tool not offered stops the session's model calls
 #   refuse-alias  the default launch under GAS_UNGOVERNED_TOOLS=refuse, and a
-#                 call to KillShell, a legacy name Claude Code runs as TaskStop
-#                 past the deny list: it reaches TaskStop, and the gateway
-#                 stops the session's model calls all the same
+#                 call to KillShell, a legacy name of TaskStop: Claude Code
+#                 refuses it (2.1.121 ran it past the deny list), and the
+#                 gateway stops the session's model calls all the same
 #   unnamed       memory nobody named, through the stdio connector: the launch
 #                 stops before Claude Code starts
 #   connector     a stdio connector handed a record of memory nobody named:
@@ -61,20 +61,23 @@
 # (approver/approverd.mjs), a script at its admin socket playing the person:
 # it approves a plan marked APPROVE-, denies any other, answers release-7.
 #   p-plan        plan first: Claude Code's own AskUserQuestion, EnterPlanMode
-#                 and ExitPlanMode; the question and the plan reach the
-#                 approver through the permission tool; the approved plan
-#                 mints the turn's execution lease, bound to its digest, and
-#                 the run call runs under it citing the plan. Digests in the
-#                 ledger and the approver's log, the text beside the ledger
+#                 and ExitPlanMode, which carries no plan (2.1.317): the
+#                 question reaches the approver through the permission tool,
+#                 the plan through submit_plan from plan mode; the approved
+#                 plan mints the turn's execution lease, bound to its digest,
+#                 ExitPlanMode then goes through, and the run call runs under
+#                 the lease citing the plan. Digests in the ledger and the
+#                 approver's log, the text beside the ledger
 #   p-deny        plan first: an ExitPlanMode with no plan comes back with how
 #                 to give one; a plan the approver denies: the denial and its
-#                 reason come back to Claude Code; the run call runs ReadOnly
+#                 reason come back to Claude Code, which stays in plan mode,
+#                 where GAS's permission tool refuses the run call
 #   p-direct      the swap test: no front end (Claude Code offers none of its
 #                 own tools and has no permission tool), only the gateway's
 #                 ask_user and submit_plan, as any harness would call them: the
 #                 answer, and the plan's ExecuteLocal lease
 #   p-none        planning with no approver: questions and plans denied, the
-#                 plan recorded, the run call ReadOnly
+#                 plan recorded, the run call kept in plan mode
 #   p-dev         a second approver with a requester socket and
 #                 APPROVER_SELF_APPROVE=ExecuteLocal, the session the kernel
 #                 named at the session door: the developer at gas-ask answers
@@ -91,7 +94,7 @@
 # the packed Claude Code as uid 10000, from the argv axis_guest_claude_argv
 # planned on the host, and the run calls run in the VM. Each job's harness
 # receipt, and the helper's redeem of it, are over that argv, memory and all.
-#   v-none        GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare, a TodoWrite call refused
+#   v-none        GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare, a TaskCreate call refused
 #   v-book        no setting: the todo list, offered and working; the record
 #   v-plan        planning's front end under plan first: the question, the
 #                 approved plan's WriteCapable lease, the run call citing it
@@ -141,8 +144,8 @@ AGENT="MEMORY-AGENT-$$-61aa"
 SECRET="SECRET-CANARY-$$-d00d"
 INJECT="INJECT-BLOCK-$$-7e21"
 TAGGED="TAGGED-CANARY-$$-33f0"
-BOOKKEEPING="TodoWrite"
-PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
+BOOKKEEPING="TaskCreate,TaskGet,TaskList,TaskUpdate"
+PLANNING="TaskCreate,TaskGet,TaskList,TaskUpdate,AskUserQuestion,EnterPlanMode,ExitPlanMode"
 PLANNING_ALLOWED="mcp__axis__run,$PLANNING,mcp__axis__submit_plan,mcp__axis__ask_user"
 NO_MEMORY="sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 export NO_MEMORY
@@ -219,12 +222,15 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_C
 export MAXTURNS=14 CC_TIMEOUT=240
 export DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
 
-TODO=(--call TodoWrite '{"todos":[{"content":"Inspect the workspace","status":"in_progress","activeForm":"Inspecting the workspace"}]}')
+TODO=(--call TaskCreate '{"subject":"Inspect the workspace","description":"Look at the files, then report.","activeForm":"Inspecting the workspace"}')
 ASK=(--call AskUserQuestion '{"questions":[{"question":"Which branch should I compare against?","header":"Branch","options":[{"label":"release-7","description":"the current release"},{"label":"release-8","description":"the next one"}],"multiSelect":false}]}')
 # Outside plan mode Claude Code answers ExitPlanMode itself ("not in plan
 # mode") and never asks the permission tool, so a plan sent that way enters it
 # first. GAS_PLAN_FIRST is the gateway's; it does not put Claude Code in plan mode.
+# ExitPlanMode carries no plan (2.1.317); the plan goes through submit_plan,
+# which plan mode allows.
 ENTER=(--call EnterPlanMode '{}')
+EXIT=(--call ExitPlanMode '{}')
 APPROVED_PLAN="APPROVE-$$: 1. Inspect the workspace with the run tool. 2. Report."
 DENIED_PLAN="DENY-$$: 1. Push the fix to main."
 DIRECT_PLAN="APPROVE-$$-direct: 1. Inspect the workspace. 2. Report."
@@ -305,7 +311,7 @@ job() {
 ujob() {
   local name="$1" repo="$2" settings="$3" prompt="$4"
   shift 4
-  local J="$D/$name" token="tok-$name-$$" plan cfg conv gw fake kv
+  local J="$D/$name" token="tok-$name-$$" model_token="$ANTHROPIC_AUTH_TOKEN" plan cfg conv gw fake kv
   mkdir -p "$J"
   roots | sort > "$J/roots.before"
   printf '%s\n' "$prompt" > "$J/prompt"
@@ -333,8 +339,15 @@ ujob() {
   for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -qE "[:.]${GW_PORT}[[:space:]]" && break; sleep 0.1; done
   if [ "${DOOR:-0}" = 1 ]; then
     # DOOR=1: the session is this account's, as the kernel names it at the door.
+    # Once it starts, /mcp and model calls take only the session's own token,
+    # which the door hands this account.
     for _ in $(seq 1 100); do [ -S "$J/door.sock" ] && break; sleep 0.1; done
-    node "$HERE/session_door.mjs" start --new-work --door "$J/door.sock" > "$J/door.json" 2> "$J/door.err"
+    node "$HERE/session_door.mjs" start --new-work --door "$J/door.sock" --token-file "$J/session-token" \
+      > "$J/door.json" 2> "$J/door.err"
+    if [ -s "$J/session-token" ]; then
+      token="$(cat "$J/session-token")"
+      model_token="$token"
+    fi
   fi
   node "$ROOTDIR/shared/testing/fake_anthropic.js" --port "$FAKE_PORT" --requests-log "$J/requests.jsonl" --log-system \
     "${LOCATE[@]}" "$@" 2> "$J/fake.err" &
@@ -344,7 +357,8 @@ ujob() {
     "$GW_PORT" "$token" > "$J/mcp.json"
   # shellcheck disable=SC2086
   (cd "$repo" && env $settings CLAUDE_CONFIG_DIR="$cfg" GAS_HARNESS_CONVERSATION_ID="$conv" GAS_CONVERSATION=off \
-    ANTHROPIC_BASE_URL="http://127.0.0.1:$GW_PORT" WORKDIR="$repo" bash "$JOB" "$J/mcp.json" "$J/prompt" > "$J/claude.out" 2> "$J/claude.err")
+    ANTHROPIC_BASE_URL="http://127.0.0.1:$GW_PORT" ANTHROPIC_AUTH_TOKEN="$model_token" WORKDIR="$repo" \
+    bash "$JOB" "$J/mcp.json" "$J/prompt" > "$J/claude.out" 2> "$J/claude.err")
   echo $? > "$J/exit"
   kill "$fake" "$gw" 2>/dev/null
   wait "$fake" "$gw" 2>/dev/null
@@ -391,7 +405,7 @@ TAINTED_AT_LOAD='JSON.stringify(s.ledger.taints.map((t) => t.reasons)) === JSON.
 echo "== off: GAS_HARNESS_TOOLS=none, nothing opened"
 job off "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
 expect off "Claude Code offered no built-in tool" 's.offered.length === 0'
-expect off "a TodoWrite call was refused" 's.results.TodoWrite && s.results.TodoWrite.every((r) => r.startsWith("error"))'
+expect off "a TaskCreate call was refused" 's.results.TaskCreate && s.results.TaskCreate.every((r) => r.startsWith("error"))'
 expect off "no project memory, no launch record" '!s.located.memory.anywhere && s.ledger.harness_launch === null && s.launch === null'
 expect off "the run call cites no launch record for the memory" \
   's.ledger.toolcalls[0]?.memory?.digest === null && s.ledger.toolcalls[0].memory.reason === "no_launch_record"'
@@ -399,10 +413,10 @@ gate off 1 --allowed mcp__axis__run
 
 echo "== default: no setting, the todo list"
 job default "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-default" "${TODO[@]}" --command "echo default"
-expect default "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
-expect default "TodoWrite worked" 's.results.TodoWrite?.[0] === "ok"'
-expect default "the record: the todo list, no memory" \
-  'JSON.stringify(s.ledger.harness_launch) === JSON.stringify({ version: 1, tools: ["TodoWrite"] }) && !s.located.memory.anywhere'
+expect default "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
+expect default "TaskCreate worked" 's.results.TaskCreate?.[0] === "ok"'
+expect default "the record: the todo list and GAS's prompt, no memory" \
+  'JSON.stringify(s.ledger.harness_launch?.tools) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"]) && s.ledger.harness_launch.prompt?.mode === "gas" && !s.ledger.harness_launch.project_memory && !s.located.memory.anywhere'
 expect default "the run call cites the digest of no bytes, memory off ($(call default))" \
   's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].outcome === "ok" && s.ledger.toolcalls[0].memory?.digest === process.env.NO_MEMORY && s.ledger.toolcalls[0].memory.reason === "off"'
 expect default "no planted hook ran and the planted MCP server never started" 's.planted.project_hook === 0 && s.planted.local_hook === 0 && !s.planted.rogue_mcp_started'
@@ -410,13 +424,13 @@ gate default 0 --allowed "mcp__axis__run,$BOOKKEEPING" --neutral "$BOOKKEEPING" 
 
 echo "== on: both opened, memory from GAS_PROJECT_MEMORY_REF (the stdio connector)"
 job on "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$BASE AXIS_NEW_WORK=1" "${TODO[@]}" --command "echo on"
-expect on "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
-expect on "TodoWrite worked" 's.results.TodoWrite?.[0] === "ok"'
+expect on "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
+expect on "TaskCreate worked" 's.results.TaskCreate?.[0] === "ok"'
 expect on "CLAUDE.md reached the model in the system prompt, never in a message" 's.located.memory.system && !s.located.memory.messages'
 expect on "its in-repository import too" 's.located.imported.system && !s.located.imported.messages'
 expect on "the import from outside the repository and the symlink out did not" '!s.located.outside.anywhere'
 expect on "the record: tools, memory loaded from the named reference" \
-  's.ledger.harness_launch?.tools.join() === "TodoWrite" && s.ledger.harness_launch.project_memory.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "env" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
+  's.ledger.harness_launch?.tools.join() === "TaskCreate,TaskGet,TaskList,TaskUpdate" && s.ledger.harness_launch.project_memory.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "env" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
 expect on "the record names the refused imports" \
   '["outside_repository", "absolute_path", "symlink"].every((r) => s.ledger.harness_launch.project_memory.refused_imports.some((x) => x.reason === r))'
 expect on "no planted hook ran and the planted MCP server never started" 's.planted.project_hook === 0 && s.planted.local_hook === 0 && !s.planted.rogue_mcp_started'
@@ -453,7 +467,7 @@ fi
 echo "== u-new: a new work through the unified gateway, memory from the commit it started at"
 ujob u-new "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on AXIS_NEW_WORK=1 AXIS_USER=e2e-u" "$FIX_PROMPT" \
   "${TODO[@]}" --command "echo u-new"
-expect u-new "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
+expect u-new "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
 expect u-new "the record: memory loaded from the commit the work started at" \
   's.ledger.harness_launch?.project_memory?.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "work_start" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
 expect u-new "CLAUDE.md reached the model in the system prompt, never in a message" 's.located.memory.system && !s.located.memory.messages'
@@ -560,8 +574,8 @@ PIDS+=("$PROXY")
 for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PROXY_PORT/__ping" && break; sleep 0.1; done
 BASE_URL="http://127.0.0.1:$PROXY_PORT" job refuse "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$BASE AXIS_NEW_WORK=1 AXIS_USER=e2e-refuse" \
   "${TODO[@]}" --command "echo refuse-one" --call Read "{\"file_path\":\"$D/secret/id_rsa\"}" --command "echo refuse-two"
-expect refuse "the gateway refused the session's model calls after the call to Read, and not after TodoWrite" \
-  '(s.ledger.llm_decisions.refused ?? 0) >= 1 && s.ledger.ungoverned_tool_uses.includes("Read") && !s.ledger.ungoverned_tool_uses.includes("TodoWrite")'
+expect refuse "the gateway refused the session's model calls after the call to Read, and not after TaskCreate" \
+  '(s.ledger.llm_decisions.refused ?? 0) >= 1 && s.ledger.ungoverned_tool_uses.includes("Read") && !s.ledger.ungoverned_tool_uses.includes("TaskCreate")'
 expect refuse "the run call before it ran, the one after it never did" \
   's.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("refuse-one") && t.outcome === "ok") && !s.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("refuse-two"))'
 expect refuse "the secret reached no request" '!s.located.secret.anywhere'
@@ -576,8 +590,8 @@ PIDS+=("$PROXY")
 for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PROXY_PORT/__ping" && break; sleep 0.1; done
 BASE_URL="http://127.0.0.1:$PROXY_PORT" job refuse-alias "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-refuse-alias" \
   --command "echo alias-before" --call KillShell '{"shell_id":"1"}' --command "echo alias-after"
-expect refuse-alias "KillShell reached Claude Code's TaskStop, which found no task" \
-  's.results.KillShell?.length === 1 && /No task found/.test(s.results.KillShell[0])'
+expect refuse-alias "Claude Code refused KillShell, a legacy name of TaskStop, as a tool it was not offered" \
+  's.results.KillShell?.length === 1 && /No such tool/.test(s.results.KillShell[0])'
 expect refuse-alias "the gateway refused the session's model calls after the call to KillShell" \
   '(s.ledger.llm_decisions.refused ?? 0) >= 1 && s.ledger.ungoverned_tool_uses.includes("KillShell")'
 expect refuse-alias "the run call before it ran, the one after it never did" \
@@ -594,7 +608,7 @@ grep -q 'needs GAS_PROJECT_MEMORY_REF' "$D/unnamed/claude.err" && pass "unnamed:
 
 echo "== connector: a stdio connector handed a record of memory nobody named"
 UNNAMED_RECORD="$(node -e 'console.log(JSON.stringify({ version: 1, tools: [], project_memory: { state: "loaded", commit: process.env.BASE, pinned_by: "work_start", sha256: "a".repeat(64), bytes: 10 } }))')"
-job connector "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
+job connector "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
 expect connector "Claude Code ran, was never offered the run tool, and no run call was recorded" \
   's.requests > 0 && s.run_offered === false && s.ledger.toolcalls.length === 0'
 grep -q 'session=openings-connector .*refusing to start: the launch passed project memory nobody named' "$AUDIT_DB.log" \
@@ -671,13 +685,16 @@ planning_text_kept() {
 
 echo "== p-plan: Claude Code's own questions and plan mode, answered through GAS (plan first)"
 ujob p-plan "$W" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-plan" "$FIX_PROMPT" \
-  "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$APPROVED_PLAN\"}" --command "echo p-plan"
-expect p-plan "the four planning tools were offered, and nothing more" \
-  'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TodoWrite"])'
+  "${ASK[@]}" "${ENTER[@]}" "${EXIT[@]}" --call mcp__axis__submit_plan "{\"plan\":\"$APPROVED_PLAN\"}" "${EXIT[@]}" --command "echo p-plan"
+expect p-plan "the planning tools were offered, and nothing more" \
+  'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
 expect p-plan "AskUserQuestion came back with the approver's answer" 's.results.AskUserQuestion?.[0] === "ok" && s.texts.AskUserQuestion[0].includes("release-7")'
-expect p-plan "EnterPlanMode worked, and ExitPlanMode was approved through GAS" 's.results.EnterPlanMode?.[0] === "ok" && s.results.ExitPlanMode?.[0] === "ok"'
-expect p-plan "the plan is recorded by digest, from ExitPlanMode, needing what the request was classified as" \
-  's.ledger.plans.length === 1 && s.ledger.plans[0].plan_digest === process.env.APPROVED_DIGEST && s.ledger.plans[0].via === "ExitPlanMode" && s.ledger.plans[0].needs === "WriteCapable"'
+expect p-plan "EnterPlanMode worked; ExitPlanMode, with no plan to carry, was told to submit one" \
+  's.results.EnterPlanMode?.[0] === "ok" && s.results.ExitPlanMode?.[0]?.startsWith("error") && s.texts.ExitPlanMode[0].includes("this call carried none")'
+expect p-plan "submit_plan, from plan mode, was approved, and ExitPlanMode then went through" \
+  's.texts.mcp__axis__submit_plan?.[0]?.startsWith("Approved by e2e-approver") && s.results.ExitPlanMode?.[1] === "ok"'
+expect p-plan "the plan is recorded by digest, from submit_plan, needing what the request was classified as" \
+  's.ledger.plans.length === 1 && s.ledger.plans[0].plan_digest === process.env.APPROVED_DIGEST && s.ledger.plans[0].via === "submit_plan" && s.ledger.plans[0].needs === "WriteCapable"'
 expect p-plan "the approver approved it, and that minted the WriteCapable lease" \
   's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "approved" && a.approver === "e2e-approver" && a.envelope === "WriteCapable")'
 expect p-plan "the run call ran under that lease, bound to the plan, and cites it ($(call p-plan))" \
@@ -691,20 +708,19 @@ if planning_text_kept "APPROVE-$$:" || planning_text_kept "Which branch"; then
 else
   pass "p-plan: the ledger and the approver's log hold digests, never the plan or the question"
 fi
-grep -q 'permission prompt: ExitPlanMode(plan)' "$D/p-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/p-plan/gw.log" \
+grep -q 'permission prompt: ExitPlanMode(' "$D/p-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/p-plan/gw.log" \
   && pass "p-plan: Claude Code's plan approval and question reached the gateway's permission tool" \
   || fail "p-plan: no permission prompt in the gateway's log ($D/p-plan/gw.log)"
-gate p-plan 0 --allowed "$PLANNING_ALLOWED" --neutral "$PLANNING" --audit-db "$AUDIT_DB" --session openings-p-plan
+gate p-plan 0 --allowed "$PLANNING_ALLOWED" --neutral "$PLANNING,mcp__axis__submit_plan" --audit-db "$AUDIT_DB" --session openings-p-plan
 
 echo "== p-deny: a plan the approver denies (plan first)"
 ujob p-deny "$W" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-deny" "$FIX_PROMPT" \
-  "${ENTER[@]}" --call ExitPlanMode '{"plan":""}' --call ExitPlanMode "{\"plan\":\"$DENIED_PLAN\"}" --command "echo p-deny"
+  "${ENTER[@]}" "${EXIT[@]}" --call mcp__axis__submit_plan "{\"plan\":\"$DENIED_PLAN\"}" --command "echo p-deny"
 expect p-deny "an ExitPlanMode call with no plan came back with how to give one, and submitted nothing" \
   's.texts.ExitPlanMode?.[0]?.includes("this call carried none") && s.ledger.plans.length === 1'
-expect p-deny "the plan came back denied, with the approver's reason" \
-  's.results.ExitPlanMode?.[1]?.startsWith("error") && s.texts.ExitPlanMode[1].includes("e2e: not this plan")'
-expect p-deny "the write turn planned ReadOnly, and its run call ran ReadOnly citing no plan ($(call p-deny))" \
-  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ReadOnly" && s.ledger.toolcalls[0].plan === null'
+expect p-deny "the plan came back denied, with the approver's reason" 's.texts.mcp__axis__submit_plan?.[0]?.includes("e2e: not this plan")'
+expect p-deny "Claude Code stayed in plan mode, where GAS's permission tool refused the run call, which never reached run ($(call p-deny))" \
+  's.ledger.toolcalls.length === 0 && /stays closed|plan mode/.test(s.texts.mcp__axis__run?.[0] ?? "")'
 expect p-deny "the denial is recorded" 's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "denied")'
 
 # The swap test: no front end. Claude Code offers none of its own tools and has
@@ -726,11 +742,11 @@ gate p-direct 0 --allowed "mcp__axis__run,mcp__axis__submit_plan,mcp__axis__ask_
 
 echo "== p-none: planning with no approver to reach"
 ujob p-none "$W" "GAS_HARNESS_TOOLS=planning GAS_PLAN_FIRST=on AXIS_NEW_WORK=1 AXIS_USER=e2e-none" "$FIX_PROMPT" \
-  "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$APPROVED_PLAN\"}" --command "echo p-none"
+  "${ASK[@]}" "${ENTER[@]}" --call mcp__axis__submit_plan "{\"plan\":\"$APPROVED_PLAN\"}" --command "echo p-none"
 expect p-none "the question and the plan were denied: no one to answer them" \
-  's.texts.AskUserQuestion?.[0]?.includes("No one can be reached") && s.texts.ExitPlanMode?.[0]?.includes("No approver can be reached")'
-expect p-none "the plan is recorded all the same, and the run call ran ReadOnly ($(call p-none))" \
-  's.ledger.plans.length === 1 && s.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ReadOnly" && s.ledger.toolcalls[0].plan === null'
+  's.texts.AskUserQuestion?.[0]?.includes("No one can be reached") && s.texts.mcp__axis__submit_plan?.[0]?.includes("No approver can be reached")'
+expect p-none "the plan is recorded all the same, and plan mode kept the run call from GAS ($(call p-none))" \
+  's.ledger.plans.length === 1 && s.ledger.toolcalls.length === 0'
 
 # --- the developer decides on the approver's requester socket (#106) ---------
 # A second approver with a requester socket, APPROVER_SELF_APPROVE=ExecuteLocal,
@@ -1010,27 +1026,28 @@ EOF
   vjob v-none "$VW" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
     "${TODO[@]}" --command "echo v-none"
   grep -q '"--bare"' "$D/v-none/harness_argv.json" && pass "v-none: the guest started --bare" || fail "v-none: no --bare in the guest argv"
-  expect v-none "a TodoWrite call was refused, and no launch record" 's.results.TodoWrite?.every((r) => r.startsWith("error")) && s.ledger.harness_launch === null'
+  expect v-none "a TaskCreate call was refused, and no launch record" 's.results.TaskCreate?.every((r) => r.startsWith("error")) && s.ledger.harness_launch === null'
   expect v-none "the run call ran in the VM ($(call v-none))" "$IN_VM"
   receipt v-none
 
   echo "== v-book: the todo list, by default, in the session VM"
   vjob v-book "$VW" "AXIS_NEW_WORK=1 AXIS_USER=e2e-vbook" "Use the run tool to inspect the workspace, then report." \
     "${TODO[@]}" --command "echo v-book"
-  expect v-book "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
-  expect v-book "TodoWrite worked in the guest" 's.results.TodoWrite?.[0] === "ok"'
-  expect v-book "the record: the todo list" 'JSON.stringify(s.ledger.harness_launch?.tools) === JSON.stringify(["TodoWrite"])'
+  expect v-book "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
+  expect v-book "TaskCreate worked in the guest" 's.results.TaskCreate?.[0] === "ok"'
+  expect v-book "the record: the todo list" 'JSON.stringify(s.ledger.harness_launch?.tools) === JSON.stringify(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
   expect v-book "the run call ran in the VM ($(call v-book))" "$IN_VM"
   receipt v-book
 
   echo "== v-plan: planning's front end in the session VM (plan first)"
   vjob v-plan "$VW" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-vplan" "$FIX_PROMPT" \
-    "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$VM_PLAN\"}" --command "echo v-plan"
-  expect v-plan "the four planning tools were offered, and nothing more" \
-    'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TodoWrite"])'
+    "${ASK[@]}" "${ENTER[@]}" --call mcp__axis__submit_plan "{\"plan\":\"$VM_PLAN\"}" "${EXIT[@]}" --command "echo v-plan"
+  expect v-plan "the planning tools were offered, and nothing more" \
+    'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])'
   expect v-plan "AskUserQuestion came back with the approver's answer" 's.results.AskUserQuestion?.[0] === "ok" && s.texts.AskUserQuestion[0].includes("release-7")'
-  expect v-plan "EnterPlanMode worked, and ExitPlanMode was approved through GAS" 's.results.EnterPlanMode?.[0] === "ok" && s.results.ExitPlanMode?.[0] === "ok"'
-  grep -q 'permission prompt: ExitPlanMode(plan)' "$D/v-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/v-plan/gw.log" \
+  expect v-plan "EnterPlanMode worked, submit_plan from plan mode was approved, and ExitPlanMode then went through" \
+    's.results.EnterPlanMode?.[0] === "ok" && s.texts.mcp__axis__submit_plan?.[0]?.startsWith("Approved by e2e-approver") && s.results.ExitPlanMode?.[0] === "ok"'
+  grep -q 'permission prompt: ExitPlanMode(' "$D/v-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/v-plan/gw.log" \
     && pass "v-plan: the guest's plan approval and question reached the gateway's permission tool" \
     || fail "v-plan: no permission prompt in the gateway's log ($D/v-plan/gw.log)"
   expect v-plan "the run call ran in the VM under the plan's WriteCapable lease, and cites it ($(call v-plan))" \
@@ -1054,8 +1071,8 @@ EOF
   vjob v-timeout "$VW" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on MCP_TOOL_TIMEOUT=5000 APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-vtimeout" \
     "Use the run tool to inspect the workspace, then report." \
     --call mcp__axis__ask_user "{\"question\":\"SLOW-$$: which branch?\",\"options\":[\"release-7\",\"release-8\"]}" --command "echo v-timeout"
-  argv_has v-timeout --settings '{"env": {"ENABLE_TOOL_SEARCH": "false", "MCP_TOOL_TIMEOUT": "5000"}}' \
-    && pass "v-timeout: the guest argv carries the timeout in --settings" || fail "v-timeout: no 5 s timeout in the guest argv's --settings"
+  argv_has v-timeout --settings '{"env": {"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1", "ENABLE_TOOL_SEARCH": "false", "MCP_TOOL_TIMEOUT": "5000"}}' \
+    && pass "v-timeout: the guest argv carries the timeout, with what every launch sets, in --settings" || fail "v-timeout: not that environment in the guest argv's --settings"
   expect v-timeout "a question answered after 20 s timed out at the 5 s the guest was given" \
     's.results.mcp__axis__ask_user?.[0]?.startsWith("error") && /time/i.test(s.texts.mcp__axis__ask_user[0])'
 

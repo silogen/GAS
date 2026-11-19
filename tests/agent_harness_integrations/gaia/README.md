@@ -82,7 +82,7 @@ gaia/
 | `axis` on PATH | the real sandbox (Landlock+seccomp+netns) | put it on PATH with `source ../../../stack/platforms/halo/env.sh` (binary built by `setup.sh`); verify `command -v axis` |
 | Node 22 + npm | connector + Claude Code | `node --version && npm --version` |
 | Python 3.11 (or `uv`) + git | gaia venv + clone | `python3.11 --version` / `uv --version` |
-| `claude` (Claude Code CLI, **known-good 2.1.121**) | the cross-host stage (Stage 5) | `claude --version` — newer builds defer MCP tool loading, which can break the `--allowedTools mcp__axis__run` gating |
+| `claude` (Claude Code CLI, **known-good 2.1.317**) | the cross-host stage (Stage 5) | `claude --version` — GAS's launch sets `ENABLE_TOOL_SEARCH=false`, so `mcp__axis__run` is offered up front rather than deferred behind tool search, which builds since about 2.1.304 use behind a gateway |
 | inference access | cross-host Claude stage | set `ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL`+`ANTHROPIC_AUTH_TOKEN` (custom-header gateway: `ANTHROPIC_CUSTOM_HEADERS`) |
 
 The sibling trees `../../../stack` and `../claude_code` must be present alongside this folder

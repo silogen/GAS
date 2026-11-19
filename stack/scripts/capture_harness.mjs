@@ -295,7 +295,16 @@ const PRESETS = {
     return {
       bin,
       argv: ["-p", prompt, "--mcp-config", file, "--allowedTools", "mcp__axis__run"],
-      env: { ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: "gas-capture", CLAUDE_CONFIG_DIR: config, DISABLE_AUTOUPDATER: "1" },
+      // As every GAS launch sets them (AXIS_CLAUDE_ENV, tool_gating.env.sh): with
+      // tool search on, 2.1.317 holds run back behind ToolSearch and never calls it.
+      env: {
+        ANTHROPIC_BASE_URL: base,
+        ANTHROPIC_API_KEY: "gas-capture",
+        CLAUDE_CONFIG_DIR: config,
+        DISABLE_AUTOUPDATER: "1",
+        CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+        ENABLE_TOOL_SEARCH: "false",
+      },
     };
   },
   codex: ({ bin = "codex", base, mcp, token, prompt, dir }) => {

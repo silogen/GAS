@@ -13,6 +13,9 @@
 // person's tokens for them (shared/person_signin.js): people sign in on its
 // sign-in socket (scripts/gas_signin.mjs), and the gateway gets one request's
 // token at a time. With person servers and no App it runs for sign-in alone.
+// With CREDENTIAL_DESK_SECRETS=on it also holds the header values of desk
+// users' own MCP servers (shared/desk_secrets.js), set on the same sign-in
+// socket (scripts/gas_mcp.mjs), in the same store.
 //
 // Run as its own uid so the gateway cannot read the App key or the tokens:
 //   GATEWAY_UID              refuse to start under this uid; refuse sign-in from it
@@ -45,6 +48,7 @@ import { GithubAppMinter, readGithubAppConfig, scrubStandingGithubEnv } from "..
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { personServersFromEnv } from "../shared/person_auth.js";
 import { PersonSignin, PersonTokenStore } from "../shared/person_signin.js";
+import { DeskSecrets } from "../shared/desk_secrets.js";
 import { brokerCheckerFromEnv } from "../broker/client.js";
 
 const fail = (msg, code = 1) => {
@@ -81,11 +85,12 @@ try {
   fail(e.message);
 }
 
+const deskSecrets = String(process.env.CREDENTIAL_DESK_SECRETS || "").trim() === "on";
 const appNamed = ["GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY_FILE"].some((k) => String(process.env[k] || "").trim());
 scrubStandingGithubEnv(process.env);
 let minter = null;
 let minted = null;
-if (appNamed || !personServers.length) {
+if (appNamed || (!personServers.length && !deskSecrets)) {
   const app = readGithubAppConfig(process.env);
   if (!app.ok) fail("github_app_config");
   let dest;
@@ -110,8 +115,8 @@ if (appNamed || !personServers.length) {
 }
 
 let person = null;
-if (personServers.length) {
-  if (!broker) console.error("credential proxy: no GAS_BROKER_PROXY_SOCKET, so no person token is handed out");
+if (personServers.length || deskSecrets) {
+  if (!broker) console.error("credential proxy: no GAS_BROKER_PROXY_SOCKET, so no person token or desk header is handed out");
   let store;
   try {
     store = new PersonTokenStore(process.env.CREDENTIAL_PERSON_STORE);
@@ -130,7 +135,8 @@ if (personServers.length) {
   const log = (m) => console.error(m);
   const signinGid = String(process.env.CREDENTIAL_SIGNIN_GID || "").trim();
   person = {
-    signin: new PersonSignin({ servers: personServers, store, broker, log }),
+    signin: personServers.length ? new PersonSignin({ servers: personServers, store, broker, log }) : null,
+    desk: deskSecrets ? new DeskSecrets({ store, broker, log }) : null,
     sockPath: String(process.env.CREDENTIAL_SIGNIN_SOCK || "").trim() || null,
     sockGid: signinGid === "" ? null : Number(signinGid),
     peerOf: (socket) => {
@@ -162,4 +168,7 @@ try {
 }
 if (proxy.url) console.log(`PROXY_READY ${proxy.url}`);
 console.log(`TICKET_SOCK ${proxy.ticketSock}`);
-if (proxy.signinSock) console.log(`SIGNIN_SOCK ${proxy.signinSock} (${personServers.map((s) => s.name).join(", ")})`);
+if (proxy.signinSock) {
+  const what = [...personServers.map((s) => s.name), ...(deskSecrets ? ["desk servers"] : [])];
+  console.log(`SIGNIN_SOCK ${proxy.signinSock} (${what.join(", ")})`);
+}

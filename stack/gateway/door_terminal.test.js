@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The session door's terminal: the broker checks each attach and records both
-// ends, the gateway relays only keys and sizes from the person, and a lease
-// no longer live closes the terminal.
+// The session door's terminal: the broker checks each attach the helper let
+// in and records both ends, the gateway relays only keys and sizes from the
+// person, and a lease no longer live closes the terminal.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -198,7 +198,7 @@ test("a terminal that opened while the gateway closed ends as soon as it runs, a
   person.destroy();
 });
 
-test("refused: no work, no terminal, not the owner, or the helper's own refusal, which is recorded as an end", async () => {
+test("refused: no work, no terminal, not the owner, or the helper's own refusal; the broker records no attach for any", async () => {
   const sink = fakeLedger();
   const helper = await fakeHelper();
   const open = (over = {}, peer = { uid: 1001 }) =>
@@ -208,13 +208,18 @@ test("refused: no work, no terminal, not the owner, or the helper's own refusal,
     });
   assert.deepEqual(await open({ identity: { ...identity, lineageBound: false } }), { ok: false, error: "session_has_no_work" });
   assert.deepEqual(await open({ terminalSandbox: async () => null }), { ok: false, error: "no_terminal" });
-  assert.deepEqual(await open({}, { uid: 1002 }), { ok: false, error: "not_the_owner" });
   const busy = await fakeHelper({ refuse: "rejected: another client is attached to this terminal" });
   assert.deepEqual(await open({ attachHelper: busy.attach }), { ok: false, error: "terminal_in_use" });
-  assert.equal(sink.calls.at(-1)[0], "detach");
-  assert.equal(sink.calls.at(-1)[1].reason, "helper_closed");
+  const gone = await fakeHelper({ refuse: "unavailable: connect ENOENT" });
+  assert.deepEqual(await open({ attachHelper: gone.attach }), { ok: false, error: "terminal_unavailable" });
+  assert.deepEqual(sink.calls, [], "a terminal the helper refused never reaches the broker");
+
+  assert.deepEqual(await open({}, { uid: 1002 }), { ok: false, error: "not_the_owner" });
+  assert.deepEqual(sink.calls.map(([op]) => op), ["attach"], "the broker's refusal is its answer, with no end to record");
+  await until(() => helper.gone());
   helper.destroy();
   busy.destroy();
+  gone.destroy();
 });
 
 test("the person leaving ends the attach: the helper's terminal is let go and the detach recorded", async () => {

@@ -16,10 +16,11 @@
 //
 // One gateway is one session, so the first caller owns it. The same uid asking
 // again gets the same session; any other is refused, and the refusal is
-// recorded (axis.session_door). AXIS_USER, when set, names the one account
-// that may start it (the installed services set the desk user). Root never
-// may, and in the system layout neither may the gateway's own account: neither
-// is a person.
+// recorded (axis.session_door). Who may start it is read on every start:
+// GATEWAY_DESK_USERS_FILE (the installed services' desk users, so another desk
+// user is accepted without restarting the gateway), or AXIS_USER when that
+// file is unset. Root never may, and in the system layout neither may the
+// gateway's own account: neither is a person.
 //
 //   POST /session/start   start the session, or get it again: 200 with
 //                         { session, user, uid, user_source, lease_id, campaign_id },
@@ -34,12 +35,22 @@
 //                         the work is the caller's (principal_mismatch otherwise,
 //                         recorded). A start that bound none may be asked again
 //                         with either; a session that has its work answers 409
-//                         session_has_work, unless resume names that work.
+//                         session_has_work, unless resume names that work. Once
+//                         that work is no longer active (an approver's stop, a
+//                         revoke, its expiry or its completion), the answer has
+//                         `work_ended` { lease_id, state, stopped? }: the
+//                         session takes no other work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Once started,
 //                         only the uid that started it sees the state; any
 //                         other caller gets { started: true, you }. Changes
 //                         nothing.
+//   GET  /session/work    the caller's own work this session could resume, as
+//                         a start would offer it, the last active first:
+//                         { you, work: [{ lease_id, started_at, last_active,
+//                         expires_at, this_session }] }. Refused as a start
+//                         would be, not recorded; 503 work_unavailable without
+//                         a ledger. Changes nothing.
 //   POST /session/terminal?rows=R&cols=C, Upgrade: gas-terminal
 //                         the session's harness's terminal, for the uid that
 //                         started the session: the gateway checks the attach
@@ -74,7 +85,8 @@
 // (scripts/session_door.mjs status | watch).
 //
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
-// may reach the door; the kernel's uid is who they are.
+// may open the door; the kernel's uid is who they are; the desk-user list is
+// which of them may start the session.
 //
 // One door per path. listen() refuses a path where a door answers, another
 // gateway's session, and a path that holds anything but a socket; a socket no
@@ -84,7 +96,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -95,6 +107,7 @@ import { safeLeaseId } from "../shared/state_namespace.js";
 import { readFrames, writeFrames } from "../shared/project_tree.js";
 
 const MAX_BODY = 1024;
+const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
 const MAX_RECEIPT_BODY = 4096;
 export const TERMINAL_UPGRADE = "gas-terminal";
@@ -108,6 +121,8 @@ export const DOOR_REFUSALS = Object.freeze([
   "peer_has_no_account",
   "user_mismatch",
   "session_belongs_to_another_user",
+  "desk_users_missing",
+  "desk_users_unreadable",
 ]);
 
 /** A session's `held` in one line, for its user. */
@@ -132,14 +147,62 @@ export function holdLine(held) {
   }
 }
 
+const DESK_USER_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+/** Names in a desk-users file: one account per line, `#` comments and blank
+ *  lines ignored, first occurrence kept. `{ error }` when a line is not one
+ *  account name, or the text names nobody. */
+export function deskUserNames(text) {
+  const names = [];
+  for (const raw of String(text).split("\n")) {
+    const s = raw.trim();
+    if (!s || s.startsWith("#")) continue;
+    if (!DESK_USER_NAME.test(s)) return { error: "desk_users_unreadable" };
+    if (!names.includes(s)) names.push(s);
+  }
+  if (!names.length) return { error: "desk_users_missing" };
+  return { names };
+}
+
+/** The accounts that may start a session, from the desk-users file. A missing
+ *  file is `desk_users_missing`; anything else it cannot be read as is
+ *  `desk_users_unreadable`. */
+export function loadDeskUsers(file) {
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    return { error: e.code === "ENOENT" ? "desk_users_missing" : "desk_users_unreadable" };
+  }
+  return deskUserNames(text);
+}
+
+/** What a terminal's title says of `held` while it waits for a decision; null otherwise. */
+export function holdTitle(held) {
+  if (held?.state !== "pending") return null;
+  const n = held.waiting || 0;
+  return `turn ${held.turn} held for approval of ${held.envelope}${n ? `, ${n} waiting` : ""}`;
+}
+
+/** One hold's decision, once: a new turn, approval or state is a new one. */
+export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""} ${held.state}` : null);
+
+/** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
+export function keptLine(conflicts, log) {
+  const first = conflicts.slice(0, 2).map((c) => `${c.path} (${c.reason})`);
+  const more = conflicts.length > 2 ? ` and ${conflicts.length - 2} more` : "";
+  return `kept yours: ${first.join(", ")}${more}, the agent's edit not written${log ? `; log ${log}` : ""}`;
+}
+
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
- * newWork for new work or resume for a lease to resume) or GET /session.
+ * newWork for new work or resume for a lease to resume), GET /session/work
+ * (work: true) or GET /session.
  * Resolves { status, body }; rejects when the door cannot be reached or does
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+export function askSessionDoor(path, { start = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
   const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
@@ -149,7 +212,7 @@ export function askSessionDoor(path, { start = false, newWork = false, resume = 
         // One connection per ask: a pooled one outlives a gateway restarted at the same path.
         agent: false,
         method: start ? "POST" : "GET",
-        path: start ? "/session/start" : "/session",
+        path: start ? "/session/start" : work ? "/session/work" : "/session",
         ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
       },
       (res) => {
@@ -171,6 +234,67 @@ export function askSessionDoor(path, { start = false, newWork = false, resume = 
     if (ask) req.end(ask);
     else req.end();
   });
+}
+
+/** list, add or remove a desk MCP server (gateway/desk_mcp.js). Same answer shape as askSessionDoor. */
+export function askDeskMcp(path, { op, body = null, timeoutMs = 120_000 } = {}) {
+  const method = op === "list" ? "GET" : "POST";
+  const urlPath = op === "remove" ? "/session/mcp/remove" : "/session/mcp";
+  const ask = op === "list" ? "" : JSON.stringify(body ?? {});
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        socketPath: path,
+        agent: false,
+        method,
+        path: urlPath,
+        ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            /* not JSON */
+          }
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`the session door did not answer within ${timeoutMs} ms`)));
+    req.on("error", reject);
+    if (ask) req.end(ask);
+    else req.end();
+  });
+}
+
+/** "list", "add", "remove", "method" (the path, wrong verb), or null. */
+function deskOp(method, url) {
+  if (url !== "/session/mcp" && url !== "/session/mcp/remove") return null;
+  if (url === "/session/mcp" && method === "GET") return "list";
+  if (url === "/session/mcp" && method === "POST") return "add";
+  if (url === "/session/mcp/remove" && method === "POST") return "remove";
+  return "method";
+}
+
+/** The add or remove body, or { error }. Add's fields are checked by desk_mcp.js. */
+function parseDeskBody(op, raw) {
+  if (!raw) return { error: "bad_body" };
+  let ask;
+  try {
+    ask = JSON.parse(raw);
+  } catch {
+    return { error: "bad_body" };
+  }
+  if (!ask || typeof ask !== "object" || Array.isArray(ask)) return { error: "bad_body" };
+  if (op === "remove") {
+    if (Object.keys(ask).some((k) => k !== "name") || typeof ask.name !== "string" || !ask.name) return { error: "bad_body" };
+    return { body: { name: ask.name } };
+  }
+  return { body: ask };
 }
 
 /**
@@ -374,6 +498,7 @@ export function sessionDoorFromEnv(env = process.env) {
     path,
     gid,
     deskUser: String(env.AXIS_USER || "").trim() || null,
+    deskUsersFile: String(env.GATEWAY_DESK_USERS_FILE || "").trim() || null,
     refuseOwnUid: layoutMode(env) !== LAYOUT.user,
   };
 }
@@ -394,8 +519,18 @@ export function sessionDoorFromEnv(env = process.env) {
  *   project?: ReturnType<typeof import("./project_door.js").createProjectDoor>|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
+ *   // Desk MCP (gateway/desk_mcp.js): list, add, remove. Null leaves those paths unknown.
+ *   deskMcp?: ((ask: { op: "list"|"add"|"remove", uid: number, user: string, body: object|null }) =>
+ *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // a timed-out classification, for `classification`
+ *   // The session's bearer for /mcp and model calls, in a start's answer only:
+ *   // only the account that started the session gets one.
+ *   sessionToken?: () => string|null,
+ *   // The work `who` could resume (tool_plane/broker.js listResumableWork), or null without a ledger.
+ *   listWork?: (who: { uid: number, user: string }) => { lease_id: string, started_at?: number|null, last_active?: number|null, expires_at?: number|null }[]|null,
+ *   // The bound work-root's lease, once it is no longer active; null while it is.
+ *   workEnded?: () => { lease_id: string, state: string, stopped?: object }|null,
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -413,8 +548,12 @@ export function createSessionDoor({
   project = null,
   record = () => {},
   signinRequired = () => [],
+  deskMcp = null,
   hold = () => null,
   classification = () => null,
+  sessionToken = () => null,
+  listWork = () => null,
+  workEnded = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -444,6 +583,7 @@ export function createSessionDoor({
     const signin = signinRequired();
     const held = hold();
     const note = classification();
+    const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
       user: identity.user,
@@ -452,10 +592,31 @@ export function createSessionDoor({
       lease_id: identity.lineageBound ? identity.lineage.lease_id : null,
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
+      ...(ended ? { work_ended: ended } : {}),
       ...(signin.length ? { signin_required: signin } : {}),
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
     };
+  }
+
+  // The file wins over AXIS_USER, and it is read on every ask: --add-desk-user
+  // changes who may start without restarting the gateway.
+  function allowedDeskUsers() {
+    if (config.deskUsersFile) return loadDeskUsers(config.deskUsersFile);
+    return config.deskUser ? { names: [config.deskUser] } : { names: null };
+  }
+
+  function workView(peer, account) {
+    const listed = listWork({ uid: peer.uid, user: account.name });
+    if (!Array.isArray(listed)) return null;
+    const mine = startedBy?.uid === peer.uid && identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
+    return listed.map((w) => ({
+      lease_id: w.lease_id,
+      started_at: w.started_at ?? null,
+      last_active: w.last_active ?? null,
+      expires_at: w.expires_at ?? null,
+      this_session: mine !== null && (w.lease_id === mine || w.campaign_id === mine),
+    }));
   }
 
   function refusalFor(peer, account) {
@@ -464,7 +625,9 @@ export function createSessionDoor({
     if (config.refuseOwnUid && peer.uid === ownUid) return "peer_is_the_gateway";
     if (startedBy && startedBy.uid !== peer.uid) return "session_belongs_to_another_user";
     if (!account) return "peer_has_no_account";
-    if (config.deskUser && account.name !== config.deskUser) return "user_mismatch";
+    const allowed = allowedDeskUsers();
+    if (allowed.error) return allowed.error;
+    if (allowed.names && !allowed.names.includes(account.name)) return "user_mismatch";
     return null;
   }
 
@@ -503,7 +666,7 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
@@ -545,6 +708,11 @@ export function createSessionDoor({
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    try {
+      project.outReady?.();
+    } catch (e) {
+      return refused(e);
+    }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
     await project.send(paths, res);
     res.end();
@@ -558,10 +726,49 @@ export function createSessionDoor({
     };
     const url = (req.url || "").split("?")[0];
     if (PROJECT_ROUTES[url]) return handleProject(req, res, url, reply);
-    if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
-    const body = await readBody(req);
     const peer = peerOf(req.socket);
     const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    const deny = (why) => {
+      const refused = { reason: why, peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
+      log(`session door refused uid ${refused.peer_uid ?? "?"} (pid ${refused.peer_pid ?? "?"}): ${why}`);
+      try {
+        record(refused);
+      } catch (e) {
+        log("session door record failed:", e.message || e);
+      }
+      return reply(403, { error: why });
+    };
+    const mcpOp = deskOp(req.method, url);
+    if (mcpOp && !deskMcp) return reply(404, { error: "not_found" });
+    if (mcpOp === "method") return reply(405, { error: "method_not_allowed" });
+    if (mcpOp) {
+      const why = refusalFor(peer, account);
+      if (why) return deny(why);
+      let parsed = null;
+      if (mcpOp !== "list") {
+        const raw = await readBody(req, DESK_BODY);
+        if (raw === null) return reply(413, { error: "body_too_large" });
+        parsed = parseDeskBody(mcpOp, raw);
+        if (parsed.error) return reply(400, { error: parsed.error });
+      }
+      try {
+        const out = await deskMcp({ op: mcpOp, uid: peer.uid, user: account.name, body: parsed?.body ?? null });
+        return reply(out?.status ?? 200, out?.body ?? {});
+      } catch (e) {
+        log("session door desk MCP:", e.message || e);
+        return reply(500, { error: "desk_mcp_failed" });
+      }
+    }
+    if (url !== "/session" && url !== "/session/start" && url !== "/session/work") return reply(404, { error: "not_found" });
+    const body = await readBody(req);
+    if (url === "/session/work") {
+      if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
+      const why = refusalFor(peer, account);
+      if (why) return reply(403, { error: why });
+      const work = workView(peer, account);
+      if (!work) return reply(503, { error: "work_unavailable" });
+      return reply(200, { you: { uid: peer.uid, user: account.name }, work });
+    }
     if (url === "/session") {
       if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
       const you = { uid: peer?.uid ?? null, user: account?.name ?? null };
@@ -611,7 +818,8 @@ export function createSessionDoor({
         ? { code: started.code ?? null, candidates: (started.candidates || []).map((c) => c?.lease_id).filter(Boolean) }
         : null;
     if (unbound) log(`session ${identity.session} has no work: ${unbound.code}${unbound.candidates.length ? ` (live: ${unbound.candidates.join(", ")})` : ""}`);
-    return reply(200, sessionView());
+    const token = sessionToken();
+    return reply(200, { ...sessionView(), ...(token ? { token } : {}) });
   }
 
   // POST /session/terminal with Upgrade: everything is checked, and the

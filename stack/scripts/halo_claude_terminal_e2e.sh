@@ -367,9 +367,10 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
     else
       pass "T2: \"!id\" started nothing and Claude Code went on: the harness can start no process (gateway run calls of id: $(gateway_id_calls))"
     fi
-    # Claude Code says only "Interrupted"; the client says why (#116). Claude
-    # Code may draw over the line, so it is looked for in what was written.
-    if grep -aqF 'refused: the harness tried to start a process' "$D/t2c.bin" \
+    # Claude Code says only "Interrupted"; the client says why (#116), on the
+    # bottom row once the screen is still (#153). A later repaint draws over
+    # it, so it is looked for in what was written.
+    if grep -aqF '[gas-terminal] refused a process start: in the session VM' "$D/t2c.bin" \
       && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t2c.bin"; then
       pass "T2: after \"!id\" the developer was told why: a [gas-terminal] refused line, and the window title"
     else
@@ -483,9 +484,9 @@ sys.path.insert(0, sys.argv[1])
 from terminal_drive import screen_text
 sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t3.bin" 2>/dev/null)"
     # The door relays the helper's frames, the refusal (#116) among them.
-    if grep -aqF 'refused: the harness tried to start a process' "$D/t3.bin" \
+    if grep -aqF '[session-door] refused a process start: in the session VM' "$D/t3.bin" \
       && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t3.bin"; then
-      pass "T3: after \"!id\" through the door the developer was told why: the refused line and the window title"
+      pass "T3: after \"!id\" through the door the developer was told why: a [session-door] refused line and the window title"
     else
       fail "T3: after \"!id\" through the door nothing told the developer why ($D/t3.bin)"
     fi
@@ -558,6 +559,11 @@ EOF
       pass "T3: after the revoke the door refuses a terminal: $(grep -oE 'no terminal: [a-z_]+' <<<"$again")"
     else
       fail "T3: an attach after the revoke: exit $rc: $(tail -2 <<<"$again")"
+    fi
+    if grep -qF "your work $ROOT has ended: revoked" <<<"$again"; then
+      pass "T3: and the start says the session's work has ended, revoked"
+    else
+      fail "T3: the start after the revoke did not say the work ended: $(head -2 <<<"$again")"
     fi
     if python3 - "$T3_DB" <<'EOF'
 import json, sqlite3, sys

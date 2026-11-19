@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -18,6 +18,9 @@ import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
+import { readHead } from "./tool_plane/workspace_seed.js";
+import { askSessionDoor } from "./session_door.js";
+import { bringIn, pull } from "./project_client.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const JEV_REPLAY = join(HERE, "../demos/jev_broker_poster/jev.replay.json");
@@ -114,6 +117,87 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
     db.close();
   } finally {
     gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified: with LEMON_CLASSIFY=off, the catalog children work on the checkout and Testing's edits come back to it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "project-catalog",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "off",
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GATEWAY_SESSION_DOOR:
+      process.platform === "win32" ? `\\\\.\\pipe\\gas-project-catalog-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock"),
+  };
+  // `cat <rel>` reads and `edit <rel> <text>` writes the call's directory.
+  const fileExec = async (command, ctx = {}) => {
+    const [verb, rel, ...text] = command.split(" ");
+    const path = join(ctx.cwd, rel);
+    if (verb === "edit") writeFileSync(path, `${text.join(" ")}\n`);
+    const stdout = existsSync(path) ? readFileSync(path, "utf8") : "";
+    return { code: stdout ? 0 : 1, stdout, stderr: "", stderrRaw: "", stdoutRaw: stdout, timedOut: false, durationMs: 1 };
+  };
+  const gw = createUnifiedGateway({
+    env,
+    exec: fileExec,
+    sessionDoor: { readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }), lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null) },
+  });
+  const checkout = join(dir, "checkout");
+  mkdirSync(join(checkout, "src"), { recursive: true });
+  writeFileSync(join(checkout, "src/main.c"), "int main(void) { return 0; }\n");
+  const clientEnv = { XDG_STATE_HOME: join(dir, "xdg") };
+  try {
+    await gw.door.listen();
+    assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+    await bringIn(gw.door.path, checkout, { env: clientEnv });
+    const root = gw.identity.lineage.lease_id;
+    assert.equal(readFileSync(join(env.AXIS_STATE_ROOT, root, "src/main.c"), "utf8"), "int main(void) { return 0; }\n");
+
+    const inv = await gw.runTool("cat src/main.c", undefined, null, 0);
+    assert.equal(inv.ran, true);
+    assert.equal(inv.event.lease_id, "L102");
+    assert.equal(inv.result.stdout, "int main(void) { return 0; }\n");
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), null, "a ReadOnly child does not take the head");
+    const testing = await gw.runTool("edit src/main.c int main(void) { return 1; }", undefined, null, 1);
+    assert.equal(testing.event.lease_id, "L103");
+    assert.equal(testing.result.stdout, "int main(void) { return 1; }\n", "Testing started from the checkout's files");
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), "L103", "Testing, the one child that may change files, holds the work's edits");
+    const unclaimed = await gw.runTool("cat src/main.c");
+    assert.equal(unclaimed.event.lease_id, "L102");
+    assert.equal(unclaimed.result.stdout, "int main(void) { return 0; }\n", "a child is a copy taken at its first call");
+
+    const pulled = await pull(gw.door.path, checkout, { env: clientEnv });
+    assert.deepEqual([pulled.lease_id, pulled.written], ["L103", ["src/main.c"]]);
+    assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const seeds = db
+      .prepare("SELECT data FROM events WHERE event='axis.workspace_seed' ORDER BY id")
+      .all()
+      .map((r) => JSON.parse(r.data));
+    db.close();
+    assert.deepEqual(
+      seeds.map((s) => [s.lease_id, s.source_lease_id, s.files, s.head_advanced]),
+      [["L102", root, 1, false], ["L103", root, 1, true]],
+    );
+
+    // A session whose AXIS_TASK minted two children that may change files.
+    const admit = gw.identity.catalogAdmit;
+    admit.authorities = [...admit.authorities, { label: "Remediation", mint: true, lease_id: "L104", envelope: "WriteCapable" }];
+    await assert.rejects(pull(gw.door.path, checkout, { env: clientEnv }), (e) => e.status === 409 && e.code === "work_ambiguous" && /L103, L104/.test(e.message));
+    assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
+  } finally {
+    await gw.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

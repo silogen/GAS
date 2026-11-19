@@ -64,7 +64,8 @@
 #                                          (turns capped at ExecuteLocal, no egress)
 #   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
 #                                          submit_plan, ask_user, permission, the file
-#                                          tools) and the harness's TodoWrite,
+#                                          tools) and the harness's todo list (TaskCreate,
+#                                          TaskGet, TaskList, TaskUpdate, or TodoWrite),
 #                                          AskUserQuestion, EnterPlanMode, ExitPlanMode:
 #                                          results trusted as the user's side
 #   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;

@@ -104,7 +104,7 @@ source stack/platforms/halo/env.sh        # puts what it installed on PATH, in e
 bash stack/platforms/halo/smoke.sh        # checks the gateway end to end
 ```
 
-`install.sh` installs Node 22, Claude Code 2.1.121, Go, Rust, AXIS, the npm
+`install.sh` installs Node 22, Claude Code 2.1.317, Go, Rust, AXIS, the npm
 deps, the semantic router, DefenseClaw, the session microVM and the device
 sampler service, then runs the unit tests. If the box lacks what an optional component needs (for the microVM,
 `/dev/kvm`), that component is skipped and the install says what to add.
@@ -134,7 +134,10 @@ and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
 desk"). A desk with no authority pair yet also needs `--authority-manifest`
 and `--authority-anchors`. A catalog or policy this checkout changed must be
 re-signed at a higher version first; the upgrade stops before it replaces
-`/opt/gas` and names the file. Node goes to `~/.nvm`, everything else to
+`/opt/gas` and names the file. There, as `gas.cmd claude` does on Windows, the
+desk user runs `gas claude`: it starts the session and puts the terminal on a
+governed Claude Code in the session microVM (Ctrl-] detaches, `gas claude`
+attaches again). Node goes to `~/.nvm`, everything else to
 `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
 shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
@@ -216,10 +219,13 @@ gateway refuses to start if a policy does not match its committed pin. With
 `HARNESS_IN_VM=0` instead, `run_unified.sh` alone serves a Claude Code on the
 host, pointed at it as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does,
 with the gateway's token as `ANTHROPIC_AUTH_TOKEN`: with `GATEWAY_MODEL_AUTH=token`,
-the default under `GAS_PROFILE=production` and so for the installed services
-(`/etc/gas/mcp-token`), a model call without it gets 401, once the
-installed services' session is started at the door
-([`stack/SETUP.md`](./stack/SETUP.md#1-reproduce-from-scratch)).
+the default under `GAS_PROFILE=production` and so for the installed services,
+a model call without it gets 401. With a session door, as the installed
+services have, the token is the session's own, which
+`session_door.mjs start` writes for the account that started it
+(`--token-file`, else `$XDG_RUNTIME_DIR/gas-session-token`, else
+`~/.gas-session-token`); `/etc/gas/mcp-token` opens nothing once the session
+has started ([`stack/SETUP.md`](./stack/SETUP.md#1-reproduce-from-scratch)).
 For `LEMON_ROUTER=on`, start the router first:
 `bash stack/platforms/halo/start_router.sh` prints `SEMANTIC_ROUTER_URL`
 (`--stop` to stop).

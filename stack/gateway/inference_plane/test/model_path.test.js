@@ -300,7 +300,7 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
 
 // Production enforces harness qualification: a call whose User-Agent names no
 // pinned release (stack/harness/releases.json) is refused before anything else.
-const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.121 (external, sdk-cli)" };
+const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.317 (external, sdk-cli)" };
 
 test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
   await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {

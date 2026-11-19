@@ -10,9 +10,9 @@
 //                 user's side: by default the gateway's own (run and the file
 //                 tools: the user's repo and command output; session_info:
 //                 the gateway's session record; the planning tools: GAS's or
-//                 the user's words) and the harness's bookkeeping
-//                 (TodoWrite, AskUserQuestion, EnterPlanMode, ExitPlanMode:
-//                 the harness's or the user's own words). Anything else
+//                 the user's words) and the harness's bookkeeping (its todo
+//                 list, AskUserQuestion, EnterPlanMode, ExitPlanMode: the
+//                 harness's or the user's own words). Anything else
 //                 (another MCP server, a Q&A service, a web fetch) is outside
 //                 content: it taints the
 //                 session whatever a detector says about it, except a
@@ -50,26 +50,37 @@ import { SEARCH_AUDIENCE, WEB_SEARCH_TOOL } from "./web_search.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
-/** The harness's bookkeeping: the harness's or the user's own words, with no
- *  effect outside the harness. AskUserQuestion's answers and ExitPlanMode's
+/** Claude Code's todo list (2.1.317): the model's own tasks, kept in the
+ *  harness's config directory; nothing runs. */
+export const HARNESS_TODO_TOOLS = Object.freeze(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"]);
+
+/** What GAS_HARNESS_TOOLS=planning opens: the todo list, the harness's own
+ *  questions and its plan mode. AskUserQuestion's answers and ExitPlanMode's
  *  approval come from GAS's approver (the gateway's permission tool), never
  *  from the harness itself; EnterPlanMode only changes how it works. */
-export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+export const HARNESS_PLANNING_TOOLS = Object.freeze([...HARNESS_TODO_TOOLS, "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
 
-/** Claude Code's legacy tool names, each with the tool it runs (2.1.121's
- *  legacy-name table). A call by one of them reaches that tool even when the
- *  launch's --tools leaves it out and --disallowedTools names both; only Task
- *  stops there, at Agent's permission check. The other four act only on the
- *  harness's own background tasks, none of which exist with Bash and Agent
- *  closed, or on its words to the user. The gateway sees each as a call to a
- *  tool it never offered (GAS_UNGOVERNED_TOOLS), and the launcher's deny
- *  lists name every one (scripts/tool_gating.env.sh). */
+/** Claude Code's bookkeeping: the harness's or the user's own words, with no
+ *  effect outside the harness. The gateway's strict modes let through its
+ *  profile's list (shared/harness_profile.js), which is this one. TodoWrite is
+ *  the todo list of releases before Claude Code's Task tools. */
+export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", ...HARNESS_PLANNING_TOOLS]);
+
+/** Claude Code's legacy tool names, each with the tool it runs (2.1.317's
+ *  legacy-name table). Since 2.1.295 a call by one is held to the launch's
+ *  --tools and deny list as a call by the tool's own name is (2.1.121 ran four
+ *  of them past both). The launcher's deny lists name every one all the same
+ *  (scripts/tool_gating.env.sh), and the gateway sees each as a call to a tool
+ *  it never offered (GAS_UNGOVERNED_TOOLS). */
 export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
   Task: "Agent",
   KillShell: "TaskStop",
-  AgentOutputTool: "TaskOutput",
-  BashOutputTool: "TaskOutput",
+  KillBash: "TaskStop",
+  ListPeers: "ListAgents",
   Brief: "SendUserMessage",
+  ListMcpResources: "ListMcpResourcesTool",
+  ReadMcpResource: "ReadMcpResourceTool",
+  ReadMcpResourceDir: "ReadMcpResourceDirTool",
 });
 
 /** The gateway's planning tools: a plan submitted for approval, a question to

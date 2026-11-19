@@ -91,6 +91,8 @@ pub async fn prepare(
         ImageRef {
             kernel_sha256: None,
             rootfs_sha256: Some(id),
+            skills_digest: None,
+            skills_refused: None,
         },
         label,
     ))

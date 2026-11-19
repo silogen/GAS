@@ -124,6 +124,7 @@ pub const HARNESS_ENV_ALLOW: &[&str] = &[
     "COLORTERM",
     "COLUMNS",
     "DISABLE_AUTOUPDATER",
+    "DISABLE_INSTALLATION_CHECKS",
     "HOME",
     "LANG",
     "LC_ALL",
@@ -2449,9 +2450,11 @@ mod tests {
         let ok = BTreeMap::from([
             ("ANTHROPIC_BASE_URL".to_owned(), GUEST_HARNESS_BASE_URL.to_owned()),
             ("CLAUDE_CONFIG_DIR".to_owned(), format!("{GUEST_HARNESS_HOME}/.claude")),
-            ("PATH".to_owned(), "/harness/bin:/usr/bin".to_owned()),
+            ("DISABLE_INSTALLATION_CHECKS".to_owned(), "1".to_owned()),
+            ("PATH".to_owned(), format!("/harness/bin:/usr/bin:{GUEST_HARNESS_HOME}/.local/bin")),
         ]);
         assert!(validate_environment(&ok, &allow).is_ok());
+        assert!(validate_harness_path_env(&ok, Path::new("/work/session")).is_ok());
         assert!(validate_harness_base_url(&ok).is_ok());
         let mut bad = ok.clone();
         bad.insert(

@@ -51,6 +51,7 @@ import {
   buildOutsideCallEvent,
   buildOutsideStopEvent,
   buildOutsideEgressEvent,
+  buildDeskMcpEvent,
   buildFetchEvent,
   buildSessionDoorRefused,
   buildSearchEvent,
@@ -92,11 +93,12 @@ import {
   subagentGatewayEnv,
   subagentTimeout,
 } from "./subagent.js";
+import { checkDeskServer, createDeskStore, deskRequest, dnsLookupAll, parseOrigins, pinnedFetch } from "./desk_mcp.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
-import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
+import { credentialTicketSock, deskHeadersHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
@@ -113,6 +115,7 @@ import {
   commitLineageStart,
   commitTurnChild,
   currentAuthority,
+  listResumableWork,
   retireLeaseCone,
   retireTurnCone,
   sweepAuthority,
@@ -122,7 +125,15 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { LEASE_ENDED_ON, RELEASE_ON, channelGidFromEnv, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import {
+  LEASE_ENDED_ON,
+  RELEASE_ON,
+  channelGidFromEnv,
+  harnessLaunchFromEnv as guestHarnessLaunch,
+  harnessStartReasons,
+  routeExec,
+  sessionSandboxFromEnv,
+} from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -142,6 +153,8 @@ import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
+  launcherChild,
+  launcherWorkChild,
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
@@ -229,6 +242,9 @@ function approvedDecisions(decisions, approval_id) {
  * the delegating turn's lease, AXIS_PARENT_LEASE_ID, where the delegating
  * session runs it: in its sandbox, which alone knows what that lease left
  * there, or on host AXIS, whose calls of that lease only it knows).
+ * `outsideConnect` and `outsideConsult` replace the outside MCP client's
+ * connect and DefenseClaw consult, and `deskLookup` the lookup a desk server's
+ * host is checked with, (host) => [{ address, family }] (gateway/desk_mcp.js).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -240,6 +256,9 @@ export function createUnifiedGateway({
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
+  outsideConnect = null,
+  outsideConsult = undefined,
+  deskLookup = null,
   settleParent = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
@@ -344,7 +363,7 @@ export function createUnifiedGateway({
     );
   }
   if (cfg.modelAuth === "token" && String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") {
-    log("GATEWAY_MODEL_AUTH=off ignored: a subagent's session always needs its token on model calls");
+    log("GATEWAY_MODEL_AUTH=off ignored: under production, in a subagent's session and behind a session door, model calls always need the session's token");
   }
   // Every turn, session admit, and run in this process uses this one copy.
   const gatewayCatalog = loadPinnedCatalog(env, { log });
@@ -414,6 +433,16 @@ export function createUnifiedGateway({
     log,
     headKey: identity.presentedLeaseId,
   });
+  // A call on its turn's lease, on a catalog child carried to a re-admitted
+  // turn, or with no turn lease (LEMON_CLASSIFY=off) on a catalog child
+  // AXIS_TASK minted, runs on the work's files. That last child takes the
+  // work's head when it is the only one that may change files.
+  function seedCall(call, turnLease) {
+    const lease = call.lineage.lease_id;
+    if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call);
+    if (turnLease || !launcherChild(call.catalogAdmit, lease)) return null;
+    return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
+  }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
@@ -480,10 +509,23 @@ export function createUnifiedGateway({
   let classifyCounter = 0;
   let lastMintedTurn = -1;
   let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
+  // The turn and lease a plan's approval minted, while they stand.
+  let approvedPlan = null;
   let sessionStart = null; // memoized once-only session start promise
+  let lineageSettled = () => {};
+  // Settles once the session's start has tried to bind its work-root.
+  const lineageDone = new Promise((resolve) => {
+    lineageSettled = resolve;
+  });
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  // With a door, the bearer for /mcp and model calls once the session is bound:
+  // minted then, and handed only to the account the kernel named at the door.
+  // The pinned token stops being one, so another desk user who can read it
+  // cannot call into this session.
+  let sessionToken = null;
+  const currentToken = () => (door && door.isBound() ? sessionToken : cfg.mcpToken);
   let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
 
   // Bind the session's work-root. The session door's ask is for this start
@@ -549,6 +591,7 @@ export function createUnifiedGateway({
         else if (kernelUser) extra.session_door = { session: kernelUser.session };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
+        lineageSettled();
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
         }
@@ -1185,6 +1228,7 @@ export function createUnifiedGateway({
     const cleared = clearTaint(approval, d);
     // The turn's lease is this one now: the next call must not mint over it.
     lastMintedTurn = approval.turn;
+    approvedPlan = { turn: approval.turn, lease_id: r.lease.lease_id };
     if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
     log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}; minted ${r.envelope} child ${r.lease.lease_id}`);
     return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope }, cleared);
@@ -1228,17 +1272,26 @@ export function createUnifiedGateway({
   // questions go through submitPlan and askUser; every other prompt is denied.
   function permissionPrompt(args) {
     log(`permission prompt: ${args?.tool_name ?? "?"}(${Object.keys(args?.input ?? {}).join(",")})`);
-    return answerPermission(args, { submit: submitPlan, ask: askUser });
+    const approved = () => approvedPlan?.turn === currentTurn && approvedPlan.lease_id === identity.turnLeaseId;
+    return answerPermission(args, { submit: submitPlan, ask: askUser, approved });
   }
 
   // Approver stop: revoke the session's work-root cone (every turn child and
   // catalog child under it) and destroy the sandbox without sync-back. Later
-  // admits on those leases refuse.
+  // admits on those leases refuse. The door says who stopped it: only a stop
+  // that ended the root, not one that came after it was revoked, completed or
+  // expired.
+  let stoppedBy = null;
+  const rootLive = (row) => row?.state === LEASE_STATE.ACTIVE && !(Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000);
   async function onApproverStop(msg) {
     if (msg.session !== identity.session) return;
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
+    const before = root ? sink?.leases?.()?.get?.(root) : null;
     const revoked = root ? retire(root) : [];
+    if (root && revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
+      stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
+    }
     killInFlight(revoked);
     identity.turnLeaseId = null;
     grant = null;
@@ -1615,6 +1668,9 @@ export function createUnifiedGateway({
   if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
 
   const doorConfig = sessionDoorFromEnv(env);
+  // The door can ask before this assignment runs only if a request arrives
+  // during construction, which it cannot: listen() is after it.
+  let deskApi = async () => ({ status: 503, body: { error: "desk_mcp_not_ready" } });
   if (doorConfig) {
     door = createSessionDoor({
       ...sessionDoor,
@@ -1622,6 +1678,7 @@ export function createUnifiedGateway({
       identity,
       env,
       log,
+      deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
@@ -1631,6 +1688,10 @@ export function createUnifiedGateway({
         return lineageStart;
       },
       onBound: (who) => {
+        sessionToken = randomBytes(32).toString("base64url");
+        if (sandboxing.executor?.harnessLaunch) {
+          sandboxing.executor.harnessLaunch = guestHarnessLaunch(env, { token: sessionToken, modelAuth: cfg.modelAuth });
+        }
         infProxy.identity.adoptKernelUser(who);
         if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
       },
@@ -1659,6 +1720,12 @@ export function createUnifiedGateway({
               }),
             log,
             env,
+            outRefused: () => {
+              const work = identity.turnLeaseId ? null : launcherWorkChild(identity.catalogAdmit);
+              return work?.ambiguous
+                ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
+                : null;
+            },
           })
         : null,
       record: (refused) =>
@@ -1666,6 +1733,33 @@ export function createUnifiedGateway({
       hold: holdView,
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
+      sessionToken: () => sessionToken,
+      // As a start would offer it to `who`: the kernel's uid and its account, in this session's tenant.
+      listWork: ({ uid, user }) =>
+        listResumableWork(sink, {
+          identity: {
+            session: identity.session,
+            user,
+            userSource: "kernel",
+            uid,
+            tenant: identity.tenant ?? null,
+            workspace: identity.workspace ?? null,
+            lineageBound: false,
+            lineage: {},
+          },
+        }),
+      workEnded: () => {
+        const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+        const row = root ? sink?.leases?.()?.get?.(root) : null;
+        if (!row) return null;
+        const expired = row.state === LEASE_STATE.ACTIVE && Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000;
+        if (row.state === LEASE_STATE.ACTIVE && !expired) return null;
+        return {
+          lease_id: root,
+          state: expired ? LEASE_STATE.EXPIRED : row.state,
+          ...(stoppedBy && [LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state) ? { stopped: stoppedBy } : {}),
+        };
+      },
     });
   }
 
@@ -1709,6 +1803,24 @@ export function createUnifiedGateway({
       ...(staleGeneration ? { stale_generation: staleGeneration } : {}),
     });
   }
+  const deskLookupAll = deskLookup ?? dnsLookupAll;
+  // A desk server's header values, one request at a time, under the session's
+  // root and the uid the door read (shared/desk_secrets.js). A server
+  // connected as the session starts waits for its root to be bound.
+  async function deskHeaders({ server, url }) {
+    if (!ticketSock) return { ok: false, reason: "no_credential_proxy" };
+    await lineageDone;
+    if (identity.userSource !== "kernel" || !Number.isInteger(identity.uid) || !identity.lineageBound) {
+      return { ok: false, reason: "no_verified_user" };
+    }
+    return deskHeadersHttp(ticketSock, {
+      server,
+      url,
+      lease_id: identity.lineage.campaign_id || identity.lineage.lease_id,
+      uid: identity.uid,
+      session: identity.session,
+    });
+  }
   const outside = createOutsideMcp({
     servers: outsideServers,
     env: sessionEnv,
@@ -1725,7 +1837,36 @@ export function createUnifiedGateway({
     log,
     personToken: personServers.length && ticketSock ? personToken : null,
     signinCommand: (server) => signinCommandFor(server, env),
+    ...(outsideConnect ? { connect: outsideConnect } : {}),
+    ...(outsideConsult !== undefined ? { consult: outsideConsult } : {}),
+    deskTransport: (s) => pinnedFetch({ allowPrivate: s.allowPrivate === true, lookupAll: deskLookupAll }),
+    deskHeaders,
   });
+
+  // A desk user's own HTTPS servers (gateway/desk_mcp.js): the list beside
+  // this gateway's state, one row per uid, names and header names only.
+  const deskStore = createDeskStore({ file: join(stateRoot, "desk-mcp.json") });
+  const operatorNames = new Set(outsideServers.map((s) => s.name));
+  const deskOrigins = parseOrigins(env.GAS_DESK_MCP_ORIGINS);
+  // "Ever tainted in this session": a cleared taint still counts.
+  const deskGate = () => (identity.taint ? "session_tainted" : identity.egressSeen?.lease_id ? "session_had_egress" : null);
+  const deskRecord = (row) =>
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildDeskMcpEvent(identity, { ...row, profile: isProduction(env) ? "production" : "dev" }),
+    });
+  deskApi = (ask) =>
+    deskRequest(ask, {
+      store: deskStore,
+      outside,
+      servers: outsideServers,
+      origins: deskOrigins,
+      lookupAll: deskLookupAll,
+      midSession: () => Boolean(door?.isBound()),
+      gate: deskGate,
+      record: deskRecord,
+    });
 
   // WebFetch (gateway/web_fetch.js): offered when a catalog row names sites.
   const webFetch = createWebFetch({
@@ -1753,14 +1894,39 @@ export function createUnifiedGateway({
   // a start under way and starts none after it.
   let outsideStart = null;
   let outsideClosed = false;
+  // The desk list is read when the session's user is bound, and a server
+  // added after that connects on this gateway (desk_mcp.js). Neither restarts it.
+  async function adoptDeskServers() {
+    if (!door?.isBound()) return;
+    let rows;
+    try {
+      rows = deskStore.list(door.startedBy().uid);
+    } catch (e) {
+      log(`desk MCP: ${e.message || e}`);
+      return;
+    }
+    const uid = door.startedBy().uid;
+    for (const row of rows) {
+      try {
+        const entry = await checkDeskServer(
+          { name: row.name, url: row.url, ...(row.headers?.length ? { headers: row.headers } : {}) },
+          { operatorNames, lookupAll: deskLookupAll, origins: deskOrigins },
+        );
+        await outside.add(entry);
+      } catch (e) {
+        if (e.code === "already_listed") continue;
+        log(`desk MCP ${row?.name ?? "?"}: not offered this session, ${e.message || e}`);
+        deskRecord({ action: "load", uid, user: door.startedBy().user, mid_session: false, decision: "refused", reason: e.code ?? "desk_mcp_failed", server: row?.name ?? null });
+      }
+    }
+  }
   function startOutside() {
-    outsideStart ??=
-      outsideClosed || !outsideServers.length
-        ? Promise.resolve()
-        : outside
-            .start()
-            .then(trustOutside)
-            .catch((e) => log("outside MCP servers:", e.message || e));
+    outsideStart ??= outsideClosed
+      ? Promise.resolve()
+      : adoptDeskServers()
+          .then(() => outside.start())
+          .then(trustOutside)
+          .catch((e) => log("outside MCP servers:", e.message || e));
     return outsideStart;
   }
   if (!door) startOutside();
@@ -2044,10 +2210,7 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        const unseeded =
-          (turnLease && call.lineage.lease_id === turnLease) || seeder.tracks(call.lineage.lease_id)
-            ? unseededReason(await seeder.ensure(call))
-            : null;
+        const unseeded = unseededReason(await seedCall(call, turnLease));
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.
@@ -2583,7 +2746,7 @@ export function createUnifiedGateway({
     }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
-        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+        mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
           const out = await runFileTool(
             def.name,
             args,
@@ -2599,7 +2762,10 @@ export function createUnifiedGateway({
         });
       }
     }
-    mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
+    // session_info, submit_plan and ask_user change nothing in the workspace and
+    // say so (readOnlyHint), as read, glob and grep do: Claude Code's plan mode
+    // refuses every other tool, and a plan is made with these.
+    mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, { readOnlyHint: true }, async () => {
       await ensureSession();
       return {
         content: [{ type: "text", text: JSON.stringify({
@@ -2630,6 +2796,7 @@ export function createUnifiedGateway({
             .optional()
             .describe("What carrying it out needs: ExecuteLocal or WriteCapable. By default, what the user's request was classified as, ExecuteLocal at least."),
         },
+        { readOnlyHint: true },
         async (args) => ({ content: [{ type: "text", text: planMessage(await submitPlan(args)) }] }),
       );
       mcp.tool(
@@ -2640,6 +2807,7 @@ export function createUnifiedGateway({
           options: z.array(z.string()).optional().describe("Answers to choose from, if any."),
           header: z.string().optional(),
         },
+        { readOnlyHint: true },
         async (args) => ({ content: [{ type: "text", text: questionMessage(await askUser(args)) }] }),
       );
       mcp.tool(
@@ -2729,8 +2897,10 @@ export function createUnifiedGateway({
   function tokenOk(req) {
     const m = /^Bearer\s+(.+)$/i.exec(String(req.headers["authorization"] || ""));
     if (!m) return false;
+    const token = currentToken();
+    if (!token) return false;
     const got = Buffer.from(m[1]);
-    const want = Buffer.from(cfg.mcpToken);
+    const want = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
   }
 
@@ -2816,7 +2986,7 @@ export function createUnifiedGateway({
       if (notStarted()) return;
       if (cfg.modelAuth === "token") {
         const presented = presentedCredentials(req.headers);
-        if (!credentialOk(presented, cfg.mcpToken)) {
+        if (!credentialOk(presented, currentToken())) {
           refuseModelCall(req, res, url, presented);
           return;
         }
@@ -3136,6 +3306,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }
@@ -3156,6 +3327,7 @@ if (invokedAsMain()) {
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        if (gw.door) console.error("[gateway] once the session starts, /mcp takes only its own token, which the door gives the desk user who started it");
         if (gw.cfg.modelAuth === "token") {
           console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
         }

@@ -920,13 +920,15 @@ const UNDER_LEASE =
   "It runs as run does: under the current turn's lease, judged by the policy authority, receipted, and executed in the AXIS sandbox under the turn's envelope.";
 
 /** Each file tool: the Claude Code tool it is presented as to the policy
- *  authority, what the model is told, and its input shape. */
+ *  authority, whether it only reads (readOnlyHint), what the model is told,
+ *  and its input shape. */
 export function fileToolDefinitions(roleHelp = "") {
   const authority = authorityArg(roleHelp);
   return [
     {
       name: "read",
       native: "Read",
+      readOnly: true,
       description:
         `Read a text file. Returns numbered lines (cat -n), at most ${READ_MAX_LINES} from offset. A binary file is refused: text only. ${UNDER_LEASE}`,
       shape: {
@@ -939,6 +941,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "write",
       native: "Write",
+      readOnly: false,
       description:
         `Write a text file whole, creating it and its directories if needed. content is at most 64 KiB. Returns the change as a unified diff. A ReadOnly turn cannot write. ${UNDER_LEASE}`,
       shape: {
@@ -950,6 +953,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "edit",
       native: "Edit",
+      readOnly: false,
       description:
         `Replace old_string with new_string in a text file. old_string must occur exactly once unless replace_all is set. Returns the change as a unified diff. A ReadOnly turn cannot edit. ${UNDER_LEASE}`,
       shape: {
@@ -963,6 +967,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "glob",
       native: "Glob",
+      readOnly: true,
       description:
         `List files whose path under path matches a glob (**, *, ?, [abc], {a,b}), newest first. Hidden directories are skipped unless the pattern names one. ${UNDER_LEASE}`,
       shape: {
@@ -974,6 +979,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "grep",
       native: "Grep",
+      readOnly: true,
       description:
         `Search text files for a regular expression (Python syntax). output_mode: files_with_matches (the default, newest first), content (matching lines) or count. Binary files and hidden files and directories are skipped. ${UNDER_LEASE}`,
       shape: {

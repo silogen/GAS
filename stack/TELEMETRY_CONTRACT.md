@@ -232,7 +232,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
-| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TodoWrite` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; `TodoWrite`, `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
+| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
@@ -710,6 +710,44 @@ MCP to a pipe of its own.
 }
 ```
 
+### 3.9.0 `axis.desk_mcp` (unified gateway, `GATEWAY_SESSION_DOOR`)
+
+One row per add, remove or refusal of a desk user's own HTTPS MCP server at
+the session door (`gateway/desk_mcp.js`), and one per server on that user's
+list that was not loaded when the session started. A refusal by the door
+itself (root, another account) is an `axis.session_door` row instead.
+`desk` carries:
+
+- `action` (`add` \| `remove` \| `load`), `uid` and `user` (the kernel's),
+  `mid_session` (the session had started), `profile` (`production` \| `dev`);
+- `decision`: `added` (offered now), `saved` (offered when the session
+  starts), `saved_not_offered` (saved, but it could not be connected; `reason`
+  says why, such as `secret_missing`), `removed`, or `refused`;
+- `reason` for a refusal: `session_tainted` (ever tainted in this session, a
+  cleared taint included), `session_had_egress` (a lease of this session named
+  egress), `no_allowlist`, `origin_not_allowed`, `defenseclaw_refused`,
+  `defenseclaw_no_answer`, `this_machine`, `private_not_allowed`,
+  `unresolved`, `bad_url`, `bad_name`, `bad_headers`, `header_values_here`,
+  `cannot_be_trusted`, `operator_only`, `operator_server`, `already_listed`,
+  `too_many`, `not_listed`, ...; a refusal from the gate just before its tools
+  were offered has the gate's reason;
+- `server`, `origin`, `header_names` (never a value), `entry_digest` (its
+  name, URL and header names), `entry_verdict` (`clean` \| `no_answer`, what
+  DefenseClaw said of the entry), and, once connected, `offered` and
+  `refused_tools` (`tool`, `reason`; `rules_no_answer` is a tool refused
+  because DefenseClaw gave no answer for a mid-session add).
+
+The server's tools have their own `axis.outside_tools` row, with `desk: true`.
+
+```json
+{
+  "event": "axis.desk_mcp",
+  "desk": { "action": "add", "uid": 1001, "user": "alice", "mid_session": true, "profile": "production",
+            "decision": "refused", "reason": "session_tainted", "server": "docs", "origin": "https://docs.amd.com",
+            "header_names": ["Authorization"], "entry_digest": "sha256:9a1e…" }
+}
+```
+
 ### 3.9.1 `axis.fetch.intent`, `axis.fetch` (unified gateway, a catalog `web` row)
 
 WebFetch (`gateway/web_fetch.js`). `axis.fetch.intent` is written once
@@ -817,6 +855,17 @@ work's head, so the next turn's lease is seeded
 from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
 files.
+
+A session with no turn leases (`LEMON_CLASSIFY=off`) records one for each
+catalog child its `AXIS_TASK` minted, at that child's first call:
+`source_lease_id` is the work's head, or the work-root when that head is
+another work's. `head_advanced` is true only for the one child whose envelope
+may change files, which holds the work's edits from then on; a ReadOnly child
+never takes the head. For the child that takes the head, a head that is no
+longer ACTIVE is refused (`source_lost`, `source_not_active`), as for a turn
+lease, and stays the head. A ReadOnly child is seeded from the work-root
+instead, so its `source_lease_id` is the work-root. A refused seed is recorded
+again at the child's next call, which tries again.
 
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
@@ -1000,7 +1049,10 @@ Written by the broker process itself, in the transaction they record:
   the session door read from the kernel when the session started (the lease's
   `principal_uid`, with `principal_source=kernel`). `identity.session`,
   `lease_id` (the work's root), `lease_epoch`, `uid`, `sandbox_id`, `size`
-  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row.
+  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row
+  and no other: the gateway attaches on the sandbox helper first, so a
+  terminal the helper refused (`terminal_in_use`) never reaches the broker,
+  and one the broker refused is let go before anything is relayed.
 - **`axis.terminal.detach`:** that terminal's end. `identity.session`,
   `lease_id`, `uid`, `sandbox_id`, `bytes_out` (the harness's screen, after
   the sandbox helper's filter), `bytes_in` (the person's keys), `dropped`
@@ -1061,9 +1113,13 @@ One row per start the session door refused (`gateway/session_door.js`).
 `refused` carries `reason`, `peer_uid` and `peer_pid` (the caller as the
 kernel named it, `null` when it could not be read) and `peer_user` (that
 uid's account, or `null`). Reasons: `session_belongs_to_another_user` (the
-session was started by another uid), `user_mismatch` (`AXIS_USER` names
-another account), `peer_is_root`, `peer_is_the_gateway` (the gateway's own
-account, in the system layout), `peer_has_no_account`, `peer_unreadable`. The
+session was started by another uid), `user_mismatch` (the caller's account
+is not in `GATEWAY_DESK_USERS_FILE`, or, without that file, is not the one
+`AXIS_USER` names), `desk_users_missing` (`GATEWAY_DESK_USERS_FILE` is set
+and the file is missing or names nobody), `desk_users_unreadable` (it cannot
+be read, or a line in it is not one account name), `peer_is_root`,
+`peer_is_the_gateway` (the gateway's own account, in the system layout),
+`peer_has_no_account`, `peer_unreadable`. The
 identity block is the session's own: before the session starts it is still
 the asserted one. Lineage fields only once the session has a lease. A start
 the door accepts is the `axis.session_start` that follows, with
@@ -1605,7 +1661,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, `mcp__axis__install_packages`, `mcp__axis__submit_plan`, `mcp__axis__ask_user`, `mcp__axis__permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, `mcp__axis__install_packages`, `mcp__axis__submit_plan`, `mcp__axis__ask_user`, `mcp__axis__permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
