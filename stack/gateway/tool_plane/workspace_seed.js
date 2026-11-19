@@ -52,7 +52,10 @@
 // A session with no turn leases (LEMON_CLASSIFY=off) runs its calls on the
 // catalog children AXIS_TASK minted at its start. Each is seeded before its
 // first call from the work's head, or from the work-root when that head is
-// revoked or another work's, and a head the session sandbox runs stays in it.
+// another work's. A head that is no longer ACTIVE refuses the seed, as for a
+// turn lease (source_lost, source_not_active), so the earlier edits stay the
+// head and a later pull cannot write the original files back. A head the
+// session sandbox runs stays in it.
 // Only the one child whose envelope may change files takes the head, so the
 // work's edits stay in one place; a ReadOnly sibling never does. A refused
 // seed is tried again on the child's next call, since no next turn would.
@@ -298,7 +301,9 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     const key = headKey || root;
     const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
     let head = pointed && pointed !== target ? pointed : root;
-    if (catalogChild && head !== root && refusal(head, root)) head = root;
+    // Another work's head is not this work's files. A head that is no longer
+    // ACTIVE is refused below, as for a turn lease, so its edits stay the head.
+    if (catalogChild && head !== root && refusal(head, root) === "cross_work") head = root;
     const seedRecord = {
       lease_id: target,
       source_lease_id: head,

@@ -821,7 +821,9 @@ files.
 A session with no turn leases (`LEMON_CLASSIFY=off`) records one for each
 catalog child its `AXIS_TASK` minted, at that child's first call:
 `source_lease_id` is the work's head, or the work-root when that head is
-revoked or another work's. `head_advanced` is true only for the one child
+another work's. A head that is no longer ACTIVE is refused (`source_lost`,
+`source_not_active`), as for a turn lease, and stays the head.
+`head_advanced` is true only for the one child
 whose envelope may change files, which holds the work's edits from then on; a
 ReadOnly child never takes the head. A refused seed of such a child is
 recorded again at its next call, which tries again.

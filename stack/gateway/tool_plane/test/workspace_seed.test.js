@@ -400,7 +400,7 @@ test("the work-root's own directory seeds the first turn lease; a root or a leas
   }
 });
 
-test("session catalog children: only the one that may change files takes the head, and a revoked head seeds from the root", async () => {
+test("session catalog children: only the one that may change files takes the head, and a revoked head is not seeded from", async () => {
   const t = await setup();
   try {
     const root = t.mint("R");
@@ -432,12 +432,14 @@ test("session catalog children: only the one that may change files takes the hea
     assert.equal(readHead(t.stateRoot, root), "L103");
 
     t.sink.applyLeaseCommand({ command_id: "revoke:L103", op: LEASE_OP.revoke, lease_id: "L103" });
-    const afterRevoke = await s.ensure(t.call("L105"), { catalogChild: true });
-    assert.equal(afterRevoke.source_lease_id, "R", "a revoked head is not copied");
-    assert.equal(unseededReason(afterRevoke), null);
-    assert.equal(t.read("L105", "src/main.c"), "int main(void) { return 0; }\n");
-    assert.equal(readHead(t.stateRoot, root), "L103");
-    assert.deepEqual(settled, [["R", true], ["R", true], ["L103", true], ["R", true]], "a head the sandbox runs stays in it");
+    const afterRevoke = await s.ensure(t.call("L105"), { catalogChild: true, takeHead: true });
+    assert.equal(afterRevoke.refused, "source_not_active");
+    assert.equal(afterRevoke.source_lease_id, "L103", "a revoked head is not replaced by the original files");
+    assert.match(unseededReason(afterRevoke), /^source_not_active/);
+    assert.equal(holdsNoWork(join(t.stateRoot, "L105")), true);
+    assert.equal(t.read("L103", "src/main.c"), "int main(void) { return 1; }\n");
+    assert.equal(readHead(t.stateRoot, root), "L103", "the head does not move onto a lease that has no files");
+    assert.deepEqual(settled, [["R", true], ["R", true], ["L103", true]], "a refused head is not settled");
   } finally {
     await t.cleanup();
   }
@@ -458,6 +460,61 @@ test("a session catalog child that takes the head starts from the head an earlie
     assert.equal(resumed.source_lease_id, "L103");
     assert.equal(t.read("L203", "src/main.c"), "int main(void) { return 1; }\n", "the edits are not lost");
     assert.equal(readHead(t.stateRoot, root), "L203");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a catalog child whose earlier head is no longer ACTIVE is refused, with or without the in-sandbox mark", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["L103", "L203", "L204"]) t.mint(id, root);
+    t.write("R", "src/main.c", "int main(void) { return 0; }\n");
+    await t.seeder().ensure(t.call("L103"), { catalogChild: true, takeHead: true });
+    t.write("L103", "src/main.c", "int main(void) { return 1; }\n");
+    // The session that wrote the edits is gone, and it revoked the head on
+    // the way out. The new seeder has no retired set.
+    t.sink.applyLeaseCommand({ command_id: "revoke:L103", op: LEASE_OP.revoke, lease_id: "L103" });
+
+    const inactive = await t.seeder().ensure(t.call("L203"), { catalogChild: true, takeHead: true });
+    assert.equal(inactive.refused, "source_not_active");
+    assert.equal(inactive.source_lease_id, "L103");
+    assert.equal(holdsNoWork(join(t.stateRoot, "L203")), true);
+    assert.equal(readHead(t.stateRoot, root), "L103", "the original files do not become the head");
+    assert.match(unseededReason(inactive), /^source_not_active: .*AXIS_NEW_WORK/);
+
+    mkdirSync(inSandboxDir(t.stateRoot), { recursive: true });
+    writeFileSync(join(inSandboxDir(t.stateRoot), "L103"), "{}\n");
+    const lost = await t.seeder().ensure(t.call("L204"), { catalogChild: true, takeHead: true });
+    assert.equal(lost.refused, "source_lost");
+    assert.equal(lost.source_lease_id, "L103");
+    assert.equal(holdsNoWork(join(t.stateRoot, "L204")), true);
+    assert.equal(readHead(t.stateRoot, root), "L103");
+    assert.match(unseededReason(lost), /^source_lost: .*AXIS_NEW_WORK/);
+    assert.equal(t.read("L103", "src/main.c"), "int main(void) { return 1; }\n", "the earlier edits stay where they are");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a catalog child whose head names another work starts from its own work-root", async () => {
+  const t = await setup();
+  try {
+    const a = t.mint("RA");
+    t.mint("A1", a);
+    const b = t.mint("RB");
+    t.mint("B1", b);
+    t.write("A1", "secret.txt", "work A\n");
+    t.write("RB", "src/main.c", "int main(void) { return 0; }\n");
+    writeHead(t.stateRoot, b, "A1");
+    const seed = await t.seeder().ensure(t.call("B1"), { catalogChild: true, takeHead: true });
+    assert.equal(seed.refused, undefined);
+    assert.equal(seed.source_lease_id, "RB");
+    assert.equal(seed.head_before, "A1");
+    assert.equal(t.read("B1", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(t.read("B1", "secret.txt"), null);
+    assert.equal(readHead(t.stateRoot, b), "B1");
   } finally {
     await t.cleanup();
   }
