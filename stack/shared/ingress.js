@@ -9,10 +9,12 @@
 //   source class  where the bytes came from. The workspace tools return the
 //                 user's side: by default the gateway's own (run and the file
 //                 tools: the user's repo and command output; session_info:
-//                 the gateway's session record) and the harness's bookkeeping
-//                 (TodoWrite, AskUserQuestion, ExitPlanMode: the harness's or
-//                 the user's own words). Anything else (another MCP server, a Q&A
-//                 service, a web fetch) is outside content: it taints the
+//                 the gateway's session record; the planning tools: GAS's or
+//                 the user's words) and the harness's bookkeeping
+//                 (TodoWrite, AskUserQuestion, EnterPlanMode, ExitPlanMode:
+//                 the harness's or the user's own words). Anything else
+//                 (another MCP server, a Q&A service, a web fetch) is outside
+//                 content: it taints the
 //                 session whatever a detector says about it, except a
 //                 WebFetch page from a trusted prefix, which taints only
 //                 when the screen flags it, and a WebFetch refusal or
@@ -44,8 +46,36 @@ import { createHash } from "node:crypto";
 
 import { harnessProfile, namesMcpByPrefix, namingOf, toolNaming } from "./harness_profile.js";
 import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
+import { SEARCH_AUDIENCE, WEB_SEARCH_TOOL } from "./web_search.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
+
+/** The harness's bookkeeping: the harness's or the user's own words, with no
+ *  effect outside the harness. AskUserQuestion's answers and ExitPlanMode's
+ *  approval come from GAS's approver (the gateway's permission tool), never
+ *  from the harness itself; EnterPlanMode only changes how it works. */
+export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+
+/** Claude Code's legacy tool names, each with the tool it runs (2.1.121's
+ *  legacy-name table). A call by one of them reaches that tool even when the
+ *  launch's --tools leaves it out and --disallowedTools names both; only Task
+ *  stops there, at Agent's permission check. The other four act only on the
+ *  harness's own background tasks, none of which exist with Bash and Agent
+ *  closed, or on its words to the user. The gateway sees each as a call to a
+ *  tool it never offered (GAS_UNGOVERNED_TOOLS), and the launcher's deny
+ *  lists name every one (scripts/tool_gating.env.sh). */
+export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
+  Task: "Agent",
+  KillShell: "TaskStop",
+  AgentOutputTool: "TaskOutput",
+  BashOutputTool: "TaskOutput",
+  Brief: "SendUserMessage",
+});
+
+/** The gateway's planning tools: a plan submitted for approval, a question to
+ *  the user, and the permission tool a harness hands its own prompts to. Their
+ *  answers are GAS's or the user's words. */
+export const PLANNING_TOOLS = Object.freeze(["submit_plan", "ask_user", "permission"]);
 
 /** Why a WebFetch result does not taint by origin (gateway/web_fetch.js):
  *  a page from a catalog trusted prefix, as returned, or GAS's own words (a
@@ -71,11 +101,21 @@ export const NATIVE_TOOLS = Object.freeze([...NATIVE_FILE_TOOLS, NATIVE_BASH_TOO
 export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 
 // The gateway's tools whose results are the user's side by default, as its
-// /mcp lists them; with the harness's bookkeeping (its profile's: the
-// harness's or the user's own words, with no effect outside the harness).
+// /mcp lists them (run, the planning tools, the file tools), named as the
+// harness's profile names them; with the harness's bookkeeping (its profile's:
+// the harness's or the user's own words, with no effect outside the harness).
 // A subagent's answer is screened like a run result; a subagent that read
-// content that taints it taints the delegating session itself.
-export const WORKSPACE_GATEWAY_TOOLS = Object.freeze(["run", "delegate", "session_info", ...FILE_TOOLS]);
+// content that taints it taints the delegating session itself. The registry
+// hop's answer is the gateway's account of what it installed; like run's
+// output, what it quotes from the sandbox (pip's last lines) is still screened.
+export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
+  "run",
+  "delegate",
+  "session_info",
+  "install_packages",
+  ...PLANNING_TOOLS,
+  ...FILE_TOOLS,
+]);
 
 /** Consult classes that keep a result from the model. */
 export const WITHHOLD_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
@@ -166,7 +206,8 @@ export function ingressPosture(checks) {
 /**
  * GAS_INGRESS (off|on; on by default in production), GAS_WORKSPACE_TOOLS (comma
  * list of tool names whose results are the user's side; it replaces the
- * default), GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;
+ * default, and may not name WebSearch's tool, whose results always taint),
+ * GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;
  * the rest taints), GAS_ROUTER_CHECKS (off|on: the semantic router's jailbreak
  * check on tool results and outside tool definitions; experimental, off unless
  * set, in production too), GAS_ROUTER_CHECK_DEADLINE_MS (how long the next
@@ -174,7 +215,7 @@ export function ingressPosture(checks) {
  * GAS_INGRESS_FALLBACK (off|router: when DefenseClaw gives no answer on a
  * WebFetch page from a trusted prefix, the router's check judges it in
  * DefenseClaw's place, by the same deadline; off unless set),
- * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip by default in
+ * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default in
  * production: strip takes other MCP servers' tools out of the tool list the
  * model is offered; strip-all offers the model only what the gateway serves
  * and keeps provider-side tools, fields, betas and the harness's other headers
@@ -194,7 +235,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
   const fallback = String(env.GAS_INGRESS_FALLBACK ?? "").trim() || "off";
   if (!INGRESS_FALLBACK_MODES.includes(fallback)) throw new Error(`GAS_INGRESS_FALLBACK must be off|router, got ${fallback}`);
-  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip" : "keep");
+  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip-all" : "keep");
   if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
     throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
   }
@@ -218,6 +259,10 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (fetchTool) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
   }
+  const searchTool = naming.names(WEB_SEARCH_TOOL).find((n) => listed.includes(n));
+  if (searchTool) {
+    throw new Error(`GAS_WORKSPACE_TOOLS may not name ${searchTool}: search results are outside content and always taint`);
+  }
   const native = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
   if (!NATIVE_FILE_TOOL_MODES.includes(native)) throw new Error(`GAS_NATIVE_FILE_TOOLS must be off|staged, got ${native}`);
   const nativeFileTools = native === "staged";
@@ -232,6 +277,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
     routerFallback: fallback === "router",
+    ungovernedTools: ungoverned,
     stripUngoverned: ungoverned === "strip",
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",
@@ -441,6 +487,23 @@ export function toolResults(body) {
   return out;
 }
 
+/** A request's system text, one entry per piece: the Anthropic Messages
+ *  `system` (a string or text blocks), or OpenAI chat `system` and
+ *  `developer` messages. */
+export function systemTexts(body) {
+  const out = [];
+  const add = (content) => {
+    const text = contentText(content);
+    if (text) out.push(text);
+  };
+  if (typeof body?.system === "string") add(body.system);
+  else if (Array.isArray(body?.system)) for (const b of body.system) add([b]);
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
+    if (m?.role === "system" || m?.role === "developer") add(m.content);
+  }
+  return out;
+}
+
 export function sourceClass(tool, workspaceTools) {
   return tool && workspaceTools.has(tool) ? SOURCE_CLASS.workspace : SOURCE_CLASS.outside;
 }
@@ -616,11 +679,35 @@ export const MESSAGE_SHAPES = Object.freeze({
 
 const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 
-// A web item stays on a tainted session's lease: WebFetch then takes only
-// trusted prefixes (gateway/web_fetch.js).
-const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE;
+/** A registry claim narrowed to the work's pinned lockfile, fetched as a whole. */
+export const isLockfileOnly = (item) =>
+  item?.audience === "registry" && Array.isArray(item.scopes) && item.scopes.length === 1 && item.scopes[0] === "lockfile";
+
+// A web or search item stays on a tainted session's lease: WebFetch then takes
+// only trusted prefixes (gateway/web_fetch.js), and every query WebSearch would
+// send waits for the approver (gateway/web_search.js).
+const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE || item?.audience === SEARCH_AUDIENCE || isLockfileOnly(item);
+const narrowable = (item) => item?.audience === WEB_AUDIENCE || item?.audience === SEARCH_AUDIENCE || item?.audience === "registry";
+
+/** `egress` as a tainted session may hold it: its web and search items, its registry claims narrowed to the pinned lockfile, and nothing else. */
+export function egressForTaint(egress = []) {
+  return (Array.isArray(egress) ? egress : [])
+    .filter(narrowable)
+    .map((e) => (e.audience === "registry" ? { ...e, scopes: ["lockfile"] } : e));
+}
 
 /** True when an envelope and egress are more than a tainted session may hold. */
 export function exceedsTaintCap({ envelope = null, egress = [] } = {}) {
   return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.some((e) => !keptAfterTaint(e)));
+}
+
+/** A classification or catalog decision whose only egress is registry claims,
+ *  web items and search items, as a tainted session may hold it: the registry claims
+ *  narrowed to the pinned lockfile. Null when it holds other egress, has no
+ *  registry claim to narrow, or is still over the cap. */
+export function narrowForTaint(d) {
+  const egress = Array.isArray(d?.egress) ? d.egress : [];
+  if (!egress.some((e) => e?.audience === "registry") || !egress.every(narrowable)) return null;
+  const narrowed = { ...d, egress: egressForTaint(egress) };
+  return exceedsTaintCap(narrowed) ? null : narrowed;
 }

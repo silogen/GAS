@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 // The gateway mints from the catalog it read at start. An edit to the file
-// afterwards reaches neither the next turn nor session admission, and a run
-// ordinal keeps naming the role the run tool described.
+// afterwards only ever narrows that (shared/authority_epoch.js): a row it
+// removes is minted no more, the rest are minted as read, and a run ordinal
+// keeps naming the role the run tool described.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -55,25 +56,27 @@ async function withGateway(extraEnv, fn) {
   }
 }
 
-test("unified: a catalog edit after start does not reach the next turn", async () => {
+test("unified: a row removed after start grants the next turn nothing of it", async () => {
   await withGateway(
     { AXIS_SESSION: "uni-cat-pin-turn", LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" },
     async ({ gw, catalogPath }) => {
       await dropInvestigation(catalogPath);
       await gw.classifyRequest(newTurn("investigate the logs"));
-      const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
-      const inv = minted.find((a) => a.label === "Investigation");
-      assert.ok(inv, "the turn mints from the copy read at start, which still has Investigation");
-      assert.equal(inv.role_id, 0);
+      const roles = gw.identity.catalogAdmit?.authorities || [];
+      const inv = roles.find((a) => a.label === "Investigation");
+      assert.equal(inv?.role_id, 0, "ordinals are the copy read at start");
+      assert.equal(inv.mint, false);
+      assert.equal(inv.reason, "unknown_catalog_row");
+      const turn = JSON.parse(gw.sink.leases().get(gw.identity.turnLeaseId).authority_epoch);
+      assert.equal(turn.label, null, "the turn's lease holds no row the file no longer has");
       const call = await gw.runTool("ls", undefined, null, 0);
       assert.equal(call.ran, true);
-      assert.equal(call.event.lease_id, gw.identity.turnLeaseId, "ordinal 0 is still Investigation, the turn's own row");
-      assert.notEqual(call.event.lease_id, minted.find((a) => a.label === "Testing")?.lease_id);
+      assert.equal(call.event.lease_id, gw.identity.turnLeaseId);
     },
   );
 });
 
-test("unified: a catalog edit after start does not reach session admission", async () => {
+test("unified: a row removed after start is not minted at session admission, and the other ordinals stay", async () => {
   await withGateway(
     {
       AXIS_SESSION: "uni-cat-pin-task",
@@ -88,10 +91,12 @@ test("unified: a catalog edit after start does not reach session admission", asy
       const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
       assert.deepEqual(
         minted.map((a) => `${a.role_id}:${a.label}:${a.lease_id}`).sort(),
-        ["0:Investigation:L102", "1:Testing:L103"],
+        ["1:Testing:L103"],
       );
-      const call = await gw.runTool("ls", undefined, null, 0);
-      assert.equal(call.event.lease_id, "L102");
+      const call = await gw.runTool("ls", undefined, null, 1);
+      assert.equal(call.event.lease_id, "L103", "Testing keeps the ordinal the run tool described");
+      const gone = await gw.runTool("ls", undefined, null, 0);
+      assert.notEqual(gone.event?.lease_id, "L102");
     },
   );
 });

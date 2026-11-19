@@ -170,7 +170,7 @@ const HOOK_MANAGER_FILE = /^(\.?lefthook(-local)?\.(yml|yaml|json|jsonc|toml)|\.
  * the checkout's config reads or includes from inside it. Resolves
  * { hooks: rel or null, held(rel) -> reason or null }.
  */
-function landingRules(checkout) {
+export function landingRules(checkout) {
   const top = realpathSync(checkout);
   const hooksOut = git(checkout, ["rev-parse", "--git-path", "hooks"])?.toString("utf8").trim();
   const hooks = hooksOut ? insideRel(top, hooksOut) : null;

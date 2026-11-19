@@ -6,7 +6,7 @@
 //! `sync_back`, for a caller that keeps its own tree while the helper runs
 //! under another account and cannot open it. It runs as the caller, so the
 //! kernel decides what it may read and write; the filtering and the
-//! two-rename swap are the same code the helper uses.
+//! in-place apply are the same code the helper uses.
 //!
 //! ```text
 //! sandbox-helper tree pack <root> <path> [--max-bytes N]

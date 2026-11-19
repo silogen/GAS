@@ -3,8 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-# fetch-firecracker.sh — download the Firecracker release binary and a
-# Firecracker CI guest kernel, and print their sha256 for helper.json.
+# fetch-firecracker.sh — download the Firecracker release binary, checked
+# against the sha256 pinned here, and a Firecracker CI guest kernel, and print
+# the kernel's sha256 for helper.json.
 #
 #   bash guest/fetch-firecracker.sh [out_dir]
 #
@@ -20,10 +21,21 @@ FC_VERSION="${FC_VERSION:-v1.17.0}"
 CI_VERSION="${CI_VERSION:-v1.13}"
 KERNEL_SERIES="${KERNEL_SERIES:-6.1}"
 ARCH="$(uname -m)"
+# The release tarball's sha256, checked before anything in it is unpacked or
+# run. A version or architecture with none here is refused unless FC_SHA256
+# names it; add the new pair when FC_VERSION moves.
+declare -A FC_TGZ_SHA256=(
+  [v1.17.0-x86_64]=06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
+)
+want="${FC_SHA256:-${FC_TGZ_SHA256[$FC_VERSION-$ARCH]:-}}"
+[ -n "$want" ] || { echo "no pinned sha256 for firecracker ${FC_VERSION} ${ARCH}: add it to FC_TGZ_SHA256 or set FC_SHA256" >&2; exit 1; }
 mkdir -p "$OUT"
 
-curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-${ARCH}.tgz" \
-  | tar -xz -C "$OUT"
+tgz="$OUT/firecracker-${FC_VERSION}-${ARCH}.tgz"
+curl -fsSL -o "$tgz" "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-${ARCH}.tgz"
+echo "$want  $tgz" | sha256sum -c --quiet - || { rm -f "$tgz"; echo "firecracker ${FC_VERSION} ${ARCH}: the download is not the pinned sha256 $want" >&2; exit 1; }
+tar -xzf "$tgz" -C "$OUT"
+rm -f "$tgz"
 cp "$OUT/release-${FC_VERSION}-${ARCH}/firecracker-${FC_VERSION}-${ARCH}" "$OUT/firecracker"
 chmod 0755 "$OUT/firecracker"
 

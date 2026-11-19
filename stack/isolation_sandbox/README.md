@@ -116,7 +116,7 @@ tool cannot change it.
 | `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
-| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e) | parse HTTP, sit with the ledger |
+| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e), and tells `run_vm_gateway.sh --prompt` whether claude still runs | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
@@ -349,7 +349,10 @@ rootless podman.
 if bubblewrap is not at `/usr/bin/bwrap`, `"jail": {"enabled": false}` to turn
 it off, which the helper logs as a warning). With the jail on and no
 bubblewrap, the helper refuses to start. Firecracker's own jailer needs root,
-so the helper uses bubblewrap instead. Each Firecracker process gets fresh user, mount, pid,
+so the helper uses bubblewrap instead. Ubuntu 24.04 blocks bubblewrap's user
+namespace until an AppArmor profile is loaded, once, as root:
+`sudo bash stack/platforms/halo/bwrap_userns.sh --install` (without `--install`
+it only checks). Each Firecracker process gets fresh user, mount, pid,
 network, ipc, uts and cgroup namespaces, no capabilities, `no_new_privs`, an
 empty environment, and a read-only root holding only its binary, kernel,
 rootfs and `/dev/kvm`, plus its own sandbox dir (and the snapshot template,
@@ -400,7 +403,7 @@ bash scripts/e2e-local.sh
 Firecracker (Halo, user in the `kvm` group):
 
 ```bash
-bash guest/fetch-firecracker.sh                  # firecracker (+ a CI kernel without Landlock)
+bash guest/fetch-firecracker.sh                  # firecracker, checked against its pinned sha256 (+ a CI kernel without Landlock)
 bash guest/build-kernel.sh                       # 6.18 guest kernel with Landlock, in a container
 AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha256
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency
@@ -445,7 +448,7 @@ command runs changes.
   and cannot open it. The gateway packs a lease directory itself
   (`sandbox-helper tree pack`) and sends the tar (`import_archive`). At
   sync-back it fetches the VM's tar (`fetch_archive`) and applies it with
-  `sandbox-helper tree unpack`: the same filter and two renames, run as the
+  `sandbox-helper tree unpack`: the same filter, applied in place, run as the
   gateway.
 - **Per lease inside it.** A lease's first call imports its host directory
   (`<AUDIT_DB>.state/<lease_id>/`) into `/work/session/<lease_id>/`. Every
@@ -467,15 +470,15 @@ command runs changes.
   (`import`: regular files only; planted links in the VM are replaced, not
   followed).
 - **Back to the host.** `sync_back` with `path: <lease_id>` replaces only that
-  lease's host directory with the VM's (hostile-export filtering, two renames).
+  lease's host directory with the VM's (hostile-export filtering, applied in place so the lease directory stays).
   The host `inbox/` is kept, so a lease cannot forge its own deliveries.
   Default: every lease the session used, at session end; `SANDBOX_SYNC=each`
   after every call.
 - **Release.** `lease_revoked`, `stale_epoch` and `unknown_lease` blocks sync
   the lease back on its next call and stop using its directory; the VM stays
   up for the session's other leases. Session end syncs every lease back and
-  destroys the VM. A VM the helper lost is released too (`sandbox_lost`): the
-  next call boots a new one. A command already running is not interrupted.
+  destroys the VM. A VM the helper lost (a call, or a turn's sync-back, finds
+  it `not_found`) is released too (`sandbox_lost`): the next call boots a new one. A command already running is not interrupted.
   Each lease release is an `axis.sandbox_release` ledger event.
 - **Behind the VM.** From a lease's first import until its directory comes
   back, `<state root>.in-sandbox/<lease_id>` says the host copy may lack what
@@ -491,6 +494,8 @@ command runs changes.
   even without a mark (`source_not_active`; that turn's calls are blocked
   too): its files stay in its own directory under the state root, for an
   operator to recover by hand, and `AXIS_NEW_WORK` starts anew.
+  `scripts/sync_loss_halo_probe.mjs` runs the lost turn and its recovery
+  with the real helper.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which

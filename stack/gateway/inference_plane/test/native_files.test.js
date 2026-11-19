@@ -195,7 +195,7 @@ test("staged needs the unified gateway's judge; off, the native tools are the ha
       tools: TOOLS,
       messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "tool_use", id: EDIT.id, name: "Edit", input: EDIT.input }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: EDIT.id, content: "ok" }] }],
     });
-    assert.equal(second.status, 403, "a native call in the history stops the session under refuse, as before");
+    assert.equal(second.status, 400, "a native call in the history stops the session under refuse, as before");
   });
 });
 

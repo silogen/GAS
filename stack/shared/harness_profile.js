@@ -104,7 +104,7 @@ export const HARNESS_PROFILES = Object.freeze(
         id: "claude-code",
         wires: ["anthropic-messages"],
         toolNames: ["mcp__{server}__{tool}"],
-        bookkeeping: ["TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+        bookkeeping: ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"],
         injected: [],
         // The start of Claude Code's instruction when it asks the model to
         // summarize the conversation for a compaction (2.1.121).

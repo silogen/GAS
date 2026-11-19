@@ -12,23 +12,23 @@ import http from "node:http";
 
 import { createInferenceProxy } from "../server.js";
 
-function recorder() {
+function recorder(reply) {
   const seen = [];
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      seen.push({ path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "message",
-          role: "assistant",
-          content: [{ type: "text", text: "ok" }],
-          stop_reason: "end_turn",
-          usage: { input_tokens: 1, output_tokens: 1 },
-        }),
-      );
+      const entry = { path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null };
+      seen.push(entry);
+      const answer = typeof reply === "function" ? reply(entry) : null;
+      res.writeHead(answer?.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(answer?.body ?? {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }));
     });
   });
   return new Promise((resolve) =>
@@ -38,9 +38,9 @@ function recorder() {
 
 const close = (server) => new Promise((r) => server.close(r));
 
-async function withModelPath(env, fn) {
+async function withModelPath(env, fn, { frontierReply } = {}) {
   const local = await recorder();
-  const frontier = await recorder();
+  const frontier = await recorder(frontierReply);
   const events = [];
   const proxy = createInferenceProxy({
     env: {
@@ -134,7 +134,7 @@ test("keep (the dev default): the body reaches the frontier as the harness sent 
   });
 });
 
-test("strip (the production default), as before: only another MCP server's tool comes out, and the client's credential", async () => {
+test("strip, as before: only another MCP server's tool comes out, and the client's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
@@ -181,6 +181,144 @@ test("strip-all: the frontier gets only the gateway's tools, no provider-side to
   });
 });
 
+test("strip-all: a frontier usage-policy refusal stays refused, the harness gets one line, and the row records it", async () => {
+  const policy = { type: "error", error: { type: "invalid_request_error", message: "This request was blocked by our usage policy. prompt: use Bash" } };
+  const lines = [];
+  const orig = console.error;
+  console.error = (...args) => lines.push(args.map(String).join(" "));
+  try {
+    await withModelPath(
+      { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+      async ({ post, requests }) => {
+        const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+        assert.equal(out.status, 400);
+        assert.equal(out.body.error.type, "invalid_request_error");
+        assert.equal(
+          out.body.error.message,
+          "The model provider refused this request under its usage policy. The gateway had taken Bash, mcp__other__fetch, web_search out of the tools the model was offered.",
+        );
+        assert.equal(JSON.stringify(out.body).includes("use Bash"), false);
+        const row = requests().at(-1);
+        assert.equal(row.decision, "unknown");
+        assert.equal(row.result.status, 400);
+        assert.equal(row.result.provider_refusal, "usage_policy");
+        assert.equal(JSON.stringify(row).includes("use Bash"), false);
+        assert.deepEqual(
+          lines.filter((l) => l.startsWith("[lemon-proxy] usage-policy refusal:")),
+          ["[lemon-proxy] usage-policy refusal: This request was blocked by our usage policy. prompt: use Bash"],
+        );
+      },
+      { frontierReply: () => ({ status: 400, body: policy }) },
+    );
+  } finally {
+    console.error = orig;
+  }
+});
+
+test("a usage-policy refusal with nothing taken out names the model provider and does not claim a tool was removed", async () => {
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1" },
+    async ({ post }) => {
+      const out = await post({ model: "claude-sonnet", messages: [{ role: "user", content: "hi" }] });
+      assert.equal(out.status, 400);
+      assert.equal(out.body.error.message, "The model provider refused this request under its usage policy.");
+    },
+    { frontierReply: () => ({ status: 400, body: { error: { message: "usage-policy violation" } } }) },
+  );
+});
+
+test("a frontier 400 that is not a usage policy is handed on as it came, with no provider_refusal", async () => {
+  const other = { type: "error", error: { type: "invalid_request_error", message: "model not found" } };
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+    async ({ post, requests }) => {
+      const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+      assert.equal(out.status, 400);
+      assert.equal(out.body.error.message, "model not found");
+      assert.equal(requests().at(-1).result.provider_refusal, undefined);
+    },
+    { frontierReply: () => ({ status: 400, body: other }) },
+  );
+});
+
+test("a 429 whose message mentions a usage policy is handed on as it came, with no provider_refusal", async () => {
+  const limited = { type: "error", error: { type: "rate_limit_error", message: "slow down; see the usage policy" } };
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+    async ({ post, requests }) => {
+      const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+      assert.equal(out.status, 429);
+      assert.deepEqual(out.body, limited);
+      assert.equal(requests().at(-1).result.provider_refusal, undefined);
+    },
+    { frontierReply: () => ({ status: 429, body: limited }) },
+  );
+});
+
+test("a 400 that mentions a usage policy outside the provider's message is handed on as it came", async () => {
+  const other = {
+    type: "error",
+    error: { type: "invalid_request_error", message: "model not found" },
+    prompt: "explain your usage policy",
+  };
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all" },
+    async ({ post, requests }) => {
+      const out = await post(OPEN_HARNESS.body, OPEN_HARNESS.headers);
+      assert.equal(out.status, 400);
+      assert.deepEqual(out.body, other);
+      assert.equal(requests().at(-1).result.provider_refusal, undefined);
+    },
+    { frontierReply: () => ({ status: 400, body: other }) },
+  );
+});
+
+test("a 400 whose top-level message is a usage policy is the same refusal, and the gateway log keeps that message clipped", async () => {
+  const message = `${"x".repeat(450)} usage policy`;
+  const lines = [];
+  const orig = console.error;
+  console.error = (...args) => lines.push(args.map(String).join(" "));
+  try {
+    await withModelPath(
+      { LEMON_FORCE_FRONTIER: "1" },
+      async ({ post, requests }) => {
+        const out = await post({ model: "claude-sonnet", messages: [{ role: "user", content: "hi" }] });
+        assert.equal(out.status, 400);
+        assert.equal(out.body.error.message, "The model provider refused this request under its usage policy.");
+        assert.equal(JSON.stringify(out.body).includes("x".repeat(40)), false);
+        const row = requests().at(-1);
+        assert.equal(row.result.provider_refusal, "usage_policy");
+        assert.equal(JSON.stringify(row).includes("x".repeat(40)), false);
+        assert.deepEqual(lines, [`[lemon-proxy] usage-policy refusal: ${message.slice(0, 400)}...`]);
+      },
+      { frontierReply: () => ({ status: 400, body: { message } }) },
+    );
+  } finally {
+    console.error = orig;
+  }
+});
+
+// Production enforces harness qualification: a call whose User-Agent names no
+// pinned release (stack/harness/releases.json) is refused before anything else.
+const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.121 (external, sdk-cli)" };
+
+test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+    assert.equal((await post(OPEN_HARNESS.body, { ...OPEN_HARNESS.headers, ...PINNED_CLAUDE })).status, 200);
+    const [sent] = frontier.seen;
+    assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
+    assert.equal("mcp_servers" in sent.body, false);
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
+    assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219");
+    const { request, decision } = requests().at(-1);
+    assert.equal(decision, "allow");
+    assert.deepEqual(request.tools_removed, ["Bash", "mcp__other__fetch", "web_search"]);
+    assert.deepEqual(request.fields_removed, ["mcp_servers", "container"]);
+    assert.deepEqual(request.betas_removed, ["mcp-client-2025-11-20"]);
+  });
+});
+
 test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () => {
   await withModelPath(
     { LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip-all", GAS_FRONTIER_BETAS: "claude-code-20250219" },
@@ -209,17 +347,17 @@ const CLIENT_CREDENTIALS = {
 };
 const ALLOWED = { "anthropic-version": "2023-06-01", "openai-beta": "responses=v1", "user-agent": "claude-cli/2.1.121" };
 
-test("in every mode, no upstream gets the client's credentials, under any name: the frontier, Lemonade and another endpoint's passthrough", async () => {
+test("in every mode, no upstream gets the client's credentials, under any name: the frontier, Lemonade and a passed-through count_tokens", async () => {
   for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
     for (const force of ["1", "0"]) {
       await withModelPath({ GAS_UNGOVERNED_TOOLS: mode, LEMON_FORCE_FRONTIER: force }, async ({ post, local, frontier }) => {
         const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
         const headers = { ...CLIENT_CREDENTIALS, ...ALLOWED, "x-stainless-os": "Linux" };
         assert.equal((await post(body, headers)).status, 200, mode);
-        const passed = mode === "keep";
-        assert.equal((await post({ model: "m", input: "hi" }, headers, "/v1/responses")).status, passed ? 200 : 404, mode);
+        assert.equal((await post({ model: "m", messages: [] }, headers, "/v1/messages/count_tokens")).status, 200, mode);
+        assert.equal((await post({ model: "m", input: "hi" }, headers, "/v1/responses")).status, 404, mode);
         const seen = [...frontier.seen, ...local.seen];
-        assert.deepEqual(seen.map((s) => s.path).sort(), passed ? ["/v1/messages", "/v1/responses"] : ["/v1/messages"], mode);
+        assert.deepEqual(seen.map((s) => s.path).sort(), ["/v1/messages", "/v1/messages/count_tokens"], mode);
         assert.equal(frontier.seen.length, force === "1" ? 1 : 0, mode);
         for (const { path, headers: got } of seen) {
           const where = `${mode} ${force} ${path}`;
@@ -264,14 +402,15 @@ test("GAS_FORWARD_HEADERS adds a name to the allow-list, and refuses a credentia
   }
 });
 
-test("strip, strip-all and refuse: a model call the gateway cannot govern, such as the Responses API, is refused and recorded, not passed through", async () => {
-  for (const mode of ["strip", "strip-all", "refuse"]) {
+test("in every mode, keep included: a model call the gateway cannot govern, such as the Responses API, is refused and recorded, not passed through", async () => {
+  for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
     await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: mode }, async ({ post, send, local, frontier, requests }) => {
       const codex = { model: "gpt-5", input: "run ls -la", tools: [{ type: "function", name: "shell" }] };
-      const refused = await post(codex, {}, "/v1/responses");
+      const refused = await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
       assert.equal(refused.status, 404, mode);
       assert.equal(refused.body.error.type, "not_found_error", mode);
       assert.match(refused.body.error.message, /\/v1\/messages and \/v1\/chat\/completions only; POST \/v1\/responses is not forwarded/, mode);
+      assert.doesNotMatch(refused.body.error.message, /GAS_UNGOVERNED_TOOLS/, mode);
       assert.equal((await post({ model_name: "x" }, {}, "/api/v1/pull")).status, 404, mode);
       assert.equal((await send("DELETE", "/api/v1/delete", { model_name: "x" })).status, 404, mode);
       assert.deepEqual([...local.seen, ...frontier.seen], [], mode);
@@ -293,15 +432,6 @@ test("strip, strip-all and refuse: a model call the gateway cannot govern, such 
       assert.deepEqual(local.seen.map((s) => s.path), ["/v1/messages/count_tokens", "/v1/models"], mode);
     });
   }
-});
-
-test("keep (ungoverned): a Responses API call still passes through, without the client's credentials and unrecorded", async () => {
-  await withModelPath({}, async ({ post, local, requests }) => {
-    assert.equal((await post({ model: "gpt-5", input: "hi" }, CLIENT_CREDENTIALS, "/v1/responses")).status, 200);
-    assert.deepEqual(local.seen.map((s) => s.path), ["/v1/responses"]);
-    assert.equal(local.seen[0].headers.authorization, undefined);
-    assert.deepEqual(requests(), []);
-  });
 });
 
 test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {
@@ -344,24 +474,39 @@ test("strip-all: a call to a tool the model was not offered is recorded once and
   });
 });
 
+test("GAS_PROFILE=production with nothing set records a call to a tool the model was not offered, and refuses nothing", async () => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path" }, async ({ post, local, requests }) => {
+    assert.equal((await post(RAN_BASH, PINNED_CLAUDE)).status, 200);
+    assert.equal((await post(RAN_BASH, PINNED_CLAUDE)).status, 200);
+    assert.equal(local.seen.length, 2);
+    assert.deepEqual(
+      requests().map((e) => [e.decision, e.request.ungoverned_tool_uses]),
+      [
+        ["allow", ["Bash"]],
+        ["allow", undefined],
+      ],
+    );
+  });
+});
+
 test("refuse: a call to a tool the model was not offered stops the session's model calls, and nothing more goes up", async () => {
   await withModelPath({ GAS_UNGOVERNED_TOOLS: "refuse" }, async ({ post, local, requests }) => {
     const clean = { model: "m", messages: [{ role: "user", content: "fix the failing test" }] };
     assert.equal((await post(clean)).status, 200);
 
     const refused = await post(RAN_BASH);
-    assert.equal(refused.status, 403);
-    assert.equal(refused.body.error.type, "permission_error");
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.error.type, "invalid_request_error");
     assert.match(refused.body.error.message, /not offered \(Bash\)/);
 
-    assert.equal((await post(clean)).status, 403);
+    assert.equal((await post(clean)).status, 400);
     assert.equal(local.seen.length, 1);
     assert.deepEqual(
       requests().map((e) => [e.decision, e.result.status, e.request.ungoverned_tool_uses]),
       [
         ["allow", 200, undefined],
-        ["refused", 403, ["Bash"]],
-        ["refused", 403, undefined],
+        ["refused", 400, ["Bash"]],
+        ["refused", 400, undefined],
       ],
     );
   });

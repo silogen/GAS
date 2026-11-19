@@ -6,9 +6,11 @@
 // paths.rs; both are tested against refused_paths.vectors.json): files that
 // make host tools execute code. Everything in a `.git` directory but
 // objects, refs, logs, the index and HEAD-like files (so no hooks, config,
-// `commondir` or modules), a `.git` file (a `gitdir:` redirect), direnv, and
-// agent or editor configs that start commands. The gateway refuses a native
-// write to one at the hold, so it never appears in the view announced.
+// `commondir` or modules), a `.git` file (a `gitdir:` redirect), direnv,
+// agent or editor configs that start commands, and the registry hop's virtual
+// environments (`.venv`, `.venv-*`), whose `.pth` files an editor would run.
+// The gateway refuses a native write to one at the hold, so it never appears
+// in the view announced.
 
 const GIT_DATA = ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG", "description", "index", "packed-refs", "objects", "refs", "logs"];
 const TOOL_CONFIG_DIRS = [".claude", ".cursor", ".codex", ".gemini", ".devcontainer", ".vscode", ".idea"];
@@ -29,7 +31,7 @@ export function isRefusedPath(path) {
   if (last && ([".envrc", ".mcp.json", ".mise.toml"].includes(last) || last.endsWith(".code-workspace") || last.endsWith(".run.xml"))) {
     return true;
   }
-  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part))) return true;
+  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part) || part === ".venv" || part.startsWith(".venv-"))) return true;
   return parts.some((part, i) => part === ".git" && i + 1 < parts.length && !FOLDED_GIT_DATA.has(parts[i + 1]));
 }
 

@@ -11,9 +11,9 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | ledger_state_mismatch |
-//                           guard_unavailable | workspace_not_seeded |
+//                           guard_unavailable | rules_mismatch | workspace_not_seeded |
 //                           conflicting_intent | principal_mismatch |
-//                           lease_revoked | lease_expired |
+//                           lease_revoked | authority_changed | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | writer_lease_revoked |
@@ -28,8 +28,8 @@ import { createHash } from "node:crypto";
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
-//   principal_mismatch > lease_revoked > lease_expired > lease_completed > lease_completing >
+//   audit_unavailable > ledger_state_mismatch > guard_unavailable > rules_mismatch >
+//   conflicting_intent > principal_mismatch > authority_changed > lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > workspace_not_seeded >
 //   require_approval > policy
@@ -75,7 +75,8 @@ import { createHash } from "node:crypto";
 // epoch so it is not produced in this patch. Unmapped reasons are terminal.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. Filled kinds today: policy, envelope, chokepoint, harness when those
-// sources exist, and ingress for each tool result that tainted the session
+// sources exist, memory on every admission (the project memory in force), and
+// ingress for each tool result that tainted the session
 // (shared/ingress.js). skill / retrieve / parent_skill / attach / base_model
 // stay unused until a skill store exists. Not a third identity namespace. Not ground truth.
 
@@ -84,10 +85,12 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
+  rules_mismatch: "rules_mismatch",
   workspace_not_seeded: "workspace_not_seeded",
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
+  authority_changed: "authority_changed",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
   lease_completing: "lease_completing",
@@ -163,6 +166,8 @@ export const EVIDENCE_KIND = {
   attach: "attach",
   base_model: "base_model",
   ingress: "ingress",
+  memory: "memory",
+  plan: "plan",
 };
 
 export function digestOf(value) {
@@ -171,14 +176,21 @@ export function digestOf(value) {
   return `sha256:${createHash("sha256").update(s).digest("hex")}`;
 }
 
-/** Citations we can back from the live admit path. Omit kinds with no source.
- *  `ingress` is the digests of the tool results that tainted the session; the
- *  newest 16 are cited. Do not invent skill / retrieve / attach / base_model. */
+/** Citations we can back from the live admit path. Omit kinds with no source,
+ *  except `memory`, which every admission cites (shared/harness_launch.js
+ *  memoryEvidence): a digest, or null with the reason, so a record without it
+ *  is one written before the field existed. `ingress` is the digests of the
+ *  tool results that tainted the session; the newest 16 are cited. `skill` is
+ *  GAS's skill set, only when the launch had GAS_SKILLS on. Do not invent
+ *  retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
   chokepoint = null,
   harness = null,
+  memory = { digest: null, reason: "no_launch_record" },
+  plan = null,
+  skills = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -195,6 +207,17 @@ export function citeAdmissionEvidence({
       kind: EVIDENCE_KIND.harness,
       digest: digestOf(version ? `${name}@${version}` : String(name)),
     });
+  }
+  const cited = { kind: EVIDENCE_KIND.memory, digest: typeof memory?.digest === "string" ? memory.digest : null };
+  if (memory?.reason) cited.reason = String(memory.reason);
+  out.push(cited);
+  // The approved plan the acting lease was minted for (an execution lease only).
+  if (typeof plan === "string" && plan) out.push({ kind: EVIDENCE_KIND.plan, digest: plan });
+  // GAS's skill set, when the launch had GAS_SKILLS on (shared/harness_launch.js skillsEvidence).
+  if (skills) {
+    const skill = { kind: EVIDENCE_KIND.skill, digest: typeof skills.digest === "string" ? skills.digest : null };
+    if (skills.reason) skill.reason = String(skills.reason);
+    out.push(skill);
   }
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
@@ -234,14 +257,13 @@ function normalizeEvidence(evidence) {
     const kind = item.kind;
     const digest = item.digest ?? null;
     if (!EVIDENCE_KINDS.has(kind)) {
-      throw new Error(
-        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model|ingress, got ${kind}`,
-      );
+      throw new Error(`admission.evidence.kind must be ${[...EVIDENCE_KINDS].join("|")}, got ${kind}`);
     }
     if (digest != null && typeof digest !== "string") {
       throw new Error(`admission.evidence[${i}].digest must be string or null`);
     }
-    return { kind, digest };
+    // Why a citation has no digest, or what its digest stands for (memory: the state when none was passed).
+    return typeof item.reason === "string" && item.reason ? { kind, digest, reason: item.reason.slice(0, 64) } : { kind, digest };
   });
 }
 
@@ -301,9 +323,11 @@ function infraAdmission(reason, evidence = []) {
  *   auditRequired: boolean,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   rulesMismatch?: boolean,
  *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   authorityChanged?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
  *   leaseCompleting?: boolean,
@@ -324,9 +348,11 @@ export function planAdmission({
   auditRequired: required,
   policyWouldDeny = false,
   guardUnavailable = false,
+  rulesMismatch = false,
   workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
+  authorityChanged = false,
   leaseExpired = false,
   leaseCompleted = false,
   leaseCompleting = false,
@@ -370,6 +396,17 @@ export function planAdmission({
       policyAdmission: infraAdmission("guard_unavailable", evidence),
     };
   }
+  // The gateway judged the call by other admission rules than the writer's:
+  // a deployment out of step, not a policy verdict.
+  if (rulesMismatch) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.rules_mismatch,
+      policyAdmission: infraAdmission("rules_mismatch", evidence),
+    };
+  }
   if (conflictingIntent) {
     return {
       run: false,
@@ -395,6 +432,21 @@ export function planAdmission({
         reason: "principal_mismatch",
         policy_digest: policyDigest,
         approver: null,
+      }),
+    };
+  }
+  if (authorityChanged) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.authority_changed,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "authority_changed",
+        policy_digest: policyDigest,
+        approver: null,
+        evidence,
       }),
     };
   }

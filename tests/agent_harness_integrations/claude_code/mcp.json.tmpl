@@ -7,6 +7,8 @@
       "command": "node",
       "args": ["@SERVER@"],
       "env": {
+        "GAS_LAYOUT": "user",
+        "GAS_POLICY_ENGINES": "@GAS_POLICY_ENGINES@",
         "AXIS_BIN": "@AXIS_BIN@",
         "AXIS_POLICY": "@AXIS_POLICY@",
         "AUDIT_DB": "@AUDIT_DB@",
@@ -16,6 +18,8 @@
         "AXIS_POLICY_SOURCE": "local-control",
         "AXIS_POLICY_ID": "swebench-coding",
         "AXIS_WORKSPACE": "@WORK@",
+        "AXIS_STATE_ROOT": "@AXIS_STATE_ROOT@",
+        "AXIS_TRACE_STATE": "@AXIS_TRACE_STATE@",
         "GATING_ATTESTED": "@GATING_ATTESTED@",
         "ATTESTATION_CHOKEPOINT": "@ATTESTATION_CHOKEPOINT@"
       }

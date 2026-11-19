@@ -152,11 +152,29 @@ mod tests {
             }
         };
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-        if !out.status.success() && stderr.contains("unshare failed") {
+        if no_user_namespace(out.status.success(), &stdout, &stderr) {
             eprintln!("skipped: no user namespaces here: {stderr}");
             return None;
         }
         Some((stdout, stderr))
+    }
+
+    /// unshare(1) failed before the child ran: it names itself in what it
+    /// says (`unshare: unshare failed: ...`, or on Ubuntu 26 `unshare: write
+    /// failed /proc/self/uid_map: Operation not permitted`), and the test
+    /// binary printed nothing. A child that ran and failed is never this.
+    fn no_user_namespace(success: bool, stdout: &str, stderr: &str) -> bool {
+        !success && !stdout.contains("running ") && stderr.lines().any(|line| line.starts_with("unshare: "))
+    }
+
+    #[test]
+    fn only_unshare_failing_before_the_child_runs_is_no_user_namespace() {
+        assert!(no_user_namespace(false, "", "unshare: unshare failed: Operation not permitted\n"));
+        assert!(no_user_namespace(false, "", "unshare: write failed /proc/self/uid_map: Operation not permitted\n"));
+        assert!(!no_user_namespace(true, "", "unshare: write failed /proc/self/uid_map: Operation not permitted\n"));
+        let child_failed = "\nrunning 1 test\ntest project::tests::child_enters_the_project ... FAILED\n";
+        assert!(!no_user_namespace(false, child_failed, "unshare: something the child printed\n"));
+        assert!(!no_user_namespace(false, "", "thread 'main' panicked at src/project.rs:1:1\n"));
     }
 
     fn scratch(name: &str) -> PathBuf {

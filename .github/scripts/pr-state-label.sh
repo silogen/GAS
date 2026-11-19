@@ -34,6 +34,7 @@ pr/needs-rebase b60205 Conflicts with the base branch
 pr/needs-author d93f0b Changes requested; waiting on the author
 pr/needs-review fbca04 Waiting on a reviewer
 pr/merge-ready 0e8a16 Approved, checks green, no conflicts
+pr/stacked c5def5 Approved and green, but based on another pull request; waits for it
 pr/blocked 6a737d Approved but checks are failing or still running
 '
 
@@ -42,6 +43,8 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       isDraft
+      baseRefName
+      baseRepository { defaultBranchRef { name } }
       mergeable
       mergeStateStatus
       reviewDecision
@@ -59,7 +62,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 }'
 
 # Reduce the check rollup to one of NONE / FAILURE / PENDING / SUCCESS, then
-# emit the pull request as five tab-separated fields.
+# emit the pull request as six tab-separated fields.
 #
 # The rollup keeps every run of a check on the head commit: a run cancelled
 # because a newer one started (CI's cancel-in-progress) or re-run stays there
@@ -103,6 +106,7 @@ REDUCE='
     .mergeable,
     review,
     checks,
+    (if .baseRefName == .baseRepository.defaultBranchRef.name then "default" else "stacked" end),
     ([.labels.nodes[].name | select(startswith("pr/"))] | join(",")) ]
   | @tsv'
 
@@ -141,18 +145,23 @@ read_pr() {
   printf '%s\n' "$line"
 }
 
+# "No conflicts" and the checks are against the pull request's own base. On a
+# pull request stacked on another one's branch, merging puts nothing on the
+# default branch, so it waits as pr/stacked, not pr/merge-ready.
 decide() {
-  local mergeable=$1 review=$2 checks=$3
+  local mergeable=$1 review=$2 checks=$3 base=$4
   if [ "$mergeable" = CONFLICTING ]; then
     echo pr/needs-rebase
   elif [ "$review" = CHANGES_REQUESTED ]; then
     echo pr/needs-author
   elif [ "$review" != APPROVED ]; then
     echo pr/needs-review
-  elif [ "$checks" = SUCCESS ] || [ "$checks" = NONE ]; then
-    echo pr/merge-ready
-  else
+  elif [ "$checks" != SUCCESS ] && [ "$checks" != NONE ]; then
     echo pr/blocked
+  elif [ "$base" = stacked ]; then
+    echo pr/stacked
+  else
+    echo pr/merge-ready
   fi
 }
 
@@ -186,7 +195,7 @@ apply() {
 }
 
 main() {
-  local number pr draft mergeable review checks current want
+  local number pr draft mergeable review checks base current want
   local -a prs=()
 
   if [ "${1:-}" = --all ]; then
@@ -210,14 +219,14 @@ main() {
   fi
 
   for pr in "${prs[@]}"; do
-    IFS=$'\t' read -r draft mergeable review checks current < <(read_pr "$pr")
+    IFS=$'\t' read -r draft mergeable review checks base current < <(read_pr "$pr")
     if [ "$draft" = draft ]; then
       want=""
     else
-      want=$(decide "$mergeable" "$review" "$checks")
+      want=$(decide "$mergeable" "$review" "$checks" "$base")
     fi
-    printf '#%s %s mergeable=%s review=%s checks=%s had=[%s] -> %s\n' \
-      "$pr" "$draft" "$mergeable" "$review" "$checks" "$current" "${want:-none}"
+    printf '#%s %s mergeable=%s review=%s checks=%s base=%s had=[%s] -> %s\n' \
+      "$pr" "$draft" "$mergeable" "$review" "$checks" "$base" "$current" "${want:-none}"
     apply "$pr" "$want" "$current"
   done
 }

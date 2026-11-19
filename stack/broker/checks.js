@@ -14,6 +14,7 @@ import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
   ENVELOPE,
   selectPolicyForEnvelope,
+  selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../shared/envelope_policy.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
@@ -57,10 +58,11 @@ export function liveLease(sink, lease_id) {
 
 /**
  * The policy digests a lease may run under: the policy its envelope selects
- * (and the digest minted on it) and the ReadOnly floor every call may fall
- * back to. A lease without an envelope (the work-root) is entitled to
- * ReadOnly only, never a process-wide AXIS_POLICY. Paths and pins are this
- * process's own.
+ * now, with and without its AXIS capabilities, and the ReadOnly floor every
+ * call may fall back to. Not the digest minted on the lease: a policy that
+ * was edited since, or no longer verifies, is not run. A lease without an
+ * envelope (the work-root) is entitled to ReadOnly only, never a
+ * process-wide AXIS_POLICY. Paths and pins are this process's own.
  */
 export function entitledPolicyDigests(lease, env = process.env) {
   const out = new Set();
@@ -70,8 +72,8 @@ export function entitledPolicyDigests(lease, env = process.env) {
   const floor = verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env);
   if (floor.ok) add(floor.actual);
   if (lease?.envelope) {
-    add(lease.policy_digest);
     add(selectPolicyForEnvelope(lease.envelope, env).policyDigest);
+    add(selectPolicyForLease({ envelope: lease.envelope, axis: lease.axis ?? [] }, env, { write: false }).policyDigest);
   }
   return out;
 }

@@ -15,6 +15,7 @@
 #   ./install.sh --no-service        skip the device sampler user service (systemd --user)
 #   ./install.sh --core              skip all four
 #   ./install.sh --check             report what is installed; install nothing
+#   ./install.sh --toolchain         install even where the protected services run (below)
 #
 # An optional component whose prerequisites are missing is skipped with the
 # reason; the rest still installs.
@@ -24,16 +25,23 @@
 # is safe and only redoes what is missing or out of date.
 #
 # On a desk where the protected services run (install_service_accounts.sh),
-# this is the first half of an upgrade: it says so, updates the toolchain in
-# your home without touching the services, and names the second half,
-# install_service_accounts.sh --upgrade. --check lists the services too.
+# the desk user needs nothing from this: the session door runs from /opt/gas.
+# There it installs nothing and prints how to start a session, or, when a
+# service is not active, /opt/gas is incomplete or the door does not answer,
+# says which and exits 1. Unless --toolchain: then it is the first half of an
+# upgrade, updates the toolchain in your home without touching the services,
+# and names the second half,
+# install_service_accounts.sh --upgrade. A desk with no authority pair yet also
+# needs --authority-manifest and --authority-anchors, and a catalog or policy
+# this checkout changed has to be re-signed at a higher version first
+# (stack/SETUP.md). --check lists the services too.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HALO_DIR="$ROOT/stack/platforms/halo"
 source "$HALO_DIR/versions.env"
 
-want_router=1 want_dc=1 want_vm=1 want_svc=1 check_only=0
+want_router=1 want_dc=1 want_vm=1 want_svc=1 check_only=0 want_toolchain=0
 for a in "$@"; do
   case "$a" in
     --no-router) want_router=0 ;;
@@ -42,7 +50,8 @@ for a in "$@"; do
     --no-service) want_svc=0 ;;
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
-    -h|--help) sed -n '6,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --toolchain) want_toolchain=1 ;;
+    -h|--help) sed -n '6,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -51,7 +60,7 @@ say(){ printf '\n\033[1;35m[install]\033[0m %s\n' "$*"; }
 row(){ printf '  %-14s %-8s %s\n' "$1" "$2" "$3"; }
 
 # The protected services, if install_service_accounts.sh installed them.
-SERVICE_UNITS="gas-broker gas-sandbox gas-policy gas-cred gas-gateway gas-approver"
+source "$HALO_DIR/installed_desk.sh"
 services_installed(){ [ -f /etc/systemd/system/gas-gateway.service ]; }
 service_active(){ systemctl is-active --quiet "$1.service" 2>/dev/null; }
 HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"
@@ -113,6 +122,10 @@ check(){
     if [ "$v" != "$GUEST_KERNEL_TAG" ]; then row microvm MISSING "kernel ${v:-unknown}, need $GUEST_KERNEL_TAG"
     else row microvm MISSING "kernel ok; firecracker or rootfs.ext4 missing in $MICROVM_ARTIFACTS"; fi
   else row microvm -- "not installed"; fi
+  if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
+    if v="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)"; then row bwrap ok "${BWRAP:-/usr/bin/bwrap}"
+    else row bwrap blocked "$v"; fi
+  else row bwrap -- "not installed; the microVM needs it"; fi
   if bash "$HALO_DIR/install_service.sh" --check >/dev/null 2>&1; then row service ok "gas-device-sampler (systemctl --user)"
   else row service -- "not running"; fi
 
@@ -124,7 +137,7 @@ check(){
       [ "$v" = active ] && row "$u" ok "active" || row "$u" "${v:-unknown}" "journalctl -u $u"
     done
     if [ "${OPT_REF%% *}" = "$HEAD_REF" ]; then row /opt/gas ok "$OPT_REF, this checkout"
-    else row /opt/gas differs "$OPT_REF; this checkout is $HEAD_REF: $UPGRADE_CMD"; fi
+    else row /opt/gas differs "$OPT_REF; this checkout is $HEAD_REF: ./install.sh --toolchain, then $UPGRADE_CMD"; fi
   else row services -- "not installed"; fi
   echo
   set -e
@@ -132,6 +145,33 @@ check(){
 }
 
 if [ "$check_only" = 1 ]; then check; exit $?; fi
+
+if services_installed && [ "$want_toolchain" = 0 ]; then
+  unready="$(installed_desk_unready)"
+  if [ -n "$unready" ]; then
+    say "the protected services are installed on this desk (/opt/gas at $OPT_REF), but cannot start a session:"
+    sed 's/^/  - /' <<<"$unready"
+    echo "  ./install.sh --check shows each service, and journalctl -u <unit> why one stopped."
+    echo "  sudo systemctl start <unit> starts a stopped one. An install that did not finish is"
+    echo "  repaired by ./install.sh --toolchain, then $UPGRADE_CMD"
+    exit 1
+  fi
+  say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
+  echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
+  echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock"
+  # gateway.env is root's; /run/gas-channel is there only with --harness vm.
+  if [ -d /run/gas-channel ]; then
+    echo "  The harness then starts in the session microVM (--harness vm): there is no gateway port"
+    echo "  to point a client at. bash stack/platforms/halo/probe_service_accounts.sh checks the services."
+  else
+    echo "  then point Claude Code at the gateway (stack/SETUP.md, \"Point Claude Code at a gateway\")."
+    echo "  GAS_PORT=<the --port it was installed with, 13400 by default> \\"
+    echo "    bash stack/platforms/halo/probe_service_accounts.sh checks the services."
+  fi
+  echo "  ./install.sh --check shows what runs. ./install.sh --toolchain installs the toolchain in your"
+  echo "  home anyway: the first half of an upgrade to this checkout ($HEAD_REF), or a development setup."
+  exit 0
+fi
 
 # --- preflight ----------------------------------------------------------------
 [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || { echo "FATAL: Linux x86_64 only" >&2; exit 2; }
@@ -199,7 +239,9 @@ fi
 if [ "$want_vm" = 1 ]; then
   m=()
   { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || m+=("needs /dev/kvm read/write (sudo usermod -aG kvm \$USER)")
-  [ -x "${BWRAP:-/usr/bin/bwrap}" ] || m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)")
+  if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
+    bw="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)" || m+=("$bw")
+  else m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)"); fi
   { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
     || m+=("needs docker or podman that can build and run containers (sudo apt-get install -y podman-docker)")
   optional microvm install_microvm.sh "${m[@]}"
@@ -219,6 +261,8 @@ echo "Next, in each new shell:  source stack/platforms/halo/env.sh"
 if services_installed && [ "${OPT_REF%% *}" != "$HEAD_REF" ]; then
   echo "The protected services still run $OPT_REF. To upgrade them to $HEAD_REF (it prints its plan first; --dry-run stops there):"
   echo "  $UPGRADE_CMD"
+  echo "  A desk with no authority pair yet also needs --authority-manifest and --authority-anchors (stack/SETUP.md, \"Protected services\")."
+  echo "  A catalog or policy this checkout changed must be re-signed at a higher version first. The upgrade stops before it replaces /opt/gas and names the file."
 else
   echo "Then see README.md, \"Run it\"."
 fi
