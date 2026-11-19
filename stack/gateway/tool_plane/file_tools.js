@@ -23,12 +23,24 @@
 // workspace) with the call's arguments as one base64 operand. Nothing the
 // model sends is ever shell syntax, so what runs is the call that was judged.
 // Inside the workspace the program follows no symlink (it opens each
-// directory through the one before it), glob and grep skip them, read, write
-// and edit take a file with one link only and grep skips one with more, so the
-// path judged is the file touched. A path outside the workspace is opened as
-// named, but refused when what it reaches is in the workspace. AXIS still
-// decides what the call can reach. grep and glob stop
-// after SEARCH_SECONDS with what they have found.
+// directory through the one before it), and glob and grep skip them.
+//
+// Hard links. A file with another hard link is the same file under a name the
+// policy authority did not judge. write and edit take a file with one link
+// only, because a write would change the file under every name, and grep skips
+// one. read takes a file in the workspace with other names only when every
+// name is in the workspace and each has been judged: the program looks through
+// the workspace for them, refuses when it cannot find them all there, and
+// otherwise stops with exit NAMED_EXIT and the names (alsoNamed). The gateway
+// then asks the policy authority about a read of each name too, and calls again
+// with them as also_named; the program returns what it read only if those are
+// its names both before and after it reads, and a file in the workspace given
+// a second link while it is read is refused too. A path outside the workspace
+// with another hard link is refused.
+//
+// A path outside the workspace is opened as named, but refused when what it
+// reaches is in the workspace. AXIS still decides what the call can reach.
+// grep and glob stop after SEARCH_SECONDS with what they have found.
 //
 // What comes back is text only. A file with a NUL byte is refused as binary,
 // so no image reaches the model past the ingress screen, which reads text.
@@ -75,6 +87,9 @@ export const COMMAND_MAX_BYTES = 120_000;
 export const READ_MAX_LINES = 2000;
 export const CONTEXT_MAX_LINES = 20;
 export const PYTHON = "/usr/bin/python3";
+// The program's NAMED_EXIT and NAMES_MAX.
+export const NAMED_EXIT = 3;
+export const NAMES_MAX = 16;
 
 // Runs in the sandbox as `python3 -I -S -B -c '<this>' <base64 call>`. It must
 // hold no single quote. Output is capped below the ingress screen's scan
@@ -290,16 +305,89 @@ def opened_for_write(path):
 
 
 WRITE_LINKS = "a write through one changes the file under all of them, so the file tools change a file with one link only"
-READ_LINKS = "the path judged is one name of a file that has others, so the file tools read a file with one link only"
+READ_LINKS = "the path judged is one name of a file that has others, so the file tools read a file outside the workspace with one link only"
+NAMES_MAX = 16
+NAMED_EXIT = 3
 
 
 def one_link(st, path, why=WRITE_LINKS):
-    """read, write and edit take a regular file with one link only: a hard link is
-    the file under another name, which the policy authority did not judge."""
+    """A regular file with one link only: a hard link is the file under another
+    name, which the policy authority never judged, and a write would change it
+    under every name."""
     if inside(path, CWD) and not stat.S_ISREG(st.st_mode):
         raise Refused("%s is not a regular file" % shown(path))
     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
         raise Refused("%s has %d hard links: %s" % (shown(path), st.st_nlink, why))
+
+
+class Named(Exception):
+    """The file read has other names, every one of them in the workspace, that
+    the policy authority has yet to judge."""
+
+    def __init__(self, path, names):
+        Exception.__init__(self, "%s is also named %s: each name is judged as a read of it before the file is read" % (shown(path), ", ".join(names)))
+        self.names = names
+
+
+def every_name(fd, st, path, during="while the workspace was looked through"):
+    """The other names of the file open as fd (at path, in the workspace), sorted
+    and relative to the workspace: every entry below the workspace is looked at,
+    no symlink followed. Refused when a name is not in the workspace, or when the
+    look cannot show that every name was found."""
+    name = shown(path)
+    found = []
+    unread = []
+    seen = 0
+    top = os.open(CWD, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with Deadline() as deadline:
+            for root, dirs, files, rootfd in os.fwalk(".", dir_fd=top, onerror=unread.append):
+                for entry in files:
+                    seen += 1
+                    if seen > VISIT_MAX:
+                        break
+                    try:
+                        other = os.stat(entry, dir_fd=rootfd, follow_symlinks=False)
+                    except OSError as e:
+                        unread.append(e)
+                        continue
+                    if other.st_ino == st.st_ino and other.st_dev == st.st_dev:
+                        found.append(os.path.normpath(os.path.join(root, entry)))
+                if seen > VISIT_MAX:
+                    break
+    finally:
+        os.close(top)
+    why = None
+    if unread:
+        why = "an entry in it could not be read"
+    elif seen > VISIT_MAX:
+        why = "it holds more than %d files" % VISIT_MAX
+    elif deadline.hit:
+        why = "looking took more than %d s" % SEARCH_SECONDS
+    if why:
+        raise Refused("%s has %d hard links, and the workspace could not be looked through for them all (%s): the file tools read a file with another name only when every name is found in the workspace" % (name, st.st_nlink, why))
+    now = os.fstat(fd).st_nlink
+    if now != st.st_nlink or name not in found or len(found) > now:
+        raise Refused("the hard links of %s changed %s: read it again" % (name, during))
+    if len(found) < now:
+        raise Refused("%s has %d hard links, and only %d of them are in the workspace: the file tools read a file with another name only when every name is in the workspace" % (name, now, len(found)))
+    if len(found) > NAMES_MAX:
+        raise Refused("%s has %d hard links: the file tools read a file with at most %d names" % (name, len(found), NAMES_MAX))
+    return sorted(n for n in found if n != name)
+
+
+def judged_names(fd, st, path, a, after=None):
+    """A read of a file in the workspace with other names goes ahead only once
+    every name has been judged: the first call stops with the names, and the
+    gateway asks the policy authority about each before it calls again with
+    them as also_named. They have to be the names the file has now, and still
+    once it has been read, or what was read goes nowhere."""
+    names = every_name(fd, st, path, *([after] if after else []))
+    judged = a.get("also_named")
+    if judged is None:
+        raise Named(path, names)
+    if sorted(judged) != names:
+        raise Refused("the names of %s changed %s: read it again" % (shown(path), after or "after they were judged"))
 
 
 def encode(text):
@@ -356,9 +444,13 @@ def op_read(a):
     if stat.S_ISDIR(st.st_mode) or (inside(path, CWD) and not stat.S_ISREG(st.st_mode)):
         os.close(fd)
         raise Refused("%s is a directory: use glob to list it" % name if stat.S_ISDIR(st.st_mode) else "%s is not a regular file" % name)
+    linked = inside(path, CWD) and st.st_nlink > 1
     try:
-        one_link(st, path, READ_LINKS)
-    except Refused:
+        if linked:
+            judged_names(fd, st, path, a)
+        else:
+            one_link(st, path, READ_LINKS)
+    except Exception:
         os.close(fd)
         raise
     start = a.get("offset") or 1
@@ -387,6 +479,10 @@ def op_read(a):
             if not out.add("%6d\t%s" % (number, line)):
                 resume = number
                 break
+        if linked:
+            judged_names(f.fileno(), st, path, a, "while it was read")
+        elif inside(path, CWD) and os.fstat(f.fileno()).st_nlink > 1:
+            raise Refused("%s was given another hard link while it was read: read it again" % name)
     if not out.parts:
         if seen == 0:
             return "%s is empty.\n" % name
@@ -706,6 +802,7 @@ def op_grep(a):
     stopped = []
     out = Lines()
     listed = []
+    linked = 0
     try:
         files = [(base, st, fd, None)] if stat.S_ISREG(st.st_mode) else walk(fd, base, False, stopped)
         with Deadline() as deadline:
@@ -714,7 +811,10 @@ def op_grep(a):
                     key = os.path.relpath(path, base) if by_path and path != base else os.path.basename(path)
                     if not only.match(key):
                         continue
-                if st.st_size > GREP_FILE_BYTES or st.st_nlink > 1:
+                if st.st_nlink > 1:
+                    linked += 1
+                    continue
+                if st.st_size > GREP_FILE_BYTES:
                     continue
                 data = contents(dirfd, filename)
                 if data is None or b"\0" in data[:HEAD_BYTES]:
@@ -757,6 +857,8 @@ def op_grep(a):
     text = out.text() or "No matches.\n"
     if out.full:
         text += "[output truncated: narrow the search, or set head_limit]\n"
+    if linked:
+        text += "[skipped %d file%s with another hard link: read %s by name]\n" % (linked, "" if linked == 1 else "s", "it" if linked == 1 else "them")
     if stopped:
         text += "[stopped after %d files: narrow the path]\n" % VISIT_MAX
     if deadline.hit:
@@ -780,6 +882,10 @@ def main():
         text_only(args)
         emit(op(args), sys.stdout)
         return 0
+    except Named as e:
+        emit("%s\n" % json.dumps({"also_named": e.names}), sys.stdout)
+        emit("%s\n" % e, sys.stderr)
+        return NAMED_EXIT
     except Refused as e:
         emit("%s\n" % e, sys.stderr)
     except OSError as e:
@@ -814,13 +920,15 @@ const UNDER_LEASE =
   "It runs as run does: under the current turn's lease, judged by the policy authority, receipted, and executed in the AXIS sandbox under the turn's envelope.";
 
 /** Each file tool: the Claude Code tool it is presented as to the policy
- *  authority, what the model is told, and its input shape. */
+ *  authority, whether it only reads (readOnlyHint), what the model is told,
+ *  and its input shape. */
 export function fileToolDefinitions(roleHelp = "") {
   const authority = authorityArg(roleHelp);
   return [
     {
       name: "read",
       native: "Read",
+      readOnly: true,
       description:
         `Read a text file. Returns numbered lines (cat -n), at most ${READ_MAX_LINES} from offset. A binary file is refused: text only. ${UNDER_LEASE}`,
       shape: {
@@ -833,6 +941,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "write",
       native: "Write",
+      readOnly: false,
       description:
         `Write a text file whole, creating it and its directories if needed. content is at most 64 KiB. Returns the change as a unified diff. A ReadOnly turn cannot write. ${UNDER_LEASE}`,
       shape: {
@@ -844,6 +953,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "edit",
       native: "Edit",
+      readOnly: false,
       description:
         `Replace old_string with new_string in a text file. old_string must occur exactly once unless replace_all is set. Returns the change as a unified diff. A ReadOnly turn cannot edit. ${UNDER_LEASE}`,
       shape: {
@@ -857,6 +967,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "glob",
       native: "Glob",
+      readOnly: true,
       description:
         `List files whose path under path matches a glob (**, *, ?, [abc], {a,b}), newest first. Hidden directories are skipped unless the pattern names one. ${UNDER_LEASE}`,
       shape: {
@@ -868,6 +979,7 @@ export function fileToolDefinitions(roleHelp = "") {
     {
       name: "grep",
       native: "Grep",
+      readOnly: true,
       description:
         `Search text files for a regular expression (Python syntax). output_mode: files_with_matches (the default, newest first), content (matching lines) or count. Binary files and hidden files and directories are skipped. ${UNDER_LEASE}`,
       shape: {
@@ -1009,31 +1121,72 @@ function auditArgv(name, a) {
   }
 }
 
+/** Why `names`, as the program reported them, cannot be judged, or null. */
+function namesProblem(names) {
+  if (!Array.isArray(names) || names.length === 0 || names.length >= NAMES_MAX) return "the file's other names are not a list the gateway can judge";
+  for (const n of names) {
+    if (typeof n !== "string" || !n || !n.isWellFormed() || CONTROL.test(n) || Buffer.byteLength(n, "utf8") > SCALAR_MAX_BYTES) {
+      return "one of the file's other names is not a path the policy authority can be asked about";
+    }
+    if (n.startsWith("/") || n.split("/").some((part) => part === ".." || part === "." || part === "")) {
+      return "one of the file's other names is not a path in the workspace";
+    }
+  }
+  return null;
+}
+
+/** The other names of the file a read stopped at, when the program stopped
+ *  for them to be judged (NAMED_EXIT), else null. */
+export function alsoNamed(out) {
+  const result = out?.ran === true ? out.result : null;
+  if (!result || result.code !== NAMED_EXIT || result.timedOut) return null;
+  try {
+    const names = JSON.parse(String(result.stdoutRaw || result.stdout || "").split("\n")[0])?.also_named;
+    return Array.isArray(names) ? names : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * One file tool call as unified_server.js runs it, or a refusal of arguments
  * the tool cannot take.
+ * @param {{ alsoNamed?: string[] }} [opts]  For a read again after alsoNamed:
+ *   the file's other names, each judged as a read of its own (also), and
+ *   passed to the program, which reads only if they are still its names.
  * @returns {{ ok: true, tool: string, command: string, shell: string, argvRedacted: string[],
- *   admission: { tool: string, input: object, command: string } } | { ok: false, text: string }}
+ *   admission: { tool: string, input: object, command: string },
+ *   also: { tool: string, input: object, command: string, argvRedacted: string[] }[] } | { ok: false, text: string }}
  *   command is what AXIS runs; shell is the call as a shell command (what the
  *   AMD rules read and an approver sees); admission is what the policy
- *   authority is asked.
+ *   authority is asked, and also what it is asked besides.
  */
-export function compileFileCall(name, raw) {
+export function compileFileCall(name, raw, { alsoNamed: names = null } = {}) {
   if (!Object.hasOwn(KEYS, name)) return refused(`${name} is not a file tool`);
   const args = checkArgs(name, raw);
   if (typeof args === "string") return refused(args);
-  const payload = deflateSync(Buffer.from(JSON.stringify({ op: name, args }), "utf8")).toString("base64");
+  const also = [];
+  if (names !== null) {
+    const problem = name === "read" ? namesProblem(names) : "only read takes a file's other names";
+    if (problem) return refused(problem);
+    for (const n of names) {
+      also.push({ tool: NATIVE.read, input: { file_path: n }, command: shellForm("read", { file_path: n }), argvRedacted: auditArgv("read", { file_path: n }) });
+    }
+  }
+  const sent = names === null ? args : { ...args, also_named: names };
+  const payload = deflateSync(Buffer.from(JSON.stringify({ op: name, args: sent }), "utf8")).toString("base64");
   const command = `${PYTHON} -I -S -B -c '${FILE_TOOL_SCRIPT}' ${payload}`;
   if (Buffer.byteLength(command, "utf8") > COMMAND_MAX_BYTES) {
     return refused(`this call does not fit in one command (${COMMAND_MAX_BYTES} bytes once encoded): make it smaller`);
   }
-  const shell = shellForm(name, args);
+  const own = shellForm(name, args);
   return {
     ok: true,
     tool: name,
     command,
-    shell,
-    argvRedacted: auditArgv(name, args),
-    admission: { tool: NATIVE[name], input: args, command: shell },
+    shell: names === null ? own : `${own} ${names.map(shellQuote).join(" ")}`,
+    argvRedacted: [...auditArgv(name, args), ...(names ?? []).map((n) => `also_named=${redactCommand(n)}`)],
+    admission: { tool: NATIVE[name], input: args, command: own },
+    also,
   };
 }

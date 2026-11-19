@@ -13,7 +13,7 @@
 import { resolve } from "node:path";
 
 import { admissionFromEnv } from "../../shared/admission/factory.js";
-import { buildAdmissionCall, judgeCall } from "../../shared/admission/contract.js";
+import { admissionPlanInputs, buildAdmissionCall, engineBlock, judgeCall } from "../../shared/admission/contract.js";
 import { ensureLeaseWorkspace } from "../../shared/state_namespace.js";
 import { redactCommand } from "./axis.js";
 
@@ -35,26 +35,26 @@ export function admissionCwd(stateRoot, identity) {
  *   name is the policy authority; judge resolves to handleRun's admission
  *   inputs: {} without an engine. A file tool call names the Claude Code tool
  *   it stands for (tool) and its arguments (input); command is then its shell form.
+ *   also lists further calls ({ tool, input, command, argvRedacted }) the call
+ *   is admitted only with: a read's other names for its file.
  */
 export function connectorAdmission(env = process.env) {
   const { name, engine, mode } = admissionFromEnv(env);
   return {
     label: engine ? `${name}/${mode}` : "none",
     name,
-    judge: async ({ command, tool = "run", input = null, argvRedacted = null, identity, trace, cwd = null, toolUseId = null }) => {
+    judge: async ({ command, tool = "run", input = null, argvRedacted = null, identity, trace, cwd = null, toolUseId = null, also = [] }) => {
       if (!engine) return {};
-      return judgeCall(
-        engine,
-        mode,
+      const asked = (c, id) =>
         buildAdmissionCall({
-          tool,
-          input,
-          command,
-          argvRedacted: argvRedacted ?? ["bash", "-c", redactCommand(command)],
+          tool: c.tool,
+          input: c.input,
+          command: c.command,
+          argvRedacted: c.argvRedacted ?? ["bash", "-c", redactCommand(c.command)],
           cwd,
           identity: identity.identityBlock(),
           trace,
-          toolUseId,
+          toolUseId: id,
           lineage: identity.lineage?.lease_id
             ? {
                 campaign_id: identity.lineage.campaign_id ?? null,
@@ -62,8 +62,26 @@ export function connectorAdmission(env = process.env) {
                 parent_session: identity.parentSessionId?.() ?? null,
               }
             : null,
-        }),
-      );
+        });
+      const call = asked({ tool, input, command, argvRedacted }, toolUseId);
+      if (!also.length) return judgeCall(engine, mode, call);
+      // A read of a file with other names: each name is asked about as a read
+      // of its own, and the strictest verdict decides, as combined.js decides
+      // between engines.
+      const verdicts = await Promise.all([call, ...also.map((c) => asked(c, null))].map((c) => engine.evaluate(c)));
+      const verdict = strictest(verdicts);
+      return { ...admissionPlanInputs(verdict, { mode }), admissionEngine: engineBlock(verdict, { mode }) };
     },
   };
+}
+
+/** The verdict that decides between several: a refusal, else one that could
+ *  not judge, else a hold, else the first. */
+export function strictest(verdicts) {
+  return (
+    verdicts.find((v) => v.reachable && v.decision === "refuse") ??
+    verdicts.find((v) => !v.reachable) ??
+    verdicts.find((v) => v.reachable && v.decision === "require_approval") ??
+    verdicts[0]
+  );
 }

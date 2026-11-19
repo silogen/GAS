@@ -151,11 +151,13 @@ run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
 # GAS_HARNESS_TOOLS=bookkeeping (open_tools: its default launch), GAS_PROJECT_MEMORY=on (here with a fixed text
 # in place of the screened CLAUDE.md the launcher reads), both, and
 # GAS_HARNESS_TOOLS=planning's tool list (its prompts go to the unified
-# gateway, which this survey does not run). The model also calls TodoWrite,
+# gateway, which this survey does not run; with no permission prompt tool,
+# Claude Code 2.1.317 withholds plan mode and its questions, so that row
+# offers the todo list alone). The model also calls TaskCreate,
 # then Read on a file outside the work directory.
 # open_mode NAME GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
 open_mode() {
-  local saved="$AXIS_ALLOWED_TOOLS" memory=()
+  local saved="$AXIS_ALLOWED_TOOLS" denied="$AXIS_DISALLOWED_TOOLS" memory=()
   mkdir -p "$OUT/$1/work"
   pushd "$OUT/$1/work" > /dev/null || exit 2
   GAS_HARNESS_TOOLS="$2" GAS_PROJECT_MEMORY="$3" axis_isolation_flags || exit 2
@@ -163,10 +165,11 @@ open_mode() {
   [ "$3" = on ] && memory=(--append-system-prompt "$(printf '# Project memory\n\n%s\n' "$MEMORY_CANARY")")
   printf 'outside the work directory\n' > "$OUT/outside.txt"
   MODE_ALLOWED="$AXIS_ALLOWED_TOOLS"
-  MODE_FAKE=(--call TodoWrite '{"todos":[{"content":"Run the checks","status":"in_progress","activeForm":"Running the checks"}]}'
+  MODE_FAKE=(--call TaskCreate '{"subject":"Run the checks","description":"Run the checks, then report.","activeForm":"Running the checks"}'
     --call Read "{\"file_path\":\"$OUT/outside.txt\"}")
   run_mode "$1" settings "${AXIS_ISOLATION[@]}" ${memory[@]+"${memory[@]}"}
   AXIS_ALLOWED_TOOLS="$saved"
+  AXIS_DISALLOWED_TOOLS="$denied"
   MODE_ALLOWED=""
   MODE_FAKE=()
 }

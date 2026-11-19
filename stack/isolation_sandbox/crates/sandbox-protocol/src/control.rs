@@ -132,9 +132,11 @@ pub enum ControlOperation {
     },
     /// Replace the workspace source with the sandbox workspace. Entries named
     /// in `keep` (top-level, host-authoritative, e.g. `inbox`) stay as they are
-    /// on the host. The swap is two renames, so readers never see a partial
-    /// tree. With `path`, only that directory is replaced, on both sides, and
-    /// `keep` names entries directly below it.
+    /// on the host. The directory itself is not renamed: a file that differs
+    /// is renamed into place, and a file whose bytes already match is left
+    /// alone, so a watch on the lease folder stays attached. With `path`,
+    /// only that directory is updated, on both sides, and `keep` names
+    /// entries directly below it.
     SyncBack {
         sandbox_id: String,
         #[serde(default)]
@@ -163,6 +165,10 @@ pub enum ControlOperation {
     },
     /// Handles owned by the caller.
     List,
+    /// What every sandbox of this helper boots (backend, assurance, image
+    /// digests, the skill set's among them), so a launcher can check the set
+    /// before it lists it for the model.
+    Describe,
     /// Attach to the terminal of a harness started with a `tty`, one client
     /// at a time. Without `sandbox_id`, the caller's only sandbox with one.
     /// After the `ok` response the connection carries terminal frames: keys
@@ -190,6 +196,24 @@ pub struct ImageRef {
     pub kernel_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_sha256: Option<String>,
+    /// The skill set on the read-only `vde` drive: `sha256:<hex>` over its
+    /// tree (the isolation sandbox README, "Skill set"). Absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_digest: Option<String>,
+    /// Why a helper configured with a skill set boots without its drive: the
+    /// set was refused (a link, a limit) or did not hash to its pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_refused: Option<String>,
+}
+
+/// What a helper boots, as `describe` reports it before any sandbox exists.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperInfo {
+    pub backend: String,
+    /// `high` (microVM), `low` (container), `none`.
+    pub assurance: String,
+    pub image: ImageRef,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -295,6 +319,7 @@ pub enum ControlResult {
     Destroyed,
     HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
+    Described { helper: HelperInfo },
     TerminalAttached { sandbox_id: String, pid: i32 },
 }
 
@@ -485,6 +510,33 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
             response
+        );
+    }
+
+    #[test]
+    fn describe_reports_the_skill_set_or_why_there_is_none() {
+        let request: ControlRequest =
+            serde_json::from_str(r#"{"version":1,"op":{"operation":"describe"}}"#).unwrap();
+        assert_eq!(request.op, ControlOperation::Describe);
+        let refused = ControlResponse::ok(ControlResult::Described {
+            helper: HelperInfo {
+                backend: "firecracker".into(),
+                assurance: "high".into(),
+                image: ImageRef {
+                    skills_refused: Some("skills digest mismatch".into()),
+                    ..ImageRef::default()
+                },
+            },
+        });
+        let encoded = serde_json::to_string(&refused).unwrap();
+        assert!(
+            encoded.contains(r#""kind":"described""#)
+                && encoded.contains(r#""skills_refused":"skills digest mismatch""#)
+        );
+        assert!(!encoded.contains("skills_digest"), "no set, no digest");
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
+            refused
         );
     }
 }

@@ -13,7 +13,7 @@
 # restored clone runs sandbox-attach itself.
 #
 # Drives (order fixed by sandbox-helper): vda rootfs (ro), vdb workspace,
-# vdc token, vdd harness (ro).
+# vdc token, vdd harness (ro), and vde skills (ro) when the helper has a set.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 

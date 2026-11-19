@@ -98,7 +98,7 @@ export function planMessage(r) {
 
 export const NO_PLAN =
   "GAS approves the plan it is given, and this call carried none. Submit the plan with mcp__axis__submit_plan, " +
-  "or give its whole text as ExitPlanMode's plan argument. Until a plan is approved, the turn keeps its lease.";
+  "which plan mode allows; once it is approved, ExitPlanMode goes through. Until then the turn keeps its lease.";
 
 /** What the agent is told about its question. */
 export function questionMessage(r) {
@@ -113,12 +113,17 @@ export function questionMessage(r) {
  * Claude Code's --permission-prompt-tool: GAS answers the two prompts that
  * need a person (ExitPlanMode's plan approval, AskUserQuestion's questions)
  * through its approver, and denies every other prompt. `submit` and `ask` are
- * the gateway's own submitPlan and askUser.
+ * the gateway's own submitPlan and askUser; `approved` says whether the turn's
+ * lease is a plan's approved through submit_plan, as Claude Code 2.1.317's
+ * ExitPlanMode carries no plan text.
  */
-export async function answerPermission({ tool_name, input } = {}, { submit, ask }) {
+export async function answerPermission({ tool_name, input } = {}, { submit, ask, approved = () => false }) {
   if (tool_name === "ExitPlanMode") {
-    // GAS approves only the text the call carries.
-    if (typeof input?.plan !== "string" || !input.plan.trim()) return { behavior: "deny", message: NO_PLAN };
+    // GAS approves only the text the call carries, or lets plan mode end on a
+    // plan it has approved already.
+    if (typeof input?.plan !== "string" || !input.plan.trim()) {
+      return approved() ? { behavior: "allow", updatedInput: {} } : { behavior: "deny", message: NO_PLAN };
+    }
     const r = await submit({ plan: input.plan }, { via: "ExitPlanMode" });
     // An approval grants a lease in GAS and nothing in the harness: whatever
     // else the call asks for (Claude Code's allowedPrompts) is not passed back.

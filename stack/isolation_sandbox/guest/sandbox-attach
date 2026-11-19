@@ -18,6 +18,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 blockdev --flushbufs /dev/vdb /dev/vdc
 [ -b /dev/vdd ] && blockdev --flushbufs /dev/vdd
+[ -b /dev/vde ] && blockdev --flushbufs /dev/vde
 
 if mountpoint -q /work/session; then umount /work/session; fi
 mount -t ext4 -o nosuid,nodev /dev/vdb /work/session
@@ -31,6 +32,12 @@ mkdir -p /harness /home/harness
 if [ -b /dev/vdd ]; then
   if mountpoint -q /harness; then umount /harness; fi
   mount -t ext4 -o nosuid,nodev,ro /dev/vdd /harness
+fi
+# GAS's skill set, when the helper has one (skills_source). Read-only on the
+# VMM side too; a call reads it only where its lease's policy grants /skills.
+if [ -b /dev/vde ]; then
+  if mountpoint -q /skills; then umount /skills; fi
+  mount -t ext4 -o nosuid,nodev,ro /dev/vde /skills
 fi
 # CLAUDE_CONFIG_DIR storage. Not a Stage 3 enforcement route. noexec: what
 # the harness writes is neither run nor mapped executable (its profile).

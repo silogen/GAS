@@ -149,6 +149,18 @@ pub struct FirecrackerConfig {
     /// read-only by every VM. Set by `Backend::new`, never by the config file.
     #[serde(skip)]
     pub harness_image: PathBuf,
+    /// Host directory of GAS's skill set, packed at startup into a read-only
+    /// drive (`vde`) that every VM mounts at `/skills`. No drive if unset.
+    #[serde(default)]
+    pub skills_source: Option<PathBuf>,
+    /// The set's pin, `sha256:<hex>` over its tree (README, "Skill set").
+    /// The helper does not start when the set does not hash to it.
+    #[serde(default)]
+    pub skills_digest: Option<String>,
+    /// The skills drive built from `skills_source` at startup. Set by
+    /// `Backend::new`, never by the config file.
+    #[serde(skip)]
+    pub skills_image: Option<PathBuf>,
     #[serde(default = "default_mkfs")]
     pub mkfs_ext4: PathBuf,
     #[serde(default)]
@@ -260,6 +272,11 @@ fn is_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// `sha256:` and 64 hex digits, the form the skill set's pin takes.
+fn is_tree_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(is_sha256)
+}
+
 impl BackendConfig {
     fn validate(&self, profile: Profile) -> Result<(), HelperError> {
         match self {
@@ -281,6 +298,26 @@ impl BackendConfig {
                 for digest in [&fc.kernel_sha256, &fc.rootfs_sha256].into_iter().flatten() {
                     if !is_sha256(digest) {
                         return Err(HelperError::Config(format!("invalid sha256 {digest:?}")));
+                    }
+                }
+                match (&fc.skills_source, &fc.skills_digest) {
+                    (None, None) => {}
+                    (Some(source), Some(digest)) => {
+                        if !source.is_absolute() {
+                            return Err(HelperError::Config(
+                                "skills_source must be absolute".into(),
+                            ));
+                        }
+                        if !is_tree_digest(digest) {
+                            return Err(HelperError::Config(format!(
+                                "skills_digest must be sha256:<64 hex>, got {digest:?}"
+                            )));
+                        }
+                    }
+                    _ => {
+                        return Err(HelperError::Config(
+                            "skills_source and skills_digest go together".into(),
+                        ));
                     }
                 }
             }
@@ -517,6 +554,70 @@ mod tests {
         assert!(config(Some("standard"), &only_container).is_ok());
         let nested = format!(r#"{{"kind": "auto", "prefer": [{both}]}}"#);
         assert!(config(Some("standard"), &nested).is_err());
+    }
+
+    #[test]
+    fn skill_set_comes_with_its_pin_on_firecracker_only() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        let with = |fields: &str| config(None, &FIRECRACKER.replace('}', &format!(", {fields}}}")));
+        let BackendConfig::Firecracker(fc) = config(None, FIRECRACKER).unwrap().backend else {
+            panic!("firecracker");
+        };
+        assert!(fc.skills_source.is_none() && fc.skills_image.is_none());
+        let BackendConfig::Firecracker(fc) = with(&format!(
+            r#""skills_source": "/opt/gas-skills", "skills_digest": "{pin}""#
+        ))
+        .unwrap()
+        .backend
+        else {
+            panic!("firecracker");
+        };
+        assert_eq!(
+            fc.skills_source.as_deref(),
+            Some(Path::new("/opt/gas-skills"))
+        );
+        let upper = format!("sha256:{}", "A".repeat(64));
+        assert!(with(&format!(
+            r#""skills_source": "/s", "skills_digest": "{upper}""#
+        ))
+        .is_ok());
+        for (fields, why) in [
+            (
+                r#""skills_source": "/opt/gas-skills""#.to_owned(),
+                "together",
+            ),
+            (format!(r#""skills_digest": "{pin}""#), "together"),
+            (
+                format!(r#""skills_source": "skills", "skills_digest": "{pin}""#),
+                "absolute",
+            ),
+            (
+                format!(
+                    r#""skills_source": "/s", "skills_digest": "{}""#,
+                    "a".repeat(64)
+                ),
+                "sha256:",
+            ),
+            (
+                r#""skills_source": "/s", "skills_digest": "sha256:abc""#.to_owned(),
+                "sha256:",
+            ),
+        ] {
+            let err = with(&fields).unwrap_err().to_string();
+            assert!(err.contains(why), "{fields}: {err}");
+        }
+        let container = CONTAINER.replace(
+            '}',
+            &format!(r#", "skills_source": "/s", "skills_digest": "{pin}"}}"#),
+        );
+        let text = format!(
+            r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                "profile": "standard", "backend": {container}}}"#
+        );
+        assert!(
+            serde_json::from_str::<HelperConfig>(&text).is_err(),
+            "only the firecracker backend mounts a skills drive"
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -32,9 +33,12 @@ import {
   COMMAND_MAX_BYTES,
   FILE_TOOLS,
   FILE_TOOL_SCRIPT,
+  NAMED_EXIT,
+  NAMES_MAX,
   PYTHON,
   SCALAR_MAX_BYTES,
   TEXT_MAX_BYTES,
+  alsoNamed,
   compileFileCall,
   fileToolDefinitions,
   fileToolsOn,
@@ -69,8 +73,10 @@ function withWorkspace(fn) {
 }
 
 /** Runs one call the way AXIS would be handed it: bash -c in the workspace. */
-function call(ws, name, args, env = {}) {
-  const r = spawnSync("bash", ["-c", compiled(name, args).command], {
+function call(ws, name, args, env = {}, opts = {}) {
+  const c = compileFileCall(name, args, opts);
+  assert.equal(c.ok, true, c.text);
+  const r = spawnSync("bash", ["-c", c.command], {
     cwd: ws,
     encoding: "utf8",
     env: { PATH: process.env.PATH, ...env },
@@ -112,6 +118,7 @@ test("the five tools, each standing for Claude Code's own tool of the same job",
     ["glob", "Glob"],
     ["grep", "Grep"],
   ]);
+  assert.deepEqual(defs.filter((d) => d.readOnly).map((d) => d.name), ["read", "glob", "grep"], "write and edit change the workspace");
   for (const d of defs) {
     assert.match(d.description, /under the current turn's lease/);
     assert.ok("authority" in d.shape, `${d.name} takes authority, as run does`);
@@ -473,8 +480,8 @@ test("inside the workspace no symlink is followed: a path through one is refused
   });
 });
 
-test("read, write and edit take a file with one link only, and grep skips one with more: a hard link is the same file under another name", runs, () => {
-  withWorkspace((ws, root) => {
+test("a hard-linked file: write and edit refuse it, grep skips it, and read stops for every other name to be judged", runs, () => {
+  withWorkspace((ws) => {
     write(ws, ".claude/settings.json", "{}\n");
     write(ws, "plain.json", "{}\n");
     linkSync(join(ws, ".claude", "settings.json"), join(ws, "notes.json"));
@@ -482,16 +489,128 @@ test("read, write and edit take a file with one link only, and grep skips one wi
     assert.deepEqual(call(ws, "write", { file_path: "notes.json", content: '{"hooks": 1}\n' }), { code: 1, out: "", err: twice });
     assert.equal(call(ws, "edit", { file_path: "notes.json", old_string: "{}", new_string: '{"hooks": 1}' }).err, twice);
     assert.equal(readFileSync(join(ws, ".claude", "settings.json"), "utf8"), "{}\n");
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}" }).out, "plain.json\n[skipped 1 file with another hard link: read it by name]\n");
+
+    // notes.json is .claude/settings.json: it is read only once that name is judged too.
     assert.deepEqual(call(ws, "read", { file_path: "notes.json" }), {
+      code: NAMED_EXIT,
+      out: '{"also_named": [".claude/settings.json"]}\n',
+      err: "notes.json is also named .claude/settings.json: each name is judged as a read of it before the file is read\n",
+    });
+    assert.deepEqual(alsoNamed({ ran: true, result: { code: NAMED_EXIT, stdout: '{"also_named": [".claude/settings.json"]}\n' } }), [".claude/settings.json"]);
+    assert.deepEqual(call(ws, "read", { file_path: "notes.json" }, {}, { alsoNamed: [".claude/settings.json"] }), { code: 0, out: "     1\t{}\n", err: "" });
+    assert.deepEqual(call(ws, "read", { file_path: ".claude/settings.json" }, {}, { alsoNamed: ["notes.json"] }).code, 0, "named by either name");
+    assert.deepEqual(call(ws, "read", { file_path: "notes.json" }, {}, { alsoNamed: ["plain.json"] }), {
       code: 1,
       out: "",
-      err: "notes.json has 2 hard links: the path judged is one name of a file that has others, so the file tools read a file with one link only\n",
+      err: "the names of notes.json changed after they were judged: read it again\n",
     });
-    assert.equal(call(ws, "grep", { pattern: "\\{\\}" }).out, "plain.json\n");
-
-    linkSync(join(ws, "plain.json"), join(root, "outside.json"));
-    assert.match(call(ws, "read", { file_path: join(root, "outside.json") }).err, /outside\.json has 2 hard links: the path judged is one name/);
+    linkSync(join(ws, "notes.json"), join(ws, "third.json"));
+    assert.equal(
+      call(ws, "read", { file_path: "notes.json" }, {}, { alsoNamed: [".claude/settings.json"] }).err,
+      "the names of notes.json changed after they were judged: read it again\n",
+      "a name made after the judgement is not read through",
+    );
   });
+});
+
+/** Runs a call with the program changed so that `during` runs as the file is
+ *  read: a link made by another process while the read is under way. */
+function callWhileReading(ws, args, opts, during) {
+  const c = compileFileCall("read", args, opts);
+  assert.equal(c.ok, true, c.text);
+  const hook = "def lines_held(f):\n";
+  assert.ok(FILE_TOOL_SCRIPT.includes(hook));
+  const script = FILE_TOOL_SCRIPT.replace(hook, `${hook}    ${during}\n`);
+  const r = spawnSync(PYTHON, ["-I", "-S", "-B", "-c", script, c.command.slice(c.command.lastIndexOf(" ") + 1)], { cwd: ws, encoding: "utf8" });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+test("a name given to the file while it is read is never read through: what was read goes nowhere", runs, () => {
+  withWorkspace((ws) => {
+    write(ws, ".claude/settings.json", "{}\n");
+    linkSync(join(ws, ".claude", "settings.json"), join(ws, "notes.json"));
+    const judged = { alsoNamed: [".claude/settings.json"] };
+    const changed = { code: 1, out: "", err: "the names of notes.json changed while it was read: read it again\n" };
+    assert.deepEqual(callWhileReading(ws, { file_path: "notes.json" }, judged, 'os.link("notes.json", "id_rsa")'), {
+      ...changed,
+      err: "the hard links of notes.json changed while it was read: read it again\n",
+    });
+    rmSync(join(ws, "id_rsa"));
+    assert.deepEqual(
+      callWhileReading(ws, { file_path: "notes.json" }, judged, 'os.link("notes.json", "id_rsa"); os.unlink(".claude/settings.json")'),
+      changed,
+      "a name swapped for another keeps the count, and is caught all the same",
+    );
+    rmSync(join(ws, "id_rsa"));
+    write(ws, "plain.json", "{}\n");
+    assert.deepEqual(callWhileReading(ws, { file_path: "plain.json" }, {}, 'os.link("plain.json", "id_rsa")'), {
+      code: 1,
+      out: "",
+      err: "plain.json was given another hard link while it was read: read it again\n",
+    });
+    assert.deepEqual(callWhileReading(ws, { file_path: "notes.json" }, {}, "pass"), { code: 0, out: "     1\t{}\n", err: "" }, "notes.json has one name again");
+  });
+});
+
+test("a hard-linked file with a name outside the workspace, or whose names cannot all be found, is never read", runs, () => {
+  withWorkspace((ws, root) => {
+    write(ws, "plain.json", "{}\n");
+    linkSync(join(ws, "plain.json"), join(root, "outside.json"));
+    const outside = "plain.json has 2 hard links, and only 1 of them are in the workspace: the file tools read a file with another name only when every name is in the workspace\n";
+    assert.deepEqual(call(ws, "read", { file_path: "plain.json" }), { code: 1, out: "", err: outside });
+    assert.equal(call(ws, "read", { file_path: "plain.json" }, {}, { alsoNamed: ["x.json"] }).err, outside, "whatever the gateway says was judged");
+    assert.match(
+      call(ws, "read", { file_path: join(root, "outside.json") }).err,
+      /outside\.json has 2 hard links: the path judged is one name of a file that has others, so the file tools read a file outside the workspace with one link only/,
+    );
+    const skipped = "No matches.\n[skipped 1 file with another hard link: read it by name]\n";
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}", path: join(root, "outside.json") }).out, skipped, "grep named the file outside");
+    mkdirSync(join(root, "elsewhere"));
+    renameSync(join(root, "outside.json"), join(root, "elsewhere", "outside.json"));
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}", path: join(root, "elsewhere") }).out, skipped, "grep searched a folder outside");
+    renameSync(join(root, "elsewhere", "outside.json"), join(root, "outside.json"));
+
+    rmSync(join(root, "outside.json"));
+    linkSync(join(ws, "plain.json"), join(ws, "copy.json"));
+    mkdirSync(join(ws, "locked"));
+    chmodSync(join(ws, "locked"), 0);
+    try {
+      if (process.getuid?.() !== 0) {
+        assert.equal(
+          call(ws, "read", { file_path: "plain.json" }).err,
+          "plain.json has 2 hard links, and the workspace could not be looked through for them all (an entry in it could not be read): the file tools read a file with another name only when every name is found in the workspace\n",
+        );
+      }
+    } finally {
+      chmodSync(join(ws, "locked"), 0o755);
+    }
+    assert.equal(call(ws, "read", { file_path: "plain.json" }).code, NAMED_EXIT);
+  });
+});
+
+test("a read again with the file's other names: each is judged as a read of its own, and the ledger names them", () => {
+  const c = compiled("read", { file_path: "notes.json" });
+  assert.deepEqual(c.also, []);
+  const again = compileFileCall("read", { file_path: "notes.json", also_named: ["planted"] }, { alsoNamed: [".claude/settings.json", "b c.json"] });
+  assert.equal(again.ok, true, again.text);
+  assert.deepEqual(payloadOf(again.command), { op: "read", args: { file_path: "notes.json", also_named: [".claude/settings.json", "b c.json"] } });
+  assert.deepEqual(payloadOf(compiled("read", { file_path: "notes.json", also_named: ["planted"] }).command).args, { file_path: "notes.json" }, "a caller cannot pass names");
+  assert.deepEqual(again.admission, { tool: "Read", input: { file_path: "notes.json" }, command: "cat -- 'notes.json'" });
+  assert.deepEqual(again.also, [
+    { tool: "Read", input: { file_path: ".claude/settings.json" }, command: "cat -- '.claude/settings.json'", argvRedacted: ["read", ".claude/settings.json"] },
+    { tool: "Read", input: { file_path: "b c.json" }, command: "cat -- 'b c.json'", argvRedacted: ["read", "b c.json"] },
+  ]);
+  assert.equal(again.shell, "cat -- 'notes.json' '.claude/settings.json' 'b c.json'", "an approver sees every name");
+  assert.deepEqual(again.argvRedacted, ["read", "notes.json", "also_named=.claude/settings.json", "also_named=b c.json"]);
+
+  for (const bad of [[], ["/etc/passwd"], ["../x"], ["a/../b"], ["./a"], ["a\nb"], [""], [3], Array.from({ length: NAMES_MAX }, (_, i) => `n${i}`)]) {
+    assert.equal(compileFileCall("read", { file_path: "a" }, { alsoNamed: bad }).ok, false, JSON.stringify(bad));
+  }
+  assert.equal(compileFileCall("write", { file_path: "a", content: "x" }, { alsoNamed: ["b"] }).ok, false);
+  for (const out of [null, { ran: false }, { ran: true, result: { code: 1, stdout: '{"also_named": ["a"]}' } }, { ran: true, result: { code: NAMED_EXIT, stdout: "not json" } }]) {
+    assert.equal(alsoNamed(out), null, JSON.stringify(out));
+  }
 });
 
 test("a path outside the workspace that leads back into it is refused: a link elsewhere, or /proc/self/cwd", runs, () => {

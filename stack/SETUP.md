@@ -25,7 +25,7 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 ## 0. Prerequisites (fresh Halo node)
 
 `../install.sh` installs everything the gateway needs: Node 22 via nvm,
-Claude Code 2.1.121, Go, Rust, AXIS, the npm deps, the semantic router,
+Claude Code 2.1.317, Go, Rust, AXIS, the npm deps, the semantic router,
 DefenseClaw, the microVM artifacts and the device sampler user service (`--core` skips the last four; `--help` lists the options). The box needs the
 system packages and Lemonade listed in the [README](../README.md#install).
 The `sqlite3` command-line tool is optional, only to hand-query the audit DB
@@ -245,7 +245,7 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
-  [--mcp-servers <servers.json>] \
+  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.amd.com'] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -374,15 +374,17 @@ from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
 axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
 ```
 
-Without `--harness-argv` the installer writes a default: that claude, prompted
-to list its tools, which answers and exits, and with it the launch record
-(`GAS_HARNESS_LAUNCH`) that `axis.session_start` carries. Give `--harness-argv`
-for the harness the developer needs; the installer does not know what that
-launch opens, so it writes no record. A re-run keeps an argv you gave, and
-writes the default again in place of one it wrote. `--env GAS_HARNESS_TOOLS`
-changes the default's tools; the installer refuses `planning` without
-`--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the gateway serves the
-permission tool that launch asks only with planning on.
+Without `--harness-argv` the installer writes a default: that claude's own
+interface, on a terminal the desk user attaches to with `gas claude` (below),
+and with it the launch record (`GAS_HARNESS_LAUNCH`) that `axis.session_start`
+carries. Every harness but a `-p` run starts on a terminal: the installer writes
+`HARNESS_TTY=1` and `GAS_UNGOVERNED_TOOLS=refuse` with it. Give
+`--harness-argv` for the harness the developer needs; the installer does not
+know what that launch opens, so it writes no record. A re-run keeps an argv you
+gave, and writes the default again in place of one it wrote.
+`--env GAS_HARNESS_TOOLS` changes the default's tools; the installer refuses
+`planning` without `--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the
+gateway serves the permission tool that launch asks only with planning on.
 
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves
@@ -394,7 +396,7 @@ into `/opt/gas` and gives the helper the tree as its read-only harness drive.
 tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`.
 Whatever `--profile`, the installer asks the
 gateway's own start-up check about the harness settings first, and `--env`
-cannot set `HARNESS_IN_VM`, `HARNESS_ARGV` or the channel's settings.
+cannot set `HARNESS_IN_VM`, `HARNESS_ARGV`, `HARNESS_TTY` or the channel's settings.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
@@ -429,6 +431,80 @@ session that uses it:
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
 `gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
 from the kernel, as the session door does.
+
+**A desk user's own MCP servers.** The desk user adds an HTTPS server of
+their own at the session door, without root and without restarting the
+gateway, which would end the session (`gateway/desk_mcp.js`):
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.amd.com/mcp --header Authorization
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs list
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs remove --name docs
+```
+
+The gateway offers it on its tool list as `<name>__<tool>`; a harness that
+already took its tool list takes it again on its next start. It is not a
+catalog row: the catalog labels a turn's envelope and whether the turn is
+held, and a desk server grants no envelope.
+
+- **Who and what.** Only the uid that started the session, never root or
+  another account. HTTPS only, and not this machine: every address the name
+  resolves to is checked when it is added and again on every connection,
+  which goes to the address checked. Loopback, link-local, unspecified,
+  multicast and reserved addresses, IPv4 inside IPv6, and this host's own
+  interface addresses are refused. A private address (10/8, 172.16/12,
+  192.168/16, 100.64/10, fc00::/7) only for an origin on the allowlist. At
+  most 16 servers per desk user, names unique against theirs and the
+  operator's; a change is a remove and an add.
+- **Untrusted.** It cannot be marked trusted, take a person's sign-in, or be
+  a command: containing a command needs an account and a policy, which root
+  writes, so a command stays an operator install. Its results are outside
+  content, so they taint the session, and a tainted session's call to it is
+  refused. After an approver clears the taint, calls to an admitted desk
+  server go out again, as they do to an operator server that is not trusted.
+  A call's arguments are screened for data that must not leave, and a match
+  is refused with nothing sent; the call is not held for an approver.
+- **Headers.** `--header` names a header; `gas_mcp.mjs` asks for its value
+  without echo and gives it to the credential proxy on its sign-in socket,
+  never on a command line. The proxy keeps it under the uid the kernel named,
+  and gives the gateway the value for one request at a time, only for that
+  URL, and only while the broker says the session's root lease is live and
+  that uid's. The gateway's list holds names, URLs and header names, and
+  DefenseClaw reads header names only. Values need `--desk-secrets on` at
+  install; without it a desk server takes no header.
+- **Before the session starts**, an added server is saved and connected when
+  the session starts, its tools screened as an operator server's are.
+- **Mid-session**, an add is allowed only while all of these hold, checked
+  when it is asked and again just before its tools are offered:
+  - the session was never tainted: "ever tainted in this session", a
+    cleared taint included;
+  - no network egress has occurred in this session: no lease it bound
+    named egress;
+  - the operator's allowlist, `GAS_DESK_MCP_ORIGINS` in `gateway.env`
+    (`--env`), is set and the origin is on it;
+  - DefenseClaw answered for the entry (name, host, header names) and for
+    each tool's name, description and schema, and found nothing. No answer,
+    a fail-open "unavailable", or no DefenseClaw at all refuses it.
+
+  So an agent cannot chain an untrusted server's content into admitting
+  another server: reading from one taints the session, and a tainted session
+  admits none. The rule is the same in both profiles; a dev gateway without
+  DefenseClaw or an allowlist takes desk servers for the next start only.
+- **The allowlist.** Entries are `host`, `host:port` or `*.domain[:port]`,
+  separated by commas or spaces. The scheme is always https and the port 443
+  unless named. `*.amd.com` matches one or more labels under `amd.com` on
+  label boundaries, not `amd.com` itself, so `evil.amd.com.evil.org` does
+  not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
+  are compared lowercased, as punycode, without a trailing dot, and an IP
+  address only when listed exactly.
+- **What DefenseClaw certifies.** At the add: the entry and the tool
+  definitions. At each call: the arguments, against the data rules; the
+  result is screened as outside content before the model reads it. It does
+  not certify that the server is honest, or what it does with what it is
+  sent.
+- **The ledger.** Every add, remove and refusal is an `axis.desk_mcp` row:
+  the uid, the session, the server, origin, header names, the entry's digest,
+  the decision and the reason (TELEMETRY_CONTRACT §3.9.0).
 
 **An outside fetch server, trusted per site.** `trusted` is one flag per
 server, and a tainted session may call only trusted servers. A contained
@@ -476,6 +552,21 @@ user asks for it at the session door, `/run/gas-session/door.sock` (group
 join it):
 
 ```bash
+gas claude
+```
+
+`gas claude` starts the session, or gets it again, and puts this terminal on
+Claude Code in the session microVM, through the door: the broker checks the
+attach against the work's lease and records it. Ctrl-] detaches and Claude
+Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
+German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
+never reaches Claude Code. `gas status` shows the services and
+the session, and an approver decides held turns with `gas approve`. The
+installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
+(`platforms/halo/gas.sh`), unless another `gas` is there. Without the
+terminal, the door alone starts the session:
+
+```bash
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
 ```
 
@@ -491,12 +582,15 @@ it.
 Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
-(`unbound`) and the session runs nothing. Start new work from the door, or
-resume one of the roots it named:
+(`unbound`) and the session runs nothing. `gas work` lists it, the last
+active first, with when each piece started, was last active and expires
+(`gas status` and a start beside it show the five last active). Start new work from the door, or resume
+one of the roots it named:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
+gas work
+gas claude --new-work
+gas claude --resume <root>
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
@@ -540,7 +634,9 @@ beside its target and renamed over it, so open editors and file watchers keep
 working. A file you changed since the last pull is never overwritten or
 deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
-(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+(`kept yours`), and with `start --interactive` so does the bottom row of
+Claude Code's screen, once per file, beside the turn's hold as the door keeps
+it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
@@ -552,6 +648,10 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
+`gas claude` says so, and by whom for a stop. That gateway takes no other
+work: restart it (`sudo systemctl restart gas-gateway`) for a new session.
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

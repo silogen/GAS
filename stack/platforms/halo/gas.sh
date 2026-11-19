@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# gas: the installed services' commands for the people at the desk, as
+# platforms/windows/gas.cmd is on Windows. install_service_accounts.sh puts it
+# in /opt/gas/bin and links /usr/local/bin/gas to it.
+#
+#   gas claude [--new-work | --resume LEASE]   start your session at the door, or get it
+#                                               again, and put this terminal on Claude Code
+#                                               in the session microVM
+#   gas status                                  the services, your session as the door shows it,
+#                                               and your work you can resume
+#   gas work                                    your work you can resume, the last active first:
+#                                               gas claude --resume takes one of these
+#   gas approve [list | approve ID | deny ID | stop SESSION]
+#                                               decide held turns and commands (gas-approvers)
+#
+# Ctrl-] detaches from Claude Code, which goes on; gas claude attaches again.
+# Where ] needs AltGr (Nordic and German layouts), GAS_DETACH_KEY=ctrl-x, say,
+# names another key.
+# The door reads who you are from the kernel: the session is your account's,
+# and only you can attach to it.
+set -euo pipefail
+
+OPT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+NODE="$OPT/bin/node"
+STACK="$OPT/stack"
+DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
+die(){ echo "[gas] $*" >&2; exit 2; }
+
+usage(){
+  echo "usage: gas claude [--new-work | --resume LEASE] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
+  exit 2
+}
+
+in_group(){ id -nG | tr ' ' '\n' | grep -qx "$1"; }
+
+# The services install_service_accounts.sh made here, each with its state.
+units(){
+  local u
+  for u in gas-broker gas-sandbox gas-policy gas-cred gas-gateway gas-approver; do
+    [ -f "/etc/systemd/system/$u.service" ] || continue
+    printf '  %-13s %s\n' "$u" "$(systemctl is-active "$u.service" 2>/dev/null || true)"
+  done
+}
+
+door_ready(){
+  if [ ! -x "$NODE" ] || [ ! -d "$STACK" ]; then
+    die "no GAS in $OPT: install it with install_service_accounts.sh"
+  fi
+  if ! in_group gas-session; then
+    if getent group gas-session | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
+      die "$(id -un) joined gas-session at the install: log in again, then run this"
+    fi
+    die "$(id -un) is not the desk user (group gas-session): the session door is the desk user's"
+  fi
+  [ -S "$DOOR" ] || die "no session door at $DOOR: gas-gateway is $(systemctl is-active gas-gateway.service 2>/dev/null || echo "not installed") (journalctl -u gas-gateway)"
+}
+
+cmd="${1:-}"
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  claude)
+    # Nothing, --new-work, or --resume LEASE: anything else is refused, not passed on.
+    case "${1-}" in
+      --new-work) [ $# -eq 1 ] || die "gas claude: --new-work takes nothing after it ($2)" ;;
+      --resume)
+        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --resume needs a LEASE"; fi
+        [ $# -eq 2 ] || die "gas claude: --resume takes one LEASE ($3 is extra)"
+        ;;
+      --*) die "gas claude: unknown option $1 (--new-work, or --resume LEASE)" ;;
+      *) [ $# -eq 0 ] || die "gas claude: $1 is not an option (--new-work, or --resume LEASE)" ;;
+    esac
+    if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
+    door_ready
+    exec "$NODE" "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
+    ;;
+  status)
+    [ $# -eq 0 ] || usage
+    echo "services:"
+    units
+    if in_group gas-session && [ -S "$DOOR" ]; then
+      echo "session:"
+      "$NODE" "$STACK/scripts/session_door.mjs" show --door "$DOOR" || true
+      echo "work:"
+      "$NODE" "$STACK/scripts/session_door.mjs" work --top 5 --door "$DOOR" 2>&1 | sed 's/^/  /' || true
+    fi
+    ;;
+  work)
+    [ $# -eq 0 ] || usage
+    door_ready
+    exec "$NODE" "$STACK/scripts/session_door.mjs" work --door "$DOOR"
+    ;;
+  approve)
+    APPROVER_ADMIN_SOCKET="${APPROVER_ADMIN_SOCKET:-/run/gas-approver/admin.sock}"
+    [ -S "$APPROVER_ADMIN_SOCKET" ] || die "no approver at $APPROVER_ADMIN_SOCKET: the install has no --approver"
+    in_group gas-approvers || die "$(id -un) is not an approver (group gas-approvers; log in again after the install adds you)"
+    export APPROVER_ADMIN_SOCKET
+    exec "$NODE" "$STACK/approver/gas-approve.mjs" "${@:-list}"
+    ;;
+  *) usage ;;
+esac

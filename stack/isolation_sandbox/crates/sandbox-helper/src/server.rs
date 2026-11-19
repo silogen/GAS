@@ -256,6 +256,9 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
         ControlOperation::List => Ok(ControlResult::Listed {
             handles: helper.list(caller).await,
         }),
+        ControlOperation::Describe => Ok(ControlResult::Described {
+            helper: helper.describe(),
+        }),
         // It keeps its connection, so `handle_connection` serves it.
         ControlOperation::AttachTerminal { .. } => Err(HelperError::InvalidRequest(
             "attach_terminal needs its own connection to the control socket".into(),

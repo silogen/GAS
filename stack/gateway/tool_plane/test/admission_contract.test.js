@@ -17,6 +17,7 @@ import {
 } from "../../../shared/admission/contract.js";
 import { agreement, loadFixtures } from "../../../shared/admission/fixtures.js";
 import { buildPolicyAdmission } from "../disposition.js";
+import { strictest } from "../admission.js";
 
 const verdict = (decision, extra = {}) => ({
   decision,
@@ -25,6 +26,17 @@ const verdict = (decision, extra = {}) => ({
   policyDigest: "sha256:abc",
   engine: { name: "t", version: "1", mode: "enforce", severity: "HIGH", ruleIds: ["R1"], latencyMs: 0.25 },
   ...extra,
+});
+
+test("strictest: of a call's verdicts (a read and its file's other names), a refusal decides, then one that could not judge, then a hold", () => {
+  const admit = verdict("admit");
+  const hold = verdict("require_approval");
+  const refuse = verdict("refuse");
+  const silent = unreachableVerdict({ name: "t", mode: "enforce", reason: "down" });
+  assert.equal(strictest([admit, verdict("admit")]), admit);
+  assert.equal(strictest([admit, hold]), hold);
+  assert.equal(strictest([admit, hold, silent]), silent, "a name nobody judged fails the call closed");
+  assert.equal(strictest([silent, hold, refuse]), refuse);
 });
 
 test("validateVerdict accepts a well-formed verdict and names every problem otherwise", () => {

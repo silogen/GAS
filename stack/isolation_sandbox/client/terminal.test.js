@@ -15,12 +15,18 @@ import {
   FrameReader,
   MAX_FRAME,
   ModeTracker,
+  NoticeBoard,
   attachTerminal,
+  detachKey,
   encodeFrame,
   keyFrames,
+  noticeLine,
+  plainText,
+  refusedNotice,
   resizeFrame,
   terminalSize,
   titleSequences,
+  userInput,
 } from "./terminal.js";
 
 const report = { bytes_out: 9, bytes_in: 3, dropped: { osc: 1 } };
@@ -164,6 +170,148 @@ test("the window title names GAS while attached, and the old one comes back on l
   // A sandbox id from the helper never brings a sequence of its own.
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
+  assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
+  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07", "no second push on the title stack");
+  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-] detaches)\x07");
+  // What the gateway words never ends the title early or starts a sequence of its own.
+  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-] detaches)\x07");
+  assert.equal(title.note("x".repeat(500)).length, title.note("x".repeat(120)).length, "a title note is cut");
+});
+
+test("a notice from the client's caller is one row, with no control character", () => {
+  assert.equal(noticeLine("[session-door]", "kept yours: src/main.c (changed_in_checkout)", 200), "[session-door] kept yours: src/main.c (changed_in_checkout)");
+  assert.equal(noticeLine("[session-door]", "a\r\nb\x1b[2Jc\x9b", 200), "[session-door] a b [2Jc");
+  const cut = noticeLine("[session-door]", "y".repeat(200), 40);
+  assert.equal(cut.length, 39);
+  assert.match(cut, /…$/);
+  assert.equal(plainText(null), "");
+});
+
+/** A NoticeBoard on a clock the test moves: `screen` is what was drawn and taken off, in order. */
+function noticeBoard(opts = {}) {
+  let now = 0;
+  let timers = [];
+  let seq = 0;
+  const screen = [];
+  const board = new NoticeBoard({
+    show: (line) => screen.push(line()),
+    hide: () => screen.push("-"),
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const t = { fn, at: now + ms, id: (seq += 1) };
+      timers.push(t);
+      return t;
+    },
+    clearTimer: (t) => {
+      timers = timers.filter((x) => x !== t);
+    },
+    quietMs: 300,
+    waitMs: 10_000,
+    holdMs: 2_000,
+    ...opts,
+  });
+  const advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const due = timers.filter((t) => t.at <= until).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!due) break;
+      timers = timers.filter((t) => t !== due);
+      now = due.at;
+      due.fn();
+    }
+    now = until;
+  };
+  return { board, screen, advance };
+}
+
+test("notices close together wait in turn: none takes the place of another", () => {
+  const { board, screen, advance } = noticeBoard();
+  board.raise(() => "held: the turn waits for an approver");
+  advance(100);
+  board.raise(() => "approved: the turn goes on");
+  advance(300);
+  assert.deepEqual(screen, ["held: the turn waits for an approver"], "the first is drawn once the screen is still");
+  advance(1_700);
+  assert.deepEqual(screen, ["held: the turn waits for an approver"], "and stays its time on the screen");
+  advance(300 + 300);
+  assert.deepEqual(screen, ["held: the turn waits for an approver", "-", "approved: the turn goes on"], "then the second takes its turn");
+  assert.equal(board.busy, true);
+
+  const keyed = noticeBoard();
+  keyed.board.raise(() => "a");
+  keyed.advance(300);
+  keyed.board.raise(() => "b");
+  keyed.board.key();
+  keyed.advance(300);
+  assert.deepEqual(keyed.screen, ["a", "b"], "a key after the first is drawn moves on to the next");
+  keyed.board.key();
+  assert.equal(keyed.board.busy, false);
+
+  const busy = noticeBoard();
+  busy.board.raise(() => "a");
+  busy.board.still();
+  busy.advance(200);
+  busy.board.raise(() => "b");
+  busy.board.still();
+  busy.advance(200);
+  assert.deepEqual(busy.screen, [], "nothing is drawn while the harness writes");
+  busy.advance(100);
+  assert.deepEqual(busy.screen, ["a"]);
+
+  const many = noticeBoard({ max: 2 });
+  for (const n of ["1", "2", "3", "4"]) many.board.raise(() => n);
+  many.advance(60_000);
+  assert.deepEqual(many.screen.filter((s) => s !== "-"), ["1", "3", "4"], "past the cap the oldest waiting is dropped");
+});
+
+test("the refused notice names the client it came through and fits on one row", () => {
+  assert.equal(
+    refusedNotice("[session-door]", 200),
+    "[session-door] refused a process start: in the session VM a ! command, a hook or the status line does not run",
+  );
+  assert.match(refusedNotice("[gas-terminal]", 200), /^\[gas-terminal\] refused a process start: /);
+  const cut = refusedNotice("[session-door]", 60);
+  assert.equal(cut.length, 59, "one column short of the row, so the terminal never wraps it");
+  assert.match(cut, /^\[session-door\] refused a process start: .*…$/);
+  assert.equal(refusedNotice("[session-door]", 1), "…");
+});
+
+test("the developer's input is anything the terminal sends but its own focus reports", () => {
+  for (const focus of ["\x1b[I", "\x1b[O", "\x1b[O\x1b[I"]) assert.equal(userInput(Buffer.from(focus)), false, JSON.stringify(focus));
+  const input = {
+    keys: ["!", "\r", "\x1b", "\x1b[A", "\x03"],
+    paste: ["\x1b[200~!id\r\x1b[201~", "echo pasted\r"],
+    mouse: ["\x1b[<0;10;5M", "\x1b[M #!"],
+    "focus, then a key": ["\x1b[Ia"],
+  };
+  for (const [kind, all] of Object.entries(input)) {
+    for (const bytes of all) assert.equal(userInput(Buffer.from(bytes)), true, `${kind}: ${JSON.stringify(bytes)}`);
+  }
+  assert.equal(userInput(Buffer.alloc(0)), false);
+});
+
+test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
+  assert.deepEqual(detachKey(undefined), { byte: 0x1d, name: "Ctrl-]" });
+  assert.deepEqual(detachKey(" "), { byte: 0x1d, name: "Ctrl-]" });
+  assert.deepEqual(detachKey("ctrl-x"), { byte: 0x18, name: "Ctrl-X" });
+  assert.deepEqual(detachKey("Ctrl-G"), { byte: 0x07, name: "Ctrl-G" });
+  assert.deepEqual(detachKey("ctrl-\\"), { byte: 0x1c, name: "Ctrl-\\" });
+  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-@" });
+  for (const [spec, why] of [
+    ["ctrl-[", /give ctrl- and a letter/],
+    ["ctrl-i", /Tab/],
+    ["ctrl-j", /Enter/],
+    ["ctrl-m", /Enter/],
+    ["ctrl-c", /interrupt/],
+    ["x", /give ctrl-/],
+    ["ctrl-xy", /give ctrl-/],
+    ["alt-x", /give ctrl-/],
+  ]) {
+    const k = detachKey(spec);
+    assert.equal(k.byte, undefined, spec);
+    assert.match(k.error, why, spec);
+    assert.match(k.error, /^GAS_DETACH_KEY=/, spec);
+  }
 });
 
 test("the modes output leaves changed are undone on leaving, even when a sequence is cut", () => {

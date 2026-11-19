@@ -12,7 +12,12 @@
 //           A tool either flags is not offered. A tool whose definition
 //           changes after it was offered is withdrawn (an MCP rug-pull), and
 //           tools a server adds later are not offered until the gateway
-//           restarts.
+//           restarts. A desk user's own https server is the exception: add()
+//           connects it on the running gateway (gateway/desk_mcp.js), and the
+//           next tool list offers it. A mid-session add is strict: a tool
+//           the rules gave no answer for is not offered, and the add's gate
+//           is asked again before any is. A command stays on the
+//           operator's list.
 //   call    a tainted session may not call a server that is not listed as
 //           trusted: what it read may be steering it, and a query is a way
 //           out that no content check can vet for the user's code or names.
@@ -72,6 +77,7 @@ import { containmentFields, readServerList, stdioContainment, stdioEntryOf } fro
 import { SERVER_NAME_RE as NAME_RE, personAuthOf } from "../shared/person_auth.js";
 import { byDeadline } from "../shared/router_checks.js";
 import { LauncherTransport } from "./outside_launcher.js";
+import { DeskSecretRefused, deskFetch, pinnedFetch } from "./desk_mcp.js";
 
 const OFFERED_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -246,6 +252,9 @@ const REFUSALS = {
  *   personToken asks the credential proxy for one request's token of the
  *   session's user; signinCommand is what that person runs to sign in.
  *   granted says whether the session's current authority covers the tool.
+ *   A desk server (gateway/desk_mcp.js) connects with deskTransport(s), a
+ *   fetch that checks every address it connects to, and deskHeaders asks the
+ *   credential proxy for its header values, one request at a time.
  */
 export function createOutsideMcp({
   servers,
@@ -261,6 +270,8 @@ export function createOutsideMcp({
   platform = process.platform,
   personToken = null,
   signinCommand = (server) => `node scripts/gas_signin.mjs ${server}`,
+  deskTransport = (s) => pinnedFetch({ allowPrivate: s.allowPrivate === true }),
+  deskHeaders = null,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
   const clients = new Map();
@@ -269,6 +280,30 @@ export function createOutsideMcp({
   const personServers = servers.filter((s) => s.auth === "person");
   const signin = new Set(); // person servers whose user has not signed in
   let personStarted = false;
+  // Desk servers (gateway/desk_mcp.js): queued until start(), then connected
+  // with the operator's. After start(), add() connects that one server.
+  const deskServers = [];
+  const launched = new Set();
+  let startGate = null;
+
+  function liveNames(server) {
+    return [...tools.entries()].filter(([, e]) => e.server === server && !e.withdrawn).map(([offered]) => offered);
+  }
+
+  function namedError(code, message, status) {
+    const err = new Error(message);
+    err.code = code;
+    err.status = status;
+    return err;
+  }
+
+  async function launch(s, opts = {}) {
+    if (launched.has(s.name)) return { offered: liveNames(s.name), error: null };
+    launched.add(s.name);
+    const out = await start1(s, null, opts);
+    if (out?.refused && out.refused !== "removed") launched.delete(s.name);
+    return out;
+  }
 
   /** How `s` runs here: remote (HTTP), launcher (contained), none (contain: false) or refused. */
   function containmentOf(s) {
@@ -280,9 +315,14 @@ export function createOutsideMcp({
     const client = new Client({ name: "gas-gateway", version: "0.1.0" });
     let transport;
     if (how.mode === "remote") {
+      const fetchFor = s.desk
+        ? deskFetch(s, deskHeaders, guardedFetch({ fetchImpl: deskTransport(s) }))
+        : s.auth === "person"
+          ? personFetch(s, personToken)
+          : guardedFetch();
       transport = new StreamableHTTPClientTransport(new URL(s.url), {
         ...(s.headers ? { requestInit: { headers: s.headers } } : {}),
-        fetch: s.auth === "person" ? personFetch(s, personToken) : guardedFetch(),
+        fetch: fetchFor,
       });
     } else if (how.mode === "launcher") {
       transport = new LauncherTransport({
@@ -339,7 +379,10 @@ export function createOutsideMcp({
     }
   }
 
-  async function admit(s, t, person = null) {
+  // `strict` (a mid-session desk add): no answer from the rules, a fail-open
+  // "unavailable", or no consult at all refuses the tool. The tool is not
+  // offered yet: start1 offers what was admitted, once its gate holds.
+  async function admit(s, t, person = null, { strict = false } = {}) {
     const offered = `${s.name}__${t.name}`;
     if (!OFFERED_RE.test(offered)) return { tool: t.name, offered: null, reason: "name" };
     const digest = definitionDigest(t);
@@ -347,11 +390,12 @@ export function createOutsideMcp({
     const rules = await rulesVerdict(text, contentConsult);
     if (WITHHOLD_CLASSES.has(rules?.class)) return { tool: t.name, offered: null, digest, reason: "rules", rule_ids: rules.rule_ids };
     if (rules?.class === "unreachable") return { tool: t.name, offered: null, digest, reason: "rules_unreachable" };
+    if (strict && (!rules || rules.class === "unavailable")) return { tool: t.name, offered: null, digest, reason: "rules_no_answer" };
     if (routerChecks) {
       const v = await byDeadline((signal) => routerChecks.security(text, { signal }), checkDeadlineMs);
       if (v.reachable && v.flagged) return { tool: t.name, offered: null, digest, reason: "classifier_flag" };
     }
-    tools.set(offered, {
+    const entry = {
       server: s.name,
       name: t.name,
       description: t.description ?? "",
@@ -360,8 +404,8 @@ export function createOutsideMcp({
       trusted: s.trusted,
       withdrawn: null,
       ...(person ? { person } : {}),
-    });
-    return { tool: t.name, offered, digest };
+    };
+    return { tool: t.name, offered, digest, entry };
   }
 
   // What a person server's rows say about whose token it is.
@@ -387,22 +431,34 @@ export function createOutsideMcp({
     }
   }
 
-  /** `person` ({ uid }) is the session's user, for a person server. */
-  async function start1(s, person = null) {
+  /** `person` ({ uid }) is the session's user, for a person server. `strict`
+   *  and `gate` are a mid-session desk add's (gateway/desk_mcp.js): the gate
+   *  is asked again once the tools are screened, before any is offered, and a
+   *  reason from it refuses the server: { refused }. `live` is false once a
+   *  remove() took the server back while it was connecting: nothing of it is
+   *  kept, { refused: "removed" }. */
+  async function start1(s, person = null, { strict = false, gate = null, live = null } = {}) {
     const how = containmentOf(s);
     const who = personFields(person);
     if (how.mode === "refused") {
       const containment = { mode: "refused", problems: how.problems };
       emit("tools", { server: s.name, trusted: s.trusted, offered: [], refused: [], containment, error: `not contained: ${how.problems.join("; ")}` });
       log(`outside MCP ${s.name}: not started, it cannot be contained here: ${how.problems.join("; ")} ("contain": false runs it beside the gateway, outside production)`);
-      return;
+      return { offered: [], error: `not contained: ${how.problems.join("; ")}` };
     }
     if (how.mode === "none") {
       const trust = s.trusted ? ", and it is trusted: it can read any site, and what it returns is taken as the user's side" : "";
       log(`outside MCP ${s.name}: not contained ("contain": false): it runs as this gateway's user, beside it${trust}`);
     }
+    const removed = () => typeof live === "function" && !live();
+    let client = null;
     try {
-      const client = await (connect ?? defaultConnect)(s, how);
+      client = await (connect ?? defaultConnect)(s, how);
+      if (removed()) {
+        await client.close?.().catch(() => {});
+        log(`outside MCP ${s.name}: removed while it was connecting; not offered`);
+        return { offered: [], refused: "removed" };
+      }
       clients.set(s.name, client);
       const containment = held.get(s.name) ?? (how.mode === "remote" ? { mode: "remote", origin: how.origin } : { mode: how.mode });
       const listed = (await client.listTools()).tools ?? [];
@@ -410,23 +466,41 @@ export function createOutsideMcp({
         relist(s, client).catch((e) => log(`outside MCP ${s.name}: relist: ${e.message || e}`)),
       );
       const results = [];
-      for (const t of listed) results.push(await admit(s, t, person));
-      const offered = results.filter((r) => r.offered);
+      for (const t of listed) results.push(await admit(s, t, person, { strict }));
+      const shut = removed() ? "removed" : typeof gate === "function" ? gate() : null;
+      if (shut) {
+        if (clients.get(s.name) === client) clients.delete(s.name);
+        await client.close?.().catch(() => {});
+        emit("tools", { server: s.name, trusted: s.trusted, ...who, desk: true, offered: [], refused: [], containment, error: `refused: ${shut}` });
+        log(`outside MCP ${s.name}: not offered, ${shut} while its tools were checked`);
+        return { offered: [], refused: shut };
+      }
+      for (const r of results) if (r.entry) tools.set(r.offered, r.entry);
+      const offered = results.filter((r) => r.offered).map(({ entry: _e, ...r }) => r);
       const refused = results.filter((r) => !r.offered);
-      emit("tools", { server: s.name, trusted: s.trusted, ...who, offered, refused, containment });
+      emit("tools", { server: s.name, trusted: s.trusted, ...who, ...(s.desk ? { desk: true } : {}), offered, refused, containment });
       const as = containment.mode === "launcher" ? ` as ${containment.account}, network ${containment.network}` : person ? ` as uid ${person.uid}` : "";
       log(`outside MCP ${s.name}${as}: offering ${offered.map((r) => r.offered).join(", ") || "nothing"}${refused.length ? `; refused ${refused.map((r) => `${r.tool} (${r.reason})`).join(", ")}` : ""}`);
+      return { offered: offered.map((r) => r.offered), refusedTools: refused.map((r) => ({ tool: r.tool, reason: r.reason })), error: null };
     } catch (e) {
       if (e instanceof PersonTokenRefused) {
         const required = e.reason === "signin_required";
         if (required) signin.add(s.name);
         emit("tools", { server: s.name, trusted: s.trusted, ...who, offered: [], refused: [], containment: { mode: how.mode, origin: how.origin }, ...(required ? { signin_required: true } : {}), error: e.reason });
         log(`outside MCP ${s.name}: not offered, ${required ? `uid ${person?.uid} has not signed in to it (${signinCommand(s.name)})` : `no token for uid ${person?.uid}: ${e.reason}`}`);
-        return;
+        return { offered: [], error: e.reason };
+      }
+      if (client && clients.get(s.name) === client) clients.delete(s.name);
+      const desk = s.desk ? { desk: true } : {};
+      if (e instanceof DeskSecretRefused) {
+        emit("tools", { server: s.name, trusted: s.trusted, ...desk, offered: [], refused: [], containment: { mode: how.mode, origin: how.origin }, error: e.reason });
+        log(`outside MCP ${s.name}: not offered, ${e.message}`);
+        return { offered: [], error: e.reason };
       }
       const containment = e?.refused ? { mode: "refused", problems: [`the launcher refused it: ${e.refused}`] } : { mode: how.mode };
-      emit("tools", { server: s.name, trusted: s.trusted, ...who, offered: [], refused: [], containment, error: String(e?.message || e) });
+      emit("tools", { server: s.name, trusted: s.trusted, ...who, ...desk, offered: [], refused: [], containment, error: String(e?.message || e) });
       log(`outside MCP ${s.name}: ${e?.message || e}`);
+      return { offered: [], error: String(e?.message || e) };
     }
   }
 
@@ -506,10 +580,56 @@ export function createOutsideMcp({
   }
 
   return {
-    /** Connects every server but the person servers, which wait for startPerson. */
+    /** Connects every server but the person servers, which wait for startPerson. Desk servers queued by add() connect here too. */
     start: () => {
+      if (startGate) return startGate;
       for (const s of personServers) log(`outside MCP ${s.name}: signs in per person; connects once the session's user is known`);
-      return Promise.all(servers.filter((s) => s.auth !== "person").map((s) => start1(s)));
+      const wave = [...servers.filter((s) => s.auth !== "person"), ...deskServers];
+      startGate = Promise.all(wave.map((s) => launch(s))).then(() => {});
+      return startGate;
+    },
+    /**
+     * A desk server (gateway/desk_mcp.js). Before start(), it waits with the
+     * others. Once start() has run, this server is connected now, and the next
+     * tool list offers it. The gateway is not restarted.
+     */
+    add: async (s, { strict = false, gate = null } = {}) => {
+      if (servers.some((x) => x.name === s.name)) throw namedError("operator_server", `${s.name} is an operator server`, 403);
+      if (deskServers.some((x) => x.name === s.name)) throw namedError("already_listed", `${s.name} is already listed`, 409);
+      deskServers.push(s);
+      if (!startGate) return { pending: true, offered: [] };
+      const result = await launch(s, { strict, gate, live: () => deskServers.includes(s) });
+      if (result?.refused) {
+        const at = deskServers.indexOf(s);
+        if (at >= 0) deskServers.splice(at, 1);
+        return { pending: false, offered: [], refused: result.refused };
+      }
+      return {
+        pending: false,
+        offered: result?.offered ?? [],
+        refusedTools: result?.refusedTools ?? [],
+        ...(result?.error ? { error: result.error } : {}),
+      };
+    },
+    /** The rules on a desk entry's text (gateway/desk_mcp.js deskEntryText): null without a consult. */
+    screen: (text) => rulesVerdict(text, contentConsult),
+    /** Drops a desk server and withdraws the tools it offered. An operator server is refused. An add still connecting keeps nothing. */
+    remove: async (name) => {
+      if (servers.some((s) => s.name === name)) throw namedError("operator_server", `${name} is an operator server`, 403);
+      const at = deskServers.findIndex((s) => s.name === name);
+      if (at >= 0) deskServers.splice(at, 1);
+      launched.delete(name);
+      const client = clients.get(name);
+      if (client) {
+        clients.delete(name);
+        await client.close?.().catch(() => {});
+      }
+      for (const [offered, entry] of tools) {
+        if (entry.server !== name || entry.withdrawn) continue;
+        entry.withdrawn = "removed";
+        emit("tools", { server: name, withdrawn: { tool: entry.name, offered, digest: entry.digest, now: null, why: "removed" } });
+        log(`outside MCP ${name}: ${entry.name} withdrawn (removed)`);
+      }
     },
     /** Connects the person servers as `uid`, the session's user the kernel named, once. Resolves { signin_required }. */
     startPerson: async ({ uid }) => {

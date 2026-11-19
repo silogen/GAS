@@ -8,7 +8,7 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
+# CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
 # HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS
 # and EXTRA_ENV, and its uid_of and gid_of.
 
@@ -40,12 +40,12 @@ broker_owned(){
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
 # --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV and its
 # launch record (GAS_HARNESS_LAUNCH) are read and where the helper finds the
-# gateway's channel.
+# gateway's channel; --harness-argv whether it runs on a terminal (HARNESS_TTY).
 # --authority-manifest and --authority-anchors choose what the catalog and
 # policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
@@ -73,13 +73,13 @@ harness_argv_refusal(){
 }
 
 # What a --harness vm install starts when neither --harness-argv nor the last
-# install names a harness: Claude Code from the harness drive with one prompt
-# and GAS's tool lists (scripts/tool_gating.env.sh, under the --env settings
-# that change them). The one place the default is chosen. gateway.env marks it,
-# so a re-run writes the default of then rather than keeping this one.
-DEFAULT_HARNESS_PROMPT="List the tools you have in this session, then stop."
+# install names a harness: Claude Code's own interface from the harness drive,
+# on a terminal the desk user attaches to (gas claude), with GAS's tool lists
+# (scripts/tool_gating.env.sh, under the --env settings that change them) in
+# its default permission mode. The one place the default is chosen. gateway.env
+# marks it, so a re-run writes the default of then rather than keeping this one.
 HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
-# Two lines: the default's argv, then the launch record axis_guest_claude_argv
+# Two lines: the default's argv, then the launch record axis_guest_claude_tty_argv
 # exports with it (GAS_HARNESS_LAUNCH, empty when the launch opens nothing),
 # which the gateway writes on axis.session_start. The installer's own
 # environment chooses neither: the tool lists and the system prompt follow the
@@ -103,7 +103,7 @@ default_harness(){ # STACK
     sq="'" esc='\u0027'
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
-      && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
+      && axis_guest_claude_tty_argv default >/dev/null \
       && launch="${GAS_HARNESS_LAUNCH:-}" \
       && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}"
   )
@@ -112,6 +112,15 @@ default_harness_argv(){ # STACK
   local out
   out="$(default_harness "$1")" || return 1
   printf '%s' "${out%%$'\n'*}"
+}
+
+# Whether the harness $1 (HARNESS_ARGV's JSON) runs on a terminal: every one
+# but a -p run, which the gateway refuses to start on one.
+harness_on_terminal(){
+  case "$1" in
+    *'"-p"'* | *'"--print"'*) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 # Sets HARNESS_ARGV, HARNESS_LAUNCH (its launch record, when known) and
@@ -249,6 +258,13 @@ gateway_env(){
           "" | *"'"* | *$'\n'* | *$'\r'*) ;;
           *) echo "GAS_HARNESS_LAUNCH='$HARNESS_LAUNCH'" ;;
         esac
+        # A person types to it, so a call to a tool the gateway did not offer
+        # stops the session's model calls; an --env line below cannot loosen
+        # that, as the gateway refuses to start it.
+        if harness_on_terminal "$HARNESS_ARGV"; then
+          echo "HARNESS_TTY=1"
+          echo "GAS_UNGOVERNED_TOOLS=refuse"
+        fi
       fi
       ;;
   esac
@@ -262,12 +278,13 @@ gateway_env(){
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
   [ -z "$servers" ] || echo "GAS_MCP_SERVERS=$servers"
-  # The git hop is the App's; the ticket socket also hands out people's tokens.
+  # The git hop is the App's; the ticket socket also hands out people's tokens
+  # and their desk servers' header values.
   [ "$CRED" = 0 ] || echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
-  if [ "$CRED" = 1 ] || [ "${PERSON:-0}" = 1 ]; then
+  if [ "$CRED" = 1 ] || [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
-  [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
+  if [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"; fi
   # Claude Code asks for claude-*, and Lemonade answers 404 for a model it does
   # not serve: the gateway sends its local calls as LOCAL_MODEL, in Lemonade's
   # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
@@ -285,9 +302,11 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
+    HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
+    gateway_env catalog token servers
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
 
@@ -329,8 +348,9 @@ lemonade_loaded_model(){
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):
-# the App's key and catalog with an App (CRED=1), and people's sign-in with a
-# person server in the list (PERSON=1).
+# the App's key and catalog with an App (CRED=1), people's sign-in with a
+# person server in the list (PERSON=1), and desk users' header values for their
+# own MCP servers with --desk-secrets on (DESK=1).
 cred_env(){
   echo "GAS_LAYOUT=system"
   echo "GATEWAY_UID=$(uid_of gas)"
@@ -342,8 +362,9 @@ cred_env(){
     echo "GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem"
     echo "CATALOG_PATH=$ETC/catalog.json"
   fi
-  if [ "${PERSON:-0}" = 1 ]; then
-    echo "GAS_MCP_SERVERS=$ETC/mcp-servers.json"
+  [ "${PERSON:-0}" = 0 ] || echo "GAS_MCP_SERVERS=$ETC/mcp-servers.json"
+  [ "${DESK:-0}" = 0 ] || echo "CREDENTIAL_DESK_SECRETS=on"
+  if [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then
     echo "CREDENTIAL_PERSON_STORE=/var/lib/gas-cred/person-tokens.json"
     echo "CREDENTIAL_SIGNIN_SOCK=/run/gas-cred/signin.sock"
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
