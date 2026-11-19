@@ -1005,10 +1005,11 @@ if [ "${vm_ready:-0}" = 1 ]; then
 EOF
   mkdir -p "$AXIS_STATE_ROOT"
   RUST_LOG=info "$VBIN/sandbox-helper" --config "$V/helper/helper.json" 2> "$D/vm-helper.log" </dev/null &
-  PIDS+=($!)
-  for _ in $(seq 1 100); do [ -S "$V/helper/helper.sock" ] && break; sleep 0.1; done
+  helper_pid=$!
+  PIDS+=("$helper_pid")
+  for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do [ -S "$V/helper/helper.sock" ] && break; kill -0 "$helper_pid" 2>/dev/null || break; sleep 0.1; done
   [ -S "$V/helper/helper.sock" ] && pass "vm: the sandbox helper is up ($("$CLAUDE_HARNESS_TREE/bin/claude" --version 2>/dev/null | head -1) as /harness)" \
-    || fail "vm: no helper socket ($D/vm-helper.log)"
+    || fail "vm: no helper socket within ${HELPER_WAIT_S:-120} s, HELPER_WAIT_S ($D/vm-helper.log)"
 
   VW="$D/vm-work"
   new_repo "$VW"
