@@ -59,11 +59,23 @@ opens its own socket. Stage 1 does not claim to stop that.
 - `CLAUDE_CONFIG_DIR` is a fresh directory (never `~/.claude`).
 - `--bare` (or the hook-safe equivalent) plus the allow/deny tool lists.
   The deny list names each tool and every legacy name Claude Code maps to
-  it, yet 2.1.121 runs four of those names past both lists: `KillShell`,
-  `AgentOutputTool` and `BashOutputTool` reach its own background tasks,
-  none of which exist with Bash and Agent closed, and `Brief` its words to
-  the user. The gateway's `GAS_UNGOVERNED_TOOLS=refuse` stops a session
-  that calls one.
+  it. Since 2.1.295 Claude Code holds a legacy name to both lists as it
+  holds the tool's own name; 2.1.121 ran `KillShell`, `AgentOutputTool`,
+  `BashOutputTool` and `Brief` past both. The gateway's
+  `GAS_UNGOVERNED_TOOLS=refuse` stops a session that calls a tool it was
+  not offered, by any name.
+- What every launch sets in Claude Code's environment, in `--settings` for
+  the harness in the session VM: `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`,
+  so a request is what LLM gateways take (under stream-json 2.1.317
+  otherwise asks for a thinking display the Azure-hosted frontier refuses),
+  and `ENABLE_TOOL_SEARCH=false`, so what the launch offers is listed up
+  front, not behind `ToolSearch`.
+- The model the launch names (`MODEL`, else `ANTHROPIC_MODEL`), which the
+  harness in the session VM is told with `--model` and the `ANTHROPIC_*`
+  model variables in `--settings`, as `claude_job.sh` tells it on the host.
+  Claude Code shapes a request for the model it is told, and the gateway
+  only renames it: 2.1.317 left on its default puts its reminders in a
+  `system` role the Azure-hosted Sonnet 4.6 refuses.
 - Interactive `claude` without this prep is out of product.
 
 Probe: `scripts/probe_launcher_settings.sh`.

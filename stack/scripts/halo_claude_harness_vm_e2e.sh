@@ -119,11 +119,13 @@ _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
 FRONTIER_HDR="${_hdr%%:*}"
 FRONTIER_KEY="${_hdr#*: }"
 FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}"
+# The model the gateway serves, which the guest is told too (axis_guest_claude_argv).
+export MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 # Classification off: with it on, chat classification owns admit and the
 # session admit that mints L102/L103 from AXIS_TASK never runs
 # (catalog_session.js sessionAdmitSkippedForClassify).
 FRONT_ENV=(LEMON_CLASSIFY=off LEMON_FORCE_FRONTIER=1
-  FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
+  FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="$MODEL"
   FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 MCP_TOKEN="tok-$(date +%s)-$$"

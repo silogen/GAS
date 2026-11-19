@@ -37,7 +37,8 @@ if [ -s "$NVM_DIR/nvm.sh" ]; then
   . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
   nvm use "$(. "$HALO_DIR/versions.env" && echo "$NODE_VERSION")" >/dev/null 2>&1 || true
 fi
-# Claude Code stays at CLAUDE_CODE_VERSION: newer builds break the mcp__axis__run gating.
+# Claude Code stays at CLAUDE_CODE_VERSION, the version GAS's launch is checked
+# against (scripts/tool_gating.env.sh, CLAUDE_KNOWN_GOOD).
 export DISABLE_AUTOUPDATER=1
 
 # Optional components, where install.sh puts them.

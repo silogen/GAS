@@ -125,7 +125,7 @@ test("the permission prompt: ExitPlanMode and AskUserQuestion go to a person, ev
   assert.equal(
     (await answerPermission({ tool_name: "ExitPlanMode", input: { allowedPrompts: asking.allowedPrompts } }, { submit, ask })).message,
     NO_PLAN,
-    "what Claude Code 2.1.121 sends: permissions asked for, no plan text",
+    "permissions asked for, no plan text",
   );
   for (const input of [{}, { plan: "  " }, { plan: 7 }, undefined]) {
     const before = seen.length;
@@ -142,6 +142,37 @@ test("the permission prompt: ExitPlanMode and AskUserQuestion go to a person, ev
     assert.equal(r.behavior, "deny", String(tool_name));
     assert.match(r.message, /GAS answers only ExitPlanMode and AskUserQuestion here/);
   }
+});
+
+test("the permission prompt: an ExitPlanMode with no plan text goes through only on a plan the turn has approved", async () => {
+  const submit = async () => assert.fail("a call with no plan submits nothing");
+  const ask = async () => assert.fail("nothing to ask");
+  assert.deepEqual(await answerPermission({ tool_name: "ExitPlanMode", input: {} }, { submit, ask, approved: () => false }), { behavior: "deny", message: NO_PLAN });
+  assert.deepEqual(await answerPermission({ tool_name: "ExitPlanMode", input: {} }, { submit, ask, approved: () => true }), { behavior: "allow", updatedInput: {} });
+  assert.deepEqual(
+    await answerPermission({ tool_name: "ExitPlanMode", input: { allowedPrompts: [{ tool: "Bash", prompt: "run anything" }] } }, { submit, ask, approved: () => true }),
+    { behavior: "allow", updatedInput: {} },
+    "what the call asks of the harness is not passed back",
+  );
+});
+
+test("Claude Code 2.1.317's ExitPlanMode, which carries no plan, ends plan mode once submit_plan's plan is approved for the turn, and on no other turn", async () => {
+  await withPlanning(
+    async ({ gw, approver, admin }) => {
+      const exit = () => gw.permissionPrompt({ tool_name: "ExitPlanMode", input: {} });
+      await gw.classifyRequest(newTurn(WRITE_TURN));
+      assert.deepEqual(await exit(), { behavior: "deny", message: NO_PLAN });
+      const submitted = gw.submitPlan({ plan: "1. Patch src/app.py\n2. Run the tests", needs: "ExecuteLocal" });
+      await waitFor(() => approver.pending.size === 1);
+      const [listed] = (await admin({ op: "list" })).pending;
+      assert.deepEqual(await approvePlan(admin, listed.approval_id), { type: "ok", approver: "bob" });
+      assert.equal((await submitted).outcome, "approved");
+      assert.deepEqual(await exit(), { behavior: "allow", updatedInput: {} });
+      await gw.classifyRequest(newTurn(WRITE_TURN));
+      assert.deepEqual(await exit(), { behavior: "deny", message: NO_PLAN }, "a new turn plans afresh");
+    },
+    { env: { GAS_PLAN_FIRST: "on" } },
+  );
 });
 
 test("plan first: the turn plans ReadOnly; the approved plan mints its execution lease, bound to the plan's digest and cited on every call under it", async () => {
@@ -444,6 +475,16 @@ test("the planning tools are served only with GAS_PLANNING=on, and answer over M
     assert.match(text(question), /No one can be reached to answer/);
     const prompt = await client.callTool({ name: "permission", arguments: { tool_name: "Bash", input: { command: "id" } } });
     assert.deepEqual(JSON.parse(text(prompt)), { behavior: "deny", message: "GAS answers only ExitPlanMode and AskUserQuestion here; Bash stays closed." });
+    const readOnly = (await client.listTools()).tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort();
+    assert.deepEqual(readOnly, ["ask_user", "session_info", "submit_plan"], "what Claude Code's plan mode may call; run is not among them");
   });
   assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan", "web_fetch"]);
+});
+
+test("of the file tools, plan mode may call read, glob and grep; write and edit are not marked read-only", async () => {
+  let readOnly = null;
+  await servedTools({ GAS_PLANNING: "on", GAS_FILE_TOOLS: "on" }, async (client) => {
+    readOnly = (await client.listTools()).tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort();
+  });
+  assert.deepEqual(readOnly, ["ask_user", "glob", "grep", "read", "session_info", "submit_plan"]);
 });

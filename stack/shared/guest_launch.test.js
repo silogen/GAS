@@ -64,8 +64,12 @@ function guest(out) {
   return { argv: v.argv ? JSON.parse(v.argv) : null, conv: v.conv || null, launch: v.launch ? JSON.parse(v.launch) : null };
 }
 const after = (argv, flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined);
-// What every guest launch's --settings sets: no deferred tools, as tool_gating.env.sh exports for a host launch.
-const SETTINGS = { ENABLE_TOOL_SEARCH: "false" };
+const settingsEnv = (argv) => JSON.parse(after(argv, "--settings")).env;
+// What every guest launch sets in Claude Code's environment, and with the todo list open.
+const CLAUDE_ENV = { CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1", ENABLE_TOOL_SEARCH: "false" };
+const TODO_ENV = { ...CLAUDE_ENV, CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" };
+const TODO = "TaskCreate,TaskGet,TaskList,TaskUpdate";
+const PLANNING = `${TODO},AskUserQuestion,EnterPlanMode,ExitPlanMode`;
 
 test("axis_product_launch_prep stops on a GAS_HARNESS_TOOLS the host launch does not know", { skip }, () => {
   const bad = gating("axis_product_launch_prep; echo rc=$?", { HARNESS_IN_VM: "0", GAS_HARNESS_TOOLS: "Bash" });
@@ -80,24 +84,46 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
   assert.deepEqual(g.argv.slice(0, 4), ["/harness/bin/claude", "-p", "echo PONG", "--bare"]);
-  assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: SETTINGS }, "no deferred tools, as on the host");
   assert.equal(after(g.argv, "--mcp-config"), "/home/harness/.mcp.json");
   assert.equal(after(g.argv, "--allowedTools"), SERVED);
+  assert.deepEqual(settingsEnv(g.argv), CLAUDE_ENV, "the guest's environment is the gateway's, so it comes in --settings");
   for (const flag of ["--tools", "--append-system-prompt", "--session-id", "--permission-prompt-tool"]) {
     assert.ok(!g.argv.includes(flag), flag);
   }
+  assert.ok(after(g.argv, "--disallowedTools").split(",").includes("TaskCreate"), "a closed launch denies the todo list");
   assert.equal(g.launch, null);
   assert.equal(g.conv, null);
+});
+
+test("the guest is told the model the launch names (MODEL, else ANTHROPIC_MODEL), in the argv the harness receipt covers", { skip }, () => {
+  const modelEnv = (m) => Object.fromEntries(["ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"].map((k) => [k, m]));
+  const argv = (env) => {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", ...env });
+    assert.equal(r.status, 0, r.stderr);
+    return guest(r.stdout).argv;
+  };
+  const named = argv({ MODEL: "claude-sonnet-4.6", ANTHROPIC_MODEL: "claude-opus-4-8" });
+  assert.equal(after(named, "--model"), "claude-sonnet-4.6");
+  assert.deepEqual(settingsEnv(named), { ...CLAUDE_ENV, ...modelEnv("claude-sonnet-4.6") });
+  const fallback = argv({ ANTHROPIC_MODEL: "claude-opus-4-8" });
+  assert.equal(after(fallback, "--model"), "claude-opus-4-8");
+  assert.deepEqual(settingsEnv(fallback), { ...CLAUDE_ENV, ...modelEnv("claude-opus-4-8") });
+  const unnamed = argv({});
+  assert.ok(!unnamed.includes("--model"), "with none named, Claude Code picks its own");
+  assert.deepEqual(settingsEnv(unnamed), CLAUDE_ENV);
 });
 
 test("the default guest launch offers the todo list and GAS's prompt, flag by flag, with its record", { skip }, () => {
   const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`);
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
-  assert.equal(after(g.argv, "--tools"), "TodoWrite");
+  assert.equal(after(g.argv, "--tools"), TODO);
   assert.ok(!g.argv.includes("--bare"));
-  assert.equal(after(g.argv, "--allowedTools"), SERVED + ",TodoWrite");
-  assert.deepEqual(g.launch.tools, ["TodoWrite"]);
+  assert.equal(after(g.argv, "--allowedTools"), `${SERVED},${TODO}`);
+  assert.deepEqual(after(g.argv, "--disallowedTools").split(",").filter((t) => TODO.split(",").includes(t)), [], "and does not deny it");
+  assert.deepEqual(settingsEnv(g.argv), TODO_ENV);
+  assert.deepEqual(g.launch.tools, TODO.split(","));
   assert.equal(g.launch.prompt.mode, "gas");
   assert.equal(g.launch.prompt.sha256, sha256(after(g.argv, "--system-prompt")));
 });
@@ -106,26 +132,23 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
   const book = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "bookkeeping", GAS_HARNESS_PROMPT: "minimal" });
   assert.equal(book.status, 0, book.stderr);
   const b = guest(book.stdout);
-  assert.deepEqual(b.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
+  assert.deepEqual(b.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", TODO]);
   assert.ok(!b.argv.includes("--bare"));
   assert.match(after(b.argv, "--system-prompt"), /^CWD: \/home\/harness\nDate: \d{4}-\d{2}-\d{2}$/);
-  assert.equal(after(b.argv, "--allowedTools"), SERVED + ",TodoWrite");
+  assert.equal(after(b.argv, "--allowedTools"), `${SERVED},${TODO}`);
   assert.ok(!b.argv.includes("--permission-prompt-tool"));
-  assert.deepEqual(JSON.parse(after(b.argv, "--settings")), { env: SETTINGS }, "no MCP timeout without planning");
-  assert.deepEqual(b.launch, { version: 1, tools: ["TodoWrite"] });
+  assert.deepEqual(settingsEnv(b.argv), TODO_ENV);
+  assert.deepEqual(b.launch, { version: 1, tools: TODO.split(",") });
 
   const plan = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "planning", GAS_HARNESS_PROMPT: "minimal", HARNESS_CWD: "/work" });
   assert.equal(plan.status, 0, plan.stderr);
   const p = guest(plan.stdout);
-  assert.equal(after(p.argv, "--tools"), "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode");
+  assert.equal(after(p.argv, "--tools"), PLANNING);
   assert.match(after(p.argv, "--system-prompt"), /^CWD: \/work\n/);
   assert.equal(after(p.argv, "--permission-prompt-tool"), "mcp__axis__permission");
-  assert.equal(
-    after(p.argv, "--allowedTools"),
-    SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user",
-  );
-  assert.deepEqual(JSON.parse(after(p.argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "660000" } });
-  assert.deepEqual(p.launch.tools, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+  assert.equal(after(p.argv, "--allowedTools"), `${SERVED},${PLANNING},mcp__axis__submit_plan,mcp__axis__ask_user`);
+  assert.deepEqual(settingsEnv(p.argv), { ...TODO_ENV, MCP_TOOL_TIMEOUT: "660000" });
+  assert.deepEqual(p.launch.tools, PLANNING.split(","));
 });
 
 test("planning without the front end: the guest launch is --bare, with the gateway's planning tools and the MCP timeout in --settings", { skip }, () => {
@@ -136,10 +159,10 @@ test("planning without the front end: the guest launch is --bare, with the gatew
     assert.equal(g.argv[3], "--bare", JSON.stringify(setting));
     assert.equal(after(g.argv, "--allowedTools"), SERVED + ",mcp__axis__submit_plan,mcp__axis__ask_user");
     assert.ok(!g.argv.includes("--permission-prompt-tool"));
-    assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "660000" } });
+    assert.deepEqual(settingsEnv(g.argv), { ...CLAUDE_ENV, MCP_TOOL_TIMEOUT: "660000" });
   }
   const short = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", GAS_PLANNING: "on", MCP_TOOL_TIMEOUT: "5000" });
-  assert.deepEqual(JSON.parse(after(guest(short.stdout).argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "5000" } });
+  assert.deepEqual(settingsEnv(guest(short.stdout).argv), { ...CLAUDE_ENV, MCP_TOOL_TIMEOUT: "5000" });
 });
 
 test("the guest launch stops on an unknown setting, and plans no conversation with GAS_CONVERSATION=off", { skip }, () => {
@@ -266,7 +289,7 @@ test("the guest launch passes GAS's prompt for the guest's own directory, the re
     const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: tools, GAS_HARNESS_PROMPT: "gas", HARNESS_CWD: "/work" });
     assert.equal(r.status, 0, r.stderr);
     const g = guest(r.stdout);
-    assert.deepEqual(g.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", tools === "none" ? "" : "TodoWrite"]);
+    assert.deepEqual(g.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", tools === "none" ? "" : TODO]);
     assert.ok(!g.argv.includes("--bare"), tools);
     const text = after(g.argv, "--system-prompt");
     assert.equal(text, gasSystemPrompt({ cwd: "/work", date: localDate(), runTool: "mcp__axis__run" }), "the guest's directory, not the host's");

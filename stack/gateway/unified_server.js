@@ -480,6 +480,8 @@ export function createUnifiedGateway({
   let classifyCounter = 0;
   let lastMintedTurn = -1;
   let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
+  // The turn and lease a plan's approval minted, while they stand.
+  let approvedPlan = null;
   let sessionStart = null; // memoized once-only session start promise
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
@@ -1185,6 +1187,7 @@ export function createUnifiedGateway({
     const cleared = clearTaint(approval, d);
     // The turn's lease is this one now: the next call must not mint over it.
     lastMintedTurn = approval.turn;
+    approvedPlan = { turn: approval.turn, lease_id: r.lease.lease_id };
     if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
     log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}; minted ${r.envelope} child ${r.lease.lease_id}`);
     return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope }, cleared);
@@ -1228,7 +1231,8 @@ export function createUnifiedGateway({
   // questions go through submitPlan and askUser; every other prompt is denied.
   function permissionPrompt(args) {
     log(`permission prompt: ${args?.tool_name ?? "?"}(${Object.keys(args?.input ?? {}).join(",")})`);
-    return answerPermission(args, { submit: submitPlan, ask: askUser });
+    const approved = () => approvedPlan?.turn === currentTurn && approvedPlan.lease_id === identity.turnLeaseId;
+    return answerPermission(args, { submit: submitPlan, ask: askUser, approved });
   }
 
   // Approver stop: revoke the session's work-root cone (every turn child and
@@ -2583,7 +2587,7 @@ export function createUnifiedGateway({
     }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
-        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+        mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
           const out = await runFileTool(
             def.name,
             args,
@@ -2599,7 +2603,10 @@ export function createUnifiedGateway({
         });
       }
     }
-    mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
+    // session_info, submit_plan and ask_user change nothing in the workspace and
+    // say so (readOnlyHint), as read, glob and grep do: Claude Code's plan mode
+    // refuses every other tool, and a plan is made with these.
+    mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, { readOnlyHint: true }, async () => {
       await ensureSession();
       return {
         content: [{ type: "text", text: JSON.stringify({
@@ -2630,6 +2637,7 @@ export function createUnifiedGateway({
             .optional()
             .describe("What carrying it out needs: ExecuteLocal or WriteCapable. By default, what the user's request was classified as, ExecuteLocal at least."),
         },
+        { readOnlyHint: true },
         async (args) => ({ content: [{ type: "text", text: planMessage(await submitPlan(args)) }] }),
       );
       mcp.tool(
@@ -2640,6 +2648,7 @@ export function createUnifiedGateway({
           options: z.array(z.string()).optional().describe("Answers to choose from, if any."),
           header: z.string().optional(),
         },
+        { readOnlyHint: true },
         async (args) => ({ content: [{ type: "text", text: questionMessage(await askUser(args)) }] }),
       );
       mcp.tool(
