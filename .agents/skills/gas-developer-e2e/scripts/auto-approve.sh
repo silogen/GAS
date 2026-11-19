@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# auto-approve.sh DELAY_S GAS_APPROVE_WRAPPER LOG
+# Approves each new pending approval DELAY_S seconds after it first appears in `gas-approve list`.
+# GAS_APPROVE_WRAPPER runs gas-approve as an approver account, for example:
+#   exec sudo -n -u approver1 env APPROVER_ADMIN_SOCKET=/path/admin.sock node /path/gas-approve.mjs "$@"
+# Run it in its own tmux session; stop it with td_stop when the run ends.
+set -u
+DELAY=${1:?delay seconds}; GA=${2:?gas-approve wrapper}; LOG=${3:?log file}
+declare -A seen
+while true; do
+  out=$("$GA" list 2>&1)
+  for id in $(printf '%s\n' "$out" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | sort -u); do
+    [ -n "${seen[$id]:-}" ] && continue
+    seen[$id]=1
+    { echo "=== $(date -u +%T) pending $id"; printf '%s\n' "$out"; } >> "$LOG"
+    ( sleep "$DELAY"; echo "=== $(date -u +%T) approve $id" >> "$LOG"; "$GA" approve "$id" >> "$LOG" 2>&1 ) &
+  done
+  sleep 1
+done
