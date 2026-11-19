@@ -1,0 +1,207 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+
+	"ovmm/broker"
+)
+
+// The test binary run again at low integrity, as gas.ps1 runs the gateway:
+// OVMM_TEST_LOW_SERVE serves that pipe and answers each line with "low";
+// OVMM_TEST_LOW_DIAL dials each ';'-separated pipe and prints what happened.
+func TestMain(m *testing.M) {
+	if pipe := os.Getenv("OVMM_TEST_LOW_SERVE"); pipe != "" {
+		ln, err := winio.ListenPipe(pipe, nil)
+		if err != nil {
+			fmt.Println("listen:", err)
+			os.Exit(1)
+		}
+		go func() { time.Sleep(30 * time.Second); os.Exit(0) }()
+		for {
+			c, err := ln.Accept()
+			if err == nil {
+				go answer(c, "low")
+			}
+		}
+	}
+	if pipes := os.Getenv("OVMM_TEST_LOW_DIAL"); pipes != "" {
+		for _, p := range strings.Split(pipes, ";") {
+			timeout := 2 * time.Second
+			c, err := winio.DialPipe(p, &timeout)
+			if err != nil {
+				fmt.Printf("%s: %v\n", p, err)
+				continue
+			}
+			c.Write([]byte("hi\n"))
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			fmt.Printf("%s: answered %s\n", p, strings.TrimSpace(line))
+			c.Close()
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func answer(c net.Conn, reply string) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	for {
+		if _, err := r.ReadString('\n'); err != nil {
+			return
+		}
+		c.Write([]byte(reply + "\n"))
+	}
+}
+
+func testPipe(t *testing.T, what string) string {
+	return fmt.Sprintf(`\\.\pipe\ovmm-test-%s-%d-%d`, what, os.Getpid(), time.Now().UnixNano())
+}
+
+// startLow runs this test binary at low integrity with env added, and
+// returns its stdout once it exits (or the process, for a server).
+func startLow(t *testing.T, env string, wait bool) (string, windows.Handle) {
+	t.Helper()
+	var self windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ASSIGN_PRIMARY, &self); err != nil {
+		t.Fatal(err)
+	}
+	defer self.Close()
+	var low windows.Token
+	if err := windows.DuplicateTokenEx(self, 0, nil, windows.SecurityImpersonation, windows.TokenPrimary, &low); err != nil {
+		t.Fatal(err)
+	}
+	defer low.Close()
+	sid, err := windows.CreateWellKnownSid(windows.WinLowLabelSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: sid, Attributes: windows.SE_GROUP_INTEGRITY}}
+	if err := windows.SetTokenInformation(low, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.CreateTemp(t.TempDir(), "low-out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	exe, _ := os.Executable()
+	block := utf16.Encode([]rune(strings.Join(append(os.Environ(), env), "\x00") + "\x00\x00"))
+	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Flags: windows.STARTF_USESTDHANDLES,
+		StdOutput: windows.Handle(out.Fd()), StdErr: windows.Handle(out.Fd())}
+	windows.SetHandleInformation(si.StdOutput, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT)
+	var pi windows.ProcessInformation
+	cmd, _ := syscall.UTF16PtrFromString(`"` + exe + `" -test.run=^$`)
+	if err := windows.CreateProcessAsUser(low, nil, cmd, nil, nil, true, windows.CREATE_UNICODE_ENVIRONMENT, &block[0], nil, &si, &pi); err != nil {
+		t.Fatal(err)
+	}
+	windows.CloseHandle(pi.Thread)
+	if !wait {
+		t.Cleanup(func() { windows.TerminateProcess(pi.Process, 0); windows.CloseHandle(pi.Process) })
+		return "", pi.Process
+	}
+	defer windows.CloseHandle(pi.Process)
+	windows.WaitForSingleObject(pi.Process, 30_000)
+	b, _ := os.ReadFile(out.Name())
+	return string(b), pi.Process
+}
+
+func mediumServer(t *testing.T, pipe, reply string) {
+	t.Helper()
+	ln, err := winio.ListenPipe(pipe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go answer(c, reply)
+		}
+	}()
+}
+
+func me(t *testing.T) *windows.SID {
+	sid, err := currentUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sid
+}
+
+func TestALowProcessReachesTheRelayButNotThePipeBehindIt(t *testing.T) {
+	public, private := testPipe(t, "public"), testPipe(t, "private")
+	mediumServer(t, private, "medium")
+	if err := serveRelay(public, private, me(t)); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := startLow(t, "OVMM_TEST_LOW_DIAL="+public+";"+private, true)
+	if !strings.Contains(out, public+": answered medium") {
+		t.Errorf("a low process does not reach the relay:\n%s", out)
+	}
+	if !strings.Contains(out, private+": open") || !strings.Contains(out, "Access is denied") {
+		t.Errorf("a low process reaches the pipe behind the relay:\n%s", out)
+	}
+}
+
+func TestTheHelperRefusesABrokerPipeALowProcessServes(t *testing.T) {
+	pipe := testPipe(t, "squat")
+	startLow(t, "OVMM_TEST_LOW_SERVE="+pipe, false)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		timeout := 500 * time.Millisecond
+		if c, err := winio.DialPipe(pipe, &timeout); err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the low server did not start")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	h := &helper{owner: me(t), broker: pipe}
+	err := h.redeem("receipt.redeem", broker.Redeem{CommandID: "c", Session: "s", LeaseID: "L", PolicySHA256: "sha256:00"})
+	if err == nil || !strings.Contains(err.Error(), "integrity 0x1000") {
+		t.Fatalf("redeem against a low server: %v", err)
+	}
+	// And a relay does not pass to it either.
+	if _, err := dialMedium(pipe, me(t), time.Second); err == nil {
+		t.Fatal("dialMedium accepted a low server")
+	}
+}
+
+func TestTheHelperTakesTheBrokersAnswer(t *testing.T) {
+	yes, no := testPipe(t, "yes"), testPipe(t, "no")
+	mediumServer(t, yes, `{"id":1,"ok":true}`)
+	mediumServer(t, no, `{"id":1,"ok":false,"error":"receipt_spent"}`)
+	body := broker.Redeem{CommandID: "c", Session: "s", LeaseID: "L", PolicySHA256: "sha256:00"}
+	if err := (&helper{owner: me(t), broker: yes}).redeem("receipt.redeem", body); err != nil {
+		t.Errorf("a yes: %v", err)
+	}
+	err := (&helper{owner: me(t), broker: no}).redeem("receipt.redeem", body)
+	if err == nil || !strings.Contains(err.Error(), "rejected: receipt refused: receipt_spent") {
+		t.Errorf("a no: %v", err)
+	}
+	err = (&helper{owner: me(t), broker: testPipe(t, "absent")}).redeem("receipt.redeem", body)
+	if err == nil || !strings.Contains(err.Error(), "broker unavailable") {
+		t.Errorf("no broker: %v", err)
+	}
+}

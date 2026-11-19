@@ -44,8 +44,15 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
   the harness starts in the session VM, its HTTP reaches the gateway's pipe
   through vsock 10241, and its terminal comes in on vsock 10242 from the
   runner, through a Go port of `sandbox-helper`'s filter (`term_filter.rs`,
-  checked against it byte for byte by `guest/termfilter_test.go`). It has no
-  `import_archive` or `fetch_archive`.
+  checked against it byte for byte by `guest/termfilter_test.go`). With
+  `-broker` (the broker's helper pipe) it runs an `exec` or `start_harness`
+  only with a receipt it has redeemed there, as `sandbox-helper` does with
+  its `broker` config (the digests are `broker/`'s, checked against the Rust
+  and JS vectors). Each `-relay public=private` serves `public` to the desk
+  user at any integrity level and passes each connection to `private` only
+  when a process of the desk user at medium integrity or above serves it:
+  that is how `gas.ps1` lets the gateway, at low integrity, reach the broker
+  and the approver. It has no `import_archive` or `fetch_archive`.
 - `cmd/ovmm-replay`: the measurement driver used for the tables below; it
   calls `guest/` directly and never writes an export to disk.
 - `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how
@@ -276,6 +283,13 @@ Done for that:
   policies and catalog against their pins before the gateway starts.
 - **Approver.** The approver service listens on named pipes (its tests run on
   Windows); it runs as the desk user (see the limits below).
+- **Broker.** The broker owns the ledger as on Linux: `gas.ps1` starts
+  `brokerd.mjs` on named pipes, the gateway sends it every event and
+  authority write, the approver records approvals with it, and the helper
+  redeems each run and harness receipt with it. The gateway runs at low
+  integrity, so it cannot write the ledger or open the helper's and the
+  approver's broker pipes (`stack/platforms/windows/README.md`, "Who can
+  write what").
 - **WriteCapable.** Its policies named a `{deploy}` path AXIS never expands,
   so a WriteCapable command failed to start on every platform; they now rely
   on `{workspace}`, which holds the lease's `deploy/`.
@@ -291,9 +305,10 @@ Still open:
    Linux bubblewrap also limits what files the VMM process can reach. The
    agent's commands are still confined by the VM and AXIS; a compromised VMM
    process is not.
-3. **Approver principal.** On Linux the approver runs as its own user, so the
-   gateway cannot approve its own turns. Creating that user on Windows needs
-   an administrator, so here the approver runs as the desk user.
+3. **Broker and approver principal.** On Linux each runs as its own user.
+   Creating those users on Windows needs an administrator, so here they run
+   as the desk user and only the gateway runs below it, at low integrity:
+   the gateway cannot write to them, another program of the desk user can.
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
@@ -329,11 +344,12 @@ inside the sandbox need host AXIS, which waits on MXC.
 | AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
 | AXIS on the host | no | blocked in MXC and the Windows build, not needed for the microVM path; see [below](#host-axis-on-native-windows) |
 | `sandbox-helper` (Rust) | no | Linux-only today (28 compile errors for a Windows target); the Go prototype stands in |
-| Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
+| Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token; the server's SID and integrity level checked before the helper trusts a pipe it dials |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
 | Claude Code | works, in the session VM | the Linux build on the harness drive, on a terminal (`start_harness`, `attach_terminal`); on the host with `HARNESS_IN_VM=0`, where `-p` mode needs `MCP_CONNECTION_NONBLOCKING=false` |
 | Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
+| Broker (ledger writer, receipts) | works | named pipes, as the desk user; the gateway at low integrity |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
 | DefenseClaw | works | 1.0.8 Windows release, as on Linux: policy engine, turn consult and ingress screen; measured with 1.0.2, see [above](#with-main-merged-and-defenseclaw) |

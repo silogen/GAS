@@ -39,6 +39,7 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
+	"ovmm/broker"
 	"ovmm/guest"
 	"ovmm/hostfs"
 )
@@ -64,7 +65,13 @@ var (
 	harness     = flag.String("harness", "", "read-only harness drive every VM mounts at /harness (sandbox-helper's harness_image); start_harness needs it")
 	harnessPipe = flag.String("harness-pipe", "", `the gateway's pipe (\\.\pipe\<name>) the guest's harness reaches on its 127.0.0.1:13400 (sandbox-helper's harness_http_unix)`)
 	makeHarness = flag.String("make-harness", "", "write -harness from this @anthropic-ai/claude-code-linux-x64 npm tarball, run its claude --version in a VM, and exit")
+	brokerPipe  = flag.String("broker", "", `the broker's helper pipe (\\.\pipe\<name>): each exec and harness start then needs a receipt it redeems (sandbox-helper's broker)`)
+	relays      relayList
 )
+
+func init() {
+	flag.Var(&relays, "relay", `public=private: serve \\.\pipe\public to this user's processes at any integrity level and pass each connection to \\.\pipe\private, which must be served by this user at medium or above (repeatable)`)
+}
 
 type helper struct {
 	img       guest.Image
@@ -73,6 +80,7 @@ type helper struct {
 	roots     []string
 	vms       string
 	exports   string
+	broker    string
 	mu        sync.Mutex
 	sandboxes map[string]*sandbox
 }
@@ -113,6 +121,12 @@ func main() {
 		if _, err := os.Stat(h.img.Harness); err != nil {
 			fatal(fmt.Errorf("-harness: %w", err))
 		}
+	}
+	if *brokerPipe != "" {
+		if !strings.HasPrefix(*brokerPipe, `\\.\pipe\`) {
+			fatal(fmt.Errorf(`-broker %q: want \\.\pipe\<name>`, *brokerPipe))
+		}
+		h.broker = *brokerPipe
 	}
 	if *harnessPipe != "" {
 		if !strings.HasPrefix(*harnessPipe, `\\.\pipe\`) {
@@ -159,9 +173,17 @@ func main() {
 		fatal(err)
 		name = `\\.\pipe\gas-sandbox-` + sanitize(filepath.Base(u.Username))
 	}
+	for _, r := range relays {
+		fatal(serveRelay(r.public, r.private, sid))
+		log.Printf("relaying %s to %s", r.public, r.private)
+	}
 	ln, err := winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: pipeSDDL(sid), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
 	fatal(err)
-	log.Printf("listening on %s for %s; image kernel %.12s rootfs %.12s", name, sid, h.digests["kernel_sha256"], h.digests["rootfs_sha256"])
+	receipts := "none"
+	if h.broker != "" {
+		receipts = "redeemed with " + h.broker
+	}
+	log.Printf("listening on %s for %s; image kernel %.12s rootfs %.12s; receipts %s", name, sid, h.digests["kernel_sha256"], h.digests["rootfs_sha256"], receipts)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -174,8 +196,9 @@ func main() {
 
 func (h *helper) serve(conn net.Conn) {
 	defer conn.Close()
-	peer, pid, err := peerSID(conn)
-	if err != nil || !windows.EqualSid(peer, h.owner) {
+	client, err := peer(conn)
+	pid := client.pid
+	if err != nil || !windows.EqualSid(client.sid, h.owner) {
 		log.Printf("refused client pid %d: %v", pid, err)
 		writeResponse(conn, nil, &apiError{"rejected", "caller is not the helper's user"})
 		return
@@ -322,8 +345,8 @@ type execSpec struct {
 	TimeoutMs int64             `json:"timeout_ms"`
 	Policy    string            `json:"policy"`
 	Limits    *guest.Limits     `json:"limits,omitempty"`
-	// This helper redeems no receipts (its handles do not set receipts), so
-	// it accepts one and ignores it, as sandbox-helper does without a broker.
+	// Redeemed with -broker; without one it is accepted and ignored, as
+	// sandbox-helper does without a broker.
 	Receipt *string `json:"receipt,omitempty"`
 }
 
@@ -337,8 +360,7 @@ type harnessSpec struct {
 	TimeoutMs  uint64            `json:"timeout_ms"`
 	MCPJSON    *string           `json:"mcp_json,omitempty"`
 	ClaudeJSON *string           `json:"claude_json,omitempty"`
-	// As execSpec's: accepted and not redeemed, as sandbox-helper does
-	// without a broker.
+	// As execSpec's.
 	Receipt *string        `json:"receipt,omitempty"`
 	TTY     *guest.TTYSize `json:"tty,omitempty"`
 }
@@ -387,6 +409,7 @@ func (h *helper) create(spec createSpec) (map[string]any, error) {
 		"owner_uid": 0, "created_at_ms": time.Now().UnixMilli(), "boot_ms": time.Since(started).Milliseconds(),
 		"image":       h.digests,
 		"enforcement": g.Enforcement,
+		"receipts":    h.broker != "",
 	}
 	if spec.Lease != nil {
 		handle["lease"] = spec.Lease
@@ -454,6 +477,26 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if h.broker != "" {
+		if spec.Receipt == nil {
+			return nil, rejected("exec without a broker receipt")
+		}
+		if spec.Policy == "" {
+			return nil, rejected("a receipted exec carries the policy it runs under")
+		}
+		// A receipted exec runs in one lease's directory, named by the lease
+		// id the broker checks the receipt against (helper.rs receipt_lease).
+		if spec.Cwd == nil {
+			return nil, rejected("a receipted exec runs in its lease directory")
+		}
+		if !idPattern.MatchString(*spec.Cwd) {
+			return nil, rejected("cwd %q is not a lease directory", *spec.Cwd)
+		}
+		if err := h.redeem("receipt.redeem", broker.Redeem{CommandID: *spec.Receipt, Session: s.session(),
+			LeaseID: *spec.Cwd, PolicySHA256: broker.PolicyDigest(spec.Policy)}); err != nil {
+			return nil, err
+		}
+	}
 	started := time.Now()
 	out, err := s.g.Exec(spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
 	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": false,
@@ -507,6 +550,15 @@ func (h *helper) startHarness(spec harnessSpec) (map[string]any, error) {
 	}
 	if h.img.Harness == "" || s.g.Terminal == nil {
 		return nil, rejected("this helper has no harness drive (-harness)")
+	}
+	if h.broker != "" {
+		if spec.Receipt == nil {
+			return nil, rejected("start_harness without a broker receipt")
+		}
+		digest := broker.HarnessDigest(spec.Argv, spec.Env, spec.Cwd, spec.MCPJSON, spec.TTY != nil, spec.ClaudeJSON)
+		if err := h.redeem("harness.redeem", broker.RedeemHarness{CommandID: *spec.Receipt, Session: s.session(), HarnessSHA256: digest}); err != nil {
+			return nil, err
+		}
 	}
 	// The runner's terminal says hello under the start's request id, so the
 	// terminal is told it before the request goes out.
@@ -640,12 +692,57 @@ func dialGateway(pipe string, owner *windows.SID) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	sid, pid, err := serverSID(c)
-	if err != nil || !windows.EqualSid(sid, owner) {
+	srv, err := server(c)
+	if err != nil || !windows.EqualSid(srv.sid, owner) {
 		c.Close()
-		return nil, fmt.Errorf("%s is served by pid %d, not the helper's user (%v)", pipe, pid, err)
+		return nil, fmt.Errorf("%s is served by pid %d, not the helper's user (%v)", pipe, srv.pid, err)
 	}
 	return c, nil
+}
+
+// mediumIntegrity is SECURITY_MANDATORY_MEDIUM_RID: the desk user's own
+// processes; the gateway runs below it.
+const mediumIntegrity = 0x2000
+
+// dialMedium connects to pipe and checks that the process serving it runs as
+// owner at medium integrity or above, so not the gateway, nor anything it
+// started, serving the name first.
+func dialMedium(pipe string, owner *windows.SID, timeout time.Duration) (net.Conn, error) {
+	c, err := winio.DialPipe(pipe, &timeout)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := server(c)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	if !windows.EqualSid(srv.sid, owner) || srv.integrity < mediumIntegrity {
+		c.Close()
+		return nil, fmt.Errorf("%s is served by pid %d (%s, integrity 0x%x), not this user at medium or above", pipe, srv.pid, srv.sid, srv.integrity)
+	}
+	return c, nil
+}
+
+// redeem asks the broker (broker.rs ask): one that cannot be reached, is
+// served by the wrong process, or says no, refuses the call.
+func (h *helper) redeem(op string, body any) error {
+	const timeout = 5 * time.Second
+	c, err := dialMedium(h.broker, h.owner, timeout)
+	if err != nil {
+		return rejected("broker unavailable: %v", err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(timeout))
+	if err := broker.Ask(c, op, body); err != nil {
+		return rejected("%v", err)
+	}
+	return nil
+}
+
+func (s *sandbox) session() string {
+	id, _ := s.handle["session_id"].(string)
+	return id
 }
 
 // buildHarness is -make-harness: it writes -harness and checks it.

@@ -7,10 +7,12 @@ kernel, rootfs and AXIS as the Linux session microVM. No WSL, no Docker.
 ```text
 gas.cmd claude ─▶ sandbox helper ─▶ OpenVMM (WHP) ─▶ Linux guest: Claude Code ─┐
                                                                                │ model calls, the gateway's tools
-             GAS gateway (Node) ◀─ named pipe ◀─ sandbox helper ◀──────────────┘
+             GAS gateway (Node, low integrity) ◀─ named pipe ◀─ sandbox helper ◀┘
                │  ├─ DefenseClaw judges each turn, command and tool result
+               │  ├─ broker: grants every lease and call, the ledger's only writer
                │  └─ approver: held turns wait for you (gas.cmd approve)
                └─▶ sandbox helper ─▶ the same guest ─▶ AXIS ─▶ command
+                     └─ runs a command only with the broker's receipt for it
 ```
 
 ## What the machine needs
@@ -34,7 +36,7 @@ From a terminal (PowerShell or cmd), in the repo:
 git -c http.sslBackend=schannel clone https://github.com/silogen/GAS.git; cd GAS
 stack\platforms\windows\gas.cmd check      # what is there, what is missing
 stack\platforms\windows\gas.cmd install    # npm deps, Claude Code, host tools, guest image, harness drive, DefenseClaw
-stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh session, then checks the ledger
+stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh session, then checks the ledger and what the gateway can reach
 ```
 
 `schannel` makes Git for Windows check certificates against the Windows store,
@@ -67,6 +69,10 @@ to the same conversation. `claude -Prompt` types one task into it and
 returns once the gateway has the turn and Claude Code's prompt is back. The
 model is fixed at `start` (`-Model`).
 
+When the ledger holds earlier work, `start` asks which, as `gas claude` does
+on Linux: it lists that work and stops. `start -Resume <root>` goes on with
+one (the conversation, the lease directory), `start -NewWork` starts fresh.
+
 `HARNESS_IN_VM=0` before `start` runs Claude Code on the host instead, as
 you, with its settings in `%USERPROFILE%\.gas\claude`: it reaches the
 gateway over loopback with a bearer token, its own tools that touch the
@@ -82,8 +88,10 @@ stack\platforms\windows\gas.cmd approve approve <id>
 stack\platforms\windows\gas.cmd approve deny <id>
 ```
 
-Unapproved, the turn runs ReadOnly. Every turn gets its own lease directory
-under `%USERPROFILE%\.gas\data\state\<lease_id>`; what the agent wrote there
+Unapproved, the turn runs ReadOnly. A command an AMD rule holds (a force
+push, a history rewrite) waits the same way; unapproved, it does not run.
+The broker records both decisions. Every turn gets its own lease directory
+under `%USERPROFILE%\.gas\data\gateway\state\<lease_id>`; what the agent wrote there
 in the VM is synced back at session end (`gas.cmd stop`). As on Linux, the
 agent does not see your other files.
 
@@ -116,8 +124,34 @@ process on the machine cannot move the session's turns. Set these before
 (lease directories and the ledger included).
 
 Logs are in `%USERPROFILE%\.gas\logs`, the ledger in
-`%USERPROFILE%\.gas\data\audit.db`, approver decisions in
-`%USERPROFILE%\.gas\approver\decisions.jsonl`.
+`%USERPROFILE%\.gas\data\audit.db`, the gateway's own files (lease
+directories, its debug log and fallback) in `%USERPROFILE%\.gas\data\gateway`,
+approver decisions in `%USERPROFILE%\.gas\approver\decisions.jsonl`.
+
+## Who can write what
+
+As on Linux, the gateway does not hold the ledger or the approvals: it asks
+the broker and the approver, and the sandbox helper runs a command or starts
+Claude Code only with the broker's receipt for it, redeemed with the broker
+before it runs. Linux separates them by user account, which needs an
+administrator to create. Here they are separated by integrity level, which
+does not:
+
+| Process | Runs as | Can write |
+|---------|---------|-----------|
+| broker, approver, sandbox helper, DefenseClaw | you, medium integrity | what you can |
+| gateway | you, low integrity | `data\gateway`, its pipes; nothing else of yours |
+
+Windows does not let a low-integrity process write to a file or pipe at
+medium (no write-up), so the gateway cannot write the ledger
+(`data\audit.db`), change the code or the policies, or open the pipes on
+which the helper redeems receipts, the approver records its decisions with
+the broker, or you approve. It opens three: the helper's, and the broker's
+and the approver's gateway pipes, which the helper serves to low integrity
+and passes on only to a process that runs as you at medium, not to a
+low-integrity one that took the name. `gas.cmd e2e` checks all of this from
+a low-integrity process.
+
 
 ## Limitations
 
@@ -137,9 +171,12 @@ managed device; enterprise policy may forbid virtualization.
   only today). The OpenVMM process runs in a kill-on-close job object with
   no further confinement; the agent's commands are still confined by the VM
   and AXIS, a compromised VMM process is not.
-- **Approver runs as you.** On Linux it runs as its own user so the gateway
-  cannot approve its own turns; that needs an administrator to create. Here
-  its pipes are yours. The agent's commands, in the VM, cannot reach them.
+- **Broker and approver run as you.** On Linux each runs as its own user.
+  Here the gateway, at low integrity, cannot write to them or the ledger
+  (above), but any other program you run can, as on Linux with
+  `GAS_LAYOUT=user`. So can Claude Code with `HARNESS_IN_VM=0`, which runs
+  on the host as you, at medium; its own tools that touch the machine are
+  disallowed. The agent's commands, in the VM, cannot reach any of them.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
 - **Outside stdio MCP servers are not contained.** On Linux each one in
@@ -168,8 +205,8 @@ managed device; enterprise policy may forbid virtualization.
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.
 - **The development profile.** `gas.ps1` never sets `GAS_PROFILE=production`,
-  which would refuse to start here anyway (no broker, the keyword
-  classifier). In its place `gas.ps1` sets what Linux's interactive harness
+  which would refuse to start here anyway (`GAS_LAYOUT=user`, the keyword
+  classifier, no signed ledger checkpoints). In its place `gas.ps1` sets what Linux's interactive harness
   needs: `GAS_UNGOVERNED_TOOLS=refuse` unless you set another value, with
   Claude Code offered only the gateway's tools and its todo list (above).
 - **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
