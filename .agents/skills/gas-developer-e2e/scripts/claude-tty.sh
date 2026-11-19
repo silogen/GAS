@@ -14,7 +14,9 @@ STACK=${1:?gas stack dir}; R=${2:?run dir}; W=${3:?work dir}; P=${4:?gateway por
 MODEL=${6:-claude-sonnet-5-5}
 STACK=$(cd "$STACK" && pwd)
 [ -f "$STACK/scripts/tool_gating.env.sh" ] || { echo "no $STACK/scripts/tool_gating.env.sh" >&2; exit 2; }
+# The launcher runs in WORK_DIR, so every path it names is absolute; the work dir as Claude Code sees it.
 mkdir -p "$R/cc-config"
+R=$(cd "$R" && pwd); W=$(cd "$W" && pwd -P); TOKF=$(cd "$(dirname "$TOKF")" && pwd)/$(basename "$TOKF")
 python3 - "$R" "$W" "$P" "$TOKF" <<'PY'
 import json, sys, os
 r, w, p, tokf = sys.argv[1:]

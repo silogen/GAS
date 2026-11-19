@@ -127,7 +127,8 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
 - **Send literal text** (`send-keys -l`) and then a separate `Enter`. Keystrokes for menus: `Down`, `Enter`,
   `Escape`, `C-c`, `C-l`.
 - **Idle detection:** Claude Code shows "esc to interrupt" while it works. Treat 5 checks in a row without it,
-  after a minimum time, as done, and cap each turn.
+  after a minimum time, as done, and cap each turn. A pane that cannot be read means Claude Code exited: the run
+  failed, not finished.
 - **First-run dialogs:** a fresh config directory shows theme, security notes, folder trust and "use this API
   key?". `scripts/claude-tty.sh` pre-writes `.claude.json` so a run starts at the prompt; record that you did
   (the dialogs themselves are a finding for developer desks).
@@ -143,7 +144,7 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
 - Start `approverd.mjs` with its gateway and admin sockets (see `stack/approver/`), and give `approver1` a
   `gas-approve` wrapper (`sudo -n -u approver1 env APPROVER_ADMIN_SOCKET=... node gas-approve.mjs "$@"`).
 - **Scripted delay:** `scripts/auto-approve.sh DELAY_S WRAPPER LOG` approves each new pending approval after a
-  set delay. We ran 3, 12, 30 and 60 s, and 150 s for an approver slower than `GAS_HOLD_WAIT_S`.
+  set delay, a plan by the digest `gas-approve show` prints; it leaves questions to you. We ran 3, 12, 30 and 60 s, and 150 s for an approver slower than `GAS_HOLD_WAIT_S`.
 - **Human approver:** a second tmux session as `approver1` running `gas-approve list` and `approve ID`. Do at
   least one run this way per round; scripted approvers don't show wording or timing problems a person hits.
 
