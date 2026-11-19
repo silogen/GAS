@@ -110,9 +110,12 @@ function authorityLabel(n) {
       return `authority carried: ${a.label ?? "?"} from ${a.from_lease_id ?? "?"} to ${a.lease_id ?? "?"}`;
     case "axis.taint":
       return `taint: ${a.reasons.join("+") || "?"}${a.source_class ? ` (${a.source_class})` : ""}${a.cleared ? ", cleared" : ""}`;
-    default:
-      return `approval ${n.via.slice("axis.approval.".length)}${a.approval_kind ? ` ${a.approval_kind}` : ""}` +
+    default: {
+      // The edge to it is named `approval`; the label says which.
+      const kind = n.via.slice("axis.approval.".length);
+      return `${kind === "stop" ? "stopped by the approver" : kind}${a.approval_kind ? ` ${a.approval_kind}` : ""}` +
         `${a.decision ? `: ${a.decision}` : a.state ? `: ${a.state}` : ""}`;
+    }
   }
 }
 

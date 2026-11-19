@@ -283,6 +283,7 @@ test("authority: an approval under its turn, the revoke that ended a turn and th
   assert.match(dag.nodes.find((n) => n.id === `C:${S}:toolu_z`).label, /\[refused: lease_revoked\]$/);
   const text = formatDagText(dag).join("\n");
   assert.match(text, /revoked turn 0 ended \(next_turn\): 1 lease\(s\) revoked  \[authority\]/);
+  assert.match(text, /^ {4}approval pending  \[authority\]$/m);
   assert.match(text, /nodes \(6 of authority\)/);
   assert.match(formatDagMermaid(dag).join("\n"), /subgraph s\d+\["the ledger's writer, no session"\]/);
 
