@@ -245,7 +245,7 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
-  [--mcp-servers <servers.json>] \
+  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.amd.com'] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -429,6 +429,80 @@ session that uses it:
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
 `gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
 from the kernel, as the session door does.
+
+**A desk user's own MCP servers.** The desk user adds an HTTPS server of
+their own at the session door, without root and without restarting the
+gateway, which would end the session (`gateway/desk_mcp.js`):
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.amd.com/mcp --header Authorization
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs list
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs remove --name docs
+```
+
+The gateway offers it on its tool list as `<name>__<tool>`; a harness that
+already took its tool list takes it again on its next start. It is not a
+catalog row: the catalog labels a turn's envelope and whether the turn is
+held, and a desk server grants no envelope.
+
+- **Who and what.** Only the uid that started the session, never root or
+  another account. HTTPS only, and not this machine: every address the name
+  resolves to is checked when it is added and again on every connection,
+  which goes to the address checked. Loopback, link-local, unspecified,
+  multicast and reserved addresses, IPv4 inside IPv6, and this host's own
+  interface addresses are refused. A private address (10/8, 172.16/12,
+  192.168/16, 100.64/10, fc00::/7) only for an origin on the allowlist. At
+  most 16 servers per desk user, names unique against theirs and the
+  operator's; a change is a remove and an add.
+- **Untrusted.** It cannot be marked trusted, take a person's sign-in, or be
+  a command: containing a command needs an account and a policy, which root
+  writes, so a command stays an operator install. Its results are outside
+  content, so they taint the session, and a tainted session's call to it is
+  refused. After an approver clears the taint, calls to an admitted desk
+  server go out again, as they do to an operator server that is not trusted.
+  A call's arguments are screened for data that must not leave, and a match
+  is refused with nothing sent; the call is not held for an approver.
+- **Headers.** `--header` names a header; `gas_mcp.mjs` asks for its value
+  without echo and gives it to the credential proxy on its sign-in socket,
+  never on a command line. The proxy keeps it under the uid the kernel named,
+  and gives the gateway the value for one request at a time, only for that
+  URL, and only while the broker says the session's root lease is live and
+  that uid's. The gateway's list holds names, URLs and header names, and
+  DefenseClaw reads header names only. Values need `--desk-secrets on` at
+  install; without it a desk server takes no header.
+- **Before the session starts**, an added server is saved and connected when
+  the session starts, its tools screened as an operator server's are.
+- **Mid-session**, an add is allowed only while all of these hold, checked
+  when it is asked and again just before its tools are offered:
+  - the session was never tainted: "ever tainted in this session", a
+    cleared taint included;
+  - no network egress has occurred in this session: no lease it bound
+    named egress;
+  - the operator's allowlist, `GAS_DESK_MCP_ORIGINS` in `gateway.env`
+    (`--env`), is set and the origin is on it;
+  - DefenseClaw answered for the entry (name, host, header names) and for
+    each tool's name, description and schema, and found nothing. No answer,
+    a fail-open "unavailable", or no DefenseClaw at all refuses it.
+
+  So an agent cannot chain an untrusted server's content into admitting
+  another server: reading from one taints the session, and a tainted session
+  admits none. The rule is the same in both profiles; a dev gateway without
+  DefenseClaw or an allowlist takes desk servers for the next start only.
+- **The allowlist.** Entries are `host`, `host:port` or `*.domain[:port]`,
+  separated by commas or spaces. The scheme is always https and the port 443
+  unless named. `*.amd.com` matches one or more labels under `amd.com` on
+  label boundaries, not `amd.com` itself, so `evil.amd.com.evil.org` does
+  not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
+  are compared lowercased, as punycode, without a trailing dot, and an IP
+  address only when listed exactly.
+- **What DefenseClaw certifies.** At the add: the entry and the tool
+  definitions. At each call: the arguments, against the data rules; the
+  result is screened as outside content before the model reads it. It does
+  not certify that the server is honest, or what it does with what it is
+  sent.
+- **The ledger.** Every add, remove and refusal is an `axis.desk_mcp` row:
+  the uid, the session, the server, origin, header names, the entry's digest,
+  the decision and the reason (TELEMETRY_CONTRACT §3.9.0).
 
 **An outside fetch server, trusted per site.** `trusted` is one flag per
 server, and a tainted session may call only trusted servers. A contained

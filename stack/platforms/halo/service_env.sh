@@ -8,7 +8,7 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
+# CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
 # HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS
 # and EXTRA_ENV, and its uid_of and gid_of.
 
@@ -262,12 +262,13 @@ gateway_env(){
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
   [ -z "$servers" ] || echo "GAS_MCP_SERVERS=$servers"
-  # The git hop is the App's; the ticket socket also hands out people's tokens.
+  # The git hop is the App's; the ticket socket also hands out people's tokens
+  # and their desk servers' header values.
   [ "$CRED" = 0 ] || echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
-  if [ "$CRED" = 1 ] || [ "${PERSON:-0}" = 1 ]; then
+  if [ "$CRED" = 1 ] || [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
-  [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
+  if [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"; fi
   # Claude Code asks for claude-*, and Lemonade answers 404 for a model it does
   # not serve: the gateway sends its local calls as LOCAL_MODEL, in Lemonade's
   # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
@@ -285,7 +286,7 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
@@ -329,8 +330,9 @@ lemonade_loaded_model(){
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):
-# the App's key and catalog with an App (CRED=1), and people's sign-in with a
-# person server in the list (PERSON=1).
+# the App's key and catalog with an App (CRED=1), people's sign-in with a
+# person server in the list (PERSON=1), and desk users' header values for their
+# own MCP servers with --desk-secrets on (DESK=1).
 cred_env(){
   echo "GAS_LAYOUT=system"
   echo "GATEWAY_UID=$(uid_of gas)"
@@ -342,8 +344,9 @@ cred_env(){
     echo "GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem"
     echo "CATALOG_PATH=$ETC/catalog.json"
   fi
-  if [ "${PERSON:-0}" = 1 ]; then
-    echo "GAS_MCP_SERVERS=$ETC/mcp-servers.json"
+  [ "${PERSON:-0}" = 0 ] || echo "GAS_MCP_SERVERS=$ETC/mcp-servers.json"
+  [ "${DESK:-0}" = 0 ] || echo "CREDENTIAL_DESK_SECRETS=on"
+  if [ "${PERSON:-0}" = 1 ] || [ "${DESK:-0}" = 1 ]; then
     echo "CREDENTIAL_PERSON_STORE=/var/lib/gas-cred/person-tokens.json"
     echo "CREDENTIAL_SIGNIN_SOCK=/run/gas-cred/signin.sock"
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"

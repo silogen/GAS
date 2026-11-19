@@ -634,6 +634,33 @@ async function handlePersonToken(req, res, person) {
   sendJson(res, out.ok ? 200 : 403, out);
 }
 
+/** A desk server's header values for one request of the gateway's (shared/desk_secrets.js headersFor). */
+async function handleDeskHeaders(req, res, desk) {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { ok: false, reason: "method" });
+    return;
+  }
+  if (!desk) {
+    sendJson(res, 404, { ok: false, reason: "not_found" });
+    return;
+  }
+  let json;
+  try {
+    json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+  } catch {
+    sendJson(res, 400, { ok: false, reason: "bad_body" });
+    return;
+  }
+  const out = await desk.headersFor({
+    server: json.server,
+    url: json.url,
+    lease_id: json.lease_id,
+    uid: json.uid,
+    session: typeof json.session === "string" ? json.session : null,
+  });
+  sendJson(res, out.ok ? 200 : 403, out);
+}
+
 /** Listens on a unix socket open to `gid` (0660) or to this account alone (0600). */
 function listenSocket(server, path, gid, what) {
   if (process.platform !== "win32") {
@@ -679,12 +706,18 @@ function closeSocket(held) {
   });
 }
 
-function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null, person = null } = {}) {
+function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null, person = null, desk = null } = {}) {
   const path = fixedPath || ticketSockPath();
   const server = http.createServer((req, res) => {
     const url = String(req.url || "");
     if (url === "/person-token" || url.startsWith("/person-token?")) {
       handlePersonToken(req, res, person).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+      });
+      return;
+    }
+    if (url === "/desk-headers" || url.startsWith("/desk-headers?")) {
+      handleDeskHeaders(req, res, desk).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
       });
       return;
@@ -723,11 +756,13 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
 const MAX_SIGNIN_BODY = 16 * 1024;
 
 /**
- * The sign-in socket (scripts/gas_signin.mjs): the kernel names the caller,
- * and the caller signs in, looks or signs out as that uid only. Root, this
- * account and the gateway's are refused: none is a person.
+ * The sign-in socket (scripts/gas_signin.mjs, scripts/gas_mcp.mjs): the
+ * kernel names the caller, and the caller signs in, looks or signs out, or
+ * sets their desk servers' header values, as that uid only. Root, this
+ * account and the gateway's are refused: none is a person. `signin` or `desk`
+ * may be null, and their paths are then unknown.
  */
-function signinServer(signin, { peerOf = () => null, ownUid = null, gatewayUid = null, log = () => {} }) {
+function signinServer(signin, { desk = null, peerOf = () => null, ownUid = null, gatewayUid = null, log = () => {} }) {
   const refusalFor = (peer) => {
     if (!peer || !Number.isInteger(peer.uid) || peer.uid < 0) return "peer_unreadable";
     if (peer.uid === 0) return "peer_is_root";
@@ -761,9 +796,11 @@ function signinServer(signin, { peerOf = () => null, ownUid = null, gatewayUid =
         return;
       }
       const uid = peer.uid;
-      if (url === "/signin/status") {
+      const isDesk = ["/desk/status", "/desk/secret", "/desk/secret/undo", "/desk/secret/commit", "/desk/secret/remove"].includes(url);
+      if (isDesk ? !desk : !signin) return sendJson(res, 404, { ok: false, reason: "not_found" });
+      if (url === "/signin/status" || url === "/desk/status") {
         if (req.method !== "GET") return sendJson(res, 405, { ok: false, reason: "method" });
-        return sendJson(res, 200, { ok: true, uid, servers: signin.status(uid) });
+        return sendJson(res, 200, { ok: true, uid, servers: isDesk ? desk.status(uid) : signin.status(uid) });
       }
       if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method" });
       const body = await bodyOf(req);
@@ -772,6 +809,10 @@ function signinServer(signin, { peerOf = () => null, ownUid = null, gatewayUid =
       if (url === "/signin/start") out = await signin.start(uid, body.server);
       else if (url === "/signin/finish") out = await signin.finish(uid, body.signin_id, { redirect: body.redirect ?? null });
       else if (url === "/signout") out = signin.signout(uid, body.server);
+      else if (url === "/desk/secret") out = desk.set(uid, { server: body.server, url: body.url, headers: body.headers });
+      else if (url === "/desk/secret/undo") out = desk.undo(uid, body.server, body.set_id);
+      else if (url === "/desk/secret/commit") out = desk.commit(uid, body.server, body.set_id);
+      else if (url === "/desk/secret/remove") out = desk.remove(uid, body.server);
       else return sendJson(res, 404, { ok: false, reason: "not_found" });
       return sendJson(res, out.ok ? 200 : 403, { ...out, uid });
     })().catch(() => {
@@ -783,9 +824,10 @@ function signinServer(signin, { peerOf = () => null, ownUid = null, gatewayUid =
 /**
  * The credential proxy. `secret` is the GitHub App installation token the git
  * hop swaps tickets for; `person` ({ signin: shared/person_signin.js
- * PersonSignin, sockPath, sockGid, peerOf, ownUid, gatewayUid, log }) adds the
- * sign-in socket and the ticket socket's /person-token. With person and no
- * secret there is no git hop: url is null.
+ * PersonSignin, desk: shared/desk_secrets.js DeskSecrets, sockPath, sockGid,
+ * peerOf, ownUid, gatewayUid, log }) adds the sign-in socket and the ticket
+ * socket's /person-token and /desk-headers; either of signin and desk may be
+ * null. With person and no secret there is no git hop: url is null.
  */
 export async function startCredentialProxy({
   secret = null,
@@ -821,7 +863,9 @@ export async function startCredentialProxy({
     if (gitServer) await new Promise((done) => gitServer.close(() => done()));
   };
   try {
-    held.push(await listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid, person: person?.signin ?? null }));
+    held.push(
+      await listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid, person: person?.signin ?? null, desk: person?.desk ?? null }),
+    );
     if (person) {
       const server = signinServer(person.signin, person);
       held.push(await listenSocket(server, person.sockPath || signinSockPath(), person.sockGid ?? null, "sign-in socket"));
@@ -985,6 +1029,54 @@ export function personTokenHttp(ticketSock, ask, { timeoutMs = PERSON_TOKEN_TIME
               ? json
               : { ok: false, reason: typeof json.reason === "string" ? json.reason : "proxy_refused" },
           );
+        });
+      },
+    );
+    req.on("error", () => resolve({ ok: false, reason: "no_proxy" }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, reason: "no_proxy" });
+    });
+    req.end(body);
+  });
+}
+
+const DESK_HEADERS_TIMEOUT_MS = 15_000;
+
+/**
+ * The gateway's ask for a desk server's header values for one request
+ * (/desk-headers): { server, url, lease_id, uid, session }. Resolves
+ * { ok, headers } or { ok: false, reason }; never rejects.
+ */
+export function deskHeadersHttp(ticketSock, ask, { timeoutMs = DESK_HEADERS_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const sock = String(ticketSock || "").trim();
+    if (!sock) {
+      resolve({ ok: false, reason: "no_proxy" });
+      return;
+    }
+    const body = JSON.stringify(ask);
+    const req = http.request(
+      {
+        socketPath: sock,
+        path: "/desk-headers",
+        method: "POST",
+        agent: false,
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let json = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          } catch {
+            /* not JSON */
+          }
+          const ok = res.statusCode === 200 && json.ok === true && json.headers && typeof json.headers === "object";
+          resolve(ok ? { ok: true, headers: json.headers } : { ok: false, reason: typeof json.reason === "string" ? json.reason : "proxy_refused" });
         });
       },
     );
