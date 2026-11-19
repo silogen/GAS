@@ -42,6 +42,7 @@ const EXACT = new Map([
   ["axis.harness.redeemed", "authority"],
   ["axis.terminal.attach", "authority"],
   ["axis.terminal.detach", "authority"],
+  ["axis.desk_mcp", "authority"],
   ["broker.authority_manifest", "ledger"],
 ]);
 
