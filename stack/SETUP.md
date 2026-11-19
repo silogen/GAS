@@ -374,15 +374,17 @@ from the harness tree `install_microvm.sh` packs (it needs `claude` on `PATH`):
 axis_guest_claude_argv "<the prompt>"    # sets HARNESS_ARGV
 ```
 
-Without `--harness-argv` the installer writes a default: that claude, prompted
-to list its tools, which answers and exits, and with it the launch record
-(`GAS_HARNESS_LAUNCH`) that `axis.session_start` carries. Give `--harness-argv`
-for the harness the developer needs; the installer does not know what that
-launch opens, so it writes no record. A re-run keeps an argv you gave, and
-writes the default again in place of one it wrote. `--env GAS_HARNESS_TOOLS`
-changes the default's tools; the installer refuses `planning` without
-`--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the gateway serves the
-permission tool that launch asks only with planning on.
+Without `--harness-argv` the installer writes a default: that claude's own
+interface, on a terminal the desk user attaches to with `gas claude` (below),
+and with it the launch record (`GAS_HARNESS_LAUNCH`) that `axis.session_start`
+carries. Every harness but a `-p` run starts on a terminal: the installer writes
+`HARNESS_TTY=1` and `GAS_UNGOVERNED_TOOLS=refuse` with it. Give
+`--harness-argv` for the harness the developer needs; the installer does not
+know what that launch opens, so it writes no record. A re-run keeps an argv you
+gave, and writes the default again in place of one it wrote.
+`--env GAS_HARNESS_TOOLS` changes the default's tools; the installer refuses
+`planning` without `--env GAS_PLANNING=on` or `GAS_PLAN_FIRST=on`, since the
+gateway serves the permission tool that launch asks only with planning on.
 
 The argv cannot hold a single quote or a newline (gateway.env keeps it
 single-quoted). The gateway then binds no TCP port: it serves
@@ -394,7 +396,7 @@ into `/opt/gas` and gives the helper the tree as its read-only harness drive.
 tool calls in the session microVM (`HARNESS_IN_VM=0`). A re-run keeps `host`.
 Whatever `--profile`, the installer asks the
 gateway's own start-up check about the harness settings first, and `--env`
-cannot set `HARNESS_IN_VM`, `HARNESS_ARGV` or the channel's settings.
+cannot set `HARNESS_IN_VM`, `HARNESS_ARGV`, `HARNESS_TTY` or the channel's settings.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
@@ -550,6 +552,21 @@ user asks for it at the session door, `/run/gas-session/door.sock` (group
 join it):
 
 ```bash
+gas claude
+```
+
+`gas claude` starts the session, or gets it again, and puts this terminal on
+Claude Code in the session microVM, through the door: the broker checks the
+attach against the work's lease and records it. Ctrl-] detaches and Claude
+Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
+German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
+never reaches Claude Code. `gas status` shows the services and
+the session, and an approver decides held turns with `gas approve`. The
+installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
+(`platforms/halo/gas.sh`), unless another `gas` is there. Without the
+terminal, the door alone starts the session:
+
+```bash
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
 ```
 
@@ -565,12 +582,15 @@ it.
 Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
-(`unbound`) and the session runs nothing. Start new work from the door, or
-resume one of the roots it named:
+(`unbound`) and the session runs nothing. `gas work` lists it, the last
+active first, with when each piece started, was last active and expires
+(`gas status` and a start beside it show the five last active). Start new work from the door, or resume
+one of the roots it named:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
+gas work
+gas claude --new-work
+gas claude --resume <root>
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
@@ -614,7 +634,9 @@ beside its target and renamed over it, so open editors and file watchers keep
 working. A file you changed since the last pull is never overwritten or
 deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
-(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+(`kept yours`), and with `start --interactive` so does the bottom row of
+Claude Code's screen, once per file, beside the turn's hold as the door keeps
+it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
@@ -626,6 +648,10 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
+`gas claude` says so, and by whom for a stop. That gateway takes no other
+work: restart it (`sudo systemctl restart gas-gateway`) for a new session.
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

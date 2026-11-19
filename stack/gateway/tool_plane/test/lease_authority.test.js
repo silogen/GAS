@@ -646,6 +646,32 @@ test("a child that names its own user brings its own uid; one that names none in
   });
 });
 
+test("listResumableRoots says when each root started, was last used and expires, the last used first", async () => {
+  let now = 1_000;
+  await withStore(
+    (store) => {
+      const root = (id) => store.apply({ command_id: `mint:${id}`, op: LEASE_OP.mint, lease_id: id, principal_user: "alice" });
+      root("La");
+      now = 1_010;
+      root("Lb");
+      mint(store, "Lchild", "Lb");
+      now = 1_050;
+      const listed = store.listResumableRoots({ user: "alice" });
+      assert.deepEqual(
+        listed.map(({ lease_id, started_at, last_active, expires_at }) => ({ lease_id, started_at, last_active, expires_at })),
+        [
+          { lease_id: "Lb", started_at: 1_010, last_active: 1_010, expires_at: 1_110 },
+          { lease_id: "La", started_at: 1_000, last_active: 1_000, expires_at: 1_100 },
+        ],
+        "a child is no root of its own",
+      );
+      now = 1_105;
+      assert.deepEqual(store.listResumableRoots({ user: "alice" }).map((c) => c.lease_id), ["Lb"], "an expired root is not resumable");
+    },
+    { clock: () => now, ttlSec: 100 },
+  );
+});
+
 test("listResumableRoots is identity-scoped; empty user list is all stamped-or-not roots", async () => {
   await withStore((store) => {
     store.apply({
