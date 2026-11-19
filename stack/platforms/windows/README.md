@@ -79,8 +79,12 @@ gateway over loopback with a bearer token, its own tools that touch the
 machine are disallowed, and its commands and file tools still run in the
 VM. `claude` then runs it there, `-Prompt` as a `-p` run.
 
-A turn that asks for changes (fix, edit, write, create) is held for approval.
-`claude` waits; in a second terminal:
+As on a Linux developer desk, `start` uses the interactive catalog
+(`catalog/interactive.catalog.json`): reading, changing, building and testing
+code in the workspace need no approval, and a turn that pushes is held for
+it. `start -Catalog production` takes the catalog for unattended jobs
+(`catalog/deskside.catalog.json`), which holds every change too. A held
+turn waits; in a second terminal:
 
 ```powershell
 stack\platforms\windows\gas.cmd approve              # list what is held
@@ -96,6 +100,7 @@ in the VM is synced back at session end (`gas.cmd stop`). As on Linux, the
 agent does not see your other files.
 
 Options: `-Model <id>` and `-Upstream <url>` pick the model and its endpoint;
+`-Catalog interactive|production` the catalog (above);
 `-NoDefenseClaw` runs without DefenseClaw (the gateway then judges commands
 with the AMD rules alone). `GAS_HOME` moves everything (default
 `%USERPROFILE%\.gas`); `DEFENSECLAW_PORT` (18970) moves DefenseClaw's port;
@@ -153,7 +158,38 @@ low-integrity one that took the name. `gas.cmd e2e` checks all of this from
 a low-integrity process.
 
 
-## Limitations
+## Gaps to Linux
+
+The governance is Linux's: the same broker, receipts, catalog (the
+interactive one by default), policies, AMD rules, DefenseClaw, approver and
+session microVM. What differs, and why:
+
+| Area | Linux | Windows today | Why |
+|------|-------|---------------|-----|
+| Service accounts | broker, sandbox helper, gateway, approver, credential proxy each run as their own account (`install_service_accounts.sh`) | all run as you; only the gateway is set apart, at low integrity (above). Any other program you run can reach the broker and the approver, and so can Claude Code with `HARNESS_IN_VM=0` (on the host, at medium; its own tools that touch the machine are disallowed) | creating accounts needs an administrator |
+| What the gateway can read | what its own account may | everything you can read: low integrity stops writes up, not reads | as above |
+| Who approves | the approvers the operator names at install (`--approver <user>`, group `gas-approvers`), named by the kernel; nobody approves their own session's request (`self_approval`) beyond the plans `APPROVER_SELF_APPROVE` allows, which the developer approves on their own socket (`gas-ask`). Like a Windows standard user, whose UAC prompt asks for an administrator's credentials | you approve your own session's requests, like an administrator answering a UAC consent prompt, recorded under the name `gas.cmd approve` sends (`approver_source: claimed`); no `gas-ask` socket, so held plans and questions go to `gas.cmd approve` too. The broker records every decision, and the gateway cannot approve (it cannot open the admin pipe) | the approver runs as you, so a check it made against you could be bypassed by you; refusing self-approval needs an approver account, and the approver and broker under accounts of their own, which an administrator creates |
+| Services and the session door | system services, started at boot and restarted on failure; `gas claude` starts or rejoins the session at the door; `gas work` lists the work to resume | `start` and `stop` run one session's processes by hand: nothing restarts after a crash, a logoff or a reboot; no `work` command (`start` lists the work to resume when it asks) | installing services needs an administrator |
+| Desk users | the accounts in `GATEWAY_DESK_USERS_FILE` start the session at the door | one; tried with one. A second Windows user would run their own processes: the pipes are named per user, but DefenseClaw's port (and with `HARNESS_IN_VM=0` the gateway's) is machine-wide | no door (above) |
+| Ledger checkpoints | signed with a key in the TPM (`install_ledger_key.sh`) for a witness to hold | off: the ledger is not signed | the key installer uses Linux's TPM tools; not ported |
+| Ledger to Splunk | `splunk/ship_ledger.mjs`, run by hand as the broker's user | not tried | |
+| Pushes and credentials | the credential proxy with the person sign-in (`gas_signin.mjs`) and the GitHub App token; an approved push goes out through the gateway's egress hop | not wired: an approved push has no credential and fails | not ported yet |
+| `GAS_PROFILE=production` | the installed desk's profile | refused at start (`GAS_LAYOUT=user`, the keyword classifier, unsigned checkpoints); `gas.ps1` sets what Linux's interactive harness needs instead: `GAS_UNGOVERNED_TOOLS=refuse` unless you set another value, Claude Code offered only the gateway's tools and its todo list | follows from the rows above |
+| Where commands run | host AXIS or the session microVM | the session microVM only, so Linux commands only: no PowerShell, MSVC or .NET in the sandbox | host AXIS on Windows waits on MXC ([`experiments/windows_native/README.md`](../../../experiments/windows_native/README.md#host-axis-on-native-windows)) |
+| Sandbox helper | the Rust `sandbox-helper`; bubblewrap limits what the VMM process can reach | the Go prototype in `experiments/windows_native/ovmm`; the OpenVMM process runs in a kill-on-close job object, no further confinement (the agent's commands are still confined by the VM and AXIS; a compromised VMM process is not) | the Rust helper is Linux only today |
+| Catalog file effects | the `openat2` file applier | refused (`file_effects_linux_only`) | `openat2` is Linux's |
+| Outside stdio MCP servers | each in `GAS_MCP_SERVERS` runs as its own account under AXIS | not started unless its entry says `"contain": false`, and then it runs as you, beside the gateway, recorded as uncontained; HTTP servers work as on Linux | no host AXIS |
+| Harnesses | Claude Code, `GAS_HARNESS=opencode`, `copilot-cli` | Claude Code only | the harness drive is built for Claude Code; the others are not tried |
+| Optional features | `GAS_PROJECT_MEMORY`, `GAS_REGISTRY_HOP`, `GAS_SKILLS`, the default `delegate` harness | refused at start (`GAS_DELEGATE=on` needs `GAS_DELEGATE_HARNESS`: the default is a bash script) | not ported |
+| Claude Code hook, semantic router, device sampler | `CLAUDE_HOOK=log`, `LEMON_ROUTER`, the GPU and power sampler | not wired (the sampler reads `/proc` and `/sys`) | not ported |
+| Session start | ≈55 ms from the snapshot template, ≈145 ms cold (`isolation_sandbox/README.md`) | about 1 s, cold boot only; a session's first command waits for it | OpenVMM save/restore not used yet |
+
+`gas.cmd e2e` runs under the deskside catalog, as Linux's
+`halo_claude_session_microvm_e2e.sh` does: under the interactive one the
+keyword classifier puts its first turn, which also tries a write, in
+Development rather than Investigation.
+
+## Other limitations
 
 Tested on one machine: a Ryzen 7 PRO 7840U laptop, Windows 11 24H2 build
 26100.9711, Node 22.23, Claude Code 2.1.317, Lemonade with Qwen3-8B on the
@@ -162,63 +198,11 @@ managed device; enterprise policy may forbid virtualization.
 
 - **One terminal per session.** A second `claude` is refused while one is
   attached, as on Linux.
-- **Linux commands only.** Commands run in the Linux guest; Windows tools
-  (PowerShell, MSVC, .NET) are not available inside the sandbox. That needs
-  host AXIS on Windows, which waits on MXC (see
-  [`experiments/windows_native/README.md`](../../../experiments/windows_native/README.md#host-axis-on-native-windows)).
-- **Sandbox helper is a prototype.** The host side is the Go helper in
-  `experiments/windows_native/ovmm`, not the Rust `sandbox-helper` (Linux
-  only today). The OpenVMM process runs in a kill-on-close job object with
-  no further confinement; the agent's commands are still confined by the VM
-  and AXIS, a compromised VMM process is not.
-- **Broker and approver run as you.** On Linux each runs as its own user.
-  Here the gateway, at low integrity, cannot write to them or the ledger
-  (above), but any other program you run can, as on Linux with
-  `GAS_LAYOUT=user`. So can Claude Code with `HARNESS_IN_VM=0`, which runs
-  on the host as you, at medium; its own tools that touch the machine are
-  disallowed. The agent's commands, in the VM, cannot reach any of them.
-- **You can approve your own requests.** On Linux the kernel tells the
-  approver which account approves, only members of `gas-approvers` can, and
-  nobody approves a request from their own session (`self_approval`) beyond
-  what `APPROVER_SELF_APPROVE` allows. Windows named pipes carry no such
-  credentials: whoever runs `gas.cmd approve` as you is recorded under the
-  name they send (`approver_source: claimed`), and the request they approve
-  may be their own session's. The broker still records every decision, and
-  the gateway cannot approve (it cannot open the admin pipe). There is no
-  developer pipe for `gas-ask` (`APPROVER_REQUESTER_SOCKET`) either: held
-  plans and questions are decided with `gas.cmd approve`.
-- **Started by hand, not installed as services.** On Linux the broker,
-  helper, gateway and approver are system services, started at boot and
-  restarted when they fail, and `gas claude` starts or rejoins the session
-  at the session door. Here `start` and `stop` run one session's processes
-  as you: nothing restarts after a crash, a logoff or a reboot, and there is
-  no `work` command (`start` lists the work to resume when it asks).
-- **One desk user per machine.** Linux's door lets the accounts in
-  `GATEWAY_DESK_USERS_FILE` start the session. Here each Windows user would
-  run their own processes; the pipes are named per user, but DefenseClaw's
-  port (and with `HARNESS_IN_VM=0` the gateway's) is machine-wide. Tried with
-  one user only.
-- **Claude Code only.** The harness drive holds Claude Code; the other
-  harness profiles (`GAS_HARNESS=opencode`, `copilot-cli`) are not built or
-  tried here.
-- **The ledger stays on the machine, unsigned.** Linux signs ledger
-  checkpoints with a key in the TPM (`install_ledger_key.sh`, with sudo)
-  for a witness to hold; Windows has no such step, so the broker runs with
-  checkpoints off. Shipping the ledger to Splunk (`splunk/ship_ledger.mjs`,
-  which Linux runs by hand as the broker's user) is not tried here.
-- **Catalog file effects are off.** The file applier needs Linux `openat2`;
-  on Windows those requests are refused with `file_effects_linux_only`.
-- **Outside stdio MCP servers are not contained.** On Linux each one in
-  `GAS_MCP_SERVERS` runs as its own account under AXIS; here there is no host
-  AXIS, so the gateway does not start one unless its entry says
-  `"contain": false`, and then it runs as you, beside the gateway, recorded as
-  uncontained. HTTP servers work as on Linux.
 - **The corporate proxy blocks the host tools.** On the AMD network, Zscaler
   cuts off the download of `gas-windows-host-<tag>.tar.gz` (unsigned `.exe`
   files) just before the end; `install` then reports a sha256 mismatch and
-  points here. Until
-  that is cleared, take the archive from a machine that has it with
-  `install -From <dir>`.
+  points here. Until that is cleared, take the archive from a machine that
+  has it with `install -From <dir>`.
 - **The release is a preview.** Each `windows-v*` release is a GitHub
   prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
@@ -233,13 +217,3 @@ managed device; enterprise policy may forbid virtualization.
 - **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.
-- **The development profile.** `gas.ps1` never sets `GAS_PROFILE=production`,
-  which would refuse to start here anyway (`GAS_LAYOUT=user`, the keyword
-  classifier, no signed ledger checkpoints). In its place `gas.ps1` sets what Linux's interactive harness
-  needs: `GAS_UNGOVERNED_TOOLS=refuse` unless you set another value, with
-  Claude Code offered only the gateway's tools and its todo list (above).
-- **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
-  first command waits for it.
-- **Not wired yet:** the Claude Code hook (`CLAUDE_HOOK=log`), the credential
-  proxy with its person sign-in (`gas_signin.mjs`) and GitHub App token, the
-  semantic router, and the device sampler (it reads `/proc` and `/sys`).
