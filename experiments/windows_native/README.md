@@ -309,6 +309,8 @@ Still open:
    Creating those users on Windows needs an administrator, so here they run
    as the desk user and only the gateway runs below it, at low integrity:
    the gateway cannot write to them, another program of the desk user can.
+   Named pipes carry no peer credentials, so the approver records the name
+   an approver sends and cannot refuse a self-approval as Linux does.
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
@@ -348,7 +350,7 @@ inside the sandbox need host AXIS, which waits on MXC.
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
 | Claude Code | works, in the session VM | the Linux build on the harness drive, on a terminal (`start_harness`, `attach_terminal`); on the host with `HARNESS_IN_VM=0`, where `-p` mode needs `MCP_CONNECTION_NONBLOCKING=false` |
-| Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
+| Approver service | works | named pipes, as the desk user (`gas.cmd approve`); approvers recorded by the name they send, no self-approval check, no `gas-ask` pipe |
 | Broker (ledger writer, receipts) | works | named pipes, as the desk user; the gateway at low integrity |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
