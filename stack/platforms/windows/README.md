@@ -177,6 +177,35 @@ managed device; enterprise policy may forbid virtualization.
   `GAS_LAYOUT=user`. So can Claude Code with `HARNESS_IN_VM=0`, which runs
   on the host as you, at medium; its own tools that touch the machine are
   disallowed. The agent's commands, in the VM, cannot reach any of them.
+- **You can approve your own requests.** On Linux the kernel tells the
+  approver which account approves, only members of `gas-approvers` can, and
+  nobody approves a request from their own session (`self_approval`) beyond
+  what `APPROVER_SELF_APPROVE` allows. Windows named pipes carry no such
+  credentials: whoever runs `gas.cmd approve` as you is recorded under the
+  name they send (`approver_source: claimed`), and the request they approve
+  may be their own session's. The broker still records every decision, and
+  the gateway cannot approve (it cannot open the admin pipe). There is no
+  developer pipe for `gas-ask` (`APPROVER_REQUESTER_SOCKET`) either: held
+  plans and questions are decided with `gas.cmd approve`.
+- **Started by hand, not installed as services.** On Linux the broker,
+  helper, gateway and approver are system services, started at boot and
+  restarted when they fail, and `gas claude` starts or rejoins the session
+  at the session door. Here `start` and `stop` run one session's processes
+  as you: nothing restarts after a crash, a logoff or a reboot, and there is
+  no `work` command (`start` lists the work to resume when it asks).
+- **One desk user per machine.** Linux's door lets the accounts in
+  `GATEWAY_DESK_USERS_FILE` start the session. Here each Windows user would
+  run their own processes; the pipes are named per user, but DefenseClaw's
+  port (and with `HARNESS_IN_VM=0` the gateway's) is machine-wide. Tried with
+  one user only.
+- **Claude Code only.** The harness drive holds Claude Code; the other
+  harness profiles (`GAS_HARNESS=opencode`, `copilot-cli`) are not built or
+  tried here.
+- **The ledger stays on the machine, unsigned.** Linux signs ledger
+  checkpoints with a key in the TPM (`install_ledger_key.sh`, with sudo)
+  for a witness to hold; Windows has no such step, so the broker runs with
+  checkpoints off. Shipping the ledger to Splunk (`splunk/ship_ledger.mjs`,
+  which Linux runs by hand as the broker's user) is not tried here.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
 - **Outside stdio MCP servers are not contained.** On Linux each one in
@@ -212,5 +241,5 @@ managed device; enterprise policy may forbid virtualization.
 - **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
   first command waits for it.
 - **Not wired yet:** the Claude Code hook (`CLAUDE_HOOK=log`), the credential
-  proxy and GitHub App token, the semantic router, and the device sampler
-  (it reads `/proc` and `/sys`).
+  proxy with its person sign-in (`gas_signin.mjs`) and GitHub App token, the
+  semantic router, and the device sampler (it reads `/proc` and `/sys`).
