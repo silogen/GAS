@@ -34,6 +34,9 @@ When `harness_http_unix` is set on the helper, guest `axis-channel guest-proxy`
 listens on `127.0.0.1:13400` and dials vsock CID 2 port `HARNESS_VSOCK_PORT`
 (10241). The helper splices those bytes to the gateway unix HTTP socket. No
 NIC. Completions leave only through that vsock. The helper does not parse HTTP.
+A side that closes is closed on the other at once: the gateway drops an idle
+keep-alive connection after 5 s, less than a slow model takes to answer, and
+the harness's next request must not go out on it to a reset.
 Product default is `HARNESS_IN_VM=1` (harness uid 10000 in this VM).
 `HARNESS_IN_VM=0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`).
 
