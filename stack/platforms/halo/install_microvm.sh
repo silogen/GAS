@@ -89,6 +89,11 @@ else
   say "no claude on PATH: no harness tree, so the session VM has no claude to start"
 fi
 
+# The read-only skills drive: the same set and pin GAS's launcher uses.
+if [ -n "${GAS_SKILLS_DIR:-}" ] && [ -n "${GAS_SKILLS_DIGEST:-}" ]; then
+  say "skill set for the helper: backend.skills_source $GAS_SKILLS_DIR, backend.skills_digest $GAS_SKILLS_DIGEST"
+fi
+
 say "boot smoke test (5 calls in a Firecracker sandbox)"
 # The helper's unix sockets live under TMPDIR and must stay under 108 bytes.
 TMPDIR=/tmp ARTIFACTS="$OUT" N=5 bash "$SBX/scripts/e2e-firecracker.sh"

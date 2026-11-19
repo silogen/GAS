@@ -44,6 +44,8 @@ const TOKEN_DRIVE_BYTES: usize = 4096;
 const TEMPLATE_DIR: &str = "sbx-template";
 /// Swept like a sandbox, so each helper start packs the harness tree afresh.
 const HARNESS_DIR: &str = "sbx-harness";
+/// Swept like a sandbox, so each helper start copies and hashes the skill set afresh.
+const SKILLS_DIR: &str = "sbx-skills";
 /// 519 is X86_FEATURE_SHSTK (CPUID 7.0 ECX bit 7). KVM exposes CET to guests
 /// since Linux 6.18, but Firecracker 1.13 snapshots do not carry its state: a
 /// clone whose kernel enabled shadow stacks faults on its first XRSTORS.
@@ -56,6 +58,10 @@ const TOKEN_DRIVE: &str = "token.img";
 /// Read-only harness tree, one image for every VM like the rootfs.
 /// Firecracker `is_read_only: true`; guest mounts `ro`.
 const HARNESS_DRIVE: &str = "harness.ext4";
+/// Read-only skill set, one image for every VM; only when `skills_source` is set.
+const SKILLS_DRIVE: &str = "skills.ext4";
+/// The set is at most `skills::MAX_TOTAL_BYTES` in `skills::MAX_FILES` files.
+const SKILLS_SIZE_MIB: u64 = 8;
 const VSOCK_SOCKET: &str = "vsock.sock";
 const API_TIMEOUT: Duration = Duration::from_secs(60);
 // Where a jailed Firecracker sees its files (see `firecracker_command`).
@@ -63,6 +69,7 @@ const JAIL_FIRECRACKER: &str = "/firecracker";
 const JAIL_KERNEL: &str = "/vmlinux";
 const JAIL_ROOTFS: &str = "/rootfs.ext4";
 const JAIL_HARNESS: &str = "/harness.ext4";
+const JAIL_SKILLS: &str = "/skills.ext4";
 const JAIL_SANDBOX: &str = "/sandbox";
 const JAIL_TEMPLATE: &str = "/template";
 
@@ -91,6 +98,7 @@ pub struct Launched {
     pub terminal: Option<UnixListener>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Backend {
     Firecracker {
         config: FirecrackerConfig,
@@ -198,12 +206,15 @@ impl Backend {
                         )));
                     }
                 }
-                let template = build_candidate_state(&mut fc, state_dir, boot_timeout).await?;
+                let (template, (skills_digest, skills_refused)) =
+                    build_candidate_state(&mut fc, state_dir, boot_timeout).await?;
                 Ok(Self::Firecracker {
                     config: fc,
                     image: ImageRef {
                         kernel_sha256: Some(kernel),
                         rootfs_sha256: Some(rootfs),
+                        skills_digest,
+                        skills_refused,
                     },
                     template,
                 })
@@ -533,31 +544,43 @@ async fn prepare_drives(
     )
 }
 
-/// Builds the shared harness image and, when configured, the snapshot
-/// template. Both live at fixed paths under `state_dir`, so a candidate that
-/// fails clears them: `auto` may then try another Firecracker candidate. A
-/// failed template moves to `sbx-template-failed-<n>`, keeping its
-/// `console.log`; the next helper start sweeps it like any `sbx-` dir.
+/// Builds the shared harness image, the skills image when configured, and,
+/// when configured, the snapshot template, which then has the skills drive.
+/// All live at fixed paths under `state_dir`, so a candidate that fails
+/// clears them: `auto` may then try another Firecracker candidate. A failed
+/// template moves to `sbx-template-failed-<n>`, keeping its `console.log`;
+/// the next helper start sweeps it like any `sbx-` dir. Returns the template,
+/// and the skill set's digest or the reason it was refused.
 async fn build_candidate_state(
     fc: &mut FirecrackerConfig,
     state_dir: &Path,
     boot_timeout: Duration,
-) -> Result<Option<Template>, HelperError> {
+) -> Result<(Option<Template>, (Option<String>, Option<String>)), HelperError> {
     let built = async {
         fc.harness_image = build_shared_harness(fc, &state_dir.join(HARNESS_DIR)).await?;
-        if fc.snapshot_template {
-            build_template(fc, &state_dir.join(TEMPLATE_DIR), boot_timeout)
-                .await
-                .map(Some)
+        let skills = build_shared_skills(fc, &state_dir.join(SKILLS_DIR)).await?;
+        let skills = match skills {
+            Skills::Unset => (None, None),
+            Skills::Packed { image, digest } => {
+                fc.skills_image = Some(image);
+                (Some(digest), None)
+            }
+            Skills::Refused(reason) => (None, Some(reason)),
+        };
+        let template = if fc.snapshot_template {
+            Some(build_template(fc, &state_dir.join(TEMPLATE_DIR), boot_timeout).await?)
         } else {
-            Ok(None)
-        }
+            None
+        };
+        Ok((template, skills))
     }
     .await;
     let Err(error) = built else {
         return built;
     };
+    fc.skills_image = None;
     let _ = fs::remove_dir_all(state_dir.join(HARNESS_DIR));
+    let _ = fs::remove_dir_all(state_dir.join(SKILLS_DIR));
     let template = state_dir.join(TEMPLATE_DIR);
     if !template.exists() {
         return Err(error);
@@ -603,6 +626,77 @@ async fn build_shared_harness(
         "harness image ready"
     );
     Ok(image)
+}
+
+/// The skill set as the helper found it at start.
+enum Skills {
+    /// No `skills_source`: no drive.
+    Unset,
+    /// Packed from a copy whose digest is the pin.
+    Packed { image: PathBuf, digest: String },
+    /// Configured but refused, and why. Every sandbox boots without the drive,
+    /// and the handle and `describe` carry the reason, so a launcher can
+    /// leave the set out of the model's prompt or stop.
+    Refused(String),
+}
+
+/// Packs the skill set once per helper start, from a private copy whose
+/// digest is the pin, so the drive holds exactly the bytes that were hashed.
+/// A set that is refused or does not hash to its pin leaves no drive; only
+/// a state dir the helper cannot create stops it.
+async fn build_shared_skills(
+    config: &FirecrackerConfig,
+    dir: &Path,
+) -> Result<Skills, HelperError> {
+    let (Some(source), Some(pin)) = (&config.skills_source, &config.skills_digest) else {
+        return Ok(Skills::Unset);
+    };
+    let started = Instant::now();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| HelperError::Config(format!("skills dir: {error}")))?;
+    let tree = dir.join("tree");
+    let packed = pack_skills(config, source, pin, dir, &tree).await;
+    let _ = fs::remove_dir_all(&tree);
+    match packed {
+        Ok((image, digest)) => {
+            tracing::info!(
+                image = %image.display(),
+                digest = %digest,
+                build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "skills image ready"
+            );
+            Ok(Skills::Packed { image, digest })
+        }
+        Err(reason) => {
+            tracing::error!(%reason, "skill set refused: sandboxes boot without the skills drive");
+            Ok(Skills::Refused(reason))
+        }
+    }
+}
+
+/// Copies `source` into `tree`, checks the copy against `pin`, and packs it
+/// into `dir`; the error is the reason the set is refused.
+async fn pack_skills(
+    config: &FirecrackerConfig,
+    source: &Path,
+    pin: &str,
+    dir: &Path,
+    tree: &Path,
+) -> Result<(PathBuf, String), String> {
+    let digest = crate::skills::stage(source, tree)
+        .map_err(|reason| format!("skills_source {}: {reason}", source.display()))?;
+    if !digest.eq_ignore_ascii_case(pin) {
+        return Err(format!(
+            "skills digest mismatch: expected {pin}, found {digest}"
+        ));
+    }
+    let image = dir.join(SKILLS_DRIVE);
+    build_skills_image(config, &image, tree)
+        .await
+        .map_err(|error| format!("skills image: {error}"))?;
+    Ok((image, digest))
 }
 
 /// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
@@ -689,6 +783,9 @@ fn jail_args(
     bind("--ro-bind", &config.kernel, JAIL_KERNEL);
     bind("--ro-bind", &config.rootfs, JAIL_ROOTFS);
     bind("--ro-bind", &config.harness_image, JAIL_HARNESS);
+    if let Some(skills) = &config.skills_image {
+        bind("--ro-bind", skills, JAIL_SKILLS);
+    }
     bind("--bind", dir, JAIL_SANDBOX);
     if let Some(template) = template_dir {
         bind("--ro-bind", template, JAIL_TEMPLATE);
@@ -796,6 +893,22 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             config.harness_image.clone(),
         )
     };
+    let mut drives = vec![
+        json!({"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true}),
+        json!({"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false}),
+        json!({"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true}),
+        json!({"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true}),
+    ];
+    if let Some(skills) = &config.skills_image {
+        let skills = if config.jail.enabled {
+            PathBuf::from(JAIL_SKILLS)
+        } else {
+            skills.clone()
+        };
+        drives.push(
+            json!({"drive_id": "skills", "path_on_host": skills, "is_root_device": false, "is_read_only": true}),
+        );
+    }
     json!({
         "boot-source": {
             "kernel_image_path": kernel,
@@ -811,12 +924,7 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
                 config.boot_args_extra
             ).split_whitespace().collect::<Vec<_>>().join(" "),
         },
-        "drives": [
-            {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true},
-            {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
-            {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
-            {"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true},
-        ],
+        "drives": drives,
         "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
     })
@@ -924,6 +1032,50 @@ async fn build_harness_image(
     if !output.status.success() {
         return Err(HelperError::Unavailable(format!(
             "mkfs.ext4 harness failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Read-only Firecracker drive for the skill set, from the staged copy.
+/// `is_read_only: true` in vm.json; the guest mounts it `ro` at `/skills`.
+async fn build_skills_image(
+    config: &FirecrackerConfig,
+    image: &Path,
+    tree: &Path,
+) -> Result<(), HelperError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(image)
+        .map_err(internal)?;
+    file.set_len(SKILLS_SIZE_MIB * 1024 * 1024)
+        .map_err(internal)?;
+    drop(file);
+    let output = Command::new(&config.mkfs_ext4)
+        .args([
+            "-q",
+            "-F",
+            "-L",
+            "skills",
+            "-O",
+            "^has_journal",
+            "-E",
+            "root_owner=0:0,nodiscard",
+            "-d",
+        ])
+        .arg(tree)
+        .arg(image)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| HelperError::Unavailable(format!("mkfs.ext4 skills: {error}")))?;
+    if !output.status.success() {
+        return Err(HelperError::Unavailable(format!(
+            "mkfs.ext4 skills failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
@@ -1143,6 +1295,9 @@ mod tests {
             harness_source: None,
             harness_size_mib: 64,
             harness_image: "/state/sbx-harness/harness.ext4".into(),
+            skills_source: None,
+            skills_digest: None,
+            skills_image: None,
             mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
             boot_args_extra: String::new(),
             snapshot_template: false,
@@ -1194,6 +1349,145 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(TEMPLATE_BOOT_ARGS));
+    }
+
+    #[test]
+    fn a_skill_set_is_a_fifth_read_only_drive_shared_by_every_vm() {
+        let mut config = fc_config();
+        config.skills_image = Some("/state/sbx-skills/skills.ext4".into());
+        let vm = vm_config(&config, false);
+        let drives = vm["drives"].as_array().unwrap();
+        let ids: Vec<&str> = drives
+            .iter()
+            .map(|d| d["drive_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["rootfs", "workspace", "token", "harness", "skills"],
+            "sandbox-attach mounts vde at /skills"
+        );
+        assert_eq!(drives[4]["is_read_only"], true);
+        assert_eq!(drives[4]["path_on_host"], "/state/sbx-skills/skills.ext4");
+        let template = vm_config(&config, true);
+        assert_eq!(
+            template["drives"][4], vm["drives"][4],
+            "the template's snapshot has the drive its clones open"
+        );
+
+        config.jail.enabled = true;
+        assert_eq!(
+            vm_config(&config, false)["drives"][4]["path_on_host"],
+            "/skills.ext4"
+        );
+        let args = jail_args(&config, Path::new("/state/sbx-1"), None);
+        let binds: Vec<String> = args
+            .windows(3)
+            .filter(|w| w[0] == "--ro-bind")
+            .map(|w| format!("{} {}", w[1].to_string_lossy(), w[2].to_string_lossy()))
+            .collect();
+        assert!(
+            binds.contains(&"/state/sbx-skills/skills.ext4 /skills.ext4".to_owned()),
+            "{binds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_skills_image_holds_the_pinned_set_and_a_refused_set_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sbx-skillsimg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("set/review/scripts")).unwrap();
+        fs::write(
+            root.join("set/review/SKILL.md"),
+            "---\nname: review\ndescription: Review.\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("set/review/scripts/check.sh"),
+            "#!/bin/sh\necho checked\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            root.join("set/review/scripts/check.sh"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let pin = crate::skills::stage(&root.join("set"), &root.join("pin-tree")).unwrap();
+
+        let mut config = fc_config();
+        assert!(matches!(
+            build_shared_skills(&config, &root.join("none"))
+                .await
+                .unwrap(),
+            Skills::Unset
+        ));
+        assert!(!root.join("none").exists(), "no set, no drive");
+
+        config.skills_source = Some(root.join("set"));
+        config.skills_digest = Some(pin.to_uppercase().replacen("SHA256:", "sha256:", 1));
+        let Skills::Packed { image, digest } = build_shared_skills(&config, &root.join(SKILLS_DIR))
+            .await
+            .unwrap()
+        else {
+            panic!("the pinned set is packed");
+        };
+        assert_eq!(image, root.join(SKILLS_DIR).join(SKILLS_DRIVE));
+        assert_eq!(
+            digest, pin,
+            "the handle reports the digest the helper computed"
+        );
+        assert!(
+            !root.join(SKILLS_DIR).join("tree").exists(),
+            "only the image is kept"
+        );
+        let debug = |request: &str| {
+            let out = std::process::Command::new(debugfs)
+                .args(["-R", request])
+                .arg(&image)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(
+            debug("cat /review/scripts/check.sh"),
+            "#!/bin/sh\necho checked\n"
+        );
+        assert!(debug("stat /review/scripts/check.sh").contains("Mode:  0755"));
+        assert!(debug("stat /review/SKILL.md").contains("Mode:  0644"));
+
+        config.skills_digest = Some(format!("sha256:{}", "0".repeat(64)));
+        let Skills::Refused(reason) = build_shared_skills(&config, &root.join("sbx-skills-wrong"))
+            .await
+            .unwrap()
+        else {
+            panic!("a wrong pin is refused, not fatal");
+        };
+        assert!(
+            reason.contains("skills digest mismatch") && reason.contains(&pin),
+            "{reason}"
+        );
+        assert!(
+            !root.join("sbx-skills-wrong").join(SKILLS_DRIVE).exists(),
+            "nothing is packed"
+        );
+        assert!(!root.join("sbx-skills-wrong").join("tree").exists());
+
+        std::os::unix::fs::symlink("/etc/shadow", root.join("set/review/shadow")).unwrap();
+        config.skills_digest = Some(pin.clone());
+        let Skills::Refused(reason) = build_shared_skills(&config, &root.join("sbx-skills-link"))
+            .await
+            .unwrap()
+        else {
+            panic!("a link is refused, not fatal");
+        };
+        assert!(reason.contains("symlink: review/shadow"), "{reason}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1334,10 +1628,11 @@ mod tests {
 
         let mut second = fc_config();
         second.harness_source = Some(root.join("tree"));
-        let template = build_candidate_state(&mut second, &state, Duration::from_secs(5))
+        let (template, skills) = build_candidate_state(&mut second, &state, Duration::from_secs(5))
             .await
             .unwrap();
         assert!(template.is_none());
+        assert_eq!(skills, (None, None));
         assert_eq!(
             second.harness_image,
             state.join(HARNESS_DIR).join(HARNESS_DRIVE)
