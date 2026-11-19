@@ -86,6 +86,14 @@ ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADER
   [LIVEB_N=3] bash scripts/halo_claude_sibling_revoke_liveb.sh
 ```
 
+These two and the live e2e below start their own gateway on a loopback port
+(`GATEWAY_PORT`: 13410 for Live-A, 13411 for Live-B, 13412 for the live e2e;
+`PROXY_PORT`, 13399, for its `PLANE=stdio`) and stop if it does not listen
+there, so a port that an installed gateway holds ends the run instead of
+reaching that gateway. DefenseClaw is one of the default admission engines:
+each script starts the stand-in `shared/testing/fake_defenseclaw_marker.js`,
+which allows every call, on a free port, and asks no DefenseClaw on the host.
+
 ## Live e2e with Claude Code (`halo_claude_session_microvm_e2e.sh`)
 
 A real `claude -p`, two governed turns in one session, the tool plane backed

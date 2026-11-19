@@ -80,6 +80,29 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID (firecracker, snapshot template)"
 
+# DefenseClaw is one of the default admission engines: a stand-in that allows
+# every call, on a port of its own, so no DefenseClaw on this host is asked.
+free_port() {
+  local p="$1"
+  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
+  echo "$p"
+}
+DC_PORT="$(free_port 18990)"
+printf 'tok\n' > "$D/dc.token"
+node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port "$DC_PORT" --marker "no-marker-$$" --log "$D/defenseclaw.jsonl" 2> "$D/defenseclaw.err" &
+DC_PID=$!
+for _ in $(seq 1 50); do curl -sf -m 1 "http://127.0.0.1:$DC_PORT/health" >/dev/null && break; sleep 0.1; done
+kill -0 "$DC_PID" 2>/dev/null && curl -sf -m 1 "http://127.0.0.1:$DC_PORT/health" >/dev/null \
+  || { kill "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/defenseclaw.err"; echo "DefenseClaw stand-in did not listen on $DC_PORT" >&2; exit 1; }
+export DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
+
+# wait_listening PID LOG LINE: the process logged LINE, which it does once it
+# listens; a port another process holds must stop the run, not reach that one.
+wait_listening() {
+  for _ in $(seq 1 300); do grep -qF "$3" "$2" && return 0; kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
+  grep -qF "$3" "$2"
+}
+
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
@@ -89,21 +112,25 @@ FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" LEM
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 
 if [ "$PLANE" = unified ]; then
+  GATEWAY_PORT="${GATEWAY_PORT:-13412}"
   MCP_TOKEN="tok-$(date +%s)-$$"
-  env "${FRONT_ENV[@]}" GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT=13400 \
+  env "${FRONT_ENV[@]}" GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GATEWAY_PORT" \
     node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
   GW_PID=$!
-  sleep 2
-  echo "unified gateway pid=$GW_PID on 127.0.0.1:13400"
-  export ANTHROPIC_BASE_URL="http://127.0.0.1:13400"
+  wait_listening "$GW_PID" "$D/gw.log" "unified daemon on 127.0.0.1:$GATEWAY_PORT " \
+    || { kill "$GW_PID" "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/gw.log"; echo "the gateway did not listen on 127.0.0.1:$GATEWAY_PORT (GATEWAY_PORT)" >&2; exit 1; }
+  echo "unified gateway pid=$GW_PID on 127.0.0.1:$GATEWAY_PORT"
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:$GATEWAY_PORT"
   cat > "$D/.mcp.json" <<JSON
-{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:13400/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
+{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:$GATEWAY_PORT/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
 JSON
 else
-  env "${FRONT_ENV[@]}" LEMON_PROXY_PORT=13399 node "$ROOTDIR/gateway/inference_plane/server.js" > "$D/gw.log" 2>&1 &
+  PROXY_PORT="${PROXY_PORT:-13399}"
+  env "${FRONT_ENV[@]}" LEMON_PROXY_PORT="$PROXY_PORT" node "$ROOTDIR/gateway/inference_plane/server.js" > "$D/gw.log" 2>&1 &
   GW_PID=$!
-  sleep 2
-  echo "inference proxy pid=$GW_PID on :13399; stdio tool plane per claude process"
+  wait_listening "$GW_PID" "$D/gw.log" "listening on http://127.0.0.1:$PROXY_PORT " \
+    || { kill "$GW_PID" "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/gw.log"; echo "the inference proxy did not listen on 127.0.0.1:$PROXY_PORT (PROXY_PORT)" >&2; exit 1; }
+  echo "inference proxy pid=$GW_PID on :$PROXY_PORT; stdio tool plane per claude process"
   ROOT=$(node -e '
 import("'"$ROOTDIR"'/gateway/tool_plane/sqlite_events.js").then(async(m)=>{
   const {SessionIdentity}=await import("'"$ROOTDIR"'/gateway/tool_plane/identity.js");
@@ -117,7 +144,7 @@ import("'"$ROOTDIR"'/gateway/tool_plane/sqlite_events.js").then(async(m)=>{
   # Resume is explicit: each claude process's stdio tool plane refuses every
   # call (resume_unresolved) unless it is given the root's id.
   export AXIS_LEASE_ID="$ROOT"
-  export ANTHROPIC_BASE_URL="http://127.0.0.1:13399"
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
   cat > "$D/.mcp.json" <<JSON
 {"mcpServers":{"axis":{"command":"node","args":["$ROOTDIR/gateway/tool_plane/server.js"]}}}
 JSON
@@ -153,7 +180,7 @@ PLANE="$PLANE" E2E_RESULTS_BEFORE_END="${BEFORE:+present}" E2E_LIVE_SANDBOXES="$
   node "$ROOTDIR/scripts/verify_claude_session_microvm.mjs"
 rc=$?
 echo "--- gateway log (sandbox lines) ---"; grep -iE "sandbox|released" "$D/gw.log" | tail -8 || true
-kill "$HELPER_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
+kill "$HELPER_PID" "$DC_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
 if [ $rc -ne 0 ]; then
   cp -r "$D" "${TMPDIR:-/tmp}/session_microvm_fail" 2>/dev/null
   echo "(kept state in ${TMPDIR:-/tmp}/session_microvm_fail)"
