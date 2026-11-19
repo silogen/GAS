@@ -18,7 +18,8 @@
                     Claude Code in the session VM, on a terminal. While the
                     ledger holds work you can resume, say which:
                     -NewWork, or -Resume <root>
-                    (the start lists them otherwise)
+                    (the start lists them otherwise). -Catalog production
+                    holds every change for approval, not only a push
   gas.ps1 claude    attach to Claude Code in the session VM (Ctrl-] detaches;
                     it goes on); -Prompt types one task into it and waits for it
   gas.ps1 approve   decide held turns and commands, from a second terminal:
@@ -28,7 +29,6 @@
   gas.ps1 stop      stop the gateway (syncs leases back), the helper, the
                     approver, DefenseClaw, then the broker
   gas.ps1 e2e       two Claude Code turns in a fresh session, then check the ledger
-                    and what the gateway, at low integrity, can reach
                     and what the gateway, at low integrity, can reach
   gas.ps1 check     what install would do; installs nothing
   gas.ps1 uninstall stop everything and delete GAS home (the repo stays)
@@ -46,6 +46,7 @@ param(
   [string]$Upstream = "",
   [string]$Resume = "",
   [switch]$NewWork,
+  [ValidateSet("interactive", "production")][string]$Catalog = "interactive",
   [switch]$NoDefenseClaw,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -744,7 +745,9 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:GATEWAY_BIND = "127.0.0.1"
   $env:AXIS_POLICY_DIR = Join-Path $Stack "platforms\halo"
   $env:AXIS_POLICY = Join-Path $Stack "platforms\halo\axis-policy-readonly.yaml"
-  $env:AXIS_CATALOG = Join-Path $Stack "catalog\deskside.catalog.json"
+  # As install_service_accounts.sh --catalog: the developer desk's by default,
+  # deskside (every change held) for unattended jobs.
+  $env:AXIS_CATALOG = Join-Path $Stack "catalog\$(if ($Catalog -eq 'production') { 'deskside' } else { 'interactive' }).catalog.json"
   # The broker writes the ledger, $data\audit.db, and the gateway never opens
   # it: its AUDIT_DB only places its own files (fallback, debug log, plans)
   # in a directory it can write at low integrity.
@@ -942,7 +945,7 @@ function Start-Gas([string]$data, [string]$session) {
       Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
     }
     @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
-    Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, ledger $ledger"
+    Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
     return
   }
@@ -950,7 +953,7 @@ function Start-Gas([string]$data, [string]$session) {
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
   @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
-  Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, ledger $ledger"
+  Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
 }
 
 # What the running session was started with: Claude Code in the session VM
@@ -1180,6 +1183,10 @@ switch ($Command) {
     if (PidOf "gateway") { Fail "a gateway is running; gas.ps1 stop first" }
     $tag = Get-Date -Format "yyyyMMdd-HHmmss"
     $d = Join-Path $GasHome "e2e\$tag"
+    # The deskside catalog, as halo_claude_session_microvm_e2e.sh: under the
+    # interactive one the keyword classifier puts turn 1, which also tries a
+    # write, in Development (ExecuteLocal), not Investigation (ReadOnly).
+    $Catalog = "production"
     Start-Gas $d "e2e-$tag"
     $t1 = "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
     $t2 = "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."

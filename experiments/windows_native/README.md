@@ -294,7 +294,8 @@ Done for that:
   so a WriteCapable command failed to start on every platform; they now rely
   on `{workspace}`, which holds the lease's `deploy/`.
 
-Still open:
+Still open (the full list of gaps to Linux, with why, is in
+[`stack/platforms/windows/README.md`](../../stack/platforms/windows/README.md#gaps-to-linux)):
 
 1. **Sandbox helper.** The host side is `ovmm/`, the Go prototype. The product
    `sandbox-helper` (Rust) is Linux-only: 28 compile errors for a Windows
