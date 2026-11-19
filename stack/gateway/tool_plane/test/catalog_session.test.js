@@ -12,7 +12,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
-import { runCatalogAdmit } from "../catalog_session.js";
+import { launcherChild, launcherWorkChild, runCatalogAdmit } from "../catalog_session.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 
@@ -119,6 +119,9 @@ test("replay on session start: mint Investigation+Testing; hold Remediation", as
     assert.deepEqual(folded, ["Research"]);
     assert.equal(out.authorities.find((a) => a.label === "Remediation").lease_id, null);
     assert.equal(out.authorities.find((a) => a.label === "Investigation").lease_id, "L102");
+    assert.deepEqual(launcherWorkChild(out), { lease_id: "L103" }, "Testing is the one child that may change files");
+    assert.equal(launcherChild(out, "L102"), true);
+    assert.equal(launcherChild(out, "L101"), false);
     const db = new Database(dbPath, { readonly: true });
     const ids = db.prepare("SELECT lease_id FROM leases ORDER BY lease_id").all().map((r) => r.lease_id);
     assert.deepEqual(ids, ["L101", "L102", "L103"]);
@@ -220,4 +223,20 @@ test("consult veto on AXIS_TASK mints no children", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("launcherWorkChild: the one minted AXIS_TASK child whose envelope may change files", () => {
+  const admit = (authorities, task_source = "launcher") => ({ task_source, authorities });
+  const child = (lease_id, envelope, extra = {}) => ({ mint: true, lease_id, envelope, ...extra });
+  assert.equal(launcherWorkChild(admit([child("L102", "ReadOnly")])), null);
+  assert.equal(launcherWorkChild(admit([child("L102", "bogus")])), null, "an unknown envelope is ReadOnly");
+  assert.deepEqual(launcherWorkChild(admit([child("L102", "ReadOnly"), child("L103", "WriteCapable")])), { lease_id: "L103" });
+  assert.deepEqual(launcherWorkChild(admit([child("L103", "ExecuteLocal"), child("L104", "WriteCapable")])), { ambiguous: ["L103", "L104"] });
+  assert.deepEqual(
+    launcherWorkChild(admit([child("L103", "ExecuteLocal"), child(null, "WriteCapable", { mint: false, action: "require_approval" })])),
+    { lease_id: "L103" },
+    "a held row has no lease",
+  );
+  assert.equal(launcherWorkChild(admit([child("L103", "ExecuteLocal")], "chat")), null, "only the session's AXIS_TASK admit");
+  assert.equal(launcherWorkChild({ skipped: true }), null);
 });

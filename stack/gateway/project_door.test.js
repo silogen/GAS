@@ -13,7 +13,15 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { askSessionDoor, createSessionDoor, projectManifest, reportProjectLanded, sendProject, sessionDoorFromEnv } from "./session_door.js";
+import {
+  askSessionDoor,
+  createSessionDoor,
+  fetchProjectFiles,
+  projectManifest,
+  reportProjectLanded,
+  sendProject,
+  sessionDoorFromEnv,
+} from "./session_door.js";
 import { createProjectDoor } from "./project_door.js";
 import { bringIn, pull, watch } from "./project_client.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
@@ -28,7 +36,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {} } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -50,7 +58,7 @@ async function withProject(t, fn, { executor = null, env = {} } = {}) {
   };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env });
+  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -288,6 +296,31 @@ test("only the account that started the session reaches the project, and only be
     await assert.rejects(bringIn(door, checkout, { env: clientEnv }), (e) => e.code === "work_started" && /never brought into/.test(e.message));
     await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "no_baseline");
   });
+});
+
+test("while the work's edits have no one head, nothing leaves it, and the client says why", async (t) => {
+  let why = null;
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, recorded, clientEnv }) => {
+      put(checkout, "src/main.c", "int main(){}\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      put(turn(stateRoot, ROOT, "L103"), "src/main.c", "int main(){ return 1; }\n");
+
+      why = "catalog leases L103, L104 of this session may each change files, so no one of them holds its edits";
+      await assert.rejects(projectManifest(door), (e) => e.status === 409 && e.code === "work_ambiguous" && /L103, L104/.test(e.message));
+      await assert.rejects(fetchProjectFiles(door, ["src/main.c"], () => {}, () => {}), (e) => e.status === 409 && e.code === "work_ambiguous");
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "work_ambiguous");
+      assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(){}\n");
+      assert.equal(recorded.filter(([d]) => d === "out").length, 0);
+
+      why = null;
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual([r.lease_id, r.written], ["L103", ["src/main.c"]]);
+    },
+    { outRefused: () => why },
+  );
 });
 
 test("a checkout does not come into work that has files", async (t) => {

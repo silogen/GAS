@@ -22,6 +22,10 @@
 //                    reports why, instead of passing the host's older files
 //                    off as the agent's latest.
 //   send(paths, out) those files from the head, as frames.
+//                    Both are refused (409, work_ambiguous) while `outRefused()`
+//                    names a reason: with LEMON_CLASSIFY=off, more than one of
+//                    the session's catalog children may change files, so its
+//                    edits have no one head.
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
 //
@@ -71,9 +75,19 @@ export class ProjectRefused extends Error {
  * @param {{ stateRoot: string, identity: object,
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
- *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number }} opts
+ *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
+ *   outRefused?: () => string | null }} opts
  */
-export function createProjectDoor({ stateRoot, identity, executor = null, record = () => {}, log = () => {}, env = process.env, now = Date.now }) {
+export function createProjectDoor({
+  stateRoot,
+  identity,
+  executor = null,
+  record = () => {},
+  log = () => {},
+  env = process.env,
+  now = Date.now,
+  outRefused = () => null,
+}) {
   const root = resolve(stateRoot);
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
   const maxFiles = intFromEnv(env.GAS_PROJECT_MAX_FILES, DEFAULT_MAX_FILES);
@@ -98,6 +112,13 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
   function need() {
     const work = workRoot();
     if (!work) throw new ProjectRefused("no_work", "the session has no work yet");
+    return work;
+  }
+
+  function needOut() {
+    const work = need();
+    const why = outRefused();
+    if (why) throw new ProjectRefused("work_ambiguous", why);
     return work;
   }
 
@@ -164,7 +185,7 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
 
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
-    const work = need();
+    const work = needOut();
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
@@ -188,7 +209,7 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
   }
 
   async function send(paths, out) {
-    const work = need();
+    const work = needOut();
     const lease = headOf(work);
     const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p));
     const sent = await writeFrames(out, workspacePath(root, lease), rels);
@@ -230,5 +251,5 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
     return { ok: true };
   }
 
-  return { receive, manifest, send, landed, workRoot, headOf };
+  return { receive, manifest, send, landed, workRoot, headOf, outReady: needOut };
 }

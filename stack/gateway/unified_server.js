@@ -153,6 +153,8 @@ import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
+  launcherChild,
+  launcherWorkChild,
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
@@ -431,6 +433,16 @@ export function createUnifiedGateway({
     log,
     headKey: identity.presentedLeaseId,
   });
+  // A call on its turn's lease, on a catalog child carried to a re-admitted
+  // turn, or with no turn lease (LEMON_CLASSIFY=off) on a catalog child
+  // AXIS_TASK minted, runs on the work's files. That last child takes the
+  // work's head when it is the only one that may change files.
+  function seedCall(call, turnLease) {
+    const lease = call.lineage.lease_id;
+    if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call);
+    if (turnLease || !launcherChild(call.catalogAdmit, lease)) return null;
+    return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
+  }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
@@ -1708,6 +1720,12 @@ export function createUnifiedGateway({
               }),
             log,
             env,
+            outRefused: () => {
+              const work = identity.turnLeaseId ? null : launcherWorkChild(identity.catalogAdmit);
+              return work?.ambiguous
+                ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
+                : null;
+            },
           })
         : null,
       record: (refused) =>
@@ -2192,10 +2210,7 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        const unseeded =
-          (turnLease && call.lineage.lease_id === turnLease) || seeder.tracks(call.lineage.lease_id)
-            ? unseededReason(await seeder.ensure(call))
-            : null;
+        const unseeded = unseededReason(await seedCall(call, turnLease));
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.

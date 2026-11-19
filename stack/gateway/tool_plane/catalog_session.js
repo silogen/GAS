@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 
 import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { capMintForTaint, decideBroker } from "../../shared/catalog_admit.js";
+import { ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
 import { callLlmSelector } from "../../shared/llm_selector.js";
@@ -222,6 +223,23 @@ export function commitTurnCatalogAdmit({
     task_source,
     task_digest,
   };
+}
+
+/** `leaseId` is a catalog child the session's AXIS_TASK admit minted. */
+export function launcherChild(catalogAdmit, leaseId) {
+  if (!leaseId || catalogAdmit?.task_source !== "launcher") return false;
+  return (catalogAdmit.authorities || []).some((a) => a.mint && a.lease_id === leaseId);
+}
+
+/** The session's AXIS_TASK children whose envelope may change files:
+ *  { lease_id } when there is one, { ambiguous: [lease ids] } when more, else null. */
+export function launcherWorkChild(catalogAdmit) {
+  if (catalogAdmit?.task_source !== "launcher") return null;
+  const ids = (catalogAdmit.authorities || [])
+    .filter((a) => a.mint && a.lease_id && normalizeEnvelope(a.envelope) !== ENVELOPE.ReadOnly)
+    .map((a) => a.lease_id);
+  if (!ids.length) return null;
+  return ids.length === 1 ? { lease_id: ids[0] } : { ambiguous: ids };
 }
 
 /** Chat classification owns admit; AXIS_TASK is launcher-only. */
