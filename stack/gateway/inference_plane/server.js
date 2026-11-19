@@ -443,9 +443,11 @@ export function createInferenceProxy({
   let ungovernedRefused = false;
   const clipName = (n) => String(n).slice(0, 128);
 
+  let sessionStarted = null;
   async function ensureStarted() {
     if (identity.start()) {
-      theSink.emit(buildLlmSessionStart(identity, sessionTrace, undefined, governance));
+      sessionStarted = buildLlmSessionStart(identity, sessionTrace, undefined, governance);
+      theSink.emit(sessionStarted);
     }
   }
 
@@ -1236,7 +1238,7 @@ export function createInferenceProxy({
 
   function shutdown() {
     if (identity.end()) {
-      theSink.emit(buildLlmSessionEnd(identity, sessionTrace, telemetry, requestLineage()));
+      theSink.emit(buildLlmSessionEnd(identity, sessionTrace, telemetry, requestLineage(), sessionStarted));
     }
     if (ownSink) theSink.close();
   }

@@ -10,7 +10,8 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { SqliteSink } from "./sqlite_sink.js";
-import { formatDagDot, formatDagMermaid, formatDagText, selectDag, traceDag } from "./trace_dag.js";
+import { formatDagDot, formatDagMermaid, formatDagText, selectDag, selectLayers, traceDag } from "./trace_dag.js";
+import { layerOf } from "./trace_layers.js";
 
 const S = "sess-1";
 const CHILD = "sess-sub";
@@ -172,6 +173,127 @@ test("a result of a call the harness ran itself is confirmed under the request t
     { ...ingress(101.6, "toolu_r", 1, { tool: "Read" }), span_id: "e000000000000000", parent_span_id: "a000000000000000" },
   ]);
   assert.deepEqual(dag.spans, { edges: 1, agree: 1, disagree: [] });
+});
+
+const link = (type, trace_id, span_id) => ({ trace_id, span_id, attributes: { "gas.link.type": type } });
+const bookend = (event, time, session, lease, span, links) => ({
+  event, time, identity: { session }, trace_id: `st-${session}`, span_id: span, parent_span_id: null,
+  lease_id: lease, campaign_id: "W", ...(links ? { links } : {}),
+});
+
+test("a session ends, a later session of the same work continues it, and a subagent's end is the answer entering the turn", async () => {
+  const S2 = "sess-2";
+  const dag = await dagOf([
+    bookend("axis.session_start", 99, S, "W", "5000000000000001"),
+    turn(100, 0, "t1"),
+    request(0, 101, ["toolu_d"]),
+    { event: "axis.subagent.start", time: 101.2, identity: { session: S }, span_id: "5000000000000002",
+      subagent: { session: CHILD, lease_id: "L2", depth: 1, envelope: "ReadOnly", tool_use_id: "toolu_d" } },
+    bookend("axis.session_start", 101.3, CHILD, "L2", "5000000000000003"),
+    turn(101.4, 0, "c1", CHILD),
+    request(0, 102, [], { trace: "c1", session: CHILD }),
+    bookend("axis.session_end", 103, CHILD, "L2", "5000000000000004", [link("ends", `st-${CHILD}`, "5000000000000003")]),
+    { event: "axis.subagent.end", time: 103.1, identity: { session: S }, span_id: "5000000000000005",
+      links: [link("ends", `st-${S}`, "5000000000000002"), link("returned_by", `st-${CHILD}`, "5000000000000004")],
+      subagent: { session: CHILD, lease_id: "L2", depth: 1, outcome: "answered" } },
+    ingress(103.2, "toolu_d", 1, { tool: "mcp__axis__delegate" }),
+    request(1, 104, []),
+    bookend("axis.session_end", 105, S, "W", "5000000000000006", [link("ends", `st-${S}`, "5000000000000001")]),
+    bookend("axis.session_start", 200, S2, "W", "5000000000000007"),
+    turn(201, 0, "u1", S2),
+    request(0, 202, [], { trace: "u1", session: S2 }),
+  ]);
+  assert.equal(dag.acyclic, true);
+  assert.ok(has(dag, `S:${S}`, `E:${S}`, "ended"));
+  assert.ok(has(dag, `E:${S}`, `S:${S2}`, "continued"), "the resumed session continues the session before it on the same work");
+  assert.ok(!dag.edges.some((e) => e.kind === "continued" && e.to === `S:${CHILD}`), "a subagent's session continues no one");
+  assert.ok(has(dag, `E:${CHILD}`, `I:${S}:toolu_d`, "answered"));
+  assert.ok(has(dag, `I:${S}:toolu_d`, `R:${S}:1`, "fed"));
+  assert.deepEqual(dag.roots, [`S:${S}`]);
+  const verdicts = Object.fromEntries(dag.edges.filter((e) => e.span).map((e) => [`${e.kind} ${e.to}`, e.span]));
+  assert.deepEqual(verdicts, { [`ended E:${S}`]: "agree", [`ended E:${CHILD}`]: "agree", [`answered I:${S}:toolu_d`]: "agree" });
+  assert.ok(!selectDag(dag, { session: S }).nodes.some((n) => n.session === S2), "a session's subgraph stops where the next session continues it");
+  assert.match(formatDagText(dag).join("\n"), /ended end of session sess-1/);
+});
+
+test("effects land under the turn whose lease they were: files sent out, what landed of them, a sync-back; an unsynced release is not one", async () => {
+  const dag = await dagOf([
+    turn(100, 0, "t1"),
+    request(0, 101, ["toolu_a"]),
+    { ...toolcall(101.5, "toolu_a"), lease_id: "L1" },
+    { event: "axis.sandbox_release", time: 102, identity: { session: S }, lease_id: "L1", synced: true, sync_back: { files: 4 }, sandbox: { id: "sb" } },
+    { event: "axis.sandbox_release", time: 102.5, identity: { session: S }, lease_id: "L9", synced: false, sandbox: { id: "sb" } },
+    { event: "axis.project_out", time: 110, identity: { session: S }, lease_id: "L1", files: 2, span_id: "6000000000000001", trace_id: "st" },
+    { event: "axis.project_landed", time: 111, identity: { session: S }, lease_id: "L1", written: 2, removed: 0, kept: 0,
+      links: [link("landed_from", "st", "6000000000000001")] },
+  ]);
+  assert.equal(dag.acyclic, true);
+  const effect = (event) => dag.nodes.filter((n) => n.kind === "effect" && n.via === event);
+  const [out] = effect("axis.project_out");
+  const [landed] = effect("axis.project_landed");
+  const releases = effect("axis.sandbox_release");
+  assert.equal(releases.length, 1, "only the release that synced files back");
+  assert.ok(has(dag, `T:${S}:t1`, out.id, "sent_out"));
+  assert.ok(has(dag, out.id, landed.id, "landed"));
+  assert.ok(has(dag, `T:${S}:t1`, releases[0].id, "synced_back"));
+  assert.equal(dag.edges.find((e) => e.kind === "landed").span, "agree");
+  assert.match(landed.label, /landed in the checkout: 2 written, 0 removed, 0 kept/);
+});
+
+test("authority: an approval under its turn, the revoke that ended a turn and the call it stopped, taint and its cause; the work alone is the ledger without them", async () => {
+  const ROOT = "f".repeat(16);
+  const events = [
+    { event: "axis.session_start", time: 99, identity: { session: S } },
+    { ...turn(100, 0, "t1"), parent_span_id: ROOT },
+    request(0, 101, ["toolu_a"]),
+    { ...toolcall(101.5, "toolu_a"), lease_id: "L1" },
+    ingress(101.6, "toolu_a", 1),
+    request(1, 102, []),
+    { event: "axis.approval.pending", time: 101.1, identity: { session: S }, links: [link("for_turn", "t1", ROOT)],
+      approval: { approval_id: "ap1", turn: 0, envelope: "WriteCapable" } },
+    { event: "axis.taint", time: 101.7, identity: { session: S }, taint: { reasons: ["consult_veto"], source_class: "workspace", digest: "sha256:toolu_a", turn: 0 } },
+    { event: "axis.taint", time: 99.5, identity: { session: S }, taint: { reasons: ["project_memory"], source_class: "project_memory", digest: "sha256:mem", turn: 0 } },
+    // The writer's row: no session, only the lease.
+    { event: "axis.authority.changed", time: 102.5, lease_id: "L1", reason: "row_narrowed", revoked: true },
+    { event: "axis.authority.changed", time: 102.6, lease_id: "L-unknown", reason: "row_removed", revoked: true },
+    { event: "axis.turn_end", time: 103, identity: { session: S }, trace_id: "t1", parent_span_id: ROOT,
+      turn_end: { turn: 0, lease_id: "L1", reason: "next_turn", revoked: ["L1"] } },
+    turn(104, 1, "t2"),
+    request(2, 105, ["toolu_z"], { trace: "t2" }),
+    { ...toolcall(105.5, "toolu_z", { trace: "t2" }), lease_id: "L1", decision: "block", outcome: "not_run", block_reason: "lease_revoked" },
+  ];
+  const dag = await dagOf(events);
+  assert.equal(dag.acyclic, true);
+  const auth = (event) => dag.nodes.filter((n) => n.kind === "authority" && n.via === event);
+  const [pending] = auth("axis.approval.pending");
+  const [ended] = auth("axis.turn_end");
+  const changed = auth("axis.authority.changed").find((n) => n.attrs.lease_id === "L1");
+  const unknown = auth("axis.authority.changed").find((n) => n.attrs.lease_id === "L-unknown");
+  const [fromResult, fromMemory] = auth("axis.taint").sort((a, b) => b.time - a.time);
+  assert.ok(has(dag, `T:${S}:t1`, pending.id, "approval"));
+  assert.equal(dag.edges.find((e) => e.kind === "approval").span, "agree");
+  assert.ok(has(dag, `T:${S}:t1`, ended.id, "revoked"));
+  assert.ok(has(dag, ended.id, `C:${S}:toolu_z`, "stopped"));
+  assert.equal(changed.session, S, "the writer's row is placed by the lease it names");
+  assert.ok(has(dag, `T:${S}:t1`, changed.id, "revoked"));
+  assert.ok(has(dag, changed.id, `C:${S}:toolu_z`, "stopped"));
+  assert.deepEqual([unknown.session, unknown.loose], [null, true]);
+  assert.ok(has(dag, `I:${S}:toolu_a`, fromResult.id, "tainted"));
+  assert.ok(has(dag, `S:${S}`, fromMemory.id, "memory"));
+  assert.match(dag.nodes.find((n) => n.id === `C:${S}:toolu_z`).label, /\[refused: lease_revoked\]$/);
+  const text = formatDagText(dag).join("\n");
+  assert.match(text, /revoked turn 0 ended \(next_turn\): 1 lease\(s\) revoked  \[authority\]/);
+  assert.match(text, /nodes \(6 of authority\)/);
+  assert.match(formatDagMermaid(dag).join("\n"), /subgraph s\d+\["the ledger's writer, no session"\]/);
+
+  const work = selectLayers(dag, ["work"]);
+  const bare = await dagOf(events.filter((e) => layerOf(e.event) === "work"));
+  const shape = (d) => ({
+    nodes: d.nodes.map((n) => n.id).sort(),
+    edges: d.edges.map((e) => `${e.from} ${e.kind} ${e.to}`).sort(),
+  });
+  assert.deepEqual(shape(work), shape(bare), "leaving the authority layer out leaves the work as if those rows were never written");
+  assert.equal(work.acyclic, true);
 });
 
 test("renders as Mermaid and DOT, one group a session", async () => {

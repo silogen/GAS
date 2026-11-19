@@ -194,6 +194,30 @@ test("a session's end row is written once, on the session trace, and names the l
   });
 });
 
+test("each plane's session end links to its own start, and the trace DAG confirms the end", async () => {
+  await withGateway(async ({ gw, post, rows, env }) => {
+    await post([{ role: "user", content: "run the tests" }]);
+    await gw.runTool("echo hi", undefined, { toolUseId: "toolu_t1" });
+    await gw.close();
+    const ends = (start) => [{ trace_id: start.trace_id, span_id: start.span_id, attributes: { "gas.link.type": "ends" } }];
+    const [start] = rows("axis.session_start");
+    const [llmStart] = rows("llm.session_start");
+    assert.deepEqual(rows("axis.session_end")[0].links, ends(start));
+    assert.deepEqual(rows("llm.session_end")[0].links, ends(llmStart));
+    assert.equal(start.links, undefined, "a session no one delegated links to nothing");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const dag = traceDag(db);
+      const ended = dag.edges.filter((e) => e.kind === "ended");
+      assert.deepEqual(ended.map((e) => [e.from, e.to, e.span]), [["S:lineage-1", "E:lineage-1", "agree"]]);
+      assert.equal(dag.acyclic, true);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 // The requests Claude Code 2.1.121 sent on Halo around a compaction: three
 // calls, an automatic compaction, the summary it continued from, a /compact,
 // and the user's next prompt.

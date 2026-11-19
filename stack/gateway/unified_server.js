@@ -36,7 +36,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import { SessionIdentity } from "./tool_plane/identity.js";
-import { parseTraceparent, traceparent } from "./inference_plane/trace.js";
+import { linksTo, parseTraceparent, traceparent } from "./inference_plane/trace.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -60,8 +60,7 @@ import {
   buildTurnEnd,
   buildTurnLeaseKept,
   buildModelAuthDenied,
-  buildProjectLanded,
-  buildProjectTransfer,
+  projectRecorder,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createProjectDoor } from "./project_door.js";
@@ -592,6 +591,8 @@ export function createUnifiedGateway({
   const lineageDone = new Promise((resolve) => {
     lineageSettled = resolve;
   });
+  let sessionStarted = null; // its axis.session_start row, and the axis.session_end that ends it
+  let sessionEnded = null;
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
@@ -683,7 +684,8 @@ export function createUnifiedGateway({
         identity.start();
         if (dcSession) extra.defenseclaw_session = "on";
         try {
-          sink.emit(buildSessionStart(identity, extra));
+          sessionStarted = buildSessionStart(identity, extra);
+          sink.emit(sessionStarted);
         } catch (e) {
           log("session_start failed:", e.message || e);
         }
@@ -821,6 +823,7 @@ export function createUnifiedGateway({
       if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
+      noteTurnTrace(turn, turnTrace);
       emitApproval("carried", {
         approval_id: from.approval_id,
         state: from.state,
@@ -871,6 +874,7 @@ export function createUnifiedGateway({
       lastMintedTurn = turn;
       identity.turnLeaseId = r.lease.lease_id;
       turnTrace = infProxy.traceState.ensure();
+      noteTurnTrace(turn, turnTrace);
       const cls = turnState.get(identity.session, turn);
       if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r);
       const key = r.held ? null : authorityKey(turn);
@@ -1056,8 +1060,18 @@ export function createUnifiedGateway({
     });
   }
 
+  // An approval links to the root span of the turn it is about: the turn it
+  // names, else the current one.
+  const turnTraces = new Map();
+  function noteTurnTrace(turn, trace) {
+    turnTraces.delete(turn);
+    turnTraces.set(turn, trace);
+    if (turnTraces.size > 64) turnTraces.delete(turnTraces.keys().next().value);
+  }
   function emitApproval(kind, approval) {
-    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval) });
+    const trace = (approval?.turn != null && turnTraces.get(approval.turn)) || turnTrace;
+    const links = linksTo("for_turn", trace ? { trace_id: trace.trace_id, span_id: trace.root_span_id } : null);
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval, links) });
   }
 
   // Whose session asks: the user the session door's kernel check named, else
@@ -2288,12 +2302,7 @@ export function createUnifiedGateway({
         stateRoot,
         identity,
         executor: sandboxing.executor,
-        record: (direction, moved) =>
-          emitDurable({
-            sqliteSink: sink,
-            fallbackSink: fallback,
-            event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
-          }),
+        record: projectRecorder(identity, (event) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event })),
         log,
         env,
         outRefused: () => {
@@ -2980,9 +2989,10 @@ export function createUnifiedGateway({
   // are delivered to this turn's inbox/. Its gateway offers delegate in turn
   // while the depth allows. A subagent that read content that taints it
   // taints this session too.
-  function recordSubagent(kind, subagent) {
+  function recordSubagent(kind, subagent, links = null) {
     try {
-      const event = buildSubagentEvent(identity, kind, subagent, infProxy.traceState.askedLinks(subagent?.tool_use_id));
+      const all = [...(infProxy.traceState.askedLinks(subagent?.tool_use_id) ?? []), ...(links ?? [])];
+      const event = buildSubagentEvent(identity, kind, subagent, all.length ? all : null);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event });
       return event;
     } catch (e) {
@@ -3283,7 +3293,7 @@ export function createUnifiedGateway({
           }
         : null,
       error: ran?.error ?? null,
-    });
+    }, [...(linksTo("ends", started) ?? []), ...(linksTo("returned_by", sub?.sessionEnded?.()) ?? [])]);
     if (outcome !== "answered" && ran?.stderr) log(`delegate: ${session} ${outcome}; harness stderr: ${ran.stderr.slice(-2000)}`);
     const how =
       `level ${depth}, lease ${lease}, ${minted.envelope}${minted.capped ? ", narrowed to this turn's" : ""}` +
@@ -3735,7 +3745,8 @@ export function createUnifiedGateway({
     await leaseCgroups?.close();
     try {
       if (sessionStart && identity.end?.()) {
-        sink.emit(buildSessionEnd(identity, infProxy.telemetry?.() ?? null));
+        sessionEnded = buildSessionEnd(identity, infProxy.telemetry?.() ?? null, sessionStarted);
+        sink.emit(sessionEnded);
       }
     } catch { /* best-effort */ }
     if (dcSession) {
@@ -3749,6 +3760,7 @@ export function createUnifiedGateway({
 
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    sessionEnded: () => sessionEnded,
     submitPlan, askUser, permissionPrompt,
     installPackages: registryTool
       ? async (args) => {

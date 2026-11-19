@@ -158,13 +158,17 @@ export function buildLlmSessionStart(identity, trace, platform, governance = nul
   };
 }
 
-export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = null) {
+// `started`: the session's llm.session_start, which this row links to (`ends`).
+export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = null, started = null) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
   const stats = sessionTelemetry(telemetry);
+  const links = started?.span_id
+    ? [{ trace_id: started.trace_id, span_id: started.span_id, attributes: { "gas.link.type": "ends" } }]
+    : null;
   return {
     event: "llm.session_end",
     time: nowEpoch(),
-    ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null }),
+    ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null, links }),
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
     ...(stats ? { telemetry: stats } : {}),

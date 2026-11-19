@@ -2019,7 +2019,7 @@ Every event carries an OTEL-shaped envelope (additive — SQLite is the source o
 | `trace_id` | 32-hex per-turn trace id |
 | `span_id` | 16-hex this event's span |
 | `parent_span_id` | turn's root span; on the unified gateway, an `axis.toolcall` is under the `llm.request` that asked for it and an `llm.ingress` (or `llm.ingress_classified`) under the call that returned it (§8.2) |
-| `links` | OpenTelemetry span links, absent when there are none: `[{ trace_id, span_id, attributes: { "gas.link.type", … } }]`, the causal edges that are not the parent (§8.2) |
+| `links` | OpenTelemetry span links, absent when there are none: `[{ trace_id, span_id, attributes: { "gas.link.type", … } }]`, the causal edges that are not the parent (§8.2); the link types are GAS's own |
 | `resource` | OTEL Resource (service.name, service.namespace, …) |
 
 **Trace model:** one user prompt + all LLM/tool calls it triggers = one `trace_id`.
@@ -2069,6 +2069,21 @@ and `admission.evidence` (kind `ingress`) on the later calls (§4).
 requests, calls, results, and each delegate call's subagent session), as a
 tree, Mermaid, DOT or JSON, says how many of its edges the spans (§8.2)
 confirm and which they contradict, and fails when the keys make a cycle.
+It draws the session around its turns too, by key: its end, the earlier
+session of the same work a resumed one continues (sessions whose
+`axis.session_start` binds the same root lease, `lease_id` = `campaign_id`,
+in time order), a subagent's session end as the answer that entered the
+delegating turn (the delegate call's `llm.ingress`), and the effects that land
+after a turn under the turn whose lease they name (`axis.project_out`, the
+`axis.project_landed` of those files, an `axis.sandbox_release` that synced
+files back). With `--layers work` it leaves the authority layer (§8.3) out:
+approvals under their turn, a turn's `axis.turn_end` and an
+`axis.authority.changed` under the turn of the lease they revoked, with the
+calls refused afterwards for `lease_revoked` or `authority_changed` on those
+leases, and `axis.taint` under the result whose digest it names, or the
+session for project memory and skills. On a ledger written before §8.2, or by
+the two-process connector, the rows are under their turn's root, so the spans
+confirm few edges: that count measures the older shape, not the links.
 
 ### 8.2 The same links as spans (unified gateway)
 
@@ -2086,12 +2101,42 @@ them, and the GenAI conventions are still in development.
 | `llm.ingress`, `llm.ingress_classified` | the `axis.toolcall` that returned the result; else the request that asked for it (a call the harness ran itself); else the turn's root | |
 | `axis.outside_call`, `axis.fetch`, `axis.search`, `axis.subagent.start` | `null`: root spans of the session trace (§8) | `asked_by` the request that asked for the call |
 | a subagent's `axis.session_start` | `null` | `delegated_by` the delegating session's `axis.subagent.start` span |
+| `axis.session_end`, `llm.session_end` | `null` | `ends` that plane's `session_start` of the session (the stdio connector's `axis.session_end` too) |
+| `axis.subagent.end` | `null` | `ends` its `axis.subagent.start`; `returned_by` the subagent's `axis.session_end` |
+| `axis.project_landed` | `null` | `landed_from` the `axis.project_out` that last sent that lease's files |
+| `axis.approval.{pending,decided,carried,stop}` | `null` | `for_turn` the root span of the turn it is about (its `turn`, else the current one) |
+| `axis.turn_end` | the turn's root span (§3.16) | |
 
 The delegating gateway hands that span to the subagent's gateway as a W3C
 traceparent in `TRACEPARENT` (OpenTelemetry's environment carrier), read only
 with `AXIS_PARENT_SESSION`. The two planes share the parents in memory, so the
 two-process connector keeps every row under the turn's root, and ledgers
 written before this have no links; §8.1's keys hold in both.
+
+Not linked by span, only by key (§8.1): the session a resumed one continues
+(the earlier session is in another process, so its spans are not in memory),
+the ledger writer's rows (`axis.authority.changed`, `axis.authority.carried`,
+`axis.approval.recorded`, `axis.approval.used`: no session, no trace; they
+name the lease), and `axis.taint` (it names the result by digest). An effect
+that lands outside GAS (a file the developer's tools change in the checkout
+after `axis.project_landed`, mail an applier sends) has no row to link.
+
+### 8.3 Layers of the record
+
+Every event belongs to one layer (`shared/trace_layers.js`):
+
+| Layer | What it holds | Events |
+|---|---|---|
+| `work` | what the agent did | `llm.*`, `axis.session_start`, `axis.session_end`, `axis.toolcall` and its intent, the outside, fetch, search, registry and subagent rows, `axis.plan`, `axis.project_*`, `axis.sandbox_*`, `axis.workspace_seed`, `axis.harness.conversation`, `axis.harness.intent`, `axis.gateway.layout`, `claude_code.pretooluse` |
+| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.terminal.*` |
+| `ledger` | the record's own integrity | `axis.ledger.*`, `broker.*` |
+
+A row of the authority or ledger layer may link to a work row (an approval to
+its turn, a revoke's row under the turn it ended); a work row never links to
+either, so the work rows alone are a whole graph. A refused call is a work row
+(`axis.toolcall`, `decision` `block`), as the call it refused was work. An
+event no rule names has no layer: a copy that leaves a layer out leaves it out
+too (§14).
 
 ```sql
 -- One session: each tool call, the request that asked for it,
@@ -2572,6 +2617,17 @@ against the ledger.
   moves only after Splunk accepted a page (with `SPLUNK_HEC_ACK=1`, once indexed),
   so after an outage the next run resends from there. A ledger that no longer
   holds that event at that row was replaced and is refused.
+- **Which layers.** `SPLUNK_SHIP_LAYERS` names the layers of the record to
+  ship (§8.3), comma-separated from `work`, `authority`, `ledger`; `all`, the
+  default, ships every row. With fewer, rows of the other layers, and rows of
+  no layer, are left out whole, never in part: what is shipped is still each
+  row as written, and the work rows' links name only work rows. Such a copy has
+  gaps in its `prev_hash` chain where rows were left out, so only a copy of
+  every layer can be checked against the witness (§17). The watermark records
+  the layers (`<row id> <event_id> work,ledger`); a run with other layers is
+  refused, as a copy must not hold some layers for only part of the ledger.
+  Changing them means a new index, shipped from the start. A setting that names
+  no layer is refused (exit 2).
 
 ## 15. The Claude Code hook stream (`claude_code.pretooluse`)
 
