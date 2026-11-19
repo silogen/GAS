@@ -134,7 +134,10 @@ and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
 desk"). A desk with no authority pair yet also needs `--authority-manifest`
 and `--authority-anchors`. A catalog or policy this checkout changed must be
 re-signed at a higher version first; the upgrade stops before it replaces
-`/opt/gas` and names the file. Node goes to `~/.nvm`, everything else to
+`/opt/gas` and names the file. There, as `gas.cmd claude` does on Windows, the
+desk user runs `gas claude`: it starts the session and puts the terminal on a
+governed Claude Code in the session microVM (Ctrl-] detaches, `gas claude`
+attaches again). Node goes to `~/.nvm`, everything else to
 `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
 shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
