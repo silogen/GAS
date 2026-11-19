@@ -216,7 +216,7 @@ stack/
   platforms/                per-machine bring-up profiles (NOT stack components)
     halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies, the outside MCP base policy and limits + pins
   splunk/
-    ship_ledger.mjs         copies the ledger's new events to Splunk; the orchestrator or a timer runs it
+    ship_ledger.mjs         copies the ledger's new events, and its authority log as its own stream, to Splunk; the orchestrator or a timer runs it
   claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)

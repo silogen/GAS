@@ -15,7 +15,8 @@
 // call's parent_span_id is the request that asked for it, a result's is its
 // call, a request links to the results it carried, a subagent's session to the
 // row that started it); `spans` counts the edges they confirm and names the
-// ones they contradict. Reads `events` only.
+// ones they contradict. Reads `events`, and the leases of `authority_log` and
+// `leases` when the ledger has them; writes nothing.
 //
 // Around the turns, the session's lifecycle: its end, the earlier session of
 // the same work it continues (a resume binds the same root lease), a
@@ -26,18 +27,42 @@
 // the calls it then stopped, and taint with what caused it (a result, or
 // project memory). Authority nodes point at the work, never the reverse, so
 // selectLayers(dag, ["work"]) is still the whole of the work.
+//
+// The rest of the authority layer hangs where its keys put it: a call's
+// receipt under the call (its intent's command_id), catalog admission,
+// lineage mismatches, refused model calls and desk MCP changes under their
+// turn, the session door, resume offers, the harness start and terminals
+// under the session, tickets and refused publishes under the call or lease
+// they name. Every lease
+// is a node, from the authority log (`authority_log`, the hash-chained record
+// of each mint, child mint, epoch-moving renew, revoke and end) and `leases`:
+// under the session bound to it, the turn that held it, the policy probe that
+// minted it, or its parent lease. A session with no work rows (a policy
+// probe's) is of the authority layer too, and a probe's tree is left out of a
+// --session or --trace cut that does not name it.
+
+import { layerOf } from "./trace_layers.js";
 
 const AUTHORITY = [
   "axis.turn_end", "axis.authority.changed", "axis.authority.carried", "axis.taint",
   "axis.approval.pending", "axis.approval.decided", "axis.approval.carried", "axis.approval.stop",
 ];
+// Placed by their keys alone (placeAuthority).
+const PLACED = [
+  "axis.receipt.redeemed", "axis.harness.redeemed", "axis.policy_probe.admitted", "axis.catalog.admit",
+  "axis.lineage.authority_mismatch", "axis.ticket.checked", "axis.lineage.resume_offer", "axis.session_door",
+  "axis.terminal.attach", "axis.terminal.detach", "axis.model_auth_denied", "axis.policy.changed", "axis.desk_mcp",
+  "axis.publish_grant",
+];
 const EFFECTS = ["axis.project_out", "axis.project_landed", "axis.sandbox_release"];
 const EVENTS = [
   "axis.session_start", "llm.session_start", "llm.turn_classified", "llm.request", "llm.compaction",
-  "axis.toolcall", "axis.outside_call", "axis.fetch", "axis.search",
+  "axis.toolcall", "axis.toolcall.intent", "axis.outside_call", "axis.fetch", "axis.search",
   "axis.subagent.start", "axis.subagent.end", "axis.subagent.refused", "llm.ingress",
-  "axis.session_end", "llm.session_end", ...EFFECTS, ...AUTHORITY,
+  "axis.session_end", "llm.session_end", ...EFFECTS, ...AUTHORITY, ...PLACED,
 ];
+// What a lease's last authority-log record left it as.
+const LEASE_END = { DRAINING: "revoked", REVOKED: "revoked", EXPIRED: "expired", COMPLETING: "completed", COMPLETED: "completed" };
 
 // Rows that record a call, and where each keeps the harness's tool_use_id.
 const CALL_ROWS = {
@@ -73,6 +98,57 @@ function loadRows(db) {
     });
 }
 
+// Each lease's history, from the authority log and `leases` (a ledger with
+// neither has none).
+function loadLeases(db) {
+  const has = (t) => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").all(t).length > 0;
+  const leases = new Map();
+  const lease = (id) => {
+    if (!leases.has(id)) {
+      leases.set(id, { lease_id: id, parent: null, minted: null, adopted: false, time: null, epochs: [], renewals: 0, admissions: 0, end: null });
+    }
+    return leases.get(id);
+  };
+  if (has("authority_log")) {
+    const log = db.prepare("SELECT seq, type, lease_id, parent_lease_id, epoch, state, payload, time FROM authority_log ORDER BY seq").all();
+    for (const r of log) {
+      if (!r.lease_id) continue;
+      const l = lease(r.lease_id);
+      l.parent ??= r.parent_lease_id ?? null;
+      if (r.epoch != null) l.epochs.push(Number(r.epoch));
+      if (r.type === "mint" || r.type === "hop") {
+        l.minted ??= r.type;
+        let payload = {};
+        try {
+          payload = JSON.parse(r.payload ?? "{}") ?? {};
+        } catch {
+          // An unreadable payload is still the transition its columns name.
+        }
+        // Adopted when the log started: the record's time is not the mint's.
+        if (payload.op === "adopt") l.adopted = true;
+        else l.time ??= r.time;
+      } else if (r.type === "renew") l.renewals += 1;
+      else if (r.type === "admission") l.admissions += 1;
+      else if (r.type === "revoke" || r.type === "end") l.end = { type: r.type, state: r.state ?? null, time: r.time };
+      l.time ??= l.adopted ? null : r.time;
+    }
+  }
+  if (has("leases")) {
+    for (const r of db.prepare("SELECT * FROM leases").all()) {
+      if (!r.lease_id) continue;
+      const l = lease(r.lease_id);
+      l.parent ??= r.parent_lease_id ?? null;
+      const created = Number(r.created_at);
+      if (l.time == null && Number.isFinite(created)) l.time = created;
+      Object.assign(l, {
+        campaign_id: r.campaign_id ?? null, envelope: r.envelope ?? null, state: r.state ?? null,
+        expiry: r.expiry ?? null, epoch: r.lease_epoch ?? null,
+      });
+    }
+  }
+  return [...leases.values()];
+}
+
 function callLabel(n) {
   const a = n.attrs;
   switch (n.via) {
@@ -99,6 +175,17 @@ function effectLabel(n) {
   return `synced back from the sandbox: ${a.files ?? "?"} files`;
 }
 
+const digest = (d) => (d ? String(d).replace(/^sha256:/, "").slice(0, 12) : "?");
+
+function leaseLabel(n) {
+  const a = n.attrs;
+  const epochs = a.epoch_first != null && a.epoch_last !== a.epoch_first ? ` (epoch ${a.epoch_first} to ${a.epoch_last})` : "";
+  return `lease ${n.lease_id}${a.envelope ? ` ${a.envelope}` : ""}: ` +
+    `${a.minted === "hop" ? "minted under its parent" : a.minted === "mint" ? "minted" : "not in the authority log"}` +
+    `${a.adopted ? " (adopted)" : ""}${a.renewals ? `, renewed ${a.renewals}x${epochs}` : ""}` +
+    `${a.admissions ? `, ${a.admissions} publish admission(s)` : ""}${a.end ? `, ${a.end}` : ""}`;
+}
+
 function authorityLabel(n) {
   const a = n.attrs;
   switch (n.via) {
@@ -110,6 +197,34 @@ function authorityLabel(n) {
       return `authority carried: ${a.label ?? "?"} from ${a.from_lease_id ?? "?"} to ${a.lease_id ?? "?"}`;
     case "axis.taint":
       return `taint: ${a.reasons.join("+") || "?"}${a.source_class ? ` (${a.source_class})` : ""}${a.cleared ? ", cleared" : ""}`;
+    case "axis.receipt.redeemed":
+      return `receipt redeemed: epoch ${a.lease_epoch ?? "?"}, policy ${digest(a.policy_digest)}`;
+    case "axis.harness.redeemed":
+      return `harness redeemed: ${digest(a.harness_sha256)}`;
+    case "axis.policy_probe.admitted":
+      return `policy probe admitted ${a.leases.length} lease(s): ${a.leases.map((l) => l.envelope ?? "?").join(", ")}`;
+    case "axis.catalog.admit":
+      return `catalog admitted ${a.roles} role(s), ${a.minted} minted${a.jev_source ? ` (${a.jev_source})` : ""}`;
+    case "axis.lineage.authority_mismatch":
+      return `authority claim ${a.claimed_role_id ?? "?"} not honoured (${a.reason ?? "?"})`;
+    case "axis.ticket.checked":
+      return `ticket ${[a.ticket_kind, a.purpose].filter(Boolean).join(" ") || "?"}: ${a.ok ? "good" : `refused (${a.reason ?? "?"})`}`;
+    case "axis.publish_grant":
+      return `publish ${a.decision === "refuse" ? "refused" : (a.decision ?? "?")}${a.reason ? `: ${a.reason}` : ""}`;
+    case "axis.lineage.resume_offer":
+      return `resume offered: ${a.candidates} root(s)`;
+    case "axis.session_door":
+      return `session door refused: ${a.reason ?? "?"}`;
+    case "axis.terminal.attach":
+      return `terminal attached: uid ${a.uid ?? "?"}`;
+    case "axis.terminal.detach":
+      return `terminal detached (${a.reason ?? "?"}): ${a.bytes_in ?? "?"} bytes in, ${a.bytes_out ?? "?"} out`;
+    case "axis.model_auth_denied":
+      return `model call refused: ${a.reason ?? "?"}${a.suppressed ? ` (and ${a.suppressed} more)` : ""}`;
+    case "axis.policy.changed":
+      return `policy changed: ${a.files.join(", ") || "?"}`;
+    case "axis.desk_mcp":
+      return `desk MCP ${a.action ?? "?"} ${a.server ?? ""}: ${a.decision ?? "?"}${a.reason ? ` (${a.reason})` : ""}`;
     default: {
       // The edge to it is named `approval`; the label says which.
       const kind = n.via.slice("axis.approval.".length);
@@ -337,6 +452,18 @@ export function traceDag(db) {
     if (r.event === "axis.toolcall") holds(r.e.lease_id, r.session, r.e.trace_id);
     if (r.event === "axis.turn_end") holds(r.e.turn_end?.lease_id, r.session, r.e.trace_id);
   }
+  // A model request or result also names its turn's lease; a session's own
+  // lease is the session's, whichever turn's rows carry it.
+  const boundBy = new Map();
+  for (const s of sessions) if (s.attrs.lease_id && !boundBy.has(s.attrs.lease_id)) boundBy.set(s.attrs.lease_id, s);
+  for (const r of rows) {
+    if ((r.event === "llm.request" || r.event === "llm.ingress") && !boundBy.has(r.e.lease_id)) {
+      holds(r.e.lease_id, r.session, r.e.trace_id);
+    }
+    if (r.event === "axis.catalog.admit") {
+      for (const au of r.e.authorities ?? []) if (au?.lease_id) holds(au.lease_id, r.session, r.e.trace_id);
+    }
+  }
 
   const lastOut = new Map();
   for (const r of rows.filter((x) => EFFECTS.includes(x.event) && x.session)) {
@@ -398,6 +525,145 @@ export function traceDag(db) {
     }
   }
 
+  // Every lease, placed below once the rows that place it are nodes.
+  const leaseId = (lease) => `L:${lease}`;
+  const leaseNodes = loadLeases(db).map((l) => {
+    const n = node(leaseId(l.lease_id), { kind: "lease", lease_id: l.lease_id, session: null, time: l.time, layer: "authority" });
+    const epochs = l.epochs.length ? l.epochs : l.epoch != null ? [Number(l.epoch)] : [];
+    Object.assign(n.attrs, {
+      parent_lease_id: l.parent, campaign_id: l.campaign_id ?? null, envelope: l.envelope ?? null,
+      minted: l.minted, adopted: l.adopted, renewals: l.renewals, admissions: l.admissions,
+      epoch_first: epochs.length ? Math.min(...epochs) : null, epoch_last: epochs.length ? Math.max(...epochs) : null,
+      end: l.end ? (LEASE_END[l.end.state] ?? (l.end.type === "revoke" ? "revoked" : "ended")) : null,
+      ended_at: l.end?.time ?? null, state: l.state ?? l.end?.state ?? null, expiry: l.expiry ?? null,
+    });
+    return n;
+  });
+
+  // A call's command, by its intent: the call with the same session, lease and seq.
+  const callBySeq = new Map();
+  for (const c of nodes.values()) {
+    if (c.kind === "call" && c.via === "axis.toolcall" && c.attrs.seq != null) callBySeq.set(`${c.session}|${c.attrs.lease_id}|${c.attrs.seq}`, c);
+  }
+  const callOfCommand = new Map();
+  for (const r of rows.filter((x) => x.event === "axis.toolcall.intent" && x.session && x.e.command_id)) {
+    const c = callBySeq.get(`${r.session}|${r.e.lease_id}|${r.e.seq ?? r.e.command?.seq}`);
+    if (c) callOfCommand.set(r.e.command_id, c);
+  }
+  const sessionNode = (s) => (s ? nodes.get(`S:${s}`) : null) ?? null;
+  const turnOf = (s, trace) => (s && trace ? nodes.get(turnId(s, trace)) : null) ?? null;
+  const probeOf = new Map();
+  const attachOf = new Map();
+  for (const r of rows.filter((x) => PLACED.includes(x.event))) {
+    const e = r.e;
+    let to = null;
+    let kind;
+    let attrs = {};
+    switch (r.event) {
+      case "axis.receipt.redeemed":
+        to = callOfCommand.get(e.command_id) ?? nodes.get(leaseId(e.lease_id)) ?? turnOfLease.get(e.lease_id) ?? sessionNode(r.session);
+        kind = "receipt";
+        attrs = { command_id: e.command_id ?? null, lease_id: e.lease_id ?? null, lease_epoch: e.lease_epoch ?? null, policy_digest: e.policy_digest ?? null };
+        break;
+      case "axis.harness.redeemed":
+        to = sessionNode(r.session) ?? nodes.get(leaseId(e.lease_id));
+        kind = "harness";
+        attrs = { lease_id: e.lease_id ?? null, harness_sha256: e.harness_sha256 ?? null };
+        break;
+      case "axis.policy_probe.admitted":
+        to = sessionNode(r.session);
+        kind = "admitted";
+        attrs = { lease_id: e.lease_id ?? null, leases: (e.leases ?? []).map((l) => ({ lease_id: l?.lease_id ?? null, envelope: l?.envelope ?? null })) };
+        break;
+      case "axis.catalog.admit":
+        to = turnOf(r.session, e.trace_id) ?? turnOfLease.get(e.parent_lease_id) ?? sessionNode(r.session);
+        kind = "admitted";
+        attrs = {
+          parent_lease_id: e.parent_lease_id ?? null, jev_source: e.jev_source ?? null,
+          roles: (e.authorities ?? []).length, minted: (e.authorities ?? []).filter((x) => x?.lease_id).length,
+        };
+        break;
+      case "axis.lineage.authority_mismatch":
+        to = turnOf(r.session, e.trace_id) ?? turnOfLease.get(e.lease_id) ?? sessionNode(r.session);
+        kind = "mismatch";
+        attrs = { lease_id: e.lease_id ?? null, claimed_role_id: e.claimed_role_id ?? null, derived_role_id: e.derived_role_id ?? null, reason: e.reason ?? null };
+        break;
+      case "axis.ticket.checked":
+        to = callOfCommand.get(e.command_id) ?? nodes.get(leaseId(e.lease_id)) ?? turnOfLease.get(e.lease_id) ?? null;
+        kind = "ticket";
+        attrs = { ticket_kind: e.kind ?? null, purpose: e.purpose ?? null, lease_id: e.lease_id ?? null, ok: e.ok ?? null, reason: e.reason ?? null };
+        break;
+      case "axis.publish_grant":
+        to = callOfCommand.get(e.command_id) ?? nodes.get(leaseId(e.lease_id)) ?? turnOfLease.get(e.lease_id) ?? null;
+        kind = "publish";
+        attrs = { lease_id: e.lease_id ?? null, decision: e.admission?.decision ?? null, reason: e.admission?.reason ?? null };
+        break;
+      case "axis.lineage.resume_offer":
+        to = sessionNode(r.session);
+        kind = "resume_offer";
+        attrs = { candidates: (e.candidates ?? []).length };
+        break;
+      case "axis.session_door":
+        to = sessionNode(r.session);
+        kind = "door";
+        attrs = { reason: e.refused?.reason ?? null, route: e.refused?.route ?? null };
+        break;
+      case "axis.terminal.attach":
+        to = sessionNode(r.session) ?? nodes.get(leaseId(e.lease_id));
+        kind = "terminal";
+        attrs = { uid: e.uid ?? null, sandbox_id: e.sandbox_id ?? null };
+        break;
+      case "axis.terminal.detach":
+        to = attachOf.get(`${r.session}|${e.sandbox_id}`) ?? sessionNode(r.session);
+        kind = "detached";
+        attrs = { reason: e.reason ?? null, bytes_in: e.bytes_in ?? null, bytes_out: e.bytes_out ?? null };
+        break;
+      case "axis.model_auth_denied":
+        to = turnOf(r.session, e.trace_id) ?? sessionNode(r.session);
+        kind = "denied";
+        attrs = { reason: e.model_auth?.reason ?? null, suppressed: e.model_auth?.suppressed ?? 0 };
+        break;
+      case "axis.desk_mcp":
+        to = turnOf(r.session, e.trace_id) ?? sessionNode(r.session);
+        kind = "desk_mcp";
+        attrs = { action: e.desk?.action ?? null, server: e.desk?.server ?? null, decision: e.desk?.decision ?? null, reason: e.desk?.reason ?? null };
+        break;
+      default:
+        // axis.policy.changed: of the whole ledger, a root of its own.
+        attrs = { files: (e.changed ?? []).map((c) => c?.file).filter(Boolean) };
+    }
+    const sessionOf = r.session ?? to?.session ?? null;
+    const a = node(`A:${sessionOf ?? "ledger"}:${r.id}`, { kind: "authority", via: r.event, session: sessionOf, time: e.time, layer: "authority" });
+    a.rows.push(r.id);
+    span(a, r);
+    Object.assign(a.attrs, attrs);
+    if (to) edge(to.id, a.id, kind);
+    if (r.event === "axis.policy_probe.admitted") {
+      for (const l of [e.lease_id, ...(e.leases ?? []).map((x) => x?.lease_id)]) if (l && !probeOf.has(l)) probeOf.set(l, a);
+    }
+    if (r.event === "axis.terminal.attach") attachOf.set(`${r.session}|${e.sandbox_id}`, a);
+  }
+
+  // Under the session bound to it, else the turn that held it, else the
+  // probe that minted it, else its parent lease.
+  for (const n of leaseNodes) {
+    const lease = n.lease_id;
+    const from = boundBy.get(lease) ?? turnOfLease.get(lease) ?? probeOf.get(lease) ?? null;
+    if (from) {
+      edge(from.id, n.id, "lease");
+      n.session = from.session;
+    }
+  }
+  for (const n of leaseNodes) {
+    if (n.session || !n.attrs.parent_lease_id) continue;
+    let p = nodes.get(leaseId(n.attrs.parent_lease_id));
+    for (let hops = 0; p && !p.session && hops < leaseNodes.length && p.attrs.parent_lease_id; hops += 1) {
+      p = nodes.get(leaseId(p.attrs.parent_lease_id));
+    }
+    edge(leaseId(n.attrs.parent_lease_id), n.id, "child");
+    n.session = p?.session ?? null;
+  }
+
   // Turns in order within a session; whatever no key reached hangs off its
   // turn, or its session.
   const turnsBySession = new Map();
@@ -416,8 +682,9 @@ export function traceDag(db) {
   for (const n of ordered) {
     if (n.kind === "session" || n.kind === "turn" || hasParent.has(n.id)) continue;
     if (!n.session) {
-      // A broker's row about a lease no turn of this ledger names.
-      n.loose = true;
+      // A broker's row about a lease no turn of this ledger names. A policy
+      // change is of the whole ledger: no key is missing.
+      if (n.via !== "axis.policy.changed") n.loose = true;
       continue;
     }
     const turn = n.trace_id && nodes.get(turnId(n.session, n.trace_id));
@@ -431,13 +698,22 @@ export function traceDag(db) {
 
   checkSpans(nodes, edges, spansOf);
 
+  const worked = new Set(rows.filter((r) => r.session && layerOf(r.event) === "work").map((r) => r.session));
+  const probes = new Set(rows.filter((r) => r.session && r.event === "axis.policy_probe.admitted").map((r) => r.session));
   for (const n of nodes.values()) {
+    if (n.kind === "session" && !worked.has(n.session)) {
+      n.layer = "authority";
+      if (probes.has(n.session)) n.attrs.probe = true;
+    }
     n.layer ??= "work";
     if (n.kind === "call") n.label = callLabel(n);
     else if (n.kind === "end") n.label = `end of session ${n.session}`;
     else if (n.kind === "effect") n.label = effectLabel(n);
     else if (n.kind === "authority") n.label = authorityLabel(n);
-    else if (n.kind === "session") n.label = `session ${n.session}${n.attrs.client ? ` (${n.attrs.client})` : ""}`;
+    else if (n.kind === "lease") n.label = leaseLabel(n);
+    else if (n.kind === "session" && n.layer === "authority") {
+      n.label = n.attrs.probe ? `policy probe ${n.session}` : `session ${n.session} (authority rows only)`;
+    } else if (n.kind === "session") n.label = `session ${n.session}${n.attrs.client ? ` (${n.attrs.client})` : ""}`;
     else if (n.kind === "turn") n.label = `turn ${n.attrs.turn ?? "?"}${n.attrs.envelope ? ` ${n.attrs.envelope}` : ""}${n.attrs.inferred ? " (from its trace)" : ""}`;
     else if (n.kind === "request") {
       const a = n.attrs;
@@ -629,7 +905,9 @@ export function formatDagText(dag) {
     lines.push(`${pad}${arrow}${n.label}${layer}${n.loose ? "  [no key links it]" : ""}${cited}`);
     for (const e of children.get(id) ?? []) walk(e.to, depth + 1, e.kind);
   };
-  for (const id of dag.roots) walk(id, 0, null);
+  // The agents' trees first, the policy probes' after.
+  const probe = (id) => (byId.get(id).attrs.probe ? 1 : 0);
+  for (const id of [...dag.roots].sort((a, b) => probe(a) - probe(b))) walk(id, 0, null);
   for (const n of dag.nodes) if (!printed.has(n.id)) walk(n.id, 0, null);
   const g = dag.gaps;
   lines.push(
@@ -650,7 +928,7 @@ const groupName = (s) => (s ? `session ${s}` : "the broker's rows, no session");
 
 const SHAPES = {
   session: ["([", "])"], turn: ["{{", "}}"], request: ["[", "]"], call: ["[[", "]]"], result: ["(", ")"],
-  end: ["((", "))"], effect: [">", "]"], authority: ["{", "}"],
+  end: ["((", "))"], effect: [">", "]"], authority: ["{", "}"], lease: ["[/", "/]"],
 };
 
 /** A Mermaid flowchart, one subgraph a session. */
@@ -683,7 +961,7 @@ export function formatDagDot(dag) {
   const q = (s) => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   const shape = {
     session: "oval", turn: "hexagon", request: "box", call: "component", result: "note",
-    end: "doublecircle", effect: "cds", authority: "diamond",
+    end: "doublecircle", effect: "cds", authority: "diamond", lease: "parallelogram",
   };
   const lines = ["digraph trace {", "  rankdir=TB;", "  node [fontname=Helvetica, fontsize=10];"];
   const bySession = new Map();

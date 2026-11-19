@@ -89,6 +89,14 @@ test("hecEnvelope routes by index, sourcetype, source and host, and keeps the ev
   assert.equal(JSON.stringify(env.event), JSON.stringify(e), "the event is byte-identical");
 });
 
+test("a stream that is not of events names its own sourcetype and source; an event keeps its own source", () => {
+  const record = { stream: "authority_log", seq: 1, time: 1_700_000_000 };
+  const env = hecEnvelope(record, { index: INDEX, sourcetype: "axis:authority_log", source: "authority_log" });
+  assert.deepEqual([env.sourcetype, env.source, env.time], ["axis:authority_log", "authority_log", record.time]);
+  assert.equal(hecEnvelope(sampleEvent(), { index: INDEX, source: "authority_log" }).source, "axis-mcp");
+  assert.equal(hecEnvelope(record, { index: INDEX }).sourcetype, "axis:event", "without one, the event families' rule");
+});
+
 test("sourcetypeFor keeps each event family on its own sourcetype", () => {
   assert.equal(sourcetypeFor("axis.toolcall"), "axis:toolcall");
   assert.equal(sourcetypeFor("axis.session_start"), "axis:session");

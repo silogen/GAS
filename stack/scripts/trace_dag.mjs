@@ -6,7 +6,8 @@
 // An agent's whole trace from a ledger, as a DAG (shared/trace_dag.js): its
 // sessions, turns, model requests, tool calls and results, and the subagents
 // it delegated to, joined by key, with the session's end and resumes, the
-// effects that landed, and the authority layer around them. Prints a tree by
+// effects that landed, the authority layer around them, every lease (from the
+// authority log) and the policy probes as trees of their own. Prints a tree by
 // default; --format mermaid, dot or json for a picture or another tool;
 // --layers work leaves the authority out. Exits non-zero when the ledger
 // cannot be read or the graph is not acyclic.

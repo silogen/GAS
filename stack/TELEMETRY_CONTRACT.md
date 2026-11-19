@@ -2129,7 +2129,7 @@ Every event belongs to one layer (`shared/trace_layers.js`):
 | Layer | What it holds | Events |
 |---|---|---|
 | `work` | what the agent did | `llm.*`, `axis.session_start`, `axis.session_end`, `axis.toolcall` and its intent, the outside, fetch, search, registry and subagent rows, `axis.plan`, `axis.project_*`, `axis.sandbox_*`, `axis.workspace_seed`, `axis.harness.conversation`, `axis.harness.intent`, `axis.gateway.layout`, `claude_code.pretooluse` |
-| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.terminal.*`, `axis.desk_mcp` |
+| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.terminal.*`, `axis.desk_mcp`; in the graph, every lease (§8.4) and a session with no work rows (a policy probe's) |
 | `ledger` | the record's own integrity | `axis.ledger.*`, `broker.*` |
 
 A row of the authority or ledger layer may link to a work row (an approval to
@@ -2195,6 +2195,40 @@ session                      (root; a subagent's session is under its delegate c
 └── ended  ──────────────▶ session end  ── continued ──▶ the session that resumes the work
 ```
 
+The rest of the authority layer hangs where its keys put it, and every lease
+is a node of its own:
+
+```text
+session
+├── door, resume_offer, harness  ▶ session door refused, resume offered, harness redeemed
+├── terminal  ───────────▶ terminal attached  ── detached ──▶ terminal detached
+├── lease  ──────────────▶ the session's own lease (its axis.session_start lease_id)
+└── turn
+    ├── admitted, mismatch, denied, desk_mcp ▶ catalog.admit, lineage.authority_mismatch,
+    │                                          model_auth_denied, desk_mcp (by trace)
+    ├── lease  ──────────▶ a lease the turn held (named by its calls, requests,
+    │                      results or turn_end, or minted by its catalog admission)
+    │   └── child  ──────▶ a lease minted under it that no row names
+    └── tool call
+        └── receipt, ticket, publish ▶ receipt.redeemed (by the intent's command_id:
+                                       same session, lease and seq), ticket.checked,
+                                       a refused publish_grant (by command_id)
+policy probe <session>   (root, after the agents' trees; not in an agent's --session or --trace cut)
+└── admitted  ───────────▶ policy_probe.admitted  ── lease ──▶ the leases it minted
+                                                        └── receipt ▶ a probe's receipt (no call: by lease)
+policy changed           (root: of the whole ledger, not a row missing its key)
+```
+
+A lease's node comes from the authority log (`authority_log`, §17: one
+hash-chained record a mint, child mint, renew that moves the epoch, revoke and
+end) and `leases` (envelope, state). Its label says how it was minted (or that
+it predates the log), how often it was renewed and across which epochs, and
+how it ended: `revoked` (DRAINING or REVOKED), `expired`, `completed`. A row
+that names a lease no turn or session holds goes under the lease's node; one
+whose lease has no node, and a lease nothing places, is `loose` with no
+session. The per-call renewals of `lease_commands` are not drawn: each moves
+only the sliding expiry, which `axis.toolcall.intent` carries (`expiry`).
+
 One session that loads project memory, has a turn approved, runs a call and
 a subagent, lands files, syncs back, ends the turn (refusing a late call on
 its lease), ends, and is resumed:
@@ -2252,8 +2286,13 @@ digest or turn, §8.1):
 | Approvals | yes | span |
 | A turn's end, `axis.authority.changed`, `axis.authority.carried` | yes | key (lease, trace) |
 | Taint, and memory or skills entering the session | yes | key (digest, `source_class`) |
-| Catalog admission, the session door, publish grants, tickets and receipts redeemed, model-auth denials, terminal attach and detach, policy changes, resume offers | no: in the authority layer and shipped (§14), not drawn | |
-| A lease minted or expiring, an authority epoch moving | no: kept in the `leases`, `authority_log` and `authority_history` tables (§10, §12, §17), not as events, so neither the graph nor the Splunk copy has them | |
+| Receipts redeemed, tickets, refused publishes | yes | key (`command_id` through the intent, else lease) |
+| Catalog admission, lineage mismatches, model-auth denials, desk MCP changes | yes | key (trace, else lease) |
+| The session door, resume offers, the harness redeemed, terminal attach and detach | yes | key (session; a detach by its sandbox) |
+| Policy probes, their leases and receipts | yes, as trees of their own | key (session, lease) |
+| Policy changes | yes, as a root of the ledger | none needed |
+| A lease minted, renewed (epoch), revoked, expired or completed | yes, one node a lease, read from `authority_log` and `leases`, not written again as events | key (lease, parent lease) |
+| Per-call lease renewals | no: in `lease_commands` (§12); each moves only the sliding expiry, on `axis.toolcall.intent` | |
 
 ---
 
@@ -2674,8 +2713,9 @@ store with the same query.
   event, `source` = `ingest_source`, `host` = `identity.device_id`, and a
   sourcetype per family (`axis:toolcall`, `axis:session`, `axis:llm`,
   `axis:event`, and `axis:cc_hook` for the hook's events, §15).
-- **What reaches Splunk.** Only `events` rows (their `data`). `device_samples`,
-  `leases`, `authority_history`, and the other STATE tables stay in the ledger,
+- **What reaches Splunk.** The `events` rows (their `data`), and the authority
+  log as its own stream (below). `device_samples`, `leases`,
+  `authority_history`, and the other STATE tables stay in the ledger,
   as do the derived attribution columns (§10). `campaign_id` / `lease_id` still
   reach Splunk inside each `axis.toolcall` and `llm.request` `data`; per-call
   GPU use is `llm.request.gpu` (§9.2). Which further ledger data to index is
@@ -2713,6 +2753,23 @@ against the ledger.
   refused, as a copy must not hold some layers for only part of the ledger.
   Changing them means a new index, shipped from the start. A setting that names
   no layer is refused (exit 2).
+- **The authority log.** With the authority layer (so by default), the
+  shipper also sends `authority_log` (§17), the hash-chained record of each
+  lease's mint, child mint, renew that moves the epoch, revoke and end, as its
+  own stream: sourcetype `axis:authority_log`, source `authority_log`, one
+  Splunk event a record with every column as stored (`seq`, `type`,
+  `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
+  `payload_sha256`, `payload` as its canonical JSON text, `record` in hex,
+  `head`, `time`), so the copy's chain checks from the first record with
+  `verifyAuthorityRows`. Its watermark, `$AUDIT_DB.splunk-shipped-authority-log`,
+  is the `seq` and `head` of the last record Splunk accepted; a ledger whose
+  record at that `seq` has another head, or that has no authority log under a
+  watermark that says one was shipped, was replaced and is refused. Each page's
+  chain is checked against the watermark before it is sent: a break (a record
+  changed, removed or out of order) is refused with where it is, nothing from
+  there is shipped, and the run exits 2. The two streams are shipped one after
+  the other and neither holds back the other; at-least-once, deduplicate on
+  `seq` and `head`.
 
 ## 15. The Claude Code hook stream (`claude_code.pretooluse`)
 

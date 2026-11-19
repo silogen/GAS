@@ -44,15 +44,16 @@ export function sourcetypeFor(eventName) {
 }
 
 /** The HEC envelope for one audit event. Exported for tests and for tools that
- *  replay an existing record into Splunk. */
-export function hecEnvelope(event, { index }) {
+ *  replay an existing record into Splunk. A stream that is not of events (the
+ *  authority log's records) names its own sourcetype and source. */
+export function hecEnvelope(event, { index, sourcetype = null, source = null }) {
   const envelope = {
-    sourcetype: sourcetypeFor(event?.event),
+    sourcetype: sourcetype ?? sourcetypeFor(event?.event),
     index,
     event,
   };
   if (typeof event?.time === "number" && Number.isFinite(event.time)) envelope.time = event.time;
-  if (event?.ingest_source) envelope.source = event.ingest_source;
+  if (event?.ingest_source ?? source) envelope.source = event?.ingest_source ?? source;
   if (event?.identity?.device_id) envelope.host = event.identity.device_id;
   return envelope;
 }
@@ -81,6 +82,8 @@ export class SplunkHecSink {
   #ackPollMs;
   #fetch;
   #log;
+  #sourcetype;
+  #source;
 
   #queue = [];
   #inflight = 0;
@@ -107,7 +110,11 @@ export class SplunkHecSink {
     ackPollMs = 500,
     fetchImpl = globalThis.fetch,
     log = (...a) => console.error("[splunk-hec-sink]", ...a),
+    sourcetype = null,
+    source = null,
   } = {}) {
+    this.#sourcetype = sourcetype;
+    this.#source = source;
     this.#base = hecBaseUrl(url);
     this.#token = token ?? "";
     this.#index = index;
@@ -161,7 +168,7 @@ export class SplunkHecSink {
     try {
       if (!this.#open) throw new Error("sink is closed");
       if (this.#misconfigured) throw new Error(this.#misconfigured);
-      const line = JSON.stringify(hecEnvelope(event, { index: this.#index }));
+      const line = JSON.stringify(hecEnvelope(event, { index: this.#index, sourcetype: this.#sourcetype, source: this.#source }));
       if (typeof line !== "string") throw new Error("event is not serialisable to JSON");
       this.#queue.push(line);
     } catch (e) {

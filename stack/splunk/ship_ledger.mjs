@@ -11,12 +11,15 @@
 //   [SPLUNK_INDEX=axis] [SPLUNK_HEC_ACK=1] [SPLUNK_SHIP_LAYERS=all] node ship_ledger.mjs
 //
 // SPLUNK_SHIP_LAYERS: the layers of the record to ship (shared/trace_layers.js),
-// comma-separated from work, authority, ledger; all by default.
+// comma-separated from work, authority, ledger; all by default. With the
+// authority layer, the authority log goes too, as its own stream
+// (sourcetype axis:authority_log).
 //
 // Exits 0 when everything committed so far is in Splunk, 1 when rows are still
-// waiting, 2 on a setting that cannot be used.
+// waiting, 2 on a setting, a ledger or an authority log chain that cannot be
+// used.
 
-import { shipLedger } from "../shared/ledger_shipper.js";
+import { shipAuthorityLog, shipLedger } from "../shared/ledger_shipper.js";
 import { readTokenFile } from "../shared/secret_file.js";
 import { parseLayers } from "../shared/trace_layers.js";
 
@@ -48,13 +51,28 @@ if (problems.length) {
   process.exit(2);
 }
 
+// Each stream on its own: one that cannot be used does not hold back the other.
+const splunk = { url, token, index: env.SPLUNK_INDEX || "axis", ack: env.SPLUNK_HEC_ACK === "1" };
+let code = 0;
 try {
-  const splunk = { url, token, index: env.SPLUNK_INDEX || "axis", ack: env.SPLUNK_HEC_ACK === "1" };
   const { shipped, withheld, watermark, error } = await shipLedger({ dbPath, splunk, layers });
   const left = withheld === undefined ? "" : ` (${withheld} of other layers left out)`;
   say(`shipped ${shipped} event(s)${left} from ${dbPath} to ${splunk.index}; last row ${watermark}${error ? `; ${error}` : ""}`);
-  process.exit(error ? 1 : 0);
+  if (error) code = 1;
 } catch (e) {
   say(e.message || String(e));
-  process.exit(2);
+  code = 2;
 }
+if (layers.has("authority")) {
+  try {
+    const { shipped, seq, absent, error } = await shipAuthorityLog({ dbPath, splunk });
+    say(absent
+      ? `${dbPath} has no authority log`
+      : `shipped ${shipped} authority log record(s) to ${splunk.index}; last seq ${seq}${error ? `; ${error}` : ""}`);
+    if (error && code === 0) code = 1;
+  } catch (e) {
+    say(e.message || String(e));
+    code = 2;
+  }
+}
+process.exit(code);

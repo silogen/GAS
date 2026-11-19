@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
+import { bindAuthorityLog, migrateAuthorityLog } from "./authority_log.js";
 import { SqliteSink } from "./sqlite_sink.js";
 import { formatDagDot, formatDagMermaid, formatDagText, selectDag, selectLayers, traceDag } from "./trace_dag.js";
 import { layerOf } from "./trace_layers.js";
@@ -33,12 +34,20 @@ const ingress = (time, id, seq, { trace = "t1", session = S, tool = "mcp__axis__
   ingress: { tool_use_id: id, tool, digest, chars: 10, taint: [] },
 });
 
-async function dagOf(events) {
+async function dagOf(events, setup = null) {
   const dir = await mkdtemp(join(tmpdir(), "trace-dag-"));
   const dbPath = join(dir, "audit.db");
   const sink = new SqliteSink({ dbPath });
   for (const e of events) sink.emit(e);
   sink.close();
+  if (setup) {
+    const rw = new Database(dbPath);
+    try {
+      setup(rw);
+    } finally {
+      rw.close();
+    }
+  }
   const db = new Database(dbPath, { readonly: true });
   try {
     return traceDag(db);
@@ -295,6 +304,143 @@ test("authority: an approval under its turn, the revoke that ended a turn and th
   });
   assert.deepEqual(shape(work), shape(bare), "leaving the authority layer out leaves the work as if those rows were never written");
   assert.equal(work.acyclic, true);
+});
+
+const PROBE = "policy-probe-1";
+const RECEIPT_EVENTS = [
+  { event: "axis.session_start", time: 99, identity: { session: S }, lease_id: "W", campaign_id: "W" },
+  { ...turn(100, 0, "t1"), lease_id: "L1" },
+  { ...request(0, 101, ["toolu_a"]), lease_id: "L1" },
+  { event: "axis.toolcall.intent", time: 101.4, identity: { session: S }, command_id: "cmd-1", seq: 0, lease_id: "L1", trace_id: "t1" },
+  { ...toolcall(101.5, "toolu_a"), lease_id: "L1" },
+  { event: "axis.receipt.redeemed", time: 101.45, identity: { session: S }, command_id: "cmd-1", lease_id: "L1", lease_epoch: 1, policy_digest: "sha256:0123456789abcdef" },
+  // The broker's rows with no session: one names the call's command, one a lease no one holds.
+  { event: "axis.ticket.checked", time: 101.46, command_id: "cmd-1", lease_id: "L1", kind: "credential", purpose: "git", ok: true },
+  { event: "axis.ticket.checked", time: 101.47, command_id: "cmd-x", lease_id: "L-gone", kind: "file", ok: false, reason: "expired" },
+  { event: "axis.publish_grant", time: 101.48, command_id: "cmd-1", lease_id: "L1", admission: { decision: "refuse", reason: "no_publish_lease" } },
+  { event: "axis.catalog.admit", time: 100.5, identity: { session: S }, trace_id: "t1", parent_lease_id: "W", jev_source: "live",
+    authorities: [{ role_id: "build", lease_id: "L3", mint: true }, { role_id: "push", mint: false, reason: "needs_approval" }] },
+  { event: "axis.lineage.authority_mismatch", time: 100.6, identity: { session: S }, trace_id: "t1", lease_id: "L1", claimed_role_id: "push", reason: "not_derived" },
+  { event: "axis.model_auth_denied", time: 102, identity: { session: S }, trace_id: "t1", model_auth: { reason: "mismatch", suppressed: 2 } },
+  { event: "axis.desk_mcp", time: 102.1, identity: { session: S }, trace_id: "t1", desk: { action: "add", server: "qa", decision: "added" } },
+  { event: "axis.session_door", time: 98.5, identity: { session: S }, refused: { reason: "peer_is_root", route: "unified" } },
+  { event: "axis.lineage.resume_offer", time: 98.6, identity: { session: S }, candidates: [{ lease_id: "W" }] },
+  { event: "axis.harness.redeemed", time: 99.1, identity: { session: S }, lease_id: "W", harness_sha256: "sha256:feedfacecafe0000" },
+  { event: "axis.terminal.attach", time: 103, identity: { session: S }, lease_id: "W", uid: 1000, sandbox_id: "sb1" },
+  { event: "axis.terminal.detach", time: 104, identity: { session: S }, lease_id: "W", sandbox_id: "sb1", reason: "closed", bytes_in: 10, bytes_out: 20 },
+  { event: "axis.policy.changed", time: 105, changed: [{ file: "catalog.json", from: "1", to: "2" }] },
+  { event: "axis.policy_probe.admitted", time: 50, identity: { session: PROBE }, lease_id: "P0", leases: [{ lease_id: "P1", envelope: "ReadOnly" }] },
+  { event: "axis.receipt.redeemed", time: 50.1, identity: { session: PROBE }, command_id: `probe:${PROBE}:0`, lease_id: "P1", lease_epoch: 1 },
+];
+
+function writeLeases(db) {
+  migrateAuthorityLog(db);
+  const log = bindAuthorityLog(db);
+  const at = (type, lease_id, parent_lease_id, epoch, state, time, payload = {}) =>
+    log.append({ type, lease_id, parent_lease_id, epoch, state, time, payload });
+  db.transaction(() => {
+    at("mint", "P0", null, 1, "ACTIVE", 49.9);
+    at("hop", "P1", "P0", 1, "ACTIVE", 49.95);
+    at("mint", "W", null, 1, "ACTIVE", 98.9);
+    at("hop", "L1", "W", 1, "ACTIVE", 100.1);
+    at("hop", "L3", "L1", 1, "ACTIVE", 100.5);
+    at("hop", "L5", "L1", 1, "ACTIVE", 101.2);
+    at("renew", "L1", null, 2, "ACTIVE", 101.3);
+    at("revoke", "L1", null, 2, "DRAINING", 106);
+    at("mint", "L-orphan", null, 1, "ACTIVE", 107);
+    at("end", "L-orphan", null, 1, "EXPIRED", 108);
+  })();
+  db.exec(`CREATE TABLE IF NOT EXISTS leases (lease_id TEXT PRIMARY KEY, parent_lease_id TEXT, campaign_id TEXT,
+    lease_epoch INTEGER NOT NULL, created_at REAL NOT NULL, expiry TEXT, state TEXT NOT NULL DEFAULT 'ACTIVE', envelope TEXT)`);
+  const lease = db.prepare("INSERT INTO leases (lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, envelope) VALUES (?, ?, 'W', ?, ?, ?, ?)");
+  lease.run("W", null, 1, 98.9, "ACTIVE", null);
+  lease.run("L1", "W", 2, 100.1, "DRAINING", "ExecuteLocal");
+  // Before the authority log: in `leases` only.
+  lease.run("L6", "W", 1, 98.95, "ACTIVE", "ReadOnly");
+}
+
+test("the authority layer around the work: a receipt and a ticket under the call, admission and refusals under the turn, the session's door, harness and terminal", async () => {
+  const dag = await dagOf(RECEIPT_EVENTS, writeLeases);
+  assert.equal(dag.acyclic, true);
+  const one = (event, pred = () => true) => dag.nodes.find((n) => n.kind === "authority" && n.via === event && pred(n));
+  const call = `C:${S}:toolu_a`;
+  const T1 = `T:${S}:t1`;
+  assert.ok(has(dag, call, one("axis.receipt.redeemed", (n) => n.session === S).id, "receipt"), "by the intent's command_id");
+  const ticket = one("axis.ticket.checked", (n) => n.attrs.ok);
+  assert.ok(has(dag, call, ticket.id, "ticket"));
+  assert.equal(ticket.session, S, "a ticket takes the session of the call it was for");
+  const gone = one("axis.ticket.checked", (n) => !n.attrs.ok);
+  assert.deepEqual([gone.session, gone.loose], [null, true], "a ticket for a lease no one holds is not placed");
+  assert.match(gone.label, /ticket file: refused \(expired\)/);
+  const publish = one("axis.publish_grant");
+  assert.ok(has(dag, call, publish.id, "publish"));
+  assert.match(publish.label, /^publish refused: no_publish_lease$/);
+  for (const [event, kind] of [["axis.catalog.admit", "admitted"], ["axis.lineage.authority_mismatch", "mismatch"],
+    ["axis.model_auth_denied", "denied"], ["axis.desk_mcp", "desk_mcp"]]) {
+    assert.ok(has(dag, T1, one(event).id, kind), `${event} under its turn`);
+  }
+  for (const [event, kind] of [["axis.session_door", "door"], ["axis.lineage.resume_offer", "resume_offer"],
+    ["axis.harness.redeemed", "harness"], ["axis.terminal.attach", "terminal"]]) {
+    assert.ok(has(dag, `S:${S}`, one(event).id, kind), `${event} under its session`);
+  }
+  assert.ok(has(dag, one("axis.terminal.attach").id, one("axis.terminal.detach").id, "detached"));
+  const policy = one("axis.policy.changed");
+  assert.ok(dag.roots.includes(policy.id));
+  assert.equal(policy.loose, undefined, "a policy change is of the whole ledger, not a row missing its key");
+  assert.match(one("axis.catalog.admit").label, /catalog admitted 2 role\(s\), 1 minted \(live\)/);
+  assert.match(one("axis.model_auth_denied").label, /model call refused: mismatch \(and 2 more\)/);
+  assert.match(one("axis.desk_mcp").label, /desk MCP add qa: added/);
+  assert.match(one("axis.receipt.redeemed", (n) => n.session === S).label, /receipt redeemed: epoch 1, policy 0123456789ab/);
+  assert.match(policy.label, /policy changed: catalog\.json/);
+});
+
+test("every lease from the authority log and leases: under its session, its turn, its probe or its parent, with its renewals and how it ended", async () => {
+  const dag = await dagOf(RECEIPT_EVENTS, writeLeases);
+  const lease = (id) => dag.nodes.find((n) => n.id === `L:${id}`);
+  const T1 = `T:${S}:t1`;
+  assert.ok(has(dag, `S:${S}`, "L:W", "lease"), "the session's own lease");
+  assert.ok(has(dag, T1, "L:L1", "lease"), "held by the turn whose request and calls name it");
+  assert.ok(has(dag, T1, "L:L3", "lease"), "minted by the turn's catalog admission");
+  assert.ok(has(dag, "L:L1", "L:L5", "child"), "no row names it: under its parent");
+  assert.equal(lease("L5").session, S);
+  assert.ok(has(dag, "L:W", "L:L6", "child"));
+  assert.match(lease("L1").label, /^lease L1 ExecuteLocal: minted under its parent, renewed 1x \(epoch 1 to 2\), revoked$/);
+  assert.equal(lease("L1").attrs.state, "DRAINING");
+  assert.match(lease("L6").label, /^lease L6 ReadOnly: not in the authority log$/);
+  const orphan = lease("L-orphan");
+  assert.deepEqual([orphan.session, orphan.loose], [null, true], "a lease no row, session or parent places");
+  assert.match(orphan.label, /minted, expired$/);
+  assert.ok(dag.nodes.filter((n) => n.kind === "lease").every((n) => n.layer === "authority"));
+  assert.match(formatDagMermaid(dag).join("\n"), /\[\/"lease L1 ExecuteLocal/);
+  assert.match(formatDagDot(dag).join("\n"), /"L:L1" \[label="lease L1[^\]]*shape=parallelogram/);
+});
+
+test("a policy probe is a tree of its own, of the authority layer, after the agents' and outside their --session and --trace cuts", async () => {
+  const dag = await dagOf(RECEIPT_EVENTS, writeLeases);
+  const probe = dag.nodes.find((n) => n.id === `S:${PROBE}`);
+  assert.deepEqual([probe.layer, probe.attrs.probe, probe.label], ["authority", true, `policy probe ${PROBE}`]);
+  const admitted = dag.nodes.find((n) => n.via === "axis.policy_probe.admitted");
+  assert.ok(has(dag, probe.id, admitted.id, "admitted"));
+  assert.ok(has(dag, admitted.id, "L:P0", "lease"));
+  assert.ok(has(dag, admitted.id, "L:P1", "lease"));
+  const receipt = dag.nodes.find((n) => n.via === "axis.receipt.redeemed" && n.session === PROBE);
+  assert.ok(has(dag, "L:P1", receipt.id, "receipt"), "a probe's receipt has no call: under its lease");
+  assert.ok(dag.roots.includes(probe.id));
+  for (const cut of [selectDag(dag, { session: S }), selectDag(dag, { trace: "t1" })]) {
+    assert.ok(!cut.nodes.some((n) => n.session === PROBE), "a probe is not in an agent's cut");
+  }
+  assert.ok(selectDag(dag, { session: PROBE }).nodes.some((n) => n.id === "L:P1"));
+  const text = formatDagText(dag).join("\n");
+  assert.ok(text.indexOf(`session ${S}`) < text.indexOf(`policy probe ${PROBE}`), "the agents' trees first");
+});
+
+test("the work alone is still the ledger without the authority layer, its leases and its probes", async () => {
+  const dag = await dagOf(RECEIPT_EVENTS, writeLeases);
+  const work = selectLayers(dag, ["work"]);
+  const bare = await dagOf(RECEIPT_EVENTS.filter((e) => layerOf(e.event) === "work"));
+  const shape = (d) => ({ nodes: d.nodes.map((n) => n.id).sort(), edges: d.edges.map((e) => `${e.from} ${e.kind} ${e.to}`).sort() });
+  assert.deepEqual(shape(work), shape(bare));
+  assert.ok(!work.nodes.some((n) => n.kind === "lease" || n.session === PROBE));
 });
 
 test("renders as Mermaid and DOT, one group a session", async () => {
