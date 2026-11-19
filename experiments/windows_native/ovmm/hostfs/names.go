@@ -16,6 +16,9 @@ package hostfs
 import (
 	"regexp"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // gitData are the entries of a .git directory git only reads as data.
@@ -74,10 +77,15 @@ func PortableName(name string) bool {
 	return !shortName.MatchString(name) && !device.MatchString(name)
 }
 
-// Refused mirrors export.rs is_refused_path, comparing names without case.
+// Refused mirrors export.rs is_refused_path: every name is folded, then
+// compared as it is.
 func Refused(parts []string) bool {
-	if len(parts) > 0 {
-		last := fold(parts[len(parts)-1])
+	folded := make([]string, len(parts))
+	for i, p := range parts {
+		folded[i] = fold(p)
+	}
+	if len(folded) > 0 {
+		last := folded[len(folded)-1]
 		if anyFold(refusedFiles, last) {
 			return true
 		}
@@ -87,11 +95,11 @@ func Refused(parts []string) bool {
 			}
 		}
 	}
-	for i, part := range parts {
+	for i, part := range folded {
 		if anyFold(toolConfigDirs, part) || virtualEnv(part) {
 			return true
 		}
-		if i+1 < len(parts) && strings.EqualFold(part, ".git") && !anyFold(gitData, parts[i+1]) {
+		if i+1 < len(folded) && part == ".git" && !anyFold(gitData, folded[i+1]) {
 			return true
 		}
 	}
@@ -106,21 +114,25 @@ func virtualEnv(part string) bool {
 	return p == ".venv" || strings.HasPrefix(p, ".venv-")
 }
 
-// fold mirrors export.rs fold: upper- then lowercasing also folds a Kelvin
-// sign to k and a long s to s, as a casefolded directory opens them.
+// fold mirrors export.rs fold, Rust's to_uppercase then to_lowercase: the
+// full Unicode mappings, so ß is ss and the ligature ﬆ is st, as well as a
+// Kelvin sign k and a long s s, as a casefolded directory opens them. Go's
+// strings.ToUpper maps one rune to one and leaves ß and ﬆ as they are.
 func fold(name string) string {
-	return strings.ToLower(strings.ToUpper(name))
+	return cases.Lower(language.Und).String(cases.Upper(language.Und).String(name))
 }
 
 // refusedFile mirrors export.rs is_refused_file: a regular file named .git
 // is a gitdir redirect.
 func refusedFile(parts []string) bool {
-	return len(parts) > 0 && strings.EqualFold(parts[len(parts)-1], ".git")
+	return len(parts) > 0 && fold(parts[len(parts)-1]) == ".git"
 }
 
+// anyFold reports whether name is one of set, both folded.
 func anyFold(set []string, name string) bool {
+	name = fold(name)
 	for _, s := range set {
-		if strings.EqualFold(s, name) {
+		if fold(s) == name {
 			return true
 		}
 	}

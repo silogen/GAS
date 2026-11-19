@@ -5,5 +5,9 @@
     "sha256": "c4c331c8d14d3eee1617554256b9fbdd7c7f146b62a6621cfca09ce885e428d1",
     "git": "https://github.com/cisco-ai-defense/defenseclaw.git",
     "commit": "ef28caa0e8381135b670508ef6e012af6edfc643"
+  },
+  "claude_code_linux": {
+    "version": "2.1.317",
+    "integrity": "sha512-u19fYJ4llqi+dAGAj6P1BNu/CRSe0rv4O8Mv/5SQPU5oXCYmUssbJgrBI6rWbIFRAE3YcLCzKlwdHbzlSXBlSA=="
   }
 }

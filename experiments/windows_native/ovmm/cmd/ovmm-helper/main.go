@@ -17,6 +17,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -60,6 +61,9 @@ var (
 	mem         = flag.String("mem", "1G", "guest memory")
 	vcpus       = flag.Int("vcpus", 2, "guest vCPUs")
 	syncMode    = flag.String("sync", "swap", "sync_back: swap (whole tree, two renames, as on Linux) or inplace (changed files only)")
+	harness     = flag.String("harness", "", "read-only harness drive every VM mounts at /harness (sandbox-helper's harness_image); start_harness needs it")
+	harnessPipe = flag.String("harness-pipe", "", `the gateway's pipe (\\.\pipe\<name>) the guest's harness reaches on its 127.0.0.1:13400 (sandbox-helper's harness_http_unix)`)
+	makeHarness = flag.String("make-harness", "", "write -harness from this @anthropic-ai/claude-code-linux-x64 npm tarball, run its claude --version in a VM, and exit")
 )
 
 type helper struct {
@@ -99,6 +103,24 @@ func main() {
 	h := &helper{img: guest.ImageIn(dir), owner: sid, sandboxes: map[string]*sandbox{},
 		vms: orDefault(*vmRoot, filepath.Join(dir, "vms")), exports: orDefault(*exportDir, filepath.Join(dir, "exports"))}
 	h.img.Mem, h.img.VCPUs = *mem, *vcpus
+	if *makeHarness != "" {
+		fatal(buildHarness(h))
+		return
+	}
+	if *harness != "" {
+		h.img.Harness, err = filepath.Abs(*harness)
+		fatal(err)
+		if _, err := os.Stat(h.img.Harness); err != nil {
+			fatal(fmt.Errorf("-harness: %w", err))
+		}
+	}
+	if *harnessPipe != "" {
+		if !strings.HasPrefix(*harnessPipe, `\\.\pipe\`) {
+			fatal(fmt.Errorf(`-harness-pipe %q: want \\.\pipe\<name>`, *harnessPipe))
+		}
+		pipe := *harnessPipe
+		h.img.HarnessDial = func() (net.Conn, error) { return dialGateway(pipe, sid) }
+	}
 	for _, r := range strings.Split(*roots, ";") {
 		if r = strings.TrimSpace(r); r != "" {
 			real, err := filepath.EvalSymlinks(r)
@@ -158,7 +180,8 @@ func (h *helper) serve(conn net.Conn) {
 		writeResponse(conn, nil, &apiError{"rejected", "caller is not the helper's user"})
 		return
 	}
-	line, err := bufio.NewReaderSize(io.LimitReader(conn, maxRequestBytes+1), 1<<16).ReadBytes('\n')
+	br := bufio.NewReaderSize(io.LimitReader(conn, maxRequestBytes+1), 1<<16)
+	line, err := br.ReadBytes('\n')
 	if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
 		writeResponse(conn, nil, invalid("request: %v", err))
 		return
@@ -173,6 +196,15 @@ func (h *helper) serve(conn net.Conn) {
 	}
 	if req.Version != protocolVersion {
 		writeResponse(conn, nil, &apiError{"unsupported_version", fmt.Sprintf("version %d", req.Version)})
+		return
+	}
+	var named struct {
+		Operation string `json:"operation"`
+	}
+	if json.Unmarshal(req.Op, &named) == nil && named.Operation == "attach_terminal" {
+		// What the client sent after its request line is its first keys.
+		early, _ := br.Peek(br.Buffered())
+		h.attachTerminal(pid, req.Op, io.MultiReader(bytes.NewReader(append([]byte(nil), early...)), conn), conn)
 		return
 	}
 	start := time.Now()
@@ -257,6 +289,14 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 		}
 		h.mu.Unlock()
 		body = map[string]any{"kind": "listed", "handles": handles}
+	case "start_harness":
+		var r struct {
+			Operation string      `json:"operation"`
+			Spec      harnessSpec `json:"spec"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.startHarness(r.Spec)
+		}
 	default:
 		err = invalid("unknown operation %q", op.Operation)
 	}
@@ -285,6 +325,22 @@ type execSpec struct {
 	// This helper redeems no receipts (its handles do not set receipts), so
 	// it accepts one and ignores it, as sandbox-helper does without a broker.
 	Receipt *string `json:"receipt,omitempty"`
+}
+
+// harnessSpec mirrors sandbox-protocol HarnessSpec.
+type harnessSpec struct {
+	SandboxID  string            `json:"sandbox_id"`
+	Argv       []string          `json:"argv"`
+	Cwd        *string           `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env"`
+	Wait       bool              `json:"wait"`
+	TimeoutMs  uint64            `json:"timeout_ms"`
+	MCPJSON    *string           `json:"mcp_json,omitempty"`
+	ClaudeJSON *string           `json:"claude_json,omitempty"`
+	// As execSpec's: accepted and not redeemed, as sandbox-helper does
+	// without a broker.
+	Receipt *string        `json:"receipt,omitempty"`
+	TTY     *guest.TTYSize `json:"tty,omitempty"`
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}$`)
@@ -418,6 +474,215 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		return nil, unavailable("runner: %v", err)
 	}
 	return map[string]any{"kind": "executed", "result": result}, nil
+}
+
+// startHarness checks a start as helper.rs start_harness does and passes it
+// to the runner, which starts it as the harness user under its profile.
+func (h *helper) startHarness(spec harnessSpec) (map[string]any, error) {
+	s, err := h.get(spec.SandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Wait {
+		if spec.TimeoutMs == 0 || spec.TimeoutMs > maxTimeoutMs {
+			return nil, invalid("timeout_ms must be 1..=%d when wait=true", maxTimeoutMs)
+		}
+	} else if spec.TimeoutMs != 0 {
+		return nil, invalid("detached start_harness must not set timeout_ms")
+	}
+	if len(spec.Argv) == 0 {
+		return nil, invalid("harness argv is empty")
+	}
+	if spec.TTY != nil {
+		if spec.Wait {
+			return nil, invalid("a harness on a terminal is detached: wait must be false")
+		}
+		if !spec.TTY.Valid() {
+			return nil, invalid("tty must have 1..=%d rows and columns", guest.MaxTTYSide)
+		}
+	}
+	cwd, err := harnessCwd(spec.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	if h.img.Harness == "" || s.g.Terminal == nil {
+		return nil, rejected("this helper has no harness drive (-harness)")
+	}
+	// The runner's terminal says hello under the start's request id, so the
+	// terminal is told it before the request goes out.
+	var expect func(string) error
+	requestID := ""
+	if spec.TTY != nil {
+		expect = func(id string) error {
+			if err := s.g.Terminal.Expect(id); err != nil {
+				return err
+			}
+			requestID = id
+			return nil
+		}
+	}
+	out, err := s.g.StartHarness(guest.HarnessStart{Argv: spec.Argv, Cwd: cwd, Env: spec.Env, Wait: spec.Wait,
+		TimeoutMs: spec.TimeoutMs, MCPJSON: spec.MCPJSON, ClaudeJSON: spec.ClaudeJSON, TTY: spec.TTY}, expect)
+	if requestID != "" {
+		if err == nil {
+			s.g.Terminal.Started(out.Pid)
+		} else {
+			s.g.Terminal.Cancel(requestID)
+		}
+	}
+	var re *guest.RunnerError
+	var te *guest.TerminalError
+	switch {
+	case err == nil:
+	case errors.As(err, &te):
+		return nil, &apiError{te.Kind, te.Msg}
+	case errors.As(err, &re) && re.Kind == "invalid_request":
+		return nil, invalid("%s", re.Message)
+	case errors.As(err, &re) && (re.Kind == "spawn_failed" || re.Kind == "rejected"):
+		return nil, rejected("%s", re.Message)
+	default:
+		return nil, unavailable("runner: %v", err)
+	}
+	result := map[string]any{"pid": out.Pid, "uid": out.UID, "waited": out.Waited, "stdout": out.Stdout, "stderr": out.Stderr}
+	if out.ExitCode != nil {
+		result["exit_code"] = *out.ExitCode
+	}
+	return map[string]any{"kind": "harness_started", "result": result}, nil
+}
+
+// attachTerminal serves attach_terminal: after its ok line the connection is
+// the caller's terminal, until the caller leaves or the harness ends
+// (server.rs attach_terminal).
+func (h *helper) attachTerminal(pid uint32, raw json.RawMessage, r io.Reader, conn net.Conn) {
+	var op struct {
+		Operation string        `json:"operation"`
+		SandboxID *string       `json:"sandbox_id,omitempty"`
+		Size      guest.TTYSize `json:"size"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&op); err != nil {
+		writeResponse(conn, nil, invalid("attach_terminal: %v", err))
+		return
+	}
+	id, s, err := h.terminalSandbox(op.SandboxID)
+	var a *guest.Attach
+	if err == nil {
+		a, err = s.g.Terminal.Attach(op.Size)
+	}
+	var te *guest.TerminalError
+	if errors.As(err, &te) {
+		err = &apiError{te.Kind, te.Msg}
+	}
+	if err != nil {
+		log.Printf("pid %d attach_terminal err=%v", pid, err)
+		writeResponse(conn, nil, err)
+		return
+	}
+	writeResponse(conn, map[string]any{"kind": "terminal_attached", "sandbox_id": id, "pid": a.Pid}, nil)
+	conn.SetWriteDeadline(time.Time{})
+	log.Printf("pid %d attached to %s's terminal", pid, id)
+	guest.ServeClient(a, struct {
+		io.Reader
+		io.Writer
+	}{r, conn})
+	log.Printf("pid %d detached from %s's terminal", pid, id)
+}
+
+// terminalSandbox is the named sandbox, or the only one with a harness on a
+// terminal (helper.rs attach_terminal).
+func (h *helper) terminalSandbox(id *string) (string, *sandbox, error) {
+	if id != nil {
+		s, err := h.get(*id)
+		if err == nil && s.g.Terminal == nil {
+			err = rejected("the openvmm sandbox %s has no harness drive, so no terminal", *id)
+		}
+		return *id, s, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var found []string
+	for sid, s := range h.sandboxes {
+		if s != nil && s.g.Terminal != nil && s.g.Terminal.InUse() {
+			found = append(found, sid)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return found[0], h.sandboxes[found[0]], nil
+	case 0:
+		return "", nil, notFound("no sandbox of yours has a harness on a terminal")
+	}
+	return "", nil, invalid("%d of your sandboxes have a harness on a terminal; name one", len(found))
+}
+
+// harnessCwd mirrors helper.rs guest_harness_cwd.
+func harnessCwd(cwd *string) (string, error) {
+	const home, root = "/home/harness", "/harness"
+	p := home
+	if cwd != nil {
+		p = *cwd
+	}
+	if !(p == home || p == root || strings.HasPrefix(p, home+"/") || strings.HasPrefix(p, root+"/")) {
+		return "", invalid("harness cwd must be under %s or %s", home, root)
+	}
+	if strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return "", invalid("invalid cwd %q", p)
+	}
+	return p, nil
+}
+
+// dialGateway connects to the gateway's pipe and checks that the process
+// serving it runs as the helper's user.
+func dialGateway(pipe string, owner *windows.SID) (net.Conn, error) {
+	timeout := 5 * time.Second
+	c, err := winio.DialPipe(pipe, &timeout)
+	if err != nil {
+		return nil, err
+	}
+	sid, pid, err := serverSID(c)
+	if err != nil || !windows.EqualSid(sid, owner) {
+		c.Close()
+		return nil, fmt.Errorf("%s is served by pid %d, not the helper's user (%v)", pipe, pid, err)
+	}
+	return c, nil
+}
+
+// buildHarness is -make-harness: it writes -harness and checks it.
+func buildHarness(h *helper) error {
+	if *harness == "" {
+		return errors.New("-make-harness needs -harness, the drive to write")
+	}
+	out, err := filepath.Abs(*harness)
+	if err != nil {
+		return err
+	}
+	pkg, err := guest.ReadClaudePackage(*makeHarness)
+	if err != nil {
+		return fmt.Errorf("%s: %w", *makeHarness, err)
+	}
+	if err := os.MkdirAll(h.vms, 0o755); err != nil {
+		return err
+	}
+	vmDir := filepath.Join(h.vms, "mkh-"+randomHex(4))
+	t := time.Now()
+	if err := guest.BuildHarness(h.img, vmDir, pkg, out); err != nil {
+		return err
+	}
+	log.Printf("wrote %s with Claude Code %s (%d bytes) in %d ms", out, pkg.Version, len(pkg.ELF), time.Since(t).Milliseconds())
+	check := h.img
+	check.Harness = out
+	said, err := guest.VerifyHarness(check, filepath.Join(h.vms, "mkh-"+randomHex(4)))
+	if err != nil {
+		os.Remove(out)
+		return fmt.Errorf("the harness drive does not run: %w", err)
+	}
+	if !strings.HasPrefix(said, pkg.Version) {
+		os.Remove(out)
+		return fmt.Errorf("claude --version in the VM says %q, not %s", said, pkg.Version)
+	}
+	fmt.Println(said)
+	return nil
 }
 
 // guestCwd mirrors helper.rs guest_cwd: relative paths are below the

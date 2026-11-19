@@ -31,22 +31,32 @@ func pipeSDDL(sid *windows.SID) string {
 // at the other end of the pipe, read from its token rather than trusted from
 // the request.
 func peerSID(conn net.Conn) (*windows.SID, uint32, error) {
+	return pipeEndSID(conn, "client", windows.GetNamedPipeClientProcessId)
+}
+
+// serverSID is the user of the process serving the pipe conn is connected
+// to, so a client does not talk to a pipe someone else created first.
+func serverSID(conn net.Conn) (*windows.SID, uint32, error) {
+	return pipeEndSID(conn, "server", windows.GetNamedPipeServerProcessId)
+}
+
+func pipeEndSID(conn net.Conn, end string, pidOf func(windows.Handle, *uint32) error) (*windows.SID, uint32, error) {
 	fd, ok := conn.(interface{ Fd() uintptr })
 	if !ok {
 		return nil, 0, errors.New("pipe connection exposes no handle")
 	}
 	var pid uint32
-	if err := windows.GetNamedPipeClientProcessId(windows.Handle(fd.Fd()), &pid); err != nil {
-		return nil, 0, fmt.Errorf("client pid: %w", err)
+	if err := pidOf(windows.Handle(fd.Fd()), &pid); err != nil {
+		return nil, 0, fmt.Errorf("%s pid: %w", end, err)
 	}
 	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return nil, pid, fmt.Errorf("open client: %w", err)
+		return nil, pid, fmt.Errorf("open %s: %w", end, err)
 	}
 	defer windows.CloseHandle(proc)
 	var token windows.Token
 	if err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &token); err != nil {
-		return nil, pid, fmt.Errorf("client token: %w", err)
+		return nil, pid, fmt.Errorf("%s token: %w", end, err)
 	}
 	defer token.Close()
 	user, err := token.GetTokenUser()

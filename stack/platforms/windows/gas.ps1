@@ -4,16 +4,19 @@
 
 <#
 .SYNOPSIS
-  GAS on native Windows: every agent command runs in a Linux microVM
-  (OpenVMM on the Windows Hypervisor Platform) with AXIS enforcing inside it.
+  GAS on native Windows: Claude Code and every command it runs are in a
+  Linux microVM (OpenVMM on the Windows Hypervisor Platform), with AXIS
+  enforcing inside it.
 
 .DESCRIPTION
-  gas.ps1 install   check the machine, install the npm deps and the Claude
-                    Code Linux runs, download and verify the host tools, the
-                    guest image and DefenseClaw
-  gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway
-  gas.ps1 claude    run Claude Code against the gateway (-Prompt for one task,
-                    none for an interactive session)
+  gas.ps1 install   check the machine, install the npm deps, download and
+                    verify the host tools, the guest image and DefenseClaw,
+                    and build the harness drive: the Claude Code Linux runs,
+                    for the session VM (also for the host, for HARNESS_IN_VM=0)
+  gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway,
+                    which starts Claude Code in the session VM, on a terminal
+  gas.ps1 claude    attach to Claude Code in the session VM (Ctrl-] detaches;
+                    it goes on); -Prompt types one task into it and waits for it
   gas.ps1 approve   decide held turns and commands, from a second terminal:
                     approve [list] | approve approve <id> | approve deny <id> |
                     approve stop <session>
@@ -25,6 +28,8 @@
 
   Everything goes to $env:GAS_HOME (default $env:USERPROFILE\.gas). No step
   needs administrator rights once the Windows Hypervisor Platform is on.
+  HARNESS_IN_VM=0 at start runs Claude Code on the host instead, against the
+  gateway's loopback port; gas.ps1 claude then runs it there.
 #>
 param(
   [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "approve", "e2e", "uninstall")][string]$Command = "status",
@@ -55,6 +60,10 @@ $Data = if ($env:GAS_DATA) { $env:GAS_DATA } else { Join-Path $GasHome "data" }
 $Port = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 13400 }
 $DcPort = if ($env:DEFENSECLAW_PORT) { [int]$env:DEFENSECLAW_PORT } else { 18970 }
 $Pipe = "\\.\pipe\gas-sandbox-$env:USERNAME"
+$GwPipe = "\\.\pipe\gas-gateway-$env:USERNAME"
+$Harness = Join-Path $Vmm "harness.ext4"
+# Claude Code runs in the session VM unless HARNESS_IN_VM=0 asks for the host.
+$InVm = "$env:HARNESS_IN_VM".Trim() -ne "0"
 $ApproverPipe = "\\.\pipe\gas-approver-gateway-$env:USERNAME"
 $AdminPipe = "\\.\pipe\gas-approver-admin-$env:USERNAME"
 $Lemonade = if ($Upstream) { $Upstream } elseif ($env:LEMON_UPSTREAM) { $env:LEMON_UPSTREAM } else { "http://127.0.0.1:13305" }
@@ -111,8 +120,8 @@ function Get-ClaudeVersion([string]$c) {
   return ("$(& $c --version 2>$null)".Trim() -split ' ')[0]
 }
 
-# The Claude Code release Linux installs (install.sh), in GAS home, so the
-# tool lists meet the tools they were written for.
+# For HARNESS_IN_VM=0: the Claude Code release Linux runs, as a Windows
+# program in GAS home, so the tool lists meet the tools they were written for.
 function Install-Claude {
   $ErrorActionPreference = "Continue"
   if (-not $ClaudeVersion) { Fail "no CLAUDE_CODE_VERSION in platforms\halo\versions.env" }
@@ -136,6 +145,16 @@ function Get-VmRoot {
   # OpenVMM's vsock path is <vm dir>\sbx-<16 hex>\vsock plus a 45-byte suffix; AF_UNIX allows 107.
   if (($d.Length + 27 + 45) -le 107) { return $d }
   return Join-Path $env:SystemDrive ("gasvm-" + ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($env:USERNAME))) -replace "-", "").Substring(0, 8).ToLower())
+}
+
+# The VM dir, made the user's alone when it is outside GAS home.
+function New-VmRoot {
+  $vr = Get-VmRoot
+  if (-not (Test-Path $vr)) {
+    New-Item -ItemType Directory -Force -Path $vr | Out-Null
+    if ($vr -notlike "$GasHome*") { & icacls.exe $vr /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" | Out-Null }
+  }
+  return $vr
 }
 
 function Get-Model {
@@ -164,9 +183,13 @@ function Show-Check {
   if ($n) { Say "Node: $(& $n --version) ($n)" } else { $ok = $false; Say "Node 22.15 or later: missing. winget install OpenJS.NodeJS.LTS" }
   $b = Get-GitBash
   if ($b) { Say "Git Bash: $b" } else { $ok = $false; Say "Git for Windows: missing (Claude Code needs its bash). winget install Git.Git" }
+  $hv = Get-HarnessVersion
+  if ($hv) { Say "Claude Code in the session VM: $hv ($Harness)" } else {
+    Say "Claude Code ${ClaudeVersion} for the session VM: no harness drive built for this release; install builds $Harness"
+  }
   $c = Get-Claude; $cv = Get-ClaudeVersion $c
-  if ($cv -eq $ClaudeVersion) { Say "Claude Code: $cv ($c)" } else {
-    Say "Claude Code ${ClaudeVersion}, the version Linux runs: $(if ($cv) { "found $cv" } else { 'not installed' }); install puts it in $ClaudeDir"
+  if ($cv -eq $ClaudeVersion) { Say "Claude Code on the host (HARNESS_IN_VM=0): $cv ($c)" } else {
+    Say "Claude Code ${ClaudeVersion} on the host (HARNESS_IN_VM=0): $(if ($cv) { "found $cv" } else { 'not installed' }); install puts it in $ClaudeDir"
   }
   $m = Get-Model
   if ($m) { Say "Model: $m at $Lemonade" } else { Say "Model: none answering at $Lemonade (start Lemonade with a model, or pass -Upstream and -Model)" }
@@ -262,6 +285,58 @@ function Get-PinnedArchives($doc) {
   (@($doc.archives) | ForEach-Object { "$($_.name)=$($_.sha256)" } | Sort-Object) -join ";"
 }
 
+# npm's integrity for a file: sha512-<base64>.
+function Get-Integrity([string]$f) {
+  $s = [IO.File]::OpenRead($f)
+  try { return "sha512-" + [Convert]::ToBase64String([Security.Cryptography.SHA512]::Create().ComputeHash($s)) } finally { $s.Dispose() }
+}
+
+# What the harness drive was built from: the package versions.json pins, and
+# the release whose helper and guest built and ran it.
+function Get-HarnessSource { "$($Versions.claude_code_linux.integrity) $(Get-PinnedArchives $Artifacts)" }
+
+# The version Claude Code on the harness drive printed in the VM, if the drive
+# was built from what this clone pins.
+function Get-HarnessVersion {
+  $f = Join-Path $Vmm "harness.json"
+  if (-not (Test-Path $Harness) -or -not (Test-Path $f)) { return "" }
+  $h = Get-Content $f -Raw | ConvertFrom-Json
+  if ($h.built_from -ne (Get-HarnessSource)) { return "" }
+  return $h.version
+}
+
+# The Claude Code Linux runs, for the session VM: npm's linux-x64 package (one
+# ELF), checked against versions.json, written onto a copy of the workspace
+# template by a VM the helper boots, then run there (ovmm-helper
+# -make-harness). Windows has no mkfs; the guest's ext4 does the writing.
+function Install-Harness {
+  $ErrorActionPreference = "Continue"
+  $c = $Versions.claude_code_linux
+  if ($c.version -ne $ClaudeVersion) { Fail "versions.json pins Claude Code $($c.version) for the session VM, platforms\halo\versions.env $ClaudeVersion" }
+  $hv = Get-HarnessVersion
+  if ($hv) { Say "harness drive: Claude Code $hv"; return }
+  if (PidOf "helper") { Fail "the sandbox helper is running, and its VMs hold the harness drive: gas.ps1 stop, then install" }
+  $name = "claude-code-linux-x64-$($c.version).tgz"
+  $tgz = Join-Path $Dl $name
+  New-Item -ItemType Directory -Force -Path $Dl | Out-Null
+  if (-not ((Test-Path $tgz) -and (Get-Integrity $tgz) -eq $c.integrity)) {
+    if ($From -and (Test-Path (Join-Path $From $name))) { Copy-Item (Join-Path $From $name) $tgz -Force }
+    else {
+      $reg = if ($env:NPM_CONFIG_REGISTRY) { $env:NPM_CONFIG_REGISTRY.TrimEnd("/") } else { "https://registry.npmjs.org" }
+      Say "downloading $reg/@anthropic-ai/claude-code-linux-x64/-/$name"
+      Invoke-WebRequest -UseBasicParsing -Uri "$reg/@anthropic-ai/claude-code-linux-x64/-/$name" -OutFile $tgz
+    }
+    $got = Get-Integrity $tgz
+    if ($got -ne $c.integrity) { Remove-Item $tgz -Force; Fail "$name is $got, versions.json pins $($c.integrity); install -From <dir> takes it from a dir that has it" }
+  }
+  $log = Join-Path $Logs "make-harness.log"
+  Say "building the harness drive: a VM writes Claude Code $($c.version) onto it, another runs it (about a minute)"
+  $said = "$(& (Join-Path $Vmm 'ovmm-helper.exe') -dir $Vmm -vms (New-VmRoot) -make-harness $tgz -harness $Harness 2> $log)".Trim()
+  if ($LASTEXITCODE -ne 0) { Get-Content $log -Tail 20 | Write-Host; Fail "the harness drive was not built; see $log" }
+  @{ version = $said; built_from = (Get-HarnessSource) } | ConvertTo-Json | Set-Content -Path (Join-Path $Vmm "harness.json") -Encoding ascii
+  Say "harness drive: Claude Code $said"
+}
+
 # The helper and guest speak the protocol of the commit that pinned them, so
 # a clone that pins another release must not start on the installed one.
 function Assert-InstalledMatchesClone {
@@ -287,11 +362,15 @@ function Install-DefenseClaw {
   }
   $stamp = Join-Path $Dc "bin\version"
   if (-not (Test-Path $bin) -or "$(Get-Content $stamp -Raw -ErrorAction SilentlyContinue)".Trim() -ne $v.version) {
+    # Windows keeps a running program's file: an old one left here would be stamped as the new version.
     Remove-Item -Recurse -Force (Join-Path $Dc "bin") -ErrorAction SilentlyContinue
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $Dc "bin")
-    $inner = Get-ChildItem -Recurse -Filter defenseclaw-gateway.exe (Join-Path $Dc "bin") | Select-Object -First 1
-    if (-not $inner) { Fail "no defenseclaw-gateway.exe in the DefenseClaw zip" }
-    if ($inner.DirectoryName -ne (Join-Path $Dc "bin")) { Get-ChildItem $inner.DirectoryName | Move-Item -Destination (Join-Path $Dc "bin") }
+    if (Test-Path (Join-Path $Dc "bin")) { Fail "could not remove the old DefenseClaw in $(Join-Path $Dc 'bin'); is it running? gas.ps1 stop, then install again" }
+    try {
+      Expand-Archive -Path $zip -DestinationPath (Join-Path $Dc "bin") -ErrorAction Stop
+      $inner = Get-ChildItem -Recurse -Filter defenseclaw-gateway.exe (Join-Path $Dc "bin") | Select-Object -First 1
+      if (-not $inner) { Fail "no defenseclaw-gateway.exe in the DefenseClaw zip" }
+      if ($inner.DirectoryName -ne (Join-Path $Dc "bin")) { Get-ChildItem $inner.DirectoryName | Move-Item -Destination (Join-Path $Dc "bin") -ErrorAction Stop }
+    } catch { Fail "could not unpack DefenseClaw $($v.version): $($_.Exception.Message)" }
     Set-Content -Path $stamp -Value $v.version -NoNewline -Encoding ascii
   }
   # The release carries no rule packs; they come from the same tag of the source repo.
@@ -490,13 +569,12 @@ gateway:
 
 function Start-Helper([string]$state) {
   if (PidOf "helper") { return }
-  $vr = Get-VmRoot
-  if (-not (Test-Path $vr)) {
-    New-Item -ItemType Directory -Force -Path $vr | Out-Null
-    if ($vr -notlike "$GasHome*") { & icacls.exe $vr /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" | Out-Null }
-  }
+  $vr = New-VmRoot
   $log = Join-Path $Logs "helper.log"
   $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace")
+  # Each VM mounts the harness drive, and the guest's 127.0.0.1:13400 reaches
+  # the gateway's pipe through the helper.
+  if ($InVm) { $hargs += @("-harness", $Harness, "-harness-pipe", $GwPipe) }
   $p = Start-Daemon (Join-Path $Vmm "ovmm-helper.exe") $hargs (Join-Path $Logs "helper.out") $log ""
   Set-Content -Path (Join-Path $Run "helper.pid") -Value $p.Id
   Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "listening on" } 30 $p.Id "sandbox helper" $log
@@ -542,15 +620,25 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
   $env:SANDBOX_SOCKET = $Pipe
   $env:SANDBOX_PROFILE = "high_assurance"
-  # Claude runs on the host and reaches the gateway over TCP: the Windows
-  # helper has no harness drive or start_harness, and there is no axis-channel.
-  $env:HARNESS_IN_VM = "0"
-  $env:GATEWAY_CHANNEL = "0"
-  # With Claude Code on the host, a call to a tool its launch did not offer
-  # stops the session, as for the interactive harness on Linux.
+  Remove-Item Env:GATEWAY_CHANNEL, Env:GATEWAY_PIPE, Env:HARNESS_TTY, Env:HARNESS_WAIT -ErrorAction SilentlyContinue
+  if ($InVm) {
+    # The gateway starts Claude Code in the session VM, as the harness user,
+    # on a terminal; its 127.0.0.1:13400 there reaches the gateway's pipe
+    # through the helper, and the gateway listens on no port.
+    $env:HARNESS_IN_VM = "1"
+    $env:GATEWAY_PIPE = $GwPipe
+    $env:HARNESS_TTY = "1"
+  } else {
+    # Claude Code on the host reaches the gateway over loopback TCP.
+    $env:HARNESS_IN_VM = "0"
+    $env:GATEWAY_CHANNEL = "0"
+  }
+  # A person types to Claude Code's own interface: a call to a tool its launch
+  # did not offer stops the session, as for the interactive harness on Linux.
   if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "refuse" }
-  # The port is loopback TCP, open to every process on the machine: only the
-  # holder of the session's token moves its turns (gateway/model_auth.js).
+  # Only the holder of the session's token moves its turns
+  # (gateway/model_auth.js): the host's port is open to every process on the
+  # machine, and in the VM the token is Claude Code's key.
   if (-not $env:GATEWAY_MODEL_AUTH) { $env:GATEWAY_MODEL_AUTH = "token" }
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
@@ -567,11 +655,20 @@ function Set-GatewayEnv([string]$data, [string]$session) {
 
 # What Claude Code is offered, as scripts/tool_gating.env.sh computes it for a
 # Linux launch (GAS_HARNESS_TOOLS, GAS_FILE_TOOLS, GAS_DELEGATE, GAS_PLANNING),
-# fixed at start: the gateway records it (GAS_HARNESS_LAUNCH), and every
-# claude takes it from run\claude.json.
+# fixed at start: the gateway records it (GAS_HARNESS_LAUNCH). In the session
+# VM it is HARNESS_ARGV, as axis_guest_claude_tty_argv builds it on Linux;
+# on the host every claude takes it from run\claude.json.
 function Set-ClaudeLaunch([string]$node) {
   if ("$env:GAS_PROJECT_MEMORY" -notin @("", "off")) { Fail "GAS_PROJECT_MEMORY is not on Windows yet; unset it" }
   if ("$env:GAS_REGISTRY_HOP" -eq "on") { Fail "GAS_REGISTRY_HOP is not on Windows yet; unset it" }
+  # The gateway runs a subagent's harness itself, and the default one (scripts\subagent_claude.sh) is bash.
+  if ("$env:GAS_DELEGATE".Trim() -eq "on" -and -not "$env:GAS_DELEGATE_HARNESS".Trim()) {
+    Fail "GAS_DELEGATE=on needs GAS_DELEGATE_HARNESS on Windows (a .js or .mjs, or an .exe): the default subagent harness is a bash script"
+  }
+  # As platforms\halo\service_env.sh refuses it: the gateway serves the permission tool only with planning on.
+  if ("$env:GAS_HARNESS_TOOLS".Trim() -eq "planning" -and "$env:GAS_PLANNING".Trim() -ne "on" -and "$env:GAS_PLAN_FIRST".Trim() -ne "on") {
+    Fail "GAS_HARNESS_TOOLS=planning needs GAS_PLANNING=on or GAS_PLAN_FIRST=on: without either the gateway does not serve the permission tool Claude Code asks"
+  }
   $bash = Get-GitBash; if (-not $bash) { Fail "Git for Windows is not installed (Claude Code needs its bash)" }
   # Git for Windows checks scripts out with CRLF, which bash does not take.
   $gate = (Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw) -replace "`r", ""
@@ -582,28 +679,67 @@ printf '%s\n' "allowed=$AXIS_ALLOWED_TOOLS" "disallowed=$AXIS_DISALLOWED_TOOLS" 
   "permission_prompt=${AXIS_PERMISSION_PROMPT[*]:-}" "prompt=$AXIS_HARNESS_PROMPT"
 if axis_planning_on; then echo planning=on; else echo planning=off; fi
 if axis_skills_on; then echo skills=on; else echo skills=off; fi
+for a in "${AXIS_PERMISSION_PROMPT[@]}"; do printf 'pp=%s\n' "$a"; done
+for a in "${AXIS_CLAUDE_ENV[@]}" "${AXIS_HARNESS_ENV[@]}"; do printf 'env=%s\n' "$a"; done
 '@
   $sh = Join-Path $Run "tool_gating.sh"
   [IO.File]::WriteAllText($sh, "$gate`n$($print -replace "`r", '')`n", [Text.UTF8Encoding]::new($false))
   $lines = & $bash --noprofile --norc $sh
   if ($LASTEXITCODE -ne 0) { Fail "scripts\tool_gating.env.sh refused the launch settings (GAS_HARNESS_TOOLS, GAS_HARNESS_PROMPT)" }
-  $g = @{}; foreach ($l in $lines) { $k, $v = "$l" -split "=", 2; $g[$k] = $v }
+  $g = @{}; $pp = @(); $genv = @()
+  foreach ($l in $lines) {
+    $k, $v = "$l" -split "=", 2
+    if ($k -eq "pp") { $pp += $v } elseif ($k -eq "env") { $genv += $v } else { $g[$k] = $v }
+  }
   if (-not $g.allowed -or -not $g.disallowed -or -not $g.planning -or -not $g.prompt -or -not $g.skills) { Fail "could not read the launch settings from scripts\tool_gating.env.sh" }
-  # GAS's skills are listed only for a harness in the session VM, which Windows does not run yet.
+  # GAS's skills reach the session VM on a drive of their own, which the Windows helper does not attach yet.
   if ($g.skills -eq "on") { Fail "GAS_SKILLS is not on Windows yet; unset GAS_SKILLS and GAS_SKILLS_DIR" }
   $rec = Join-Path $Run "harness-launch.json"
   $out = Join-Path $Run "launch"
   Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
   $plan = @("scripts\harness_launch.mjs", "plan", "--workdir", (Join-Path $GasHome "cwd"), "--record", $rec, "--out", $out)
-  $c = Get-Claude
-  $v = if ($c) { "$(& $c --version 2>$null)".Trim() } else { "" }
+  if ($InVm) {
+    # GAS's prompt names the directory Claude Code runs in, the guest's.
+    $plan += @("--prompt-cwd", "/home/harness")
+    $v = Get-HarnessVersion
+  } else {
+    $c = Get-Claude
+    $v = if ($c) { "$(& $c --version 2>$null)".Trim() } else { "" }
+  }
   if ($v) { $plan += @("--harness", "claude-code", "--harness-version", $v) }
   Push-Location $Stack
   try { & $node @plan | Out-Null } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { Fail "scripts\harness_launch.mjs could not plan what the launch opens" }
   $env:GAS_HARNESS_LAUNCH = (Get-Content $rec -Raw).Trim()
-  [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; tools = $g.tools; permission_prompt = $g.permission_prompt; planning = $g.planning; prompt = $g.prompt } |
-    ConvertTo-Json | Set-Content -Path (Join-Path $Run "claude.json") -Encoding ascii
+  if (-not $InVm) {
+    [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; tools = $g.tools; permission_prompt = $g.permission_prompt; planning = $g.planning; prompt = $g.prompt } |
+      ConvertTo-Json | Set-Content -Path (Join-Path $Run "claude.json") -Encoding ascii
+    return
+  }
+  # axis_guest_launch: --bare offers no built-in tool and has its own minimal
+  # prompt, so a launch that offers some, or another prompt, gets its
+  # isolation flag by flag, with the prompt GAS_HARNESS_PROMPT names.
+  $iso = @("--bare")
+  if ($g.tools -or $g.prompt -ne "minimal") {
+    $iso = @("--setting-sources", "", "--strict-mcp-config", "--tools", $g.tools)
+    if ($g.prompt -eq "minimal") { $iso += @("--system-prompt", "CWD: /home/harness`nDate: $(Get-Date -Format yyyy-MM-dd)") }
+    elseif ($g.prompt -eq "gas") {
+      $pf = Join-Path $out "system-prompt.md"
+      if (-not (Test-Path $pf)) { Fail "GAS_HARNESS_PROMPT=gas, and scripts\harness_launch.mjs planned no prompt for the guest" }
+      $iso += @("--system-prompt", [IO.File]::ReadAllText($pf))
+    }
+  }
+  $m = Get-Model
+  if (-not $m) { Fail "no model: start Lemonade with a model, or pass -Model (Claude Code in the session VM takes it at start)" }
+  $timeout = if ($g.planning -ne "on") { "" } elseif ($env:MCP_TOOL_TIMEOUT) { $env:MCP_TOOL_TIMEOUT } else { "660000" }
+  $in = Join-Path $Run "harness-argv.in.json"; $argvOut = Join-Path $Run "harness-argv.json"
+  $inputs = [ordered]@{ allowed = $g.allowed; disallowed = $g.disallowed; isolation = $iso; permissionPrompt = $pp; env = $genv
+    model = $m; timeout = $timeout; permissionMode = "$env:HARNESS_PERMISSION_MODE" }
+  [IO.File]::WriteAllText($in, (ConvertTo-Json -InputObject $inputs -Depth 3), [Text.UTF8Encoding]::new($false))
+  & $node (Join-Path $Here "guest_argv.js") $in $argvOut
+  if ($LASTEXITCODE -ne 0) { Fail "platforms\windows\guest_argv.js could not build Claude Code's launch in the session VM" }
+  $env:HARNESS_ARGV = [IO.File]::ReadAllText($argvOut)
+  $script:HarnessModel = $m
 }
 
 function Start-Gas([string]$data, [string]$session) {
@@ -612,7 +748,9 @@ function Start-Gas([string]$data, [string]$session) {
   if (-not (Get-Whp)) { Fail "the Windows Hypervisor Platform is off; see gas.ps1 check" }
   $n = Get-NodeExe; if (-not $n) { Fail "Node 22.15 or later is not on PATH" }
   if (PidOf "gateway") { Say "already running (gas.ps1 stop first)"; return }
-  if (Test-Port $Port) { Fail "port $Port is in use by another program; set GATEWAY_PORT" }
+  if ($InVm) {
+    if (-not (Get-HarnessVersion)) { Fail "no harness drive built for this release: run gas.ps1 install" }
+  } elseif (Test-Port $Port) { Fail "port $Port is in use by another program; set GATEWAY_PORT" }
   New-Item -ItemType Directory -Force -Path $Run, $Logs, (Join-Path $data "state"), (Join-Path $GasHome "cwd") | Out-Null
   Set-GatewayEnv $data $session
   Set-ClaudeLaunch $n
@@ -627,11 +765,43 @@ function Start-Gas([string]$data, [string]$session) {
   $log = Join-Path $Logs "gateway.log"
   $p = Start-Daemon $n @("gateway\unified_server.js") (Join-Path $Logs "gateway.out") $log $Stack
   Set-Content -Path (Join-Path $Run "gateway.pid") -Value $p.Id
+  if ($InVm) {
+    # The gateway boots the session VM before it says Claude Code is up there.
+    Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
+    @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+    Say "gateway on $GwPipe (pid $($p.Id)), session $session, ledger $env:AUDIT_DB"
+    Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
+    return
+  }
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
-  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
   Say "gateway on 127.0.0.1:$Port (pid $($p.Id)), session $session, ledger $env:AUDIT_DB"
+}
+
+# What the running session was started with: Claude Code in the session VM
+# ("vm") or on the host ("host").
+function Get-Session {
+  if (-not (PidOf "gateway")) { Fail "the gateway is not running: gas.ps1 start" }
+  $f = Join-Path $Run "session.json"
+  if (-not (Test-Path $f)) { Fail "the gateway was started by an older gas.ps1: gas.ps1 stop, then start" }
+  $s = Get-Content $f -Raw | ConvertFrom-Json
+  if (-not $s.harness) { $s | Add-Member harness "host" }
+  return $s
+}
+
+# Types tasks into Claude Code in the session VM and waits for each
+# (terminal_task.mjs); with -RequireToolcall each must make a run call.
+function Invoke-VmTasks([string[]]$tasks, [string]$db, [string]$log, [switch]$RequireToolcall) {
+  $ErrorActionPreference = "Continue"
+  $f = Join-Path $Run "tasks.json"
+  [IO.File]::WriteAllText($f, (ConvertTo-Json -InputObject @($tasks)), [Text.UTF8Encoding]::new($false))
+  $a = @((Join-Path $Here "terminal_task.mjs"), "--socket", $Pipe, "--db", $db, "--tasks", $f)
+  if ($log) { $a += @("--log", $log) }
+  if ($RequireToolcall) { $a += "--require-toolcall" }
+  Push-Location $Stack
+  try { & (Get-NodeExe) @a | Out-Host; return $LASTEXITCODE } finally { Pop-Location }
 }
 
 function Stop-Gas {
@@ -653,10 +823,9 @@ function Stop-Gas {
 # --- Claude Code -------------------------------------------------------------
 
 function Set-ClaudeEnv {
-  if (-not (PidOf "gateway")) { Fail "the gateway is not running: gas.ps1 start" }
+  $s = Get-Session
   $c = Get-Claude
   if ((Get-ClaudeVersion $c) -ne $ClaudeVersion) { Fail "Claude Code $ClaudeVersion is not installed: gas.ps1 install" }
-  $s = Get-Content (Join-Path $Run "session.json") -Raw | ConvertFrom-Json
   $m = if ($Model) { $Model } else { $s.model }
   if (-not $m) { Fail "no model: start Lemonade with a model, or pass -Model" }
   Get-ChildItem Env: | Where-Object { $_.Name -like "ANTHROPIC_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
@@ -747,7 +916,7 @@ function Show-Status {
   $sf = Join-Path $Run "session.json"
   if ((PidOf "gateway") -and (Test-Path $sf)) {
     $s = Get-Content $sf -Raw | ConvertFrom-Json
-    Say "session $($s.session), model $($s.model) at $($s.upstream)"
+    Say "session $($s.session), model $($s.model) at $($s.upstream), Claude Code $(if ($s.harness -eq 'vm') { 'in the session VM (gas.ps1 claude attaches)' } else { 'on the host' })"
     Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Join-Path $s.data 'state')"
   }
 }
@@ -773,8 +942,9 @@ switch ($Command) {
     Install-Npm
     Install-Claude
     Install-Vmm
+    Install-Harness
     if (-not $NoDefenseClaw) { Install-DefenseClaw }
-    Say "installed. Next: gas.ps1 start, then gas.ps1 claude -Prompt '...'"
+    Say "installed. Next: gas.ps1 start, then gas.ps1 claude"
   }
   "start" {
     $session = "win-" + (Get-Date -Format "yyyyMMdd-HHmmss")
@@ -800,6 +970,18 @@ switch ($Command) {
   "status" { Show-Status }
   "claude" {
     $ErrorActionPreference = "Continue"
+    $s = Get-Session
+    if ($s.harness -eq "vm") {
+      if ($Model -and $Model -ne $s.model) { Fail "Claude Code in the session VM took its model ($($s.model)) at start: gas.ps1 stop, then start -Model $Model" }
+      if ($Prompt) {
+        $rc = Invoke-VmTasks @($Prompt) (Join-Path $s.data "audit.db") ""
+        Say "Claude Code goes on in the session VM: gas.ps1 claude attaches to it"
+        exit $rc
+      }
+      Push-Location $Stack
+      try { & (Get-NodeExe) "scripts\gas_terminal.mjs" attach --socket $Pipe } finally { Pop-Location }
+      exit $LASTEXITCODE
+    }
     if ($Prompt) {
       $out = Join-Path $Logs ("claude-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".jsonl")
       $rc = Invoke-Claude $Prompt $out
@@ -820,8 +1002,15 @@ switch ($Command) {
     Start-Gas $d "e2e-$tag"
     $t1 = "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
     $t2 = "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."
-    Say "turn 1 (an investigation: ReadOnly)"; $r1 = Invoke-Claude $t1 (Join-Path $d "turn1.jsonl"); Say "  claude exit $r1"
-    Say "turn 2 (a local build step: ExecuteLocal)"; $r2 = Invoke-Claude $t2 (Join-Path $d "turn2.jsonl"); Say "  claude exit $r2"
+    if ($InVm) {
+      # Typed into Claude Code's own interface in the session VM, one turn each.
+      Say "turns 1 (an investigation: ReadOnly) and 2 (a local build step: ExecuteLocal), typed into Claude Code in the session VM"
+      $r = Invoke-VmTasks @($t1, $t2) $env:AUDIT_DB (Join-Path $d "terminal.bin") -RequireToolcall
+      Say "  terminal_task exit $r"
+    } else {
+      Say "turn 1 (an investigation: ReadOnly)"; $r1 = Invoke-Claude $t1 (Join-Path $d "turn1.jsonl"); Say "  claude exit $r1"
+      Say "turn 2 (a local build step: ExecuteLocal)"; $r2 = Invoke-Claude $t2 (Join-Path $d "turn2.jsonl"); Say "  claude exit $r2"
+    }
     $before = Get-ChildItem -Recurse -Filter results.txt (Join-Path $d "state") -ErrorAction SilentlyContinue | Select-Object -First 1
     $g = PidOf "gateway"
     & (Join-Path $Vmm "console-interrupt.exe") $g | Out-Null

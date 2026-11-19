@@ -37,9 +37,15 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
   `import`, `sync_back`, `export`, `destroy` and `list`, with
   `sandbox-helper`'s answers: a command the runner refuses is `rejected`, and
   an export that arrives other than as the runner sent it (sha256) is
-  exported again, up to three times, each retry in the result. It has no
-  `start_harness` or `attach_terminal`, so Claude Code runs on the host
-  (#73), and no `import_archive` or `fetch_archive`.
+  exported again, up to three times, each retry in the result. With
+  `-harness` (the read-only harness drive, which `-make-harness` writes from
+  Claude Code's Linux npm package in a VM of its own) and `-harness-pipe`
+  (the gateway's pipe) it also does `start_harness` and `attach_terminal`:
+  the harness starts in the session VM, its HTTP reaches the gateway's pipe
+  through vsock 10241, and its terminal comes in on vsock 10242 from the
+  runner, through a Go port of `sandbox-helper`'s filter (`term_filter.rs`,
+  checked against it byte for byte by `guest/termfilter_test.go`). It has no
+  `import_archive` or `fetch_archive`.
 - `cmd/ovmm-replay`: the measurement driver used for the tables below; it
   calls `guest/` directly and never writes an export to disk.
 - `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how
@@ -326,7 +332,7 @@ inside the sandbox need host AXIS, which waits on MXC.
 | Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
-| Claude Code | works, on the host | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode; in the session VM needs `start_harness` (#73) |
+| Claude Code | works, in the session VM | the Linux build on the harness drive, on a terminal (`start_harness`, `attach_terminal`); on the host with `HARNESS_IN_VM=0`, where `-p` mode needs `MCP_CONNECTION_NONBLOCKING=false` |
 | Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |

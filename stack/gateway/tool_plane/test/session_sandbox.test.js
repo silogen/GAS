@@ -746,8 +746,10 @@ test("harnessStartReasons: nothing with the harness on the host; in the VM, ever
   assert.deepEqual(harnessStartReasons({ HARNESS_ARGV: argv, SANDBOX_SOCKET: sock }), [], "unset HARNESS_IN_VM and GATEWAY_CHANNEL are on");
   assert.deepEqual(harnessStartReasons({ HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "1", HARNESS_ARGV: argv, SANDBOX_SOCKET: sock }), []);
   assert.deepEqual(harnessStartReasons({ SANDBOX_SOCKET: sock }), ["HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts"]);
+  const pipe = { HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "0", GATEWAY_PIPE: "\\\\.\\pipe\\gas-gateway-u", HARNESS_ARGV: argv, SANDBOX_SOCKET: sock };
+  assert.deepEqual(harnessStartReasons(pipe), [], "Windows serves the harness on GATEWAY_PIPE");
   assert.deepEqual(harnessStartReasons({ HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "0", HARNESS_ARGV: "[]" }), [
-    "HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1",
+    "HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1 (GATEWAY_PIPE on Windows)",
     "HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper",
     "HARNESS_ARGV must be a JSON array of strings",
   ]);

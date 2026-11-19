@@ -9,22 +9,28 @@
 #
 #   pack_release.sh <tag> <openvmm.exe> <guest-dir> <out-dir>
 #
-# <guest-dir> holds vmlinux-6.18, rootfs.ext4 and workspace.ext4, the guest
-# image install.sh builds for Linux (the same bytes boot under Firecracker
-# and OpenVMM). Writes <out-dir>/gas-windows-host-<tag>.tar.gz,
-# <out-dir>/gas-guest-<tag>.tar.gz, SHA256SUMS, and updates artifacts.json
-# beside this script. A <guest-dir> of "-" packs the host tools only and
-# keeps the guest entry already in artifacts.json (CI does this).
+# <guest-dir> holds vmlinux-6.18 and rootfs.ext4, the guest image install.sh
+# builds for Linux (the same bytes boot under Firecracker and OpenVMM). The
+# workspace template is made here, as sandbox-helper makes each workspace
+# (backend.rs): WORKSPACE_MIB (default 2048, its workspace_size_mib), no
+# journal, owned by the tool user. Windows has no mkfs, so gas.ps1 install
+# builds the harness drive on a copy of it too. Writes
+# <out-dir>/gas-windows-host-<tag>.tar.gz, <out-dir>/gas-guest-<tag>.tar.gz,
+# SHA256SUMS, and updates artifacts.json beside this script. A <guest-dir> of
+# "-" packs the host tools only and keeps the guest entry already in
+# artifacts.json (CI does this).
 set -euo pipefail
 tag="${1:?tag}"; openvmm="${2:?openvmm.exe}"; guest="${3:?guest dir}"; out="${4:?out dir}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ovmm="$(cd "$here/../../../experiments/windows_native/ovmm" && pwd)"
 repo="${GAS_RELEASE_REPO:-silogen/GAS}"
+workspace_mib="${WORKSPACE_MIB:-2048}"
 
 if [ "$guest" != - ]; then
-  for f in vmlinux-6.18 rootfs.ext4 workspace.ext4; do
+  for f in vmlinux-6.18 rootfs.ext4; do
     [ -f "$guest/$f" ] || { echo "missing $guest/$f" >&2; exit 2; }
   done
+  command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 (e2fsprogs) is needed for the workspace template" >&2; exit 2; }
 fi
 mkdir -p "$out"
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
@@ -40,7 +46,9 @@ tar -C "$stage/host" --owner=0 --group=0 --sort=name --mtime=@0 -cf - . | gzip -
 if [ "$guest" = - ]; then
   (cd "$out" && sha256sum "$host" > SHA256SUMS)
 else
-  cp --sparse=always "$guest/vmlinux-6.18" "$guest/rootfs.ext4" "$guest/workspace.ext4" "$stage/guest/"
+  cp --sparse=always "$guest/vmlinux-6.18" "$guest/rootfs.ext4" "$stage/guest/"
+  truncate -s "${workspace_mib}M" "$stage/guest/workspace.ext4"
+  mkfs.ext4 -q -F -L workspace -O ^has_journal -E root_owner=10001:10001,nodiscard "$stage/guest/workspace.ext4"
   tar -C "$stage/guest" --owner=0 --group=0 --sort=name --mtime=@0 --sparse -cf - . | gzip -n > "$out/$img"
   (cd "$out" && sha256sum "$host" "$img" > SHA256SUMS)
 fi
