@@ -58,6 +58,11 @@ test("a generic MCP-over-HTTP host (gaia-class) drives the unified gateway's run
       /`export <path> \.\.\.` is GAS's own command, not the shell's/,
       "the host is told that export hands files to a push",
     );
+    assert.match(
+      listed.find((t) => t.name === "run").description,
+      /A push is a command on its own, `git push`, `git push <remote>` or `git push <remote> <ref>`, with no options and nothing before or after it/,
+      "the host is told the one form a push takes",
+    );
 
     // The host runs a command; it flows through the connector -> (fake) AXIS.
     const res = await client.callTool({ name: "run", arguments: { command: "echo HOST_OK" } });

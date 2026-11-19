@@ -2851,6 +2851,9 @@ export function createUnifiedGateway({
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
         "`git push` of this work, which changes only those paths on the branch, and runs in a turn " +
         "that can write, not in the turn that pushes. " +
+        "A push is a command on its own, `git push`, `git push <remote>` or `git push <remote> <ref>`, " +
+        "with no options and nothing before or after it: GAS carries it out to this work's publish " +
+        "destination, and a remote or ref it names must be that destination's. " +
         `authority is optional: leave it out to act with this turn's own authority; it is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
