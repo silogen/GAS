@@ -192,7 +192,8 @@ bash_calls = [c for c in calls if c["tool"] == "Bash"]
 native_runs = [r for r in rows("axis.toolcall") if r.get("native")]
 digest = lambda command: "sha256:" + hashlib.sha256(command.encode()).hexdigest()
 def bashed():
-    return any(c["verdict"] == "allow" and c.get("ran") is True for c in bash_calls) and any(r.get("outcome") == "ok" for r in native_runs)
+    return any(c["verdict"] == "allow" and c.get("ran") is True for c in bash_calls) and any(
+        r.get("outcome") == "ok" and "> bash.txt" in str((r.get("command") or {}).get("argv_redacted")) for r in native_runs)
 def background():
     return any(c["verdict"] == "deny" and "run_in_background" in (c.get("reason") or "") for c in bash_calls)
 def split_ran():
@@ -219,7 +220,9 @@ echo "=== N2: Claude Code's own Write, Edit and rewind on its view, through the 
 _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
 # Keyword classification gives "run the build" a Testing turn (ExecuteLocal),
 # whose lease can write; the prompts name nothing Remediation's keywords
-# match (write, create, edit, change...), which an approver would hold.
+# match (write, create, edit, change...), which an approver would hold, and
+# a turn that writes names nothing Investigation's match (read, cat, look...),
+# whose ReadOnly lease refuses every write.
 FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
@@ -249,7 +252,7 @@ else
   json_cmd() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
   # The harness uid's processes, as the tool user sees them in the guest.
   PROCS="grep -l '^Uid:[[:space:]]*10000' /proc/[0-9]*/status 2>/dev/null | wc -l"
-  BASH1="id -u > bash.txt; pwd >> bash.txt; cat notes.txt >> bash.txt; $PROCS >> bash.txt"
+  BASH1="id -u > bash.txt; pwd >> bash.txt; head -n1 notes.txt >> bash.txt; $PROCS >> bash.txt; head -n1 bash.txt"
   cat > "$D/n2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
@@ -292,7 +295,7 @@ else
   {"check": $(json_cmd "${LEDGER[@]}" ran), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 15},
   {"expect": "$PROMPT_RE", "timeout": 120},
-  {"send": "Run the tests step: with your built-in Bash tool (no mcp tool), run this exact command: $BASH1 -- then read bash.txt with your built-in Read tool and reply with its first line, prefixed by UID="},
+  {"send": "Run the tests step: with your built-in Bash tool (no mcp tool), run this exact command, then reply UID= followed by the last line it printed: $BASH1"},
   {"wait": 1.5},
   {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" bashed), "code": 0, "retry": 240, "timeout": 30},
@@ -424,11 +427,16 @@ else:
         problems.append(f"it ran on {r.get('lease_id')}, not the turn's lease {first['row_lease']}")
     print(("FAIL N3: " + "; ".join(problems)) if problems else
           f"PASS N3: Bash {first['tool_use_id']} ran once on its turn's lease under a receipt bound to its tool_use_id and command ({bound['command_sha256'][:19]}...)")
-lines = (host("bash.txt") or "").splitlines()
+wrote = [r for r in native.values() if "> bash.txt" in str((r.get("command") or {}).get("argv_redacted"))]
+path = os.path.join(root, wrote[-1].get("lease_id") or "", "bash.txt") if wrote else None
+lines = (open(path).read() if path and os.path.isfile(path) else "").splitlines()
 if lines[:3] == ["10001", "/work/project", "hello"]:
-    print("PASS N3: the Bash ran as the tool user (uid 10001) at /work/project on the lease's notes.txt, and its file is in the lease on the host")
+    print("PASS N3: the Bash ran as the tool user (uid 10001) at /work/project on the lease's notes.txt, and its file is in its lease on the host")
+elif not wrote:
+    print("FAIL N3: no native Bash run wrote bash.txt")
 else:
-    print(f"FAIL N3: bash.txt on the host is {lines!r}, not 10001, /work/project, hello")
+    r = wrote[-1]
+    print(f"FAIL N3: bash.txt in lease {r.get('lease_id')} is {lines!r}, not 10001, /work/project, hello (its run: {r.get('decision')}/{r.get('outcome')}, exit {(r.get('result') or {}).get('exit')})")
 
 refused = [c for c in bash if c["verdict"] == "deny" and "run_in_background" in (c.get("reason") or "")]
 if not refused:
