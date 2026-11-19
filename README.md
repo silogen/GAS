@@ -27,6 +27,23 @@ is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 
 **Supported agents:** Claude Code, and any MCP host ([gaia](https://github.com/amd/gaia) is the second example).
 
+**Cursor and Devin:** the gateway governs an agent's model calls by standing
+in for its model base URL, so the agent must let you set that URL and must
+send a model API the gateway reads: Anthropic Messages (`/v1/messages`),
+OpenAI Chat Completions (`/v1/chat/completions`) or, where it is turned on,
+OpenAI Responses (`/v1/responses`). Neither Cursor nor Devin can send its
+model calls through a gateway: Cursor's `--endpoint` replaces Cursor's own
+backend and carries Cursor's private protobuf API, not a model API, and Devin
+has no endpoint setting.
+
+- **Cursor**, as an MCP host, can use the `run` tool, as gaia does. GAS then
+  sandboxes and records each call made through `run`, and nothing else: not
+  Cursor's model calls, and not Cursor's own terminal and file edits, which
+  GAS cannot turn off. The ledger holds only what came through `run`.
+- **Devin** runs in its vendor's cloud. The gateway's `/mcp` listens on
+  loopback, and opening it to the internet is not a supported setup, so
+  Devin cannot reach the `run` tool either. GAS does not support it.
+
 > **AXIS *contains* every call at execution time. SQLite records *what
 > happened*.**
 
@@ -73,7 +90,8 @@ What the box needs first:
 ### Install with your coding agent
 
 Paste this into Cursor, Claude Code, Codex or another coding agent that can
-run commands on the machine:
+run commands on the machine. That agent only runs the install; it is not
+itself connected to GAS.
 
 ```text
 Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
