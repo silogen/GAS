@@ -1900,6 +1900,90 @@ LEFT JOIN asked nxt ON nxt.asked_in = fed.fed_into
 ORDER BY a.asked_in, a.tool_use_id;
 ```
 
+### 8.4 The graph, and what it covers
+
+`scripts/trace_dag.mjs` draws a ledger as one graph. Its nodes, and the edges
+into them:
+
+```text
+session                      (root; a subagent's session is under its delegate call)
+├── memory  ─────────────▶ taint from project memory or skills       [authority]
+├── opened  ─────────────▶ turn
+│   ├── approval  ───────▶ pending, decided, carried, stopped        [authority]
+│   ├── prompted  ───────▶ model request
+│   │   └── asked  ──────▶ tool call  (a refused one says why)
+│   │       ├── returned ▶ result  ── fed ──▶ the next model request
+│   │       │                       └ tainted ▶ taint                [authority]
+│   │       └── delegated ▶ subagent session
+│   │                       └── ended ▶ its end ── answered ──▶ the delegate call's result
+│   ├── sent_out  ───────▶ files sent out  ── landed ──▶ what landed in the checkout
+│   ├── synced_back  ────▶ files synced back from the sandbox
+│   ├── revoked  ────────▶ turn_end, authority.changed               [authority]
+│   │                       └── stopped ▶ a call refused afterwards
+│   └── next_turn  ──────▶ the next turn
+└── ended  ──────────────▶ session end  ── continued ──▶ the session that resumes the work
+```
+
+One session that loads project memory, has a turn approved, runs a call and
+a subagent, lands files, syncs back, ends the turn (refusing a late call on
+its lease), ends, and is resumed:
+
+```text
+session sess-1
+  memory taint: project_memory (project_memory)  [authority]
+  opened turn 0 WriteCapable
+    approval pending  [authority]
+    approval decided: approved  [authority]
+    prompted request 0: claude, 1 msgs, tool_use
+      asked run: bash -c make test [ok]
+        returned result mcp__axis__run, 120 chars
+          fed request 1: claude, 2 msgs, end_turn
+      asked delegate to sess-sub ReadOnly [answered]
+        delegated session sess-sub
+          opened turn 0 WriteCapable
+            prompted request 0: claude, 1 msgs, end_turn
+          ended end of session sess-sub
+            answered result mcp__axis__delegate, 120 chars
+              fed -> (see request 1: claude, 2 msgs, end_turn)
+        returned -> (see result mcp__axis__delegate, 120 chars)
+    sent_out sent out of the work: 3 files
+      landed landed in the checkout: 3 written, 0 removed, 0 kept
+    synced_back synced back from the sandbox: 2 files
+    revoked turn 0 ended (next_turn): 1 lease(s) revoked  [authority]
+      stopped run: bash -c make test [refused: lease_revoked]
+    next_turn turn 1 WriteCapable
+      prompted request 2: claude, 3 msgs, tool_use
+        asked -> (see run: bash -c make test [refused: lease_revoked])
+  ended end of session sess-1
+    continued session sess-2
+      opened turn 0 WriteCapable
+        prompted request 0: claude, 1 msgs, end_turn
+
+26 nodes (4 of authority), 28 edges, acyclic
+```
+
+With `--layers work` the four `[authority]` nodes and their edges are gone
+and every other edge stays (22 nodes, 23 edges).
+
+What of an agent's lifecycle the graph holds, and how (span: linked when
+written, §8.2, so the spans can confirm the edge; key: joined by lease,
+digest or turn, §8.1):
+
+| Step | In the graph | By |
+|---|---|---|
+| Turns, model requests, tool calls, results, a result feeding a request | yes | span |
+| A subagent starting, and its answer returning | yes | span |
+| A session's end | yes | span |
+| A later session resuming the work | yes | key (root lease) |
+| Files sent out and landed | yes | span |
+| Files synced back from the sandbox | yes | key (lease) |
+| A refused call, and the revoke that refused it | yes | key (lease, `block_reason`) |
+| Approvals | yes | span |
+| A turn's end, `axis.authority.changed`, `axis.authority.carried` | yes | key (lease, trace) |
+| Taint, and memory or skills entering the session | yes | key (digest, `source_class`) |
+| Catalog admission, the session door, publish grants, tickets and receipts redeemed, model-auth denials, terminal attach and detach, policy changes, resume offers | no: in the authority layer and shipped (§14), not drawn | |
+| A lease minted or expiring, an authority epoch moving | no: kept in the `leases`, `authority_log` and `authority_history` tables (§10, §12, §17), not as events, so neither the graph nor the Splunk copy has them | |
+
 ---
 
 ## 9. Device telemetry (local AMD APU)
