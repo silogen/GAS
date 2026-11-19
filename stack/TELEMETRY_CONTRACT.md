@@ -1802,10 +1802,12 @@ confirm and which they contradict, and fails when the keys make a cycle.
 
 ### 8.2 The same links as spans (unified gateway)
 
-The keys above are also written as OpenTelemetry span parents and links, as
-the GenAI conventions shape an agent's trace (a tool call is a child of the
-model call that asked for it), so a trace viewer shows the turn as a tree
-without the join. A span has one parent; every other causal edge is a link.
+The keys above are also written as OpenTelemetry span parents and links, so a
+trace viewer shows the turn as a tree without the join: a tool call is a child
+of the model call that asked for it, the usual shape of an agent's trace. A
+span has one parent; every other causal edge is a link. The link types
+(`gas.link.type`) are GAS's own names; no OpenTelemetry convention defines
+them, and the GenAI conventions are still in development.
 
 | Row | `parent_span_id` | `links` (`gas.link.type`) |
 |---|---|---|

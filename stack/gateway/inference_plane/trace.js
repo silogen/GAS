@@ -73,8 +73,8 @@ export function traceStatePath(session, env = process.env) {
 /** Shared per-session trace state persisted to a JSON statefile. The proxy owns
  *  writes (it advances the turn); the connector only reads (see readTraceState). */
 export class TraceState {
-  // Where a call's and a result's spans hang (OpenTelemetry GenAI: a tool
-  // call under the model call that asked for it), by the harness's
+  // Where a call's and a result's spans hang (a tool call under the model
+  // call that asked for it), by the harness's
   // tool_use_id, and the results each request carried, by its seq. In memory
   // only: a tool plane in this process (the unified gateway) reads it; the
   // two-process connector keeps the turn's root as parent.
