@@ -416,7 +416,7 @@ export function traceDag(db) {
   for (const n of ordered) {
     if (n.kind === "session" || n.kind === "turn" || hasParent.has(n.id)) continue;
     if (!n.session) {
-      // A writer's row about a lease no turn of this ledger names.
+      // A broker's row about a lease no turn of this ledger names.
       n.loose = true;
       continue;
     }
@@ -646,7 +646,7 @@ export function formatDagText(dag) {
   return lines;
 }
 
-const groupName = (s) => (s ? `session ${s}` : "the ledger's writer, no session");
+const groupName = (s) => (s ? `session ${s}` : "the broker's rows, no session");
 
 const SHAPES = {
   session: ["([", "])"], turn: ["{{", "}}"], request: ["[", "]"], call: ["[[", "]]"], result: ["(", ")"],

@@ -2115,9 +2115,10 @@ written before this have no links; §8.1's keys hold in both.
 
 Not linked by span, only by key (§8.1): the session a resumed one continues
 (the earlier session is in another process, so its spans are not in memory),
-the ledger writer's rows (`axis.authority.changed`, `axis.authority.carried`,
-`axis.approval.recorded`, `axis.approval.used`: no session, no trace; they
-name the lease), and `axis.taint` (it names the result by digest). An effect
+the rows only the broker writes (`axis.authority.changed`,
+`axis.authority.carried`, `axis.approval.recorded`, `axis.approval.used`: no
+session, no trace; they name the lease; a gateway on its own ledger, with no
+broker, writes them in its place), and `axis.taint` (it names the result by digest). An effect
 that lands outside GAS (a file the developer's tools change in the checkout
 after `axis.project_landed`, mail an applier sends) has no row to link.
 

@@ -22,7 +22,7 @@ function sources(dir) {
   });
 }
 
-// Every name the code writes as an event, as a literal.
+// Every name the code emits as an event, as a literal.
 function writtenEvents() {
   const names = new Set([...BROKER_EVENTS, ...SUBAGENT_EVENTS.map((k) => `axis.subagent.${k}`), ...APPROVAL_EVENTS.map((k) => `axis.approval.${k}`)]);
   for (const dir of ["gateway", "shared", "broker", "claude_code_hook", "approver"]) {
@@ -45,7 +45,7 @@ function writtenEvents() {
   return [...names].sort();
 }
 
-test("every event the code writes has a layer", () => {
+test("every event the code emits has a layer", () => {
   const names = writtenEvents();
   for (const n of ["axis.outside_call", "axis.fetch.intent", "axis.project_out", "axis.sandbox_release", "axis.subagent.end", "llm.request"]) {
     assert.ok(names.includes(n), `the scan missed ${n}`);
