@@ -57,8 +57,8 @@ test("each layer holds what it says: the work, what it was allowed, the record's
   const of = (...names) => names.map(layerOf);
   assert.deepEqual(of("axis.session_start", "llm.request", "axis.toolcall", "axis.subagent.end", "axis.project_landed", "axis.sandbox_release"), Array(6).fill("work"));
   assert.deepEqual(
-    of("axis.approval.decided", "axis.approval.recorded", "axis.turn_end", "axis.authority.changed", "axis.taint", "axis.lineage.resume_offer", "axis.policy.changed"),
-    Array(7).fill("authority"),
+    of("axis.approval.decided", "axis.approval.recorded", "axis.turn_end", "axis.authority.changed", "axis.taint", "axis.lineage.resume_offer", "axis.policy.changed", "axis.desk_mcp"),
+    Array(8).fill("authority"),
   );
   assert.deepEqual(of("axis.ledger.integrity", "broker.authority_manifest"), ["ledger", "ledger"]);
   assert.equal(layerOf("axis.something_new"), null, "a name no rule knows has no layer");
