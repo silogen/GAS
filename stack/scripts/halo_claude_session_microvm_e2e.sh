@@ -81,20 +81,20 @@ export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID (firecracker, snapshot template)"
 
 # DefenseClaw is one of the default admission engines: a stand-in that allows
-# every call, on a port of its own, so no DefenseClaw on this host is asked.
-free_port() {
-  local p="$1"
-  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
-  echo "$p"
-}
-DC_PORT="$(free_port 18990)"
+# every call, on a port the kernel picks, so no DefenseClaw on this host is
+# asked. The gateway prefers DEFENSECLAW_HOOK_SOCKET to the URL, so it is unset.
 printf 'tok\n' > "$D/dc.token"
-node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port "$DC_PORT" --marker "no-marker-$$" --log "$D/defenseclaw.jsonl" 2> "$D/defenseclaw.err" &
+node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port 0 --marker "no-marker-$$" --log "$D/defenseclaw.jsonl" 2> "$D/defenseclaw.err" &
 DC_PID=$!
-for _ in $(seq 1 50); do curl -sf -m 1 "http://127.0.0.1:$DC_PORT/health" >/dev/null && break; sleep 0.1; done
-kill -0 "$DC_PID" 2>/dev/null && curl -sf -m 1 "http://127.0.0.1:$DC_PORT/health" >/dev/null \
-  || { kill "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/defenseclaw.err"; echo "DefenseClaw stand-in did not listen on $DC_PORT" >&2; exit 1; }
-export DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
+DC_URL=""
+for _ in $(seq 1 100); do
+  DC_URL="$(sed -n 's/^\[fake-defenseclaw-marker\] listening on //p' "$D/defenseclaw.err")"
+  [ -n "$DC_URL" ] || ! kill -0 "$DC_PID" 2>/dev/null && break
+  sleep 0.1
+done
+[ -n "$DC_URL" ] || { kill "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/defenseclaw.err"; echo "DefenseClaw stand-in did not listen" >&2; exit 1; }
+unset DEFENSECLAW_HOOK_SOCKET
+export DEFENSECLAW_URL="$DC_URL" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
 
 # wait_listening PID LOG LINE: the process logged LINE, which it does once it
 # listens; a port another process holds must stop the run, not reach that one.
