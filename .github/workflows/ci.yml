@@ -180,7 +180,13 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
+      # The runner's project:: mount tests need unprivileged user namespaces,
+      # which Ubuntu restricts through AppArmor; GAS_REQUIRE_USERNS turns
+      # their skip into a failure, so they never pass untested.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --workspace --locked
+        env:
+          GAS_REQUIRE_USERNS: "1"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   python:

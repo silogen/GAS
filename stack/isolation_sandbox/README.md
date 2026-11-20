@@ -63,6 +63,51 @@ the harness left is replaced), the file created and never opened. Keys other
 than that state (`mcpServers`, hooks) are refused. The broker's receipt covers
 it, as it covers the rest of the start.
 
+### The view
+
+A helper whose config has `"view_drive": true` gives each sandbox one more
+drive, the view (label `gas-view`), last, after the skill set's when there is
+one: `vde` without a set, `vdf` with one. The guest finds it by its label and
+mounts it at `/work/view`,
+`nosuid`, `nodev` and `noexec`, owned by the harness user. It is the staging
+copy of one lease that Claude Code's own file tools work on under the
+gateway's `GAS_NATIVE_FILE_TOOLS=staged`:
+
+- **One path on both sides.** A harness started with `view` runs in a mount
+  namespace of its own, with the view at `/work/project`, its working
+  directory, and `/work/session` covered by an empty read-only tmpfs: no
+  lease is in its sight. A tool call with the stable path sees its own lease
+  at `/work/project`, so a traceback names the path the harness edits. The
+  harness profile gets one more write rule, for the view. Its MCP config goes
+  in the harness's home, the path the launch names, never in the view. A
+  helper without the drive refuses a harness with `view`.
+- **Fill** (`view_fill`) makes the view hold one lease's files, in place, file
+  by file: what GAS never syncs (`.git` internals, `.envrc`, editor and agent
+  configs) and anything no native file tool makes (links, FIFOs, a second
+  name) is never copied in, and what GAS never syncs that the harness wrote
+  there stays.
+- **Scan** (`view_scan`) hashes every file in the view with BLAKE3, never
+  following a link, and reports each change since the fill or the last apply,
+  its before and after, and each entry no native tool makes. It keeps the
+  bytes of what changed, so what is checked is what is applied.
+- **Read and apply** (`view_read`, `view_apply`): the gateway reads the kept
+  bytes and the lease's file, decides, and the runner writes each change it
+  allows into the lease through `axis-channel apply`, as the tool user under
+  the lease's AXIS policy, only if the lease's file is still the one the
+  change was based on. One that is not is a conflict: not applied, and the
+  view's copy reset to the lease's, as is each change the gateway refused
+  (`reset`). A write AXIS refuses is `apply_refused`, never swallowed.
+- **Copy back** (`view_copy_back`), after a tool call that can write the
+  lease: what the call changed, by inode, size and change time against the
+  runner's record of the lease (a file in the same timestamp step as the
+  record is hashed anyway), is copied into the view. It is never a mirror:
+  what is only in the view stays.
+
+Every writer of a lease (a call, the apply, an import) records what it wrote
+before the next one runs, so the next copy back copies only what a call
+changed. The gateway's side, which lease the view holds and when it commits,
+is `gateway/tool_plane/native_view.js`.
+
 The gateway decides, the helper executes, the runner and AXIS contain.
 Neither the helper nor the runner evaluates a lease or a policy: the gateway
 sends the policy text with each call, and the runner only writes it where the
@@ -386,7 +431,8 @@ same set and its pin:
   `image.skills_refused`, so a launcher can leave the set out of the model's
   prompt or stop (GAS's launcher asks a person through its approver).
 - **In the VM** the drive is `vde`, read-only (`is_read_only: true`), mounted
-  `ro,nosuid,nodev` at `/skills`. It is outside every lease directory, so a
+  `ro,nosuid,nodev` at `/skills` only when it has the `skills` label (with a
+  view and no set, `vde` is the view). It is outside every lease directory, so a
   call reads it only where its lease's policy grants `/skills` (AXIS grants
   read and execute on read-only paths), and nothing a call writes reaches it.
   It is never exported or synced back.
@@ -395,7 +441,7 @@ same set and its pin:
   the kernel and rootfs digests, and `image.skills_refused` says why a helper
   configured with a set has none. A launcher checks the set before it lists
   it; the gateway checks each sandbox's handle against what the launch
-  listed. Without `skills_source` there is no `vde` and neither field.
+  listed. Without `skills_source` there is no skills drive and neither field.
 - Only the firecracker backend takes `skills_source`.
 
 ## Run it
@@ -434,7 +480,11 @@ command runs changes.
   broker's helper socket before it forwards the exec. The socket's peer must
   be the broker's uid; the broker answers for this sandbox's session, the
   lease directory the call runs in (`cwd`), and the sha256 of the policy text
-  the call carries, once per receipt. Anything but yes refuses the call
+  the call carries, once per receipt. The helper also sends the sha256 of the
+  exact argv it is about to run (`argv_sha256`, `exec_digest`; the client's
+  `execDigest`): a receipt bound to one command (Claude Code's own Bash under
+  `GAS_NATIVE_FILE_TOOLS=staged`) redeems only for that argv
+  (`command_mismatch` otherwise). Anything but yes refuses the call
   (`rejected`; the VM is not torn down). The handle reports `receipts: true`.
   `startHarness` is held to the same: the gateway asks the broker for a
   harness receipt (`commitHarnessStart`, under the session's live lease) and

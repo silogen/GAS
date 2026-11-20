@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-import { createSessionSandbox, controlRequest, describeHelper, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { createSessionSandbox, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -162,7 +162,7 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
       emptyWorkspace: true,
     });
     const limits = { tasks: 256, memory_mb: 8192, cpu_millis: 4000 };
-    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", limits, receipt: "run:s1:n:0", timeoutMs: 1000 });
+    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", limits, receipt: "run:s1:n:0", stablePath: true, timeoutMs: 1000 });
     await sandbox.exec({ command: "ls", timeoutMs: 1000 });
     await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
     await sandbox.syncBack();
@@ -175,10 +175,12 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
     assert.equal(exec1.spec.policy, "version: 1\n");
     assert.deepEqual(exec1.spec.limits, limits);
     assert.equal(exec1.spec.receipt, "run:s1:n:0");
+    assert.equal(exec1.spec.stable_path, true);
     assert.equal("cwd" in exec2.spec, false);
     assert.equal("policy" in exec2.spec, false);
     assert.equal("limits" in exec2.spec, false);
     assert.equal("receipt" in exec2.spec, false);
+    assert.equal("stable_path" in exec2.spec, false, "a runner that predates the stable path still parses the call");
     assert.deepEqual([sync1.path, sync1.keep], ["L2", ["inbox"]]);
     assert.equal("path" in sync2, false);
   } finally {
@@ -213,7 +215,61 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
     await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:r", claudeJson: '{"theme":"dark"}' });
     assert.equal(helper.requests[2].op.spec.receipt, "harness:s1:r");
     assert.equal(helper.requests[2].op.spec.claude_json, '{"theme":"dark"}');
+    assert.equal("view" in helper.requests[2].op.spec, false);
+    await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:v", view: true });
+    assert.equal(helper.requests[3].op.spec.view, true);
+    assert.equal("cwd" in helper.requests[3].op.spec, false, "the helper picks the project path");
     await sandbox.close();
+  } finally {
+    helper.close();
+  }
+});
+
+test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_copy_back", async () => {
+  const scan = { scan_id: 2, files: 1, bytes: 3, changes: [{ path: "a.py", after: { hash: "blake3:aa", size: 3 } }], irregular: [], duration_ms: 1 };
+  const copy = { files: 1, hashed: 1, changes: [], skipped: [], duration_ms: 1 };
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "view_fill") return ok({ kind: "view_filled", fill: { files: 1, bytes: 3, written: 1, removed: 0, hashed: 2, skipped: [], duration_ms: 1 } });
+    if (op.operation === "view_scan") return ok({ kind: "view_scanned", scan });
+    if (op.operation === "view_copy_back") return ok({ kind: "view_copied_back", copy });
+    if (op.operation === "view_apply") return ok({ kind: "view_applied", apply: { applied: ["a.py"], conflicts: [], baseline: [], duration_ms: 1 } });
+    if (op.operation === "view_read") return ok({ kind: "view_bytes_read", files: [{ path: "a.py", after: "eA==", lease: { hash: "blake3:aa", bytes: "dw==" } }] });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+    const fill = await sandbox.viewFill({ lease: "L1" });
+    assert.equal(fill.written, 1);
+    assert.deepEqual(helper.requests[1].op, { operation: "view_fill", sandbox_id: HANDLE.sandbox_id, lease: "L1" });
+    assert.deepEqual(await sandbox.viewScan(), scan);
+    assert.deepEqual(helper.requests[2].op, { operation: "view_scan", sandbox_id: HANDLE.sandbox_id });
+    assert.deepEqual(await sandbox.viewCopyBack({ lease: "L1" }), copy);
+    assert.deepEqual(helper.requests[3].op, { operation: "view_copy_back", sandbox_id: HANDLE.sandbox_id, lease: "L1" });
+    const applied = await sandbox.viewApply({
+      lease: "L1",
+      scanId: 2,
+      entries: [{ path: "a.py", expect: null, after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb", after: null }],
+      reset: ["c.py"],
+      policy: "version: 1\n",
+    });
+    assert.deepEqual(applied.applied, ["a.py"]);
+    assert.deepEqual(helper.requests[4].op, {
+      operation: "view_apply",
+      sandbox_id: HANDLE.sandbox_id,
+      lease: "L1",
+      scan_id: 2,
+      entries: [{ path: "a.py", after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb" }],
+      reset: ["c.py"],
+      policy: "version: 1\n",
+    });
+    await assert.rejects(sandbox.viewApply({ lease: "L1", scanId: 2, entries: [] }), (e) => e.kind === "invalid_request", "never the baked policy");
+    assert.equal(helper.requests.length, 5, "an apply without a policy never reaches the helper");
+    const files = await sandbox.viewRead({ lease: "L1", scanId: 2, paths: ["a.py"] });
+    assert.equal(Buffer.from(files[0].after, "base64").toString(), "x");
+    assert.deepEqual(helper.requests[5].op, { operation: "view_read", sandbox_id: HANDLE.sandbox_id, lease: "L1", scan_id: 2, paths: ["a.py"] });
+    await sandbox.close();
+    await assert.rejects(sandbox.viewScan(), (e) => e.kind === "closed");
   } finally {
     helper.close();
   }
@@ -246,6 +302,20 @@ test("harnessDigest binds argv, env, cwd, MCP config, a terminal and first-run s
     harnessDigest({ ...interactive, tty: { rows: 40, cols: 120 }, claudeJson: '{"hasCompletedOnboarding":true}' }),
     "sha256:91bc5b2535128d70debd8be91c280d694b5eea4ae3e8a8c802f77428a474b3d9",
   );
+  const inProject = { ...interactive, cwd: "/work/project", tty: { rows: 40, cols: 120 } };
+  assert.equal(
+    harnessDigest({ ...inProject, view: true }),
+    "sha256:10bf5e8a2f6b747b41db5d765e7e6a78e242edc73a2487c5a61140caa3200c2d",
+  );
+  assert.equal(harnessDigest(inProject), "sha256:5fa381be4a7e69707cf95dc3a74f440c2d4060a299b08d4d23a0b15c2bdedee6");
+});
+
+// The same vector as broker.rs exec_digest_matches_the_client.
+test("execDigest binds the exact argv an exec runs, field by field", () => {
+  assert.deepEqual(execArgv("echo hi"), ["bash", "-c", "echo hi"]);
+  assert.equal(execDigest(execArgv("echo hi")), "sha256:c8c78f3a6f9b85a847beda9540054a20e6d7ab6167bc466fb88488a0298f6bc6");
+  assert.notEqual(execDigest(["bash", "-c", "echo  hi"]), execDigest(execArgv("echo hi")));
+  assert.notEqual(execDigest(["bash", "-c echo hi"]), execDigest(execArgv("echo hi")), "fields are length-prefixed");
 });
 
 test("helper errors surface with their kind", async () => {

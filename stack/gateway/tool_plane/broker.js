@@ -457,10 +457,24 @@ function startLineage(sink, { identity, env }) {
   });
 }
 
+const SHA256 = /^sha256:[0-9a-f]{64}$/;
+
+/** A native call's binding as the intent and the receipt carry it: the
+ *  harness's tool and tool_use_id, the digest of the exact command, and of
+ *  the argv the helper will run. Null unless every field is well formed. */
+export function nativeBinding(native) {
+  if (!native || typeof native !== "object") return null;
+  const { tool, tool_use_id, command_sha256, argv_sha256 } = native;
+  if (typeof tool !== "string" || !tool || typeof tool_use_id !== "string" || !tool_use_id) return null;
+  if (!SHA256.test(String(command_sha256)) || !SHA256.test(String(argv_sha256))) return null;
+  return { tool, tool_use_id, command_sha256, argv_sha256 };
+}
+
 /**
  * One SQLite write: renew (STATE + authority_history + lease_commands),
  * optional M1 envelope, then EVENTS intent when the call may run.
  * Does not mint the root. Returns null when the sink is not a ledger.
+ * `native` (nativeBinding) binds the receipt to one command.
  */
 export function commitRunAdmit(sink, args) {
   if (sink?.brokerRemote) return sink.brokerRemote.commitRunAdmit(args);
@@ -484,7 +498,9 @@ export function commitRunAdmit(sink, args) {
     evidence = [],
     tools = [],
     rulesDigest = null,
+    native = null,
   } = args;
+  const bound = nativeBinding(native);
   const command_id = runCommandId(identity.session, seq, identity.runNonce);
   const lease_id = identity.lineage.lease_id;
   const flags = {
@@ -687,7 +703,8 @@ export function commitRunAdmit(sink, args) {
       handle_id: randomUUID(),
       lease_id,
       tenant: identity.tenant,
-      fingerprint: command_id,
+      // A bound receipt redeems only for this argv (broker/checks.js redeemReceipt).
+      fingerprint: bound?.argv_sha256 ?? command_id,
       harness_id:
         String(env.AXIS_HARNESS_ID || "").trim() || identity.policyId || null,
       command_id,
@@ -706,6 +723,7 @@ export function commitRunAdmit(sink, args) {
       lease_epoch: identity.lineage.lease_epoch,
       identity: identity.identityBlock(),
       command: { seq, argv_redacted: argvRedacted },
+      ...(bound ? { native: bound } : {}),
       admission: admission.policyAdmission,
       trace_id: trace?.trace_id ?? null,
       ...(expiry ? { expiry } : {}),
@@ -722,6 +740,7 @@ export function commitRunAdmit(sink, args) {
         lease_id,
         lease_epoch: identity.lineage.lease_epoch,
         seq,
+        ...(bound ? { native: bound } : {}),
       },
       admission,
     };

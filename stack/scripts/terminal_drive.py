@@ -21,6 +21,10 @@ steps.json is a list of steps, each one of:
                                             its exit code and what it printed; with
                                             retry, again every 2s until it passes
   {"exit": CODE, "timeout": SECONDS}        wait for the command to exit (CODE null: any)
+  {"choose": REGEX, "timeout": SECONDS}     wait for a numbered option "N. <REGEX>" and
+                                            type its N (the last one drawn)
+  {"send_if": [REGEX, TEXT], "within": N}   type TEXT if the last N characters shown
+                                            (default 3000) match REGEX, else go on
 The output is matched as the text it shows: a cursor-forward counts as its
 spaces, which is how some TUIs draw them, and any other control sequence as
 nothing. Each step is printed as it runs; the first one that fails ends the
@@ -169,6 +173,23 @@ def run(term, steps):
                 term.pump(0.2)
             if step["exit"] is not None and term.status != step["exit"]:
                 return f"step {n}: exited {term.status}, not {step['exit']}"
+        elif "choose" in step:
+            option = re.compile(r"(\d)\.\s*(?:" + step["choose"] + ")")
+            end = time.monotonic() + timeout
+            while not option.search(term.screen()):
+                if time.monotonic() > end or term.status is not None:
+                    return f"step {n}: no option {step['choose']!r} after {timeout}s (exit {term.status})"
+                term.pump(0.2)
+            digit = list(option.finditer(term.screen()))[-1].group(1)
+            print(f"[drive]   choosing {digit}", flush=True)
+            term.send(digit)
+            term.pump(0.1)
+        elif "send_if" in step:
+            pattern, reply = step["send_if"]
+            if re.search(pattern, term.screen()[-int(step.get("within", 3000)):]):
+                print(f"[drive]   {pattern!r} is there: typing", flush=True)
+                term.send(reply)
+                term.pump(0.1)
         else:
             return f"step {n}: unknown step {label}"
     return None

@@ -145,6 +145,12 @@ pub struct FirecrackerConfig {
     pub harness_source: Option<PathBuf>,
     #[serde(default = "default_harness_mib")]
     pub harness_size_mib: u64,
+    /// Attach one more drive, empty, owned by the harness uid and labelled
+    /// `gas-view`, which the guest mounts at `/work/view`: the harness's copy of
+    /// the current lease, for `start_harness` with `view`. As large as the
+    /// workspace drive. Off unless `"view_drive": true`.
+    #[serde(default)]
+    pub view_drive: bool,
     /// The harness drive built from `harness_source` at startup and shared
     /// read-only by every VM. Set by `Backend::new`, never by the config file.
     #[serde(skip)]

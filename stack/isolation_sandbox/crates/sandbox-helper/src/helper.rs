@@ -21,8 +21,9 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
-    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME,
-    GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport,
+    ViewFillReport, ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID,
+    GUEST_PROJECT_PATH, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -35,7 +36,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
-    broker::{harness_digest, policy_digest, Redeem, RedeemHarness},
+    broker::{exec_digest, harness_digest, policy_digest, Redeem, RedeemHarness},
     config::HelperConfig,
     export::{
         check_archive, extract_untrusted, fresh_export_dir, is_refused_path, pack_tree,
@@ -281,6 +282,7 @@ impl Helper {
                 session: &session.handle.session_id,
                 lease_id: receipt_lease(spec.cwd.as_deref())?,
                 policy_sha256: &policy_digest(policy),
+                argv_sha256: &exec_digest(&spec.argv),
             };
             crate::broker::redeem(broker, &redeem).await?;
         }
@@ -297,6 +299,7 @@ impl Helper {
             timeout_ms: spec.timeout_ms,
             policy: spec.policy,
             limits: spec.limits,
+            stable_path: spec.stable_path,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
         let response = match round_trip(&mut channel, &request, deadline).await {
@@ -371,7 +374,7 @@ impl Helper {
             Some(size) => Some(terminal_for(&session, spec.wait, size)?),
             None => None,
         };
-        let cwd = guest_harness_cwd(spec.cwd.as_deref())?;
+        let cwd = guest_harness_cwd(spec.cwd.as_deref(), spec.view)?;
         if let Some(broker) = &self.config.broker {
             let receipt = spec.receipt.as_deref().ok_or_else(|| {
                 HelperError::Rejected("start_harness without a broker receipt".into())
@@ -383,6 +386,7 @@ impl Helper {
                 spec.mcp_json.as_deref(),
                 spec.tty.is_some(),
                 spec.claude_json.as_deref(),
+                spec.view,
             );
             let redeem = RedeemHarness {
                 command_id: receipt,
@@ -408,6 +412,7 @@ impl Helper {
             mcp_json: spec.mcp_json,
             claude_json: spec.claude_json,
             tty: spec.tty,
+            view: spec.view,
         };
         let deadline = if spec.wait {
             Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE
@@ -433,6 +438,138 @@ impl Helper {
             }
         }
         started
+    }
+
+    /// Makes the view hold what the lease directory `lease` holds.
+    pub async fn view_fill(&self, caller: u32, sandbox_id: &str, lease: &str) -> Result<ViewFillReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewFill {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewFilled { fill, .. } => Some(fill),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Copies into the view what a tool call changed in the lease directory
+    /// `lease`.
+    pub async fn view_copy_back(&self, caller: u32, sandbox_id: &str, lease: &str) -> Result<ViewCopyReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewCopyBack {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewCopiedBack { copy, .. } => Some(copy),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The bytes a commit is checked against, for paths scan `scan_id` saw.
+    pub async fn view_read(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        lease: &str,
+        scan_id: u64,
+        paths: Vec<String>,
+    ) -> Result<Vec<sandbox_protocol::ViewBytes>, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewRead {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+            scan_id,
+            paths,
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewBytesRead { files, .. } => Some(files),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Applies to the lease directory `lease` what scan `scan_id` saw.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn view_apply(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        lease: &str,
+        scan_id: u64,
+        entries: Vec<sandbox_protocol::ViewApplyEntry>,
+        baseline: Vec<String>,
+        reset: Vec<String>,
+        policy: String,
+    ) -> Result<sandbox_protocol::ViewApplyReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewApply {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+            scan_id,
+            entries,
+            baseline,
+            reset,
+            policy,
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewApplied { apply, .. } => Some(apply),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Hashes the view against its last fill.
+    pub async fn view_scan(&self, caller: u32, sandbox_id: &str) -> Result<ViewScanReport, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewScanned { scan, .. } => Some(scan),
+            _ => None,
+        })
+        .await
+    }
+
+    /// One view operation: the runner's report, picked out by `answer`, or
+    /// its refusal. Any other answer is a protocol violation.
+    async fn on_the_view<T>(
+        &self,
+        session: &Arc<Session>,
+        request: impl FnOnce(String) -> RunnerRequest,
+        answer: impl FnOnce(RunnerResponse) -> Option<T>,
+    ) -> Result<T, HelperError> {
+        let mut channel = session.channel.lock().await;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let request_id = next_request_id(&mut channel);
+        let deadline = Duration::from_millis(self.config.max_timeout_ms) + RESPONSE_GRACE;
+        let response = match round_trip(&mut channel, &request(request_id.clone()), deadline).await {
+            Ok(response) => response,
+            Err(error) => return Err(self.channel_failed(session, channel, error).await),
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        if response.request_id() != request_id {
+            return Err(self.poison(session, format!("unexpected runner response {response:?}")).await);
+        }
+        if let RunnerResponse::Error { error, .. } = response {
+            return Err(exec_refusal(error.kind, error.message));
+        }
+        let unexpected = format!("unexpected runner response to a view operation: {response:?}");
+        match answer(response) {
+            Some(report) => Ok(report),
+            None => Err(self.poison(session, unexpected).await),
+        }
     }
 
     /// Attaches the caller to the terminal of the harness in `sandbox_id`,
@@ -1272,13 +1409,24 @@ fn terminal_for(session: &Session, wait: bool, size: TtySize) -> Result<Arc<Term
 
 /// The exec cwd for the runner: the workspace, an absolute guest path (the
 /// runner checks it), or a path relative to the workspace.
-fn guest_harness_cwd(cwd: Option<&str>) -> Result<String, HelperError> {
+/// A harness works in its home or its tree; one with the view works in the
+/// view, at the project path, and nowhere else.
+fn guest_harness_cwd(cwd: Option<&str>, view: bool) -> Result<String, HelperError> {
+    let under = |cwd: &str, dir: &str| cwd == dir || cwd.starts_with(&format!("{dir}/"));
+    if view {
+        let cwd = cwd.unwrap_or(GUEST_PROJECT_PATH);
+        if !under(cwd, GUEST_PROJECT_PATH) {
+            return Err(HelperError::InvalidRequest(format!(
+                "a harness with the view works under {GUEST_PROJECT_PATH}"
+            )));
+        }
+        if cwd.contains("..") || cwd.contains("//") {
+            return Err(HelperError::InvalidRequest(format!("invalid cwd {cwd:?}")));
+        }
+        return Ok(cwd.to_owned());
+    }
     let cwd = cwd.unwrap_or(GUEST_HARNESS_HOME);
-    if !(cwd == GUEST_HARNESS_HOME
-        || cwd == GUEST_HARNESS_ROOT
-        || cwd.starts_with(&format!("{GUEST_HARNESS_HOME}/"))
-        || cwd.starts_with(&format!("{GUEST_HARNESS_ROOT}/")))
-    {
+    if !(under(cwd, GUEST_HARNESS_HOME) || under(cwd, GUEST_HARNESS_ROOT)) {
         return Err(HelperError::InvalidRequest(format!(
             "harness cwd must be under {GUEST_HARNESS_HOME} or {GUEST_HARNESS_ROOT}"
         )));
@@ -1487,13 +1635,22 @@ mod tests {
 
     #[test]
     fn harness_cwd_is_not_the_lease_tree() {
-        assert_eq!(guest_harness_cwd(None).unwrap(), GUEST_HARNESS_HOME);
+        assert_eq!(guest_harness_cwd(None, false).unwrap(), GUEST_HARNESS_HOME);
         assert_eq!(
-            guest_harness_cwd(Some(GUEST_HARNESS_ROOT)).unwrap(),
+            guest_harness_cwd(Some(GUEST_HARNESS_ROOT), false).unwrap(),
             GUEST_HARNESS_ROOT
         );
-        for bad in ["/work/session", "/tmp", "/home/harness/../etc", ""] {
-            assert!(guest_harness_cwd(Some(bad)).is_err(), "{bad}");
+        for bad in ["/work/session", "/tmp", "/home/harness/../etc", "", GUEST_PROJECT_PATH] {
+            assert!(guest_harness_cwd(Some(bad), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_harness_with_the_view_works_in_it() {
+        assert_eq!(guest_harness_cwd(None, true).unwrap(), GUEST_PROJECT_PATH);
+        assert_eq!(guest_harness_cwd(Some("/work/project/src"), true).unwrap(), "/work/project/src");
+        for bad in [GUEST_HARNESS_HOME, "/work/session", "/work/projectx", "/work/project/../session", "/work/project//x"] {
+            assert!(guest_harness_cwd(Some(bad), true).is_err(), "{bad}");
         }
     }
 

@@ -19,6 +19,7 @@ default = ["vsock"]
 vsock = ["dep:tokio-vsock"]
 
 [dependencies]
+blake3.workspace = true
 nix = { workspace = true, features = ["poll", "user", "fs", "term"] }
 libc = "0.2"
 sandbox-protocol.workspace = true

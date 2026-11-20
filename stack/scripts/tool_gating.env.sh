@@ -438,6 +438,15 @@ axis_guest_launch() {
 # the .mcp.json the runner writes in its working directory for a project's, to
 # approve. Exports GAS_HARNESS_LAUNCH and GAS_HARNESS_CONVERSATION_ID as
 # axis_guest_claude_argv does.
+# GAS_NATIVE_FILE_TOOLS=staged: Claude Code's own Read, Edit and Write work on
+# its view, judged by the gateway, and its Bash calls are run by GAS for it
+# (gateway/tool_plane/native_bash.js; the harness itself starts no process).
+# --bare never offers Write, so the launch takes the flags that keep a
+# project's hooks, settings, MCP servers and CLAUDE.md out as --bare does
+# (native file tools Phase 0, batch C), offers those four tools and no other
+# built-in one, and no longer disallows them. native_denied and native_bash
+# only answer for a call GAS already decided or ran, so Claude Code asks
+# nothing before them.
 #   axis_guest_claude_tty_argv [<permission mode>]
 axis_guest_claude_tty_argv() {
   local mode="${1:-default}"
@@ -446,11 +455,17 @@ axis_guest_claude_tty_argv() {
     return 2
   fi
   axis_guest_launch || return 2
+  # Staged replaces whatever the launch opened with the four tools on the view.
+  # The project's prompt, memory and skill list stay out, as --bare kept them out.
+  if [ "${GAS_NATIVE_FILE_TOOLS:-off}" = staged ]; then
+    AXIS_GUEST_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "Read,Edit,Write,Bash")
+    AXIS_GUEST_APPEND=""
+  fi
   HARNESS_ARGV="$(printf '%s' "$AXIS_GUEST_APPEND" | python3 -c 'import json, sys
-mode, allowed, disallowed, session, timeout, model = sys.argv[1:7]
-env = dict(kv.split("=", 1) for kv in sys.argv[7].split(",") if kv)
+mode, allowed, disallowed, session, timeout, model, native = sys.argv[1:8]
+env = dict(kv.split("=", 1) for kv in sys.argv[8].split(",") if kv)
 append = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-argv = ["/harness/bin/claude", *sys.argv[8:]]
+argv = ["/harness/bin/claude", *sys.argv[9:]]
 if model:
     argv += ["--model", model]
     env.update({k: model for k in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -464,6 +479,10 @@ if timeout:
 argv += ["--settings", json.dumps({"env": env}), "--mcp-config", "/home/harness/.mcp.json"]
 if "--strict-mcp-config" not in argv:
     argv += ["--strict-mcp-config"]
+if native == "staged":
+    disallowed = ",".join(t for t in disallowed.split(",") if t not in ("Read", "Edit", "Write", "Bash"))
+    granted = allowed.split(",")
+    allowed = ",".join(granted + [t for t in ("mcp__axis__native_denied", "mcp__axis__native_bash") if t not in granted])
 argv += ["--allowedTools", allowed, "--disallowedTools", disallowed, "--permission-mode", mode]
 out = json.dumps(argv, ensure_ascii=False)
 limit = 128 * 1024 - 1
@@ -474,7 +493,7 @@ if max(longest, whole) > limit:
         f"past the {limit + 1} bytes Linux allows one argument or environment string. "
         "Shorten the project memory or the skill set")
 print(out)' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$AXIS_GUEST_SESSION" "$AXIS_GUEST_TIMEOUT" \
-    "${MODEL:-${ANTHROPIC_MODEL:-}}" \
+    "${MODEL:-${ANTHROPIC_MODEL:-}}" "${GAS_NATIVE_FILE_TOOLS:-off}" \
     "$(IFS=,; printf '%s' "${AXIS_CLAUDE_ENV[*]}${AXIS_HARNESS_ENV[*]:+,${AXIS_HARNESS_ENV[*]}}")" \
     "${AXIS_GUEST_ISOLATION[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV

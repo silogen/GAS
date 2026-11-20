@@ -417,7 +417,7 @@ fn fd_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[allow(unsafe_code)]
-fn file_from_fd(fd: std::os::fd::RawFd) -> File {
+pub(crate) fn file_from_fd(fd: std::os::fd::RawFd) -> File {
     // Safety: `fd` is a new descriptor from openat(2) or openat2(2).
     File::from(unsafe { OwnedFd::from_raw_fd(fd) })
 }

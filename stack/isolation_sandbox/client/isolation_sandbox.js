@@ -28,11 +28,11 @@ const ARCHIVE_TIMEOUT_MS = 330_000;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
  *  as `startHarness` sends them, whether it runs on a terminal (not the
- *  terminal's size, which changes while it runs), and the first-run state it
- *  starts with, if any. Each field is length-prefixed, so no two specs share a
- *  digest. The helper computes the same (broker.rs `harness_digest`) and the
- *  broker matches the two. */
-export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson } = {}) {
+ *  terminal's size, which changes while it runs), the first-run state it
+ *  starts with, if any, and whether it works in the view. Each field is
+ *  length-prefixed, so no two specs share a digest. The helper computes the
+ *  same (broker.rs `harness_digest`) and the broker matches the two. */
+export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson, view } = {}) {
   const fields = ["harness-v1", String(argv.length), ...argv];
   const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   fields.push(String(keys.length));
@@ -43,6 +43,7 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson } 
   }
   if (tty) fields.push("tty");
   if (claudeJson) fields.push("claude-json", String(claudeJson));
+  if (view) fields.push("view");
   const hash = createHash("sha256");
   for (const field of fields) {
     const bytes = Buffer.from(field, "utf8");
@@ -51,6 +52,22 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson } 
   }
   return `sha256:${hash.digest("hex")}`;
 }
+
+/** `sha256:<hex>` of the argv an exec runs, each field length-prefixed. The
+ *  helper computes the same (broker.rs `exec_digest`) when it redeems, and a
+ *  receipt bound to one command redeems only for it. */
+export function execDigest(argv) {
+  const hash = createHash("sha256");
+  for (const field of ["exec-v1", String(argv.length), ...argv]) {
+    const bytes = Buffer.from(String(field), "utf8");
+    hash.update(`${bytes.length}:`);
+    hash.update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/** The argv `exec` sends for `command`. */
+export const execArgv = (command) => ["bash", "-c", command];
 
 export class SandboxError extends Error {
   constructor(kind, message) {
@@ -257,8 +274,10 @@ export class SessionSandbox {
    *  `limits` ({ tasks, memory_mb, cpu_millis }) bound the call's processes;
    *  a runner that cannot apply them refuses the call. `receipt` is the
    *  broker's command_id for this call; a helper configured with a broker
-   *  redeems it, and refuses the call without one. */
-  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt, signal }) {
+   *  redeems it, and refuses the call without one. `stablePath` runs the
+   *  call with its lease at /work/project, in a mount namespace of its own;
+   *  `cwd` must then be in a lease. */
+  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt, stablePath = false, signal }) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const startedAt = Date.now();
     const body = await controlRequest(
@@ -267,13 +286,14 @@ export class SessionSandbox {
         operation: "exec",
         spec: {
           sandbox_id: this.handle.sandbox_id,
-          argv: ["bash", "-c", command],
+          argv: execArgv(command),
           ...(cwd ? { cwd } : {}),
           env,
           timeout_ms: timeoutMs,
           ...(policy ? { policy } : {}),
           ...(limits ? { limits } : {}),
           ...(receipt ? { receipt } : {}),
+          ...(stablePath ? { stable_path: true } : {}),
         },
       },
       { timeoutMs: timeoutMs + 15_000, signal },
@@ -295,13 +315,15 @@ export class SessionSandbox {
   /** Spawn uid 10000 in the guest without AXIS. Completions go through guest-proxy.
    *  `wait: true` runs a probe to completion; default detaches the long-lived harness.
    *  `receipt` is the broker's command_id for this start (harnessDigest of the
-   *  same argv, env, cwd, mcpJson, tty and claudeJson); a helper configured
-   *  with a broker redeems it, and refuses the start without one. `tty`
-   *  ({ rows, cols }) starts a detached harness on a pty, which the sandbox's
-   *  owner reaches with attachTerminal (terminal.js). `claudeJson` is Claude
-   *  Code's first-run state, which the runner writes before the start if
-   *  Claude Code has none there yet. */
-  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, claudeJson, receipt, tty } = {}) {
+   *  same argv, env, cwd, mcpJson, tty, claudeJson and view); a helper
+   *  configured with a broker redeems it, and refuses the start without one.
+   *  `tty` ({ rows, cols }) starts a detached harness on a pty, which the
+   *  sandbox's owner reaches with attachTerminal (terminal.js). `claudeJson`
+   *  is Claude Code's first-run state, which the runner writes before the
+   *  start if Claude Code has none there yet. `view` runs it in the view, at
+   *  /work/project (the default cwd then), with the leases out of its sight;
+   *  the helper must have the view drive. */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, claudeJson, receipt, tty, view = false } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -321,6 +343,7 @@ export class SessionSandbox {
           ...(claudeJson ? { claude_json: claudeJson } : {}),
           ...(receipt ? { receipt } : {}),
           ...(tty ? { tty: { rows: tty.rows, cols: tty.cols } } : {}),
+          ...(view ? { view: true } : {}),
         },
       },
       { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },
@@ -378,6 +401,94 @@ export class SessionSandbox {
       { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
     return body.import;
+  }
+
+  /** Makes the view (a helper with a view drive) hold what the lease
+   *  directory `lease` holds, in place: { files, bytes, written, removed,
+   *  hashed, skipped, duration_ms }. Paths GAS never syncs stay as they
+   *  are. `hashed` counts the files read, their stat having changed. */
+  async viewFill({ lease } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_fill", sandbox_id: this.handle.sandbox_id, lease },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.fill;
+  }
+
+  /** Copies into the view what a tool call changed in `lease`, the lease
+   *  it was filled from: { files, hashed, changes, skipped, duration_ms }.
+   *  Never a mirror: what is only in the view stays. */
+  async viewCopyBack({ lease } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_copy_back", sandbox_id: this.handle.sandbox_id, lease },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.copy;
+  }
+
+  /** What a commit's check reads, for paths scan `scanId` (the last) saw
+   *  change: [{ path, after?, lease?: { hash, bytes? } }], bytes base64.
+   *  `after` is what the scan kept; `lease` is the lease's file now, which
+   *  an Edit was based on while its hash is the scan's `before`. */
+  async viewRead({ lease, scanId, paths = [] } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_read", sandbox_id: this.handle.sandbox_id, lease, scan_id: scanId, paths },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.files;
+  }
+
+  /** Applies to `lease`, the lease the view holds, changes scan `scanId`
+   *  (the last) saw: `entries` [{ path, expect, after }], each with the hash
+   *  of the lease file it was based on (null: none) and the hash the scan
+   *  saw (null: deleted). Written as the tool user under `policy` (the
+   *  lease's AXIS policy text, required: the baked one is never used). `baseline` paths are
+   *  taken as the view's own, never applied; `reset` paths, changes the
+   *  gateway refused, have their view copy reset to the lease's. { applied,
+   *  conflicts: [{ path, expected, found }], baseline, reset, duration_ms };
+   *  a write AXIS refuses fails with `rejected` and a message starting
+   *  `apply_refused`. */
+  async viewApply({ lease, scanId, entries = [], baseline = [], reset = [], policy } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    if (typeof policy !== "string" || !policy.trim()) throw new SandboxError("invalid_request", "viewApply needs the lease's policy");
+    const body = await controlRequest(
+      this.socketPath,
+      {
+        operation: "view_apply",
+        sandbox_id: this.handle.sandbox_id,
+        lease,
+        scan_id: scanId,
+        entries: entries.map(({ path, expect, after }) => ({
+          path,
+          ...(expect ? { expect } : {}),
+          ...(after ? { after } : {}),
+        })),
+        ...(baseline.length ? { baseline } : {}),
+        ...(reset.length ? { reset } : {}),
+        policy,
+      },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.apply;
+  }
+
+  /** Hashes the view against its last fill: { scan_id, files, bytes,
+   *  changes: [{ path, before?, after?, refused? }], irregular: [{ path,
+   *  kind }], duration_ms }. A file's state is { hash, size, executable? }. */
+  async viewScan() {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_scan", sandbox_id: this.handle.sandbox_id },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.scan;
   }
 
   /** Replaces the host workspaceSource (or its `path` subdirectory) with the
