@@ -211,6 +211,10 @@ bash halo-demo.sh gas-demo.bundle 2>&1 | tee halo-demo.log
 `APPROVER_USER` names a second account in `gas-approvers`; without it the
 approver runs as the developer, and the summary says that is not separation.
 
+`LOCAL_MODEL=1` serves Claude Code's turns from `LEMON_MODEL` on Lemonade, the
+model the classifier and DefenseClaw's judge already use, and needs no
+`GW_ENV`. `STOP_AFTER=N` ends the run after stage N, with the summary.
+
 The screen shows the stages, the developer's turns as they run, and the checks.
 Raw JSON and ledger rows go to `halo-demo-run/out/details.txt`; `VERBOSE=1` shows
 them on screen too. `SKIP_PROBE=1` skips step 1, about two minutes. The run

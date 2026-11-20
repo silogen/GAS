@@ -61,6 +61,12 @@ MEMORY=()
 [ -s "${MEMORY_FILE:-}" ] && MEMORY=(--append-system-prompt "$(cat "$MEMORY_FILE")")
 MODEL=()
 [ -n "${CLAUDE_MODEL:-}" ] && MODEL=(--model "$CLAUDE_MODEL")
+# Lemonade serves one model: every tier Claude Code asks for must name it.
+if [ "${LOCAL_MODEL:-0}" = 1 ]; then
+  export ANTHROPIC_SMALL_FAST_MODEL="$CLAUDE_MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$CLAUDE_MODEL" \
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$CLAUDE_MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$CLAUDE_MODEL" \
+    CLAUDE_CODE_SUBAGENT_MODEL="$CLAUDE_MODEL"
+fi
 
 printf '\n  \033[1mDeveloper asks ›\033[0m %s\n\n' "$PROMPT"
 (

@@ -48,6 +48,14 @@ MODEL="${LEMON_MODEL:-Qwen3-Coder-30B-A3B-Instruct-GGUF}"
 LEMONADE_PORT="${LEMONADE_PORT:-13305}"
 GW_ENV="${GW_ENV:-$GAS_DEMO_HOME/gw_env.sh}"
 GW_PORT="${GW_PORT:-}"
+# LOCAL_MODEL=1: Claude Code's turns are served by $MODEL on Lemonade, the same
+# model the classifier and DefenseClaw's judge use; no frontier, no GW_ENV.
+LOCAL_MODEL="${LOCAL_MODEL:-0}"
+[ "$LOCAL_MODEL" = 1 ] && CLAUDE_MODEL="$MODEL"
+# llama.cpp's default context (4096) is less than Claude Code's first request.
+LEMON_CTX="${LEMON_CTX:-$([ "$LOCAL_MODEL" = 1 ] && echo 65536 || echo 32768)}"
+# STOP_AFTER=N: end after stage N, with the summary.
+STOP_AFTER="${STOP_AFTER:-9}"
 GH_MCP_VERSION=2.1.0
 GH_MCP_SHA256=a442f9db287cea01008bcb55fe6bc0292270301046c3edbd1a8b22d6e4157b2b
 DC_REF=1.0.7
@@ -94,6 +102,11 @@ rule() { echo "  ─────────────────────
 wrap() { fold -s -w 70 | sed 's/^/  /'; }
 # stage N TITLE WHAT WATCH: one stage of the show, as the README names it.
 stage() {
+  if [ "$1" -gt "$STOP_AFTER" ]; then
+    note "STOP_AFTER=$STOP_AFTER: stages $1 to 9 were not run"
+    finish
+    exit "$((problems > 0))"
+  fi
   step "$1. $2"
   echo
   rule
@@ -272,7 +285,11 @@ for v in GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_KEY; do
   [ -n "${!v:-}" ] || { PUSH=0; note "no $v: the push hop has no credential, so the push is refused and the branch never appears"; }
 done
 [ "$PUSH" = 1 ] && [ "$(stat -c %a "$GITHUB_APP_KEY" 2>/dev/null)" != 600 ] && die "$GITHUB_APP_KEY must exist, mode 600"
-[ -r "$GW_ENV" ] || die "no frontier settings at GW_ENV=$GW_ENV"
+if [ "$LOCAL_MODEL" = 1 ]; then
+  info "LOCAL_MODEL=1: Claude Code is served by $MODEL on Lemonade :$LEMONADE_PORT"
+else
+  [ -r "$GW_ENV" ] || die "no frontier settings at GW_ENV=$GW_ENV"
+fi
 for f in classifier-probe-halo.sh classifier_probe.mjs demo-interactive.catalog.json demo-mcp-servers.template.json demo-turn demo_turn_render.mjs; do
   [ -f "$KIT/$f" ] || die "no $f beside this script"
 done
@@ -332,7 +349,7 @@ busy "installing DefenseClaw $DC_REF, checked against its sha256" "$OUT/dc-insta
   dc bash "$HALO/install_defenseclaw.sh" || die "DefenseClaw $DC_REF did not install ($OUT/dc-install.log)"
 busy "loading $MODEL in Lemonade, for the judge (instant if it is loaded)" "$OUT/lemonade-load.json" \
   curl -fsS -m 1800 -X POST "http://127.0.0.1:$LEMONADE_PORT/api/v1/load" -H 'content-type: application/json' \
-  -d "{\"model_name\":\"$MODEL\"}" || fail "Lemonade did not load $MODEL"
+  -d "{\"model_name\":\"$MODEL\",\"ctx_size\":$LEMON_CTX}" || fail "Lemonade did not load $MODEL"
 JUDGE=(DC_JUDGE=on DC_JUDGE_MODEL="openai/$MODEL" DC_JUDGE_BASE_URL="http://127.0.0.1:$LEMONADE_PORT/api" DC_JUDGE_MAX_PARALLEL=1)
 if busy "a smoke test of DefenseClaw's judge" "$OUT/dc-smoke-judge.log" \
   dc "${JUDGE[@]}" bash "$HALO/start_defenseclaw.sh" --smoke-judge; then
@@ -580,6 +597,7 @@ TURN_TIMEOUT=900
 GAS_REGISTRY_HOP=on
 EXTRA_TOOLS=
 CLAUDE_MODEL=${CLAUDE_MODEL:-}
+LOCAL_MODEL=$LOCAL_MODEL
 EOF
 export DEMO_SESSION_ENV="$RUN/session.env"
 step_done
@@ -594,7 +612,7 @@ GW_VARS=(GAS_LAYOUT=user AUDIT_DB="$AUDIT_DB" AXIS_STATE_ROOT="$STATE" AXIS_TRAC
   AXIS_ULIMIT_NPROC=1024
   GAS_FILE_TOOLS=on GAS_REGISTRY_HOP=on GAS_INGRESS=on GAS_UNGOVERNED_TOOLS=strip-all
   LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=llm AXIS_SELECTOR_MODEL="$MODEL" LEMONADE_PORT="$LEMONADE_PORT"
-  LEMON_FORCE_FRONTIER=1 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}'
+  LEMON_MODEL="$MODEL"
   DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE"
   DEFENSECLAW_CONSULT="${DEFENSECLAW_CONSULT:-enforce}" DEFENSECLAW_SESSION=on DEFENSECLAW_TIMEOUT_MS=4000
   GAS_MCP_SERVERS="$SERVERS" GAS_MCP_LAUNCHER_SOCKET=/run/gas-mcp/launcher.sock GAS_MCP_LAUNCHER_TOKEN_FILE=/etc/gas-mcp/launcher.token
@@ -602,6 +620,8 @@ GW_VARS=(GAS_LAYOUT=user AUDIT_DB="$AUDIT_DB" AXIS_STATE_ROOT="$STATE" AXIS_TRAC
   GAS_CONVERSATIONS_DIR="$CONVS" GAS_HARNESS_CONVERSATION_ID="$CONV_ID")
 [ -n "$CRED_URL" ] && GW_VARS+=(GATEWAY_CREDENTIAL_PROXY="$CRED_URL" GATEWAY_CREDENTIAL_TICKET_SOCK="$CRED_SOCK")
 [ -n "$GAS_HARNESS_LAUNCH" ] && GW_VARS+=(GAS_HARNESS_LAUNCH="$GAS_HARNESS_LAUNCH")
+[ "$LOCAL_MODEL" = 1 ] ||
+  GW_VARS+=(LEMON_FORCE_FRONTIER=1 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 gw_up() {
   GW_N=$((GW_N + 1))
   GW_LOG="$OUT/gateway-$GW_N.log"
@@ -609,7 +629,7 @@ gw_up() {
   (
     set +u
     # shellcheck source=/dev/null
-    source "$GW_ENV"
+    [ "$LOCAL_MODEL" = 1 ] || source "$GW_ENV"
     set -u
     hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
     exec env -u ANTHROPIC_CUSTOM_HEADERS -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_HOOK -u EXPECTED_POLICY_DIGEST \
