@@ -8,12 +8,16 @@
 // reads the ledger, which stays the record; the receiver holds a view of it.
 //
 // Rows go in id order after a watermark of its own, `<row id> <event_id>
-// [layers]` in `$AUDIT_DB.splunk-ao-shipped`, which moves only after the
+// <layers>/<spans>` in `$AUDIT_DB.splunk-ao-shipped`, which moves only after the
 // receiver accepted a page, so a failed run resends from there: delivery is
 // at-least-once, and a resent span has the same trace and span id. A ledger
 // that no longer holds that event at that row was replaced, and is refused.
 // `layers` leaves whole rows of other layers out, and a run with other layers
-// than the watermark names is refused, as for the HEC copy.
+// than the watermark names is refused, as for the HEC copy. `spans` is the
+// span set (otlp_spans.js parseSpanSet): `genai` sends only Splunk Agent
+// Observability's span types and counts the rest as `others`; the watermark
+// names it beside the layers, `<layers>/<spans>`, and a run with the other
+// set is refused too.
 //
 // Network errors, timeouts, 5xx and 429 are retried; any other status is
 // final, and the page stays unshipped. A receiver can accept a page and still
@@ -24,7 +28,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { encodeExportTraceRequest } from "./otlp_proto.js";
-import { groupByResource, spanOfRow, TOOL_EVENTS, toolCallOf } from "./otlp_spans.js";
+import { groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -77,25 +81,28 @@ async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, re
  * `error`, with the watermark left at the last page the receiver accepted.
  *
  * @param {{ dbPath: string, otlp: { url: string, headers: object }, statePath?: string,
- *           pageSize?: number, layers?: Set<string>|null, fetchImpl?: Function,
+ *           pageSize?: number, layers?: Set<string>|null, spans?: string, fetchImpl?: Function,
  *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number }} args
- * @returns {Promise<{ spans: number, untraced: number, withheld?: number, rejected: number,
- *           watermark: number, error: string|null }>}
+ * @returns {Promise<{ spans: number, untraced: number, withheld?: number, others?: number,
+ *           rejected: number, watermark: number, error: string|null }>}
  *   `untraced`: rows with no trace and span, so no span; `rejected`: spans the
- *   receiver accepted the page of but refused; `withheld`: rows of the layers left out
+ *   receiver accepted the page of but refused; `withheld`: rows of the layers
+ *   left out; `others`: with the span set `genai`, the workflow spans left out
  */
 export async function shipOtlp({
-  dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null,
+  dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null, spans = "genai",
   fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000,
 }) {
-  const key = layersKey(layers);
-  const keep = key === "all" ? () => true : (event) => layers.has(layerOf(event?.event));
+  const layerKey = layersKey(layers);
+  const spanSet = parseSpanSet(spans);
+  const key = `${layerKey}/${spanSet}`;
+  const keep = layerKey === "all" ? () => true : (event) => layers.has(layerOf(event?.event));
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
     let { id: watermark, eventId, layers: shippedWith } = readWatermark(statePath);
     if (watermark > 0 && shippedWith !== key) {
       throw new Error(
-        `${statePath} was shipped with layers ${shippedWith}, not ${key}; ` +
+        `${statePath} was shipped with layers/spans ${shippedWith}, not ${key}; ` +
           `ship with ${shippedWith}, or delete it to send this ledger again with ${key}`,
       );
     }
@@ -135,10 +142,12 @@ export async function shipOtlp({
       const row = callRow.get(...TOOL_EVENTS, toolUseId);
       return row ? (toolCallOf(JSON.parse(row.data))?.[0] ?? null) : null;
     });
-    const totals = { spans: 0, untraced: 0, withheld: 0, rejected: 0 };
+    const totals = { spans: 0, untraced: 0, withheld: 0, others: 0, rejected: 0 };
     const result = (error) => {
-      const { withheld, ...rest } = totals;
-      return { ...rest, ...(key === "all" ? {} : { withheld }), watermark, error };
+      const { withheld, others, ...rest } = totals;
+      return {
+        ...rest, ...(layerKey === "all" ? {} : { withheld }), ...(spanSet === "all" ? {} : { others }), watermark, error,
+      };
     };
     let rejectedWhy = null;
     for (;;) {
@@ -146,8 +155,9 @@ export async function shipOtlp({
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
       const converted = sending.map((r) => spanOfRow(r, { traceEnd, turnRoot, toolName })).filter(Boolean);
-      if (converted.length) {
-        const body = encodeExportTraceRequest(groupByResource(converted));
+      const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
+      if (outgoing.length) {
+        const body = encodeExportTraceRequest(groupByResource(outgoing));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });
         if (!sent.ok) return result(sent.error);
         totals.rejected += sent.rejected;
@@ -155,7 +165,8 @@ export async function shipOtlp({
       }
       watermark = rows.at(-1).id;
       writeWatermark(statePath, watermark, String(rows.at(-1).data.event_id ?? "-"), key);
-      totals.spans += converted.length;
+      totals.spans += outgoing.length;
+      totals.others += converted.length - outgoing.length;
       totals.untraced += sending.length - converted.length;
       totals.withheld += rows.length - sending.length;
     }

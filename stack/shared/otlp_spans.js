@@ -15,7 +15,13 @@
 //   llm.turn_classified  the turn's root span, `invoke_agent`, which no row
 //                        holds: every row of a turn is under `root_span_id`.
 //                        It ends at the last row of the turn's trace so far
-//   any other row        a span named after its event, at its time
+//   any other row        a workflow span named after its event, at its time,
+//                        its input and output naming the row
+//
+// Splunk Agent Observability names the span types it takes (agent, LLM, tool,
+// retriever, workflow) and what each must hold. `genai` spans are the first
+// three, which is what it asks for; the other rows (results, turn ends,
+// sessions, the authority layer) are sent only with the span set `all`.
 //
 // Every span of a turn is a child of the turn's root. The ledger's parents are
 // causal (a tool call under the model request that asked for it, its result
@@ -35,6 +41,18 @@ import { SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
 import { layerOf } from "./trace_layers.js";
 
 export const SCOPE = Object.freeze({ name: "gas.ledger", version: "1" });
+
+/**
+ * The spans to send: `genai` (the default) only agent, model-call and tool
+ * spans, Splunk Agent Observability's documented types; `all` every traced
+ * row, the others as workflow spans. Anything else is refused.
+ */
+export function parseSpanSet(value) {
+  const v = String(value ?? "").trim();
+  if (v === "") return "genai";
+  if (v === "genai" || v === "all") return v;
+  throw new Error(`unknown span set ${v} (genai or all)`);
+}
 
 const TRACE = /^(?!0{32})[0-9a-f]{32}$/;
 const SPAN = /^(?!0{16})[0-9a-f]{16}$/;
@@ -139,6 +157,18 @@ function turnRoot(e, end) {
   };
 }
 
+function workflow(e) {
+  return {
+    workflow: true,
+    name: e.event,
+    kind: SPAN_KIND.INTERNAL,
+    attributes: {
+      "gen_ai.input.messages": messages("user", `[GAS ledger row: ${e.event}]`),
+      "gen_ai.output.messages": messages("assistant", "[the row as written is in gas.data]"),
+    },
+  };
+}
+
 /**
  * The span of one ledger row, or null when the row has no trace and span.
  *
@@ -149,7 +179,8 @@ function turnRoot(e, end) {
  *   a turn's root span; `turnRoot`: the root span of a trace's turn, which
  *   every span of the turn is under (the parent as written when unknown);
  *   `toolName`: the tool a call id ran, named in a model call's output
- * @returns {{ resource: object, span: object }|null}
+ * @returns {{ genai: boolean, resource: object, span: object }|null}
+ *   `genai`: an agent, model-call or tool span, not a workflow span
  */
 export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: rootOf = () => null, toolName = () => null } = {}) {
   if (!TRACE.test(e?.trace_id ?? "")) return null;
@@ -160,7 +191,7 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: ro
     ? turnRoot(e, traceEnd(e.trace_id))
     : e.event === "llm.request" ? chat(e, toolName)
       : toolRow ? tool(e, toolRow(e))
-        : { name: e.event, kind: SPAN_KIND.INTERNAL, attributes: {} };
+        : workflow(e);
   const written = SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
   const turn = root ? null : rootOf(e.trace_id);
   const parentSpanId = root ? null : SPAN.test(turn ?? "") ? turn : written;
@@ -172,6 +203,7 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: ro
   const start = Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
   const end = Math.max(time, Number(shape.end) || time);
   return {
+    genai: !shape.workflow,
     resource: { ...e.resource, ...(session ? { "splunk_ao.session.id": session } : {}) },
     span: {
       traceId: e.trace_id,

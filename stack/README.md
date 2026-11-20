@@ -452,6 +452,7 @@ This two-process seam is locked at the code level by
 | `SPLUNK_AO_O11Y_TOKEN_FILE` | _(unset)_ | file holding an Observability Cloud token, sent as `X-SF-Token` |
 | `SPLUNK_AO_PROJECT`, `SPLUNK_AO_AGENT_STREAM` | _(unset)_ | sent as `project` and `agentstream`; both required |
 | `SPLUNK_AO_LAYERS` | `all` | the layers of the record to send, as `SPLUNK_SHIP_LAYERS` |
+| `SPLUNK_AO_SPANS` | `genai` | `genai`: only the span types Agent Observability documents (the turn's agent span, model calls, tool calls); `all`: also every other traced row (results, turn ends, sessions, the authority layer) as a workflow span. Changing it for a ledger already shipped is refused (TELEMETRY_CONTRACT §14) |
 
 ### What a launch opens of Claude Code (`shared/harness_launch.js`; by default its todo list and GAS's prompt, and GAS's skills when a pinned set is installed)
 

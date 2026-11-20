@@ -2788,8 +2788,17 @@ ledger, which stays the record.
   `execute_tool <tool.name>`, with `gen_ai.tool.call.id` (the harness's
   `tool_use_id`) and the redacted argv as `gen_ai.tool.call.arguments`.
   `axis.outside_call`, `axis.fetch`, `axis.search` and `axis.subagent.start` are
-  `execute_tool` too. Any other row is a span named after its event, at its
-  time. Every span carries `gen_ai.conversation.id` and `gas.session` (the
+  `execute_tool` too. Any other row is a workflow span named after its event,
+  at its time, with `gen_ai.input.messages` `[GAS ledger row: <event>]` and
+  `gen_ai.output.messages` `[the row as written is in gas.data]`.
+- **Two span sets, `SPLUNK_AO_SPANS`.** Agent Observability documents agent,
+  LLM, tool, retriever and workflow spans and what each must hold. `genai`, the
+  default, sends only the agent, model-call and tool spans, what it asks for,
+  and counts the rest (`others`). `all` sends every traced row: results, turn
+  ends, sessions and the authority layer as workflow spans. Any other value is
+  refused (exit 2). The watermark names the set beside the layers
+  (`<layers>/<spans>`, e.g. `all/genai`), and a run with the other set is
+  refused, as one with other layers is. Every span carries `gen_ai.conversation.id` and `gas.session` (the
   session), `gas.event`, `gas.event_id`, `gas.ledger.row`, `gas.layer`, the
   lease and root lease, and the row as written in `gas.data`. The resource is
   the row's `resource`, with `splunk_ao.session.id`.
@@ -2828,7 +2837,7 @@ ledger, which stays the record.
 - **Rows with no trace.** A row without a `trace_id` and `span_id` (the
   broker's rows that name only a lease, §8.2) is no span; the run counts them.
 - **Catching up.** Rows go in `id` order after a watermark of their own,
-  `<row id> <event_id> [layers]` in `$AUDIT_DB.splunk-ao-shipped`, which
+  `<row id> <event_id> <layers>/<spans>` in `$AUDIT_DB.splunk-ao-shipped`, which
   moves only after the receiver accepted a page. A ledger that no longer holds
   that event at that row is refused. `SPLUNK_AO_LAYERS` leaves rows of other
   layers out whole, and a run with other layers than the watermark names is

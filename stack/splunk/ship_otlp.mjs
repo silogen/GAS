@@ -21,13 +21,17 @@
 //   SPLUNK_AO_O11Y_TOKEN_FILE  sent as X-SF-Token (Observability Cloud)
 // SPLUNK_AO_PROJECT and SPLUNK_AO_AGENT_STREAM are sent as `project` and
 // `agentstream`. SPLUNK_AO_LAYERS: the layers of the record to send
-// (shared/trace_layers.js), all by default.
+// (shared/trace_layers.js), all by default. SPLUNK_AO_SPANS: `genai` (the
+// default) sends only the span types Agent Observability documents (agent,
+// model call, tool call); `all` also sends every other traced row (results,
+// turn ends, sessions, the authority layer) as a workflow span.
 //
 // Exits 0 when everything committed so far was accepted, 1 when rows are still
 // waiting or the receiver rejected spans, 2 on a setting or a ledger that
 // cannot be used.
 
 import { readTokenFile } from "../shared/secret_file.js";
+import { parseSpanSet } from "../shared/otlp_spans.js";
 import { parseLayers } from "../shared/trace_layers.js";
 
 const env = process.env;
@@ -66,6 +70,12 @@ try {
 } catch (e) {
   problems.push(`SPLUNK_AO_LAYERS: ${e.message}`);
 }
+let spans = "genai";
+try {
+  spans = parseSpanSet(env.SPLUNK_AO_SPANS);
+} catch (e) {
+  problems.push(`SPLUNK_AO_SPANS: ${e.message}`);
+}
 if (problems.length) {
   say(problems.join("; "));
   process.exit(2);
@@ -73,9 +83,11 @@ if (problems.length) {
 
 const { shipOtlp } = await import("../shared/otlp_shipper.js");
 try {
-  const { spans, untraced, withheld, rejected, watermark, error } = await shipOtlp({ dbPath, otlp: { url, headers }, layers });
+  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+  const { untraced, withheld, others, rejected, watermark, error } = r;
   const left = withheld === undefined ? "" : `, ${withheld} of other layers left out`;
-  say(`sent ${spans} span(s) from ${dbPath} to ${url} (${untraced} row(s) with no trace${left}); ` +
+  const rest = others === undefined ? "" : `, ${others} other span(s) left out (SPLUNK_AO_SPANS=all sends them)`;
+  say(`sent ${r.spans} span(s) from ${dbPath} to ${url} (${untraced} row(s) with no trace${left}${rest}); ` +
     `last row ${watermark}${rejected ? `; ${rejected} rejected` : ""}${error ? `; ${error}` : ""}`);
   process.exit(error ? 1 : 0);
 } catch (e) {

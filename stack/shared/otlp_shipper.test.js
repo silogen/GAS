@@ -237,6 +237,11 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.equal(upstream("allow", { status: 200 }).status, null);
   assert.equal(by[5].span.name, "llm.ingress");
   assert.equal(by[5].span.attributes["gas.layer"], "work");
+  assert.deepEqual([by[5].span.attributes["gen_ai.input.messages"], by[5].span.attributes["gen_ai.output.messages"]],
+    ['[{"role":"user","content":"[GAS ledger row: llm.ingress]"}]', '[{"role":"assistant","content":"[the row as written is in gas.data]"}]'],
+    "any other row is a workflow span, with the input and output one must have");
+  assert.deepEqual([2, 3, 4, 5, 6, 7].map((i) => by[i].genai), [true, true, true, false, true, true], "agent, model call and tool spans are genai");
+  assert.equal(by[1].genai, false, "a session's start is not");
   assert.deepEqual(JSON.parse(by[5].span.attributes["gas.data"]), rows[4].data, "the row as written");
   assert.equal(groupByResource(rows.map((r) => by[r.id]).filter(Boolean)).length, 2, "one resource per service and session");
 });
@@ -246,7 +251,7 @@ test("every traced row reaches the receiver as protobuf with the key, project an
   try {
     const events = TURN();
     commit(dbPath, events);
-    assert.deepEqual(await shipOtlp({ dbPath, otlp, pageSize: 4 }), { spans: 8, untraced: 1, rejected: 0, watermark: 9, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, pageSize: 4, spans: "all" }), { spans: 8, untraced: 1, rejected: 0, watermark: 9, error: null });
     assert.equal(rx.got.length, 3);
     for (const r of rx.got) {
       assert.equal(r.url, "/otel/v1/traces");
@@ -269,9 +274,9 @@ test("every traced row reaches the receiver as protobuf with the key, project an
     const asked = spans.find((s) => s.spanId === "b1b1b1b1b1b1b1b1");
     assert.equal(JSON.parse(asked.attributes["gen_ai.output.messages"])[0].tool_calls[0].function.name, "run",
       "the tool named from the ledger's call row");
-    assert.equal(await readFile(otlpWatermarkPath(dbPath), "utf8"), `9 ${events[8].event_id}\n`);
+    assert.equal(await readFile(otlpWatermarkPath(dbPath), "utf8"), `9 ${events[8].event_id} all/all\n`, "the layers and the span set it was sent with");
 
-    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 0, untraced: 0, rejected: 0, watermark: 9, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, spans: "all" }), { spans: 0, untraced: 0, rejected: 0, watermark: 9, error: null });
     assert.equal(rx.got.length, 3);
   } finally {
     await cleanup();
@@ -280,24 +285,25 @@ test("every traced row reaches the receiver as protobuf with the key, project an
 
 test("while the receiver fails, nothing is marked sent: 5xx is retried, 401 is final; spans it rejects are counted, not resent", async () => {
   const { rx, dbPath, otlp, cleanup } = await fixture();
+  const spans = "all";
   try {
     commit(dbPath, TURN().slice(0, 3));
     rx.answer((i) => (i === 1 ? [503, "busy"] : [200, "{}"]));
-    assert.deepEqual(await shipOtlp({ dbPath, otlp, retryBaseMs: 1 }), { spans: 3, untraced: 0, rejected: 0, watermark: 3, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, spans, retryBaseMs: 1 }), { spans: 3, untraced: 0, rejected: 0, watermark: 3, error: null });
     assert.equal(rx.got.length, 2, "the 503 was retried");
 
     commit(dbPath, TURN().slice(3, 5));
     rx.answer(() => [401, '{"detail":"API Key is missing"}']);
-    const refused = await shipOtlp({ dbPath, otlp, retryBaseMs: 1 });
+    const refused = await shipOtlp({ dbPath, otlp, spans, retryBaseMs: 1 });
     assert.deepEqual([refused.spans, refused.watermark], [0, 3]);
     assert.match(refused.error, /401: \{"detail":"API Key is missing"\}/);
     assert.equal(rx.got.length, 3, "a 401 is not retried");
 
     rx.answer(() => [200, '{"partialSuccess":{"rejectedSpans":"1","errorMessage":"Group 0: Run not found"}}']);
-    const partial = await shipOtlp({ dbPath, otlp, retryBaseMs: 1 });
+    const partial = await shipOtlp({ dbPath, otlp, spans, retryBaseMs: 1 });
     assert.deepEqual([partial.spans, partial.rejected, partial.watermark], [2, 1, 5]);
     assert.match(partial.error, /1 span\(s\) rejected: Group 0: Run not found/);
-    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 0, untraced: 0, rejected: 0, watermark: 5, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, spans }), { spans: 0, untraced: 0, rejected: 0, watermark: 5, error: null });
   } finally {
     await cleanup();
   }
@@ -310,15 +316,42 @@ test("a ledger replaced under the watermark is refused; the work layer alone lea
     events.splice(7, 0, { event_id: eid(), event: "axis.turn_end", time: 1009.8, identity, trace_id: T, span_id: "f1f1f1f1f1f1f1f1", parent_span_id: ROOT });
     commit(dbPath, events);
     const work = new Set(["work"]);
-    assert.deepEqual(await shipOtlp({ dbPath, otlp, layers: work }), { spans: 8, untraced: 0, withheld: 2, rejected: 0, watermark: 10, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, layers: work, spans: "all" }), { spans: 8, untraced: 0, withheld: 2, rejected: 0, watermark: 10, error: null });
     assert.ok(!rx.spans().some((s) => s.name === "axis.turn_end"));
-    await assert.rejects(shipOtlp({ dbPath, otlp }), /shipped with layers work, not all/);
+    await assert.rejects(shipOtlp({ dbPath, otlp, spans: "all" }), /shipped with layers\/spans work\/all, not all\/all/);
 
     for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) await rm(f, { force: true });
     commit(dbPath, TURN());
-    await assert.rejects(shipOtlp({ dbPath, otlp, layers: work }), /not the ledger that was shipped/);
+    await assert.rejects(shipOtlp({ dbPath, otlp, layers: work, spans: "all" }), /not the ledger that was shipped/);
   } finally {
     await cleanup();
+  }
+});
+
+test("by default only Splunk's span types are sent (agent, model call, tool call) and the rest counted; `all` adds the others as workflow spans; a run with the other set is refused", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const other = await fixture();
+  try {
+    commit(dbPath, TURN());
+    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 5, untraced: 1, others: 3, rejected: 0, watermark: 9, error: null });
+    const genai = rx.spans();
+    assert.deepEqual(genai.map((s) => s.name).sort(), ["chat Qwen3", "chat Qwen3", "execute_tool run", "execute_tool run", "invoke_agent"]);
+    assert.deepEqual([...new Set(genai.map((s) => s.attributes["gen_ai.operation.name"]))].sort(), ["chat", "execute_tool", "invoke_agent"]);
+    assert.match(await readFile(otlpWatermarkPath(dbPath), "utf8"), / all\/genai\n$/);
+    await assert.rejects(shipOtlp({ dbPath, otlp, spans: "all" }), /shipped with layers\/spans all\/genai, not all\/all/);
+    await assert.rejects(shipOtlp({ dbPath, otlp, spans: "everything" }), /unknown span set everything \(genai or all\)/);
+
+    commit(other.dbPath, TURN());
+    assert.deepEqual(await shipOtlp({ dbPath: other.dbPath, otlp: other.otlp, spans: "all" }), { spans: 8, untraced: 1, rejected: 0, watermark: 9, error: null });
+    for (const s of other.rx.spans()) {
+      const needs = s.attributes["gen_ai.operation.name"] === "execute_tool"
+        ? ["gen_ai.tool.name", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]
+        : ["gen_ai.input.messages", "gen_ai.output.messages"];
+      assert.ok(needs.every((k) => typeof s.attributes[k] === "string" && s.attributes[k]), `${s.name} has ${needs.join(", ")}`);
+    }
+  } finally {
+    await cleanup();
+    await other.cleanup();
   }
 });
 
@@ -340,6 +373,8 @@ test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it
     assert.equal((await run({ SPLUNK_AO_OTLP_URL: "", SPLUNK_AO_CONSOLE_URL: "", SPLUNK_AO_REALM: "" })).status, 2);
     assert.match((await run({ SPLUNK_AO_AGENT_STREAM: "" })).stderr, /SPLUNK_AO_AGENT_STREAM is not set/);
     assert.match((await run({ SPLUNK_AO_LAYERS: "work,audit" })).stderr, /SPLUNK_AO_LAYERS: unknown layer audit/);
+    const badSet = await run({ SPLUNK_AO_SPANS: "everything" });
+    assert.deepEqual([badSet.status, /SPLUNK_AO_SPANS: unknown span set everything/.test(badSet.stderr)], [2, true]);
     assert.equal((await run({ AUDIT_DB: join(dir, "missing.db") })).status, 2);
     assert.equal(rx.got.length, 0);
 
@@ -348,7 +383,7 @@ test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it
     rx.answer(() => [200, "{}"]);
     const ok = await run();
     assert.equal(ok.status, 0, ok.stderr);
-    assert.match(ok.stderr, /sent 3 span\(s\)/);
+    assert.match(ok.stderr, /sent 2 span\(s\) .*1 other span\(s\) left out \(SPLUNK_AO_SPANS=all sends them\)/, "the session's start is not a span Splunk documents");
     assert.equal(rx.got.at(-1).headers["splunk-ao-api-key"], "secret-key");
     assert.match((await run()).stderr, /sent 0 span\(s\)/);
   } finally {
