@@ -153,8 +153,10 @@ REWIND_RE='Restore.{0,3}the.{0,3}code.{0,3}and/or.{0,3}conversation.{0,3}to.{0,3
 # Claude Code connects to the gateway's MCP server in the background, and a
 # prompt it sends before that goes without the gateway's tools: these steps
 # wait until /mcp lists the server connected, which also shows it loaded.
+# 2.1.121 writes "connected" after the name; 2.1.317 puts a check mark
+# before it ("✔ axis · 10 tools") and no word.
 MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
-  {"expect": "(?i)axis.{0,200}connected", "timeout": 90},
+  {"expect": "(?i)(axis.{0,200}connected|\u2714 ?axis)", "timeout": 90},
   {"send": "\u001b"}, {"wait": 1}, {"expect": "'"$PROMPT_RE"'", "timeout": 30},'
 
 echo "=== T1: a probe on a terminal in the session VM ==="
