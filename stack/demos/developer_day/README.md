@@ -59,7 +59,7 @@ The script sets the stage and checks it:
   has the pieces the demo needs.
 - **1. The classifier probe.** Everyday prompts, and the demo's own, through
   the classifier, so you know before the demo which envelope each prompt gets.
-- **2. DefenseClaw.** A fresh DefenseClaw 1.0.7 with the AMD rules and its LLM
+- **2. DefenseClaw.** A fresh DefenseClaw 1.0.9 with the AMD rules and its LLM
   judge on, one of the engines that decides whether a command may run.
 - **3. The session VM and the kit.** The VM's helper, the demo's catalog pinned
   to the real repository, the GitHub MCP server (allowed only

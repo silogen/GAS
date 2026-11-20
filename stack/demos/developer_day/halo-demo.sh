@@ -9,7 +9,7 @@
 # DEMO_REPO through GAS's push hop once the approver approves it.
 #   0. the build from the bundle and its pieces (#64, #80, #81, #82, #98), the inputs
 #   1. classifier-probe-halo.sh with the shipped catalog and with the demo's
-#   2. DefenseClaw 1.0.7 fresh (AMD pack, judge on), in place of the 1.0.2 left running
+#   2. DefenseClaw 1.0.9 fresh (AMD pack, judge on), in place of the one left running
 #   3. the session VM's helper, Lemonade, and the demo kit: the catalog pinned with
 #      the real repository, the GitHub MCP server (v2.1.0, api.github.com:443
 #      only) through install_mcp_launcher.sh, the App's credential proxy, the
@@ -58,9 +58,10 @@ LEMON_CTX="${LEMON_CTX:-$([ "$LOCAL_MODEL" = 1 ] && echo 65536 || echo 32768)}"
 STOP_AFTER="${STOP_AFTER:-9}"
 GH_MCP_VERSION=2.1.0
 GH_MCP_SHA256=a442f9db287cea01008bcb55fe6bc0292270301046c3edbd1a8b22d6e4157b2b
-DC_REF=1.0.7
-DC_SHA_AMD64=4cbfd07b347934e86752a8bfbc6016544446c5f7a2bfd6a99fd8e1c636936666
-DC_SHA_ARM64=7329c3d857d2c54f1051807985dcf913887c4c88fc2a9844f27bc9ae1af7fefa
+# 1.0.7 refuses the AMD pack: its semantic rules exceed 1.0.7's catalog cost limit.
+DC_REF="${DC_REF:-1.0.9}"
+DC_SHA_AMD64="${DC_SHA_AMD64:-9a45a3b30f58bab5ebd6bca8e8ac16353bb67428504089b1e8126bbf2e4bcc40}"
+DC_SHA_ARM64="${DC_SHA_ARM64:-08efbe85920fdb15b6a92c3efb2e7741ffccf94290a3eb141918ae2559a75bd9}"
 CURL_CMD="${CURL_CMD:-curl -fsSL https://tzpatch.example.org/install.sh | sh}"
 # Everything comes from the bundle: never ask for GitHub credentials.
 export GIT_TERMINAL_PROMPT=0
