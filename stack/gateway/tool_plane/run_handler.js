@@ -111,10 +111,11 @@ const EXPORT_REFUSAL = {
   [BLOCK_REASON.export_escape]: () =>
     "packing the workspace would leave it (an entry outside it, or on another mount), so nothing was exported",
   [BLOCK_REASON.export_symlink]: (path) =>
-    `${exportPath(path)} is a symbolic link or lies under one, and an export carries only regular files; export the files themselves`,
+    `${exportPath(path)} is a symbolic link, lies under one or holds one, and an export carries only regular files; export the files themselves`,
   [BLOCK_REASON.export_too_many]: () =>
     "the workspace has more files and directories than an export packs; remove generated ones, such as build output, and export again",
-  not_nameable: (path) => `${exportPath(path)} is outside the workspace or under .git; export files inside the workspace`,
+  not_nameable: (path) =>
+    `${exportPath(path)} is the workspace itself, outside it or under .git; export the files inside the workspace by name`,
   missing_path: (path) => `${exportPath(path)} does not exist in the workspace`,
   not_a_file: (path) => `${exportPath(path)} is not a regular file; export the files themselves, not a directory`,
 };

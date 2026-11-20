@@ -1299,7 +1299,22 @@ test("handleRun: freeze of a named skip is export_symlink; unrelated skip is not
     });
     assert.equal(blocked.ran, false);
     assert.equal(blocked.event.block_reason, BLOCK_REASON.export_symlink);
-    assert.match(blocked.mcpText, /^\[blocked\] export symlink under \w+: "MARKER" is a symbolic link or lies under one/);
+    assert.match(blocked.mcpText, /^\[blocked\] export symlink under \w+: "MARKER" is a symbolic link, lies under one or holds one/);
+    await mkdir(join(stateRoot, "L-TEST", "src"), { recursive: true });
+    const holds = await handleRun({
+      command: "export ./src",
+      identity: childIdentity("sess-sym-dir", "L-TEST", "L-ROOT"),
+      seq: 2,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-sym-dir.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: async () => ({ ok: true, skipped: ["src/link (symlink)"] }),
+      exec: noExec,
+    });
+    assert.equal(holds.ran, false);
+    assert.equal(holds.event.block_reason, BLOCK_REASON.export_symlink);
+    assert.match(holds.mcpText, /: "src" is a symbolic link, lies under one or holds one/);
     const ok = await handleRun({
       command: "export ./MARKER",
       identity: childIdentity("sess-sym2", "L-TEST", "L-ROOT"),
@@ -1349,8 +1364,10 @@ test("handleRun: a refused export names the check and the path it refused", asyn
     for (const [command, why] of [
       ["export ./nope.txt", /: "nope\.txt" does not exist in the workspace; command was not run$/],
       ["export ./src", /: "src" is not a regular file; export the files themselves, not a directory;/],
-      ["export ./.git/config", /: "\.\/\.git\/config" is outside the workspace or under \.git;/],
-      ["export ../outside.txt", /: "\.\.\/outside\.txt" is outside the workspace or under \.git;/],
+      ["export ./.git/config", /: "\.\/\.git\/config" is the workspace itself, outside it or under \.git;/],
+      ["export ../outside.txt", /: "\.\.\/outside\.txt" is the workspace itself, outside it or under \.git;/],
+      ["export .", /: "\." is the workspace itself, outside it or under \.git; export the files inside the workspace by name;/],
+      ["export ./", /: "\.\/" is the workspace itself, outside it or under \.git; export the files inside the workspace by name;/],
     ]) {
       const out = await exportOf(command);
       assert.equal(out.ran, false, command);
