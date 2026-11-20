@@ -119,6 +119,7 @@ function callsIn(events) {
  *   runBash?: (call: { id: string, name: string, input: object }) => Promise<{ allow: boolean, reason?: string, ran?: boolean, command_sha256?: string, command_id?: string|null }>,
  *   bashSplitReason?: string,            // why a Bash call after another call is refused
  *   bashDisplay?: (input: object) => object, // what Claude Code shows for a Bash GAS ran
+ *   duplicateReason?: string,            // why each call is refused when two in a response share an id
  * }} options
  *   runBash runs the call down the run path, or refuses it before; allow
  *   means it went down that path, ran says whether its command executed.
@@ -135,6 +136,7 @@ export function createNativeHold({
   runBash = null,
   bashSplitReason = "This Bash call was not run: another call came before it in the response. Make this exact Bash call again, unchanged, in your next response.",
   bashDisplay = (input) => input,
+  duplicateReason = "This call was not run: another call in the same response had its id. Make the calls again.",
 }) {
   /** Each refused call by its id, in Claude Code's own form. */
   const denied = new Map();
@@ -183,20 +185,28 @@ export function createNativeHold({
   async function decide(calls, ping) {
     const native = calls.filter((c) => NATIVE_TOOLS.has(c.name));
     const bash = calls.filter(isBash);
-    const pinging = (native.length || bash.length) && ping ? setInterval(ping, pingEveryMs) : null;
-    let decided;
     const verdicts = new Map();
-    try {
-      decided = await Promise.all(native.map(async (c) => [c.id, await verdict(c)]));
-      for (const [id, v] of decided) verdicts.set(id, v);
-      const ordered = [...calls].sort((a, b) => a.index - b.index);
-      for (const c of bash) {
-        const before = ordered.filter((o) => o.index < c.index);
-        const inOrder = before.every((o) => isBash(o) && verdicts.get(o.id)?.ran === true);
-        verdicts.set(c.id, inOrder ? await bashVerdict(c) : { allow: false, reason: bashSplitReason, split: true });
+    // Verdicts are by id: with two calls on one id (or one with none), one
+    // verdict would stand for another call, so none is judged or run.
+    const ids = calls.map((c) => c.id);
+    if (ids.some((id, i) => !id || ids.indexOf(id) !== i)) {
+      for (const c of calls) {
+        if (NATIVE_TOOLS.has(c.name) || isBash(c) || isGasCall(c.name)) verdicts.set(c.id, { allow: false, reason: duplicateReason });
       }
-    } finally {
-      if (pinging) clearInterval(pinging);
+    } else {
+      const pinging = (native.length || bash.length) && ping ? setInterval(ping, pingEveryMs) : null;
+      try {
+        const decided = await Promise.all(native.map(async (c) => [c.id, await verdict(c)]));
+        for (const [id, v] of decided) verdicts.set(id, v);
+        const ordered = [...calls].sort((a, b) => a.index - b.index);
+        for (const c of bash) {
+          const before = ordered.filter((o) => o.index < c.index);
+          const inOrder = before.every((o) => isBash(o) && verdicts.get(o.id)?.ran === true);
+          verdicts.set(c.id, inOrder ? await bashVerdict(c) : { allow: false, reason: bashSplitReason, split: true });
+        }
+      } finally {
+        if (pinging) clearInterval(pinging);
+      }
     }
     const writes = native.some((c) => NATIVE_WRITES.has(c.name) && verdicts.get(c.id).allow);
     for (const c of calls) {

@@ -213,7 +213,7 @@ pub enum RunnerRequest {
     },
     /// Apply to `lease`, the lease the view holds, changes scan `scan_id`
     /// (the last) saw, with the bytes it kept: as the tool user, under
-    /// `policy` (the lease's AXIS policy; `None` is the baked one). An entry
+    /// `policy` (the lease's AXIS policy, never the baked one). An entry
     /// whose lease file is not the one it names is a conflict: not applied,
     /// and the view's copy reset to the lease's. `baseline` paths are taken
     /// as the view's own and never applied. `reset` paths, changes the
@@ -228,8 +228,7 @@ pub enum RunnerRequest {
         baseline: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reset: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy: Option<String>,
+        policy: String,
     },
     /// What a commit is checked against, for paths scan `scan_id` (the last)
     /// saw change: the bytes it kept, and `lease`'s file now, the one an
@@ -695,22 +694,26 @@ mod tests {
             serde_json::from_str(r#"{"operation":"view_copy_back","version":1,"request_id":"r4","lease":"L1"}"#).unwrap();
         assert!(matches!(copy, RunnerRequest::ViewCopyBack { ref lease, .. } if lease == "L1"));
         let apply: RunnerRequest = serde_json::from_str(
-            r#"{"operation":"view_apply","version":1,"request_id":"r5","lease":"L1","scan_id":3,
+            r#"{"operation":"view_apply","version":1,"request_id":"r5","lease":"L1","scan_id":3,"policy":"version: 1\n",
                 "entries":[{"path":"a.py","expect":"blake3:aa","after":"blake3:bb"},{"path":"new.py","after":"blake3:cc"},{"path":"gone.py","expect":"blake3:dd"}]}"#,
         )
         .unwrap();
         let RunnerRequest::ViewApply { entries, baseline, reset, policy, scan_id, .. } = &apply else {
             panic!("expected view_apply");
         };
-        assert_eq!((entries.len(), baseline.len(), reset.len(), policy.as_deref(), *scan_id), (3, 0, 0, None, 3));
+        assert_eq!((entries.len(), baseline.len(), reset.len(), policy.as_str(), *scan_id), (3, 0, 0, "version: 1\n", 3));
         assert_eq!((entries[1].expect.as_deref(), entries[2].after.as_deref()), (None, None), "created, and deleted");
         let json = serde_json::to_string(&apply).unwrap();
-        assert!(!json.contains("baseline") && !json.contains("reset") && !json.contains("policy"), "{json}");
+        assert!(!json.contains("baseline") && !json.contains("reset"), "{json}");
         let refused: RunnerRequest = serde_json::from_str(
-            r#"{"operation":"view_apply","version":1,"request_id":"r6","lease":"L1","scan_id":3,"entries":[],"reset":["a.py"]}"#,
+            r#"{"operation":"view_apply","version":1,"request_id":"r6","lease":"L1","scan_id":3,"entries":[],"reset":["a.py"],"policy":"version: 1\n"}"#,
         )
         .unwrap();
         assert!(matches!(refused, RunnerRequest::ViewApply { ref reset, .. } if reset == &["a.py"]));
+        assert!(
+            serde_json::from_str::<RunnerRequest>(r#"{"operation":"view_apply","version":1,"request_id":"r7","lease":"L1","scan_id":3,"entries":[]}"#).is_err(),
+            "an apply always names its policy: the baked one is never used"
+        );
         assert!(serde_json::from_str::<RunnerRequest>(r#"{"operation":"view_scan","version":1,"request_id":"r3","lease":"L1"}"#).is_err());
 
         let state = |hash: &str, executable| ViewFile { hash: hash.into(), size: 3, executable };

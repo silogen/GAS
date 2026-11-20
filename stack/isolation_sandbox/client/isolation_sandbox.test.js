@@ -251,6 +251,7 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
       scanId: 2,
       entries: [{ path: "a.py", expect: null, after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb", after: null }],
       reset: ["c.py"],
+      policy: "version: 1\n",
     });
     assert.deepEqual(applied.applied, ["a.py"]);
     assert.deepEqual(helper.requests[4].op, {
@@ -260,7 +261,10 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
       scan_id: 2,
       entries: [{ path: "a.py", after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb" }],
       reset: ["c.py"],
+      policy: "version: 1\n",
     });
+    await assert.rejects(sandbox.viewApply({ lease: "L1", scanId: 2, entries: [] }), (e) => e.kind === "invalid_request", "never the baked policy");
+    assert.equal(helper.requests.length, 5, "an apply without a policy never reaches the helper");
     const files = await sandbox.viewRead({ lease: "L1", scanId: 2, paths: ["a.py"] });
     assert.equal(Buffer.from(files[0].after, "base64").toString(), "x");
     assert.deepEqual(helper.requests[5].op, { operation: "view_read", sandbox_id: HANDLE.sandbox_id, lease: "L1", scan_id: 2, paths: ["a.py"] });

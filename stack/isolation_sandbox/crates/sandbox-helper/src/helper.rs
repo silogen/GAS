@@ -509,7 +509,7 @@ impl Helper {
         entries: Vec<sandbox_protocol::ViewApplyEntry>,
         baseline: Vec<String>,
         reset: Vec<String>,
-        policy: Option<String>,
+        policy: String,
     ) -> Result<sandbox_protocol::ViewApplyReport, HelperError> {
         validate_id("lease", lease)?;
         let session = self.owned(caller, sandbox_id).await?;

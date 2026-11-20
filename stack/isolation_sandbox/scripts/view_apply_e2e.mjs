@@ -71,6 +71,7 @@ const probe = async (...probeArgs) => {
 const tool = (command) => sandbox.exec({ command, cwd: "L1", timeoutMs: 20_000 });
 /** The scan's changes as apply entries, and its refused paths as the baseline. */
 const commit = (scan) => ({
+  policy: baked,
   scanId: scan.scan_id,
   entries: scan.changes.filter((c) => !c.refused).map((c) => ({ path: c.path, expect: c.before?.hash ?? null, after: c.after?.hash ?? null })),
   baseline: scan.changes.filter((c) => c.refused).map((c) => c.path),

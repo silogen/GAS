@@ -258,6 +258,8 @@ function approvedDecisions(decisions, approval_id) {
  * `outsideConnect` and `outsideConsult` replace the outside MCP client's
  * connect and DefenseClaw consult, and `deskLookup` the lookup a desk server's
  * host is checked with, (host) => [{ address, family }] (gateway/desk_mcp.js).
+ * `startGate: false` skips GAS_NATIVE_FILE_TOOLS=staged's start checks
+ * (nativeFileToolsStartReasons), for a test whose helper is faked.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -273,7 +275,12 @@ export function createUnifiedGateway({
   outsideConsult = undefined,
   deskLookup = null,
   settleParent = null,
+  startGate = true,
 } = {}) {
+  if (startGate) {
+    const nativeReasons = nativeFileToolsStartReasons(env);
+    if (nativeReasons.length) throw new Error(`${nativeReasons.join("; ")} (GAS_NATIVE_FILE_TOOLS=off keeps GAS's own file tools)`);
+  }
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
   applySessionDefault(env);

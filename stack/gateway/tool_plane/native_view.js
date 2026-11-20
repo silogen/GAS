@@ -52,8 +52,8 @@ const viewMissing = (e) => {
  *   leaseState is the lease authority's state of a lease; endedHere says
  *   this session ended it at a turn boundary (its calls stay keepable);
  *   policyFor is the lease's AXIS policy text, which the apply runs under
- *   (null: none passes its pin, and the session stops; without policyFor,
- *   the sandbox's baked one); onRecord gets each llm.native_commit record,
+ *   (null, or no policyFor: none passes its pin, and the session stops; the
+ *   sandbox's baked one is never used); onRecord gets each llm.native_commit record,
  *   with the lease written.
  */
 export function createNativeView({ session, executor, prepare, leaseState, endedHere, policyFor = null, onRecord = () => {}, log = () => {} }) {
@@ -97,9 +97,9 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
         if (executor.viewLeaseId !== lease) drop("lease_gone");
         else if (!endedHere(lease) && leaseState(lease) !== LEASE_STATE.ACTIVE) drop("lease_revoked");
         else {
-          const policy = policyFor ? policyFor(lease) : undefined;
+          const policy = policyFor ? policyFor(lease) : null;
           let out;
-          if (policyFor && !policy) {
+          if (!policy) {
             session.failApply(`no AXIS policy for lease ${lease} passes its pin`);
             out = { decision: { divergence: [] }, apply: null, apply_refused: `no AXIS policy for lease ${lease} passes its pin`, calls: session.pending() };
           } else {

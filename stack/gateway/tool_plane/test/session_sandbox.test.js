@@ -846,6 +846,30 @@ test("GAS_NATIVE_FILE_TOOLS=staged starts only in the session VM's own interface
     assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Read,Edit,Write,Bash" ? tools : x))) }), /--tools Read,Edit,Write,Bash/, tools);
   }
   assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Task,Glob,Grep" ? "Task,Bash,Edit" : x))) }), /--disallowedTools without Bash, Edit/);
+  assert.match(why({ GAS_RESPONSES_UPSTREAM: "https://api.openai.com" }), /no GAS_RESPONSES_UPSTREAM/);
+});
+
+test("staged's gate reads every occurrence of a flag, in either form, and --settings with only env", () => {
+  if (process.platform === "win32") return;
+  const why = (edit) => nativeFileToolsStartReasons({ ...STAGED, HARNESS_ARGV: JSON.stringify(edit(JSON.parse(STAGED_ARGV))) }).join("\n");
+  assert.equal(why((a) => a), "");
+  assert.match(why((a) => [...a, "--setting-sources", "project"]), /--setting-sources once/, "a second --setting-sources");
+  assert.match(why((a) => [...a, "--setting-sources=project"]), /--setting-sources once/, "the = form counts");
+  assert.match(why((a) => [...a, "--tools=Read,Edit,Write,Bash,Task"]), /--tools once/);
+  assert.match(why((a) => [...a, "--disallowedTools", "Task"]), /--disallowedTools once/);
+  assert.match(
+    why((a) => a.filter((x, i) => x !== "--tools" && a[i - 1] !== "--tools").concat("--tools=Read,Edit,Write")),
+    /--tools Read,Edit,Write,Bash/,
+    "the = form is read",
+  );
+  const settings = (value) => why((a) => [...a, "--settings", value]);
+  assert.equal(settings(JSON.stringify({ env: { MCP_TOOL_TIMEOUT: "1" } })), "");
+  assert.equal(settings("{}"), "");
+  assert.match(settings(JSON.stringify({ env: {}, hooks: { PreToolUse: [] } })), /--settings with only "env"/);
+  assert.match(settings(JSON.stringify({ permissions: { allow: ["Bash"] } })), /--settings with only "env"/);
+  assert.match(settings("/home/harness/settings.json"), /--settings with only "env"/, "a file the gate cannot read");
+  assert.match(settings(JSON.stringify({ env: { X: 1 } })), /--settings with only "env"/);
+  assert.match(why((a) => [...a, "--settings", "{}", "--settings", "{}"]), /--settings once/);
 });
 
 test("under GAS_NATIVE_FILE_TOOLS=staged the harness starts on its view at /work/project, which the broker's receipt covers", () => {

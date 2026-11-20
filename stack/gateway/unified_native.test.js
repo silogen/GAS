@@ -30,7 +30,7 @@ function fakeHelper() {
   const execs = [];
   const create = async () => ({
     handle: { sandbox_id: "sbx-1" },
-    bindInfo: () => ({ sandbox_id: "sbx-1", backend: "fake", assurance: "high", boot_ms: 1, enforcing: true }),
+    bindInfo: () => ({ sandbox_id: "sbx-1", backend: "fake", assurance: "high", boot_ms: 1, enforcing: true, receipts: true }),
     importPath: async (p) => calls.push(["import", p]),
     exec: async ({ cwd, command, receipt, timeoutMs }) => (
       calls.push(["exec", cwd]),
@@ -70,7 +70,7 @@ test("staged: a native Bash call runs once, down run's path on the turn's lease,
   const dir = await mkdtemp(join(tmpdir(), "uni-native-bash-"));
   const env = stagedEnv(dir, "uni-native-bash");
   const helper = fakeHelper();
-  const gw = createUnifiedGateway({ env, createSandbox: helper.create });
+  const gw = createUnifiedGateway({ env, createSandbox: helper.create, startGate: false });
   let closed = false;
   try {
     await gw.classifyRequest(newTurn("run the build"));
@@ -146,7 +146,7 @@ test("staged: each turn's first native call fills the view from its lease, a GAS
     GAS_NATIVE_FILE_TOOLS: "staged",
   };
   const helper = fakeHelper();
-  const gw = createUnifiedGateway({ env, createSandbox: helper.create });
+  const gw = createUnifiedGateway({ env, createSandbox: helper.create, startGate: false });
   const at = (...call) => helper.calls.findIndex((c) => c.join(" ") === call.join(" "));
   let closed = false;
   try {
@@ -192,13 +192,23 @@ test("staged refuses to start on a baseline that is not the catalog owner's, or 
     const catalog = join(dir, "x.catalog.json");
     await writeFile(catalog, await readFile(defaultCatalogPath()));
     const env = { AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_ENGINES: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), AXIS_CATALOG: catalog, GAS_NATIVE_FILE_TOOLS: "staged" };
-    assert.throws(() => createUnifiedGateway({ env }), /ENOENT|no such file/, "no baseline beside the catalog");
+    const create = () => createUnifiedGateway({ env, startGate: false });
+    assert.throws(create, /ENOENT|no such file/, "no baseline beside the catalog");
     const doc = { schema: "gas.native-baseline/v1", source: "someone-else", entries: [] };
     await writeFile(join(dir, "x.native-baseline.json"), JSON.stringify(doc));
-    assert.throws(() => createUnifiedGateway({ env }), /catalog owner's to keep/);
+    assert.throws(create, /catalog owner's to keep/);
     await writeFile(join(dir, "x.native-baseline.json"), JSON.stringify({ ...doc, source: "enterprise-catalog" }));
     await writeFile(join(dir, "x.native-baseline.digest"), `sha256:${"0".repeat(64)}\n`);
-    assert.throws(() => createUnifiedGateway({ env }), /pin mismatch/);
+    assert.throws(create, /pin mismatch/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a gateway made as a library runs staged's start checks, as one started from the command line does", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-native-gate-"));
+  try {
+    assert.throws(() => createUnifiedGateway({ env: stagedEnv(dir, "uni-native-gate") }), /GAS_NATIVE_FILE_TOOLS=staged needs HARNESS_TTY=1/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

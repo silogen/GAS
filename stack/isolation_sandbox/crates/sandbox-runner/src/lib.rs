@@ -895,9 +895,12 @@ async fn view_apply(
     entries: Vec<ViewApplyEntry>,
     baseline: Vec<String>,
     reset: Vec<String>,
-    policy: Option<String>,
+    policy: String,
 ) -> Result<ViewApplyReport, RunnerError> {
     let started = Instant::now();
+    if policy.trim().is_empty() {
+        return Err(RunnerError::InvalidRequest("view_apply needs the lease's policy".into()));
+    }
     let root = lease_dir(config, &lease)?;
     let plan = {
         let (lease, root) = (lease.clone(), root.clone());
@@ -908,17 +911,21 @@ async fn view_apply(
         let refused = |message: String| RunnerError::Rejected(format!("apply_refused: {message}"));
         let cwd = root.to_str().ok_or_else(|| RunnerError::InvalidRequest("the lease's path is not UTF-8".into()))?;
         let argv = vec![harness_profile::AXIS_CHANNEL.into(), "apply".into()];
-        let (command, timeout_ms) = build_tool_command(config, argv, cwd, BTreeMap::new(), APPLY_TIMEOUT_MS, policy.as_deref(), None, false)?;
+        let (command, timeout_ms) = build_tool_command(config, argv, cwd, BTreeMap::new(), APPLY_TIMEOUT_MS, Some(policy.as_str()), None, false)?;
         let output = run_tool_with_input(config, &command, config.max_output_bytes, timeout_ms, Some(plan.input.clone()))
             .await
             .map_err(|error| refused(error.to_string()))?;
         let mut reported = BTreeMap::new();
+        let mut landed = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let Some(value) = line.strip_prefix("GAS-APPLY ").and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) else {
                 continue;
             };
             if let Some(path) = value.get("path").and_then(serde_json::Value::as_str) {
                 reported.insert(path.to_owned(), value.get("error").and_then(serde_json::Value::as_str).map(str::to_owned));
+                if value.get("landed").and_then(serde_json::Value::as_bool) == Some(true) {
+                    landed.push(path.to_owned());
+                }
             }
         }
         let problems: Vec<String> = writes
@@ -932,7 +939,10 @@ async fn view_apply(
         if output.exit_code != 0 || !problems.is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let last: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).rev().take(2).collect();
-            return Err(refused(format!("{} (exit {}: {})", problems.join("; "), output.exit_code, last.join(" | "))));
+            // All or nothing (axis-channel apply): only what could not be
+            // undone is in the lease, and the refusal names it.
+            let held = if landed.is_empty() { String::new() } else { format!("; in the lease although not applied: {}", landed.join(", ")) };
+            return Err(refused(format!("{} (exit {}: {}){held}", problems.join("; "), output.exit_code, last.join(" | "))));
         }
     }
     let (view, owner) = (config.view_path.clone(), config.harness_user);

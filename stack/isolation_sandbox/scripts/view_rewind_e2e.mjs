@@ -19,6 +19,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createSessionSandbox } from "../client/isolation_sandbox.js";
 import { commitRecord, createNativeSession } from "../../gateway/tool_plane/native_session.js";
@@ -39,6 +40,8 @@ const check = (name, ok, detail = "") => {
 const PROBE = ["/usr/local/bin/axis-channel", "harness-probe"];
 const ENV = { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400", HOME: "/home/harness", PATH: "/usr/local/bin:/usr/bin:/bin" };
 const P = "/work/project";
+// The guest policy, sent as the lease's: an apply always names one.
+const POLICY = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../guest/axis-policy.yaml"), "utf8");
 const START = { "a.py": "x = 1\n", "b.py": "b = 1\n", "quote.py": "q = 1\n" };
 
 fs.rmSync(path.join(args.workspace, "L1"), { recursive: true, force: true });
@@ -76,7 +79,7 @@ const ran = (tool, file, input) => {
 };
 const sync = async (text = "go on") => {
   const body = { tools: [{ name: "Read" }], messages: [{ role: "user", content: text }] };
-  const out = await session.sync(sandbox, "L1", { body });
+  const out = await session.sync(sandbox, "L1", { body, policy: POLICY });
   return { out, body };
 };
 const applied = (out) => (out.apply?.applied ?? []).join(",");

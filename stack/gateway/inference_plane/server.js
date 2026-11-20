@@ -524,6 +524,26 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
+    // The hold reads Anthropic messages only: under staged, a call on another
+    // wire would come back with its native calls unjudged.
+    if (nativeHold && wire.id !== "anthropic-messages") {
+      emitLlmRequest({
+        identity, seq,
+        model: reqInfo.model,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "refused", result: { status: 400, durationMs: Date.now() - started },
+        routing: null, trace: traceState.ensure(), gpu: null,
+        lineage: requestLineage(),
+      });
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: `GAS_NATIVE_FILE_TOOLS=staged serves /v1/messages only; ${endpoint} is not forwarded` },
+      }));
+      return;
+    }
+
     const side = Boolean(reqBody) && sideRequest(reqBody, wire);
     const compaction = reqBody && !side ? compactionStep(reqBody, wire) : null;
     const opensTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction && !side;
@@ -944,9 +964,32 @@ export function createInferenceProxy({
         }
       }
       res.writeHead(upstream.status, resHeaders);
-      res.write(clientBody);
+      if (nativeHold) {
+        const held = upstreamIsSSE
+          ? await nativeHold.relaySse([clientBody], (text) => res.write(text))
+          : await holdMessage(clientBody);
+        if (!upstreamIsSSE) res.write(held.raw);
+        raw = held.raw;
+        nativeCalls = held.calls;
+        if (nativeCalls.length && typeof onNativeCalls === "function") onNativeCalls(nativeCalls);
+      } else {
+        res.write(clientBody);
+        raw = clientBody;
+      }
       res.end();
-      raw = clientBody;
+    } else if (nativeHold && upstream.ok) {
+      // Under staged every 2xx is held, here or above: no branch below is
+      // taken with a native call in it.
+      res.writeHead(upstream.status, resHeaders);
+      const held = await holdNative(upstream, res, upstreamIsSSE);
+      raw = held.raw;
+      nativeCalls = held.calls;
+      if (nativeCalls.length && typeof onNativeCalls === "function") onNativeCalls(nativeCalls);
+      try {
+        parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
+      } catch {
+        /* best-effort */
+      }
     } else if (namespacesExpanded.length && !upstreamIsSSE) {
       const text = buffered !== null ? buffered : await upstream.text().catch(() => "");
       let body = text;
@@ -974,14 +1017,7 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      if (nativeHold && upstream.ok && !namespacesExpanded.length) {
-        const held = await holdNative(upstream, res, upstreamIsSSE);
-        raw = held.raw;
-        nativeCalls = held.calls;
-        if (nativeCalls.length && typeof onNativeCalls === "function") onNativeCalls(nativeCalls);
-      } else {
-        raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
-      }
+      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -1025,21 +1061,22 @@ export function createInferenceProxy({
       res.end();
       return held;
     }
-    const text = await upstream.text().catch(() => "");
+    const held = await holdMessage(await upstream.text().catch(() => ""));
+    res.end(held.raw);
+    return held;
+  }
+
+  /** A whole message's text, held: what Claude Code gets, and the verdicts. */
+  async function holdMessage(text) {
     let message = null;
     try {
       message = JSON.parse(text);
     } catch {
       /* not a message: as it came */
     }
-    if (!message || !Array.isArray(message.content)) {
-      res.end(text);
-      return { raw: text, calls: [] };
-    }
+    if (!message || !Array.isArray(message.content)) return { raw: text, calls: [] };
     const held = await nativeHold.relayJson(message);
-    const out = JSON.stringify(held.message);
-    res.end(out);
-    return { raw: out, calls: held.calls };
+    return { raw: JSON.stringify(held.message), calls: held.calls };
   }
 
   // Lemonade's admin API (pull, delete, load, unload, install) would act on the

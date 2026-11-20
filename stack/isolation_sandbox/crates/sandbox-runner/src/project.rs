@@ -136,7 +136,14 @@ mod tests {
     }
 
     /// The child above, in a user namespace, or `None` where there is none.
+    /// With GAS_REQUIRE_USERNS=1 (CI) there is no skipping: a host without
+    /// user namespaces fails the test rather than passing it untested.
     fn in_user_namespace(root: &Path, case: &str) -> Option<(String, String)> {
+        let skip = |why: String| {
+            assert!(std::env::var("GAS_REQUIRE_USERNS").as_deref() != Ok("1"), "GAS_REQUIRE_USERNS=1: {why}");
+            eprintln!("skipped: {why}");
+            None
+        };
         let out = match std::process::Command::new("unshare")
             .args(["--user", "--map-root-user"])
             .arg(std::env::current_exe().unwrap())
@@ -146,15 +153,11 @@ mod tests {
             .output()
         {
             Ok(out) => out,
-            Err(error) => {
-                eprintln!("skipped: no unshare(1): {error}");
-                return None;
-            }
+            Err(error) => return skip(format!("no unshare(1): {error}")),
         };
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
         if no_user_namespace(out.status.success(), &stdout, &stderr) {
-            eprintln!("skipped: no user namespaces here: {stderr}");
-            return None;
+            return skip(format!("no user namespaces here: {stderr}"));
         }
         Some((stdout, stderr))
     }

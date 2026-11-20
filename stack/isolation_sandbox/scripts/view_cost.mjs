@@ -22,6 +22,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createSessionSandbox } from "../client/isolation_sandbox.js";
 
@@ -38,6 +39,8 @@ const HOLD = Number(args.hold ?? 400);
 const N = Number(args.n ?? 10);
 const PROBE = ["/usr/local/bin/axis-channel", "harness-probe"];
 const ENV = { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400", HOME: "/home/harness", PATH: "/usr/local/bin:/usr/bin:/bin" };
+// The guest policy, sent as the lease's: an apply always names one.
+const POLICY = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../guest/axis-policy.yaml"), "utf8");
 
 const failures = [];
 const check = (name, ok, detail = "") => {
@@ -98,7 +101,7 @@ const measure = async (label) => {
     const scan = await sandbox.viewScan();
     if (scan.changes.length !== 10) throw new Error(`expected 10 changes, saw ${scan.changes.length}`);
     const entries = scan.changes.map((c) => ({ path: c.path, expect: c.before?.hash ?? null, after: c.after?.hash ?? null }));
-    const apply = await sandbox.viewApply({ lease: "L1", scanId: scan.scan_id, entries });
+    const apply = await sandbox.viewApply({ lease: "L1", scanId: scan.scan_id, entries, policy: POLICY });
     if (apply.applied.length !== 10) throw new Error(`expected 10 applied, saw ${JSON.stringify(apply)}`);
     busy.push(scan.duration_ms);
     applies.push(apply.duration_ms);

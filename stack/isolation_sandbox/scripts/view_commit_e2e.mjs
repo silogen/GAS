@@ -16,6 +16,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createSessionSandbox } from "../client/isolation_sandbox.js";
 import { commitView } from "../../gateway/tool_plane/native_commit.js";
@@ -36,6 +37,8 @@ const check = (name, ok, detail = "") => {
 const PROBE = ["/usr/local/bin/axis-channel", "harness-probe"];
 const ENV = { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400", HOME: "/home/harness", PATH: "/usr/local/bin:/usr/bin:/bin" };
 const P = "/work/project";
+// The guest policy, sent as the lease's: an apply always names one.
+const POLICY = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../guest/axis-policy.yaml"), "utf8");
 const START = {
   "a.py": "x = 1\nx = 1\n",
   "b.py": "a = 1\nb = 1\n",
@@ -69,7 +72,7 @@ const lease = async (name) => {
 };
 const edit = (id, file, old_string, new_string, extra = {}) => ({ id, tool: "Edit", path: file, input: { file_path: `${P}/${file}`, old_string, new_string, ...extra }, status: "done" });
 const write = (id, file, content, status = "done") => ({ id, tool: "Write", path: file, input: { file_path: `${P}/${file}`, content }, status });
-const commit = (calls) => commitView(sandbox, { lease: "L1", calls });
+const commit = (calls) => commitView(sandbox, { lease: "L1", calls, policy: POLICY });
 const reset = () => sandbox.viewFill({ lease: "L1" });
 
 try {

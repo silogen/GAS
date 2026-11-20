@@ -291,6 +291,9 @@ export function nativeFileToolsStartReasons(env = process.env) {
   if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim())) {
     needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Task among them, stays stripped");
   }
+  if (String(env.GAS_RESPONSES_UPSTREAM ?? "").trim()) {
+    needs("no GAS_RESPONSES_UPSTREAM: the hold judges native calls in Anthropic messages only");
+  }
   const cwd = String(env.HARNESS_CWD ?? "").trim();
   if (cwd && cwd !== GUEST_PROJECT_PATH) needs(`the harness at ${GUEST_PROJECT_PATH}, its view (HARNESS_CWD is ${cwd})`);
   let argv = null;
@@ -300,19 +303,53 @@ export function nativeFileToolsStartReasons(env = process.env) {
     argv = null;
   }
   if (Array.isArray(argv)) {
-    const after = (flag) => (argv.indexOf(flag) >= 0 ? argv[argv.indexOf(flag) + 1] : undefined);
     const listed = (value) => String(value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const flags = [];
+    // Each flag once: a later occurrence may be the one Claude Code takes.
+    const once = (flag) => {
+      const values = flagValues(argv, flag);
+      if (values.length > 1) flags.push(`${flag} once`);
+      return values[0];
+    };
     if (argv.includes("--bare")) flags.push("no --bare, which offers no Write");
-    if (after("--setting-sources") !== "") flags.push('--setting-sources ""');
+    if (once("--setting-sources") !== "") flags.push('--setting-sources ""');
     if (!argv.includes("--strict-mcp-config")) flags.push("--strict-mcp-config");
-    const tools = listed(after("--tools"));
+    const tools = listed(once("--tools"));
     if (tools.length !== NATIVE_TOOLS.length || !NATIVE_TOOLS.every((t) => tools.includes(t))) flags.push("--tools Read,Edit,Write,Bash");
-    const disallowed = listed(after("--disallowedTools")).filter((t) => NATIVE_TOOLS.includes(t));
+    const disallowed = listed(once("--disallowedTools")).filter((t) => NATIVE_TOOLS.includes(t));
     if (disallowed.length) flags.push(`--disallowedTools without ${disallowed.join(", ")}`);
+    const settings = once("--settings");
+    if (settings !== undefined && !envOnlySettings(settings)) flags.push('--settings with only "env" (no hooks, permissions or other settings)');
     if (flags.length) needs(`a HARNESS_ARGV with ${flags.join(", ")} (axis_guest_claude_tty_argv builds it under the setting)`);
   }
   return reasons;
+}
+
+/** Each value `flag` takes in `argv`, as `--flag value` or `--flag=value`. */
+function flagValues(argv, flag) {
+  const values = [];
+  argv.forEach((a, i) => {
+    if (a === flag) values.push(argv[i + 1]);
+    else if (typeof a === "string" && a.startsWith(`${flag}=`)) values.push(a.slice(flag.length + 1));
+  });
+  return values;
+}
+
+/** A --settings value that is inline JSON holding environment variables and
+ *  nothing else: a file path, hooks or permissions would come from outside
+ *  what the gate checked. */
+function envOnlySettings(value) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(value ?? ""));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const keys = Object.keys(parsed);
+  if (keys.some((k) => k !== "env")) return false;
+  const env = parsed.env ?? {};
+  return typeof env === "object" && !Array.isArray(env) && env !== null && Object.values(env).every((v) => typeof v === "string");
 }
 
 /** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
@@ -468,6 +505,9 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   // policy probe), whatever HARNESS_IN_VM says; it has no receipt for one.
   const harnessInVm = harness && envFlagOn(env.HARNESS_IN_VM);
   const skills = launchRecordFromEnv(env)?.skills;
+  // Under staged a native Bash runs only on its receipt: a helper that does
+  // not redeem it never checks the command's exec_digest.
+  const staged = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,
@@ -479,13 +519,13 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         requireAssurance: profile.requireAssurance,
         microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
-        requireReceipts: isProduction(env),
+        requireReceipts: isProduction(env) || staged,
         requireSkills: skills?.state === "loaded" ? { digest: skills.digest ?? null, root: skills.root ?? null } : null,
         log,
         onRelease,
         onSyncFailed,
         onViewCopyBack,
-        stablePath: String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged",
+        stablePath: staged,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,

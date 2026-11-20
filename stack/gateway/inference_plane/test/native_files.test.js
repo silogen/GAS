@@ -46,8 +46,8 @@ function frontier(answers) {
 
 const close = (server) => new Promise((r) => server.close(r));
 
-async function withProxy({ env = {}, answers = [], nativeJudge, nativeBash = null, nativeSync = null, onNativeCalls = null }, fn) {
-  const upstream = await frontier(answers);
+async function withProxy({ env = {}, answers = [], nativeJudge, nativeBash = null, nativeSync = null, onNativeCalls = null, upstreamFor = frontier }, fn) {
+  const upstream = await upstreamFor(answers);
   const events = [];
   const proxy = createInferenceProxy({
     env: {
@@ -56,6 +56,7 @@ async function withProxy({ env = {}, answers = [], nativeJudge, nativeBash = nul
       FRONTIER_AUTH_HEADER: "x-api-key",
       FRONTIER_AUTH_KEY: "gateway-frontier-key",
       FRONTIER_MODEL: "claude-sonnet-4.6",
+      LEMON_UPSTREAM: upstream.url,
       LLM_SESSION: "native-files",
       GAS_UNGOVERNED_TOOLS: "refuse",
       ...env,
@@ -68,11 +69,11 @@ async function withProxy({ env = {}, answers = [], nativeJudge, nativeBash = nul
   });
   const server = http.createServer((req, res) => proxy.handle(req, res));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const post = (body) =>
+  const post = (body, path = "/v1/messages") =>
     new Promise((resolve, reject) => {
       const data = JSON.stringify(body);
       const req = http.request(
-        { host: "127.0.0.1", port: server.address().port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data) } },
+        { host: "127.0.0.1", port: server.address().port, path, method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data) } },
         (res) => {
           let text = "";
           res.on("data", (c) => (text += c));
@@ -291,6 +292,71 @@ test("a native Bash after any call but a Bash that ran is not run, with the same
       assert.deepEqual(bash.log.map(([what, id]) => [what, id]), [["start", B1.id], ["end", B1.id]]);
     },
   );
+});
+
+/** A stand-in Lemonade that answers in OpenAI's chat form, streamed or whole,
+ *  with each answer's tool calls. */
+function lemonade(answers) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const asked = JSON.parse(body);
+      seen.push({ path: req.url, body: asked });
+      const calls = answers.shift() ?? [];
+      const toolCalls = calls.map((c, index) => ({ index, id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.input) } }));
+      if (asked.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ id: "chatcmpl-1", choices: [{ index: 0, delta: { tool_calls: toolCalls } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ id: "chatcmpl-1", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "chatcmpl-1", choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: toolCalls }, finish_reason: "tool_calls" }] }));
+      }
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, seen, url: `http://127.0.0.1:${server.address().port}` })));
+}
+
+test("on the local tier, translated, a response is held the same way, streamed or whole", async () => {
+  const announced = [];
+  await withProxy(
+    {
+      env: { GAS_NATIVE_FILE_TOOLS: "staged", LEMON_FORCE_FRONTIER: "", LEMON_TRANSLATE_LOCAL: "1" },
+      answers: [[EDIT, WRITE], [WRITE]],
+      nativeJudge: judge,
+      onNativeCalls: (calls) => announced.push(...calls),
+      upstreamFor: lemonade,
+    },
+    async ({ post, seen, events }) => {
+      const streamed = await post({ model: "x", stream: true, max_tokens: 100, tools: TOOLS, messages: [{ role: "user", content: "fix a.py" }] });
+      assert.equal(streamed.status, 200);
+      assert.equal(seen[0].path, "/api/v1/chat/completions", "it went to Lemonade, translated");
+      const [edit, write] = callsOf(streamed.text);
+      assert.deepEqual(edit, EDIT);
+      assert.deepEqual(write, { id: WRITE.id, name: DENIED, input: { tool: "Write", reason: "GAS refused this Write: .envrc is a path GAS never syncs." } });
+      assert.ok(!streamed.text.includes("export X=1"), "the refused call's input never reaches Claude Code");
+
+      const whole = await post({ model: "x", stream: false, max_tokens: 100, tools: TOOLS, messages: [{ role: "user", content: "fix a.py" }] });
+      assert.equal(whole.status, 200);
+      const content = JSON.parse(whole.text).content;
+      assert.deepEqual(content.map((b) => b.name), [DENIED]);
+
+      assert.deepEqual(announced.map((c) => [c.name, c.allow]), [["Edit", true], ["Write", false], ["Write", false]], "the commit hears of every verdict");
+      assert.equal(events.filter((e) => e.event === "llm.native_call").length, 3);
+    },
+  );
+});
+
+test("under staged a model call on another wire than Anthropic messages is refused and never goes upstream", async () => {
+  await withProxy({ env: { GAS_NATIVE_FILE_TOOLS: "staged" }, answers: [sse([EDIT])], nativeJudge: judge }, async ({ post, seen }) => {
+    const chat = await post({ model: "x", messages: [{ role: "user", content: "hi" }] }, "/v1/chat/completions");
+    assert.equal(chat.status, 400);
+    assert.match(JSON.parse(chat.text).error.message, /serves \/v1\/messages only/);
+    assert.equal(seen.length, 0);
+  });
 });
 
 test("under staged with nothing to run it, a native Bash is refused, never released", async () => {

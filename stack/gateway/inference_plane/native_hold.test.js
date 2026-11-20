@@ -167,3 +167,23 @@ test("a whole message is judged the same way", async () => {
   assert.equal(h.denied.get(RUN.id).name, "mcp__gas__run");
   assert.deepEqual((await h.relayJson({ content: [{ type: "text", text: "x" }] })).calls, []);
 });
+
+test("two calls on one id, or one with none, are none of them judged or run", async () => {
+  const judged = [];
+  const ran = [];
+  const h = hold(async (call) => (judged.push(call.id), { allow: call.name !== "Write" }), {
+    bashTool: "mcp__gas__native_bash",
+    runBash: async (call) => (ran.push(call.id), { allow: true, ran: true }),
+  });
+  const twin = { ...WRITE, id: EDIT.id };
+  const out = await h.relaySse(inChunks(sse([EDIT, twin])), () => {});
+  assert.deepEqual(blocksOf(out.raw).map((b) => [b.name, b.input.reason]), [
+    [DENIED, "This call was not run: another call in the same response had its id. Make the calls again."],
+    [DENIED, "This call was not run: another call in the same response had its id. Make the calls again."],
+  ]);
+  assert.ok(out.calls.every((c) => c.allow === false));
+  const bash = { type: "tool_use", id: "toolu_b", name: "Bash", input: { command: "ls" } };
+  const json = await h.relayJson({ content: [bash, { ...RUN, id: "toolu_b" }, { ...READ, id: "" }] });
+  assert.deepEqual(json.message.content.map((b) => b.name), [DENIED, DENIED, DENIED]);
+  assert.deepEqual([judged, ran], [[], []], "no verdict asked, no Bash run");
+});

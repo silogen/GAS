@@ -85,6 +85,7 @@ view = createNativeView({
   },
   leaseState: (id) => states[id] ?? null,
   endedHere: (id) => ended.has(id),
+  policyFor: () => fs.readFileSync(policyPath, "utf8"),
   onRecord: (r) => records.push(r),
   log: (...a) => logs.push(a.join(" ")),
 });

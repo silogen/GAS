@@ -15,7 +15,7 @@ const request = (results) => ({ tools, messages: [{ role: "user", content: "go" 
 
 /** A view over a fake sandbox: `states` is the lease authority, `commits`
  *  what each commit was asked. */
-function fixture({ commit, policyFor = null } = {}) {
+function fixture({ commit, policyFor = (id) => `policy of ${id}` } = {}) {
   const log = [];
   const states = { L1: "ACTIVE", L2: "ACTIVE" };
   const ended = new Set();
@@ -133,6 +133,11 @@ test("the apply runs under the lease's own policy; a lease none passes its pin f
   assert.equal(f.commits.length, 1, "nothing is applied under a policy that is not the lease's");
   assert.deepEqual([f.records.at(-1).lease_id, f.records.at(-1).apply_refused], ["L2", "no AXIS policy for lease L2 passes its pin"]);
   assert.match((await f.view.sync(request([]))).refuse, /no AXIS policy/, "and every later request is refused");
+
+  const bare = fixture({ policyFor: null });
+  await bare.view.ensure("L1");
+  assert.match((await bare.view.sync(request([]))).refuse, /no AXIS policy for lease L1/, "without policyFor, never the sandbox's baked policy");
+  assert.equal(bare.commits.length, 0);
 });
 
 test("what a GAS call changed, copied back into the view, is a rewind target under that call's lease", () => {
