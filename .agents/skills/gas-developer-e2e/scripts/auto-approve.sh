@@ -2,7 +2,8 @@
 # auto-approve.sh DELAY_S GAS_APPROVE_WRAPPER LOG
 # Approves each new pending approval DELAY_S seconds after it first appears in `gas-approve list`. A plan is
 # approved by the digest of its whole text, so each approval is read with `gas-approve show` first and the
-# digest it prints, if any, goes with the approve. A question is not approved; answer it by hand.
+# digest on its "approve this plan with:" line, if any, goes with the approve; the plan text may quote other
+# digests. A question is not approved; answer it by hand.
 # GAS_APPROVE_WRAPPER runs gas-approve as an approver account, for example:
 #   exec sudo -n -u approver1 env APPROVER_ADMIN_SOCKET=/path/admin.sock node /path/gas-approve.mjs "$@"
 # Run it in its own tmux session; stop it with td_stop when the run ends.
@@ -18,7 +19,7 @@ while true; do
     (
       sleep "$DELAY"
       whole=$("$GA" show "$id" 2>&1)
-      digest=$(printf '%s\n' "$whole" | grep -oE 'sha256:[0-9a-f]{64}' | head -1)
+      digest=$(printf '%s\n' "$whole" | grep -E "approve this plan with: gas-approve approve $id " | grep -oE 'sha256:[0-9a-f]{64}$' | tail -1)
       { echo "=== $(date -u +%T) approve $id${digest:+ $digest}"; printf '%s\n' "$whole"; } >> "$LOG"
       "$GA" approve "$id" ${digest:+"$digest"} >> "$LOG" 2>&1 || echo "=== $(date -u +%T) approve $id failed" >> "$LOG"
     ) &

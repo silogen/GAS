@@ -5,7 +5,9 @@
 # OUT_DIR/diff-<lease>.patch. A lease folder with nothing in it is listed as empty, not as every file deleted.
 set -u
 SEED=${1:?seed tarball}; ROOT=${2:?state root}; OUT=${3:?out dir}
-mkdir -p "$OUT"; CMP=$(mktemp -d); tar -C "$CMP" -xzf "$SEED"
+mkdir -p "$OUT" || exit 2
+CMP=$(mktemp -d) || exit 2
+tar -C "$CMP" -xzf "$SEED" || { echo "cannot extract $SEED; no report written" >&2; rm -rf "$CMP"; exit 2; }
 X=(-x .git -x __pycache__ -x .pytest_cache)
 : > "$OUT/lease-diffs.txt"
 for d in "$ROOT"/*/; do

@@ -30,8 +30,8 @@ When in doubt, run them all; together they take a few minutes.
 **Node** (job `node`). Node 22: `npm test` fails on an older Node (`pretest` runs `scripts/node_floor.mjs`).
 
 ```bash
-cd stack && npm ci && npm test
-cd stack/isolation_sandbox/client && node --test
+(cd stack && npm ci && npm test)
+(cd stack/isolation_sandbox/client && node --test)
 ```
 
 **Red team, as an A/B against the base** (jobs `redteam`, `admission-rules`; the verdict is `redteam-gate.yml`).

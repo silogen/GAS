@@ -39,6 +39,7 @@ export ANTHROPIC_AUTH_TOKEN="\$(cat "$TOKF")"
 exec claude "\${AXIS_ISOLATION[@]}" \${CC_HINT:+--append-system-prompt "\$CC_HINT"} --model "$MODEL" \\
   --permission-mode "${CC_PERMISSION_MODE:-default}" \\
   --allowedTools "\$AXIS_ALLOWED_TOOLS" --disallowedTools "\$AXIS_DISALLOWED_TOOLS" \\
+  \${AXIS_PERMISSION_PROMPT[@]+"\${AXIS_PERMISSION_PROMPT[@]}"} \\
   --mcp-config "$R/mcp.json" \${STRICT[@]+"\${STRICT[@]}"}
 X
 echo "$R/claude-tty.run"
