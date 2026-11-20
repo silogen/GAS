@@ -88,7 +88,14 @@ $BrokerProxyPipe = "\\.\pipe\gas-broker-proxy-$env:USERNAME"
 $Lemonade = if ($Upstream) { $Upstream } elseif ($env:LEMON_UPSTREAM) { $env:LEMON_UPSTREAM } else { "http://127.0.0.1:13305" }
 
 function Say($m) { Write-Host "[gas] $m" }
-function Fail($m) { Write-Host "[gas] $m" -ForegroundColor Red; exit 2 }
+# Set while Start-Gas has started daemons and is not done: a failure then
+# stops them, so none is left running without a gateway.
+$script:StopOnFail = $false
+function Fail($m) {
+  Write-Host "[gas] $m" -ForegroundColor Red
+  if ($script:StopOnFail) { $script:StopOnFail = $false; Stop-Gas }
+  exit 2
+}
 
 # --- checks ------------------------------------------------------------------
 
@@ -911,6 +918,7 @@ function Start-Gas([string]$data, [string]$session) {
     & $n scripts\start_gate.mjs
     if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
   } finally { Pop-Location }
+  $script:StopOnFail = $true
   if (-not $NoDefenseClaw) { Start-DefenseClaw }
   Start-Broker $data
   Start-Approver
@@ -937,6 +945,7 @@ function Start-Gas([string]$data, [string]$session) {
     if ((Get-Content $log -Raw) -notmatch "terminal in sbx-") {
       $offer = Get-ResumeOffer $ledger $session
       if ($offer) {
+        $script:StopOnFail = $false
         Stop-Gas
         Say "the ledger holds work you can resume (the last active first):"
         $offer | ForEach-Object { Say "  $_" }
@@ -947,6 +956,7 @@ function Start-Gas([string]$data, [string]$session) {
     @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
     Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
+    $script:StopOnFail = $false
     return
   }
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
@@ -954,6 +964,7 @@ function Start-Gas([string]$data, [string]$session) {
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
   @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
   Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
+  $script:StopOnFail = $false
 }
 
 # What the running session was started with: Claude Code in the session VM

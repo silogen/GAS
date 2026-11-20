@@ -181,6 +181,7 @@ session microVM. What differs, and why:
 | Outside stdio MCP servers | each in `GAS_MCP_SERVERS` runs as its own account under AXIS | not started unless its entry says `"contain": false`, and then it runs as you, beside the gateway, recorded as uncontained; HTTP servers work as on Linux | no host AXIS |
 | Harnesses | Claude Code, `GAS_HARNESS=opencode`, `copilot-cli` | Claude Code only | the harness drive is built for Claude Code; the others are not tried |
 | Optional features | `GAS_PROJECT_MEMORY`, `GAS_REGISTRY_HOP`, `GAS_SKILLS`, the default `delegate` harness | refused at start (`GAS_DELEGATE=on` needs `GAS_DELEGATE_HARNESS`: the default is a bash script) | not ported |
+| Claude Code's own file tools | `GAS_NATIVE_FILE_TOOLS=staged`: Claude Code's `Read`, `Edit`, `Write` and `Bash` work on a view of the turn's lease in the session VM, each call judged at the hold | refused at start: the gateway asks for `high_assurance` on Firecracker and a helper with `"view_drive": true` | the Go helper has no view drive; not ported |
 | Claude Code hook, semantic router, device sampler | `CLAUDE_HOOK=log`, `LEMON_ROUTER`, the GPU and power sampler | not wired (the sampler reads `/proc` and `/sys`) | not ported |
 | Session start | ≈55 ms from the snapshot template, ≈145 ms cold (`isolation_sandbox/README.md`) | about 1 s, cold boot only; a session's first command waits for it | OpenVMM save/restore not used yet |
 
