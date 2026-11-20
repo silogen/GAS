@@ -112,7 +112,7 @@ FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" LEM
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 
 if [ "$PLANE" = unified ]; then
-  GATEWAY_PORT="${GATEWAY_PORT:-13412}"
+  GATEWAY_PORT="${GATEWAY_PORT:-13512}"
   MCP_TOKEN="tok-$(date +%s)-$$"
   env "${FRONT_ENV[@]}" GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GATEWAY_PORT" \
     node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &

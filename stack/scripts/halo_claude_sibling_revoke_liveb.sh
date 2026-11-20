@@ -93,7 +93,7 @@ FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
 MCP_TOKEN="tok-$(date +%s)-$$"
-GATEWAY_PORT="${GATEWAY_PORT:-13411}"
+GATEWAY_PORT="${GATEWAY_PORT:-13511}"
 MCP_JSON="$D/.mcp.json"
 cat > "$MCP_JSON" <<JSON
 {"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:${GATEWAY_PORT}/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}

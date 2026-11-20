@@ -87,10 +87,11 @@ ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADER
 ```
 
 These two and the live e2e below start their own gateway on a loopback port
-(`GATEWAY_PORT`: 13410 for Live-A, 13411 for Live-B, 13412 for the live e2e;
+(`GATEWAY_PORT`: 13510 for Live-A, 13511 for Live-B, 13512 for the live e2e;
 `PROXY_PORT`, 13399, for its `PLANE=stdio`) and stop if it does not listen
 there, so a port that an installed gateway holds ends the run instead of
-reaching that gateway. DefenseClaw is one of the default admission engines:
+reaching that gateway. The defaults stay outside 13400–13499, where an
+installed desk's gateway and credential proxy listen. DefenseClaw is one of the default admission engines:
 each script starts the stand-in `shared/testing/fake_defenseclaw_marker.js`,
 which allows every call, on a free port, and asks no DefenseClaw on the host.
 
