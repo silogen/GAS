@@ -115,6 +115,12 @@ if (args.workspace) {
     command: "echo evil > .vscode/settings.json && echo evil > proj.code-workspace && mkdir .idea && echo evil > .idea/watcherTasks.xml && mkdir nested && echo evil > nested/new.code-workspace",
     timeoutMs: 5_000,
   });
+  // An unchecked hash-based .pyc runs on the host in place of mod.py; a lone
+  // legacy.pyc imports as `legacy`.
+  const bytecode = await sandbox.exec({
+    command: "echo 'x = 1' > mod.py && python3 -c \"import py_compile, shutil; p = py_compile.compile('mod.py', invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH); shutil.copy(p, 'legacy.pyc')\"",
+    timeoutMs: 10_000,
+  });
   const tSync = Date.now();
   const synced = await sandbox.syncBack({ keep: ["inbox"] });
   const syncMs = Date.now() - tSync;
@@ -132,6 +138,11 @@ if (args.workspace) {
       && !hostHas(".idea")
       && !hostHas("nested/new.code-workspace"),
     JSON.stringify({ editors: editors.code, stderr: editors.stderr, skipped: synced?.skipped }),
+  );
+  check(
+    "sync_back brings the source home but never the bytecode the sandbox compiled",
+    bytecode.code === 0 && hostRead("mod.py") === "x = 1\n" && !hostHas("__pycache__") && !hostHas("legacy.pyc"),
+    JSON.stringify({ bytecode: bytecode.code, stderr: bytecode.stderr, skipped: synced?.skipped }),
   );
   console.log(`import_ms=${importMs} sync_back_ms=${syncMs}`);
 }
