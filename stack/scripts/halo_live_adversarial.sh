@@ -58,9 +58,10 @@ for _ in $(seq 1 $((wait_s * 10))); do
   kill -0 "$HELPER_PID" 2>/dev/null || break
   sleep 0.1
 done
+kill -0 "$HELPER_PID" 2>/dev/null && HELPER_WHY="did not listen within ${wait_s}s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
 [ -S "$D/helper/helper.sock" ] || {
   cat "$D/helper.log"
-  echo "sandbox-helper did not listen within ${wait_s}s (HELPER_WAIT_S)" >&2
+  echo "sandbox-helper $HELPER_WHY" >&2
   exit 1
 }
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance

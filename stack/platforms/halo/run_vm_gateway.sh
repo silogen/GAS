@@ -166,9 +166,10 @@ for _ in $(seq 1 $((wait_s * 10))); do
   kill -0 "$HELPER_PID" 2>/dev/null || break
   sleep 0.1
 done
+kill -0 "$HELPER_PID" 2>/dev/null && HELPER_WHY="did not listen within ${wait_s}s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
 if [ ! -S "$D/helper/helper.sock" ]; then
   cat "$D/helper.log" >&2
-  die "the sandbox helper did not listen within ${wait_s}s (HELPER_WAIT_S)"
+  die "the sandbox helper $HELPER_WHY"
 fi
 
 # shellcheck source=../../scripts/tool_gating.env.sh

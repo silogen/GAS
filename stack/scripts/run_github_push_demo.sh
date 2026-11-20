@@ -78,7 +78,8 @@ EOF
 RUST_LOG=warn "$BIN/sandbox-helper" --config "$run/helper.json" 2>"$run/helper.log" </dev/null &
 helper_pid=$!
 for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do [ -S "$run/helper.sock" ] && break; kill -0 "$helper_pid" 2>/dev/null || break; sleep 0.1; done
-[ -S "$run/helper.sock" ] || { cat "$run/helper.log" >&2; die "helper did not listen within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)"; }
+kill -0 "$helper_pid" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
+[ -S "$run/helper.sock" ] || { cat "$run/helper.log" >&2; die "helper $HELPER_WHY"; }
 
 cd "$STACK"
 SANDBOX_SOCKET="$run/helper.sock" SANDBOX_STATE_DIR="$run/state" \
