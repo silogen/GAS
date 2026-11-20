@@ -2841,13 +2841,22 @@ export function createUnifiedGateway({
         "Fetch a text page you can name by URL: documentation, an API reference, release notes. " +
           "GET only, from sites this work's catalog names, with no credentials and no cookies. " +
           "The URL leaves this machine: never put secrets, credentials, or customer names in it. " +
-          `At most ${FETCH_LIMITS.page_bytes} bytes of text.`,
-        { url: z.string().describe("The https URL of a text page, on a site this work may fetch.") },
-        async ({ url }, extra) => {
+          `At most ${FETCH_LIMITS.page_bytes} bytes of text. A long page comes back in parts of the same fetch: ` +
+          "a cut result names the next start, and web_fetch with that start reads on from there.",
+        {
+          url: z.string().describe("The https URL of a text page, on a site this work may fetch."),
+          start: z
+            .number()
+            .int()
+            .nonnegative()
+            .optional()
+            .describe("Character offset into a page this session already fetched. Omit it to fetch the page. A cut result names the next start."),
+        },
+        async ({ url, start }, extra) => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return webFetch.call({ url }, {
+          return webFetch.call({ url, start }, {
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });

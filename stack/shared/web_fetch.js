@@ -33,7 +33,8 @@ const ROW_LIMITS = Object.freeze(["page_bytes", "timeout_ms", "per_session", "re
  *  FETCH_LIMITS.result_chars, never more than page_bytes. It must stay under
  *  what the harness passes to the model unchanged (Claude Code's MCP output
  *  cap is 25,000 tokens by default), or a trusted page reaches the screen
- *  altered and no longer matches its digest. */
+ *  altered and no longer matches its digest. A longer page is kept for the
+ *  session and read onward with start (gateway/web_fetch.js). */
 export function resultCharsFrom(env = {}) {
   const raw = String(env.GAS_WEB_FETCH_RESULT_CHARS ?? "").trim();
   if (!raw) return FETCH_LIMITS.result_chars;

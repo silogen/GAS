@@ -462,6 +462,17 @@ which the screen and the conditions above limit.
   Plain http is allowed only to this machine, for a local stand-in.
 - `GAS_WORKSPACE_TOOLS` may not name the tool: a page is outside content;
   trust is the catalog's prefixes, not a workspace listing.
+- A page is fetched once and kept for the session, at most `page_bytes`.
+  `web_fetch` with no `start` fetches it and returns the first
+  `result_chars`. `start` reads that many characters from that offset of
+  the body already fetched. Nothing is sent, and the call takes no place
+  in the session's count. The turn's lease must still hold the web item,
+  and a tainted session gets a later slice only from a trusted prefix.
+  The data rules and the approver are not asked again:
+  they judged the URL when it left, and the approver approved that page.
+  A cut result names the characters kept, the page's digest, and the next
+  `start`. A `start` past the end is GAS's own words. Omitting `start`
+  fetches the page again and replaces the kept body.
 - Not yet: saving a fetched page to disk with its outside origin, taint
   that lasts the work (Part G), or the registry hop and the service envelope.
 

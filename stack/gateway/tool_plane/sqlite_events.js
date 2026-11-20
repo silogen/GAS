@@ -598,7 +598,8 @@ export function buildDeskMcpEvent(identity, record) {
 }
 
 /** axis.fetch.intent, written before a GET leaves, and axis.fetch, how
- *  the call ended, refused ones included (gateway/web_fetch.js). The URL
+ *  the call ended, refused ones included (gateway/web_fetch.js). A later
+ *  start reads the body already fetched and writes axis.fetch only. The URL
  *  redacted as a command is, with its digest; the page's digest and size,
  *  never the text. */
 export function buildFetchEvent(identity, phase, record) {

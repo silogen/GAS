@@ -752,7 +752,9 @@ The server's tools have their own `axis.outside_tools` row, with `desk: true`.
 
 WebFetch (`gateway/web_fetch.js`). `axis.fetch.intent` is written once
 every check has passed, before the GET leaves; `axis.fetch` records how
-the call ended, refused calls included, so a URL that left has both.
+the call ended, refused calls included, so a URL that left has both. A
+later `start` reads the body this session already fetched and writes
+`axis.fetch` only (`from_cache: true`): nothing is sent.
 `fetch` carries `tool_use_id` (the harness's id for the call; its result's
 `llm.ingress` row has the same id), `tainted` (the session was tainted at the
 call), `lease_id` and `host` (the lease whose `web` item allowed the fetch,
@@ -773,9 +775,13 @@ URL that went out), `rule_ids` (DefenseClaw's data rules that matched),
 `trusted` (the page does not taint by origin), `content_type`, `hops`
 (redirects as `{from_host, to_host, status}`), `result_digest` and
 `result_chars` (of the text returned, which is what `trusted` is keyed on),
-`page_chars` and `cut: true` when the page was longer than `result_chars`
-allows and was cut, and `latency_ms`; on `failed`, `reason` (what the site or
-the network said; the model is told only GAS's own wording). Never the page.
+`page_digest` (of the whole fetched body; the cut note names it), `start`
+(the character offset this result begins at), `page_chars` and `cut: true`
+when this result was cut short of the rest of the page, `from_cache: true`
+when the body was one this session had already fetched, `past_end: true`
+when `start` was at or past the end and the model was told so in GAS's own
+words, and `latency_ms`; on `failed`, `reason` (what the site or the
+network said; the model is told only GAS's own wording). Never the page.
 
 ```json
 {
