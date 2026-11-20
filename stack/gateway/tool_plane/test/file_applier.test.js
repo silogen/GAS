@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,8 +16,10 @@ import { APPLY_STATUS, EFFECT_TYPE, PRECONDITION_SOURCE, canonicalDest } from ".
 import { applyFile, executeFileGrant, filePrecondition, freezeFile } from "../../../shared/effect_file.js";
 import {
   FILE_APPLIER_SRC,
+  FILE_APPLIER_SRC_SHA256,
   compileFileApplier,
   fileApplierApply,
+  fileApplierDigest,
   fileApplierResolve,
   fileSlotOnLease,
   fileSlotsFromCatalog,
@@ -556,10 +558,16 @@ test("with a broker, apply and resolve run only for a grant the broker confirms"
     asked.push(msg);
     return { ok: false, error: "writer_lease_not_active" };
   };
-  // The broker refuses first, so the helper binary is never run.
+  // The broker refuses first, so the helper is never run: it only needs to
+  // match the digest it is started with.
+  const dir = await mkdtemp(join(tmpdir(), "fx-broker-"));
+  const bin = join(dir, "applier");
+  writeFileSync(join(dir, "ran"), "");
+  writeFileSync(bin, `#!/bin/sh\necho ran >> '${join(dir, "ran")}'\n`, { mode: 0o700 });
   const applier = await startFileApplier({
     catalog: catalogFor([["publish-files", "/var/gas/files"]]),
-    bin: "/nonexistent/applier",
+    bin,
+    binSha256: fileApplierDigest(bin),
     broker,
   });
   try {
@@ -584,8 +592,87 @@ test("with a broker, apply and resolve run only for a grant the broker confirms"
     const resolved = await fileApplierResolve(applier.ticketSock, { ticket, path: "docs/a.txt", from, to, grant_id });
     assert.equal(resolved.reason, "writer_lease_not_active");
     assert.equal(asked.at(-1).resolve, true);
+    assert.equal(readFileSync(join(dir, "ran"), "utf8"), "");
   } finally {
     await applier.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the pin is file_applier.c's digest", () => {
+  assert.equal(fileApplierDigest(FILE_APPLIER_SRC), FILE_APPLIER_SRC_SHA256);
+});
+
+test("a source that does not match the pin is not compiled", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-pin-"));
+  try {
+    const src = join(dir, "file_applier.c");
+    writeFileSync(src, `${readFileSync(FILE_APPLIER_SRC, "utf8")}\n/* changed */\n`);
+    const bin = join(dir, "applier");
+    assert.throws(() => compileFileApplier(bin, src), /file_applier_unpinned: .* is sha256:[a-f0-9]{64}, the pin is sha256:/);
+    assert.equal(existsSync(bin), false);
+    assert.equal(existsSync(`${bin}.c`), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a given helper without its digest, or with another, is refused at start", { skip: process.platform !== "linux" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-pin-"));
+  try {
+    const bin = join(dir, "applier");
+    writeFileSync(bin, "#!/bin/sh\n", { mode: 0o700 });
+    const catalog = catalogFor([["publish-files", "/var/gas/files"]]);
+    const refused = async (opts, pattern) => {
+      let started;
+      try {
+        started = await startFileApplier({ catalog, ...opts });
+      } catch (e) {
+        assert.match(String(e.message), pattern);
+        return;
+      }
+      await started.close();
+      assert.fail(`started with ${JSON.stringify(opts)}`);
+    };
+    await refused({ bin }, /file_applier_unpinned: a given bin needs binSha256/);
+    await refused({ bin, binSha256: "deadbeef" }, /file_applier_unpinned: a given bin needs binSha256/);
+    await refused({ bin, binSha256: `sha256:${"0".repeat(64)}` }, /file_applier_unpinned: .* is not sha256:0{64}/);
+    await refused({ bin: join(dir, "missing"), binSha256: fileApplierDigest(bin) }, /file_applier_unpinned/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a helper swapped after start is not run", { skip: !linux }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-swap-"));
+  const applier = await startFileApplier({ catalog: catalogFor([["publish-files", join(dir, "dest")]]) });
+  try {
+    mkdirSync(join(dir, "dest"));
+    assert.equal(applier.binSha256, fileApplierDigest(applier.bin));
+    const dest = { path: "a.txt", slot: "publish-files" };
+    assert.equal((await filePrecondition({ ticketSock: applier.ticketSock, dest })).ok, true);
+
+    const ran = join(dir, "ran");
+    const swapped = `${applier.bin}.new`;
+    writeFileSync(swapped, `#!/bin/sh\necho ran > '${ran}'\necho '{"ok":true,"precondition":"${"0".repeat(40)}"}'\n`, { mode: 0o700 });
+    renameSync(swapped, applier.bin);
+    const pre = await filePrecondition({ ticketSock: applier.ticketSock, dest });
+    assert.equal(pre.ok, false);
+    assert.equal(pre.reason, "applier_changed");
+    const applied = await applyFile({
+      dest,
+      bytes: freezeFile("x\n").bytes,
+      precondition: "0".repeat(40),
+      ticketSock: applier.ticketSock,
+      grant_id: "ab".repeat(32),
+    });
+    assert.equal(applied.ok, false);
+    assert.equal(applied.reason, "applier_changed");
+    assert.equal(existsSync(ran), false);
+    assert.equal(existsSync(join(dir, "dest", "a.txt")), false);
+  } finally {
+    await applier.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

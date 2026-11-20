@@ -15,11 +15,16 @@
 // when the broker confirms a file grant for exactly this slot, path and
 // from -> to whose publish and writer leases are still ACTIVE (and, for an
 // apply, unspent and unexpired). The grant_id format alone is not enough.
+//
+// The C helper is pinned: its source must match FILE_APPLIER_SRC_SHA256
+// before it is compiled, and the compiled binary's digest is checked again
+// before every run, so a swapped source or helper is refused. Same-uid is
+// still not a boundary; this catches a swap, it does not stop a writer.
 
 import http from "node:http";
 import { execFile, execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +36,9 @@ const ZEROS40 = "0".repeat(40);
 
 export const FILE_TICKET_TTL_MS = 60 * 1000;
 export const FILE_APPLIER_SRC = join(dirname(fileURLToPath(import.meta.url)), "file_applier.c");
+/** sha256 of file_applier.c. Changes in the same commit as the source. */
+export const FILE_APPLIER_SRC_SHA256 = "sha256:00db8a0c0dc33208e10c8170c9a484ff4b34faff463d74b4680e9eb6d51fb3cb";
+const SHA256 = /^sha256:[a-f0-9]{64}$/;
 
 const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RELPATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
@@ -63,7 +71,39 @@ export function fileSlotsFromCatalog(catalog) {
   return slots;
 }
 
+const sha256Of = (bytes) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+
+/** The `sha256:<hex>` digest of the file at `path`. */
+export function fileApplierDigest(path) {
+  return sha256Of(readFileSync(path));
+}
+
+/**
+ * Compiles the helper from `src` once its bytes match FILE_APPLIER_SRC_SHA256,
+ * else throws file_applier_unpinned. cc reads a private copy of the checked
+ * bytes, not `src`, so a source swapped after the check is not compiled.
+ */
 export function compileFileApplier(outPath, src = FILE_APPLIER_SRC) {
+  const bytes = readFileSync(src);
+  const got = sha256Of(bytes);
+  if (got !== FILE_APPLIER_SRC_SHA256) {
+    throw new Error(`file_applier_unpinned: ${src} is ${got}, the pin is ${FILE_APPLIER_SRC_SHA256}`);
+  }
+  const copy = `${outPath}.c`;
+  writeFileSync(copy, bytes, { mode: 0o600, flag: "wx" });
+  try {
+    compileChecked(outPath, copy);
+  } finally {
+    try {
+      unlinkSync(copy);
+    } catch {
+      /* gone */
+    }
+  }
+  return String(outPath);
+}
+
+function compileChecked(outPath, src) {
   execFileSync(
     "cc",
     [
@@ -89,7 +129,6 @@ export function compileFileApplier(outPath, src = FILE_APPLIER_SRC) {
   } catch {
     /* win32 */
   }
-  return String(outPath);
 }
 
 function sendJson(res, status, body) {
@@ -145,10 +184,20 @@ function parseHelper(stdout) {
   }
 }
 
-function runHelper(bin, roots, args, { stdin, timeout = 15_000 } = {}) {
+function helperIsPinned(helper) {
+  try {
+    return fileApplierDigest(helper.path) === helper.sha256;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs the helper; one whose digest moved since start is not run (applier_changed). */
+function runHelper(helper, roots, args, { stdin, timeout = 15_000 } = {}) {
+  if (!helperIsPinned(helper)) return Promise.resolve({ ok: false, reason: "applier_changed" });
   return new Promise((resolve) => {
     const child = execFile(
-      bin,
+      helper.path,
       ["--roots", roots, ...args],
       { timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
       (err, stdout, stderr) => {
@@ -298,7 +347,7 @@ async function handle(req, res, ctx) {
   }
   const slot = redeemed.slot;
   if (url === "/precondition") {
-    const out = await runHelper(ctx.bin, ctx.rootsPath, ["--op", "hash", "--slot", slot, "--path", path]);
+    const out = await runHelper(ctx.helper, ctx.rootsPath, ["--op", "hash", "--slot", slot, "--path", path]);
     sendJson(res, out.ok ? 200 : 400, {
       ok: Boolean(out.ok),
       reason: out.reason || null,
@@ -329,7 +378,7 @@ async function handle(req, res, ctx) {
     }
     if (!(await brokerAllows(ctx, res, { grant_id: grant, slot, path, from, to, resolve: false }))) return;
     const out = await runHelper(
-      ctx.bin,
+      ctx.helper,
       ctx.rootsPath,
       ["--op", "apply", "--slot", slot, "--path", path, "--from", from, "--to", to, "--grant-id", grant],
       { stdin: bytes },
@@ -355,7 +404,7 @@ async function handle(req, res, ctx) {
       return;
     }
     if (!(await brokerAllows(ctx, res, { grant_id: grant, slot, path, from, to, resolve: true }))) return;
-    const out = await runHelper(ctx.bin, ctx.rootsPath, [
+    const out = await runHelper(ctx.helper, ctx.rootsPath, [
       "--op",
       "resolve",
       "--slot",
@@ -395,13 +444,25 @@ export function writeRootsFile(slots, path) {
   return path;
 }
 
-export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_MS, broker = null } = {}) {
+/**
+ * Starts the applier. Without `bin` it compiles the pinned source. A given
+ * `bin` needs `binSha256`, its `sha256:<hex>` digest, checked before listen.
+ */
+export async function startFileApplier({ catalog, bin, binSha256, ttlMs = FILE_TICKET_TTL_MS, broker = null } = {}) {
   if (process.platform !== "linux") {
     return Promise.reject(new Error("file_effects_linux_only: the file applier needs openat2"));
   }
   const slots = fileSlotsFromCatalog(catalog);
   assertHeldCatalogDests(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));
+  if (bin) {
+    if (!SHA256.test(String(binSha256 || ""))) {
+      return Promise.reject(new Error("file_applier_unpinned: a given bin needs binSha256 (sha256:<hex>)"));
+    }
+    if (!helperIsPinned({ path: bin, sha256: binSha256 })) {
+      return Promise.reject(new Error(`file_applier_unpinned: ${bin} is not ${binSha256}`));
+    }
+  }
   const dir = join(tmpdir(), `gas-file-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
@@ -409,14 +470,17 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
   } catch {
     /* win32 */
   }
-  const helper = bin || join(dir, "applier");
-  if (!bin) {
-    compileFileApplier(helper);
+  let helper;
+  if (bin) {
+    helper = { path: bin, sha256: binSha256 };
+  } else {
+    const path = compileFileApplier(join(dir, "applier"));
+    helper = { path, sha256: fileApplierDigest(path) };
   }
   const rootsPath = join(dir, "roots");
   writeRootsFile(slots, rootsPath);
   const tickets = new FileTickets({ ttlMs });
-  const ctx = { slots, bin: helper, rootsPath, tickets, broker };
+  const ctx = { slots, helper, rootsPath, tickets, broker };
   const path = join(dir, "applier.sock");
   try {
     unlinkSync(path);
@@ -444,7 +508,8 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
       }
       resolve({
         ticketSock: path,
-        bin: helper,
+        bin: helper.path,
+        binSha256: helper.sha256,
         rootsPath,
         runDir: dir,
         close: () =>
