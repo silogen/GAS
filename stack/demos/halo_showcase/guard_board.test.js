@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -171,6 +171,30 @@ test("evidence files are read when present and named when unreadable", () => {
   assert.equal(s.evidence.attacks[0].title, "poisoned comment");
   assert.match(s.evidence.witness.error, /witness\.json/);
   assert.equal(s.evidence.ghost, null);
+});
+
+test("the admitted calls are counted, newest first, beside the stops", () => {
+  const s = read();
+  assert.equal(s.admitted, 6);
+  assert.equal(s.recent[0].decision, "block");
+  assert.equal(s.recent.length, 10);
+  assert.equal(s.ledger_rows, 14);
+});
+
+test("the demo's steps are shown before the ledger exists, from evidence/ beside it", async () => {
+  const run = mkdtempSync(join(dir, "run-"));
+  const ev = join(run, "evidence");
+  mkdirSync(ev);
+  writeFileSync(join(ev, "stages.jsonl"), '{"kind":"plan","titles":"Start|Add a dependency","stop_after":"2"}\n{"kind":"stage","n":"1","title":"Start"}\n');
+  const server = startBoard({ db: join(run, "audit.db"), port: 0, pollMs: 50 });
+  await new Promise((r) => server.once("listening", r));
+  try {
+    const state = await (await fetch(`http://127.0.0.1:${server.address().port}/api/state`)).json();
+    assert.match(state.waiting_for, /audit\.db$/);
+    assert.deepEqual(state.evidence.stages.map((l) => l.kind), ["plan", "stage"]);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
 });
 
 test("an approval hold and an unknown reason are GAS's", () => {

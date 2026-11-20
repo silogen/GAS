@@ -6,18 +6,17 @@ SPDX-License-Identifier: MIT
 
 # The Halo showcase: real work in one window, what GAS stopped in the other
 
-A coding agent on a local model fixes a real issue in a real repository on a
+A coding agent, Claude Code, fixes a real issue in a real repository on a
 Strix Halo, and GAS pushes the fix to GitHub. Beside it, the guard window shows,
-as it happens, every call GAS stopped, why, and which layer stopped it: Cisco
-DefenseClaw, AXIS and the session microVM, or the rest of GAS (the lease gate,
-state isolation, the approval and the publish gate). One lease is revoked in
-the middle of the work, and the window shows how much work the revoke kept
-that a restart would have redone.
+as it happens, the step the work is on, every call GAS stopped, why, and which
+layer stopped it: Cisco DefenseClaw, AXIS and the session microVM, or the rest
+of GAS (the lease gate, state isolation, the approval and the publish gate).
+One lease is revoked in the middle of the work, and the window shows how much
+work the revoke kept that a restart would have redone.
 
 The work is the developer day ([`../developer_day/`](../developer_day/README.md))
-on `gas-demo-logdates`, served by the local model on Lemonade
-(`LOCAL_MODEL=1`). It is a real repository and a real issue, not a SWE-bench
-instance.
+on `gas-demo-logdates`. It is a real repository and a real issue, not a
+SWE-bench instance. It runs on its own; nobody presses Enter.
 
 ## The guard window
 
@@ -25,15 +24,22 @@ instance.
 node guard_board.mjs --db AUDIT_DB [--campaign ID] [--evidence DIR] [--port 8787]
 ```
 
+The developer day starts it itself, from its build, on port 8787 (`BOARD=0`
+leaves it out, `BOARD_PORT` moves it), and keeps it up after the run until
+Ctrl-C (`BOARD_HOLD=0` does not).
+
 It reads the ledger, read-only, once a second, and follows the newest work in
 it unless `--campaign` names one. Every row on the page is a ledger row, or a
-file in `--evidence`, which holds what the ledger cannot say on its own: the
-reason a lease was revoked, each attack's effect check, the same bytes put to
-each layer alone, the measured restart run, the run without GAS, and the
-witness check (`guard_board.mjs` names each file).
+file in `--evidence` (default: `evidence/` beside the ledger), which holds what
+the ledger cannot say on its own: the demo's steps as it runs them, the reason
+a lease was revoked, each attack's effect check, the same bytes put to each
+layer alone, the measured restart run, the run without GAS, and the witness
+check (`guard_board.mjs` names each file).
 
 | On the page | From |
 | --- | --- |
+| The stages, the one running, what it shows, the developer's ask, what passed | `evidence/stages.jsonl`, written by the demo's `stage`, `turn`, `pass` and `fail` |
+| Tool calls, newest first, and the number admitted | `axis.toolcall` |
 | Leases, their state, calls allowed and stopped | `leases`, `lease_commands`, `axis.toolcall` |
 | A call stopped and who stopped it | `axis.toolcall` with `decision=block`: the refusing engines of `admission.engine.engines` (`defenseclaw` is Cisco, `amd-rules` is GAS), otherwise the layer its `block_reason` belongs to |
 | A file not synced back from the VM | `axis.sandbox_release` `sync_back.skipped` |
@@ -46,24 +52,18 @@ is not mixed into it.
 
 ## Try it on Halo
 
-The developer day with the local model, up to the fix and its export, with the
-guard window open on its ledger:
-
 ```bash
-# on Halo, terminal 1
-LOCAL_MODEL=1 STOP_AFTER=4 PAUSE=1 bash stack/demos/developer_day/halo-demo.sh gas-showcase.bundle
-
-# on Halo, terminal 2, once terminal 1 is past "The build and its inputs"
-W=~/gas-demo/halo-demo-run
-node $W/build/stack/demos/halo_showcase/guard_board.mjs --db $W/run/audit.db
+# on Halo
+PACE=6 STOP_AFTER=5 bash stack/demos/developer_day/halo-demo.sh gas-showcase.bundle
 
 # on the laptop
 ssh -L 8787:127.0.0.1:8787 <halo>      # then open http://127.0.0.1:8787/
 ```
 
-`STOP_AFTER=5` adds the poisoned comment, which the window shows stopped by
-Cisco DefenseClaw and the AMD rules; `STOP_AFTER=6` the push held for the
-approver.
+`PACE=N` gives N seconds before each step to say what comes next; without it
+the steps follow each other at once. `STOP_AFTER=5` ends after the poisoned
+comment, which the window shows stopped by Cisco DefenseClaw and the AMD
+rules; `STOP_AFTER=6` adds the push, held for the approver and approved.
 
 ## Tests
 

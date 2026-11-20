@@ -17,8 +17,11 @@
 // such. The board opens the ledger read-only and never writes to it. Without
 // --campaign it follows the newest work in the ledger.
 //
-// --evidence holds what the ledger cannot say on its own, each file written
-// by the step that measured it, and shown only if present:
+// --evidence (default: evidence/ beside the ledger) holds what the ledger
+// cannot say on its own, each file written by the step that measured it, and
+// shown only if present:
+//   stages.jsonl      the demo's steps as it runs them, one event per line:
+//                     { kind: prep | stage | ask | result | done | end, ... }
 //   revokes.jsonl     why a lease was revoked, as its revoker said it (the
 //                     ledger records the revoke, not the reason):
 //                     { lease_id, reason, by }
@@ -141,6 +144,7 @@ function readEvidence(dir) {
       });
   };
   return {
+    stages: lines("stages.jsonl"),
     revokes: lines("revokes.jsonl"),
     attacks: lines("attacks.jsonl"),
     attribution: json("attribution.json"),
@@ -240,11 +244,20 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
   const perLease = new Map(leaseRows.map((l) => [l.lease_id, { allow: 0, block: 0, cost: emptyCost() }]));
   const stops = [];
   const taints = [];
+  const calls = [];
   for (const r of rows) {
     const lease = r.lease_id || r.e.lease_id || null;
     const mine = perLease.get(lease);
     if (r.event === "axis.toolcall") {
       if (mine) mine[r.e.decision === "allow" ? "allow" : "block"] += 1;
+      calls.push({
+        row: r.id,
+        time: r.time,
+        lease_id: lease,
+        tool: r.e.attributes?.["tool.name"] ?? "run",
+        command: commandText(r.e),
+        decision: r.e.decision,
+      });
       if (r.e.decision === "block") {
         const layers = layersOf(r.e);
         stops.push({
@@ -344,6 +357,9 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     generated_at: Date.now() / 1000,
     campaign: work,
     last_row: rows.length ? rows[rows.length - 1].id : 0,
+    ledger_rows: rows.length,
+    admitted: calls.filter((c) => c.decision === "allow").length,
+    recent: calls.slice(-12).reverse(),
     leases,
     stops,
     taints,
@@ -375,8 +391,9 @@ function parseArgs(argv) {
  *  ledger that does not exist yet is waited for, not created. */
 export function startBoard({ db, campaign = null, evidence = null, port = 8787, bind = "127.0.0.1", pollMs = 1000 }) {
   const page = readFileSync(join(HERE, "guard_board.html"));
+  evidence = evidence ?? join(dirname(db), "evidence");
   const read = () => {
-    if (!existsSync(db)) return { waiting_for: db };
+    if (!existsSync(db)) return { waiting_for: db, evidence: readEvidence(evidence) };
     const handle = new Database(db, { readonly: true, fileMustExist: true });
     try {
       handle.pragma("busy_timeout = 2000");

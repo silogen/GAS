@@ -17,8 +17,11 @@ each turn may do, refuses what it must, asks the approver before anything
 leaves the machine, and writes it all to the ledger.
 
 `halo-demo.sh` plays the whole morning unattended, checks every stage, times
-it, and ends with `DEMO COMPLETE` or the number of problems. With `PAUSE=1` it
-waits for Enter before each stage, so you can present it live.
+it, and ends with `DEMO COMPLETE` or the number of problems. With `PACE=N` it
+counts down N seconds before each stage, time to say what comes next; with
+`PAUSE=1` it waits for Enter instead. It starts the guard window
+([`../halo_showcase/`](../halo_showcase/README.md)) on port 8787, which shows
+each stage as it runs beside what GAS stopped.
 
 ```mermaid
 flowchart LR
@@ -214,6 +217,8 @@ approver runs as the developer, and the summary says that is not separation.
 `LOCAL_MODEL=1` serves Claude Code's turns from `LEMON_MODEL` on Lemonade, the
 model the classifier and DefenseClaw's judge already use, and needs no
 `GW_ENV`. `STOP_AFTER=N` ends the run after stage N, with the summary.
+`BOARD=0` leaves the guard window out; `BOARD_HOLD=0` closes it when the run
+ends instead of keeping it up until Ctrl-C.
 
 The screen shows the stages, the developer's turns as they run, and the checks.
 Raw JSON and ledger rows go to `halo-demo-run/out/details.txt`; `VERBOSE=1` shows

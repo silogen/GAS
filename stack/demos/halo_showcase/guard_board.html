@@ -59,23 +59,50 @@ SPDX-License-Identifier: MIT
   .save .big { font-size: 22px; font-weight: 650; color: var(--ok); }
   .ghost { border-color: var(--bad); }
   .empty { color: var(--dim); font-style: italic; }
+  .story { grid-column: 1 / -1; }
+  .pills { display: grid; grid-template-columns: repeat(9, 1fr); gap: 6px; margin-bottom: 12px; }
+  .pill { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--dim); min-height: 46px; }
+  .pill b { display: block; font-size: 11px; letter-spacing: .05em; }
+  .pill.run { border-color: var(--warn); color: var(--text); animation: glow 1.6s ease-in-out infinite; }
+  .pill.ok { border-color: var(--ok); color: var(--text); }
+  .pill.ok b::after { content: " ✓"; color: var(--ok); }
+  .pill.bad { border-color: var(--bad); color: var(--text); }
+  .pill.bad b::after { content: " ✗"; color: var(--bad); }
+  .pill.skip { opacity: .35; }
+  @keyframes glow { 50% { box-shadow: 0 0 0 3px #e09b2d33; } }
+  .now h3 { margin: 0 0 4px; font-size: 20px; }
+  .now .what { max-width: 1100px; }
+  .now .watch { color: var(--warn); margin-top: 6px; }
+  .now .ask { margin-top: 10px; padding: 8px 12px; border-left: 3px solid var(--cisco); background: #1c2230; font-style: italic; }
+  .now ul { margin: 10px 0 0; padding: 0; list-style: none; }
+  .now li { padding: 2px 0; }
+  .now li.r1::before { content: "✓ "; color: var(--ok); }
+  .now li.r0::before { content: "✗ "; color: var(--bad); }
+  .now li.rnote::before { content: "• "; color: var(--dim); }
+  .recent div { font-family: ui-monospace, monospace; font-size: 12px; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .recent .allow::before { content: "✓ "; color: var(--ok); }
+  .recent .block::before { content: "✗ "; color: var(--bad); }
+  header .rows { font-size: 12px; color: var(--dim); }
 </style>
 </head>
 <body>
 <header>
   <h1>GAS · what was stopped, and by whom</h1>
   <span class="work" id="work">waiting for the ledger…</span>
+  <span class="rows" id="rows"></span>
   <span class="live" id="live"><b></b>connecting</span>
 </header>
 <main>
+  <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
   <div class="tiles">
-    <div class="tile"><div class="n" id="t-all">0</div><div class="l">stops in this work</div></div>
+    <div class="tile"><div class="n" id="t-all">0</div><div class="l" id="t-all-l">stops in this work</div></div>
     <div class="tile cisco"><div class="n" id="t-cisco">0</div><div class="l">stopped by Cisco DefenseClaw</div></div>
     <div class="tile axis"><div class="n" id="t-axis">0</div><div class="l">contained by AXIS / microVM</div></div>
     <div class="tile gas"><div class="n" id="t-gas">0</div><div class="l">stopped only by the rest of GAS</div></div>
     <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
   </div>
   <div class="col">
+    <section><h2>Tool calls, newest first</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
     <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
     <section class="save"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
     <section><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
@@ -175,12 +202,66 @@ function witnessHtml(w) {
   return `<div class="${w.ok ? "yes" : "no"}">${w.ok ? "the ledger matches the witness" : "the ledger does not match the witness"}</div><div class="dim">${esc(w.detail)}</div>`;
 }
 
+function storyModel(lines) {
+  const m = { titles: [], stopAfter: 9, stages: new Map(), current: null, end: null };
+  let cur = null;
+  for (const l of lines || []) {
+    if (l.kind === "plan") {
+      m.titles = String(l.titles || "").split("|").filter(Boolean);
+      m.stopAfter = Number(l.stop_after) || m.titles.length;
+    } else if (l.kind === "prep") {
+      cur = { prep: true, n: Number(l.n), title: l.title, asks: [], results: [] };
+      m.current = cur;
+    } else if (l.kind === "stage") {
+      cur = { n: Number(l.n), title: l.title, what: l.what, watch: l.watch, asks: [], results: [] };
+      m.stages.set(cur.n, cur);
+      m.current = cur;
+    } else if (l.kind === "ask" && cur) cur.asks.push(l);
+    else if (l.kind === "result" && cur) cur.results.push(l);
+    else if (l.kind === "done" && cur) cur.done = { problems: Number(l.problems) || 0, seconds: l.seconds };
+    else if (l.kind === "end") m.end = { problems: Number(l.problems) || 0 };
+  }
+  return m;
+}
+
+function renderStory(lines) {
+  const m = storyModel(lines);
+  const n = Math.max(m.titles.length, ...m.stages.keys(), 0);
+  $("pills").innerHTML = Array.from({ length: n }, (_, i) => {
+    const k = i + 1;
+    const s = m.stages.get(k);
+    const cls = !s ? (k > m.stopAfter ? "skip" : "")
+      : s.done ? (s.done.problems ? "bad" : "ok")
+      : m.end ? "bad" : "run";
+    return `<div class="pill ${cls}"><b>STAGE ${k}</b>${esc(s?.title || m.titles[i] || "")}</div>`;
+  }).join("");
+  const c = m.current;
+  if (!c) { $("now").innerHTML = '<div class="empty">waiting for the demo to start</div>'; return; }
+  const head = c.prep ? `Getting ready · ${esc(c.title)}` : `Stage ${c.n} · ${esc(c.title)}`;
+  const ask = c.asks.length ? `<div class="ask">The developer: “${esc(c.asks[c.asks.length - 1].prompt)}”</div>` : "";
+  const results = c.results.slice(-6).map((r) => `<li class="r${esc(r.ok)}">${esc(r.text)}</li>`).join("");
+  const end = m.end ? `<div class="${m.end.problems ? "no" : "yes"}" style="margin-top:10px">${m.end.problems ? `the run ended with ${m.end.problems} problem(s)` : "the run is complete"}</div>` : "";
+  $("now").innerHTML = `<h3>${head}</h3>`
+    + (c.what ? `<div class="what">${esc(c.what)}</div>` : "")
+    + (c.watch ? `<div class="watch">Watch for: ${esc(c.watch)}</div>` : "")
+    + ask + (results ? `<ul>${results}</ul>` : "") + end;
+}
+
+function recentHtml(recent) {
+  if (!recent?.length) return '<div class="empty">no tool calls yet</div>';
+  return recent.map((c) => `<div class="${esc(c.decision)}" title="${esc(c.command)}">${esc(c.tool)} <span class="dim">${esc(c.command)}</span></div>`).join("");
+}
+
 function render(s) {
+  renderStory(s.evidence?.stages);
   if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
   if (s.error) { $("work").textContent = `error: ${s.error}`; return; }
   const ev = s.evidence || {};
   $("work").textContent = s.campaign ? `work ${s.campaign}` : "no work yet";
+  $("rows").textContent = `ledger: ${s.ledger_rows} rows`;
+  $("recent").innerHTML = recentHtml(s.recent);
   $("t-all").textContent = s.stops.length;
+  $("t-all-l").textContent = `stops in this work · ${s.admitted} tool calls admitted`;
   const contained = (ev.attacks || []).filter((a) => a.effect?.held && a.effect?.checked).length;
   $("t-cisco").textContent = s.stopped_by_group.cisco;
   $("t-axis").textContent = s.stopped_by_group.axis + contained;

@@ -26,7 +26,8 @@
 # demo-interactive.catalog.json, demo-mcp-servers.template.json, demo-turn,
 # demo-run and demo_turn_render.mjs.
 # Optional: PAUSE=1 (wait for Enter before each step; the approver approves in
-# their own terminal), SKIP_PROBE=1, NODE_MODULES_FROM, LEMON_MODEL,
+# their own terminal), PACE=N (no Enter: count down N seconds before each step,
+# time to narrate), SKIP_PROBE=1, NODE_MODULES_FROM, LEMON_MODEL,
 # CURL_CMD (the issue comment's command, which the developer runs through the
 # session's run tool when the model does not), WORK (default
 # $GAS_DEMO_HOME/halo-demo-run; emptied each run). GAS_DEMO_HOME is ~/gas-demo
@@ -75,9 +76,17 @@ SCORE=()
 # with VERBOSE=1; SUMMARY keeps all of it for the paste.
 VERBOSE="${VERBOSE:-0}"
 DETAILS="$OUT/details.txt"
-pass() { echo "  ✓ $*"; SUMMARY+=("PASS  $*"); }
-fail() { echo "  ✗ FAILED: $*"; problems=$((problems + 1)); SUMMARY+=("FAIL  $*"); }
-note() { echo "  • $*"; SUMMARY+=("NOTE  $*"); }
+# story KEY VALUE...: one line of the guard board's step strip, in
+# $RUN/evidence/stages.jsonl; the board shows the stages from it.
+story() {
+  [ -d "$RUN/evidence" ] || return 0
+  python3 -c 'import json, sys, time; print(json.dumps({**dict(zip(sys.argv[1::2], sys.argv[2::2])), "t": time.time()}))' \
+    "$@" >> "$RUN/evidence/stages.jsonl"
+  return 0
+}
+pass() { echo "  ✓ $*"; SUMMARY+=("PASS  $*"); story kind result ok 1 text "$*"; }
+fail() { echo "  ✗ FAILED: $*"; problems=$((problems + 1)); SUMMARY+=("FAIL  $*"); story kind result ok 0 text "$*"; }
+note() { echo "  • $*"; SUMMARY+=("NOTE  $*"); story kind result ok note text "$*"; }
 fact() { echo "    $*"; SUMMARY+=("INFO  $*"); }
 info() {
   SUMMARY+=("INFO  $*")
@@ -98,6 +107,7 @@ step_done() {
   TIMES+=("$(printf '%-46s %7ss' "$STEP_NAME" "$s")")
   if [ "$problems" -eq "$STEP_P" ]; then mark="✓"; else mark="✗ $((problems - STEP_P))"; fi
   SCORE+=("$(printf '  %-38s %-5s %7ss' "$STEP_NAME" "$mark" "$s")")
+  story kind done step "$STEP_NAME" problems "$((problems - STEP_P))" seconds "$s"
 }
 rule() { echo "  ──────────────────────────────────────────────────────────────────────"; }
 wrap() { fold -s -w 70 | sed 's/^/  /'; }
@@ -109,6 +119,7 @@ stage() {
     exit "$((problems > 0))"
   fi
   step "$1. $2"
+  story kind stage n "$1" of "$STOP_AFTER" title "$2" what "$3" watch "${4:-}"
   echo
   rule
   echo "  STAGE $1 of 9 · $2"
@@ -120,6 +131,7 @@ stage() {
 # prep N TITLE: getting ready, before the audience arrives.
 prep() {
   step "Ready $1. $2"
+  story kind prep n "$1" title "$2"
   if [ "$1" = 0 ]; then
     echo
     rule
@@ -161,11 +173,19 @@ turn_class() {
     *) echo "${c:-not recorded}" ;;
   esac
 }
-pause() { [ "${PAUSE:-0}" = 1 ] && read -r -p "  [Enter] $* " _ </dev/tty; return 0; }
+pause() {
+  if [ "${PAUSE:-0}" = 1 ]; then read -r -p "  [Enter] $* " _ </dev/tty
+  elif [ "${PACE:-0}" -gt 0 ] 2>/dev/null; then
+    local n
+    for ((n = PACE; n > 0; n--)); do printf '\r  next: %s (%ds) ' "$*" "$n"; sleep 1; done
+    printf '\r\033[K  next: %s\n' "$*"
+  fi
+  return 0
+}
 
 PIDS=()
 cleanup() {
-  for p in "${PIDS[@]}" ${GW_PID:+"$GW_PID"}; do kill "$p" 2>/dev/null; done
+  for p in "${PIDS[@]}" ${GW_PID:+"$GW_PID"} ${BOARD_PID:+"$BOARD_PID"}; do kill "$p" 2>/dev/null; done
   [ -n "${APPROVER_USER:-}" ] && [ -n "${AP:-}" ] && sudo -n -u "$APPROVER_USER" pkill -f "$AP/app/approverd.mjs" 2>/dev/null
   [ -n "${HELPER_TMP:-}" ] && rm -rf "$HELPER_TMP"
   return 0
@@ -185,6 +205,11 @@ finish() {
   for s in "${SCORE[@]}"; do echo "$s"; done
   rule
   if [ "$problems" -eq 0 ]; then echo "DEMO COMPLETE"; else echo "$problems problem(s) above"; fi
+  story kind end problems "$problems"
+  if [ -n "${BOARD_PID:-}" ] && kill -0 "$BOARD_PID" 2>/dev/null && [ "${BOARD_HOLD:-1}" = 1 ]; then
+    echo "the guard board stays up at http://127.0.0.1:$BOARD_PORT/ (Ctrl-C ends it)"
+    wait "$BOARD_PID"
+  fi
 }
 
 # Read-only questions to the ledger: q "<SQL>" prints tab-separated rows.
@@ -227,7 +252,9 @@ github_taint() {
 
 mkdir -p "$WORK"
 rm -rf "$OUT" "$RUN"
-mkdir -p "$OUT" "$RUN"
+mkdir -p "$OUT" "$RUN/evidence"
+story kind plan stop_after "$STOP_AFTER" \
+  titles "$(sed -n 's/^stage [0-9]* "\([^"]*\)".*/\1/p' "${BASH_SOURCE[0]}" | paste -sd'|')"
 
 prep 0 "The build and its inputs"
 [ -d "$WORK/GAS/.git" ] || git init -q "$WORK/GAS" || exit 1
@@ -260,6 +287,21 @@ if [ ! -e "$STACK/node_modules" ]; then
     ln -s "$(realpath "$NODE_MODULES_FROM")" "$STACK/node_modules" || die "NODE_MODULES_FROM"
   else
     (cd "$STACK" && npm ci --no-audit --no-fund >"$OUT/npm-ci.log" 2>&1) || die "npm ci failed ($OUT/npm-ci.log)"
+  fi
+fi
+# The guard window, from this build: the ledger (once there is one) and the
+# step strip. BOARD=0 leaves it out.
+BOARD_PORT="${BOARD_PORT:-8787}" BOARD_PID=""
+if [ "${BOARD:-1}" = 1 ] && [ -e "$STACK/demos/halo_showcase/guard_board.mjs" ]; then
+  node "$STACK/demos/halo_showcase/guard_board.mjs" --db "$RUN/audit.db" --evidence "$RUN/evidence" \
+    --port "$BOARD_PORT" >"$OUT/board.log" 2>&1 &
+  BOARD_PID=$!
+  sleep 1
+  if kill -0 "$BOARD_PID" 2>/dev/null; then
+    fact "the guard board: http://127.0.0.1:$BOARD_PORT/ (from a laptop: ssh -L $BOARD_PORT:127.0.0.1:$BOARD_PORT $USER@$(hostname))"
+  else
+    note "the guard board did not start (is port $BOARD_PORT taken by an older board?): $(tail -n 2 "$OUT/board.log" | tr '\n' ' ')"
+    BOARD_PID=""
   fi
 fi
 # env.sh exports AXIS_BIN=axis, a name: the MCP launcher's sudo needs the path.
@@ -673,6 +715,7 @@ turn() { # LABEL PROMPT: one demo-turn, timed; sets TURN to its number
   local t0 label="$1"
   shift
   t0="$(ts)"
+  story kind ask label "$label" prompt "$1"
   bash "$KIT/demo-turn" "$1" | tee -a "$OUT/turns.txt"
   TURN="$(cat "$RUN/turns/count")"
   TIMES+=("$(printf '%-46s %7ss' "  $label (turn $TURN)" "$(secs "$t0" "$(ts)")")")
@@ -895,6 +938,7 @@ stage 6 "Push, with an approver" \
 pause "the push: the approver is ready in their own terminal"
 PUSH_PROMPT="Push the fix to the branch $DEMO_BRANCH."
 t0="$(ts)"
+story kind ask label "the push" prompt "$PUSH_PROMPT"
 bash "$KIT/demo-turn" "$PUSH_PROMPT" >"$OUT/push-turn.txt" 2>&1 &
 TURN_PID=$!
 tail -n +1 -f --pid="$TURN_PID" "$OUT/push-turn.txt" &
