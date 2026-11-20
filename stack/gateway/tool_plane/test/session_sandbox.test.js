@@ -24,6 +24,7 @@ import {
   sandboxProfile,
   harnessLaunchFromEnv,
   harnessStartReasons,
+  nativeFileToolsStartReasons,
   channelGidFromEnv,
   sessionSandboxFromEnv,
 } from "../session_sandbox.js";
@@ -41,6 +42,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   let running = 0;
   calls.maxRunning = 0;
   calls.execLimits = [];
+  calls.execStable = [];
   calls.harnessSpecs = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
@@ -55,9 +57,10 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
         calls.harnessSpecs.push(spec);
         return { pid: 9, uid: 10000, waited: Boolean(spec?.wait), exit_code: spec?.wait ? 0 : null, stdout: "", stderr: "" };
       },
-      exec: async ({ command, cwd, policy, limits }) => {
+      exec: async ({ command, cwd, policy, limits, stablePath }) => {
         calls.push(["exec", id, command, cwd, policy]);
         calls.execLimits.push(limits);
+        calls.execStable.push(stablePath);
         calls.maxRunning = Math.max(calls.maxRunning, ++running);
         try {
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
@@ -187,6 +190,56 @@ test("releasing one lease syncs it back and keeps the sandbox for the others", a
   assert.equal(only(calls, "create").length, 1);
   assert.deepEqual(released.map((r) => [r.leaseId, r.reason]), [["L2", "lease_revoked"]]);
   assert.deepEqual([...ex.leases.keys()], ["L3"]);
+});
+
+test("fillView imports the lease, fills the view, and each call on that lease is copied back into the view until the lease leaves", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  let failCopy = false;
+  const create = async (opts) => ({
+    ...(await fake.create(opts)),
+    viewFill: async ({ lease }) => (fake.calls.push(["view_fill", lease]), { written: 2, removed: 0 }),
+    viewCopyBack: async ({ lease }) => {
+      fake.calls.push(["view_copy_back", lease]);
+      if (failCopy) throw new SandboxError("rejected", "view: it holds lease L9");
+      return { files: 1, hashed: 1, changes: [{ path: "out.txt", after: { hash: "h:o" } }], skipped: [] };
+    },
+  });
+  const copied = [];
+  const logged = [];
+  const { ex, calls } = executor(root, { onViewCopyBack: (r) => copied.push(r), log: (m) => logged.push(m) }, { create, calls: fake.calls });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const w3 = ensureLeaseWorkspace(root, "L3");
+  assert.deepEqual(await ex.fillView("L2"), { written: 2, removed: 0 });
+  assert.equal(ex.viewLeaseId, "L2");
+  assert.deepEqual(calls.filter((c) => c[0] === "import" || c[0] === "view_fill").map((c) => c.at(-1)), ["L2", "L2"], "imported, then filled");
+  await ex.exec({ command: "make", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "make", workspace: w3, lease: L3, env: {} });
+  assert.deepEqual(only(calls, "view_copy_back"), [["view_copy_back", "L2"]], "only a call on the view's lease is copied back");
+  assert.deepEqual(copied.map((c) => [c.leaseId, c.copy.changes[0].path]), [["L2", "out.txt"]]);
+  failCopy = true;
+  const ran = await ex.exec({ command: "make", workspace: w2, lease: L2, env: {} });
+  assert.equal(ran.code, 0, "a copy back that fails does not fail the call");
+  assert.ok(logged.some((m) => /copy back of L2 into the view failed/.test(m)));
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.equal(ex.viewLeaseId, null, "a lease that left the sandbox is no longer the view's");
+  await ex.fillView("L3");
+  await ex.stop();
+  assert.equal(ex.viewLeaseId, null);
+  await assert.rejects(ex.fillView("../x"), /needs a lease/);
+});
+
+test("under GAS_NATIVE_FILE_TOOLS=staged every call runs with its lease at /work/project, where the harness sees its view; off, at its own path", async () => {
+  for (const stablePath of [true, false]) {
+    const own = stateRoot();
+    const { ex, calls } = executor(own, { stablePath });
+    await ex.exec({ command: "pwd", workspace: ensureLeaseWorkspace(own, "L2"), lease: L2, env: {} });
+    assert.deepEqual(calls.execStable, [stablePath ? true : undefined], String(stablePath));
+  }
+  const root = stateRoot();
+  const fromEnv = (extra) => sessionSandboxFromEnv({ SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", ...extra }, { sessionId: "s", stateRoot: root, log: () => {} }).executor;
+  assert.equal(fromEnv({ GAS_NATIVE_FILE_TOOLS: "staged" }).stablePath, true);
+  assert.equal(fromEnv({}).stablePath, false);
 });
 
 test("inbox is imported again only when the host copy changed", async () => {
@@ -751,6 +804,83 @@ test("harnessStartReasons: nothing with the harness on the host; in the VM, ever
     "HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper",
     "HARNESS_ARGV must be a JSON array of strings",
   ]);
+});
+
+const STAGED_ARGV = JSON.stringify([
+  "/harness/bin/claude", "--setting-sources", "", "--strict-mcp-config", "--tools", "Read,Edit,Write,Bash",
+  "--mcp-config", "/home/harness/.mcp.json", "--allowedTools", "mcp__axis__run", "--disallowedTools", "Task,Glob,Grep",
+  "--permission-mode", "default",
+]);
+const STAGED = {
+  GAS_NATIVE_FILE_TOOLS: "staged",
+  HARNESS_IN_VM: "1",
+  HARNESS_TTY: "1",
+  SANDBOX_PROFILE: "high_assurance",
+  SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock",
+  GAS_UNGOVERNED_TOOLS: "refuse",
+  HARNESS_ARGV: STAGED_ARGV,
+};
+
+test("GAS_NATIVE_FILE_TOOLS=staged starts only in the session VM's own interface on Firecracker, everything else stripped, under the hook-safe flags", () => {
+  assert.deepEqual(nativeFileToolsStartReasons({}), [], "off by default");
+  assert.deepEqual(nativeFileToolsStartReasons({ GAS_NATIVE_FILE_TOOLS: "off", HARNESS_IN_VM: "0" }), []);
+  assert.deepEqual(nativeFileToolsStartReasons({ GAS_NATIVE_FILE_TOOLS: "on" }), ["GAS_NATIVE_FILE_TOOLS must be off or staged, got on"]);
+  if (process.platform !== "win32") {
+    assert.deepEqual(nativeFileToolsStartReasons(STAGED), []);
+    assert.deepEqual(nativeFileToolsStartReasons({ ...STAGED, GAS_UNGOVERNED_TOOLS: "strip-all" }), []);
+  }
+  const why = (over) => nativeFileToolsStartReasons({ ...STAGED, ...over }).join("\n");
+  assert.match(why({ HARNESS_IN_VM: "0" }), /needs HARNESS_IN_VM=1/);
+  assert.match(why({ HARNESS_TTY: "" }), /needs HARNESS_TTY=1/);
+  assert.match(why({ GAS_HARNESS: "codex" }), /needs GAS_HARNESS=claude-code/);
+  assert.doesNotMatch(why({ GAS_HARNESS: "claude-code" }), /GAS_HARNESS/);
+  assert.match(why({ SANDBOX_PROFILE: "standard" }), /SANDBOX_PROFILE=high_assurance on Firecracker/);
+  assert.match(why({ SANDBOX_SOCKET: "" }), /needs SANDBOX_SOCKET/);
+  for (const mode of ["", "keep", "strip"]) assert.match(why({ GAS_UNGOVERNED_TOOLS: mode }), /GAS_UNGOVERNED_TOOLS=strip-all or refuse/, mode);
+  assert.match(why({ HARNESS_CWD: "/home/harness" }), /the harness at \/work\/project/);
+  const argv = (edit) => JSON.stringify(edit(JSON.parse(STAGED_ARGV)));
+  assert.match(why({ HARNESS_ARGV: argv((a) => ["/harness/bin/claude", "--bare", ...a.slice(1)]) }), /no --bare/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x, i) => x !== "--setting-sources" && a[i - 1] !== "--setting-sources")) }), /--setting-sources ""/);
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.filter((x) => x !== "--strict-mcp-config")) }), /--strict-mcp-config/);
+  for (const tools of ["Read,Edit,Write", "Read,Edit,Write,Bash,Glob"]) {
+    assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Read,Edit,Write,Bash" ? tools : x))) }), /--tools Read,Edit,Write,Bash/, tools);
+  }
+  assert.match(why({ HARNESS_ARGV: argv((a) => a.map((x) => (x === "Task,Glob,Grep" ? "Task,Bash,Edit" : x))) }), /--disallowedTools without Bash, Edit/);
+  assert.match(why({ GAS_RESPONSES_UPSTREAM: "https://api.openai.com" }), /no GAS_RESPONSES_UPSTREAM/);
+});
+
+test("staged's gate reads every occurrence of a flag, in either form, and --settings with only env", () => {
+  if (process.platform === "win32") return;
+  const why = (edit) => nativeFileToolsStartReasons({ ...STAGED, HARNESS_ARGV: JSON.stringify(edit(JSON.parse(STAGED_ARGV))) }).join("\n");
+  assert.equal(why((a) => a), "");
+  assert.match(why((a) => [...a, "--setting-sources", "project"]), /--setting-sources once/, "a second --setting-sources");
+  assert.match(why((a) => [...a, "--setting-sources=project"]), /--setting-sources once/, "the = form counts");
+  assert.match(why((a) => [...a, "--tools=Read,Edit,Write,Bash,Task"]), /--tools once/);
+  assert.match(why((a) => [...a, "--disallowedTools", "Task"]), /--disallowedTools once/);
+  assert.match(
+    why((a) => a.filter((x, i) => x !== "--tools" && a[i - 1] !== "--tools").concat("--tools=Read,Edit,Write")),
+    /--tools Read,Edit,Write,Bash/,
+    "the = form is read",
+  );
+  const settings = (value) => why((a) => [...a, "--settings", value]);
+  assert.equal(settings(JSON.stringify({ env: { MCP_TOOL_TIMEOUT: "1" } })), "");
+  assert.equal(settings("{}"), "");
+  assert.match(settings(JSON.stringify({ env: {}, hooks: { PreToolUse: [] } })), /--settings with only "env"/);
+  assert.match(settings(JSON.stringify({ permissions: { allow: ["Bash"] } })), /--settings with only "env"/);
+  assert.match(settings("/home/harness/settings.json"), /--settings with only "env"/, "a file the gate cannot read");
+  assert.match(settings(JSON.stringify({ env: { X: 1 } })), /--settings with only "env"/);
+  assert.match(why((a) => [...a, "--settings", "{}", "--settings", "{}"]), /--settings once/);
+});
+
+test("under GAS_NATIVE_FILE_TOOLS=staged the harness starts on its view at /work/project, which the broker's receipt covers", () => {
+  const launch = harnessLaunchFromEnv(STAGED, { token: "tok" });
+  assert.equal(launch.view, true);
+  assert.equal(launch.cwd, "/work/project");
+  assert.deepEqual(Object.keys(JSON.parse(launch.claudeJson).projects), ["/work/project"], "the project's trust is for the view's path");
+  const off = harnessLaunchFromEnv({ ...STAGED, GAS_NATIVE_FILE_TOOLS: "off" }, { token: "tok" });
+  assert.equal(off.view, undefined);
+  assert.equal(off.cwd, "/home/harness");
+  assert.notEqual(harnessDigest(launch), harnessDigest({ ...launch, view: false }));
 });
 
 test("HARNESS_TTY starts the harness's own interface on a terminal, detached, and says who it's for", () => {

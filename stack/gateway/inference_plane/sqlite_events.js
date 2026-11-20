@@ -225,6 +225,68 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
   };
 }
 
+/** One of Claude Code's own file calls held at the response
+ *  (GAS_NATIVE_FILE_TOOLS=staged, inference_plane/native_hold.js), or a GAS
+ *  call split from a native write: its verdict, against the call's id, with
+ *  the file relative to the work's root (every lease shows at the same path
+ *  in the session VM, so only the lease and that path say whose it is). A
+ *  native Bash GAS ran adds whether it ran, its command's digest and the
+ *  run's command_id, never the command.
+ *  `request_seq` is the request whose response carried the call. */
+export function buildLlmNativeCall(identity, trace, call, lineage = null, requestSeq = null) {
+  return {
+    event: "llm.native_call",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
+    native_call: {
+      tool_use_id: call.id ?? null,
+      tool: call.name ?? null,
+      path: call.path ?? null,
+      verdict: call.allow ? "allow" : "deny",
+      reason: call.allow ? null : (call.reason ?? null),
+      split: Boolean(call.split),
+      expired: Boolean(call.expired),
+      ...(typeof call.ran === "boolean" ? { ran: call.ran } : {}),
+      ...(call.command_sha256 ? { command_sha256: call.command_sha256 } : {}),
+      ...(call.command_id ? { command_id: call.command_id } : {}),
+    },
+  };
+}
+
+/** A commit at a sync point (GAS_NATIVE_FILE_TOOLS=staged,
+ *  tool_plane/native_session.js): what the harness wrote in its view since
+ *  the last commit, applied to the turn's lease by the tool user, each file
+ *  by its path relative to the work's root with its hashes before and after
+ *  and the calls that made it; the conflicts, the baseline taken, and the
+ *  divergence that stopped the session. `request_seq` is the request it ran
+ *  before. */
+export function buildLlmNativeCommit(identity, trace, commit, lineage = null, requestSeq = null) {
+  return {
+    event: "llm.native_commit",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
+    native_commit: commit,
+  };
+}
+
 /** Claude Code compacted the conversation (inference_plane/server.js):
  *  `requested` when a request asks the model for a summary, `continued` when
  *  the next one carries only the summary. Neither opened a turn. Counts and the

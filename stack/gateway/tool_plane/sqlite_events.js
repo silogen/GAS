@@ -132,6 +132,7 @@ export function buildSessionStart(identity, {
   harness_launch,
   defenseclaw_session,
   session_door,
+  native_file_tools,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -175,6 +176,7 @@ export function buildSessionStart(identity, {
   if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
+  if (native_file_tools) ev.native_file_tools = native_file_tools;
   return ev;
 }
 
@@ -261,6 +263,7 @@ export function buildToolCall({
   toolName = "run",
   publishScan = null,
   publishMismatch = null,
+  native = null,
 }) {
   assertJointDisposition({
     decision,
@@ -310,6 +313,7 @@ export function buildToolCall({
   };
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
+  if (native) ev.native = native;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
   // the ReadOnly policy they ran under. policy_digest_reason says why a call

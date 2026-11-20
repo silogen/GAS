@@ -135,6 +135,8 @@ llm.request          (one per model call; §6.1)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 llm.ingress          (one per tool result, in the request that first carries it; §6.6)
 llm.compaction       (when the harness compacts the conversation; §6.9)
+llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file or Bash call held at a response; §6.11)
+llm.native_commit    (GAS_NATIVE_FILE_TOOLS=staged: one per commit at a sync point; §6.12)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -232,6 +234,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
+| `native_file_tools` | object \| omitted | Under `GAS_NATIVE_FILE_TOOLS=staged` only: `{ mode: "staged", baseline_digest, baseline_entries }`, the digest (`sha256:<hex>`, as its `.digest` pin) and length of the native baseline the session's commits take as the harness's own (`catalog/<name>.native-baseline.json`, beside the catalog, its owner's; §6.12). Omitted when the setting is off. |
 | `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
@@ -1003,6 +1006,10 @@ Written by the broker process itself, in the transaction they record:
   policy must be one the lease is entitled to now: the ReadOnly floor, or its
   envelope's or envelope and capabilities' verified policy as the files are
   now, not the digest it was minted with (`policy_not_entitled`).
+  A receipt bound to one command (a native Bash call, §6.11) adds
+  `argv_sha256`: it redeemed only because the helper's digest of the argv it
+  was about to run (`exec_digest`, `sandbox-helper/src/broker.rs`) was that
+  one; any other is refused with `command_mismatch`.
 - **`axis.authority.changed`:** the ledger's writer revoked a lease because
   it no longer fits what is in force (§17, lease stamp). `lease_id`,
   `campaign_id`, `lease_epoch` (unchanged: a revoke does not bump it),
@@ -1333,6 +1340,7 @@ What happened **after** admission.
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
+| `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
 `lease_revoked` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
@@ -1742,6 +1750,95 @@ The inference plane's bookends: `identity`, `policy`, `platform` on start (as
 §3.1), the §10 join fields and `telemetry` (proxy coverage, as §3.3) on end.
 They share the session trace (§8) with `axis.session_start` and
 `axis.session_end` on the unified daemon.
+
+### 6.11 `llm.native_call` (`GAS_NATIVE_FILE_TOOLS=staged`)
+
+A harness in the session VM may run Claude Code's own Read, Edit and Write on
+its view of the project, and ask for its Bash, which GAS runs (below). The unified gateway holds each response from its
+first tool call and judges every native call before Claude Code sees it
+(`gateway/inference_plane/native_hold.js`, `gateway/tool_plane/native_files.js`):
+the file must be under `/work/project`, a write must not name a path GAS never
+syncs and the turn's lease must not be ReadOnly, and the policy engines judge
+it as the file tool it stands for. A refused call reaches Claude Code as a call
+to the gateway's `native_denied` tool, which answers with the reason. A GAS
+call in a response that also releases a native write is refused the same way
+(`split`), so the model makes it again after the write. One row per such call,
+with `turn`, `request_seq` (the request whose response carried it) and the §10
+join fields. `native_call` carries:
+
+| Field | Meaning |
+|-------|---------|
+| `tool_use_id` | the call's id, which the harness's later requests carry |
+| `tool` | `Read`, `Edit`, `Write`, `Bash`, or the split GAS tool's name |
+| `path` | the file relative to the work's root; null when the call named none under `/work/project`. Every lease shows at the same path in the VM, so `lease_id` and this path say whose file it is |
+| `verdict` | `allow` \| `deny` |
+| `reason` | `deny` only: what the model was told |
+| `split` | a GAS call refused for coming beside a native write, or a Bash call refused for coming after another call |
+| `expired` | refused because no verdict came within `GAS_HOLD_WAIT_S` |
+| `ran` | Bash only: whether its command executed (`false`: refused at admission or approval, after the hold allowed it down run's path) |
+| `command_sha256` | Bash only: `sha256:<hex>` of the command, exactly as the model wrote it |
+| `command_id` | Bash only: the run's `command_id`, which joins its `axis.toolcall.intent`, `axis.receipt.redeemed` and `axis.toolcall` rows |
+
+Never the call's content.
+
+Claude Code's own Bash is never released to the harness: under #100's guest
+profile the harness may not start a process. GAS checks the call against its
+table (`command`, an optional `description`, a `timeout` of at most 120000 ms,
+`run_in_background` only `false`; any other argument refuses it), then runs it
+at the hold down the run tool's own path: admission, approval when the lease
+needs it, a receipt, then AXIS as the tool user under the turn's lease at
+`/work/project` (`gateway/tool_plane/native_bash.js`). The receipt, its
+`axis.toolcall.intent` and its `axis.toolcall` carry `native`:
+`{ tool, tool_use_id, command_sha256, argv_sha256 }`, and the helper redeems it
+only for that argv. Bash calls run in the order the response made them, each
+after the last one's copy back into the view; one after any call that is not
+a Bash that ran is refused (`split`) with the same text every time, and so is
+one while edits from an earlier response are not committed yet. An `export`
+or a `git push` from Bash is refused (`egress_refused`); it goes through the
+run tool. Claude Code gets the call as one to the gateway's `native_bash`
+tool, which hands back that run's result once, to that `tool_use_id` with
+that exact command, and runs nothing.
+
+After receipt issuance and command start, user cancellation only cancels
+delivery of results. It does not revoke execution.
+
+### 6.12 `llm.native_commit` (`GAS_NATIVE_FILE_TOOLS=staged`)
+
+At a sync point (a request that offers tools and carries a result for every
+native write announced), before the request goes upstream, the gateway
+commits what the harness wrote in its view: each change it saw is justified
+by the calls announced for its file (`gateway/tool_plane/native_commit.js`),
+then applied to the turn's lease by the tool user under the lease's AXIS
+policy. A conflict (a call changed the lease's file since the view's copy)
+is not applied, and the call's result reaches the model as an error that
+says so; divergence (a change nothing explains) applies nothing and stops
+the session. A change with no call that takes a file back to a state it held
+this session is Claude Code's rewind, applied as a revert: a state from an
+earlier lease is judged again as a Write of that content under this one, and
+a refused rewind has its view copy reset, with a note to the model in the
+request. The commit runs under the lease the harness's view holds, the one
+its calls were granted under, even after the turn moved on; a lease revoked
+otherwise, or gone from the session sandbox, before its calls were kept has
+them dropped instead: nothing applied, each result rewritten to say so. One
+row per commit that changed, took or refused anything, and per drop, with
+`turn`, `request_seq` and the §10 join fields (`lease_id` is the lease written,
+or the one whose calls were dropped). `native_commit` carries:
+
+| Field | Meaning |
+|-------|---------|
+| `scan_id` | the runner's scan the commit read |
+| `applied` | `[{ path, before, after, provenance, tool_use_ids }]`: each file written, relative to the work's root, its BLAKE3 hashes (null for none), `call` or `rewind`, and the calls that made it (none for a rewind) |
+| `conflicts` | `[{ path, provenance, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
+| `rewinds_refused` | `[{ path, reason }]`: rewinds the policy refused; the view's copy reset to the lease's |
+| `dropped` | `[{ path, tool_use_ids }]`, on a drop only: calls not kept; the view is reset at its next fill |
+| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox) or `turn_ended` (the next turn's fill came first) |
+| `lease_id` | the lease written, or whose calls were dropped |
+| `apply_refused` | on a refused apply only: why AXIS (or the lease's policy, when none passes its pin) refused writing the changes into the lease. Every change had been judged first, so this is a fault in GAS: nothing applied, the session stopped, every later request refused with the reason |
+| `baseline` | paths taken as the harness's own, never applied (the native baseline beside the catalog; `axis.session_start` `native_file_tools`) |
+| `divergence` | `[{ path, why }]`: nothing applied, the session stopped |
+| `applied_by` | `tool_user`: the harness wrote the view, the tool user (uid 10001) wrote the lease |
+
+Never the files' content.
 
 ---
 

@@ -106,8 +106,20 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
-import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
+import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
+import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
+import { createNativeSession } from "./tool_plane/native_session.js";
+import { loadNativeBaseline, nativeBaselinePath } from "../shared/native_baseline.js";
+import { createNativeView, notReadyText } from "./tool_plane/native_view.js";
+import {
+  BASH_NOT_READY_TEXT,
+  BASH_SPLIT_TEXT,
+  checkBashInput,
+  commandDigest,
+  createNativeBashResults,
+  displayInput,
+} from "./tool_plane/native_bash.js";
 import {
   authorityStatus,
   carryChildren,
@@ -131,7 +143,9 @@ import {
   channelGidFromEnv,
   harnessLaunchFromEnv as guestHarnessLaunch,
   harnessStartReasons,
+  nativeFileToolsStartReasons,
   routeExec,
+  sandboxArgvDigest,
   sessionSandboxFromEnv,
 } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
@@ -187,6 +201,7 @@ import { authorityCatalog, parseStamp, toolId } from "../shared/authority_epoch.
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
+  ensureLeaseWorkspace,
   stateRootFromAuditDb,
   tmpPath,
   workspacePath,
@@ -196,7 +211,7 @@ import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
-import { buildLlmIngress, buildTurnClassified } from "./inference_plane/sqlite_events.js";
+import { buildLlmIngress, buildLlmNativeCommit, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
@@ -245,6 +260,8 @@ function approvedDecisions(decisions, approval_id) {
  * `outsideConnect` and `outsideConsult` replace the outside MCP client's
  * connect and DefenseClaw consult, and `deskLookup` the lookup a desk server's
  * host is checked with, (host) => [{ address, family }] (gateway/desk_mcp.js).
+ * `startGate: false` skips GAS_NATIVE_FILE_TOOLS=staged's start checks
+ * (nativeFileToolsStartReasons), for a test whose helper is faked.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -260,7 +277,12 @@ export function createUnifiedGateway({
   outsideConsult = undefined,
   deskLookup = null,
   settleParent = null,
+  startGate = true,
 } = {}) {
+  if (startGate) {
+    const nativeReasons = nativeFileToolsStartReasons(env);
+    if (nativeReasons.length) throw new Error(`${nativeReasons.join("; ")} (GAS_NATIVE_FILE_TOOLS=off keeps GAS's own file tools)`);
+  }
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
   applySessionDefault(env);
@@ -402,6 +424,15 @@ export function createUnifiedGateway({
     if (isProduction(env)) throw e;
     log("catalog AXIS capabilities:", e.message || e);
   }
+  // GAS_NATIVE_FILE_TOOLS=staged: what Claude Code writes for itself in the
+  // project, kept beside the catalog by its owner (shared/native_baseline.js).
+  // Without it the setting does not start.
+  const nativeFiles = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
+  let nativeBaseline = null;
+  if (nativeFiles) {
+    if (!gatewayCatalog) throw new Error("GAS_NATIVE_FILE_TOOLS=staged needs the catalog: its native baseline is the catalog owner's");
+    nativeBaseline = loadNativeBaseline(nativeBaselinePath(catalogPath), { catalogSource: gatewayCatalog.source, required: isProduction(env) });
+  }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
@@ -413,6 +444,7 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
+    onViewCopyBack: (copied) => nativeView?.copied(copied),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
     harnessToken: cfg.mcpToken,
     modelAuth: cfg.modelAuth,
@@ -508,6 +540,9 @@ export function createUnifiedGateway({
   let currentTurn = 0;
   let classifyCounter = 0;
   let lastMintedTurn = -1;
+  // Leases this session ended at a turn boundary or an approval, whose
+  // native calls are still kept (GAS_NATIVE_FILE_TOOLS=staged; native_view.js).
+  const endedHere = new Set();
   let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
   // The turn and lease a plan's approval minted, while they stand.
   let approvedPlan = null;
@@ -589,6 +624,7 @@ export function createUnifiedGateway({
         if (harnessLaunch) extra.harness_launch = harnessLaunch;
         if (door) extra.session_door = { pid: door.startedBy().pid };
         else if (kernelUser) extra.session_door = { session: kernelUser.session };
+        if (nativeBaseline) extra.native_file_tools = { mode: "staged", baseline_digest: nativeBaseline.digest, baseline_entries: nativeBaseline.entries.length };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         lineageSettled();
@@ -709,6 +745,7 @@ export function createUnifiedGateway({
   // every lease the revoke reached.
   function endTurn(nextTurn) {
     const leaseId = identity.turnLeaseId;
+    endedHere.add(leaseId);
     const { revoked, kept } = retireTurnLease(leaseId);
     seeder.retired(leaseId);
     emitDurable({
@@ -998,6 +1035,7 @@ export function createUnifiedGateway({
         outcome = "taint_changed";
         askAgain = true;
       } else {
+        endedHere.add(identity.turnLeaseId);
         retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
@@ -1645,6 +1683,109 @@ export function createUnifiedGateway({
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
   const trustedFetchDigests = new Map();
+  // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each of Claude Code's own
+  // file calls the inference plane holds, under the current turn's lease.
+  async function admitNative({ id, tool, input }) {
+    const ask = nativeAdmission(tool, input);
+    if (!ask) return { policyWouldDeny: true, admissionEngine: { reason: "the call is missing what it needs" } };
+    const forCall = identity.forCall();
+    return admission.judge({
+      command: ask.command,
+      tool: ask.tool,
+      input: ask.input,
+      argvRedacted: ask.argvRedacted,
+      identity: forCall,
+      trace: infProxy.traceState.ensure(),
+      cwd: admissionCwd(stateRoot, forCall),
+      toolUseId: id,
+    });
+  }
+  // The native writes released since the last commit (native_session.js),
+  // and the harness's view across turns (native_view.js): filled from each
+  // turn's lease before that turn's first native call is judged, committed
+  // at each sync point under the lease it holds.
+  // The lineage each lease the view was filled from had then: its policy is
+  // the one its commits are applied under.
+  const viewLineage = new Map();
+  const nativeSession = nativeFiles
+    ? createNativeSession({
+        baseline: nativeBaseline.entries,
+        judgeRewind: async (rewind) => {
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return judgeRewind(rewind, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
+        },
+      })
+    : null;
+  const nativeView =
+    nativeFiles && sandboxing.executor
+      ? createNativeView({
+          session: nativeSession,
+          executor: sandboxing.executor,
+          prepare: async (leaseId) => {
+            const call = identity.forCall();
+            if (call.lineage?.lease_id === leaseId) {
+              viewLineage.set(leaseId, { envelope: call.lineage.envelope ?? null, axis: call.lineage.axis ?? [] });
+              await seeder.ensure(call);
+            }
+            ensureLeaseWorkspace(stateRoot, leaseId);
+          },
+          leaseState: (id) => sink.leases?.()?.get?.(id)?.state ?? null,
+          endedHere: (id) => endedHere.has(id),
+          policyFor: (id) => {
+            const sel = selectPolicyForLease(viewLineage.get(id) ?? null, env);
+            if (!sel.policy) return null;
+            try {
+              return readFileSync(sel.policy, "utf8");
+            } catch (e) {
+              log(`native view: the policy for ${id} (${sel.policy}): ${e.message}`);
+              return null;
+            }
+          },
+          onRecord: (record) => {
+            const lineage = boundLineage();
+            sink.emit(
+              buildLlmNativeCommit(infProxy.identity, infProxy.traceState.ensure(), record, lineage ? { ...lineage, lease_id: record.lease_id } : null),
+            );
+          },
+          log,
+        })
+      : null;
+  async function judgeNative(call) {
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    if (nativeView) {
+      const ready = await nativeView.ensure(identity.turnLeaseId).catch((e) => {
+        log(`native view: the fill from ${identity.turnLeaseId} failed: ${e.message}`);
+        return false;
+      });
+      if (!ready) return { allow: false, reason: notReadyText(call.name) };
+    }
+    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
+  }
+  // Claude Code's own Bash (native_bash.js): checked against its table, then
+  // run down the run tool's path under the turn's lease, at the hold, with a
+  // receipt bound to the call's id and exact command. Its result waits for
+  // native_bash, which Claude Code calls in its place.
+  const nativeBashResults = nativeFiles ? createNativeBashResults() : null;
+  async function runNativeBash(call) {
+    const checked = checkBashInput(call.input);
+    if (!checked.ok) return { allow: false, reason: `GAS refused this Bash: ${checked.reason}` };
+    if (nativeSession.pending().length) return { allow: false, reason: BASH_NOT_READY_TEXT };
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    if (nativeView) {
+      const ready = await nativeView.ensure(identity.turnLeaseId).catch((e) => {
+        log(`native view: the fill from ${identity.turnLeaseId} failed: ${e.message}`);
+        return false;
+      });
+      if (!ready) return { allow: false, reason: notReadyText(call.name) };
+    }
+    const spec = { command: checked.command, native: { tool: call.name, toolUseId: call.id }, timeoutMs: checked.timeoutMs };
+    const out = await runGoverned(spec, exec, { ...(harnessClient ? { client: harnessClient } : {}), toolUseId: call.id });
+    nativeBashResults.settle(call.id, checked.command, out);
+    return { allow: true, ran: out.ran === true, command_sha256: commandDigest(checked.command), command_id: out.receipt?.command_id ?? null };
+  }
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1661,6 +1802,10 @@ export function createUnifiedGateway({
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
     catalog: gatewayCatalog,
     ownTools: servedToolNames,
+    nativeJudge: nativeFiles ? judgeNative : null,
+    nativeBash: nativeFiles ? { run: runNativeBash, splitReason: BASH_SPLIT_TEXT, display: displayInput } : null,
+    nativeSync: nativeView ? (body) => nativeView.sync(body) : null,
+    onNativeCalls: nativeFiles ? (calls) => nativeSession.announce(calls) : null,
   });
   if (infProxy.ingressPosture?.note) log(infProxy.ingressPosture.note);
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
@@ -2242,6 +2387,7 @@ export function createUnifiedGateway({
               lease: call.lineage,
               policyPath: leasePolicy,
               signal: ctx.signal,
+              timeoutMs: ctx.timeoutMs ?? null,
               limits,
               host: () =>
                 runHostLeaseCall({
@@ -2271,6 +2417,13 @@ export function createUnifiedGateway({
         const runArgs = {
           command,
           ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
+          ...(spec.native
+            ? {
+                toolName: spec.native.tool,
+                native: { ...spec.native, argvSha256: sandboxArgvDigest(command) },
+                timeoutMs: spec.timeoutMs ?? null,
+              }
+            : {}),
           identity: call,
           seq,
           trace,
@@ -2682,6 +2835,7 @@ export function createUnifiedGateway({
       "session_info",
       ...(delegation.offered ? ["delegate"] : []),
       ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
+      ...(nativeFiles ? ["native_denied", "native_bash"] : []),
       ...outside.offered().map((t) => t.offered),
     ];
   }
@@ -2761,6 +2915,29 @@ export function createUnifiedGateway({
           return { content: [{ type: "text", text: out.mcpText }] };
         });
       }
+    }
+    // Listed to Claude Code, never offered to the model (the inference plane
+    // takes it out of every request): the gateway rewrites a refused native
+    // file call into a call to it, and its error tells the model why.
+    if (nativeFiles) {
+      mcp.tool(
+        "native_denied",
+        "Reports one of Claude Code's own file calls that GAS refused, and why.",
+        { tool: z.string(), reason: z.string() },
+        async ({ tool, reason }) => ({ content: [{ type: "text", text: `${tool} was not run. ${reason}` }], isError: true }),
+      );
+      // The same for a native Bash call GAS ran at the hold: it hands back
+      // that run's result, once, to the call with its id and exactly its
+      // command, and runs nothing.
+      mcp.tool(
+        "native_bash",
+        "Returns the result of one of Claude Code's own Bash calls that GAS ran for it.",
+        { command: z.string(), description: z.string().optional() },
+        async ({ command }, extra) => {
+          const r = nativeBashResults.take(extra?._meta?.["claudecode/toolUseId"] ?? null, command);
+          return { content: [{ type: "text", text: r.text }], ...(r.ok && !r.isError ? {} : { isError: true }) };
+        },
+      );
     }
     // session_info, submit_plan and ask_user change nothing in the workspace and
     // say so (readOnlyHint), as read, glob and grep do: Claude Code's plan mode
@@ -3078,6 +3255,17 @@ export function createUnifiedGateway({
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideStart ?? Promise.resolve(),
     personReady: () => personReady,
+    // GAS_NATIVE_FILE_TOOLS=staged: the inference plane's hooks, as it calls them.
+    native: nativeFiles
+      ? {
+          judge: judgeNative,
+          bash: runNativeBash,
+          bashResults: nativeBashResults,
+          sync: nativeView ? (body) => nativeView.sync(body) : null,
+          announce: (calls) => nativeSession.announce(calls),
+          view: nativeView,
+        }
+      : null,
   };
 }
 
@@ -3182,6 +3370,11 @@ if (invokedAsMain()) {
     process.exit(2);
   }
   applyProductHarnessDefaults(process.env);
+  const nativeReasons = nativeFileToolsStartReasons(process.env);
+  if (nativeReasons.length) {
+    console.error(`[gateway] FAIL: ${nativeReasons.join("; ")} (GAS_NATIVE_FILE_TOOLS=off keeps GAS's own file tools)`);
+    process.exit(2);
+  }
   if (harnessInVmEnabled(process.env)) {
     const reasons = harnessStartReasons(process.env);
     if (reasons.length) {

@@ -51,6 +51,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
+import { GUEST_PROJECT_PATH } from "./native_files.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
 import { SESSION_VM_SKILLS } from "../../shared/skills.js";
@@ -58,6 +59,8 @@ import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
   createSessionSandbox,
+  execArgv,
+  execDigest,
   harnessDigest,
   SandboxError,
 } from "../../isolation_sandbox/client/isolation_sandbox.js";
@@ -193,6 +196,20 @@ export function hostAxisRuns(env) {
   return !env.SANDBOX_SOCKET && sandboxProfile(env).hostFallback;
 }
 
+/** What the session sandbox hands `bash -c` for `command`. AXIS_ULIMIT_NPROC
+ *  is sized from the host's processes, above the guest's hard limit: bash
+ *  would refuse it and say so on every call. The lease's call cgroup caps
+ *  the call's tasks here. */
+export function sandboxCommand(command, env = process.env) {
+  return ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command;
+}
+
+/** execDigest of the argv the session sandbox runs for `command`: what a
+ *  receipt bound to that command redeems for. */
+export function sandboxArgvDigest(command, env = process.env) {
+  return execDigest(execArgv(sandboxCommand(command, env)));
+}
+
 export function refusedResult(kind, message) {
   const line = `AXIS: session sandbox refused (${kind}): ${message}`;
   return {
@@ -245,6 +262,94 @@ export function harnessStartReasons(env = process.env) {
     }
   }
   return reasons;
+}
+
+const NATIVE_TOOLS = ["Read", "Edit", "Write", "Bash"];
+
+/** Why a gateway started with `env` would refuse GAS_NATIVE_FILE_TOOLS=staged:
+ *  Claude Code's own Read, Edit and Write run only on its view in a session
+ *  microVM, in its own interface (where rewind and the diff view are), and
+ *  its Bash only as GAS runs it, with every other native tool stripped,
+ *  launched with the flags that keep a
+ *  project's hooks, settings and MCP servers out (Phase 0, batch C). Empty
+ *  when the setting is off. */
+export function nativeFileToolsStartReasons(env = process.env) {
+  const mode = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
+  if (mode === "off") return [];
+  if (mode !== "staged") return [`GAS_NATIVE_FILE_TOOLS must be off or staged, got ${mode}`];
+  const reasons = [];
+  const needs = (what) => reasons.push(`GAS_NATIVE_FILE_TOOLS=staged needs ${what}`);
+  if (/^(0|false|off|no)$/i.test(String(env.HARNESS_IN_VM ?? "").trim())) needs("HARNESS_IN_VM=1: the harness works on its view in the session VM");
+  if (!envFlagOn(env.HARNESS_TTY)) needs("HARNESS_TTY=1: rewind and the diff view are only in Claude Code's own interface");
+  const harness = String(env.GAS_HARNESS ?? "").trim() || "claude-code";
+  if (harness !== "claude-code") needs(`GAS_HARNESS=claude-code: Read, Edit and Write are Claude Code's own tools (GAS_HARNESS is ${harness})`);
+  const profile = sandboxProfile(env);
+  if (profile.requireAssurance !== "high" || profile.microvmBackend !== "firecracker") {
+    needs("SANDBOX_PROFILE=high_assurance on Firecracker: the container backend runs on the host's kernel");
+  }
+  if (!String(env.SANDBOX_SOCKET ?? "").trim()) needs("SANDBOX_SOCKET, a session microVM helper with the view drive");
+  if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim())) {
+    needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Task among them, stays stripped");
+  }
+  if (String(env.GAS_RESPONSES_UPSTREAM ?? "").trim()) {
+    needs("no GAS_RESPONSES_UPSTREAM: the hold judges native calls in Anthropic messages only");
+  }
+  const cwd = String(env.HARNESS_CWD ?? "").trim();
+  if (cwd && cwd !== GUEST_PROJECT_PATH) needs(`the harness at ${GUEST_PROJECT_PATH}, its view (HARNESS_CWD is ${cwd})`);
+  let argv = null;
+  try {
+    argv = JSON.parse(String(env.HARNESS_ARGV ?? ""));
+  } catch {
+    argv = null;
+  }
+  if (Array.isArray(argv)) {
+    const listed = (value) => String(value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const flags = [];
+    // Each flag once: a later occurrence may be the one Claude Code takes.
+    const once = (flag) => {
+      const values = flagValues(argv, flag);
+      if (values.length > 1) flags.push(`${flag} once`);
+      return values[0];
+    };
+    if (argv.includes("--bare")) flags.push("no --bare, which offers no Write");
+    if (once("--setting-sources") !== "") flags.push('--setting-sources ""');
+    if (!argv.includes("--strict-mcp-config")) flags.push("--strict-mcp-config");
+    const tools = listed(once("--tools"));
+    if (tools.length !== NATIVE_TOOLS.length || !NATIVE_TOOLS.every((t) => tools.includes(t))) flags.push("--tools Read,Edit,Write,Bash");
+    const disallowed = listed(once("--disallowedTools")).filter((t) => NATIVE_TOOLS.includes(t));
+    if (disallowed.length) flags.push(`--disallowedTools without ${disallowed.join(", ")}`);
+    const settings = once("--settings");
+    if (settings !== undefined && !envOnlySettings(settings)) flags.push('--settings with only "env" (no hooks, permissions or other settings)');
+    if (flags.length) needs(`a HARNESS_ARGV with ${flags.join(", ")} (axis_guest_claude_tty_argv builds it under the setting)`);
+  }
+  return reasons;
+}
+
+/** Each value `flag` takes in `argv`, as `--flag value` or `--flag=value`. */
+function flagValues(argv, flag) {
+  const values = [];
+  argv.forEach((a, i) => {
+    if (a === flag) values.push(argv[i + 1]);
+    else if (typeof a === "string" && a.startsWith(`${flag}=`)) values.push(a.slice(flag.length + 1));
+  });
+  return values;
+}
+
+/** A --settings value that is inline JSON holding environment variables and
+ *  nothing else: a file path, hooks or permissions would come from outside
+ *  what the gate checked. */
+function envOnlySettings(value) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(value ?? ""));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const keys = Object.keys(parsed);
+  if (keys.some((k) => k !== "env")) return false;
+  const env = parsed.env ?? {};
+  return typeof env === "object" && !Array.isArray(env) && env !== null && Object.values(env).every((v) => typeof v === "string");
 }
 
 /** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
@@ -343,7 +448,10 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
         },
       })
     : undefined;
-  const cwd = String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness";
+  // GAS_NATIVE_FILE_TOOLS=staged: the harness works on its view, at the
+  // project path, where the runner mounts it (native_view.js fills it).
+  const view = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
+  const cwd = String(env.HARNESS_CWD || (view ? GUEST_PROJECT_PATH : "/home/harness")).trim() || "/home/harness";
   // Claude -p will not send /v1/messages without a key. The session's token
   // is the key only when the gateway checks it, since only then does it take
   // the key off before the call goes upstream. The stand-in is not frontier
@@ -380,11 +488,12 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
       PATH: `/harness/bin:/usr/local/bin:/usr/bin:/bin${tty ? ":/home/harness/.local/bin" : ""}`,
     },
     mcpJson,
+    ...(view ? { view: true } : {}),
     ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -396,6 +505,9 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   // policy probe), whatever HARNESS_IN_VM says; it has no receipt for one.
   const harnessInVm = harness && envFlagOn(env.HARNESS_IN_VM);
   const skills = launchRecordFromEnv(env)?.skills;
+  // Under staged a native Bash runs only on its receipt: a helper that does
+  // not redeem it never checks the command's exec_digest.
+  const staged = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,
@@ -407,11 +519,13 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         requireAssurance: profile.requireAssurance,
         microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
-        requireReceipts: isProduction(env),
+        requireReceipts: isProduction(env) || staged,
         requireSkills: skills?.state === "loaded" ? { digest: skills.digest ?? null, root: skills.root ?? null } : null,
         log,
         onRelease,
         onSyncFailed,
+        onViewCopyBack,
+        stablePath: staged,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,
@@ -427,14 +541,16 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
  *  the session sandbox with the call, and `host` applies them. `receipt` is
  *  the broker's for this call; a helper configured with a broker redeems it
  *  before it execs. */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, host, signal }) {
+export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, timeoutMs = null, host, signal }) {
   if (!policyPath) {
     return Promise.resolve(
       refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
     );
   }
   if (limits?.refused) return Promise.resolve(limits.refused);
-  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null, receipt, signal });
+  if (executor) {
+    return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null, receipt, signal, ...(timeoutMs ? { timeoutMs } : {}) });
+  }
   if (!profile.hostFallback) {
     return Promise.resolve(
       refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
@@ -453,11 +569,17 @@ export class SessionSandboxExecutor {
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
-   *     reason: string, syncError: string }) => void }} opts
+   *     reason: string, syncError: string }) => void,
+   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
+   *   onViewCopyBack gets what a call on the view's lease changed, copied
+   *   into the view (fillView). stablePath runs every call with its lease at
+   *   /work/project, where the harness sees its view
+   *   (GAS_NATIVE_FILE_TOOLS=staged), so a path and a traceback name the
+   *   file the harness edits.
    *   requireSkills ({ digest, root }, the skill set the launch listed)
    *   refuses a sandbox that does not show that set at /skills, before any
    *   harness starts in it.
@@ -479,6 +601,8 @@ export class SessionSandboxExecutor {
     requireSkills = null,
     onRelease = () => {},
     onSyncFailed = () => {},
+    onViewCopyBack = () => {},
+    stablePath = false,
     harnessInVm = false,
     harnessLaunch = null,
     authorizeHarness = null,
@@ -499,6 +623,8 @@ export class SessionSandboxExecutor {
     this.requireSkills = requireSkills;
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
+    this.onViewCopyBack = onViewCopyBack;
+    this.stablePath = stablePath;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
     this.authorizeHarness = authorizeHarness;
@@ -508,6 +634,8 @@ export class SessionSandboxExecutor {
     this.leases = new Map();
     /** @type {Map<string, string>} released leases whose sync-back failed: lease id → dir */
     this.unsynced = new Map();
+    /** The lease the view was last filled from, while it is in the sandbox. */
+    this.viewLeaseId = null;
     this.turn = Promise.resolve();
     this.closing = false;
     this.lastActivity = Date.now();
@@ -577,15 +705,13 @@ export class SessionSandboxExecutor {
     try {
       await this.#bringIn(sandbox, leaseId, dir);
       result = await sandbox.exec({
-        // AXIS_ULIMIT_NPROC is sized from the host's processes, above the
-        // guest's hard limit: bash would refuse it and say so on every call.
-        // The lease's call cgroup caps the call's tasks here.
-        command: ulimitPrefix({ ...env, AXIS_ULIMIT_NPROC: "" }) + command,
+        command: sandboxCommand(command, env),
         cwd: dir,
         policy,
         limits,
         timeoutMs,
         signal,
+        ...(this.stablePath ? { stablePath: true } : {}),
         ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
       });
     } catch (e) {
@@ -593,6 +719,7 @@ export class SessionSandboxExecutor {
       this.log(`session sandbox refused ${leaseId}: ${e.message}`);
       return refusedResult(errorKind(e), e.message);
     }
+    if (leaseId === this.viewLeaseId) await this.#copyBack(sandbox, leaseId, dir);
     if (this.syncEach) {
       await sandbox
         .syncBack({ path: dir, keep: HOST_AUTHORITATIVE })
@@ -681,6 +808,55 @@ export class SessionSandboxExecutor {
     return this.#serial(() => this.#syncLease(leaseId));
   }
 
+  /** `fn(sandbox, dir)` on the session's sandbox and `leaseId`'s directory
+   *  in it, in the same one-at-a-time queue as every call: the view's
+   *  operations (GAS_NATIVE_FILE_TOOLS=staged; native_view.js) and the
+   *  calls that write the lease never overlap. Null while the lease has not
+   *  been in the sandbox. */
+  view(leaseId, fn) {
+    return this.#serial(async () => {
+      const seen = this.leases.get(leaseId);
+      if (!seen) return null;
+      return fn(await this.#sandbox(), seen.dir);
+    });
+  }
+
+  /** Fills the harness's view from `leaseId`, imported first if this
+   *  sandbox has not had it: the view changes where the lease differs. From
+   *  then on each call on that lease is copied back into the view, until
+   *  the lease leaves the sandbox. Returns the runner's fill report. */
+  fillView(leaseId) {
+    const dir = safeLeaseId(leaseId);
+    if (!dir) return Promise.reject(new SandboxError("invalid_request", "the view needs a lease"));
+    if (this.closing) return Promise.reject(new SandboxError("closing", "the session is ending"));
+    return this.#serial(async () => {
+      const sandbox = await this.#sandbox();
+      await this.#bringIn(sandbox, leaseId, dir);
+      this.viewLeaseId = null;
+      const fill = await sandbox.viewFill({ lease: dir });
+      this.viewLeaseId = leaseId;
+      return fill;
+    });
+  }
+
+  /** What a call changed in the view's lease, into the view. A copy that
+   *  fails leaves the view behind the lease: an edit made on it then meets
+   *  the apply's expected hash, a conflict, never a lost update. */
+  async #copyBack(sandbox, leaseId, dir) {
+    let copy;
+    try {
+      copy = await sandbox.viewCopyBack({ lease: dir });
+    } catch (e) {
+      this.log(`copy back of ${leaseId} into the view failed: ${e.message}`);
+      return;
+    }
+    try {
+      this.onViewCopyBack({ leaseId, copy });
+    } catch (e) {
+      this.log(`copy-back hook for ${leaseId}: ${e.message}`);
+    }
+  }
+
   async #syncLease(leaseId) {
     const lease = this.leases.get(leaseId);
     if (!lease || !this.ready) return { ok: false, reason: "not_imported" };
@@ -721,6 +897,7 @@ export class SessionSandboxExecutor {
     const lease = this.leases.get(leaseId);
     if (!lease || !this.ready) return { released: false, synced: null, error: null };
     this.leases.delete(leaseId);
+    if (this.viewLeaseId === leaseId) this.viewLeaseId = null;
     let sandbox;
     try {
       sandbox = await this.ready;
@@ -870,6 +1047,7 @@ export class SessionSandboxExecutor {
     }
     this.leases.clear();
     this.unsynced.clear();
+    this.viewLeaseId = null;
     this.ready = null;
     await sandbox.close().catch((e) => this.log(`destroy idle session sandbox: ${e.message}`));
     this.log(`idle: synced ${results.length} lease(s) back, destroyed session sandbox ${sandbox.handle?.sandbox_id}`);
@@ -896,6 +1074,7 @@ export class SessionSandboxExecutor {
     const ready = this.ready;
     if (!ready) return false;
     this.ready = null;
+    this.viewLeaseId = null;
     this.#disarmIdle();
     let sandbox;
     try {
@@ -948,6 +1127,7 @@ export class SessionSandboxExecutor {
   async #lost(sandbox) {
     if (!this.ready) return;
     this.ready = null;
+    this.viewLeaseId = null;
     this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);

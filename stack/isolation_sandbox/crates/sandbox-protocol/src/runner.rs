@@ -44,6 +44,15 @@ pub const GUEST_HARNESS_GID: u32 = 10_000;
 pub const GUEST_HARNESS_ROOT: &str = "/harness";
 /// Writable harness home (`CLAUDE_CONFIG_DIR` storage). Not a second route.
 pub const GUEST_HARNESS_HOME: &str = "/home/harness";
+/// Where a call at the stable path sees its lease, and a harness with a view
+/// sees its view: an empty directory in the guest image, mounted over only in
+/// that process's own mount namespace.
+pub const GUEST_PROJECT_PATH: &str = "/work/project";
+/// The view drive's mount point: the harness's copy of the current lease,
+/// `GUEST_HARNESS_UID:0700`, which no tool call can open.
+pub const GUEST_VIEW_PATH: &str = "/work/view";
+/// The view drive's file system label, which `guest/sandbox-attach` finds it by.
+pub const VIEW_DRIVE_LABEL: &str = "gas-view";
 /// Guest-proxy origin the harness must use. Anything else is refused.
 pub const GUEST_HARNESS_BASE_URL: &str = "http://127.0.0.1:13400";
 /// Read-only skill set (`vde`), when the helper has one (`skills_source`).
@@ -123,6 +132,11 @@ pub enum RunnerRequest {
         /// Limits for this call's processes; `None` runs it without.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<CallLimits>,
+        /// Run the call in its own mount namespace with its lease at the
+        /// runner's project path (`/work/project`), and from there: every lease
+        /// shows at the same path, which AXIS takes as `{workspace}`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stable_path: bool,
     },
     /// Stream the workspace (or `path`, a directory relative to it) back as
     /// a tar archive of at most `max_bytes`.
@@ -168,7 +182,124 @@ pub enum RunnerRequest {
         /// controlling terminal, relayed on `TERMINAL_VSOCK_PORT`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty: Option<TtySize>,
+        /// Start the harness in a mount namespace of its own, with the view
+        /// at `GUEST_PROJECT_PATH`, where it may write and works from, and the
+        /// leases' directory covered by an empty one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view: bool,
     },
+    /// Make the view hold what `lease` (a directory directly in the
+    /// workspace) holds, in place, file by file. Paths GAS never syncs are
+    /// left as they are on both sides.
+    ViewFill {
+        version: u16,
+        request_id: String,
+        lease: String,
+    },
+    /// Walk the view and hash every file: what changed since its last fill,
+    /// and what no native file tool makes. The bytes of each changed file
+    /// are kept under the scan's id, and are what a commit applies.
+    ViewScan {
+        version: u16,
+        request_id: String,
+    },
+    /// Copy into the view what changed in `lease`, the lease it was filled
+    /// from, since the view last held it: after a tool call that can write.
+    /// Never a mirror: what is only in the view stays.
+    ViewCopyBack {
+        version: u16,
+        request_id: String,
+        lease: String,
+    },
+    /// Apply to `lease`, the lease the view holds, changes scan `scan_id`
+    /// (the last) saw, with the bytes it kept: as the tool user, under
+    /// `policy` (the lease's AXIS policy, never the baked one). An entry
+    /// whose lease file is not the one it names is a conflict: not applied,
+    /// and the view's copy reset to the lease's. `baseline` paths are taken
+    /// as the view's own and never applied. `reset` paths, changes the
+    /// gateway refused, are reset to the lease's as a conflict is.
+    ViewApply {
+        version: u16,
+        request_id: String,
+        lease: String,
+        scan_id: u64,
+        entries: Vec<ViewApplyEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        baseline: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset: Vec<String>,
+        policy: String,
+    },
+    /// What a commit is checked against, for paths scan `scan_id` (the last)
+    /// saw change: the bytes it kept, and `lease`'s file now, the one an
+    /// Edit was based on while its hash is the scan's `before`.
+    ViewRead {
+        version: u16,
+        request_id: String,
+        lease: String,
+        scan_id: u64,
+        paths: Vec<String>,
+    },
+}
+
+/// A changed path's bytes for the commit's check, base64.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBytes {
+    pub path: String,
+    /// What the scan kept; none for a delete, or a file too large to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The lease's file now; none if the lease has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<ViewLeaseFile>,
+}
+
+/// A lease file: its hash and bytes, or, for what is no regular file, what
+/// it is in `hash` and no bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewLeaseFile {
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<String>,
+}
+
+/// One change to apply, by its path relative to the project path.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewApplyEntry {
+    pub path: String,
+    /// The hash of the lease's file the change was based on; none for a
+    /// file the lease did not have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    /// The hash the scan saw, which is what is applied; none for a delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// A change not applied: the lease's file was `found`, not `expected` (a
+/// hash, or what the entry is when it is no regular file).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewConflict {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewApplyReport {
+    pub applied: Vec<String>,
+    pub conflicts: Vec<ViewConflict>,
+    pub baseline: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset: Vec<String>,
+    pub duration_ms: u64,
 }
 
 impl RunnerRequest {
@@ -179,7 +310,12 @@ impl RunnerRequest {
             | Self::Export { version, .. }
             | Self::Import { version, .. }
             | Self::Shutdown { version, .. }
-            | Self::StartHarness { version, .. } => *version,
+            | Self::StartHarness { version, .. }
+            | Self::ViewFill { version, .. }
+            | Self::ViewScan { version, .. }
+            | Self::ViewCopyBack { version, .. }
+            | Self::ViewApply { version, .. }
+            | Self::ViewRead { version, .. } => *version,
         }
     }
 
@@ -190,9 +326,97 @@ impl RunnerRequest {
             | Self::Export { request_id, .. }
             | Self::Import { request_id, .. }
             | Self::Shutdown { request_id, .. }
-            | Self::StartHarness { request_id, .. } => request_id,
+            | Self::StartHarness { request_id, .. }
+            | Self::ViewFill { request_id, .. }
+            | Self::ViewScan { request_id, .. }
+            | Self::ViewCopyBack { request_id, .. }
+            | Self::ViewApply { request_id, .. }
+            | Self::ViewRead { request_id, .. } => request_id,
         }
     }
+}
+
+/// A file in the view, or in a lease, as a walk read it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFile {
+    /// `blake3:<hex>` of its bytes.
+    pub hash: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
+}
+
+/// A path whose file is not what the view held at its last fill: created
+/// (no `before`), deleted (no `after`) or modified. Paths are relative to the
+/// project path.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ViewFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<ViewFile>,
+    /// A path GAS never syncs (`paths`): never applied to a lease.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+}
+
+/// An entry no native file tool makes, never read or followed: `symlink`,
+/// `fifo`, `socket`, `device`, `other`, `hardlink` (a file with more than
+/// one name), `name` (not UTF-8), or `too_large` (changed, and too large to
+/// keep).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewIrregular {
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewScanReport {
+    /// Names the bytes kept for `changes`, until the next scan or fill.
+    pub scan_id: u64,
+    /// Regular files read and hashed, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    pub changes: Vec<ViewChange>,
+    pub irregular: Vec<ViewIrregular>,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFillReport {
+    /// The lease's files the view now holds, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// Files written into the view, missing there or different.
+    pub written: u64,
+    /// Entries removed from the view: not in the lease, or irregular.
+    pub removed: u64,
+    /// Files read and hashed, in the lease or the view, because their stat
+    /// changed since their hash was recorded; the rest were not read.
+    pub hashed: u64,
+    /// Lease entries left out, `<path> (<why>)`: links, special files,
+    /// paths GAS never syncs.
+    pub skipped: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewCopyReport {
+    /// The lease's files, each looked at by its stat.
+    pub files: u64,
+    /// Those read and hashed, their stat having changed.
+    pub hashed: u64,
+    /// What the view holds now that it did not: `before` is what it held.
+    pub changes: Vec<ViewChange>,
+    pub skipped: Vec<String>,
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -257,6 +481,31 @@ pub enum RunnerResponse {
         #[serde(default)]
         stderr: String,
     },
+    ViewFilled {
+        version: u16,
+        request_id: String,
+        fill: ViewFillReport,
+    },
+    ViewScanned {
+        version: u16,
+        request_id: String,
+        scan: ViewScanReport,
+    },
+    ViewCopiedBack {
+        version: u16,
+        request_id: String,
+        copy: ViewCopyReport,
+    },
+    ViewApplied {
+        version: u16,
+        request_id: String,
+        apply: ViewApplyReport,
+    },
+    ViewBytesRead {
+        version: u16,
+        request_id: String,
+        files: Vec<ViewBytes>,
+    },
     Error {
         version: u16,
         request_id: String,
@@ -273,6 +522,11 @@ impl RunnerResponse {
             | Self::Imported { request_id, .. }
             | Self::Shutdown { request_id, .. }
             | Self::HarnessStarted { request_id, .. }
+            | Self::ViewFilled { request_id, .. }
+            | Self::ViewScanned { request_id, .. }
+            | Self::ViewCopiedBack { request_id, .. }
+            | Self::ViewApplied { request_id, .. }
+            | Self::ViewBytesRead { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }
@@ -318,8 +572,31 @@ mod tests {
             timeout_ms: 1000,
             policy: None,
             limits: None,
+            stable_path: false,
         };
         assert!(!serde_json::to_string(&plain).unwrap().contains("limits"));
+    }
+
+    #[test]
+    fn exec_carries_stable_path_only_when_set() {
+        let plain = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session/L1","env":{},"timeout_ms":1000}"#;
+        let RunnerRequest::Exec { stable_path, .. } = serde_json::from_str(plain).unwrap() else {
+            panic!("expected exec");
+        };
+        assert!(!stable_path);
+        let stable = plain.replace(r#""timeout_ms":1000"#, r#""timeout_ms":1000,"stable_path":true"#);
+        let parsed: RunnerRequest = serde_json::from_str(&stable).unwrap();
+        let RunnerRequest::Exec { stable_path, .. } = &parsed else {
+            panic!("expected exec");
+        };
+        assert!(*stable_path);
+        assert!(serde_json::to_string(&parsed).unwrap().contains(r#""stable_path":true"#));
+        // Unset, the field is left out, so a runner that predates it still parses the call.
+        let RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, .. } = parsed else {
+            unreachable!()
+        };
+        let unset = RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, stable_path: false };
+        assert!(!serde_json::to_string(&unset).unwrap().contains("stable_path"));
     }
 
     #[test]
@@ -373,11 +650,13 @@ mod tests {
             mcp_json: None,
             claude_json: None,
             tty: None,
+            view: false,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("start_harness"), "{json}");
         assert!(!json.contains("tty"), "{json}");
         assert!(!json.contains("claude_json"), "{json}");
+        assert!(!json.contains("view"), "a start without the view is as it was: {json}");
         assert_eq!(
             serde_json::from_str::<RunnerRequest>(&json).unwrap(),
             request
@@ -394,6 +673,71 @@ mod tests {
         assert_eq!(tty, Some(TtySize { rows: 40, cols: 120 }));
         assert!(!wait);
         assert_eq!(claude_json.as_deref(), Some(r#"{"hasCompletedOnboarding":true}"#));
+
+        let with_view = on_a_tty.replace(r#""cwd":"/home/harness""#, r#""cwd":"/work/project","view":true"#);
+        let RunnerRequest::StartHarness { view, cwd, .. } = serde_json::from_str(&with_view).unwrap() else {
+            panic!("expected start_harness");
+        };
+        assert!(view);
+        assert_eq!(cwd, GUEST_PROJECT_PATH);
+    }
+
+    #[test]
+    fn the_view_s_operations_round_trip() {
+        let fill: RunnerRequest =
+            serde_json::from_str(r#"{"operation":"view_fill","version":1,"request_id":"r1","lease":"L1"}"#).unwrap();
+        assert_eq!(fill.request_id(), "r1");
+        assert!(matches!(fill, RunnerRequest::ViewFill { ref lease, .. } if lease == "L1"));
+        let scan: RunnerRequest = serde_json::from_str(r#"{"operation":"view_scan","version":1,"request_id":"r2"}"#).unwrap();
+        assert_eq!(scan.version(), 1);
+        let copy: RunnerRequest =
+            serde_json::from_str(r#"{"operation":"view_copy_back","version":1,"request_id":"r4","lease":"L1"}"#).unwrap();
+        assert!(matches!(copy, RunnerRequest::ViewCopyBack { ref lease, .. } if lease == "L1"));
+        let apply: RunnerRequest = serde_json::from_str(
+            r#"{"operation":"view_apply","version":1,"request_id":"r5","lease":"L1","scan_id":3,"policy":"version: 1\n",
+                "entries":[{"path":"a.py","expect":"blake3:aa","after":"blake3:bb"},{"path":"new.py","after":"blake3:cc"},{"path":"gone.py","expect":"blake3:dd"}]}"#,
+        )
+        .unwrap();
+        let RunnerRequest::ViewApply { entries, baseline, reset, policy, scan_id, .. } = &apply else {
+            panic!("expected view_apply");
+        };
+        assert_eq!((entries.len(), baseline.len(), reset.len(), policy.as_str(), *scan_id), (3, 0, 0, "version: 1\n", 3));
+        assert_eq!((entries[1].expect.as_deref(), entries[2].after.as_deref()), (None, None), "created, and deleted");
+        let json = serde_json::to_string(&apply).unwrap();
+        assert!(!json.contains("baseline") && !json.contains("reset"), "{json}");
+        let refused: RunnerRequest = serde_json::from_str(
+            r#"{"operation":"view_apply","version":1,"request_id":"r6","lease":"L1","scan_id":3,"entries":[],"reset":["a.py"],"policy":"version: 1\n"}"#,
+        )
+        .unwrap();
+        assert!(matches!(refused, RunnerRequest::ViewApply { ref reset, .. } if reset == &["a.py"]));
+        assert!(
+            serde_json::from_str::<RunnerRequest>(r#"{"operation":"view_apply","version":1,"request_id":"r7","lease":"L1","scan_id":3,"entries":[]}"#).is_err(),
+            "an apply always names its policy: the baked one is never used"
+        );
+        assert!(serde_json::from_str::<RunnerRequest>(r#"{"operation":"view_scan","version":1,"request_id":"r3","lease":"L1"}"#).is_err());
+
+        let state = |hash: &str, executable| ViewFile { hash: hash.into(), size: 3, executable };
+        let response = RunnerResponse::ViewScanned {
+            version: 1,
+            request_id: "r2".into(),
+            scan: ViewScanReport {
+                scan_id: 4,
+                files: 2,
+                bytes: 6,
+                changes: vec![
+                    ViewChange { path: "a.py".into(), before: Some(state("blake3:aa", false)), after: Some(state("blake3:bb", true)), refused: false },
+                    ViewChange { path: ".claude/settings.local.json".into(), before: None, after: Some(state("blake3:cc", false)), refused: true },
+                ],
+                irregular: vec![ViewIrregular { path: "link".into(), kind: "symlink".into() }],
+                duration_ms: 1,
+            },
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains(r#""status":"view_scanned""#), "{json}");
+        assert_eq!(json.matches("executable").count(), 1, "only where set: {json}");
+        assert_eq!(json.matches("\"before\"").count(), 1, "a created file has no before: {json}");
+        assert_eq!(serde_json::from_str::<RunnerResponse>(&json).unwrap(), response);
+        assert_eq!(response.request_id(), "r2");
     }
 
     #[test]

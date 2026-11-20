@@ -1149,6 +1149,21 @@ export function alsoNamed(out) {
 }
 
 /**
+ * What the policy engines are asked about one of Claude Code's own file calls
+ * (Read, Write, Edit) the gateway holds, as about the file tool it stands
+ * for: the same arguments, shell form and ledger argv. It runs no command, so
+ * no command's size limit applies. Null for a call missing what it needs.
+ * @returns {{ tool: string, input: object, command: string, argvRedacted: string[] } | null}
+ */
+export function nativeAdmission(nativeName, raw) {
+  const name = Object.keys(NATIVE).find((key) => NATIVE[key] === nativeName);
+  if (!name || !["read", "write", "edit"].includes(name)) return null;
+  const args = Object.fromEntries(KEYS[name].filter((key) => raw?.[key] !== undefined && raw?.[key] !== null).map((key) => [key, raw[key]]));
+  if (REQUIRED[name].some((key) => typeof args[key] !== "string")) return null;
+  return { tool: nativeName, input: args, command: shellForm(name, args), argvRedacted: auditArgv(name, args) };
+}
+
+/**
  * One file tool call as unified_server.js runs it, or a refusal of arguments
  * the tool cannot take.
  * @param {{ alsoNamed?: string[] }} [opts]  For a read again after alsoNamed:

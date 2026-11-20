@@ -43,8 +43,20 @@ import {
   fileToolDefinitions,
   fileToolsOn,
   fileToolsRunnable,
+  nativeAdmission,
   shellQuote,
 } from "../file_tools.js";
+
+test("the policy engines see one of Claude Code's own file calls as the file tool it stands for", () => {
+  const ask = nativeAdmission("Edit", { file_path: "a.py", old_string: "x", new_string: "y", replace_all: false, extra: 1 });
+  assert.deepEqual(ask.input, { file_path: "a.py", old_string: "x", new_string: "y", replace_all: false }, "only the tool's own keys");
+  assert.equal(ask.tool, "Edit");
+  assert.equal(ask.command, compileFileCall("edit", ask.input).admission.command, "the same shell form as the gateway's edit");
+  assert.deepEqual(ask.argvRedacted, compileFileCall("edit", ask.input).argvRedacted);
+  assert.ok(nativeAdmission("Write", { file_path: "a.py", content: "x".repeat(TEXT_MAX_BYTES + 1) }), "a native write runs no command, so no size limit");
+  assert.equal(nativeAdmission("Write", { file_path: "a.py" }), null, "content is required");
+  assert.equal(nativeAdmission("Glob", { pattern: "*" }), null, "only Read, Write and Edit run natively");
+});
 
 const CAN_RUN = process.platform !== "win32" && existsSync(PYTHON) && spawnSync("bash", ["-c", "true"]).status === 0;
 const runs = CAN_RUN ? {} : { skip: `needs bash and ${PYTHON}` };

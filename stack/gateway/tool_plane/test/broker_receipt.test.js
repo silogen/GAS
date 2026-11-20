@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { hashChainData } from "../../../shared/authority_chain.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { execArgv, execDigest } from "../../../isolation_sandbox/client/isolation_sandbox.js";
 
 function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -113,6 +115,70 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const sha256 = (s) => `sha256:${createHash("sha256").update(s, "utf8").digest("hex")}`;
+
+async function nativeRun(command, { argvSha256 = execDigest(execArgv(command)), timeoutMs = null } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "broker-native-"));
+  const dbPath = join(dir, "audit.db");
+  const sink = new SqliteEventSink({ dbPath });
+  const calls = [];
+  try {
+    const out = await handleRun({
+      command,
+      identity: identity("sess-native", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir }),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") }),
+      env: { AUDIT_REQUIRED: "1" },
+      toolName: "Bash",
+      native: { tool: "Bash", toolUseId: "toolu_b1", argvSha256 },
+      timeoutMs,
+      exec: async (cmd, ctx) => {
+        calls.push({ cmd, ctx });
+        return okExec();
+      },
+    });
+    const db = new Database(dbPath, { readonly: true });
+    const rows = db.prepare("SELECT event, data FROM events ORDER BY id").all().map((r) => ({ event: r.event, ...JSON.parse(r.data) }));
+    db.close();
+    return { out, calls, rows };
+  } finally {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a native Bash call runs once, with a receipt naming its tool_use_id and exact command, and its rows carry the binding", async () => {
+  const { out, calls, rows } = await nativeRun("make test", { timeoutMs: 5000 });
+  assert.equal(out.ran, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "make test");
+  assert.equal(calls[0].ctx.receipt.command_id, out.receipt.command_id, "AXIS gets the receipt");
+  assert.equal(calls[0].ctx.timeoutMs, 5000);
+  const native = { tool: "Bash", tool_use_id: "toolu_b1", command_sha256: sha256("make test"), argv_sha256: execDigest(execArgv("make test")) };
+  assert.deepEqual(out.receipt.native, native);
+  assert.deepEqual(rows.find((r) => r.event === "axis.toolcall.intent").native, native);
+  assert.deepEqual(rows.find((r) => r.event === "axis.toolcall").native, native);
+});
+
+test("a native Bash call whose receipt the broker did not bind never runs", async () => {
+  const { out, calls, rows } = await nativeRun("make test", { argvSha256: "not-a-digest" });
+  assert.equal(out.ran, false);
+  assert.equal(calls.length, 0);
+  assert.equal(out.event.block_reason, "receipt_unbound");
+  assert.match(out.mcpText, /receipt unbound/);
+  assert.equal(rows.find((r) => r.event === "axis.toolcall").native.tool_use_id, "toolu_b1");
+});
+
+test("an export or a git push from a native Bash call is refused and never runs: it goes through the run tool", async () => {
+  for (const command of ["export notes.txt", "git push origin main"]) {
+    const { out, calls } = await nativeRun(command);
+    assert.equal(out.ran, false, command);
+    assert.equal(calls.length, 0, command);
+    assert.match(out.mcpText, /goes through GAS's run tool, not Bash/, command);
   }
 });
 

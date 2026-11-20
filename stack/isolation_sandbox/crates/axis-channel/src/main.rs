@@ -17,13 +17,14 @@ use std::time::Duration;
 use axis_channel::mint::{parse_cookie_hex, recv_minted_fd, serve_mint, write_wrap_pid, MintServer};
 use sandbox_protocol::HARNESS_VSOCK_PORT;
 
+mod apply;
 mod harness_attack;
 mod harness_probe;
 mod terminal_probe;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]\n  axis-channel harness-probe open|cat|write|env|post|exec|exec-memfd|procs|profile|say|attack|call|completions ...\n  axis-channel terminal-probe --hostile HEX,... --allowed HEX,..."
+        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]\n  axis-channel harness-probe open|cat|write|put|puthex|rm|mkdir|chmod|symlink|link|mkfifo|hold|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions ...\n  axis-channel terminal-probe --hostile HEX,... --allowed HEX,...\n  axis-channel apply   (a commit's files on stdin, into the working directory)"
     );
     std::process::exit(2);
 }
@@ -43,6 +44,7 @@ fn main() {
         "messages-probe" => messages_probe(args),
         "connect-probe" => connect_probe(args),
         "harness-probe" => std::process::exit(harness_probe::main(args)),
+        "apply" => std::process::exit(apply::main()),
         "terminal-probe" => std::process::exit(terminal_probe::main(args)),
         _ => usage(),
     }

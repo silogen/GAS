@@ -280,6 +280,7 @@ export async function startBroker({
         evidence: Array.isArray(args.evidence) ? args.evidence : [],
         tools: Array.isArray(args.tools) ? args.tools : [],
         rulesDigest: str(args.rulesDigest),
+        native: writers.nativeBinding(args.native),
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },

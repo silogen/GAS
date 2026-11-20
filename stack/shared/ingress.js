@@ -97,6 +97,20 @@ export const TRUSTED_ORIGIN = Object.freeze({ page: "page", ownWords: "own_words
  *  the user's files, read and written under the turn's lease like run. */
 export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
 
+/** Claude Code's own file tools, which a harness in the session VM may run
+ *  on its view of the project under GAS_NATIVE_FILE_TOOLS=staged: each call
+ *  is judged at the response (gateway/inference_plane/native_hold.js), and
+ *  what they read is the user's files, as the gateway's own read is. */
+export const NATIVE_FILE_TOOLS = Object.freeze(["Read", "Edit", "Write"]);
+export const NATIVE_FILE_WRITES = Object.freeze(["Edit", "Write"]);
+/** Claude Code's own Bash under the same setting: never run by the harness,
+ *  which may start no process, but by GAS down the run tool's path, at the
+ *  response (gateway/tool_plane/native_bash.js); its result is run's. */
+export const NATIVE_BASH_TOOL = "Bash";
+/** Every native tool the harness keeps under GAS_NATIVE_FILE_TOOLS=staged. */
+export const NATIVE_TOOLS = Object.freeze([...NATIVE_FILE_TOOLS, NATIVE_BASH_TOOL]);
+export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
+
 // The gateway's tools whose results are the user's side by default, as its
 // /mcp lists them (run, the planning tools, the file tools), named as the
 // harness's profile names them; with the harness's bookkeeping (its profile's:
@@ -219,9 +233,11 @@ export function ingressPosture(checks) {
  * off the model path; refuse also stops the session's model calls at a call
  * to a tool it was not offered) under the MCP server name the harness gives
  * the gateway (GAS_MCP_SERVER_NAME), named as GAS_HARNESS's profile names
- * them (shared/harness_profile.js), and GAS_FRONTIER_BETAS (comma list: the
+ * them (shared/harness_profile.js), GAS_FRONTIER_BETAS (comma list: the
  * only anthropic-beta values a frontier call carries under strip-all or
- * refuse).
+ * refuse), and GAS_NATIVE_FILE_TOOLS (off|staged; under staged, Claude Code's
+ * own Read, Edit and Write count as the gateway's tools, and their results
+ * as the user's side).
  */
 export function ingressConfig(env = {}, { production = false } = {}) {
   const mode = String(env.GAS_INGRESS ?? "").trim() || (production ? "on" : "off");
@@ -258,9 +274,16 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (searchTool) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${searchTool}: search results are outside content and always taint`);
   }
+  const native = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
+  if (!NATIVE_FILE_TOOL_MODES.includes(native)) throw new Error(`GAS_NATIVE_FILE_TOOLS must be off|staged, got ${native}`);
+  const nativeFileTools = native === "staged";
   return {
     enabled: mode === "on",
-    workspaceTools: new Set(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(naming.names), ...harness.bookkeeping]),
+    workspaceTools: new Set([
+      ...(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(naming.names), ...harness.bookkeeping]),
+      ...(nativeFileTools ? NATIVE_TOOLS : []),
+    ]),
+    nativeFileTools,
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
@@ -286,6 +309,17 @@ export function ingressConfig(env = {}, { production = false } = {}) {
  *  not serve /mcp itself, any name in that form is. */
 export function servedTool(name, naming = "axis", own = null) {
   return namingOf(naming, own).served(name);
+}
+
+/** A naming under which Claude Code's own file tools and Bash are served too
+ *  (GAS_NATIVE_FILE_TOOLS=staged): the gateway judges each of their calls at
+ *  the response. They are no MCP server's, so strip never takes them out. */
+export function withNativeFileTools(naming = "axis", own = null) {
+  const nm = namingOf(naming, own);
+  return Object.freeze({
+    ...nm,
+    served: (name, namespace = null) => (namespace == null && NATIVE_TOOLS.includes(String(name ?? ""))) || nm.served(name, namespace),
+  });
 }
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway

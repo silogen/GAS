@@ -41,8 +41,8 @@ use nix::{
 };
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
-    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
-    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
+    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewApplyEntry, ViewApplyReport, ViewFile,
+    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_VIEW_PATH,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
 #[cfg(test)]
@@ -60,6 +60,9 @@ pub const DEFAULT_TOKEN_PATH: &str = "/run/session-sandbox/token";
 pub const DEFAULT_AXIS_PATH: &str = "/usr/local/bin/axis";
 pub const DEFAULT_POLICY_PATH: &str = "/etc/axis/policy.yaml";
 pub const DEFAULT_WORKSPACE_PATH: &str = "/work/session";
+/// Where a call that asks for the stable path sees its lease: an empty
+/// directory in the guest image, mounted over only in that call's namespace.
+pub const DEFAULT_PROJECT_PATH: &str = "/work/project";
 pub const DEFAULT_SETPRIV_PATH: &str = "/usr/bin/setpriv";
 pub const DEFAULT_CALL_POLICY_DIR: &str = "/run/axis-call-policy";
 /// The cgroup v2 a call that carries limits runs in. Calls are serialised and
@@ -87,7 +90,9 @@ const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 
 mod harness_profile;
 mod pack;
+mod project;
 mod terminal;
+mod view;
 
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
@@ -206,6 +211,12 @@ pub struct RunnerConfig {
     /// and guest-proxy, whatever the lease allows. `None`: no cap (tests).
     pub memory_total_mb: Option<u64>,
     pub workspace_path: PathBuf,
+    /// An empty directory outside the workspace. A call with `stable_path`
+    /// runs with its lease mounted here, in a mount namespace of its own.
+    pub project_path: PathBuf,
+    /// Where the view drive is mounted, the harness's own; a harness started
+    /// with `view` sees it at the project path.
+    pub view_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
     /// Distinct from `tool_user`. `None` means the runner's own uid (tests).
@@ -237,6 +248,8 @@ impl Default for RunnerConfig {
             call_cgroup: DEFAULT_CALL_CGROUP.into(),
             memory_total_mb: None,
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
+            project_path: DEFAULT_PROJECT_PATH.into(),
+            view_path: GUEST_VIEW_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
             harness_user: None,
@@ -272,6 +285,8 @@ impl RunnerConfig {
             call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
             memory_total_mb: Some(memory_total_mb()?),
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
+            project_path: path_env("SANDBOX_RUNNER_PROJECT_PATH", defaults.project_path)?,
+            view_path: path_env("SANDBOX_RUNNER_VIEW_PATH", defaults.view_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
                 .map(|value| ToolUser::parse(&value))
@@ -323,6 +338,8 @@ impl RunnerConfig {
             ("call policy dir", &self.call_policy_dir),
             ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
+            ("project", &self.project_path),
+            ("view", &self.view_path),
             ("setpriv", &self.setpriv_path),
             ("harness home", &self.harness_home),
             ("harness root", &self.harness_root),
@@ -338,6 +355,15 @@ impl RunnerConfig {
         }
         if self.workspace_path == Path::new("/") {
             return Err(RunnerError::Configuration("workspace must not be /".into()));
+        }
+        let apart = |a: &Path, b: &Path| a != Path::new("/") && !a.starts_with(b) && !b.starts_with(a);
+        if !apart(&self.project_path, &self.workspace_path)
+            || !apart(&self.view_path, &self.workspace_path)
+            || !apart(&self.view_path, &self.project_path)
+        {
+            return Err(RunnerError::Configuration(
+                "the project path, the view and the workspace must each be outside the others".into(),
+            ));
         }
         if self.harness_home == Path::new("/") || self.harness_root == Path::new("/") {
             return Err(RunnerError::Configuration(
@@ -373,8 +399,23 @@ impl RunnerConfig {
 pub struct ToolCommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Where the runner checks and starts the call, in its own namespace.
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// With the stable path: the lease mounted at the project path in the
+    /// call's own mount namespace, where the call then runs.
+    pub project: Option<ProjectMount>,
+}
+
+/// A call's lease, or a harness's view, at the project path. `cwd` is the
+/// working directory under `target`. `hide`, for a harness, is covered by an
+/// empty directory: the leases' directory, which it never sees.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub cwd: PathBuf,
+    pub hide: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -566,6 +607,7 @@ where
     .await?;
 
     let mut harness_pid: Option<i32> = None;
+    let mut view_state = view::ViewState::default();
     loop {
         let line = match read_json_line(&mut stream, config.max_request_bytes).await {
             Ok(line) => line,
@@ -606,15 +648,18 @@ where
                 import_stream(config, &dest, &mut stream, bytes).await?
             };
             Reply::Frame(match imported {
-                Ok(files) => RunnerResponse::Imported {
-                    version: RUNNER_PROTOCOL_VERSION,
-                    request_id,
-                    files,
-                },
+                Ok(Imported { files, dest, written }) => {
+                    view_state.record_import(&dest, written);
+                    RunnerResponse::Imported {
+                        version: RUNNER_PROTOCOL_VERSION,
+                        request_id,
+                        files,
+                    }
+                }
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid, &terminal_token).await
+            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -663,6 +708,7 @@ async fn dispatch(
     config: &RunnerConfig,
     request: RunnerRequest,
     harness_pid: &mut Option<i32>,
+    view_state: &mut view::ViewState,
     token: &str,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
@@ -686,10 +732,20 @@ async fn dispatch(
             timeout_ms,
             policy,
             limits,
+            stable_path,
             ..
         } => {
             let started = Instant::now();
-            let built = build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref(), limits.as_ref());
+            let built = build_tool_command(
+                config,
+                argv,
+                &cwd,
+                env,
+                timeout_ms,
+                policy.as_deref(),
+                limits.as_ref(),
+                stable_path,
+            );
             let outcome = match built {
                 Ok((command, timeout_ms)) => {
                     run_tool(config, &command, config.max_output_bytes, timeout_ms).await
@@ -744,6 +800,7 @@ async fn dispatch(
             mcp_json,
             claude_json,
             tty,
+            view,
             ..
         } => Reply::Frame(match run_harness(
             config,
@@ -756,6 +813,7 @@ async fn dispatch(
                 mcp_json: mcp_json.as_deref(),
                 claude_json: claude_json.as_deref(),
                 tty: tty.map(|size| (size, token, request_id.clone())),
+                view,
             },
             harness_pid,
         )
@@ -768,7 +826,158 @@ async fn dispatch(
             request_id,
             &RunnerError::Internal("import is handled by serve_stream".into()),
         )),
+        RunnerRequest::ViewFill { lease, .. } => {
+            let filled = match lease_dir(config, &lease) {
+                Ok(root) => {
+                    let (view, owner) = (config.view_path.clone(), config.harness_user);
+                    on_the_view(config, view_state, move |state| view::fill(&lease, &root, &view, owner, state)).await
+                }
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match filled {
+                Ok(fill) => RunnerResponse::ViewFilled { version: RUNNER_PROTOCOL_VERSION, request_id, fill },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewCopyBack { lease, .. } => {
+            let copied = match lease_dir(config, &lease) {
+                Ok(root) => {
+                    let (view, owner) = (config.view_path.clone(), config.harness_user);
+                    on_the_view(config, view_state, move |state| view::copy_back(&lease, &root, &view, owner, state)).await
+                }
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match copied {
+                Ok(copy) => RunnerResponse::ViewCopiedBack { version: RUNNER_PROTOCOL_VERSION, request_id, copy },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewScan { .. } => {
+            let view = config.view_path.clone();
+            Reply::Frame(match on_the_view(config, view_state, move |state| view::scan(&view, state)).await {
+                Ok(scan) => RunnerResponse::ViewScanned { version: RUNNER_PROTOCOL_VERSION, request_id, scan },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewRead { lease, scan_id, paths, .. } => {
+            let read = match lease_dir(config, &lease) {
+                Ok(root) => on_the_view(config, view_state, move |state| view::read_for_commit(&lease, &root, state, scan_id, &paths)).await,
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match read {
+                Ok(files) => RunnerResponse::ViewBytesRead { version: RUNNER_PROTOCOL_VERSION, request_id, files },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewApply { lease, scan_id, entries, baseline, reset, policy, .. } => {
+            let applied = view_apply(config, view_state, lease, scan_id, entries, baseline, reset, policy).await;
+            Reply::Frame(match applied {
+                Ok(apply) => RunnerResponse::ViewApplied { version: RUNNER_PROTOCOL_VERSION, request_id, apply },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
     }
+}
+
+/// How long `axis-channel apply` may take.
+const APPLY_TIMEOUT_MS: u64 = 120_000;
+
+/// The apply step. The runner checks each change as root; `axis-channel
+/// apply` writes them into the lease as the tool user, under the lease's
+/// AXIS policy, reading only what the runner hands it; then the runner
+/// records them. A write that is not done is `apply_refused`.
+#[allow(clippy::too_many_arguments)]
+async fn view_apply(
+    config: &RunnerConfig,
+    state: &mut view::ViewState,
+    lease: String,
+    scan_id: u64,
+    entries: Vec<ViewApplyEntry>,
+    baseline: Vec<String>,
+    reset: Vec<String>,
+    policy: String,
+) -> Result<ViewApplyReport, RunnerError> {
+    let started = Instant::now();
+    if policy.trim().is_empty() {
+        return Err(RunnerError::InvalidRequest("view_apply needs the lease's policy".into()));
+    }
+    let root = lease_dir(config, &lease)?;
+    let plan = {
+        let (lease, root) = (lease.clone(), root.clone());
+        on_the_view(config, state, move |state| view::plan_apply(&lease, &root, state, scan_id, &entries, &baseline, &reset)).await?
+    };
+    let writes: Vec<String> = plan.writes().map(str::to_owned).collect();
+    if !writes.is_empty() {
+        let refused = |message: String| RunnerError::Rejected(format!("apply_refused: {message}"));
+        let cwd = root.to_str().ok_or_else(|| RunnerError::InvalidRequest("the lease's path is not UTF-8".into()))?;
+        let argv = vec![harness_profile::AXIS_CHANNEL.into(), "apply".into()];
+        let (command, timeout_ms) = build_tool_command(config, argv, cwd, BTreeMap::new(), APPLY_TIMEOUT_MS, Some(policy.as_str()), None, false)?;
+        let output = run_tool_with_input(config, &command, config.max_output_bytes, timeout_ms, Some(plan.input.clone()))
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let mut reported = BTreeMap::new();
+        let mut landed = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(value) = line.strip_prefix("GAS-APPLY ").and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) else {
+                continue;
+            };
+            if let Some(path) = value.get("path").and_then(serde_json::Value::as_str) {
+                reported.insert(path.to_owned(), value.get("error").and_then(serde_json::Value::as_str).map(str::to_owned));
+                if value.get("landed").and_then(serde_json::Value::as_bool) == Some(true) {
+                    landed.push(path.to_owned());
+                }
+            }
+        }
+        let problems: Vec<String> = writes
+            .iter()
+            .filter_map(|path| match reported.get(path) {
+                Some(None) => None,
+                Some(Some(error)) => Some(format!("{path}: {error}")),
+                None => Some(format!("{path}: not reported")),
+            })
+            .collect();
+        if output.exit_code != 0 || !problems.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let last: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).rev().take(2).collect();
+            // All or nothing (axis-channel apply): only what could not be
+            // undone is in the lease, and the refusal names it.
+            let held = if landed.is_empty() { String::new() } else { format!("; in the lease although not applied: {}", landed.join(", ")) };
+            return Err(refused(format!("{} (exit {}: {}){held}", problems.join("; "), output.exit_code, last.join(" | "))));
+        }
+    }
+    let (view, owner) = (config.view_path.clone(), config.harness_user);
+    on_the_view(config, state, move |state| view::finish_apply(&lease, &root, &view, owner, state, plan, started)).await
+}
+
+/// `work` on the view drive, off the async threads: it reads every file.
+async fn on_the_view<T: Send + 'static>(
+    config: &RunnerConfig,
+    state: &mut view::ViewState,
+    work: impl FnOnce(&mut view::ViewState) -> Result<T, RunnerError> + Send + 'static,
+) -> Result<T, RunnerError> {
+    check_view_drive(config).map_err(|message| RunnerError::Rejected(format!("view: {message}")))?;
+    let mut taken = std::mem::take(state);
+    let (taken, result) = tokio::task::spawn_blocking(move || {
+        let result = work(&mut taken);
+        (taken, result)
+    })
+    .await
+    .map_err(|error| RunnerError::Internal(format!("view: {error}")))?;
+    *state = taken;
+    result
+}
+
+/// A lease's directory: one name directly in the workspace, a real directory.
+fn lease_dir(config: &RunnerConfig, lease: &str) -> Result<PathBuf, RunnerError> {
+    let name = relative_normal(Path::new(lease))
+        .filter(|name| name.components().count() == 1)
+        .ok_or_else(|| RunnerError::InvalidRequest(format!("invalid lease {lease:?}")))?;
+    let root = config.workspace_path.join(name);
+    check_real_cwd(&root, &config.workspace_path)?;
+    if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(RunnerError::InvalidRequest(format!("lease {lease:?} is not a directory")));
+    }
+    Ok(root)
 }
 
 async fn drain_payload<R>(stream: &mut R, bytes: u64) -> Result<(), RunnerError>
@@ -797,7 +1006,7 @@ async fn import_stream<R>(
     dest: &str,
     stream: &mut R,
     bytes: u64,
-) -> Result<Result<u64, RunnerError>, RunnerError>
+) -> Result<Result<Imported, RunnerError>, RunnerError>
 where
     R: AsyncRead + Unpin,
 {
@@ -896,12 +1105,14 @@ fn chown_tool(path: &Path, owner: Option<ToolUser>) -> io::Result<()> {
 
 /// Unpacks a host-supplied tar into `<workspace>/<dest>`. Regular files and
 /// directories only; an existing entry is removed and recreated, never
-/// opened, so nothing the tool left behind can redirect a root write.
+/// opened, so nothing the tool left behind can redirect a root write. Each
+/// file is hashed as it is written: the files, and what was written, by
+/// path below `dest`, for the lease's record.
 async fn import_archive(
     config: &RunnerConfig,
     dest: &str,
     archive: impl io::Read + Send + 'static,
-) -> Result<u64, RunnerError> {
+) -> Result<Imported, RunnerError> {
     let dest = relative_normal(Path::new(dest))
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| RunnerError::InvalidRequest(format!("invalid import dest {dest:?}")))?;
@@ -911,6 +1122,7 @@ async fn import_archive(
         let io_error = |error: io::Error| RunnerError::Io(format!("import: {error}"));
         let root = ensure_real_dir(&workspace, &dest, owner).map_err(io_error)?;
         let mut files = 0;
+        let mut written = Vec::new();
         let mut tar = tar::Archive::new(archive);
         for entry in tar.entries().map_err(io_error)? {
             let mut entry = entry.map_err(io_error)?;
@@ -947,24 +1159,37 @@ async fn import_archive(
                         .mode(if executable { 0o755 } else { 0o644 })
                         .open(&target)
                         .map_err(io_error)?;
-                    io::copy(&mut entry, &mut file).map_err(io_error)?;
+                    let (size, hash) = view::copy_hashed(&mut entry, &mut file).map_err(io_error)?;
                     chown_tool(&target, owner).map_err(io_error)?;
+                    let stat = view::Stat::of_meta(&file.metadata().map_err(io_error)?);
+                    if let Some(path) = relative.to_str() {
+                        written.push((path.to_owned(), stat, ViewFile { hash, size, executable }));
+                    }
                     files += 1;
                 }
                 _ => {}
             }
         }
-        Ok(files)
+        Ok(Imported { files, dest, written })
     })
     .await
     .map_err(|error| RunnerError::Internal(error.to_string()))?
+}
+
+/// What an import wrote: `written` is by path below `dest`.
+struct Imported {
+    files: u64,
+    dest: PathBuf,
+    written: Vec<view::Record>,
 }
 
 /// Every tool invocation is `[setpriv ...] axis run --policy <P> -- argv`.
 /// The prefix cannot be influenced by a request. `<P>` is the baked policy,
 /// or a file the runner writes from the request's `policy` text: the caller
 /// picks the policy for each call, the tool cannot change it. With `limits`,
-/// the invocation starts inside the call cgroup, which carries them.
+/// the invocation starts inside the call cgroup, which carries them. With
+/// `stable_path`, it runs with its lease at the project path.
+#[allow(clippy::too_many_arguments)]
 pub fn build_tool_command(
     config: &RunnerConfig,
     argv: Vec<String>,
@@ -973,17 +1198,20 @@ pub fn build_tool_command(
     timeout_ms: u64,
     policy: Option<&str>,
     limits: Option<&CallLimits>,
+    stable_path: bool,
 ) -> Result<(ToolCommandSpec, u64), RunnerError> {
     validate_argv(&argv)?;
     let cwd = PathBuf::from(cwd);
     validate_cwd_path(&cwd, &config.workspace_path).map_err(RunnerError::InvalidRequest)?;
     validate_environment(&env, &config.env_allow)?;
     let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
+    let project = stable_path.then(|| project_mount(config, &cwd)).transpose()?;
     let policy_path = match policy {
         Some(content) => write_call_policy(&config.call_policy_dir, content)?,
         None => config.policy_path.clone(),
     };
-    let command = tool_command(config, argv, cwd, env, &policy_path);
+    let mut command = tool_command(config, argv, cwd, env, &policy_path);
+    command.project = project;
     let command = match limits {
         Some(limits) => in_cgroup(
             command,
@@ -992,6 +1220,67 @@ pub fn build_tool_command(
         None => command,
     };
     Ok((command, timeout_ms))
+}
+
+/// The lease `cwd` is in, mounted at the project path, and `cwd` there. A
+/// call at the project path runs in a lease, never at the workspace's root.
+fn project_mount(config: &RunnerConfig, cwd: &Path) -> Result<ProjectMount, RunnerError> {
+    let relative = cwd
+        .strip_prefix(&config.workspace_path)
+        .map_err(|_| RunnerError::InvalidRequest("cwd must be inside the workspace".into()))?;
+    let mut parts = relative.components();
+    let Some(Component::Normal(lease)) = parts.next() else {
+        return Err(RunnerError::InvalidRequest(
+            "a call at the project path runs in a lease's directory, not the workspace's root".into(),
+        ));
+    };
+    Ok(ProjectMount {
+        source: config.workspace_path.join(lease),
+        target: config.project_path.clone(),
+        cwd: config.project_path.join(parts.as_path()),
+        hide: None,
+    })
+}
+
+/// The view drive must be mounted at the view path, and be the harness's.
+fn check_view_drive(config: &RunnerConfig) -> Result<(), String> {
+    let view = &config.view_path;
+    let meta = std::fs::symlink_metadata(view).map_err(|error| format!("{}: {error}", view.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", view.display()));
+    }
+    let parent = view.parent().unwrap_or(Path::new("/"));
+    let parent = std::fs::symlink_metadata(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    if parent.dev() == meta.dev() {
+        return Err(format!("no view drive is mounted at {}", view.display()));
+    }
+    if let Some(user) = config.harness_user {
+        if meta.uid() != user.uid {
+            return Err(format!("{} belongs to uid {}, not the harness's {}", view.display(), meta.uid(), user.uid));
+        }
+    }
+    Ok(())
+}
+
+/// The project path must be an empty directory of its own file system in the
+/// runner's namespace, before a call and after it: a call's lease is mounted
+/// there only in the call's namespace.
+fn check_project_mountpoint(target: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", target.display()));
+    }
+    if let Some(parent) = target.parent() {
+        let parent = std::fs::symlink_metadata(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        if parent.dev() != meta.dev() {
+            return Err(format!("{} has something mounted on it", target.display()));
+        }
+    }
+    let mut entries = std::fs::read_dir(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    if entries.next().is_some() {
+        return Err(format!("{} is not empty", target.display()));
+    }
+    Ok(())
 }
 
 /// Least memory kept back from a call for the rest of the machine.
@@ -1197,6 +1486,7 @@ fn tool_command(
         args: prefix,
         cwd,
         env,
+        project: None,
     }
 }
 
@@ -1427,21 +1717,34 @@ fn validate_harness_argv(argv: &[String], config: &RunnerConfig) -> Result<(), R
 }
 
 /// The profile a harness start runs under, or none where the runner has no
-/// harness user (tests). With one, no harness starts without it.
-fn harness_profile(config: &RunnerConfig) -> Result<Option<harness_profile::Prepared>, RunnerError> {
+/// harness user (tests). With one, no harness starts without it. With the
+/// view, the harness may also write in it: the rule is on the view drive's
+/// root, which it reaches at the project path in its namespace.
+fn harness_profile(config: &RunnerConfig, view: bool) -> Result<Option<harness_profile::Prepared>, RunnerError> {
     let Some(user) = config.harness_user else {
         return Ok(None);
     };
-    harness_profile::prepare(
-        &harness_profile::Paths::harness(&config.harness_root, &config.harness_home),
-        Some(user),
-    )
-    .map(Some)
-    .map_err(|error| RunnerError::Rejected(format!("harness_profile_unavailable: {error}")))
+    let mut paths = harness_profile::Paths::harness(&config.harness_root, &config.harness_home);
+    if view {
+        paths.write.push(config.view_path.clone());
+    }
+    harness_profile::prepare(&paths, Some(user))
+        .map(Some)
+        .map_err(|error| RunnerError::Rejected(format!("harness_profile_unavailable: {error}")))
 }
 
-fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig) -> Result<(), RunnerError> {
+fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig, view: bool) -> Result<(), RunnerError> {
     validate_absolute_normalized(cwd).map_err(RunnerError::InvalidRequest)?;
+    if view {
+        // The view, at the project path, and nowhere else.
+        if cwd.starts_with(&config.project_path) {
+            return Ok(());
+        }
+        return Err(RunnerError::InvalidRequest(format!(
+            "a harness with the view works under {}",
+            config.project_path.display()
+        )));
+    }
     if cwd.starts_with(&config.workspace_path) {
         return Err(RunnerError::InvalidRequest(
             "harness cwd must not be the lease workspace".into(),
@@ -1535,6 +1838,29 @@ fn write_claude_json(config: &RunnerConfig, env: &BTreeMap<String, String>, json
     Ok(())
 }
 
+/// The harness's command. With the view it starts from the project path, an
+/// empty directory in the runner's namespace, and works at `cwd` once the
+/// view is bound there in its own.
+fn harness_spec(
+    config: &RunnerConfig,
+    argv: Vec<String>,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    view: bool,
+) -> ToolCommandSpec {
+    if !view {
+        return harness_command(argv, cwd, env);
+    }
+    let mut spec = harness_command(argv, config.project_path.clone(), env);
+    spec.project = Some(ProjectMount {
+        source: config.view_path.clone(),
+        target: config.project_path.clone(),
+        cwd,
+        hide: Some(config.workspace_path.clone()),
+    });
+    spec
+}
+
 /// The harness program itself: the uid, the capabilities and the rest come
 /// from its profile, applied in the child before exec.
 fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
@@ -1544,6 +1870,7 @@ fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String
         args: argv.collect(),
         cwd,
         env,
+        project: None,
     }
 }
 
@@ -1559,6 +1886,8 @@ struct HarnessStart<'a> {
     /// On a pty: its size, the token its terminal says hello with, and the
     /// request the terminal answers.
     tty: Option<(sandbox_protocol::TtySize, &'a str, String)>,
+    /// With the view at the project path, and the leases hidden.
+    view: bool,
 }
 
 async fn run_harness(
@@ -1575,10 +1904,19 @@ async fn run_harness(
         mcp_json,
         claude_json,
         tty,
+        view,
     } = start;
     validate_harness_argv(&argv, config)?;
     let cwd = PathBuf::from(cwd);
-    validate_harness_cwd(&cwd, config)?;
+    validate_harness_cwd(&cwd, config, view)?;
+    if view {
+        check_view_drive(config).map_err(|message| RunnerError::Rejected(format!("view: {message}")))?;
+        check_project_mountpoint(&config.project_path)
+            .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
+    }
+    // With the view, the MCP config goes in the harness's home, the path the
+    // launch names: the view holds the lease's files and nothing else.
+    let mcp_dir = if view { config.harness_home.clone() } else { cwd.clone() };
     validate_environment(&env, &harness_env_allow())?;
     validate_harness_base_url(&env)?;
     validate_harness_path_env(&env, &config.workspace_path)?;
@@ -1595,17 +1933,17 @@ async fn run_harness(
             )));
         }
     }
-    let profile = harness_profile(config)?;
+    let profile = harness_profile(config, view)?;
     if wait {
         let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
         if let Some(json) = mcp_json {
-            write_mcp_json(&cwd, json, config.harness_user)?;
+            write_mcp_json(&mcp_dir, json, config.harness_user)?;
         }
         if let Some(json) = claude_json {
             write_claude_json(config, &env, json)?;
         }
-        let spec = harness_command(argv, cwd, env);
-        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref()).await?;
+        let spec = harness_spec(config, argv, cwd, env, view);
+        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref(), None).await?;
         Ok(HarnessOutcome {
             pid: 0,
             uid: harness_uid(config),
@@ -1628,12 +1966,12 @@ async fn run_harness(
             }
         }
         if let Some(json) = mcp_json {
-            write_mcp_json(&cwd, json, config.harness_user)?;
+            write_mcp_json(&mcp_dir, json, config.harness_user)?;
         }
         if let Some(json) = claude_json {
             write_claude_json(config, &env, json)?;
         }
-        let spec = harness_command(argv, cwd, env);
+        let spec = harness_spec(config, argv, cwd, env, view);
         let pid = if let Some((size, token, request_id)) = tty {
             terminal::start(config, &spec, size, token, &request_id, profile.as_ref()).await?
         } else {
@@ -1679,6 +2017,9 @@ fn spawn_detached_harness(
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0);
+    if let Some(project) = &spec.project {
+        project::install_std(&mut command, project)?;
+    }
     if let Some(profile) = profile {
         profile
             .install(&mut command)
@@ -1731,12 +2072,32 @@ async fn run_tool(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
+    run_tool_with_input(config, spec, max_output_bytes, timeout_ms, None).await
+}
+
+/// `run_tool`, with `input` on the call's stdin.
+async fn run_tool_with_input(
+    config: &RunnerConfig,
+    spec: &ToolCommandSpec,
+    max_output_bytes: usize,
+    timeout_ms: u64,
+    input: Option<Vec<u8>>,
+) -> Result<CommandOutput, RunnerError> {
     check_real_cwd(&spec.cwd, &config.workspace_path)?;
-    let outcome = execute(spec, max_output_bytes, timeout_ms).await;
+    if let Some(project) = &spec.project {
+        check_project_mountpoint(&project.target)
+            .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
+    }
+    let outcome = execute_under(spec, max_output_bytes, timeout_ms, None, input).await;
     stop_tools(config.tool_user);
     clear_axis_tmpdir(&config.workspace_path).await?;
     if spec.cwd != config.workspace_path {
         clear_axis_tmpdir(&spec.cwd).await?;
+    }
+    if let Some(project) = &spec.project {
+        check_project_mountpoint(&project.target).map_err(|message| {
+            RunnerError::Internal(format!("after a call at the project path, in the runner's namespace: {message}"))
+        })?;
     }
     outcome
 }
@@ -1835,23 +2196,32 @@ async fn clear_axis_tmpdir(workspace: &Path) -> Result<(), RunnerError> {
     removed.map_err(|error| RunnerError::Internal(format!("clear {}: {error}", tmpdir.display())))
 }
 
+#[cfg(test)]
 async fn execute(
     spec: &ToolCommandSpec,
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
-    execute_under(spec, max_output_bytes, timeout_ms, None).await
+    execute_under(spec, max_output_bytes, timeout_ms, None, None).await
 }
 
-/// `execute`, with the harness profile applied in the child when there is one.
+/// `execute`, with the harness profile applied in the child when there is
+/// one, and `input` on its stdin.
 async fn execute_under(
     spec: &ToolCommandSpec,
     max_output_bytes: usize,
     timeout_ms: u64,
     profile: Option<&harness_profile::Prepared>,
+    input: Option<Vec<u8>>,
 ) -> Result<CommandOutput, RunnerError> {
-    // AXIS's {tmpdir}: the one scratch directory every lease policy grants.
-    let tmpdir = spec.cwd.join(AXIS_TMPDIR_NAME);
+    // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
+    // under the working directory the call runs in. A harness with the view
+    // keeps /tmp, so nothing of its own lands in the view.
+    let tmpdir = match &spec.project {
+        Some(project) if project.hide.is_some() => PathBuf::from("/tmp"),
+        Some(project) => project.cwd.join(AXIS_TMPDIR_NAME),
+        None => spec.cwd.join(AXIS_TMPDIR_NAME),
+    };
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -1864,13 +2234,16 @@ async fn execute_under(
         .env("TEMP", &tmpdir)
         .env("LANG", "C.UTF-8")
         .envs(&spec.env)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Own process group so a timeout or output overflow terminates the
         // whole tool process tree, not just the direct child.
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(project) = &spec.project {
+        project::install(&mut command, project)?;
+    }
     if let Some(profile) = profile {
         profile
             .install_async(&mut command, None)
@@ -1880,6 +2253,12 @@ async fn execute_under(
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
     let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    // Written while the output is read, so neither side waits on the other.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&bytes).await;
+        });
+    }
     let output = collect_child_output(&mut child, max_output_bytes, timeout_ms).await;
     // Background members of the group outlive a clean exit too.
     if let Some(group) = group {
@@ -2141,9 +2520,11 @@ mod tests {
             100,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
+        assert_eq!(command.project, None, "a call runs where it is unless it asks for the stable path");
         let axis_at = command
             .args
             .iter()
@@ -2196,6 +2577,7 @@ mod tests {
             100,
             None,
             Some(limits),
+            false,
         )
         .map(|(command, _)| command)
     }
@@ -2210,7 +2592,7 @@ mod tests {
             call_cgroup: cgroup.clone(),
             ..config()
         };
-        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None)
+        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None, false)
             .unwrap()
             .0;
         let limited = build_limited(&config, &LIMITS).unwrap();
@@ -2306,6 +2688,7 @@ mod tests {
                     args: vec!["ran".into()],
                     cwd: dir.clone(),
                     env: BTreeMap::new(),
+                    project: None,
                 },
                 procs,
             )
@@ -2327,11 +2710,145 @@ mod tests {
             args: vec!["-c".into(), r#"echo "$TMPDIR $TMP $TEMP""#.into()],
             cwd: dir.clone(),
             env: BTreeMap::new(),
+            project: None,
         };
         let output = execute(&spec, 4096, 5_000).await.unwrap();
         let tmpdir = dir.join(AXIS_TMPDIR_NAME).to_string_lossy().into_owned();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{tmpdir} {tmpdir} {tmpdir}\n"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stable_path_call_runs_in_its_lease_at_the_project_path() {
+        let root = scratch("stable-path");
+        let workspace = root.join("work");
+        std::fs::create_dir_all(workspace.join("L1/src")).unwrap();
+        let config = RunnerConfig {
+            workspace_path: workspace.clone(),
+            project_path: root.join("project"),
+            ..config()
+        };
+        let build = |cwd: &Path| {
+            build_tool_command(&config, vec!["true".into()], cwd.to_str().unwrap(), BTreeMap::new(), 100, None, None, true)
+                .map(|(command, _)| command)
+        };
+        let at_lease = build(&workspace.join("L1")).unwrap();
+        assert_eq!(
+            at_lease.project,
+            Some(ProjectMount { source: workspace.join("L1"), target: root.join("project"), cwd: root.join("project"), hide: None })
+        );
+        assert_eq!(at_lease.cwd, workspace.join("L1"), "the runner still checks and starts the call at the lease");
+        let below = build(&workspace.join("L1/src")).unwrap();
+        assert_eq!(below.project.unwrap().cwd, root.join("project/src"), "a directory in the lease keeps its place below the project path");
+        assert!(matches!(build(&workspace), Err(RunnerError::InvalidRequest(_))), "the workspace's root is no lease");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_project_path_is_outside_the_workspace() {
+        for (workspace, project) in [("/work/session", "/work/session/project"), ("/work/session/inner", "/work/session"), ("/work/session", "/")] {
+            let config = RunnerConfig { workspace_path: workspace.into(), project_path: project.into(), ..config() };
+            assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "{workspace} and {project}");
+        }
+        let config = RunnerConfig { workspace_path: "/work/session".into(), project_path: "/work/project".into(), ..config() };
+        assert!(config.validate().is_ok());
+        for view in ["/work/session/view", "/work/project/view", "/work/project", "/work"] {
+            let config = RunnerConfig { view_path: view.into(), ..config.clone() };
+            assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "the view at {view}");
+        }
+    }
+
+    #[test]
+    fn a_harness_with_the_view_starts_from_the_project_path_with_the_leases_hidden() {
+        let cfg = config();
+        let spec = harness_spec(&cfg, vec!["/harness/bin/claude".into()], "/work/project/src".into(), BTreeMap::new(), true);
+        assert_eq!(spec.cwd, PathBuf::from(DEFAULT_PROJECT_PATH), "a directory that exists in the runner's namespace");
+        assert_eq!(
+            spec.project,
+            Some(ProjectMount {
+                source: GUEST_VIEW_PATH.into(),
+                target: DEFAULT_PROJECT_PATH.into(),
+                cwd: "/work/project/src".into(),
+                hide: Some(DEFAULT_WORKSPACE_PATH.into()),
+            })
+        );
+        let plain = harness_spec(&cfg, vec!["/harness/bin/claude".into()], GUEST_HARNESS_HOME.into(), BTreeMap::new(), false);
+        assert_eq!((plain.cwd, plain.project), (PathBuf::from(GUEST_HARNESS_HOME), None));
+    }
+
+    #[tokio::test]
+    async fn a_view_operation_names_one_lease_and_needs_the_view_drive() {
+        let root = scratch("view-ops");
+        let workspace = root.join("work");
+        std::fs::create_dir_all(workspace.join("L1")).unwrap();
+        std::fs::create_dir_all(root.join("view")).unwrap();
+        std::os::unix::fs::symlink(root.join("view"), workspace.join("L2")).unwrap();
+        std::fs::write(workspace.join("file"), "x").unwrap();
+        let config = RunnerConfig { workspace_path: workspace.clone(), view_path: root.join("view"), ..config() };
+        assert_eq!(lease_dir(&config, "L1").unwrap(), workspace.join("L1"));
+        for bad in ["", ".", "..", "L1/src", "/work/session/L1", "L2", "file", "missing"] {
+            assert!(lease_dir(&config, bad).is_err(), "{bad:?}");
+        }
+        let mut state = view::ViewState::default();
+        let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
+        let Reply::Frame(RunnerResponse::Error { error, .. }) = dispatch(&config, request, &mut None, &mut state, "t").await else {
+            panic!("a scan without the view drive is refused");
+        };
+        assert_eq!(error.kind, RunnerErrorKind::Rejected);
+        assert!(error.message.contains("no view drive is mounted"), "{}", error.message);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_view_must_be_its_own_drive_and_the_harness_s() {
+        let root = scratch("view-drive");
+        std::fs::create_dir_all(root.join("view")).unwrap();
+        let cfg = RunnerConfig { view_path: root.join("view"), ..config() };
+        let error = check_view_drive(&cfg).unwrap_err();
+        assert!(error.contains("no view drive is mounted"), "{error}");
+        let missing = RunnerConfig { view_path: root.join("absent"), ..config() };
+        assert!(check_view_drive(&missing).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_project_path_must_be_an_empty_directory() {
+        let root = scratch("project-mountpoint");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(check_project_mountpoint(&project).is_ok());
+        std::fs::write(project.join("left"), "x").unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not empty"));
+        std::fs::remove_file(project.join("left")).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        std::fs::write(&project, "x").unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not a directory"));
+        std::fs::remove_file(&project).unwrap();
+        std::os::unix::fs::symlink(&root, &project).unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not a directory"), "a link is not the directory");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_stable_path_call_the_kernel_refuses_fails_to_start() {
+        // Unprivileged, the call's mount namespace is refused, and the call
+        // never runs where it was not asked to.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = scratch("stable-path-refused");
+        std::fs::create_dir_all(root.join("L1")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let spec = ToolCommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "touch ran".into()],
+            cwd: root.join("L1"),
+            env: BTreeMap::new(),
+            project: Some(ProjectMount { source: root.join("L1"), target: root.join("project"), cwd: root.join("project"), hide: None }),
+        };
+        assert!(matches!(execute(&spec, 4096, 5_000).await, Err(RunnerError::SpawnFailed(_))));
+        assert!(!root.join("L1/ran").exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     fn policy_arg(command: &ToolCommandSpec) -> PathBuf {
@@ -2360,6 +2877,7 @@ mod tests {
                 100,
                 policy,
                 None,
+                false,
             )
             .unwrap()
             .0
@@ -2471,8 +2989,13 @@ mod tests {
     #[test]
     fn harness_stays_off_the_lease_tree_and_is_not_axis() {
         let cfg = config();
-        assert!(validate_harness_cwd(Path::new("/work/session/L1"), &cfg).is_err());
-        assert!(validate_harness_cwd(Path::new(GUEST_HARNESS_HOME), &cfg).is_ok());
+        assert!(validate_harness_cwd(Path::new("/work/session/L1"), &cfg, false).is_err());
+        assert!(validate_harness_cwd(Path::new(GUEST_HARNESS_HOME), &cfg, false).is_ok());
+        assert!(validate_harness_cwd(Path::new(DEFAULT_PROJECT_PATH), &cfg, false).is_err(), "only with the view");
+        assert!(validate_harness_cwd(Path::new("/work/project/src"), &cfg, true).is_ok());
+        for elsewhere in [GUEST_HARNESS_HOME, "/work/session/L1", "/work/view", "/work/projects"] {
+            assert!(validate_harness_cwd(Path::new(elsewhere), &cfg, true).is_err(), "{elsewhere}");
+        }
         assert!(validate_harness_argv(
             &["/work/session/evil".into()],
             &cfg
@@ -2652,6 +3175,7 @@ mod tests {
             ],
             cwd: PathBuf::from("/tmp"),
             env: BTreeMap::new(),
+            project: None,
         };
         let error = execute(&spec, 4096, 200).await.unwrap_err();
         assert!(matches!(error, RunnerError::TimedOut));
@@ -2677,6 +3201,7 @@ mod tests {
             ],
             cwd: PathBuf::from("/tmp"),
             env: BTreeMap::new(),
+            project: None,
         };
         let output = execute(&spec, 4096, 5_000).await.unwrap();
         assert_eq!(output.exit_code, 0);
@@ -2751,7 +3276,7 @@ mod tests {
             ..RunnerConfig::default()
         };
 
-        let files = import_archive(&config, "inbox", io::Cursor::new(archive))
+        let imported = import_archive(&config, "inbox", io::Cursor::new(archive))
             .await
             .unwrap();
         let inbox = std::fs::symlink_metadata(workspace.join("inbox")).unwrap();
@@ -2759,7 +3284,13 @@ mod tests {
         let leaked = outside.join("note").exists();
         let refused = import_archive(&config, "../x", io::empty()).await.is_err();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(files, 1);
+        assert_eq!(imported.files, 1);
+        assert_eq!(imported.dest, Path::new("inbox"));
+        let [(path, _, file)] = imported.written.as_slice() else {
+            panic!("one file recorded");
+        };
+        assert_eq!((path.as_str(), file.size), ("note", 4));
+        assert_eq!(file.hash, format!("blake3:{}", blake3::hash(b"hi!\n").to_hex()), "hashed as it was written");
         assert!(inbox.is_dir() && !inbox.file_type().is_symlink());
         assert_eq!(written, "hi!\n");
         assert!(!leaked, "import wrote through the planted symlink");

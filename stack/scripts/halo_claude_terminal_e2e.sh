@@ -29,7 +29,8 @@
 # `session_door.mjs start --interactive` starts it and puts the terminal on
 # Claude Code's interface, which opens at its prompt with no first-run screen
 # and no marketplace install (axis_guest_claude_tty_argv, the launch's seed); a
-# typed prompt makes its run call, and after "!id" the refusal reaches the
+# typed prompt makes its run call, a double Escape opens its rewind menu
+# (the keys reach it unchanged), and after "!id" the refusal reaches the
 # developer through the door; the ledger has the attach (the kernel's uid,
 # the sandbox, the work's root lease, the size) and the detach; revoking the
 # work's lease closes the attached terminal with a notice, and the door refuses
@@ -145,6 +146,10 @@ DRIVE=(python3 "$HERE/terminal_drive.py")
 # Under its prompt Claude Code shows "? for shortcuts" in its default mode,
 # and the mode with "(shift+tab to cycle)" in the others.
 PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
+# The rewind menu's title, not /rewind's description ("... to a previous
+# point"). 2.1.317 draws its spaces as moves to a column, which screen_text
+# drops, so a space may be missing.
+REWIND_RE='Restore.{0,3}the.{0,3}code.{0,3}and/or.{0,3}conversation.{0,3}to.{0,3}the.{0,3}point'
 # Claude Code connects to the gateway's MCP server in the background, and a
 # prompt it sends before that goes without the gateway's tools: these steps
 # wait until /mcp lists the server connected, which also shows it loaded.
@@ -457,6 +462,13 @@ try {
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY3[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
+  {"wait": 20},
+  {"send": "\u001b"},
+  {"wait": 0.4},
+  {"send": "\u001b"},
+  {"expect": "$REWIND_RE", "timeout": 20},
+  {"send": "\u001b"},
+  {"wait": 2},
   {"send": "!"},
   {"wait": 1},
   {"send": "id"},
@@ -489,6 +501,11 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
       pass "T3: after \"!id\" through the door the developer was told why: a [session-door] refused line and the window title"
     else
       fail "T3: after \"!id\" through the door nothing told the developer why ($D/t3.bin)"
+    fi
+    if grep -qE "$REWIND_RE" <<<"$t3_text"; then
+      pass "T3: a double Escape through the door opened Claude Code's rewind menu"
+    else
+      fail "T3: a double Escape through the door did not open Claude Code's rewind menu ($D/t3.bin)"
     fi
     if grep -q 'Failed to install Anthropic marketplace' <<<"$t3_text"; then
       fail "T3: Claude Code still tried to install its plugin marketplace"

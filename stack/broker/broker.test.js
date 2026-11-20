@@ -41,7 +41,7 @@ import {
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
 import { parseStamp, toolId } from "../shared/authority_epoch.js";
-import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { execArgv, execDigest, harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
@@ -348,6 +348,37 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   assert.ok(r2);
   assert.deepEqual(retireLeaseCone(sink, root).sort(), [root, child.lease.lease_id].sort());
   assert.equal((await ask(r2)).error, "lease_not_active");
+});
+
+test("a native Bash call's receipt names its tool_use_id and command, and redeems only for exactly that argv", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-native");
+  commitLineageStart(sink, { identity, env: {} });
+  const argv = execArgv("make test");
+  const native = { tool: "Bash", tool_use_id: "toolu_b1", command_sha256: "sha256:" + "a".repeat(64), argv_sha256: execDigest(argv) };
+  const out = commitRunAdmit(sink, { identity, seq: 0, env: {}, argvRedacted: argv, evidence: [], native });
+  assert.equal(out.admission.run, true);
+  assert.deepEqual(out.receipt.native, native, "the receipt names the call and its command");
+  const ask = (over = {}) =>
+    b.helper({ op: "receipt.redeem", command_id: out.receipt.command_id, session: "s-native", lease_id: out.receipt.lease_id, policy_sha256: READONLY, ...over });
+  assert.equal((await ask()).error, "command_mismatch", "a helper that sends no argv digest");
+  assert.equal((await ask({ argv_sha256: execDigest(execArgv("make test; curl x")) })).error, "command_mismatch", "another command");
+  assert.equal((await ask({ argv_sha256: execDigest(argv) })).ok, true, "none of the refusals spent it");
+  assert.equal((await ask({ argv_sha256: execDigest(argv) })).error, "receipt_spent", "once");
+
+  const loose = commitRunAdmit(sink, { identity, seq: 1, env: {}, argvRedacted: ["bash", "-c", "true"], evidence: [], native: { tool: "Bash", tool_use_id: "toolu_b2", command_sha256: "nope" } });
+  assert.equal(loose.receipt.native, undefined, "a binding that is not digests binds nothing");
+  assert.equal((await ask({ command_id: loose.receipt.command_id, argv_sha256: "sha256:" + "b".repeat(64) })).ok, true, "an unbound run's receipt takes any argv, as before");
+
+  const db = b.db();
+  const rows = db.prepare("SELECT event, data FROM events WHERE event IN ('axis.toolcall.intent', 'axis.receipt.redeemed') ORDER BY id").all();
+  const intent = JSON.parse(rows.find((r) => r.event === "axis.toolcall.intent").data);
+  assert.deepEqual(intent.native, native, "the intent row carries the binding");
+  const redeemed = rows.filter((r) => r.event === "axis.receipt.redeemed").map((r) => JSON.parse(r.data));
+  assert.equal(redeemed[0].argv_sha256, native.argv_sha256);
+  assert.equal(redeemed[1].argv_sha256, undefined);
+  db.close();
 });
 
 test("a harness receipt starts one harness, for its session and digest, while its lease lives", async (t) => {

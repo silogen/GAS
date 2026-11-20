@@ -19,13 +19,16 @@ use crate::{config::BrokerConfig, HelperError};
 
 const MAX_BROKER_REPLY: usize = 64 * 1024;
 
-/// What the broker is asked for one exec.
+/// What the broker is asked for one exec. `argv_sha256` is `exec_digest` of
+/// the argv about to run: a receipt bound to one command (a native Bash
+/// call) is refused for any other.
 #[derive(Debug, Serialize)]
 pub struct Redeem<'a> {
     pub command_id: &'a str,
     pub session: &'a str,
     pub lease_id: &'a str,
     pub policy_sha256: &'a str,
+    pub argv_sha256: &'a str,
 }
 
 /// What the broker is asked for one harness start.
@@ -64,10 +67,34 @@ pub fn policy_digest(policy: &str) -> String {
         })
 }
 
+/// `sha256:<hex>` of the argv an exec runs, each field length-prefixed. The
+/// gateway computes the same (client `execDigest`) when the broker binds a
+/// receipt to one command.
+#[must_use]
+pub fn exec_digest(argv: &[String]) -> String {
+    let mut hash = Sha256::new();
+    let mut field = |text: &str| {
+        hash.update(format!("{}:", text.len()).as_bytes());
+        hash.update(text.as_bytes());
+    };
+    field("exec-v1");
+    field(&argv.len().to_string());
+    for arg in argv {
+        field(arg);
+    }
+    hash.finalize()
+        .iter()
+        .fold(String::from("sha256:"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
 /// `sha256:<hex>` of what a `start_harness` runs: argv, env, cwd and MCP
 /// config as received, whether it runs on a terminal (not the terminal's
-/// size, which changes while it runs), and the first-run state it starts
-/// with, if any. Each field is length-prefixed, so no two specs share a
+/// size, which changes while it runs), the first-run state it starts with,
+/// if any, and whether it starts with the view. Each field is
+/// length-prefixed, so no two specs share a
 /// digest. The gateway computes the same (client `harnessDigest`) when it asks
 /// the broker for the receipt.
 #[must_use]
@@ -78,6 +105,7 @@ pub fn harness_digest(
     mcp_json: Option<&str>,
     tty: bool,
     claude_json: Option<&str>,
+    view: bool,
 ) -> String {
     let mut hash = Sha256::new();
     let mut field = |text: &str| {
@@ -109,6 +137,10 @@ pub fn harness_digest(
     if let Some(seed) = claude_json {
         field("claude-json");
         field(seed);
+    }
+    // Last, and only when set, so every digest from before the view stays.
+    if view {
+        field("view");
     }
     hash.finalize()
         .iter()
@@ -195,6 +227,7 @@ mod tests {
         session: "s1",
         lease_id: "L1",
         policy_sha256: "sha256:00",
+        argv_sha256: "sha256:11",
     };
 
     fn me() -> u32 {
@@ -241,6 +274,18 @@ mod tests {
         assert_eq!(request["session"], "s1");
         assert_eq!(request["lease_id"], "L1");
         assert_eq!(request["policy_sha256"], "sha256:00");
+        assert_eq!(request["argv_sha256"], "sha256:11");
+    }
+
+    /// The same vectors as the client's execDigest test.
+    #[test]
+    fn exec_digest_matches_the_client() {
+        let argv = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            exec_digest(&argv(&["bash", "-c", "echo hi"])),
+            "sha256:c8c78f3a6f9b85a847beda9540054a20e6d7ab6167bc466fb88488a0298f6bc6"
+        );
+        assert_ne!(exec_digest(&argv(&["bash", "-c", "echo hi"])), exec_digest(&argv(&["bash", "-c echo hi"])));
     }
 
     #[tokio::test]
@@ -296,29 +341,38 @@ mod tests {
         ]);
         let mcp = Some("{\"mcpServers\":{}}");
         assert_eq!(
-            harness_digest(&argv(&["/harness/bin/claude", "-p", "hi"]), &env, Some("/home/harness"), mcp, false, None),
+            harness_digest(&argv(&["/harness/bin/claude", "-p", "hi"]), &env, Some("/home/harness"), mcp, false, None, false),
             "sha256:4b1deca250191a8b69f34b5464c7ef1f3ceda2a99dbb51b9b1293dd97263d0db"
         );
         assert_eq!(
-            harness_digest(&argv(&["/harness/bin/claude", "-p hi"]), &env, Some("/home/harness"), mcp, false, None),
+            harness_digest(&argv(&["/harness/bin/claude", "-p hi"]), &env, Some("/home/harness"), mcp, false, None, false),
             "sha256:0c8f5932e3829be314d237f78f1bdd05097745ce295b8c96ddb4dcfe5e501d90"
         );
         assert_eq!(
-            harness_digest(&argv(&["/usr/local/bin/axis-channel", "messages-probe"]), &BTreeMap::new(), None, None, false, None),
+            harness_digest(&argv(&["/usr/local/bin/axis-channel", "messages-probe"]), &BTreeMap::new(), None, None, false, None, false),
             "sha256:abe5f272677392b3431904a66d91096a908666c9a2b45d4cfa7c9d57ada98c6a"
         );
         let interactive = argv(&["/harness/bin/claude"]);
         assert_eq!(
-            harness_digest(&interactive, &env, Some("/home/harness"), mcp, false, None),
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, false, None, false),
             "sha256:c462c47691b0c4667dc5d556958306f90f0aa3eb210db26e2610d068665c5bdb"
         );
         assert_eq!(
-            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, None),
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, None, false),
             "sha256:b88bd377f497a53567aed8140af062ce5199a5e38cdd2c73cda79c87343cb31c"
         );
         assert_eq!(
-            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, Some("{\"hasCompletedOnboarding\":true}")),
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, Some("{\"hasCompletedOnboarding\":true}"), false),
             "sha256:91bc5b2535128d70debd8be91c280d694b5eea4ae3e8a8c802f77428a474b3d9"
+        );
+        assert_eq!(
+            harness_digest(&interactive, &env, Some("/work/project"), mcp, true, None, true),
+            "sha256:10bf5e8a2f6b747b41db5d765e7e6a78e242edc73a2487c5a61140caa3200c2d"
+        );
+        assert_eq!(
+            harness_digest(&interactive, &env, Some("/work/project"), mcp, true, None, false),
+            "sha256:5fa381be4a7e69707cf95dc3a74f440c2d4060a299b08d4d23a0b15c2bdedee6",
+            "the same start out of the view"
         );
     }
 
