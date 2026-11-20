@@ -31,18 +31,26 @@ is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 in for its model base URL, so the agent must let you set that URL and must
 send a model API the gateway reads: Anthropic Messages (`/v1/messages`),
 OpenAI Chat Completions (`/v1/chat/completions`) or, where it is turned on,
-OpenAI Responses (`/v1/responses`). Neither Cursor nor Devin can send its
-model calls through a gateway: Cursor's `--endpoint` replaces Cursor's own
-backend and carries Cursor's private protobuf API, not a model API, and Devin
-has no endpoint setting.
+OpenAI Responses (`/v1/responses`), from this machine. Neither Cursor nor
+cloud Devin can send its model calls through a gateway on this machine:
 
-- **Cursor**, as an MCP host, can use the `run` tool, as gaia does. GAS then
-  sandboxes and records each call made through `run`, and nothing else: not
-  Cursor's model calls, and not Cursor's own terminal and file edits, which
-  GAS cannot turn off. The ledger holds only what came through `run`.
-- **Devin** runs in its vendor's cloud. The gateway's `/mcp` listens on
-  loopback, and opening it to the internet is not a supported setup, so
-  Devin cannot reach the `run` tool either. GAS does not support it.
+- **Cursor.** The CLI's `--endpoint` replaces Cursor's own backend and
+  carries Cursor's private protobuf API, not a model API. The IDE's
+  "Override OpenAI Base URL" does send Chat Completions, but from Cursor's
+  servers, which build the prompt first, so the URL must be reachable from
+  the internet and a gateway on loopback never sees the call. Opening the
+  gateway to the internet is not a supported setup, and the prompt would
+  still be built outside GAS. As an MCP host, Cursor can use the `run` tool,
+  as gaia does. GAS then sandboxes and records each call made through `run`,
+  and nothing else: not Cursor's model calls, and not Cursor's own terminal
+  and file edits, which GAS cannot turn off. The ledger holds only what came
+  through `run`.
+- **Devin** in its vendor's cloud has no endpoint setting and cannot reach
+  the gateway's `/mcp`, which listens on loopback. GAS does not support it.
+  Air-gapped Devin (Desktop and CLI) reads its model endpoints from a models
+  file that may name a loopback Chat Completions or Responses URL, so its
+  model calls could reach the gateway. That has not been tried with GAS, and
+  until it is, it is not supported.
 
 > **AXIS *contains* every call at execution time. SQLite records *what
 > happened*.**
