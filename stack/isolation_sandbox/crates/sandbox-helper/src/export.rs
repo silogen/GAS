@@ -724,6 +724,10 @@ mod tests {
             ".EnvRC",
             ".MCP.JSON",
             ".Mise.Toml",
+            "src/__pycache__/mod.cpython-312.pyc",
+            "SRC/__PyCache__/Mod.cpython-312.pyc",
+            "mod.pyc",
+            "pkg/legacy.pyo",
         ] {
             assert!(is_refused_path(Path::new(path)), "{path}");
         }
@@ -749,6 +753,8 @@ mod tests {
             "docs/devcontainer.md",
             "docs/.venvrc.md",
             "venv/notes.md",
+            "src/mod.py",
+            "docs/__pycache__.md",
         ] {
             assert!(!is_refused_path(Path::new(path)), "{path}");
         }
