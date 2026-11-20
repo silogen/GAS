@@ -178,10 +178,12 @@ test("the encoding: ids as bytes, times in nanoseconds, every attribute type, li
   assert.deepEqual(s.status, { message: "lease_revoked", code: 2 });
 });
 
-test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat, a tool call as execute_tool, refusals as errors; no text, and untraced rows are no span", () => {
+test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat, a tool call as execute_tool, refusals as errors; every span of a turn under its root, the ledger's parent a link; no text, and untraced rows are no span", () => {
   const rows = TURN().map((data, i) => ({ id: i + 1, data }));
   const traceEnd = (t) => (t === T ? 1009.5 : null);
-  const by = Object.fromEntries(rows.map((r) => [r.id, spanOfRow(r, { traceEnd })]));
+  const turnRoot = (t) => (t === T ? ROOT : null);
+  const toolName = (id) => (id === "toolu_01" ? "run" : null);
+  const by = Object.fromEntries(rows.map((r) => [r.id, spanOfRow(r, { traceEnd, turnRoot, toolName })]));
 
   const root = by[2].span;
   assert.deepEqual([root.traceId, root.spanId, root.parentSpanId, root.name], [T, ROOT, null, "invoke_agent"],
@@ -196,12 +198,24 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.equal(chat.span.attributes["gen_ai.usage.input_tokens"], 41);
   assert.deepEqual(chat.span.attributes["gen_ai.response.finish_reasons"], ["tool_use"]);
   assert.equal(chat.span.attributes["gen_ai.input.messages"], '[{"role":"user","content":"[withheld by GAS: 2 messages, 148 chars]"}]');
-  assert.equal(chat.span.attributes["gen_ai.output.messages"], '[{"role":"assistant","content":"[withheld by GAS: 63 chars]"}]');
+  assert.deepEqual(JSON.parse(chat.span.attributes["gen_ai.output.messages"]), [{
+    role: "assistant", content: "[withheld by GAS: 63 chars]",
+    tool_calls: [{ id: "toolu_01", type: "function", function: { name: "run", arguments: "[withheld by GAS: the arguments]" } }],
+  }], "the calls it asked for, by id and tool, without their arguments");
+  assert.equal(by[6].span.attributes["gen_ai.output.messages"], '[{"role":"assistant","content":"[withheld by GAS: ? chars]"}]',
+    "a model call that asked for no tool names none");
   assert.deepEqual(chat.resource, { ...resource, "splunk_ao.session.id": S });
   assert.equal(chat.span.status, null);
+  assert.deepEqual(chat.span.links, [], "already under the root: nothing to keep");
 
   const call = by[4].span;
-  assert.deepEqual([call.name, call.parentSpanId], ["execute_tool run", "b1b1b1b1b1b1b1b1"], "under the request that asked for it");
+  assert.deepEqual([call.name, call.parentSpanId], ["execute_tool run", ROOT], "beside the request that asked for it, as a model call has no children");
+  assert.deepEqual(call.links, [{ traceId: T, spanId: "b1b1b1b1b1b1b1b1", attributes: { "gas.link.type": "caused_by" } }],
+    "the request that asked for it, the call's parent in the ledger, as a link");
+  assert.deepEqual([by[5].span.parentSpanId, by[5].span.links[0]?.spanId], [ROOT, "c1c1c1c1c1c1c1c1"], "a result: under the root, linked to its call");
+  const unknownRoot = spanOfRow(rows[3]).span;
+  assert.deepEqual([unknownRoot.parentSpanId, unknownRoot.links], ["b1b1b1b1b1b1b1b1", []], "with no turn root known, the parent as written");
+  assert.match(spanOfRow(rows[2]).span.attributes["gen_ai.output.messages"], /"name":"unknown"/, "a call whose tool is not known yet");
   assert.equal(call.attributes["gen_ai.tool.call.id"], "toolu_01");
   assert.equal(call.attributes["gen_ai.tool.call.arguments"], '{"argv":["bash","-c","make test"]}');
   assert.equal(call.attributes["gen_ai.tool.call.result"], '{"withheld_by":"GAS","outcome":"ok","exit":0}');
@@ -227,7 +241,7 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.equal(groupByResource(rows.map((r) => by[r.id]).filter(Boolean)).length, 2, "one resource per service and session");
 });
 
-test("every traced row reaches the receiver as protobuf with the key, project and agent stream; a re-run sends only new rows", async () => {
+test("every traced row reaches the receiver as protobuf with the key, project and agent stream; no span is under a model call; a re-run sends only new rows", async () => {
   const { rx, dbPath, otlp, cleanup } = await fixture();
   try {
     const events = TURN();
@@ -246,7 +260,15 @@ test("every traced row reaches the receiver as protobuf with the key, project an
     ]);
     const root = spans.find((s) => s.name === "invoke_agent");
     assert.equal(root.end, 1_009_500_000_000n, "the root ends at the turn's last row in the ledger, not of its page");
-    assert.ok(spans.filter((s) => s.traceId === T && s.spanId !== ROOT).every((s) => s.parentSpanId), "every row of the turn has its parent");
+    assert.deepEqual([...new Set(spans.filter((s) => s.traceId === T && s.spanId !== ROOT).map((s) => s.parentSpanId))], [ROOT],
+      "every span of the turn is under its root, though the ledger has the call under its request");
+    const chats = new Set(spans.filter((s) => s.name.startsWith("chat")).map((s) => s.spanId));
+    assert.ok(!spans.some((s) => chats.has(s.parentSpanId)), "no span is under a model call");
+    const call = spans.find((s) => s.attributes["gen_ai.tool.call.id"] === "toolu_01");
+    assert.deepEqual(call.links, [{ traceId: T, spanId: "b1b1b1b1b1b1b1b1", attributes: { "gas.link.type": "caused_by" } }]);
+    const asked = spans.find((s) => s.spanId === "b1b1b1b1b1b1b1b1");
+    assert.equal(JSON.parse(asked.attributes["gen_ai.output.messages"])[0].tool_calls[0].function.name, "run",
+      "the tool named from the ledger's call row");
     assert.equal(await readFile(otlpWatermarkPath(dbPath), "utf8"), `9 ${events[8].event_id}\n`);
 
     assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 0, untraced: 0, rejected: 0, watermark: 9, error: null });

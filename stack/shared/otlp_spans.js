@@ -17,6 +17,14 @@
 //                        It ends at the last row of the turn's trace so far
 //   any other row        a span named after its event, at its time
 //
+// Every span of a turn is a child of the turn's root. The ledger's parents are
+// causal (a tool call under the model request that asked for it, its result
+// under the call), but Splunk Agent Observability gives a model call's span no
+// children, as the GenAI conventions put chat and execute_tool side by side
+// under invoke_agent. The ledger's parent, where it is not the root, is kept
+// as a link of type `caused_by`, and a model call's output names the tool
+// calls it asked for.
+//
 // The ledger never holds a prompt, a completion or a tool's output, and these
 // spans do not either: the input and output attributes the receiver requires
 // say what was withheld and how large it was. A row without a trace and span
@@ -48,9 +56,25 @@ function error(type, message = type) {
   return { status: { code: STATUS_CODE.ERROR, message: String(message) }, attributes: { "error.type": String(type) } };
 }
 
-function chat(e) {
+/** The tool and call id of a row that runs a tool, or null. */
+export function toolCallOf(e) {
+  return TOOL_ROWS[e?.event]?.(e) ?? null;
+}
+export const TOOL_EVENTS = Object.freeze(Object.keys(TOOL_ROWS));
+
+function chat(e, toolName) {
   const r = e.request ?? {};
   const res = e.result ?? {};
+  const asked = (Array.isArray(res.tool_use_ids) ? res.tool_use_ids : []).filter((id) => typeof id === "string" && id);
+  const output = {
+    role: "assistant",
+    content: withheld(plural(res.completion_chars, "char")),
+    ...(asked.length ? {
+      tool_calls: asked.map((id) => ({
+        id, type: "function", function: { name: toolName(id) ?? "unknown", arguments: withheld("the arguments") },
+      })),
+    } : {}),
+  };
   const model = e.attributes?.["gen_ai.request.model"] ?? r.model ?? null;
   const failed = e.request?.refusal?.reason ? error(e.request.refusal.reason)
     : res.status >= 400 ? error(res.status, `HTTP ${res.status}`)
@@ -64,7 +88,7 @@ function chat(e) {
       "gen_ai.operation.name": "chat",
       "gen_ai.provider.name": e.attributes?.["gen_ai.provider.name"] ?? "unknown",
       "gen_ai.input.messages": messages("user", withheld(`${plural(r.messages, "message")}, ${plural(r.prompt_chars, "char")}`)),
-      "gen_ai.output.messages": messages("assistant", withheld(plural(res.completion_chars, "char"))),
+      "gen_ai.output.messages": JSON.stringify([output]),
       ...failed?.attributes,
     },
     status: failed?.status,
@@ -100,7 +124,6 @@ function tool(e, [toolName, callId]) {
 function turnRoot(e, end) {
   return {
     spanId: e.parent_span_id,
-    parentSpanId: null,
     name: "invoke_agent",
     kind: SPAN_KIND.INTERNAL,
     end,
@@ -120,21 +143,30 @@ function turnRoot(e, end) {
  * The span of one ledger row, or null when the row has no trace and span.
  *
  * @param {{ id: number, data: object }} row
- * @param {{ traceEnd?: (traceId: string) => number|null }} ctx
+ * @param {{ traceEnd?: (traceId: string) => number|null, turnRoot?: (traceId: string) => string|null,
+ *           toolName?: (toolUseId: string) => string|null }} ctx
  *   `traceEnd`: the time of the last row of a trace in the ledger, which ends
- *   a turn's root span
+ *   a turn's root span; `turnRoot`: the root span of a trace's turn, which
+ *   every span of the turn is under (the parent as written when unknown);
+ *   `toolName`: the tool a call id ran, named in a model call's output
  * @returns {{ resource: object, span: object }|null}
  */
-export function spanOfRow({ id, data: e }, { traceEnd = () => null } = {}) {
+export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: rootOf = () => null, toolName = () => null } = {}) {
   if (!TRACE.test(e?.trace_id ?? "")) return null;
   const root = e.event === "llm.turn_classified";
   if (!SPAN.test((root ? e.parent_span_id : e.span_id) ?? "")) return null;
   const toolRow = TOOL_ROWS[e.event];
   const shape = root
     ? turnRoot(e, traceEnd(e.trace_id))
-    : e.event === "llm.request" ? chat(e)
+    : e.event === "llm.request" ? chat(e, toolName)
       : toolRow ? tool(e, toolRow(e))
         : { name: e.event, kind: SPAN_KIND.INTERNAL, attributes: {} };
+  const written = SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
+  const turn = root ? null : rootOf(e.trace_id);
+  const parentSpanId = root ? null : SPAN.test(turn ?? "") ? turn : written;
+  const causedBy = !root && written && written !== parentSpanId
+    ? [{ traceId: e.trace_id, spanId: written, attributes: { "gas.link.type": "caused_by" } }]
+    : [];
   const session = e.identity?.session ?? null;
   const time = Number(e.time);
   const start = Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
@@ -144,7 +176,7 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null } = {}) {
     span: {
       traceId: e.trace_id,
       spanId: shape.spanId ?? e.span_id,
-      parentSpanId: "parentSpanId" in shape ? shape.parentSpanId : SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null,
+      parentSpanId,
       name: shape.name,
       kind: shape.kind,
       startNs: nanos(start),
@@ -161,9 +193,9 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null } = {}) {
         "gas.campaign_id": e.campaign_id ?? null,
         "gas.data": JSON.stringify(e),
       },
-      links: (Array.isArray(e.links) ? e.links : [])
+      links: [...causedBy, ...(Array.isArray(e.links) ? e.links : [])
         .filter((l) => TRACE.test(l?.trace_id ?? "") && SPAN.test(l?.span_id ?? ""))
-        .map((l) => ({ traceId: l.trace_id, spanId: l.span_id, attributes: l.attributes ?? {} })),
+        .map((l) => ({ traceId: l.trace_id, spanId: l.span_id, attributes: l.attributes ?? {} }))],
       status: shape.status ?? null,
     },
   };

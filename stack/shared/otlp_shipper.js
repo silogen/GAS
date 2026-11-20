@@ -24,7 +24,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { encodeExportTraceRequest } from "./otlp_proto.js";
-import { groupByResource, spanOfRow } from "./otlp_spans.js";
+import { groupByResource, spanOfRow, TOOL_EVENTS, toolCallOf } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -113,6 +113,28 @@ export async function shipOtlp({
       "SELECT MAX(json_extract(data, '$.time')) AS t FROM events WHERE json_extract(data, '$.trace_id') = ?",
     );
     const traceEnd = (traceId) => lastOfTrace.get(traceId)?.t ?? null;
+    const rootOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.parent_span_id') AS root FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.turn_classified', 'llm.request')
+        ORDER BY json_extract(data, '$.event') = 'llm.turn_classified' DESC, id LIMIT 1`,
+    );
+    const callRow = db.prepare(
+      `SELECT data FROM events
+        WHERE json_extract(data, '$.event') IN (${TOOL_EVENTS.map(() => "?").join(", ")})
+          AND ? IN (json_extract(data, '$.harness.tool_use_id'), json_extract(data, '$.call.tool_use_id'),
+                    json_extract(data, '$.fetch.tool_use_id'), json_extract(data, '$.search.tool_use_id'),
+                    json_extract(data, '$.subagent.tool_use_id'))
+        ORDER BY id LIMIT 1`,
+    );
+    const cached = (fn) => {
+      const seen = new Map();
+      return (k) => (seen.has(k) ? seen.get(k) : seen.set(k, fn(k)).get(k));
+    };
+    const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
+    const toolName = cached((toolUseId) => {
+      const row = callRow.get(...TOOL_EVENTS, toolUseId);
+      return row ? (toolCallOf(JSON.parse(row.data))?.[0] ?? null) : null;
+    });
     const totals = { spans: 0, untraced: 0, withheld: 0, rejected: 0 };
     const result = (error) => {
       const { withheld, ...rest } = totals;
@@ -123,7 +145,7 @@ export async function shipOtlp({
       const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
-      const converted = sending.map((r) => spanOfRow(r, { traceEnd })).filter(Boolean);
+      const converted = sending.map((r) => spanOfRow(r, { traceEnd, turnRoot, toolName })).filter(Boolean);
       if (converted.length) {
         const body = encodeExportTraceRequest(groupByResource(converted));
         const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });

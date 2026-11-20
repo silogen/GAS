@@ -2781,8 +2781,8 @@ as protobuf (`ExportTraceServiceRequest`, `application/x-protobuf`;
 `shared/otlp_proto.js`, no package). Like the HEC copy, it only reads the
 ledger, which stays the record.
 
-- **Each row a span, with its own ids.** A row's `trace_id`, `span_id`,
-  `parent_span_id` and `links` (§8.2) are the span's. `llm.request` is
+- **Each row a span, with its own ids.** A row's `trace_id`, `span_id` and
+  `links` (§8.2) are the span's. `llm.request` is
   `chat <model>` (kind `CLIENT`), from `time − result.duration_ms` to `time`,
   with its `gen_ai.*` attributes. `axis.toolcall` is
   `execute_tool <tool.name>`, with `gen_ai.tool.call.id` (the harness's
@@ -2799,6 +2799,21 @@ ledger, which stays the record.
   ledger when it is sent. A turn sent while it runs keeps the end it had then.
   A turn with no `llm.turn_classified` (the two-process connector) has no root
   span.
+- **Every span of a turn under its root.** The ledger's parents are causal: a
+  tool call is under the `llm.request` that asked for it, and its
+  `llm.ingress` under the call (§8.2). Splunk Agent Observability gives a model
+  call's span no children, and the GenAI conventions put `chat` and
+  `execute_tool` side by side under `invoke_agent`, so every span of a turn is
+  sent as a child of the turn's root, the `parent_span_id` of its
+  `llm.turn_classified`, or of its first `llm.request` when it has none. A
+  row's `parent_span_id`, where it is not that root, is kept as the span's
+  first link, with `gas.link.type` `caused_by`. A trace with neither row (a
+  session's own trace) keeps the parents as written.
+- **The calls a model call asked for.** `gen_ai.output.messages` of a model
+  call names the calls in its `result.tool_use_ids`:
+  `{"role":"assistant","content":"[withheld by GAS: …]","tool_calls":[{"id":"toolu_01","type":"function","function":{"name":"run","arguments":"[withheld by GAS: the arguments]"}}]}`,
+  the tool taken from the ledger's call row with that id, `unknown` when that
+  row is not in the ledger yet.
 - **No content.** The ledger holds no prompt, completion or tool output (§6),
   and the receiver requires input and output attributes, so these say what
   was withheld: `gen_ai.input.messages`
