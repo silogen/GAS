@@ -52,9 +52,9 @@ function chat(e) {
   const r = e.request ?? {};
   const res = e.result ?? {};
   const model = e.attributes?.["gen_ai.request.model"] ?? r.model ?? null;
-  const failed = e.decision && e.decision !== "allow"
-    ? error(e.request?.refusal?.reason ?? e.decision)
-    : res.status >= 400 ? error(res.status, `HTTP ${res.status}`) : null;
+  const failed = e.request?.refusal?.reason ? error(e.request.refusal.reason)
+    : res.status >= 400 ? error(res.status, `HTTP ${res.status}`)
+      : e.decision && e.decision !== "allow" ? error(e.decision) : null;
   return {
     name: model ? `chat ${model}` : "chat",
     kind: SPAN_KIND.CLIENT,

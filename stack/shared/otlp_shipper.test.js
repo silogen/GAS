@@ -212,6 +212,15 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.deepEqual(refused.status, { code: STATUS_CODE.ERROR, message: "lease_revoked" });
   assert.equal(refused.attributes["error.type"], "lease_revoked");
   assert.equal(by[8], null, "the broker's row names only a lease: no trace, no span");
+  const upstream = (decision, result, request = {}) =>
+    spanOfRow({ id: 99, data: { ...rows[2].data, decision, result, request: { ...rows[2].data.request, ...request } } }).span;
+  assert.deepEqual(
+    [upstream("unknown", { status: 502 }).attributes["error.type"], upstream("unknown", { status: 502 }).status],
+    ["502", { code: STATUS_CODE.ERROR, message: "HTTP 502" }],
+    "an upstream failure names its status, not the gateway's word for it",
+  );
+  assert.equal(upstream("refused", { status: 403 }, { refusal: { reason: "ungoverned_tool" } }).attributes["error.type"], "ungoverned_tool");
+  assert.equal(upstream("allow", { status: 200 }).status, null);
   assert.equal(by[5].span.name, "llm.ingress");
   assert.equal(by[5].span.attributes["gas.layer"], "work");
   assert.deepEqual(JSON.parse(by[5].span.attributes["gas.data"]), rows[4].data, "the row as written");

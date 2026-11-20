@@ -2805,9 +2805,11 @@ ledger, which stays the record.
   `[{"role":"user","content":"[withheld by GAS: 2 messages, 148 chars]"}]`,
   `gen_ai.output.messages` the completion's size, `gen_ai.tool.call.result`
   the outcome and exit code.
-- **Refusals are errors.** A refused model call, a blocked tool call
-  (`decision: block`) or one that did not end `ok` has status `ERROR` and
-  `error.type` (the block reason or outcome).
+- **Refusals are errors.** A model call the gateway refused, or one the
+  upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
+  unreachable), a blocked tool call (`decision: block`) or one that did not end
+  `ok` has status `ERROR` and `error.type`: the refusal reason, the HTTP
+  status, the block reason or the outcome.
 - **Rows with no trace.** A row without a `trace_id` and `span_id` (the
   broker's rows that name only a lease, §8.2) is no span; the run counts them.
 - **Catching up.** Rows go in `id` order after a watermark of their own,
