@@ -641,9 +641,11 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
   child.stderr.pipe(process.stderr);
   const exited = new Promise((resolve) => child.on("exit", resolve));
   try {
-    for (let i = 0; i < 300 && !existsSync(sock) && child.exitCode === null; i++) await sleep(100);
+    const waitS = Number(process.env.HELPER_WAIT_S || 120);
+    for (let i = 0; i < waitS * 10 && !existsSync(sock) && child.exitCode === null; i++) await sleep(100);
     if (!existsSync(sock)) {
-      check(false, `the sandbox helper started with this branch's rootfs (exit ${child.exitCode}; its log is in the gateway log)`);
+      const why = child.exitCode === null ? `did not listen within ${waitS} s (HELPER_WAIT_S)` : `exited ${child.exitCode} before it listened`;
+      check(false, `the sandbox helper started with this branch's rootfs: it ${why}; its log is in the gateway log`);
       return;
     }
     const cg = "/sys/fs/cgroup/gas-call";

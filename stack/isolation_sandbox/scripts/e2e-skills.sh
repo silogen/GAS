@@ -73,12 +73,12 @@ start_helper() { # NAME DIGEST SNAPSHOT_TEMPLATE: starts the helper, or returns 
 EOF
   RUST_LOG="${RUST_LOG:-info}" "$BIN/sandbox-helper" --config "$work/$name/helper.json" > "$work/$name/helper.log" 2>&1 &
   helper_pid=$!
-  for _ in $(seq 1 200); do
+  for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do
     [ -S "$work/$name/helper.sock" ] && return 0
     kill -0 "$helper_pid" 2>/dev/null || { wait "$helper_pid" 2>/dev/null || true; helper_pid=""; return 1; }
     sleep 0.1
   done
-  echo "helper $name neither started nor exited" >&2
+  echo "helper $name neither listened nor exited within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)" >&2
   return 1
 }
 

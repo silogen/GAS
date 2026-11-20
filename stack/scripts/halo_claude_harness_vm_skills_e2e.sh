@@ -177,9 +177,11 @@ cat > "$V/helper/helper.json" <<EOF
 }
 EOF
 RUST_LOG=info "$SKILLS_HELPER" --config "$V/helper/helper.json" 2> "$D/helper.log" </dev/null &
-PIDS+=($!)
-for _ in $(seq 1 300); do [ -S "$V/helper/helper.sock" ] && break; sleep 0.1; done
-[ -S "$V/helper/helper.sock" ] || { fail "no helper socket ($D/helper.log)"; tail -5 "$D/helper.log"; exit 1; }
+helper_pid=$!
+PIDS+=("$helper_pid")
+for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do [ -S "$V/helper/helper.sock" ] && break; kill -0 "$helper_pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$helper_pid" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
+[ -S "$V/helper/helper.sock" ] || { fail "the sandbox helper $HELPER_WHY ($D/helper.log)"; tail -5 "$D/helper.log"; exit 1; }
 grep -q "skills image ready" "$D/helper.log" \
   && pass "the helper is up with the set's drive and $("$CLAUDE_HARNESS_TREE/bin/claude" --version 2>/dev/null | head -1) as /harness" \
   || fail "the helper packed no skills image ($D/helper.log)"

@@ -389,10 +389,11 @@ EOF
   helper_pid=$!
   PIDS+=("$helper_pid")
   for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do [ -S "$V/helper/helper.sock" ] && break; kill -0 "$helper_pid" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$helper_pid" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
   if [ -S "$V/helper/helper.sock" ]; then
     pass "vm: the sandbox helper is up ($("$CLAUDE_HARNESS_TREE/bin/claude" --version 2>/dev/null | head -1) as /harness)"
   else
-    fail "vm: no helper socket within ${HELPER_WAIT_S:-120} s, HELPER_WAIT_S ($D/vm-helper.log)"
+    fail "vm: the sandbox helper $HELPER_WHY ($D/vm-helper.log)"
     vm_ready=0
   fi
 fi
