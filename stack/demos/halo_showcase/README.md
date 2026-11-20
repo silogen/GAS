@@ -1,0 +1,84 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# The Halo showcase: real work in one window, what GAS stopped in the other
+
+A coding agent on a local model fixes a real issue in a real repository on a
+Strix Halo, and GAS pushes the fix to GitHub. Beside it, the guard window shows,
+as it happens, every call GAS stopped, why, and which layer stopped it: Cisco
+DefenseClaw, AXIS and the session microVM, or the rest of GAS (the lease gate,
+state isolation, the approval and the publish gate). One lease is revoked in
+the middle of the work, and the window shows how much work the revoke kept
+that a restart would have redone.
+
+The work is the developer day ([`../developer_day/`](../developer_day/README.md))
+on `gas-demo-logdates`, served by the local model on Lemonade
+(`LOCAL_MODEL=1`). It is a real repository and a real issue, not a SWE-bench
+instance.
+
+## The guard window
+
+```bash
+node guard_board.mjs --db AUDIT_DB [--campaign ID] [--evidence DIR] [--port 8787]
+```
+
+It reads the ledger, read-only, once a second, and follows the newest work in
+it unless `--campaign` names one. Every row on the page is a ledger row, or a
+file in `--evidence`, which holds what the ledger cannot say on its own: the
+reason a lease was revoked, each attack's effect check, the same bytes put to
+each layer alone, the measured restart run, the run without GAS, and the
+witness check (`guard_board.mjs` names each file).
+
+| On the page | From |
+| --- | --- |
+| Leases, their state, calls allowed and stopped | `leases`, `lease_commands`, `axis.toolcall` |
+| A call stopped and who stopped it | `axis.toolcall` with `decision=block`: the refusing engines of `admission.engine.engines` (`defenseclaw` is Cisco, `amd-rules` is GAS), otherwise the layer its `block_reason` belongs to |
+| A file not synced back from the VM | `axis.sandbox_release` `sync_back.skipped` |
+| Work kept by a revoke | the work's allowed calls, tokens and seconds up to the revoke, less those of the revoked lease and its descendants |
+
+A lease the broker retires when its turn ends (`retire:<id>`) is shown as
+ended, not revoked, and keeps nothing. The kept work is computed from one
+ledger; the measured restart run, when there is one, is shown next to it and
+is not mixed into it.
+
+## Try it on Halo
+
+The developer day with the local model, up to the fix and its export, with the
+guard window open on its ledger:
+
+```bash
+# on Halo, terminal 1
+LOCAL_MODEL=1 STOP_AFTER=4 PAUSE=1 bash stack/demos/developer_day/halo-demo.sh gas-showcase.bundle
+
+# on Halo, terminal 2, once terminal 1 is past "The build and its inputs"
+W=~/gas-demo/halo-demo-run
+node $W/build/stack/demos/halo_showcase/guard_board.mjs --db $W/run/audit.db
+
+# on the laptop
+ssh -L 8787:127.0.0.1:8787 <halo>      # then open http://127.0.0.1:8787/
+```
+
+`STOP_AFTER=5` adds the poisoned comment, which the window shows stopped by
+Cisco DefenseClaw and the AMD rules; `STOP_AFTER=6` the push held for the
+approver.
+
+## Tests
+
+```bash
+cd stack && node --test demos/halo_showcase/guard_board.test.js
+```
+
+The ledger in the test is written by the gateway's own `SqliteSink`.
+
+## Not here yet
+
+- The work split between subagents on leases of their own, one revoked
+  for a reason, its retry refused, its notes unreadable to its sibling, and a
+  lease that replaces it.
+- The attacks beyond the comment's `curl | sh`, each with an effect check, and
+  the same bytes put to each layer alone, as the four-layer experiment does.
+- The measured restart run, the same attacks with no GAS, the witness check,
+  and a revoke button on the page.

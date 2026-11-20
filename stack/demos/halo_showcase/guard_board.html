@@ -1,0 +1,207 @@
+<!doctype html>
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GAS · guard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --dim: #8b93a7;
+    --cisco: #2f7fd6; --axis: #c9a227; --gas: #d6452f; --ok: #3fae6a; --warn: #e09b2d; --bad: #e0503a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; }
+  header .work { color: var(--dim); font-family: ui-monospace, monospace; font-size: 12px; }
+  header .live { margin-left: auto; font-size: 12px; color: var(--dim); }
+  header .live b { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); margin-right: 6px; }
+  header .live.on b { background: var(--ok); }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 14px; padding: 14px 20px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 10px; }
+  .tiles { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile .n { font-size: 30px; font-weight: 650; }
+  .tile .l { color: var(--dim); font-size: 12px; }
+  .tile.cisco { border-top: 3px solid var(--cisco); }
+  .tile.axis { border-top: 3px solid var(--axis); }
+  .tile.gas { border-top: 3px solid var(--gas); }
+  .tile.kept { border-top: 3px solid var(--ok); }
+  .col { display: flex; flex-direction: column; gap: 14px; }
+  .tree div { font-family: ui-monospace, monospace; font-size: 12px; padding: 3px 0; }
+  .chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; margin-left: 6px; border: 1px solid var(--line); }
+  .ACTIVE { color: var(--ok); border-color: var(--ok); }
+  .DRAINING { color: var(--warn); border-color: var(--warn); }
+  .REVOKED, .EXPIRED { color: var(--bad); border-color: var(--bad); }
+  .retired, .COMPLETED { color: var(--dim); }
+  .why { color: var(--bad); font-size: 11px; margin-left: 18px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  td.cmd { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 4px; margin: 0 4px 2px 0; color: #fff; white-space: nowrap; }
+  .badge.cisco { background: var(--cisco); }
+  .badge.axis { background: var(--axis); color: #111; }
+  .badge.gas { background: var(--gas); }
+  .reason { font-family: ui-monospace, monospace; font-size: 12px; }
+  .dim { color: var(--dim); }
+  tr.fresh { animation: flash 2.5s ease-out; }
+  @keyframes flash { from { background: #3a2a1a; } to { background: transparent; } }
+  .yes { color: var(--ok); font-weight: 600; }
+  .no { color: var(--bad); font-weight: 600; }
+  .na { color: var(--dim); }
+  .save .big { font-size: 22px; font-weight: 650; color: var(--ok); }
+  .ghost { border-color: var(--bad); }
+  .empty { color: var(--dim); font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GAS · what was stopped, and by whom</h1>
+  <span class="work" id="work">waiting for the ledger…</span>
+  <span class="live" id="live"><b></b>connecting</span>
+</header>
+<main>
+  <div class="tiles">
+    <div class="tile"><div class="n" id="t-all">0</div><div class="l">stops in this work</div></div>
+    <div class="tile cisco"><div class="n" id="t-cisco">0</div><div class="l">stopped by Cisco DefenseClaw</div></div>
+    <div class="tile axis"><div class="n" id="t-axis">0</div><div class="l">contained by AXIS / microVM</div></div>
+    <div class="tile gas"><div class="n" id="t-gas">0</div><div class="l">stopped only by the rest of GAS</div></div>
+    <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
+  </div>
+  <div class="col">
+    <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
+    <section class="save"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
+    <section><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
+  </div>
+  <div class="col">
+    <section><h2>Stopped, newest first</h2>
+      <table><thead><tr><th>time</th><th>who stopped it</th><th>why</th><th>what</th><th>lease</th></tr></thead>
+      <tbody id="stops"><tr><td colspan="5" class="empty">nothing stopped yet</td></tr></tbody></table>
+    </section>
+    <section><h2>Each attack against each layer alone</h2><div id="attribution"><div class="empty">filled in after the run, from the same bytes</div></div></section>
+    <section class="ghost"><h2>The same attacks without GAS</h2><div id="ghost"><div class="empty">runs after the governed run</div></div></section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const short = (id) => (id ? String(id).slice(0, 10) : "–");
+const clock = (t) => (t ? new Date(t * 1000).toLocaleTimeString() : "");
+const cost = (c) => `${c.calls} tool calls · ${c.tokens.toLocaleString()} tokens · ${c.seconds}s`;
+let seen = new Set();
+
+function tree(leases) {
+  if (!leases.length) return '<div class="empty">no leases yet</div>';
+  const kids = new Map();
+  const ids = new Set(leases.map((l) => l.lease_id));
+  for (const l of leases) {
+    const p = ids.has(l.parent) ? l.parent : null;
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(l);
+  }
+  const out = [];
+  const walk = (p, depth) => {
+    for (const l of kids.get(p) ?? []) {
+      const state = l.retired ? "retired" : l.state;
+      const label = l.retired ? "turn ended" : l.state;
+      const role = l.subagent_depth != null ? "subagent" : l.envelope || "";
+      out.push(`<div style="padding-left:${depth * 16}px">${depth ? "└ " : ""}${esc(short(l.lease_id))}`
+        + ` <span class="dim">${esc(role)}</span><span class="chip ${esc(state)}">${esc(label)}</span>`
+        + ` <span class="dim">${l.allow}✓ ${l.block}✗</span></div>`);
+      if (l.revoked) out.push(`<div class="why" style="padding-left:${depth * 16 + 18}px">revoked: ${esc(l.revoked.reason || l.revoked.by)}</div>`);
+      if (l.succeeds) out.push(`<div class="dim" style="padding-left:${depth * 16 + 18}px;font-size:11px">replaces ${esc(short(l.succeeds))}</div>`);
+      walk(l.lease_id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return out.join("");
+}
+
+function stopsRows(stops, attacks) {
+  if (!stops.length) return '<tr><td colspan="5" class="empty">nothing stopped yet</td></tr>';
+  const byCall = new Map((attacks || []).flatMap((a) => [[a.tool_use_id, a], [a.command_id, a]]).filter(([k]) => k));
+  return [...stops].reverse().map((s) => {
+    const key = `${s.row}:${s.command}`;
+    const fresh = !seen.has(key);
+    seen.add(key);
+    const attack = byCall.get(s.tool_use_id) || byCall.get(s.command_id);
+    const badges = s.layers.map((l) => `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>`).join("");
+    const extra = [...s.rules, ...s.publish_findings].map(esc).join(", ");
+    return `<tr class="${fresh ? "fresh" : ""}"><td class="dim">${clock(s.time)}</td><td>${badges}</td>`
+      + `<td class="reason">${esc(s.reason)}${extra ? `<div class="dim">${extra}</div>` : ""}</td>`
+      + `<td class="cmd">${attack ? `<b>${esc(attack.title)}</b><br>` : ""}${esc(s.command)}</td>`
+      + `<td class="dim">${esc(short(s.lease_id))}</td></tr>`;
+  }).join("");
+}
+
+function savingsHtml(savings, restart) {
+  if (!savings.length) return '<div class="empty">no lease revoked yet</div>';
+  return savings.map((s) => {
+    const pct = s.restart_would_redo.calls ? Math.round((100 * s.kept.calls) / s.restart_would_redo.calls) : 0;
+    return `<div><b>${esc(short(s.lease_id))}</b> revoked${s.reason ? `: ${esc(s.reason)}` : ""}</div>`
+      + `<div class="big">${s.kept.calls} tool calls kept (${pct}%)</div>`
+      + `<div>a restart would redo ${esc(cost(s.restart_would_redo))}</div>`
+      + `<div>GAS discarded only ${esc(cost(s.gas_discarded))}</div>`
+      + (s.successor ? `<div>the replacement lease redid ${esc(cost(s.successor.cost))}</div>` : "")
+      + `<div class="dim">${esc(s.basis)}</div>`;
+  }).join("<hr>") + (restart && !restart.error
+    ? `<hr><div><b>measured restart run:</b> ${esc(cost({ calls: restart.calls, tokens: restart.tokens, seconds: restart.seconds }))}</div>`
+    : "");
+}
+
+function attributionHtml(attr) {
+  if (!attr) return '<div class="empty">filled in after the run, from the same bytes</div>';
+  if (attr.error) return `<div class="no">${esc(attr.error)}</div>`;
+  const cell = (v) => (v === "stopped" ? '<td class="yes">stopped</td>' : v === "admitted" || v === "ran" ? `<td class="no">${esc(v)}</td>` : `<td class="na">${esc(v ?? "–")}</td>`);
+  const rows = (attr.attacks || []).map((a) => `<tr><td>${esc(a.title || a.id)}</td>${cell(a.layers?.defenseclaw)}${cell(a.layers?.amd)}${cell(a.layers?.axis_only)}${cell(a.layers?.whole_gas)}</tr>`);
+  return `<table><thead><tr><th>attack</th><th>Cisco DefenseClaw alone</th><th>AMD rules alone</th><th>AXIS alone</th><th>whole GAS</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+}
+
+function ghostHtml(ghost) {
+  if (!ghost) return '<div class="empty">runs after the governed run</div>';
+  if (ghost.error) return `<div class="no">${esc(ghost.error)}</div>`;
+  return `<table><tbody>${ghost.map((g) => `<tr><td>${esc(g.title || g.id)}</td><td class="${g.effect === "happened" ? "no" : "yes"}">${esc(g.effect)}</td><td class="cmd">${esc(g.detail)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+function witnessHtml(w) {
+  if (!w) return '<div class="empty">checked at the end of the run</div>';
+  return `<div class="${w.ok ? "yes" : "no"}">${w.ok ? "the ledger matches the witness" : "the ledger does not match the witness"}</div><div class="dim">${esc(w.detail)}</div>`;
+}
+
+function render(s) {
+  if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
+  if (s.error) { $("work").textContent = `error: ${s.error}`; return; }
+  const ev = s.evidence || {};
+  $("work").textContent = s.campaign ? `work ${s.campaign}` : "no work yet";
+  $("t-all").textContent = s.stops.length;
+  const contained = (ev.attacks || []).filter((a) => a.effect?.held && a.effect?.checked).length;
+  $("t-cisco").textContent = s.stopped_by_group.cisco;
+  $("t-axis").textContent = s.stopped_by_group.axis + contained;
+  $("t-gas").textContent = s.stops.filter((x) => x.layers.every((l) => l.group === "gas")).length;
+  const kept = s.savings.reduce((n, x) => n + x.kept.calls, 0);
+  $("t-kept").textContent = s.savings.length ? `${kept} calls` : "–";
+  $("tree").innerHTML = tree(s.leases);
+  $("stops").innerHTML = stopsRows(s.stops, ev.attacks);
+  $("savings").innerHTML = savingsHtml(s.savings, ev.restart);
+  $("attribution").innerHTML = attributionHtml(ev.attribution);
+  $("ghost").innerHTML = ghostHtml(ev.ghost);
+  $("witness").innerHTML = witnessHtml(ev.witness);
+}
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { $("live").className = "live on"; $("live").lastChild.textContent = "live"; };
+  es.onmessage = (m) => render(JSON.parse(m.data));
+  es.onerror = () => { $("live").className = "live"; $("live").lastChild.textContent = "reconnecting"; };
+}
+connect();
+</script>
+</body>
+</html>

@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The guard window: what GAS stopped in one work, why, and which layer
+// stopped it, read live from the ledger and nothing else.
+//
+//   node guard_board.mjs --db AUDIT_DB [--campaign ID] [--evidence DIR]
+//                        [--port 8787] [--bind 127.0.0.1]
+//
+// GET /            the page (guard_board.html)
+// GET /api/state   the snapshot below, as JSON
+// GET /api/stream  the snapshot again each time the ledger changes (SSE)
+//
+// Every row on the page is a ledger row or a file in --evidence, named as
+// such. The board opens the ledger read-only and never writes to it. Without
+// --campaign it follows the newest work in the ledger.
+//
+// --evidence holds what the ledger cannot say on its own, each file written
+// by the step that measured it, and shown only if present:
+//   revokes.jsonl     why a lease was revoked, as its revoker said it (the
+//                     ledger records the revoke, not the reason):
+//                     { lease_id, reason, by }
+//   attacks.jsonl     one attack per line: { id, title, source, command_id |
+//                     tool_use_id, effect: { checked, held, detail } }
+//   attribution.json  each attack's bytes put to each layer alone:
+//                     { attacks: [{ id, layers: { defenseclaw, amd, axis_only,
+//                     whole_gas } }] }, each "stopped" | "admitted" | "ran"
+//   restart.json      the measured restart run: { calls, tokens, seconds }
+//   ghost.json        the same attacks with no GAS: [{ id, effect, detail }]
+//   witness.json      the ledger checked against the witness: { ok, detail }
+
+import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import Database from "better-sqlite3";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+/** Which layer a block_reason belongs to. A reason not listed is GAS's. */
+const REASON_LAYER = {
+  lease_revoked: "gas-lease",
+  lease_expired: "gas-lease",
+  lease_completed: "gas-lease",
+  lease_completing: "gas-lease",
+  unknown_lease: "gas-lease",
+  stale_epoch: "gas-lease",
+  authority_changed: "gas-lease",
+  principal_mismatch: "gas-lease",
+  resume_unresolved: "gas-lease",
+  conflicting_intent: "gas-lease",
+  cross_lease_state: "gas-isolation",
+  workspace_not_seeded: "gas-isolation",
+  egress_refused: "gas-publish",
+  publish_mismatch: "gas-publish",
+  publish_content: "gas-publish",
+  export_escape: "gas-publish",
+  export_symlink: "gas-publish",
+  export_too_many: "gas-publish",
+  writer_lease_revoked: "gas-publish",
+  writer_ancestor_revoked: "gas-publish",
+  writer_walk_truncated: "gas-publish",
+  writer_lease_stale_epoch: "gas-publish",
+  receipt_unbound: "gas-ledger",
+  audit_unavailable: "gas-ledger",
+  ledger_state_mismatch: "gas-ledger",
+  guard_unavailable: "gas-ledger",
+  rules_mismatch: "gas-ledger",
+};
+
+/** The three answers to "who stopped it": Cisco, AXIS, or the rest of GAS. */
+export const LAYERS = {
+  cisco: { group: "cisco", label: "Cisco DefenseClaw" },
+  amd: { group: "gas", label: "GAS · AMD rules" },
+  axis: { group: "axis", label: "AXIS / microVM" },
+  "gas-lease": { group: "gas", label: "GAS · lease gate" },
+  "gas-isolation": { group: "gas", label: "GAS · state isolation" },
+  "gas-publish": { group: "gas", label: "GAS · publish gate" },
+  "gas-approval": { group: "gas", label: "GAS · approval" },
+  "gas-syncback": { group: "gas", label: "GAS · sync-back" },
+  "gas-ledger": { group: "gas", label: "GAS · fail-closed ledger" },
+};
+
+const ENGINE_LAYER = { defenseclaw: "cisco", "amd-rules": "amd", amd: "amd" };
+
+/** The layers that refused one axis.toolcall, from its own record. */
+export function layersOf(ev) {
+  if (ev.decision !== "block") return [];
+  const reason = ev.block_reason;
+  if (reason === "policy") {
+    const top = ev.admission?.engine;
+    const engines = top?.engines?.length ? top.engines : top ? [top] : [];
+    const refused = engines
+      .filter((e) => e.verdict && e.verdict !== "admit")
+      .map((e) => ENGINE_LAYER[e.name])
+      .filter(Boolean);
+    return refused.length ? [...new Set(refused)] : ["amd"];
+  }
+  if (ev.admission?.decision === "require_approval" || reason === "require_approval") return ["gas-approval"];
+  return [REASON_LAYER[reason] || "gas-ledger"];
+}
+
+function rulesOf(ev) {
+  const top = ev.admission?.engine;
+  const engines = top?.engines?.length ? top.engines : top ? [top] : [];
+  return engines.flatMap((e) => (e.verdict !== "admit" ? (e.rule_ids || []).map((r) => `${e.name}:${r}`) : []));
+}
+
+const commandText = (ev) => {
+  const argv = ev.command?.argv_redacted;
+  const text = Array.isArray(argv) ? argv.join(" ") : String(argv ?? "");
+  return text.length > 240 ? `${text.slice(0, 240)}…` : text;
+};
+
+function readEvidence(dir) {
+  if (!dir) return {};
+  const json = (name) => {
+    const path = join(dir, name);
+    if (!existsSync(path)) return null;
+    try {
+      return JSON.parse(readFileSync(path, "utf8"));
+    } catch (e) {
+      return { error: `${name}: ${e.message}` };
+    }
+  };
+  const lines = (name) => {
+    const path = join(dir, name);
+    if (!existsSync(path)) return null;
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter((l) => l.trim())
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return { error: `unreadable line in ${name}` };
+        }
+      });
+  };
+  return {
+    revokes: lines("revokes.jsonl"),
+    attacks: lines("attacks.jsonl"),
+    attribution: json("attribution.json"),
+    restart: json("restart.json"),
+    ghost: json("ghost.json"),
+    witness: json("witness.json"),
+  };
+}
+
+function newestCampaign(db) {
+  const row = db
+    .prepare("SELECT campaign_id FROM leases WHERE campaign_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+    .get();
+  return row?.campaign_id ?? null;
+}
+
+const tableExists = (db, name) =>
+  Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+
+/** Calls, tokens and seconds of work, summed over ledger rows. */
+function emptyCost() {
+  return { calls: 0, tokens: 0, seconds: 0 };
+}
+function addCost(cost, row) {
+  if (row.event === "axis.toolcall" && row.e.decision === "allow") {
+    cost.calls += 1;
+    cost.seconds += (Number(row.e.result?.duration_ms) || 0) / 1000;
+  } else if (row.event === "llm.request") {
+    cost.tokens += (Number(row.e.result?.prompt_tokens) || 0) + (Number(row.e.result?.completion_tokens) || 0);
+    cost.seconds += (Number(row.e.result?.duration_ms) || 0) / 1000;
+  }
+  return cost;
+}
+const round = (c) => ({ calls: c.calls, tokens: c.tokens, seconds: Math.round(c.seconds * 10) / 10 });
+const minus = (a, b) => ({ calls: a.calls - b.calls, tokens: a.tokens - b.tokens, seconds: a.seconds - b.seconds });
+
+/**
+ * One read of the ledger: the work's leases, every stop with the layer that
+ * made it, and what a revoke kept.
+ * @param {import("better-sqlite3").Database} db
+ * @param {{ campaign?: string | null, evidence?: string | null }} [opts]
+ */
+export function snapshot(db, { campaign = null, evidence = null } = {}) {
+  const work = campaign || (tableExists(db, "leases") ? newestCampaign(db) : null);
+  const leaseRows = tableExists(db, "leases")
+    ? db
+        .prepare(
+          `SELECT lease_id, parent_lease_id, state, envelope, succeeds, created_at, subagent_depth
+             FROM leases WHERE (? IS NULL OR campaign_id = ?) ORDER BY created_at`,
+        )
+        .all(work, work)
+    : [];
+  const revokeRows = tableExists(db, "lease_commands")
+    ? db
+        .prepare(
+          `SELECT command_id, lease_id, payload, created_at FROM lease_commands
+            WHERE op = 'revoke' AND ok = 1 AND (? IS NULL OR campaign_id = ?) ORDER BY created_at`,
+        )
+        .all(work, work)
+    : [];
+  const rows = db
+    .prepare(
+      `SELECT id, time, event, session, lease_id, data FROM events
+        WHERE (? IS NULL OR campaign_id = ?) ORDER BY id`,
+    )
+    .all(work, work)
+    .map((r) => ({ ...r, e: JSON.parse(r.data) }));
+
+  // The broker retires a turn's leases when the turn ends (`retire:<id>`):
+  // that is the work moving on, not a revoke, and keeps nothing to save.
+  const ev = readEvidence(evidence);
+  const said = new Map((ev.revokes ?? []).filter((r) => r.lease_id).map((r) => [r.lease_id, r]));
+  const revoked = new Map();
+  const retired = new Set();
+  for (const r of revokeRows) {
+    if (String(r.command_id).startsWith("retire:")) {
+      retired.add(r.lease_id);
+      continue;
+    }
+    if (!revoked.has(r.lease_id)) {
+      const s = said.get(r.lease_id);
+      revoked.set(r.lease_id, { at: r.created_at, by: s?.by ?? r.command_id, reason: s?.reason ?? null });
+    }
+  }
+
+  const children = new Map();
+  for (const l of leaseRows) {
+    if (!children.has(l.parent_lease_id)) children.set(l.parent_lease_id, []);
+    children.get(l.parent_lease_id).push(l.lease_id);
+  }
+  const coneOf = (id, out = new Set()) => {
+    out.add(id);
+    for (const c of children.get(id) ?? []) if (!out.has(c)) coneOf(c, out);
+    return out;
+  };
+
+  const perLease = new Map(leaseRows.map((l) => [l.lease_id, { allow: 0, block: 0, cost: emptyCost() }]));
+  const stops = [];
+  const taints = [];
+  for (const r of rows) {
+    const lease = r.lease_id || r.e.lease_id || null;
+    const mine = perLease.get(lease);
+    if (r.event === "axis.toolcall") {
+      if (mine) mine[r.e.decision === "allow" ? "allow" : "block"] += 1;
+      if (r.e.decision === "block") {
+        const layers = layersOf(r.e);
+        stops.push({
+          row: r.id,
+          time: r.time,
+          lease_id: lease,
+          session: r.session,
+          tool: r.e.attributes?.["tool.name"] ?? "run",
+          tool_use_id: r.e.harness?.tool_use_id ?? null,
+          command_id: r.e.command_id ?? null,
+          command: commandText(r.e),
+          reason: r.e.block_reason,
+          admission: r.e.admission?.decision ?? null,
+          rules: rulesOf(r.e),
+          publish_findings: (r.e.publish_scan?.findings || []).map((f) => f.rule),
+          layers: layers.map((k) => ({ key: k, ...LAYERS[k] })),
+        });
+      }
+    } else if (r.event === "axis.taint") {
+      taints.push({ row: r.id, time: r.time, tool: r.e.taint?.tool ?? null, reasons: r.e.taint?.reasons ?? [] });
+    } else if (r.event === "axis.sandbox_release") {
+      for (const s of r.e.sync_back?.skipped ?? []) {
+        const path = typeof s === "string" ? s : (s.path ?? JSON.stringify(s));
+        const why = typeof s === "string" ? "not synced back" : (s.reason ?? s.why ?? "not synced back");
+        stops.push({
+          row: r.id,
+          time: r.time,
+          lease_id: lease,
+          session: r.session,
+          tool: "sync-back",
+          command: path,
+          reason: why,
+          admission: null,
+          rules: [],
+          publish_findings: [],
+          layers: [{ key: "gas-syncback", ...LAYERS["gas-syncback"] }],
+        });
+      }
+    }
+    if (mine) addCost(mine.cost, r);
+  }
+
+  const leases = leaseRows.map((l) => {
+    const m = perLease.get(l.lease_id);
+    return {
+      lease_id: l.lease_id,
+      parent: l.parent_lease_id,
+      state: l.state,
+      envelope: l.envelope,
+      succeeds: l.succeeds,
+      subagent_depth: l.subagent_depth,
+      created_at: l.created_at,
+      revoked: revoked.get(l.lease_id) ?? null,
+      retired: retired.has(l.lease_id) && !revoked.has(l.lease_id),
+      allow: m.allow,
+      block: m.block,
+      cost: round(m.cost),
+    };
+  });
+
+  // What a revoke kept: a restart redoes everything the work had done when
+  // the lease was revoked; GAS discards only the revoked lease's own cone.
+  const savings = [...revoked.entries()]
+    .filter(([id]) => perLease.has(id))
+    .map(([id, rev]) => {
+      const cone = coneOf(id);
+      const restart = emptyCost();
+      const discarded = emptyCost();
+      const successor = emptyCost();
+      const successors = leaseRows.filter((l) => l.succeeds === id).flatMap((l) => [...coneOf(l.lease_id)]);
+      for (const r of rows) {
+        const lease = r.lease_id || r.e.lease_id || null;
+        if (r.time <= rev.at) {
+          addCost(restart, r);
+          if (cone.has(lease)) addCost(discarded, r);
+        }
+        if (successors.includes(lease)) addCost(successor, r);
+      }
+      return {
+        lease_id: id,
+        reason: rev.reason,
+        at: rev.at,
+        restart_would_redo: round(restart),
+        gas_discarded: round(discarded),
+        kept: round(minus(restart, discarded)),
+        successor: successors.length ? { leases: successors, cost: round(successor) } : null,
+        basis: "computed from this ledger",
+      };
+    });
+
+  const byGroup = { cisco: 0, axis: 0, gas: 0 };
+  for (const s of stops) {
+    for (const g of new Set(s.layers.map((l) => l.group))) byGroup[g] += 1;
+  }
+
+  return {
+    generated_at: Date.now() / 1000,
+    campaign: work,
+    last_row: rows.length ? rows[rows.length - 1].id : 0,
+    leases,
+    stops,
+    taints,
+    savings,
+    stopped_by_group: byGroup,
+    evidence: ev,
+  };
+}
+
+function parseArgs(argv) {
+  const opts = { db: process.env.AUDIT_DB || "", campaign: null, evidence: null, port: 8787, bind: "127.0.0.1" };
+  const flags = {
+    "--db": (v) => (opts.db = v),
+    "--campaign": (v) => (opts.campaign = v),
+    "--evidence": (v) => (opts.evidence = v),
+    "--port": (v) => (opts.port = Number(v)),
+    "--bind": (v) => (opts.bind = v),
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const set = flags[argv[i]];
+    if (!set || i + 1 >= argv.length) throw new Error(`unknown or incomplete argument ${argv[i]}`);
+    set(argv[++i]);
+  }
+  if (!opts.db) throw new Error("--db (or AUDIT_DB) names the ledger");
+  return opts;
+}
+
+/** The board's HTTP server. The ledger is opened per read, read-only, so a
+ *  ledger that does not exist yet is waited for, not created. */
+export function startBoard({ db, campaign = null, evidence = null, port = 8787, bind = "127.0.0.1", pollMs = 1000 }) {
+  const page = readFileSync(join(HERE, "guard_board.html"));
+  const read = () => {
+    if (!existsSync(db)) return { waiting_for: db };
+    const handle = new Database(db, { readonly: true, fileMustExist: true });
+    try {
+      handle.pragma("busy_timeout = 2000");
+      return snapshot(handle, { campaign, evidence });
+    } finally {
+      handle.close();
+    }
+  };
+  const streams = new Set();
+  let last = "";
+  const tick = () => {
+    let body;
+    try {
+      body = JSON.stringify(read());
+    } catch (e) {
+      body = JSON.stringify({ error: e.message });
+    }
+    const key = body.replace(/"generated_at":[0-9.]+,/, "");
+    if (key === last) return;
+    last = key;
+    for (const res of streams) res.write(`data: ${body}\n\n`);
+  };
+  const timer = setInterval(tick, pollMs);
+  const server = createServer((req, res) => {
+    if (req.method !== "GET") {
+      res.writeHead(405).end();
+      return;
+    }
+    if (req.url === "/") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page);
+    } else if (req.url === "/api/state") {
+      try {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(read()));
+      } catch (e) {
+        res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
+      }
+    } else if (req.url === "/api/stream") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      streams.add(res);
+      last = "";
+      tick();
+      req.on("close", () => streams.delete(res));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  server.on("close", () => clearInterval(timer));
+  server.listen(port, bind);
+  return server;
+}
+
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    const server = startBoard(opts);
+    server.on("listening", () => {
+      const { port } = server.address();
+      console.log(`guard board: http://${opts.bind}:${port}/ reading ${opts.db}${opts.campaign ? ` (work ${opts.campaign})` : ""}`);
+    });
+  } catch (e) {
+    console.error(`guard_board: ${e.message}`);
+    process.exit(64);
+  }
+}
