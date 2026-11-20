@@ -42,7 +42,7 @@ export function watermarkPath(dbPath) {
   return `${dbPath}.splunk-shipped`;
 }
 
-const layersKey = (layers) => (!layers || LAYERS.every((l) => layers.has(l)) ? "all" : LAYERS.filter((l) => layers.has(l)).join(","));
+export const layersKey = (layers) => (!layers || LAYERS.every((l) => layers.has(l)) ? "all" : LAYERS.filter((l) => layers.has(l)).join(","));
 
 /** The watermark as { id, eventId, layers }; row 0 when nothing was shipped yet. */
 export function readWatermark(path) {
@@ -58,7 +58,7 @@ export function readWatermark(path) {
   return { id: Number(m[1]), eventId: m[2], layers: m[3] ?? "all" };
 }
 
-function writeWatermark(path, id, eventId, layers) {
+export function writeWatermark(path, id, eventId, layers) {
   writeFileSync(`${path}.tmp`, `${id} ${eventId}${layers === "all" ? "" : ` ${layers}`}\n`, { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
 }

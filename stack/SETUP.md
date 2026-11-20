@@ -108,6 +108,13 @@ ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
 `gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
 to it.
 
+`node splunk/ship_otlp.mjs` sends the same rows to Splunk Agent Observability
+as OpenTelemetry spans (TELEMETRY_CONTRACT §14): `SPLUNK_AO_CONSOLE_URL` (or
+`SPLUNK_AO_OTLP_URL`, or `SPLUNK_AO_REALM` for Observability Cloud),
+`SPLUNK_AO_API_KEY_FILE` (or `SPLUNK_AO_O11Y_TOKEN_FILE`), `SPLUNK_AO_PROJECT`
+and `SPLUNK_AO_AGENT_STREAM`. It keeps its own watermark, so it runs beside
+`ship_ledger.mjs`, as the same user.
+
 **Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
 command, and the connector enforces the stricter verdict. The default,
 `defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The

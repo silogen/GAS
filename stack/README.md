@@ -217,6 +217,7 @@ stack/
     halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies, the outside MCP base policy and limits + pins
   splunk/
     ship_ledger.mjs         copies the ledger's new events, and its authority log as its own stream, to Splunk; the orchestrator or a timer runs it
+    ship_otlp.mjs           sends the ledger's new events to Splunk Agent Observability (or any OTLP receiver) as OpenTelemetry GenAI spans
   claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
@@ -440,6 +441,18 @@ This two-process seam is locked at the code level by
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |
 
+### Splunk Agent Observability (`splunk/ship_otlp.mjs`, optional)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `SPLUNK_AO_OTLP_URL` | _(unset)_ | the OTLP/HTTP traces URL, as given; takes precedence over the two below |
+| `SPLUNK_AO_CONSOLE_URL` | _(unset)_ | a standalone or on-premises deployment; spans go to `<url>/otel/v1/traces` |
+| `SPLUNK_AO_REALM` | _(unset)_ | Splunk Observability Cloud; spans go to `https://ingest.<realm>.observability.splunkcloud.com/v2/trace/otlp` |
+| `SPLUNK_AO_API_KEY_FILE` | _(unset)_ | file holding the API key, sent as `Splunk-AO-API-Key` (never the key itself) |
+| `SPLUNK_AO_O11Y_TOKEN_FILE` | _(unset)_ | file holding an Observability Cloud token, sent as `X-SF-Token` |
+| `SPLUNK_AO_PROJECT`, `SPLUNK_AO_AGENT_STREAM` | _(unset)_ | sent as `project` and `agentstream`; both required |
+| `SPLUNK_AO_LAYERS` | `all` | the layers of the record to send, as `SPLUNK_SHIP_LAYERS` |
+
 ### What a launch opens of Claude Code (`shared/harness_launch.js`; by default its todo list and GAS's prompt, and GAS's skills when a pinned set is installed)
 
 | Var | Default | Meaning |
@@ -551,7 +564,8 @@ The platform's `axis-capabilities.yaml` may list capabilities every lease gets, 
 - **The ledger is the record.** The planes write only the SQLite ledger.
   Splunk's main index is a witness copy of it, never a second ledger, written
   only by `splunk/ship_ledger.mjs`, so no command waits on Splunk and Splunk
-  catches up after an outage.
+  catches up after an outage. `splunk/ship_otlp.mjs` sends a view of the same
+  rows to Splunk Agent Observability as spans, also only reading the ledger.
 - **The MCP connector stays the only way commands run.** Every tool call is
   `mcp__axis__run`, or one of the gateway's file tools (on unless
   `GAS_FILE_TOOLS=off`), which take the same path: the admission engine (optional) and the

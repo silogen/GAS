@@ -1,0 +1,326 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The OTLP copy of the ledger: each traced row a span in OpenTelemetry's
+// GenAI shape, sent as protobuf to a trace receiver, after a watermark.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { SqliteSink } from "./sqlite_sink.js";
+import { encodeExportTraceRequest, SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
+import { groupByResource, spanOfRow } from "./otlp_spans.js";
+import { otlpWatermarkPath, shipOtlp } from "./otlp_shipper.js";
+
+const SHIP = join(fileURLToPath(new URL(".", import.meta.url)), "..", "splunk", "ship_otlp.mjs");
+
+// A protobuf reader written from the wire format, not from the encoder.
+function fields(buf) {
+  const out = [];
+  let i = 0;
+  const varint = () => {
+    let v = 0n;
+    for (let s = 0n; ; s += 7n) {
+      const b = buf[i++];
+      v |= BigInt(b & 0x7f) << s;
+      if (b < 0x80) return v;
+    }
+  };
+  while (i < buf.length) {
+    const t = Number(varint());
+    const [field, wire] = [t >> 3, t & 7];
+    if (wire === 0) out.push([field, varint()]);
+    else if (wire === 1) out.push([field, buf.subarray(i, (i += 8))]);
+    else if (wire === 2) {
+      const n = Number(varint());
+      out.push([field, buf.subarray(i, (i += n))]);
+    } else throw new Error(`wire type ${wire}`);
+  }
+  return out;
+}
+const all = (buf, f) => fields(buf).filter(([n]) => n === f).map(([, v]) => v);
+const one = (buf, f) => all(buf, f)[0];
+const text = (b) => (b ? Buffer.from(b).toString("utf8") : undefined);
+function value(b) {
+  const [[f, v]] = fields(b);
+  if (f === 1) return text(v);
+  if (f === 2) return v === 1n;
+  if (f === 3) return Number(BigInt.asIntN(64, v));
+  if (f === 4) return Buffer.from(v).readDoubleLE();
+  if (f === 5) return all(v, 1).map(value);
+  throw new Error(`AnyValue field ${f}`);
+}
+const attrs = (buf, f) => Object.fromEntries(all(buf, f).map((kv) => [text(one(kv, 1)), value(one(kv, 2))]));
+function decode(body) {
+  return all(body, 1).map((rs) => ({
+    resource: attrs(one(rs, 1), 1),
+    scopes: all(rs, 2).map((ss) => ({
+      scope: text(one(one(ss, 1), 1)),
+      spans: all(ss, 2).map((s) => ({
+        traceId: Buffer.from(one(s, 1)).toString("hex"),
+        spanId: Buffer.from(one(s, 2)).toString("hex"),
+        parentSpanId: one(s, 4) ? Buffer.from(one(s, 4)).toString("hex") : null,
+        name: text(one(s, 5)),
+        kind: Number(one(s, 6)),
+        start: Buffer.from(one(s, 7)).readBigUInt64LE(),
+        end: Buffer.from(one(s, 8)).readBigUInt64LE(),
+        attributes: attrs(s, 9),
+        links: all(s, 13).map((l) => ({
+          traceId: Buffer.from(one(l, 1)).toString("hex"), spanId: Buffer.from(one(l, 2)).toString("hex"), attributes: attrs(l, 4),
+        })),
+        status: one(s, 15) ? { message: text(one(one(s, 15), 2)), code: Number(one(one(s, 15), 3)) } : null,
+      })),
+    })),
+  }));
+}
+const spansIn = (body) => decode(body).flatMap((rs) => rs.scopes.flatMap((s) => s.spans.map((span) => ({ ...span, resource: rs.resource }))));
+
+const S = "sess-1";
+const T = "4bf92f3577b34da6a3ce929d0e0e4736";
+const ST = "0af7651916cd43dd8448eb211c80319c";
+const ROOT = "00f067aa0ba902b7";
+const identity = { session: S, user: "dev", device_id: "halo" };
+const resource = { "service.name": "lemonade-proxy", "service.namespace": "amd" };
+let n = 0;
+const eid = () => `00000000-0000-0000-0000-${String((n += 1)).padStart(12, "0")}`;
+
+const TURN = () => [
+  { event: "axis.session_start", time: 1000, identity, trace_id: ST, span_id: "a1a1a1a1a1a1a1a1", parent_span_id: null, lease_id: "W" },
+  { event: "llm.turn_classified", time: 1001, identity, trace_id: T, span_id: "9999999999999999", parent_span_id: ROOT, turn: 0, envelope: "ExecuteLocal" },
+  { event: "llm.request", time: 1002, identity, resource, trace_id: T, span_id: "b1b1b1b1b1b1b1b1", parent_span_id: ROOT, lease_id: "L1",
+    attributes: { "gen_ai.operation.name": "chat", "gen_ai.provider.name": "lemonade", "gen_ai.request.model": "Qwen3",
+      "gen_ai.usage.input_tokens": 41, "gen_ai.response.finish_reasons": ["tool_use"], "gen_ai.usage.output_tokens": null },
+    request: { seq: 0, model: "Qwen3", messages: 2, prompt_chars: 148 }, decision: "allow",
+    result: { status: 200, duration_ms: 900, completion_chars: 63, tool_use_ids: ["toolu_01"] } },
+  { event: "axis.toolcall", time: 1006.5, identity, trace_id: T, span_id: "c1c1c1c1c1c1c1c1", parent_span_id: "b1b1b1b1b1b1b1b1", lease_id: "L1",
+    attributes: { "tool.name": "run" }, command: { seq: 0, argv_redacted: ["bash", "-c", "make test"] }, decision: "allow", outcome: "ok",
+    harness: { tool_use_id: "toolu_01" }, result: { exit: 0, duration_ms: 4100 } },
+  { event: "llm.ingress", time: 1006.7, identity, trace_id: T, span_id: "d1d1d1d1d1d1d1d1", parent_span_id: "c1c1c1c1c1c1c1c1",
+    ingress: { tool_use_id: "toolu_01", digest: "sha256:9e1f", chars: 812 } },
+  { event: "llm.request", time: 1009, identity, trace_id: T, span_id: "e1e1e1e1e1e1e1e1", parent_span_id: ROOT,
+    links: [{ trace_id: T, span_id: "d1d1d1d1d1d1d1d1", attributes: { "gas.link.type": "fed_by", "gas.tool_use_id": "toolu_01" } }],
+    attributes: { "gen_ai.provider.name": "lemonade" }, request: { seq: 1, model: "Qwen3", messages: 3 }, decision: "allow", result: { status: 200, duration_ms: 700 } },
+  { event: "axis.toolcall", time: 1009.5, identity, trace_id: T, span_id: "f2f2f2f2f2f2f2f2", parent_span_id: ROOT, lease_id: "L1",
+    command: { seq: 1, argv_redacted: ["bash", "-c", "rm -rf /"] }, decision: "block", outcome: "not_run", block_reason: "lease_revoked", result: {} },
+  { event: "axis.authority.changed", time: 1010, lease_id: "L1", reason: "row_narrowed", revoked: true },
+  { event: "axis.session_end", time: 1011, identity, trace_id: ST, span_id: "a2a2a2a2a2a2a2a2", parent_span_id: null,
+    links: [{ trace_id: ST, span_id: "a1a1a1a1a1a1a1a1", attributes: { "gas.link.type": "ends" } }] },
+].map((e) => ({ event_id: eid(), ...e }));
+
+function commit(dbPath, events) {
+  const sink = new SqliteSink({ dbPath });
+  for (const e of events) sink.emit(e);
+  sink.close();
+}
+
+async function receiver() {
+  const got = [];
+  let answer = () => [200, "{}"];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      got.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      const [status, body] = answer(got.length);
+      res.writeHead(status, { "content-type": "application/json" }).end(body);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/otel/v1/traces`,
+    got,
+    answer: (fn) => (answer = fn),
+    spans: () => got.filter((r) => r.headers["content-type"] === "application/x-protobuf").flatMap((r) => spansIn(r.body)),
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), "otlp-shipper-"));
+  const rx = await receiver();
+  return {
+    dir, rx, dbPath: join(dir, "audit.db"),
+    otlp: { url: rx.url, headers: { "splunk-ao-api-key": "k", project: "gas", agentstream: "desk" } },
+    cleanup: async () => {
+      await rx.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("the encoding: ids as bytes, times in nanoseconds, every attribute type, links and status read back with a reader of the wire format", () => {
+  const body = encodeExportTraceRequest([{
+    resource: { attributes: { "service.name": "gas", "splunk_ao.session.id": S } },
+    scope: { name: "gas.ledger", version: "1" },
+    spans: [{
+      traceId: T, spanId: "b1b1b1b1b1b1b1b1", parentSpanId: ROOT, name: "chat Qwen3", kind: SPAN_KIND.CLIENT,
+      startNs: 1_782_887_300_421_000_000n, endNs: 1_782_887_301_321_000_000n,
+      attributes: { s: "x", i: 41, neg: -3, d: 0.5, b: true, a: ["end_turn", 2], o: { k: 1 }, gone: null },
+      links: [{ traceId: T, spanId: "d1d1d1d1d1d1d1d1", attributes: { "gas.link.type": "fed_by" } }],
+      status: { code: STATUS_CODE.ERROR, message: "lease_revoked" },
+    }],
+  }]);
+  const [rs] = decode(body);
+  assert.deepEqual(rs.resource, { "service.name": "gas", "splunk_ao.session.id": S });
+  assert.equal(rs.scopes[0].scope, "gas.ledger");
+  const [s] = rs.scopes[0].spans;
+  assert.deepEqual([s.traceId, s.spanId, s.parentSpanId, s.name, s.kind], [T, "b1b1b1b1b1b1b1b1", ROOT, "chat Qwen3", 3]);
+  assert.deepEqual([s.start, s.end], [1_782_887_300_421_000_000n, 1_782_887_301_321_000_000n]);
+  assert.deepEqual(s.attributes, { s: "x", i: 41, neg: -3, d: 0.5, b: true, a: ["end_turn", 2], o: '{"k":1}' }, "a null attribute is left out");
+  assert.deepEqual(s.links, [{ traceId: T, spanId: "d1d1d1d1d1d1d1d1", attributes: { "gas.link.type": "fed_by" } }]);
+  assert.deepEqual(s.status, { message: "lease_revoked", code: 2 });
+});
+
+test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat, a tool call as execute_tool, refusals as errors; no text, and untraced rows are no span", () => {
+  const rows = TURN().map((data, i) => ({ id: i + 1, data }));
+  const traceEnd = (t) => (t === T ? 1009.5 : null);
+  const by = Object.fromEntries(rows.map((r) => [r.id, spanOfRow(r, { traceEnd })]));
+
+  const root = by[2].span;
+  assert.deepEqual([root.traceId, root.spanId, root.parentSpanId, root.name], [T, ROOT, null, "invoke_agent"],
+    "the root every row of the turn names, which no row holds");
+  assert.deepEqual([root.startNs, root.endNs], [1_001_000_000_000n, 1_009_500_000_000n], "from the turn's start to its last row so far");
+  assert.equal(root.attributes["gen_ai.operation.name"], "invoke_agent");
+  assert.equal(root.attributes["gas.turn.envelope"], "ExecuteLocal");
+
+  const chat = by[3];
+  assert.deepEqual([chat.span.name, chat.span.kind, chat.span.parentSpanId], ["chat Qwen3", SPAN_KIND.CLIENT, ROOT]);
+  assert.deepEqual([chat.span.startNs, chat.span.endNs], [1_001_100_000_000n, 1_002_000_000_000n], "it started duration_ms before it was written");
+  assert.equal(chat.span.attributes["gen_ai.usage.input_tokens"], 41);
+  assert.deepEqual(chat.span.attributes["gen_ai.response.finish_reasons"], ["tool_use"]);
+  assert.equal(chat.span.attributes["gen_ai.input.messages"], '[{"role":"user","content":"[withheld by GAS: 2 messages, 148 chars]"}]');
+  assert.equal(chat.span.attributes["gen_ai.output.messages"], '[{"role":"assistant","content":"[withheld by GAS: 63 chars]"}]');
+  assert.deepEqual(chat.resource, { ...resource, "splunk_ao.session.id": S });
+  assert.equal(chat.span.status, null);
+
+  const call = by[4].span;
+  assert.deepEqual([call.name, call.parentSpanId], ["execute_tool run", "b1b1b1b1b1b1b1b1"], "under the request that asked for it");
+  assert.equal(call.attributes["gen_ai.tool.call.id"], "toolu_01");
+  assert.equal(call.attributes["gen_ai.tool.call.arguments"], '{"argv":["bash","-c","make test"]}');
+  assert.equal(call.attributes["gen_ai.tool.call.result"], '{"withheld_by":"GAS","outcome":"ok","exit":0}');
+  assert.equal(call.startNs, 1_002_400_000_000n);
+
+  assert.deepEqual(by[6].span.links, [{ traceId: T, spanId: "d1d1d1d1d1d1d1d1", attributes: { "gas.link.type": "fed_by", "gas.tool_use_id": "toolu_01" } }]);
+  const refused = by[7].span;
+  assert.deepEqual(refused.status, { code: STATUS_CODE.ERROR, message: "lease_revoked" });
+  assert.equal(refused.attributes["error.type"], "lease_revoked");
+  assert.equal(by[8], null, "the broker's row names only a lease: no trace, no span");
+  assert.equal(by[5].span.name, "llm.ingress");
+  assert.equal(by[5].span.attributes["gas.layer"], "work");
+  assert.deepEqual(JSON.parse(by[5].span.attributes["gas.data"]), rows[4].data, "the row as written");
+  assert.equal(groupByResource(rows.map((r) => by[r.id]).filter(Boolean)).length, 2, "one resource per service and session");
+});
+
+test("every traced row reaches the receiver as protobuf with the key, project and agent stream; a re-run sends only new rows", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  try {
+    const events = TURN();
+    commit(dbPath, events);
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, pageSize: 4 }), { spans: 8, untraced: 1, rejected: 0, watermark: 9, error: null });
+    assert.equal(rx.got.length, 3);
+    for (const r of rx.got) {
+      assert.equal(r.url, "/otel/v1/traces");
+      assert.equal(r.headers["content-type"], "application/x-protobuf");
+      assert.deepEqual([r.headers["splunk-ao-api-key"], r.headers.project, r.headers.agentstream], ["k", "gas", "desk"]);
+    }
+    const spans = rx.spans();
+    assert.deepEqual(spans.map((s) => s.attributes["gas.ledger.row"]).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 9]);
+    assert.deepEqual(spans.map((s) => s.name).sort(), [
+      "axis.session_end", "axis.session_start", "chat Qwen3", "chat Qwen3", "execute_tool run", "execute_tool run", "invoke_agent", "llm.ingress",
+    ]);
+    const root = spans.find((s) => s.name === "invoke_agent");
+    assert.equal(root.end, 1_009_500_000_000n, "the root ends at the turn's last row in the ledger, not of its page");
+    assert.ok(spans.filter((s) => s.traceId === T && s.spanId !== ROOT).every((s) => s.parentSpanId), "every row of the turn has its parent");
+    assert.equal(await readFile(otlpWatermarkPath(dbPath), "utf8"), `9 ${events[8].event_id}\n`);
+
+    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 0, untraced: 0, rejected: 0, watermark: 9, error: null });
+    assert.equal(rx.got.length, 3);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("while the receiver fails, nothing is marked sent: 5xx is retried, 401 is final; spans it rejects are counted, not resent", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    rx.answer((i) => (i === 1 ? [503, "busy"] : [200, "{}"]));
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, retryBaseMs: 1 }), { spans: 3, untraced: 0, rejected: 0, watermark: 3, error: null });
+    assert.equal(rx.got.length, 2, "the 503 was retried");
+
+    commit(dbPath, TURN().slice(3, 5));
+    rx.answer(() => [401, '{"detail":"API Key is missing"}']);
+    const refused = await shipOtlp({ dbPath, otlp, retryBaseMs: 1 });
+    assert.deepEqual([refused.spans, refused.watermark], [0, 3]);
+    assert.match(refused.error, /401: \{"detail":"API Key is missing"\}/);
+    assert.equal(rx.got.length, 3, "a 401 is not retried");
+
+    rx.answer(() => [200, '{"partialSuccess":{"rejectedSpans":"1","errorMessage":"Group 0: Run not found"}}']);
+    const partial = await shipOtlp({ dbPath, otlp, retryBaseMs: 1 });
+    assert.deepEqual([partial.spans, partial.rejected, partial.watermark], [2, 1, 5]);
+    assert.match(partial.error, /1 span\(s\) rejected: Group 0: Run not found/);
+    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 0, untraced: 0, rejected: 0, watermark: 5, error: null });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a ledger replaced under the watermark is refused; the work layer alone leaves authority rows out, and a run with other layers is refused", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  try {
+    const events = TURN();
+    events.splice(7, 0, { event_id: eid(), event: "axis.turn_end", time: 1009.8, identity, trace_id: T, span_id: "f1f1f1f1f1f1f1f1", parent_span_id: ROOT });
+    commit(dbPath, events);
+    const work = new Set(["work"]);
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, layers: work }), { spans: 8, untraced: 0, withheld: 2, rejected: 0, watermark: 10, error: null });
+    assert.ok(!rx.spans().some((s) => s.name === "axis.turn_end"));
+    await assert.rejects(shipOtlp({ dbPath, otlp }), /shipped with layers work, not all/);
+
+    for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) await rm(f, { force: true });
+    commit(dbPath, TURN());
+    await assert.rejects(shipOtlp({ dbPath, otlp, layers: work }), /not the ledger that was shipped/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it cannot use; the key is read from a file", async () => {
+  const { dir, rx, dbPath, cleanup } = await fixture();
+  const keyFile = join(dir, "ao.key");
+  const run = (extra = {}) =>
+    new Promise((resolve) => {
+      const env = {
+        PATH: process.env.PATH, AUDIT_DB: dbPath, SPLUNK_AO_OTLP_URL: rx.url, SPLUNK_AO_API_KEY_FILE: keyFile,
+        SPLUNK_AO_PROJECT: "gas", SPLUNK_AO_AGENT_STREAM: "desk", ...extra,
+      };
+      execFile(process.execPath, [SHIP], { env, encoding: "utf8" }, (error, _stdout, stderr) => resolve({ status: error ? error.code : 0, stderr }));
+    });
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    await writeFile(keyFile, "secret-key\n", { mode: 0o600 });
+    assert.equal((await run({ SPLUNK_AO_API_KEY_FILE: "" })).status, 2);
+    assert.equal((await run({ SPLUNK_AO_OTLP_URL: "", SPLUNK_AO_CONSOLE_URL: "", SPLUNK_AO_REALM: "" })).status, 2);
+    assert.match((await run({ SPLUNK_AO_AGENT_STREAM: "" })).stderr, /SPLUNK_AO_AGENT_STREAM is not set/);
+    assert.match((await run({ SPLUNK_AO_LAYERS: "work,audit" })).stderr, /SPLUNK_AO_LAYERS: unknown layer audit/);
+    assert.equal((await run({ AUDIT_DB: join(dir, "missing.db") })).status, 2);
+    assert.equal(rx.got.length, 0);
+
+    rx.answer(() => [403, "{}"]);
+    assert.equal((await run()).status, 1);
+    rx.answer(() => [200, "{}"]);
+    const ok = await run();
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stderr, /sent 3 span\(s\)/);
+    assert.equal(rx.got.at(-1).headers["splunk-ao-api-key"], "secret-key");
+    assert.match((await run()).stderr, /sent 0 span\(s\)/);
+  } finally {
+    await cleanup();
+  }
+});

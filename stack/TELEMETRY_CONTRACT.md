@@ -20,7 +20,8 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 to the same file using `better-sqlite3` (synchronous, no network required).
 Every audit sink implements one sink interface (`shared/sink_contract.js`).
 Splunk's main index can hold a witness copy of the ledger, never a second
-ledger, written only by `splunk/ship_ledger.mjs` (§14). The optional Claude
+ledger, written only by `splunk/ship_ledger.mjs` (§14); `splunk/ship_otlp.mjs`
+sends the rows to an OTLP trace receiver as spans (§14). The optional Claude
 Code hook's events go to an index of their own and are not the record (§15).
 
 **Schema:**
@@ -2770,6 +2771,60 @@ against the ledger.
   there is shipped, and the run exits 2. The two streams are shipped one after
   the other and neither holds back the other; at-least-once, deduplicate on
   `seq` and `head`.
+
+### Spans for Splunk Agent Observability (`splunk/ship_otlp.mjs`)
+
+`shared/otlp_shipper.js` sends the ledger's committed `events` rows to an
+OTLP/HTTP trace receiver, Splunk Agent Observability or any other, as
+OpenTelemetry spans in the GenAI conventions (`shared/otlp_spans.js`), encoded
+as protobuf (`ExportTraceServiceRequest`, `application/x-protobuf`;
+`shared/otlp_proto.js`, no package). Like the HEC copy, it only reads the
+ledger, which stays the record.
+
+- **Each row a span, with its own ids.** A row's `trace_id`, `span_id`,
+  `parent_span_id` and `links` (§8.2) are the span's. `llm.request` is
+  `chat <model>` (kind `CLIENT`), from `time − result.duration_ms` to `time`,
+  with its `gen_ai.*` attributes. `axis.toolcall` is
+  `execute_tool <tool.name>`, with `gen_ai.tool.call.id` (the harness's
+  `tool_use_id`) and the redacted argv as `gen_ai.tool.call.arguments`.
+  `axis.outside_call`, `axis.fetch`, `axis.search` and `axis.subagent.start` are
+  `execute_tool` too. Any other row is a span named after its event, at its
+  time. Every span carries `gen_ai.conversation.id` and `gas.session` (the
+  session), `gas.event`, `gas.event_id`, `gas.ledger.row`, `gas.layer`, the
+  lease and root lease, and the row as written in `gas.data`. The resource is
+  the row's `resource`, with `splunk_ao.session.id`.
+- **The turn's root.** Every row of a turn is under the turn's `root_span_id`,
+  which no row holds, so `llm.turn_classified` is sent as that span:
+  `invoke_agent`, from the turn's start to the last row of its trace in the
+  ledger when it is sent. A turn sent while it runs keeps the end it had then.
+  A turn with no `llm.turn_classified` (the two-process connector) has no root
+  span.
+- **No content.** The ledger holds no prompt, completion or tool output (§6),
+  and the receiver requires input and output attributes, so these say what
+  was withheld: `gen_ai.input.messages`
+  `[{"role":"user","content":"[withheld by GAS: 2 messages, 148 chars]"}]`,
+  `gen_ai.output.messages` the completion's size, `gen_ai.tool.call.result`
+  the outcome and exit code.
+- **Refusals are errors.** A refused model call, a blocked tool call
+  (`decision: block`) or one that did not end `ok` has status `ERROR` and
+  `error.type` (the block reason or outcome).
+- **Rows with no trace.** A row without a `trace_id` and `span_id` (the
+  broker's rows that name only a lease, §8.2) is no span; the run counts them.
+- **Catching up.** Rows go in `id` order after a watermark of their own,
+  `<row id> <event_id> [layers]` in `$AUDIT_DB.splunk-ao-shipped`, which
+  moves only after the receiver accepted a page. A ledger that no longer holds
+  that event at that row is refused. `SPLUNK_AO_LAYERS` leaves rows of other
+  layers out whole, and a run with other layers than the watermark names is
+  refused. Network errors, timeouts, 5xx and 429 are retried; any other status
+  leaves the page unshipped (exit 1). Spans the receiver accepts the page of
+  and still rejects (`partialSuccess.rejectedSpans`) are counted and reported
+  (exit 1), not resent.
+- **Where.** `SPLUNK_AO_OTLP_URL` as given; else `SPLUNK_AO_CONSOLE_URL` +
+  `/otel/v1/traces` (a standalone or on-premises deployment); else
+  `SPLUNK_AO_REALM`'s `https://ingest.<realm>.observability.splunkcloud.com/v2/trace/otlp`.
+  The key from a file: `SPLUNK_AO_API_KEY_FILE` (header `Splunk-AO-API-Key`)
+  or `SPLUNK_AO_O11Y_TOKEN_FILE` (`X-SF-Token`). `SPLUNK_AO_PROJECT` and
+  `SPLUNK_AO_AGENT_STREAM` go as `project` and `agentstream`.
 
 ## 15. The Claude Code hook stream (`claude_code.pretooluse`)
 

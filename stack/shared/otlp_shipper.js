@@ -1,0 +1,143 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Sends the ledger's committed events to an OTLP/HTTP trace receiver, such as
+// Splunk Agent Observability, as spans (otlp_spans.js) in protobuf's binary
+// encoding (otlp_proto.js). Like the HEC copy (ledger_shipper.js) it only
+// reads the ledger, which stays the record; the receiver holds a view of it.
+//
+// Rows go in id order after a watermark of its own, `<row id> <event_id>
+// [layers]` in `$AUDIT_DB.splunk-ao-shipped`, which moves only after the
+// receiver accepted a page, so a failed run resends from there: delivery is
+// at-least-once, and a resent span has the same trace and span id. A ledger
+// that no longer holds that event at that row was replaced, and is refused.
+// `layers` leaves whole rows of other layers out, and a run with other layers
+// than the watermark names is refused, as for the HEC copy.
+//
+// Network errors, timeouts, 5xx and 429 are retried; any other status is
+// final, and the page stays unshipped. A receiver can accept a page and still
+// reject spans of it (OTLP's partialSuccess): those are counted and reported,
+// not resent, since the same spans would be rejected again.
+
+import Database from "better-sqlite3";
+
+import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
+import { encodeExportTraceRequest } from "./otlp_proto.js";
+import { groupByResource, spanOfRow } from "./otlp_spans.js";
+import { layerOf } from "./trace_layers.js";
+
+export function otlpWatermarkPath(dbPath) {
+  return `${dbPath}.splunk-ao-shipped`;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs }) {
+  for (let attempt = 0; ; attempt += 1) {
+    let res;
+    let text = "";
+    let failure;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), requestTimeoutMs);
+    try {
+      res = await fetchImpl(url, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/x-protobuf" },
+        body,
+        signal: ctrl.signal,
+      });
+      text = await res.text();
+    } catch (e) {
+      failure = { retryable: true, error: `OTLP receiver unreachable: ${e.message || e}` };
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!failure && res.status >= 200 && res.status < 300) {
+      let partial = null;
+      try {
+        partial = JSON.parse(text)?.partialSuccess ?? null;
+      } catch {
+        /* a protobuf or empty body: nothing said to be rejected */
+      }
+      return { ok: true, rejected: Number(partial?.rejectedSpans) || 0, message: partial?.errorMessage || null };
+    }
+    failure ??= {
+      retryable: res.status >= 500 || res.status === 429,
+      error: `OTLP receiver ${res.status}: ${text.slice(0, 200)}`,
+    };
+    if (!failure.retryable || attempt >= maxRetries) return { ok: false, error: failure.error };
+    await sleep(retryBaseMs * 2 ** attempt);
+  }
+}
+
+/**
+ * Send every committed row after the watermark as spans. Throws when the
+ * ledger or the watermark cannot be used; a delivery failure is returned as
+ * `error`, with the watermark left at the last page the receiver accepted.
+ *
+ * @param {{ dbPath: string, otlp: { url: string, headers: object }, statePath?: string,
+ *           pageSize?: number, layers?: Set<string>|null, fetchImpl?: Function,
+ *           maxRetries?: number, retryBaseMs?: number, requestTimeoutMs?: number }} args
+ * @returns {Promise<{ spans: number, untraced: number, withheld?: number, rejected: number,
+ *           watermark: number, error: string|null }>}
+ *   `untraced`: rows with no trace and span, so no span; `rejected`: spans the
+ *   receiver accepted the page of but refused; `withheld`: rows of the layers left out
+ */
+export async function shipOtlp({
+  dbPath, otlp, statePath = otlpWatermarkPath(dbPath), pageSize = 200, layers = null,
+  fetchImpl = globalThis.fetch, maxRetries = 5, retryBaseMs = 250, requestTimeoutMs = 10_000,
+}) {
+  const key = layersKey(layers);
+  const keep = key === "all" ? () => true : (event) => layers.has(layerOf(event?.event));
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    let { id: watermark, eventId, layers: shippedWith } = readWatermark(statePath);
+    if (watermark > 0 && shippedWith !== key) {
+      throw new Error(
+        `${statePath} was shipped with layers ${shippedWith}, not ${key}; ` +
+          `ship with ${shippedWith}, or delete it to send this ledger again with ${key}`,
+      );
+    }
+    if (watermark > 0) {
+      const at = db.prepare("SELECT json_extract(data, '$.event_id') AS event_id FROM events WHERE id = ?").get(watermark);
+      if (String(at?.event_id ?? "-") !== eventId) {
+        throw new Error(
+          `${dbPath} does not hold event ${eventId} at row ${watermark}, so it is not the ledger that was shipped; ` +
+            `delete ${statePath} to ship this one from the start`,
+        );
+      }
+    }
+    const page = db.prepare("SELECT id, data FROM events WHERE id > ? ORDER BY id LIMIT ?");
+    const lastOfTrace = db.prepare(
+      "SELECT MAX(json_extract(data, '$.time')) AS t FROM events WHERE json_extract(data, '$.trace_id') = ?",
+    );
+    const traceEnd = (traceId) => lastOfTrace.get(traceId)?.t ?? null;
+    const totals = { spans: 0, untraced: 0, withheld: 0, rejected: 0 };
+    const result = (error) => {
+      const { withheld, ...rest } = totals;
+      return { ...rest, ...(key === "all" ? {} : { withheld }), watermark, error };
+    };
+    let rejectedWhy = null;
+    for (;;) {
+      const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
+      if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
+      const sending = rows.filter((r) => keep(r.data));
+      const converted = sending.map((r) => spanOfRow(r, { traceEnd })).filter(Boolean);
+      if (converted.length) {
+        const body = encodeExportTraceRequest(groupByResource(converted));
+        const sent = await post({ url: otlp.url, headers: otlp.headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs });
+        if (!sent.ok) return result(sent.error);
+        totals.rejected += sent.rejected;
+        if (sent.rejected) rejectedWhy = sent.message ?? "the receiver gave no reason";
+      }
+      watermark = rows.at(-1).id;
+      writeWatermark(statePath, watermark, String(rows.at(-1).data.event_id ?? "-"), key);
+      totals.spans += converted.length;
+      totals.untraced += sending.length - converted.length;
+      totals.withheld += rows.length - sending.length;
+    }
+  } finally {
+    db.close();
+  }
+}
