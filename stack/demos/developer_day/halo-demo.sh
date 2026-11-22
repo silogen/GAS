@@ -696,7 +696,9 @@ gw_down() {
   kill -0 "$GW_PID" 2>/dev/null && { kill -KILL "$GW_PID"; note "gateway $GW_N did not stop in 60 s"; }
   GW_PID=""
 }
-door() { node "$STACK/scripts/session_door.mjs" "$@" --door "$DOOR"; }
+# Once the door binds the session, its token is the only one /mcp and model
+# calls take: start writes it over the gateway's in $RUN/mcp-token.
+door() { GAS_SESSION_TOKEN_FILE="$RUN/mcp-token" node "$STACK/scripts/session_door.mjs" "$@" --door "$DOOR"; }
 classified() { grep -oE 'turn [0-9]+: classified [^;]*' "$GW_LOG" | tail -n 2 | tr '\n' ';'; }
 # turn_q N <python expression over s, the turn's summary, and calls(pattern)>
 turn_q() {
@@ -778,6 +780,7 @@ ROOT="$(jget "$answer" campaign_id)"
 [ -n "$ROOT" ] || ROOT="$(jget "$answer" lease_id)"
 if [ "$rc" = 0 ] && [ "$(jget "$answer" user_source)" = kernel ] && [ "$(jget "$answer" uid)" = "$(id -u)" ] && [ -n "$ROOT" ]; then
   pass "the door answered with session $SESSION for $(jget "$answer" user) (uid $(jget "$answer" uid), from the kernel), new work $ROOT"
+  [ "$(cat "$RUN/mcp-token")" != "$MCP_TOKEN" ] || fail "the door gave no session token: /mcp and model calls will be refused ($OUT/door-start.err)"
 else
   echo "  --- the end of $GW_LOG"
   tail -n 25 "$GW_LOG" | sed 's/^/    /'

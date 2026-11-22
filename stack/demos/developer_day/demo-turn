@@ -71,8 +71,9 @@ fi
 printf '\n  \033[1mDeveloper asks ›\033[0m %s\n\n' "$PROMPT"
 (
   unset ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_AUTH_TOKEN
-  # --bare reads ANTHROPIC_API_KEY only; the gateway holds the real credential.
-  ANTHROPIC_BASE_URL="$GW_URL" ANTHROPIC_API_KEY=sk-ant-gas-gateway \
+  # --bare reads ANTHROPIC_API_KEY only. It carries the session's token, which
+  # the gateway checks and takes off; the gateway holds the real credential.
+  ANTHROPIC_BASE_URL="$GW_URL" ANTHROPIC_API_KEY="$(cat "$MCP_TOKEN_FILE")" \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
     timeout "${TURN_TIMEOUT:-900}" bash "$STACK/scripts/wrap_agent_axis.sh" \
     claude -p "$PROMPT" "${CONV[@]}" --output-format stream-json --verbose \
