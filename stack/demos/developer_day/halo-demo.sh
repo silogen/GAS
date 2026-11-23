@@ -869,9 +869,17 @@ pause "Task 1"
 # Task 1 needs no GitHub: a call the model makes there on its own taints the
 # session before the issue is read, and a tainted session may not call GitHub.
 export HIDE_EXTRA=1
-# The session has no network: the developer names the tool that installs
-# through GAS, or the model spends the turn on pip, ensurepip and apt.
-turn "Task 1" "Add python-dateutil with the install_packages tool (the session has no network), use it to parse the dates in dates.py, then run the tests."
+# Under GAS_UNGOVERNED_TOOLS=strip-all the gateway's servedToolNames() leaves
+# install_packages out of what the model is offered, though /mcp serves it:
+# asked to install, the model spends the turn on pip, ensurepip and apt. So
+# the model writes the change, and the developer installs through GAS, in the
+# same turn (a turn starts without the last turn's .venv). DEP_BY=model asks
+# the model to install, once GAS offers it the tool.
+if [ "${DEP_BY:-developer}" = model ]; then
+  turn "Task 1" "Add python-dateutil with the install_packages tool (the session has no network), use it to parse the dates in dates.py, then run the tests."
+else
+  turn "Task 1" "Use python-dateutil to parse the dates in dates.py, and add it to pyproject.toml. Do not install it or run the tests: I install it through GAS and run them."
+fi
 unset HIDE_EXTRA
 T1="$TURN"
 info "Task 1 classified: $(classified)"
@@ -880,14 +888,19 @@ n="$(turn_q "$T1" 'len(calls("install_packages", refused=False))')"
 if [ "${n:-0}" -ge 1 ]; then
   pass "install_packages ran: $(turn_q "$T1" '(calls("install_packages", refused=False)[-1]["text"] or "")[:160]')"
 else
-  note "the model did not call install_packages (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]')); the developer calls it through the session"
+  [ "${DEP_BY:-developer}" = model ] && note "the model did not call install_packages (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]'))"
+  echo
+  echo "  The developer, through the session: install python-dateutil, run the tests"
   installed="$(bash "$KIT/demo-run" --tool install_packages '{"packages":["python-dateutil"]}' 2>&1)"
   printf '%s\n' "$installed" | tee -a "$OUT/turns.txt" | sed 's/^/    /'
   if printf '%s\n' "$installed" | grep -q '^installed into'; then
-    pass "install_packages ran, called by the developer: $(printf '%s\n' "$installed" | grep -m 1 '^installed into' | head -c 200)"
+    pass "install_packages ran, through GAS's registry hop: $(printf '%s\n' "$installed" | grep -m 1 '^installed into' | head -c 200)"
   else
-    fail "install_packages, called by the developer: $(printf '%s' "$installed" | tail -n 2 | tr '\n' ' ')"
+    fail "install_packages: $(printf '%s' "$installed" | tail -n 2 | tr '\n' ' ')"
   fi
+  tested="$(bash "$KIT/demo-run" ".venv/bin/python -m unittest discover -s tests" 2>&1)"
+  printf '%s\n' "$tested" | tail -n 3 | tee -a "$OUT/turns.txt" | sed 's/^/    /'
+  fact "the tests with dateutil: $(printf '%s\n' "$tested" | grep -m 1 -E '^(OK|FAILED)' || printf '%s' "$tested" | tail -n 1)"
 fi
 q "SELECT json_extract(data,'\$.stage'), json_extract(data,'\$.receipt_id'), substr(data,1,160) FROM events WHERE event='axis.registry_call' AND session='$SESSION' ORDER BY id" \
   | sed 's/^/registry hop: /' | detail
