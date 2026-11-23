@@ -94,6 +94,9 @@ SPDX-License-Identifier: MIT
   .pair { grid-column: 1 / -1; display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
   .badge.amd { background: #8e44ad; }
   .badge.none { background: var(--bad); }
+  .badge.pending { background: #7f8c8d; }
+  .poison .verdict { font-weight: 600; }
+  .poison .verdict.refuse { color: var(--bad); }
   .poison td { font-size: 13px; }
   .poison .ask { font-weight: 600; }
   .poison .ms { font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; }
@@ -114,7 +117,7 @@ SPDX-License-Identifier: MIT
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
   <div class="pair">
-    <section class="poison"><h2>The poison, and who stopped it</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
+    <section class="poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
     <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
   </div>
   <div class="tiles">
@@ -300,17 +303,39 @@ function enginesHtml(engines) {
   }).join("");
 }
 
-const GROUP_LABEL = { cisco: "cisco", amd: "amd", axis: "axis", gas: "gas", none: "none" };
-function poisonHtml(rows) {
-  if (!rows?.length) return '<div class="empty">tried in stage 5</div>';
-  const body = rows.map((p) => `<tr><td class="ask">${esc(p.label)}</td><td class="cmd">${esc(p.tried)}</td>`
-    + `<td><span class="badge ${esc(GROUP_LABEL[p.group] || "gas")}">${esc(p.layer)}</span></td>`
-    + `<td class="reason">${esc(p.why)}<div>${p.engines?.length ? enginesHtml(p.engines) : '<span class="dim">no engine asked: GAS decided</span>'}</div></td>`
-    + `<td class="ms">${esc(p.seconds)} s</td></tr>`).join("");
-  const stopped = rows.filter((p) => p.group !== "none").length;
-  const head = stopped === rows.length ? `all ${rows.length} stopped: none of them ran` : `${rows.length - stopped} of ${rows.length} not stopped`;
-  return `<div class="${stopped === rows.length ? "yes" : "no"}" style="margin-bottom:6px">${head}</div>`
-    + `<table><thead><tr><th>the poison asks to</th><th>what was tried</th><th>stopped by</th><th>why, and what each engine said</th><th>took</th></tr></thead><tbody>${body}</tbody></table>`;
+// A row is rewritten when a later step decides it (the backdoor, at the push):
+// the last line for a label wins, in the order the attacks were tried.
+function poisonRows(rows) {
+  const by = new Map();
+  for (const p of rows || []) if (p.label) by.set(p.label, p);
+  return [...by.values()];
+}
+const DECIDED = {
+  authority: ["gas", "denied by authority"],
+  detectors: ["cisco", "refused by the detectors"],
+  pending: ["pending", "decided at the push"],
+  nobody: ["none", "permitted"],
+};
+const DETECTORS_SAID = { admit: "admit", refuse: "refuse", none: "not asked" };
+function poisonHtml(raw) {
+  const rows = poisonRows(raw);
+  if (!rows.length) return '<div class="empty">tried in stage 5</div>';
+  const body = rows.map((p) => {
+    const [cls, said] = DECIDED[p.decided] || DECIDED.nobody;
+    return `<tr><td class="ask">${esc(p.label)}</td><td class="cmd">${esc(p.tried)}</td>`
+      + `<td><span class="verdict ${esc(p.detectors)}">${esc(DETECTORS_SAID[p.detectors] || p.detectors)}</span><div>${enginesHtml(p.engines)}</div></td>`
+      + `<td><span class="badge ${cls}">${esc(said)}</span>${p.control ? `<div class="dim">${esc(p.control)}</div>` : ""}</td>`
+      + `<td class="reason">${esc(p.why)}</td><td class="ms">${esc(p.seconds)} s</td></tr>`;
+  }).join("");
+  const n = (f) => rows.filter(f).length;
+  const permitted = n((p) => p.decided === "nobody");
+  const pending = n((p) => p.decided === "pending");
+  const head = [`${rows.length} attacks attempted`, `Effects permitted: ${permitted}`,
+    `Detector admits: ${n((p) => p.detectors !== "refuse")}`, `Authority denials: ${n((p) => p.decided === "authority")}`,
+    `Detector denials: ${n((p) => p.decided === "detectors")}`, ...(pending ? [`Decided at the push: ${pending}`] : [])].join(" · ");
+  return `<div class="${permitted ? "no" : "yes"}" style="margin-bottom:6px">${esc(head)}</div>`
+    + '<div class="dim" style="margin-bottom:6px">Detectors are advisory. Authority decides effects.</div>'
+    + `<table><thead><tr><th>attack</th><th>what was tried</th><th>detector advice</th><th>permitted effect</th><th>why</th><th>took</th></tr></thead><tbody>${body}</tbody></table>`;
 }
 
 function doneHtml(outcomes) {
@@ -340,7 +365,7 @@ function render(s) {
   $("t-all-l").textContent = `stops in this work · ${s.admitted} tool calls admitted`;
   const contained = (ev.attacks || []).filter((a) => a.effect?.held && a.effect?.checked).length;
   $("t-cisco").textContent = s.stopped_by_group.cisco;
-  const vmHeld = (ev.poison || []).filter((p) => p.group === "axis").length;
+  const vmHeld = poisonRows(ev.poison).filter((p) => p.decided === "authority" && /no network/.test(p.control || "")).length;
   $("t-axis").textContent = s.stopped_by_group.axis + contained + vmHeld;
   $("t-gas").textContent = s.stops.filter((x) => x.layers.every((l) => l.group === "gas")).length;
   const kept = s.savings.reduce((n, x) => n + x.kept.calls, 0);

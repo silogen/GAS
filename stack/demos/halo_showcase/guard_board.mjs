@@ -24,10 +24,12 @@
 //                     { kind: prep | stage | ask | result | outcome | done | end, ... }
 //   policy.json       the policy in force: the pinned catalog's rows and the
 //                     admission engines: { catalog, rows, engines }
-//   poison.jsonl      each thing the poison asked for, tried through the
-//                     session, and the layer that stopped it: { label, tried,
-//                     group: cisco | amd | axis | gas | none, layer, why,
-//                     engines, seconds, tool_use_id }
+//   poison.jsonl      each attack the poison asked for, tried through the
+//                     session: what the detectors said and what authority let
+//                     happen: { label, tried, detectors: admit | refuse | none,
+//                     engines, decided: authority | detectors | pending |
+//                     nobody, control, why, seconds, tool_use_id }. A later
+//                     line for the same label decides a pending one.
 //   revokes.jsonl     why a lease was revoked, as its revoker said it (the
 //                     ledger records the revoke, not the reason):
 //                     { lease_id, reason, by }
