@@ -51,8 +51,10 @@ test("a web item is refused unless it names https sites and whether pages need a
     [{ ...ITEM, trusted: ["https://docs.python.org/3/issues/"] }, /issue, forum or blog/],
     [{ ...ITEM, limits: { page_bytes: 1024 * 1024 } }, /page_bytes is at most/],
     [{ ...ITEM, limits: { url_chars: 100 } }, /url_chars is not one a row sets/],
+    [{ ...ITEM, limits: { result_chars: 511 } }, /result_chars must be at least 512/],
   ];
   for (const [item, re] of bad) assert.throws(() => normalizeEgress([item]), re, JSON.stringify(item));
+  assert.deepEqual(normalizeEgress([{ ...ITEM, limits: { result_chars: 512 } }])[0].limits, { result_chars: 512 });
 });
 
 test("a local stand-in site may be plain http on this machine", () => {

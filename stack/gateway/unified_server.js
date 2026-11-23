@@ -2850,7 +2850,11 @@ export function createUnifiedGateway({
             .int()
             .nonnegative()
             .optional()
-            .describe("Character offset into a page this session already fetched. Omit it to fetch the page. A cut result names the next start."),
+            .describe(
+              "Character offset into the page this session fetched at this url. Omit it to fetch the page again. " +
+                "A cut result names the next start. With no page kept for this url (after a gateway restart, say), " +
+                "a start fetches it as a call without start does, under the same checks, and reads from start.",
+            ),
         },
         async ({ url, start }, extra) => {
           await ensureSession();

@@ -287,15 +287,20 @@ export function createWebFetch({
   }
 
   /** A later slice sends nothing, so the data rules and the approver are not
-   *  asked again. The URL must still be one this row allows, the same lease
-   *  must still hold the item, and a tainted session still gets only a
-   *  trusted page. */
+   *  asked again. Every URL the first fetch was checked at is checked again,
+   *  on the same terms as admit: the start, then each redirect target the
+   *  page came through. A row that no longer names one of them stops the
+   *  read, and a tainted session gets only trusted pages. The lease is the
+   *  one this call read from grantOf, with no await since, so it still holds
+   *  the item. */
   function continuationRefusal(record, href, page, grant) {
-    const red = urlRefusal(href, fetchLimits(grant.item));
-    if (red) return refuse(record, red);
-    if (urlClass(href, grant.item) !== "green") return refuse(record, "not_listed");
-    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
-    if (record.tainted && !isTrustedPage(page.finalHref, grant.item)) return refuse(record, "tainted");
+    const limits = fetchLimits(grant.item);
+    for (const target of [href, ...page.redirectsTo]) {
+      const red = urlRefusal(target, limits);
+      if (red) return refuse(record, red);
+      if (urlClass(target, grant.item) !== "green") return refuse(record, "not_listed");
+      if (record.tainted && !isTrustedPage(target, grant.item)) return refuse(record, "tainted");
+    }
     return null;
   }
 
@@ -423,6 +428,9 @@ export function createWebFetch({
         const stored = {
           text: page.text,
           finalHref: href,
+          // Every redirect target, in order; the last is finalHref. A later
+          // start is checked against each, as the first fetch checked them.
+          redirectsTo: hops.map((h) => h.to),
           contentType: typeName,
           hops: hopHosts(),
           hash: ingressDigest(page.text),

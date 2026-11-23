@@ -29,18 +29,24 @@ export const FETCH_LIMITS = Object.freeze({
 });
 const ROW_LIMITS = Object.freeze(["page_bytes", "timeout_ms", "per_session", "redirects", "result_chars"]);
 
+/** The least a result may return. A cut note takes about 200 characters
+ *  with a six-digit page, so a smaller cap could return only the note, which
+ *  names the same start again: a read that never reaches the end of the page. */
+export const RESULT_CHARS_MIN = 512;
+
 /** How much of a page the gateway returns: GAS_WEB_FETCH_RESULT_CHARS, else
- *  FETCH_LIMITS.result_chars, never more than page_bytes. It must stay under
- *  what the harness passes to the model unchanged (Claude Code's MCP output
- *  cap is 25,000 tokens by default), or a trusted page reaches the screen
- *  altered and no longer matches its digest. A longer page is kept for the
- *  session and read onward with start (gateway/web_fetch.js). */
+ *  FETCH_LIMITS.result_chars, never more than page_bytes nor less than
+ *  RESULT_CHARS_MIN. It must stay under what the harness passes to the model
+ *  unchanged (Claude Code's MCP output cap is 25,000 tokens by default), or a
+ *  trusted page reaches the screen altered and no longer matches its digest.
+ *  A longer page is kept for the session and read onward with start
+ *  (gateway/web_fetch.js). */
 export function resultCharsFrom(env = {}) {
   const raw = String(env.GAS_WEB_FETCH_RESULT_CHARS ?? "").trim();
   if (!raw) return FETCH_LIMITS.result_chars;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > FETCH_LIMITS.page_bytes) {
-    throw new Error(`GAS_WEB_FETCH_RESULT_CHARS must be a whole number from 1 to ${FETCH_LIMITS.page_bytes}`);
+  if (!Number.isInteger(n) || n < RESULT_CHARS_MIN || n > FETCH_LIMITS.page_bytes) {
+    throw new Error(`GAS_WEB_FETCH_RESULT_CHARS must be a whole number from ${RESULT_CHARS_MIN} to ${FETCH_LIMITS.page_bytes}`);
   }
   return n;
 }
@@ -240,6 +246,9 @@ export function normalizeWebEgress(item) {
     const limits = {};
     for (const [key, value] of Object.entries(item.limits)) {
       if (!ROW_LIMITS.includes(key)) throw new Error(`catalog web limit ${key} is not one a row sets (${ROW_LIMITS.join(", ")})`);
+      if (key === "result_chars" && Number.isInteger(value) && value < RESULT_CHARS_MIN) {
+        throw new Error(`catalog web limit result_chars must be at least ${RESULT_CHARS_MIN}`);
+      }
       if (!Number.isInteger(value) || value < 1 || value > FETCH_LIMITS[key]) {
         throw new Error(`catalog web limits only lower the defaults: ${key} is at most ${FETCH_LIMITS[key]}`);
       }
