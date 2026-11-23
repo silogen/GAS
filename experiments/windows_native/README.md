@@ -181,7 +181,9 @@ is the host side:
   recorded in the ledger, and the VM kept running until removed by hand.
   In place with bytecode finishes about 0.1 s inside the limit.
 
-Without bytecode the warm test run is no faster than the cold one.
+Without bytecode the warm test run is no faster than the cold one. These
+runs predate sync-back refusing Python bytecode (`__pycache__`, `*.pyc`,
+`*.pyo`), as Linux does: the bytecode now stays in the VM.
 
 ### Claude Code on native Windows
 

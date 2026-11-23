@@ -33,8 +33,13 @@ var toolConfigDirs = []string{".claude", ".cursor", ".codex", ".gemini", ".devco
 var refusedFiles = []string{".envrc", ".mcp.json", ".mise.toml"}
 
 // refusedSuffixes are files that carry editor tasks and run configurations of
-// their own, at any depth.
-var refusedSuffixes = []string{".code-workspace", ".run.xml"}
+// their own, at any depth, and Python bytecode: host Python runs an unchecked
+// hash-based .pyc in place of the source beside it, and a lone mod.pyc where
+// no mod.py is (paths.rs is_bytecode_file).
+var refusedSuffixes = []string{".code-workspace", ".run.xml", ".pyc", ".pyo"}
+
+// refusedDirs hold only what refusedSuffixes refuses, refused whole.
+var refusedDirs = []string{"__pycache__"}
 
 var (
 	shortName = regexp.MustCompile(`~[0-9]`)
@@ -96,7 +101,7 @@ func Refused(parts []string) bool {
 		}
 	}
 	for i, part := range folded {
-		if anyFold(toolConfigDirs, part) || virtualEnv(part) {
+		if anyFold(toolConfigDirs, part) || anyFold(refusedDirs, part) || virtualEnv(part) {
 			return true
 		}
 		if i+1 < len(folded) && part == ".git" && !anyFold(gitData, folded[i+1]) {

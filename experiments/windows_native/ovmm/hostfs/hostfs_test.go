@@ -7,6 +7,7 @@ package hostfs
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,32 +59,28 @@ func TestNamesWindowsWouldReinterpret(t *testing.T) {
 	}
 }
 
-// The lists of export.rs refuses_hooks_config_envrc_and_agent_configs, so the
-// two helpers refuse the same names.
-func TestRefusalMatchesExportRs(t *testing.T) {
-	for _, p := range []string{".git/hooks/pre-commit", "sub/.git/config", ".envrc", "a/.git/info/attributes",
-		".git/commondir", ".git/modules/sub/config", ".git/config.worktree", ".git/worktrees/w/gitdir",
-		".cursor/mcp.json", "pkg/.codex/config.toml", ".gemini/settings.json",
-		".vscode/tasks.json", ".vscode/settings.json", ".vscode/mcp.json", "pkg/.vscode/c_cpp_properties.json",
-		".idea/workspace.xml", ".idea/watcherTasks.xml", "svc/.idea/runConfigurations/App.xml",
-		".run/App.run.xml", "svc/App.run.xml", "proj.code-workspace", "a/b.code-workspace",
-		".claude", ".claude/settings.json", "pkg/.claude/settings.local.json", ".mcp.json", "pkg/.mcp.json",
-		".devcontainer/devcontainer.json", "svc/.devcontainer/Dockerfile", ".mise.toml",
-		".venv", ".venv/lib/python3.12/site-packages/hook.pth", "pkg/.venv/bin/activate", ".venv-py312/pyvenv.cfg",
-		".VENV/pyvenv.cfg", ".VSCODE/settings.json", "pkg/.VSCode/tasks.json", ".v\u017fcode/settings.json",
-		".Idea/watcherTasks.xml", "Proj.Code-Workspace", "proj.code-wor\u212aspace", "svc/App.RUN.XML",
-		".GIT/config", ".Git/hooks/pre-commit", ".CLAUDE/settings.json", ".DevContainer/devcontainer.json",
-		".EnvRC", ".MCP.JSON", ".Mise.Toml", "x/.Claude/settings.json", "sub/.ENVRC"} {
+// The paths the Rust and JS rules are tested on (stack/shared), so a name
+// added there fails here until Windows refuses it too; and a few more case
+// foldings, which only NTFS adds.
+func TestRefusalMatchesTheSharedVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "stack", "shared", "refused_paths.vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ Refused, Allowed []string }
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Refused) == 0 || len(v.Allowed) == 0 {
+		t.Fatalf("the vectors hold %d refused and %d allowed paths", len(v.Refused), len(v.Allowed))
+	}
+	for _, p := range append(v.Refused, ".VENV/pyvenv.cfg", "x/.Claude/settings.json", "sub/.ENVRC", "SRC/__PYCACHE__/m.txt", "m.PYO") {
 		parts, _ := SplitRelative(p)
 		if !Refused(parts) {
 			t.Errorf("%q not refused", p)
 		}
 	}
-	for _, p := range []string{"src/main.rs", ".github/workflows/ci.yml", "git/hooks.md", ".git/HEAD",
-		".git/objects/ab/cdef", ".git/refs/heads/main", ".git/index", ".GIT/HEAD", ".Git/objects/ab/cdef",
-		"docs/vscode.md", "Docs/VSCode.md", "idea/notes.md", "notes.code-workspace.md", "run.xml", "pom.xml",
-		"CLAUDE.md", "docs/claude/notes.md", "mcp.json", "docs/devcontainer.md", "docs/.venvrc.md", "venv/notes.md",
-		"src/git/hooks.py"} {
+	for _, p := range append(v.Allowed, "src/git/hooks.py") {
 		parts, _ := SplitRelative(p)
 		if Refused(parts) {
 			t.Errorf("%q refused", p)
