@@ -21,7 +21,9 @@ copy-paste "Setup & run" section. The two headline quick-starts (swebench + gaia
 [top-level README](../../README.md).
 
 There is no demo for Cursor or Devin. Cursor can drive the `run` tool as an
-MCP host, as gaia does, but its model calls and its own tools stay outside
+MCP host, as gaia does, where the gateway serves `/mcp` (a `--harness host`
+install, or a `HARNESS_IN_VM=0` dev run; the default `--harness vm` install
+binds no TCP port), but its model calls and its own tools stay outside
 the gateway; cloud Devin cannot reach the gateway at all, and air-gapped
 Devin has not been tried. The top-level README says why, under "Cursor and
 Devin".

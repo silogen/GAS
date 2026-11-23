@@ -41,8 +41,12 @@ cloud Devin can send its model calls through a gateway on this machine:
   the internet and a gateway on loopback never sees the call. Opening the
   gateway to the internet is not a supported setup, and the prompt would
   still be built outside GAS. As an MCP host, Cursor can use the `run` tool,
-  as gaia does. GAS then sandboxes and records each call made through `run`,
-  and nothing else: not Cursor's model calls, and not Cursor's own terminal
+  as gaia does, but only where the gateway serves `/mcp` to it: a
+  `--harness host` install, or a dev run with `HARNESS_IN_VM=0`, with the
+  session's token from the door as the bearer. The default `--harness vm`
+  install binds no TCP port, and gaia here uses the standalone stdio
+  connector instead, a development setup. GAS then sandboxes and records
+  each call made through `run`, and nothing else: not Cursor's model calls, and not Cursor's own terminal
   and file edits, which GAS cannot turn off. The ledger holds only what came
   through `run`.
 - **Devin** in its vendor's cloud has no endpoint setting and cannot reach
