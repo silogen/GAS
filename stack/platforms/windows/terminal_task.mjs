@@ -19,7 +19,9 @@
 // prompt is back, and the screen has been still for --quiet seconds (Claude
 // Code redraws its spinner while it works). It then leaves; the harness goes
 // on. Exits 0 when every task is done, 1 when one is not in --timeout
-// seconds or the harness ends, 2 when the helper refuses the attach.
+// seconds, its model calls fail (a refusal, three failures, or the error
+// Claude Code shows) or the harness ends, 2 when the helper refuses the
+// attach.
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -109,15 +111,41 @@ socket.write(resizeFrame({ rows: 40, cols: 120 }));
 const db = new Database(opts.db, { readonly: true, fileMustExist: true });
 const count = (event) => db.prepare("SELECT count(*) AS n FROM events WHERE event = ?").get(event).n;
 
+const lastId = () => db.prepare("SELECT coalesce(max(id), 0) AS n FROM events").get().n;
+const statuses = (since) =>
+  db
+    .prepare(
+      "SELECT json_extract(data, '$.result.status') AS s FROM events " +
+        "WHERE event = 'llm.request' AND id > ? AND json_extract(data, '$.result.status') >= 400 ORDER BY id",
+    )
+    .all(since)
+    .map((r) => r.s);
+
+/** Why the task's model calls since id cannot finish it, if they cannot: a
+ *  refusal (a 4xx but a timeout or a rate limit) is not retried, a third
+ *  failure is past what is worth waiting for, and Claude Code shows the error
+ *  it gave up on. */
+function modelFailed(since, text) {
+  const failed = statuses(since);
+  const refused = failed.find((s) => s < 500 && s !== 408 && s !== 429);
+  if (refused) return `the model call failed with HTTP ${refused}`;
+  if (failed.length >= 3) return `${failed.length} model calls failed (HTTP ${failed.join(", ")})`;
+  const shown = /API Error[^\n]{0,160}/.exec(text);
+  return shown ? `Claude Code shows "${shown[0].trim()}"` : null;
+}
+
 /** Waits until ok(text since mark) holds, typing each FIRST_RUN answer once
- *  its screen shows up, if answer is set. */
-async function until(what, ok, ms, { answer = false, from = raw.length } = {}) {
+ *  its screen shows up, if answer is set, and gives up as soon as failed(text)
+ *  names why it cannot. */
+async function until(what, ok, ms, { answer = false, from = raw.length, failed = () => null } = {}) {
   const end = Date.now() + ms;
   let answered = from;
   while (Date.now() < end) {
     if (ended !== null) throw new Error(`${what}: the harness's terminal ended (${ended})`);
     const text = screenText(raw.slice(from));
     if (ok(text)) return;
+    const why = failed(text);
+    if (why) throw new Error(`${what}: ${why}`);
     if (answer) {
       const fresh = screenText(raw.slice(answered));
       for (const [re, keys] of FIRST_RUN) {
@@ -156,6 +184,7 @@ try {
   for (const [i, task] of tasks.entries()) {
     const turns = count("llm.turn_classified");
     const calls = count("axis.toolcall");
+    const since = lastId();
     mark = raw.length;
     say(`task ${i + 1} typed`);
     send(task);
@@ -169,7 +198,7 @@ try {
         PROMPT.test(t) &&
         Date.now() - lastData >= quietMs,
       timeoutMs,
-      { from: mark },
+      { from: mark, failed: (t) => modelFailed(since, t) },
     );
     say(`task ${i + 1} done: ${count("llm.turn_classified") - turns} turn(s) classified, ${count("axis.toolcall") - calls} run call(s)`);
     console.log(tail(mark));

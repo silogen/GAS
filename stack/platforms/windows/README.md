@@ -84,8 +84,10 @@ VM. `claude` then runs it there, `-Prompt` as a `-p` run.
 
 As on a Linux developer desk, `start` uses the interactive catalog
 (`catalog/interactive.catalog.json`): reading, changing, building and testing
-code in the workspace need no approval, and a turn that pushes is held for
-it. `start -Catalog production` takes the catalog for unattended jobs
+code in the workspace need no approval, and a turn classed Publish is held
+for it. The keyword classifier, the default here (below), has no word that
+names Publish: a turn that asks to push is classed Development, which has
+no network, so the push is refused rather than held. `start -Catalog production` takes the catalog for unattended jobs
 (`catalog/deskside.catalog.json`), which holds every change too. A held
 turn waits; in a second terminal:
 
@@ -205,6 +207,22 @@ Tested on one machine: a Ryzen 7 PRO 7840U laptop, Windows 11 24H2 build
 26100.9711, Node 22.23, Claude Code 2.1.317, Lemonade with Qwen3-8B on the
 Radeon 780M. Not yet tried on another machine, another Windows build or a
 managed device; enterprise policy may forbid virtualization.
+
+- **Lemonade's defaults do not fit Claude Code.** It loads a model with a
+  4,096-token context, and Claude Code's first request is about 5,000
+  tokens, so it is refused. With Qwen3's thinking on, a reply on this GPU
+  took longer than Claude Code waits (about 5.5 minutes), and Claude Code
+  sent the request again from the start, so the turn never finished: the
+  gateway sends nothing back until the model's whole reply is in. Load the
+  model with a larger context and without thinking, once:
+
+  ```powershell
+  lemonade load Qwen3-8B-GGUF --ctx-size 32768 --llamacpp-args "--reasoning-budget 0" --save-options
+  ```
+
+  `e2e`'s turns then took 34 s and 25 s. `e2e` stops a turn as soon as its
+  model call is refused, three fail, or Claude Code shows the error it gave
+  up on, rather than after 600 s.
 
 - **One terminal per session.** A second `claude` is refused while one is
   attached, as on Linux.
