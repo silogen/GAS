@@ -79,24 +79,45 @@ kill -0 "$HELPER_PID" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID"
 
+# DefenseClaw is one of the default admission engines: a stand-in that allows
+# every call, on a port the kernel picks, so no DefenseClaw on this host is
+# asked. The gateway prefers DEFENSECLAW_HOOK_SOCKET to the URL, so it is unset.
+printf 'tok\n' > "$D/dc.token"
+node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port 0 --marker "no-marker-$$" --log "$D/defenseclaw.jsonl" 2> "$D/defenseclaw.err" &
+DC_PID=$!
+DC_URL=""
+for _ in $(seq 1 100); do
+  DC_URL="$(sed -n 's/^\[fake-defenseclaw-marker\] listening on //p' "$D/defenseclaw.err")"
+  [ -n "$DC_URL" ] || ! kill -0 "$DC_PID" 2>/dev/null && break
+  sleep 0.1
+done
+[ -n "$DC_URL" ] || { kill "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/defenseclaw.err"; echo "DefenseClaw stand-in did not listen" >&2; exit 1; }
+unset DEFENSECLAW_HOOK_SOCKET
+export DEFENSECLAW_URL="$DC_URL" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
+
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
+GATEWAY_PORT="${GATEWAY_PORT:-13510}"
 MCP_TOKEN="tok-$(date +%s)-$$"
 env LEMON_CLASSIFY=off LEMON_FORCE_FRONTIER=1 \
   FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" \
   FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
-  GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT=13410 \
+  GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GATEWAY_PORT" \
   SANDBOX_SOCKET="$SANDBOX_SOCKET" SANDBOX_PROFILE=high_assurance \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
-sleep 2
-echo "unified gateway pid=$GW_PID on 127.0.0.1:13410"
-export ANTHROPIC_BASE_URL="http://127.0.0.1:13410"
+# The gateway logs this line once it listens; a port another process holds
+# must stop the run, not send Claude Code to that process.
+for _ in $(seq 1 300); do grep -qF "unified daemon on 127.0.0.1:$GATEWAY_PORT " "$D/gw.log" && break; kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done
+grep -qF "unified daemon on 127.0.0.1:$GATEWAY_PORT " "$D/gw.log" \
+  || { kill "$GW_PID" "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/gw.log"; echo "the gateway did not listen on 127.0.0.1:$GATEWAY_PORT (GATEWAY_PORT)" >&2; exit 1; }
+echo "unified gateway pid=$GW_PID on 127.0.0.1:$GATEWAY_PORT"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$GATEWAY_PORT"
 unset ANTHROPIC_CUSTOM_HEADERS
 cat > "$D/.mcp.json" <<JSON
-{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:13410/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
+{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:$GATEWAY_PORT/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
 JSON
 
 run_turn() {
@@ -128,7 +149,7 @@ for _ in $(seq 1 100); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; don
 echo "=== VERIFY ==="
 E2E_TESTING=L103 E2E_INVESTIGATION=L102 node "$ROOTDIR/scripts/verify_claude_sibling_revoke.mjs"
 rc=$?
-kill "$HELPER_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
+kill "$HELPER_PID" "$DC_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
 if [ $rc -ne 0 ]; then
   echo "=== gw.log (sandbox) ==="
   grep -E 'sandbox|SANDBOX|refused|assurance|helper' "$D/gw.log" 2>/dev/null | tail -80 || true

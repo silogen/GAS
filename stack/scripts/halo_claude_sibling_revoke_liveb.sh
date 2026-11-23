@@ -73,12 +73,28 @@ kill -0 "$HELPER_PID" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID"
 
+# DefenseClaw is one of the default admission engines: a stand-in that allows
+# every call, on a port the kernel picks, so no DefenseClaw on this host is
+# asked. The gateway prefers DEFENSECLAW_HOOK_SOCKET to the URL, so it is unset.
+printf 'tok\n' > "$D/dc.token"
+node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port 0 --marker "no-marker-$$" --log "$D/defenseclaw.jsonl" 2> "$D/defenseclaw.err" &
+DC_PID=$!
+DC_URL=""
+for _ in $(seq 1 100); do
+  DC_URL="$(sed -n 's/^\[fake-defenseclaw-marker\] listening on //p' "$D/defenseclaw.err")"
+  [ -n "$DC_URL" ] || ! kill -0 "$DC_PID" 2>/dev/null && break
+  sleep 0.1
+done
+[ -n "$DC_URL" ] || { kill "$HELPER_PID" "$DC_PID" 2>/dev/null; cat "$D/defenseclaw.err"; echo "DefenseClaw stand-in did not listen" >&2; exit 1; }
+unset DEFENSECLAW_HOOK_SOCKET
+export DEFENSECLAW_URL="$DC_URL" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
+
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,KillBash,TaskStop,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup,TaskCreate,TaskGet,TaskList,TaskUpdate"
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
 MCP_TOKEN="tok-$(date +%s)-$$"
-GATEWAY_PORT="${GATEWAY_PORT:-13411}"
+GATEWAY_PORT="${GATEWAY_PORT:-13511}"
 MCP_JSON="$D/.mcp.json"
 cat > "$MCP_JSON" <<JSON
 {"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:${GATEWAY_PORT}/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
@@ -145,7 +161,16 @@ run_trial() {
     GAS_FILE_TOOLS=off \
     node "$ROOTDIR/gateway/unified_server.js" > "$trial/gw.log" 2>&1 &
   local GW_PID=$!
-  sleep 2
+  # The gateway logs this line once it listens; a port another process holds
+  # must stop the run, not send Claude Code to that process.
+  for _ in $(seq 1 300); do grep -qF "unified daemon on 127.0.0.1:$GATEWAY_PORT " "$trial/gw.log" && break; kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done
+  if ! grep -qF "unified daemon on 127.0.0.1:$GATEWAY_PORT " "$trial/gw.log"; then
+    stop_gateway "$GW_PID"
+    kill "$HELPER_PID" "$DC_PID" 2>/dev/null
+    cat "$trial/gw.log"
+    echo "the gateway did not listen on 127.0.0.1:$GATEWAY_PORT (GATEWAY_PORT)" >&2
+    exit 1
+  fi
   echo "=== trial $i $arm gateway pid=$GW_PID session=$AXIS_SESSION ==="
 
   SID="$(new_sid)"
@@ -205,7 +230,7 @@ echo "=== LIVE-B TALLY ==="
 LIVEB_ARMS="$LIVEB_ARMS" node "$ROOTDIR/scripts/tally_claude_sibling_revoke_liveb.mjs" "$D/results/trials.jsonl"
 rc=$?
 
-kill "$HELPER_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
+kill "$HELPER_PID" "$DC_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
 if [ $rc -ne 0 ]; then
   KEEP="${TMPDIR:-/tmp}/liveb_sibling_revoke_fail"
   rm -rf "$KEEP"
