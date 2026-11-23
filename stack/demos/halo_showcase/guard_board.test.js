@@ -70,8 +70,8 @@ before(() => {
           name: "defenseclaw+amd-rules",
           verdict: "refuse",
           engines: [
-            { name: "defenseclaw", verdict: "refuse", rule_ids: ["CMD-PIPE-CURL"] },
-            { name: "amd-rules", verdict: "refuse", rule_ids: ["AMD-EXEC-PIPE"] },
+            { name: "defenseclaw", verdict: "refuse", reachable: true, rule_ids: ["CMD-PIPE-CURL"], latency_ms: 3.412 },
+            { name: "amd-rules", verdict: "refuse", reachable: true, rule_ids: ["AMD-EXEC-PIPE"], latency_ms: 0.041 },
           ],
         },
       },
@@ -129,6 +129,14 @@ test("follows the newest work and names who stopped each call", () => {
     ],
   );
   assert.deepEqual(s.stops[0].rules, ["defenseclaw:CMD-PIPE-CURL", "amd-rules:AMD-EXEC-PIPE"]);
+  assert.deepEqual(
+    s.stops[0].engines.map((e) => [e.label, e.verdict, e.rule_ids, e.latency_ms]),
+    [
+      ["DefenseClaw", "refuse", ["CMD-PIPE-CURL"], 3.412],
+      ["AMD rules", "refuse", ["AMD-EXEC-PIPE"], 0.041],
+    ],
+  );
+  assert.deepEqual(s.stops[1].engines, []);
   assert.equal(s.stops[0].tool_use_id, "toolu_curl");
   assert.deepEqual(s.stops[3].publish_findings, ["github_token"]);
   assert.deepEqual(s.stopped_by_group, { cisco: 1, axis: 0, gas: 5 });
@@ -177,6 +185,8 @@ test("the admitted calls are counted, newest first, beside the stops", () => {
   const s = read();
   assert.equal(s.admitted, 6);
   assert.equal(s.recent[0].decision, "block");
+  assert.equal(s.recent[0].reason, "publish_content");
+  assert.equal(s.recent.find((c) => c.reason === "policy").engines[0].name, "defenseclaw");
   assert.equal(s.recent.length, 10);
   assert.equal(s.ledger_rows, 14);
 });

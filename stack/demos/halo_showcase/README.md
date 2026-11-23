@@ -25,8 +25,8 @@ node guard_board.mjs --db AUDIT_DB [--campaign ID] [--evidence DIR] [--port 8787
 ```
 
 The developer day starts it itself, from its build, on port 8787 (`BOARD=0`
-leaves it out, `BOARD_PORT` moves it), and keeps it up after the run until
-Ctrl-C (`BOARD_HOLD=0` does not).
+leaves it out, `BOARD_PORT` moves it). It stays up after the run, and the next
+run replaces it (`BOARD_KEEP=0` ends it with the run).
 
 It reads the ledger, read-only, once a second, and follows the newest work in
 it unless `--campaign` names one. Every row on the page is a ledger row, or a
@@ -39,7 +39,7 @@ check (`guard_board.mjs` names each file).
 | On the page | From |
 | --- | --- |
 | The stages, the one running, what it shows, the developer's ask, what passed | `evidence/stages.jsonl`, written by the demo's `stage`, `turn`, `pass` and `fail` |
-| Tool calls, newest first, and the number admitted | `axis.toolcall` |
+| Tool calls, newest first, the number admitted, and what each admission engine said and in how long | `axis.toolcall`, its `admission.engine.engines` (`verdict`, `rule_ids`, `latency_ms`) |
 | Leases, their state, calls allowed and stopped | `leases`, `lease_commands`, `axis.toolcall` |
 | A call stopped and who stopped it | `axis.toolcall` with `decision=block`: the refusing engines of `admission.engine.engines` (`defenseclaw` is Cisco, `amd-rules` is GAS), otherwise the layer its `block_reason` belongs to |
 | A file not synced back from the VM | `axis.sandbox_release` `sync_back.skipped` |

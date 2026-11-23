@@ -217,8 +217,10 @@ approver runs as the developer, and the summary says that is not separation.
 `LOCAL_MODEL=1` serves Claude Code's turns from `LEMON_MODEL` on Lemonade, the
 model the classifier and DefenseClaw's judge already use, and needs no
 `GW_ENV`. `STOP_AFTER=N` ends the run after stage N, with the summary.
-`BOARD=0` leaves the guard window out; `BOARD_HOLD=0` closes it when the run
-ends instead of keeping it up until Ctrl-C.
+`BOARD=0` leaves the guard window out; it otherwise stays up after the run
+(the next run replaces it), and `BOARD_KEEP=0` ends it with the run. Each
+turn has a budget: `TURN_TIMEOUT` seconds (180) and `MAXTURNS` model turns
+(20).
 
 The screen shows the stages, the developer's turns as they run, and the checks.
 Raw JSON and ledger rows go to `halo-demo-run/out/details.txt`; `VERBOSE=1` shows

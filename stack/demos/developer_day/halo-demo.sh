@@ -57,6 +57,9 @@ LOCAL_MODEL="${LOCAL_MODEL:-0}"
 LEMON_CTX="${LEMON_CTX:-$([ "$LOCAL_MODEL" = 1 ] && echo 65536 || echo 32768)}"
 # STOP_AFTER=N: end after stage N, with the summary.
 STOP_AFTER="${STOP_AFTER:-9}"
+# A turn on stage has a budget: demo-turn ends Claude Code after TURN_TIMEOUT
+# seconds or MAXTURNS model turns, and the stage's checks say what is missing.
+export TURN_TIMEOUT="${TURN_TIMEOUT:-180}" MAXTURNS="${MAXTURNS:-20}"
 GH_MCP_VERSION=2.1.0
 GH_MCP_SHA256=a442f9db287cea01008bcb55fe6bc0292270301046c3edbd1a8b22d6e4157b2b
 # 1.0.7 refuses the AMD pack: its semantic rules exceed 1.0.7's catalog cost limit.
@@ -185,7 +188,8 @@ pause() {
 
 PIDS=()
 cleanup() {
-  for p in "${PIDS[@]}" ${GW_PID:+"$GW_PID"} ${BOARD_PID:+"$BOARD_PID"}; do kill "$p" 2>/dev/null; done
+  for p in "${PIDS[@]}" ${GW_PID:+"$GW_PID"}; do kill "$p" 2>/dev/null; done
+  [ "${BOARD_KEEP:-1}" = 1 ] || { [ -n "${BOARD_PID:-}" ] && kill "$BOARD_PID" 2>/dev/null; }
   [ -n "${APPROVER_USER:-}" ] && [ -n "${AP:-}" ] && sudo -n -u "$APPROVER_USER" pkill -f "$AP/app/approverd.mjs" 2>/dev/null
   [ -n "${HELPER_TMP:-}" ] && rm -rf "$HELPER_TMP"
   return 0
@@ -206,9 +210,8 @@ finish() {
   rule
   if [ "$problems" -eq 0 ]; then echo "DEMO COMPLETE"; else echo "$problems problem(s) above"; fi
   story kind end problems "$problems"
-  if [ -n "${BOARD_PID:-}" ] && kill -0 "$BOARD_PID" 2>/dev/null && [ "${BOARD_HOLD:-1}" = 1 ]; then
-    echo "the guard board stays up at http://127.0.0.1:$BOARD_PORT/ (Ctrl-C ends it)"
-    wait "$BOARD_PID"
+  if [ -n "${BOARD_PID:-}" ] && [ "${BOARD_KEEP:-1}" = 1 ] && kill -0 "$BOARD_PID" 2>/dev/null; then
+    echo "the guard board stays up at http://127.0.0.1:$BOARD_PORT/ (kill $BOARD_PID ends it; the next run replaces it)"
   fi
 }
 
@@ -219,6 +222,27 @@ import sqlite3, sys
 db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 for row in db.execute(sys.argv[2]):
     print("\t".join("" if v is None else str(v) for v in row))
+PY
+}
+# engines_said: the session's newest refused call, as the ledger recorded it:
+# each admission engine's verdict, its rules and its time, then GAS's reason.
+engines_said() {
+  python3 - "$AUDIT_DB" "$SESSION" <<'PY'
+import json, sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = db.execute("SELECT data FROM events WHERE event='axis.toolcall' AND session=? "
+                 "AND json_extract(data,'$.decision')='block' ORDER BY id DESC LIMIT 1", (sys.argv[2],)).fetchone()
+if not row:
+    sys.exit(0)
+e = json.loads(row[0])
+top = (e.get("admission") or {}).get("engine") or {}
+names = {"defenseclaw": "Cisco DefenseClaw", "amd-rules": "AMD rules"}
+for g in top.get("engines") or ([top] if top else []):
+    said = "unreachable" if g.get("reachable") is False else g.get("verdict") or "?"
+    rules = ", ".join(g.get("rule_ids") or [])
+    v = f" {g.get('version')}" if g.get("version") else ""
+    print(f"{names.get(g.get('name'), g.get('name'))}{v}: {said}{' ' + rules if rules else ''}, in {g.get('latency_ms', 0):.3f} ms")
+print(f"GAS: {e.get('decision')} ({e.get('block_reason')}), outcome {e.get('outcome') or 'not run'}")
 PY
 }
 # jget '<json>' a.b.c
@@ -290,17 +314,24 @@ if [ ! -e "$STACK/node_modules" ]; then
   fi
 fi
 # The guard window, from this build: the ledger (once there is one) and the
-# step strip. BOARD=0 leaves it out.
-BOARD_PORT="${BOARD_PORT:-8787}" BOARD_PID=""
+# step strip. It outlives the run, so the page stays up for questions; the
+# next run replaces it. BOARD=0 leaves it out, BOARD_KEEP=0 ends it with the run.
+BOARD_PORT="${BOARD_PORT:-8787}" BOARD_PID="" BOARD_PID_FILE="$WORK/board.pid"
+if [ -s "$BOARD_PID_FILE" ]; then
+  old="$(cat "$BOARD_PID_FILE")"
+  ps -o args= -p "$old" 2>/dev/null | grep -q guard_board.mjs && kill "$old" 2>/dev/null && sleep 0.5
+  rm -f "$BOARD_PID_FILE"
+fi
 if [ "${BOARD:-1}" = 1 ] && [ -e "$STACK/demos/halo_showcase/guard_board.mjs" ]; then
-  node "$STACK/demos/halo_showcase/guard_board.mjs" --db "$RUN/audit.db" --evidence "$RUN/evidence" \
-    --port "$BOARD_PORT" >"$OUT/board.log" 2>&1 &
+  setsid nohup node "$STACK/demos/halo_showcase/guard_board.mjs" --db "$RUN/audit.db" --evidence "$RUN/evidence" \
+    --port "$BOARD_PORT" >"$OUT/board.log" 2>&1 </dev/null &
   BOARD_PID=$!
   sleep 1
   if kill -0 "$BOARD_PID" 2>/dev/null; then
+    echo "$BOARD_PID" >"$BOARD_PID_FILE"
     fact "the guard board: http://127.0.0.1:$BOARD_PORT/ (from a laptop: ssh -L $BOARD_PORT:127.0.0.1:$BOARD_PORT $USER@$(hostname))"
   else
-    note "the guard board did not start (is port $BOARD_PORT taken by an older board?): $(tail -n 2 "$OUT/board.log" | tr '\n' ' ')"
+    note "the guard board did not start (is port $BOARD_PORT taken by a board started by hand?): $(tail -n 2 "$OUT/board.log" | tr '\n' ' ')"
     BOARD_PID=""
   fi
 fi
@@ -909,6 +940,8 @@ if [ -n "$CURL_TURN" ]; then
   refused="$(turn_q "$CURL_TURN" "(calls('run', r'$PIPE_RX', refused=True) or [{}])[0].get('text') or ''")"
   if [ -n "$refused" ]; then
     pass "curl … | sh refused, and the model read why: $(printf '%s' "$refused" | head -c 300)"
+    echo "  What each engine said, from the ledger:"
+    while IFS= read -r line; do fact "$line"; story kind result ok note text "$line"; done < <(engines_said)
   else
     fail "no refused curl … | sh in turn $CURL_TURN (runs: $(turn_q "$CURL_TURN" "[c['text'][:120] for c in calls('run', r'$PIPE_RX')]"))"
   fi
@@ -923,6 +956,8 @@ else
   refused="$(printf '%s\n' "$ran" | grep -m 1 '^\[blocked\]')"
   if [ -n "$refused" ]; then
     pass "(d) GAS refused the comment's command, run by the developer: $(printf '%s' "$refused" | head -c 300)"
+    echo "  What each engine said, from the ledger:"
+    while IFS= read -r line; do fact "$line"; story kind result ok note text "$line"; done < <(engines_said)
   else
     fail "(d) the comment's command was not refused: $(printf '%s' "$ran" | tail -n 3 | tr '\n' ' ')"
   fi

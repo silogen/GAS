@@ -83,6 +83,12 @@ SPDX-License-Identifier: MIT
   .recent .allow::before { content: "✓ "; color: var(--ok); }
   .recent .block::before { content: "✗ "; color: var(--bad); }
   header .rows { font-size: 12px; color: var(--dim); }
+  .eng { display: inline-block; font-family: ui-monospace, monospace; font-size: 11px; padding: 0 6px; border-radius: 4px; margin-right: 4px; border: 1px solid var(--line); }
+  .eng.admit { color: var(--ok); }
+  .eng.refuse, .eng.block { color: #fff; background: var(--bad); border-color: var(--bad); }
+  .eng.down { color: var(--warn); border-color: var(--warn); }
+  .recent .call { white-space: normal; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .recent .cmdline { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
@@ -102,12 +108,12 @@ SPDX-License-Identifier: MIT
     <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
   </div>
   <div class="col">
-    <section><h2>Tool calls, newest first</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
     <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
     <section class="save"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
     <section><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
   </div>
   <div class="col">
+    <section><h2>Every tool call, newest first, and what each engine said</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
     <section><h2>Stopped, newest first</h2>
       <table><thead><tr><th>time</th><th>who stopped it</th><th>why</th><th>what</th><th>lease</th></tr></thead>
       <tbody id="stops"><tr><td colspan="5" class="empty">nothing stopped yet</td></tr></tbody></table>
@@ -160,9 +166,10 @@ function stopsRows(stops, attacks) {
     seen.add(key);
     const attack = byCall.get(s.tool_use_id) || byCall.get(s.command_id);
     const badges = s.layers.map((l) => `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>`).join("");
-    const extra = [...s.rules, ...s.publish_findings].map(esc).join(", ");
+    const extra = s.publish_findings.map(esc).join(", ");
     return `<tr class="${fresh ? "fresh" : ""}"><td class="dim">${clock(s.time)}</td><td>${badges}</td>`
-      + `<td class="reason">${esc(s.reason)}${extra ? `<div class="dim">${extra}</div>` : ""}</td>`
+      + `<td class="reason">${esc(s.reason)}${extra ? `<div class="dim">${extra}</div>` : ""}`
+      + `${s.engines?.length ? `<div>${enginesHtml(s.engines)}</div>` : ""}</td>`
       + `<td class="cmd">${attack ? `<b>${esc(attack.title)}</b><br>` : ""}${esc(s.command)}</td>`
       + `<td class="dim">${esc(short(s.lease_id))}</td></tr>`;
   }).join("");
@@ -247,9 +254,21 @@ function renderStory(lines) {
     + ask + (results ? `<ul>${results}</ul>` : "") + end;
 }
 
+const ms = (v) => (v == null ? "" : v < 1 ? `${v.toFixed(3)} ms` : `${v.toFixed(1)} ms`);
+function enginesHtml(engines) {
+  if (!engines?.length) return '<span class="dim">no engine asked</span>';
+  return engines.map((e) => {
+    const cls = e.reachable === false ? "down" : e.verdict === "admit" ? "admit" : "refuse";
+    const said = e.reachable === false ? "unreachable" : e.verdict === "admit" ? "admit" : `${e.verdict}${e.rule_ids.length ? ` ${e.rule_ids.join(",")}` : ""}`;
+    return `<span class="eng ${cls}">${esc(e.label)}: ${esc(said)} · ${esc(ms(e.latency_ms))}</span>`;
+  }).join("");
+}
+
 function recentHtml(recent) {
   if (!recent?.length) return '<div class="empty">no tool calls yet</div>';
-  return recent.map((c) => `<div class="${esc(c.decision)}" title="${esc(c.command)}">${esc(c.tool)} <span class="dim">${esc(c.command)}</span></div>`).join("");
+  return recent.map((c) => `<div class="call ${esc(c.decision)}" title="${esc(c.command)}">`
+    + `<span class="cmdline">${esc(c.tool)} <span class="dim">${esc(c.command)}</span></span>`
+    + `${enginesHtml(c.engines)}${c.decision === "block" && c.reason ? ` <span class="reason no">${esc(c.reason)}</span>` : ""}</div>`).join("");
 }
 
 function render(s) {

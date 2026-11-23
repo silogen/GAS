@@ -106,6 +106,20 @@ export function layersOf(ev) {
   return [REASON_LAYER[reason] || "gas-ledger"];
 }
 
+/** What each admission engine said about one call, and how long it took. */
+function enginesOf(ev) {
+  const top = ev.admission?.engine;
+  const engines = top?.engines?.length ? top.engines : top ? [top] : [];
+  return engines.map((e) => ({
+    name: e.name,
+    label: e.name === "defenseclaw" ? "DefenseClaw" : e.name === "amd-rules" ? "AMD rules" : e.name,
+    verdict: e.verdict ?? null,
+    reachable: e.reachable ?? null,
+    rule_ids: e.rule_ids || [],
+    latency_ms: typeof e.latency_ms === "number" ? e.latency_ms : null,
+  }));
+}
+
 function rulesOf(ev) {
   const top = ev.admission?.engine;
   const engines = top?.engines?.length ? top.engines : top ? [top] : [];
@@ -257,6 +271,8 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
         tool: r.e.attributes?.["tool.name"] ?? "run",
         command: commandText(r.e),
         decision: r.e.decision,
+        reason: r.e.block_reason ?? null,
+        engines: enginesOf(r.e),
       });
       if (r.e.decision === "block") {
         const layers = layersOf(r.e);
@@ -272,6 +288,7 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
           reason: r.e.block_reason,
           admission: r.e.admission?.decision ?? null,
           rules: rulesOf(r.e),
+          engines: enginesOf(r.e),
           publish_findings: (r.e.publish_scan?.findings || []).map((f) => f.rule),
           layers: layers.map((k) => ({ key: k, ...LAYERS[k] })),
         });
@@ -292,6 +309,7 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
           reason: why,
           admission: null,
           rules: [],
+          engines: [],
           publish_findings: [],
           layers: [{ key: "gas-syncback", ...LAYERS["gas-syncback"] }],
         });
