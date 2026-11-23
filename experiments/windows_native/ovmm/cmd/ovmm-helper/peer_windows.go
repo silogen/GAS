@@ -23,12 +23,21 @@ func currentUser() (*windows.SID, error) {
 }
 
 // pipeSDDL grants the pipe to sid alone: no inherited ACEs, no SYSTEM, no
-// Administrators. Remote clients are rejected by go-winio by default. Its
-// low label lets sid's processes at low integrity write to it too: gas.ps1
-// runs the gateway there, so that it cannot write the ledger or reach the
-// pipes it is not for, which keep the default medium label.
+// Administrators. Remote clients are rejected by go-winio by default. It
+// keeps the default medium label, so a process at low integrity can neither
+// open it nor serve an instance of its own under its name, which would take
+// some of the connections meant for the helper.
 func pipeSDDL(sid *windows.SID) string {
-	return "D:P(A;;GA;;;" + sid.String() + ")S:(ML;;NW;;;LW)"
+	return "D:P(A;;GA;;;" + sid.String() + ")"
+}
+
+// lowPipeSDDL is pipeSDDL with a low label, for the pipes only the gateway
+// dials: gas.ps1 runs it at low integrity, so that it cannot write the ledger
+// or reach the pipes it is not for. Another low process of the user can serve
+// an instance of such a pipe too; it could already take over the gateway, so
+// that gives it nothing more, and nothing above low dials these pipes.
+func lowPipeSDDL(sid *windows.SID) string {
+	return pipeSDDL(sid) + "S:(ML;;NW;;;LW)"
 }
 
 // pipeEnd is who is at one end of a pipe: the user and integrity level of

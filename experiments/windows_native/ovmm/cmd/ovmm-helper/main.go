@@ -53,6 +53,7 @@ const (
 
 var (
 	pipeName    = flag.String("pipe", "", `pipe name (default \\.\pipe\gas-sandbox-<user>)`)
+	gatewayName = flag.String("gateway-pipe", "", `also serve the API on \\.\pipe\<name> to this user's processes at low integrity, as gas.ps1 runs the gateway, without attach_terminal`)
 	imageDir    = flag.String("dir", ".", "dir with openvmm.exe, vmlinux-6.18, rootfs.ext4, workspace.ext4")
 	vmRoot      = flag.String("vms", "", "per-VM state dir; keep it short, AF_UNIX allows 107 bytes (default <dir>\\vms)")
 	roots       = flag.String("roots", "", "workspace roots, ';'-separated: workspace_source must be below one")
@@ -177,6 +178,15 @@ func main() {
 		fatal(serveRelay(r.public, r.private, sid))
 		log.Printf("relaying %s to %s", r.public, r.private)
 	}
+	if *gatewayName != "" {
+		if !strings.HasPrefix(*gatewayName, `\\.\pipe\`) || strings.EqualFold(*gatewayName, name) {
+			fatal(fmt.Errorf(`-gateway-pipe %q: want \\.\pipe\<name> other than -pipe`, *gatewayName))
+		}
+		gl, err := winio.ListenPipe(*gatewayName, &winio.PipeConfig{SecurityDescriptor: lowPipeSDDL(sid), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
+		fatal(err)
+		log.Printf("serving the gateway on %s", *gatewayName)
+		go h.accept(gl, true)
+	}
 	ln, err := winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: pipeSDDL(sid), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
 	fatal(err)
 	receipts := "none"
@@ -184,23 +194,37 @@ func main() {
 		receipts = "redeemed with " + h.broker
 	}
 	log.Printf("listening on %s for %s; image kernel %.12s rootfs %.12s; receipts %s", name, sid, h.digests["kernel_sha256"], h.digests["rootfs_sha256"], receipts)
+	h.accept(ln, false)
+}
+
+func (h *helper) accept(ln net.Listener, low bool) {
 	for {
 		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			log.Printf("accept: %v", err)
 			continue
 		}
-		go h.serve(conn)
+		go h.serve(conn, low)
 	}
 }
 
-func (h *helper) serve(conn net.Conn) {
+// serve answers one request. low is the -gateway-pipe, which any of the
+// user's low-integrity processes can open; the -pipe takes medium or above.
+func (h *helper) serve(conn net.Conn, low bool) {
 	defer conn.Close()
 	client, err := peer(conn)
 	pid := client.pid
 	if err != nil || !windows.EqualSid(client.sid, h.owner) {
 		log.Printf("refused client pid %d: %v", pid, err)
 		writeResponse(conn, nil, &apiError{"rejected", "caller is not the helper's user"})
+		return
+	}
+	if !low && client.integrity < mediumIntegrity {
+		log.Printf("refused client pid %d at integrity %#x", pid, client.integrity)
+		writeResponse(conn, nil, &apiError{"rejected", "caller is below medium integrity"})
 		return
 	}
 	br := bufio.NewReaderSize(io.LimitReader(conn, maxRequestBytes+1), 1<<16)
@@ -225,6 +249,12 @@ func (h *helper) serve(conn net.Conn) {
 		Operation string `json:"operation"`
 	}
 	if json.Unmarshal(req.Op, &named) == nil && named.Operation == "attach_terminal" {
+		if low {
+			// The person's terminal is never the gateway's to read or write.
+			log.Printf("refused attach_terminal from pid %d on the gateway's pipe", pid)
+			writeResponse(conn, nil, &apiError{"rejected", "attach_terminal is not served on the gateway's pipe"})
+			return
+		}
 		// What the client sent after its request line is its first keys.
 		early, _ := br.Peek(br.Buffered())
 		h.attachTerminal(pid, req.Op, io.MultiReader(bytes.NewReader(append([]byte(nil), early...)), conn), conn)

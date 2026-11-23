@@ -16,7 +16,7 @@ import (
 	"ovmm/guest"
 )
 
-// A relay serves public with pipeSDDL, which a low-integrity process can
+// A relay serves public with lowPipeSDDL, which a low-integrity process can
 // write to, and passes each connection to private. Node cannot set a pipe's
 // label, so the broker's and the approver's gateway pipes reach the gateway
 // through this; their other pipes keep the medium label it cannot write to.
@@ -47,7 +47,7 @@ func (l *relayList) Set(v string) error {
 }
 
 func serveRelay(public, private string, owner *windows.SID) error {
-	ln, err := winio.ListenPipe(public, &winio.PipeConfig{SecurityDescriptor: pipeSDDL(owner), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
+	ln, err := winio.ListenPipe(public, &winio.PipeConfig{SecurityDescriptor: lowPipeSDDL(owner), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
 	if err != nil {
 		return fmt.Errorf("relay %s: %w", public, err)
 	}

@@ -24,8 +24,23 @@ import (
 
 // The test binary run again at low integrity, as gas.ps1 runs the gateway:
 // OVMM_TEST_LOW_SERVE serves that pipe and answers each line with "low";
-// OVMM_TEST_LOW_DIAL dials each ';'-separated pipe and prints what happened.
+// OVMM_TEST_LOW_DIAL dials each ';'-separated pipe and prints what happened;
+// OVMM_TEST_LOW_INSTANCE tries to serve one more instance of each, as a fake
+// helper would, and prints what happened.
 func TestMain(m *testing.M) {
+	if pipes := os.Getenv("OVMM_TEST_LOW_INSTANCE"); pipes != "" {
+		for _, p := range strings.Split(pipes, ";") {
+			name, _ := syscall.UTF16PtrFromString(p)
+			h, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX, windows.PIPE_TYPE_BYTE, windows.PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nil)
+			if err != nil {
+				fmt.Printf("%s: instance %v\n", p, err)
+				continue
+			}
+			fmt.Printf("%s: instance served\n", p)
+			windows.CloseHandle(h)
+		}
+		os.Exit(0)
+	}
 	if pipe := os.Getenv("OVMM_TEST_LOW_SERVE"); pipe != "" {
 		ln, err := winio.ListenPipe(pipe, nil)
 		if err != nil {
@@ -159,6 +174,53 @@ func TestALowProcessReachesTheRelayButNotThePipeBehindIt(t *testing.T) {
 	}
 	if !strings.Contains(out, private+": open") || !strings.Contains(out, "Access is denied") {
 		t.Errorf("a low process reaches the pipe behind the relay:\n%s", out)
+	}
+}
+
+func listenSDDL(t *testing.T, pipe, sddl string) net.Listener {
+	t.Helper()
+	ln, err := winio.ListenPipe(pipe, &winio.PipeConfig{SecurityDescriptor: sddl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
+
+// A low process, as the gateway is, can neither open the helper's pipe nor
+// serve a fake helper under its name; the gateway's pipe it can do both on,
+// which shows the check would catch it.
+func TestALowProcessCannotServeOrOpenTheHelpersPipe(t *testing.T) {
+	medium, low := testPipe(t, "helper"), testPipe(t, "helper-gateway")
+	listenSDDL(t, medium, pipeSDDL(me(t)))
+	listenSDDL(t, low, lowPipeSDDL(me(t)))
+	out, _ := startLow(t, "OVMM_TEST_LOW_INSTANCE="+medium+";"+low, true)
+	if !strings.Contains(out, medium+": instance Access is denied") {
+		t.Errorf("a low process serves the helper's pipe:\n%s", out)
+	}
+	if !strings.Contains(out, low+": instance served") {
+		t.Errorf("a low process cannot serve the gateway's pipe either, so this test shows nothing:\n%s", out)
+	}
+	out, _ = startLow(t, "OVMM_TEST_LOW_DIAL="+medium, true)
+	if !strings.Contains(out, medium+": open") || !strings.Contains(out, "Access is denied") {
+		t.Errorf("a low process opens the helper's pipe:\n%s", out)
+	}
+}
+
+func TestTheGatewaysPipeRefusesAttachTerminal(t *testing.T) {
+	pipe := testPipe(t, "helper-gateway")
+	h := &helper{owner: me(t), sandboxes: map[string]*sandbox{}}
+	go h.accept(listenSDDL(t, pipe, lowPipeSDDL(me(t))), true)
+	timeout := 2 * time.Second
+	c, err := winio.DialPipe(pipe, &timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte(`{"version":1,"op":{"operation":"attach_terminal","sandbox_id":"sbx-0"}}` + "\n"))
+	line, _ := bufio.NewReader(c).ReadString('\n')
+	if !strings.Contains(line, "attach_terminal is not served on the gateway's pipe") {
+		t.Fatalf("attach_terminal on the gateway's pipe: %s", line)
 	}
 }
 

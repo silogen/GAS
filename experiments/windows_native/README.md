@@ -52,7 +52,10 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
   user at any integrity level and passes each connection to `private` only
   when a process of the desk user at medium integrity or above serves it:
   that is how `gas.ps1` lets the gateway, at low integrity, reach the broker
-  and the approver. It has no `import_archive` or `fetch_archive`.
+  and the approver. `-pipe` takes only clients at medium integrity or above;
+  `-gateway-pipe` serves the same API at any integrity level, without
+  `attach_terminal`, for the gateway. It has no `import_archive` or
+  `fetch_archive`.
 - `cmd/ovmm-replay`: the measurement driver used for the tables below; it
   calls `guest/` directly and never writes an export to disk.
 - `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how

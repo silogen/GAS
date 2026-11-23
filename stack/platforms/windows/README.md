@@ -151,10 +151,13 @@ Windows does not let a low-integrity process write to a file or pipe at
 medium (no write-up), so the gateway cannot write the ledger
 (`data\audit.db`), change the code or the policies, or open the pipes on
 which the helper redeems receipts, the approver records its decisions with
-the broker, or you approve. It opens three: the helper's, and the broker's
-and the approver's gateway pipes, which the helper serves to low integrity
-and passes on only to a process that runs as you at medium, not to a
-low-integrity one that took the name. `gas.cmd e2e` checks all of this from
+the broker, or you approve. It opens three: the helper's gateway pipe, which
+serves everything but the terminal, and the broker's and the approver's
+gateway pipes, which the helper serves to low integrity and passes on only
+to a process that runs as you at medium, not to a low-integrity one that
+took the name. The helper's own pipe, on which `gas.cmd claude` attaches
+your terminal, stays at medium, so no low-integrity process can open it or
+serve one of its own under that name. `gas.cmd e2e` checks all of this from
 a low-integrity process.
 
 

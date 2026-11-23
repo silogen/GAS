@@ -70,13 +70,16 @@ $Data = if ($env:GAS_DATA) { $env:GAS_DATA } else { Join-Path $GasHome "data" }
 $Port = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 13400 }
 $DcPort = if ($env:DEFENSECLAW_PORT) { [int]$env:DEFENSECLAW_PORT } else { 18970 }
 $Pipe = "\\.\pipe\gas-sandbox-$env:USERNAME"
+$HelperGwPipe = "\\.\pipe\gas-sandbox-gateway-$env:USERNAME"
 $GwPipe = "\\.\pipe\gas-gateway-$env:USERNAME"
 $Harness = Join-Path $Vmm "harness.ext4"
 # Claude Code runs in the session VM unless HARNESS_IN_VM=0 asks for the host.
 $InVm = "$env:HARNESS_IN_VM".Trim() -ne "0"
-# The gateway runs at low integrity and reaches only $Pipe, $GwPipe (its own)
-# and the two pipes the helper relays at low ($ApproverPipe, $BrokerPipe);
-# the approver and the broker serve them on the medium pipes behind.
+# The gateway runs at low integrity and reaches only $HelperGwPipe (the
+# helper's API without attach_terminal), $GwPipe (its own) and the two pipes
+# the helper relays at low ($ApproverPipe, $BrokerPipe); the approver and the
+# broker serve them on the medium pipes behind. $Pipe, which gas.cmd claude
+# attaches the terminal on, stays medium: no low process can serve it.
 $ApproverPipe = "\\.\pipe\gas-approver-gateway-$env:USERNAME"
 $ApproverPrivate = "\\.\pipe\gas-approver-relayed-$env:USERNAME"
 $AdminPipe = "\\.\pipe\gas-approver-admin-$env:USERNAME"
@@ -683,7 +686,7 @@ function Start-Helper([string]$state) {
   if (PidOf "helper") { return }
   $vr = New-VmRoot
   $log = Join-Path $Logs "helper.log"
-  $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace",
+  $hargs = @("-pipe", $Pipe, "-gateway-pipe", $HelperGwPipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace",
     "-broker", $BrokerHelperPipe, "-relay", "$BrokerPipe=$BrokerPrivate", "-relay", "$ApproverPipe=$ApproverPrivate")
   # Each VM mounts the harness drive, and the guest's 127.0.0.1:13400 reaches
   # the gateway's pipe through the helper.
@@ -776,7 +779,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:LEMON_UPSTREAM = $Lemonade
   $env:LEMON_CLASSIFY = "on"
   if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
-  $env:SANDBOX_SOCKET = $Pipe
+  $env:SANDBOX_SOCKET = $HelperGwPipe
   $env:SANDBOX_PROFILE = "high_assurance"
   Remove-Item Env:GATEWAY_CHANNEL, Env:GATEWAY_PIPE, Env:HARNESS_TTY, Env:HARNESS_WAIT -ErrorAction SilentlyContinue
   if ($InVm) {
@@ -1217,8 +1220,8 @@ switch ($Command) {
     # What the gateway, at low integrity, can reach; then receipts the broker did not mint.
     Say "isolation: a low-integrity process (as the gateway runs) and the helper's receipts"
     $lowOut = Join-Path $d "isolation-low.out"
-    $deny = @($BrokerHelperPipe, $BrokerApproverPipe, $BrokerPrivate, $ApproverPrivate, $AdminPipe) -join ","
-    $reach = @($Pipe, $BrokerPipe, $ApproverPipe) -join ","
+    $deny = @($Pipe, $BrokerHelperPipe, $BrokerApproverPipe, $BrokerPrivate, $ApproverPrivate, $AdminPipe) -join ","
+    $reach = @($HelperGwPipe, $BrokerPipe, $ApproverPipe) -join ","
     $lp = Start-Daemon $n @($check, "low", "--ledger", $ledger, "--deny", $deny, "--reach", $reach) $lowOut (Join-Path $d "isolation-low.err") $Stack -Low
     # Its answer counts only while everything it asks about still runs.
     $clock = [Diagnostics.Stopwatch]::StartNew()
