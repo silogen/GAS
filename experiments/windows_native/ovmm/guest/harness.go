@@ -6,9 +6,12 @@ package guest
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"log"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -115,6 +118,36 @@ func forwardHarness(ln net.Listener, dial func() (net.Conn, error)) {
 // pipe ends only when the gateway closes it (an idle keep-alive connection
 // after 5 s), and the guest has to see that close then, not as a reset on
 // its next request.
+// repostEvery bounds how late a Windows AF_UNIX read sees its peer's close.
+const repostEvery = 250 * time.Millisecond
+
+// endReader reads c so that the peer's close is seen. On Windows, a read that
+// is already pending on an accepted AF_UNIX socket often never completes when
+// the peer closes, while a read posted after the close returns EOF; so the
+// read is ended every repostEvery and posted again. No bytes are lost: a read
+// that times out has taken none.
+func endReader(c net.Conn) io.Reader {
+	if _, ok := c.(*net.UnixConn); !ok || runtime.GOOS != "windows" {
+		return c
+	}
+	return reposter{c}
+}
+
+type reposter struct{ c net.Conn }
+
+func (r reposter) Read(p []byte) (int, error) {
+	for {
+		r.c.SetReadDeadline(time.Now().Add(repostEvery))
+		n, err := r.c.Read(p)
+		if n > 0 || err == nil {
+			return n, nil
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return 0, err
+		}
+	}
+}
+
 func Splice(a, b net.Conn, max int64) (ab, ba int64) {
 	var wg sync.WaitGroup
 	var once sync.Once
@@ -122,7 +155,7 @@ func Splice(a, b net.Conn, max int64) (ab, ba int64) {
 	copyDir := func(dst, src net.Conn, n *int64) {
 		defer wg.Done()
 		var err error
-		*n, err = io.Copy(dst, io.LimitReader(src, max))
+		*n, err = io.Copy(dst, io.LimitReader(endReader(src), max))
 		if err != nil || *n >= max {
 			closeBoth()
 			return

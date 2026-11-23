@@ -50,14 +50,29 @@ func splice(t *testing.T, max int64) (guest, gateway net.Conn, done chan struct{
 	return guest, gateway, done
 }
 
+// readAll reads c to its end through endReader, as the helper does.
 func readAll(t *testing.T, c net.Conn) []byte {
 	t.Helper()
-	c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	got, err := io.ReadAll(c)
-	if err != nil {
-		t.Fatal(err)
+	type result struct {
+		got []byte
+		err error
 	}
-	return got
+	ch := make(chan result, 1)
+	go func() {
+		got, err := io.ReadAll(endReader(c))
+		ch <- result{got, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		return r.got
+	case <-time.After(2 * time.Second):
+		c.Close()
+		t.Fatal("no end within 2 s")
+		return nil
+	}
 }
 
 func waitDone(t *testing.T, done chan struct{}) {
@@ -114,8 +129,11 @@ func TestSpliceAnswersAfterGuestHalfClose(t *testing.T) {
 	waitDone(t, done)
 }
 
-// bytePipe hides CloseWrite, as a byte-mode named pipe has none.
+// bytePipe hides CloseWrite, as a byte-mode named pipe has none. It reads
+// through endReader itself, since Splice no longer sees the socket under it.
 type bytePipe struct{ net.Conn }
+
+func (p bytePipe) Read(b []byte) (int, error) { return endReader(p.Conn).Read(b) }
 
 // The guest's keep-alive connection closes as soon as the gateway closes
 // its pipe, before the guest writes again.
