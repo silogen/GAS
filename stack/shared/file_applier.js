@@ -26,7 +26,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { assertCatalog, assertHeldCatalogDests, fileSlotOnLease, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
@@ -447,14 +447,17 @@ export function writeRootsFile(slots, path) {
 /**
  * Starts the applier. Without `bin` it compiles the pinned source. A given
  * `bin` needs `binSha256`, its `sha256:<hex>` digest, checked before listen.
+ * `bin` is made absolute first: execFile would look a bare name up on PATH,
+ * not where the digest was read.
  */
-export async function startFileApplier({ catalog, bin, binSha256, ttlMs = FILE_TICKET_TTL_MS, broker = null } = {}) {
+export async function startFileApplier({ catalog, bin: given, binSha256, ttlMs = FILE_TICKET_TTL_MS, broker = null } = {}) {
   if (process.platform !== "linux") {
     return Promise.reject(new Error("file_effects_linux_only: the file applier needs openat2"));
   }
   const slots = fileSlotsFromCatalog(catalog);
   assertHeldCatalogDests(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));
+  const bin = given ? resolve(String(given)) : null;
   if (bin) {
     if (!SHA256.test(String(binSha256 || ""))) {
       return Promise.reject(new Error("file_applier_unpinned: a given bin needs binSha256 (sha256:<hex>)"));

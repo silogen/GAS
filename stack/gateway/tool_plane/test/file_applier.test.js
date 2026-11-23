@@ -643,6 +643,28 @@ test("a given helper without its digest, or with another, is refused at start", 
   }
 });
 
+test("a bare helper name is checked and run as one absolute path, not looked up on PATH", { skip: process.platform !== "linux" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-bare-"));
+  const cwd = process.cwd();
+  try {
+    writeFileSync(join(dir, "applier"), "#!/bin/sh\n", { mode: 0o700 });
+    process.chdir(dir);
+    const applier = await startFileApplier({
+      catalog: catalogFor([["publish-files", "/var/gas/files"]]),
+      bin: "applier",
+      binSha256: fileApplierDigest(join(dir, "applier")),
+    });
+    try {
+      assert.equal(applier.bin, join(dir, "applier"));
+    } finally {
+      await applier.close();
+    }
+  } finally {
+    process.chdir(cwd);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a helper swapped after start is not run", { skip: !linux }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "fx-swap-"));
   const applier = await startFileApplier({ catalog: catalogFor([["publish-files", join(dir, "dest")]]) });
