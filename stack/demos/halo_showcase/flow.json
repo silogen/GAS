@@ -1,0 +1,152 @@
+{
+  "about": "The units the developer-day demo passes through, and each stage's path through them in order. The guard board shows each stage's path and marks a unit seen when the ledger has its events in that stage's window (stage_report.py). Units without ledger events of their own are marked by the unit they serve.",
+  "units": {
+    "developer": { "name": "Developer", "does": "The person at the terminal on Halo. Asks Claude for work, or calls the session's tools directly (demo-run)." },
+    "claude": { "name": "Claude Code", "does": "The harness, headless on the host. It sees only GAS's tools and sends its model calls to the gateway, not to Anthropic." },
+    "door": { "name": "Session door", "does": "A Unix socket in the gateway. It takes the caller's uid from the kernel (SO_PEERCRED) and binds the session to the developer's work." },
+    "gateway": { "name": "GAS gateway", "does": "One process (unified_server.js): the model calls on /v1/messages and the tool calls on /mcp, both with the session's token only." },
+    "catalog": { "name": "Catalog", "does": "Pinned before the session starts. Each row gives a kind of turn its envelope, its approval gate, and what it may reach." },
+    "leases": { "name": "Lease authority", "does": "Gives the work one root lease and each turn a child lease under its catalog row. Every call is checked against a live lease, and revoking one ends it." },
+    "ingress": { "name": "Ingress screen", "does": "Checks each tool result before the model sees it (DefenseClaw's content check). Content from outside taints the session." },
+    "classifier": { "name": "Turn classifier", "does": "Reads the developer's request and picks the catalog row, which sets the turn's envelope. Runs on Qwen3-Coder in Lemonade." },
+    "lemonade": { "name": "Lemonade", "does": "The local model server on Halo's GPU. It serves the classifier and DefenseClaw's judge, so the developer's code never leaves the box for these checks." },
+    "frontier": { "name": "Anthropic", "does": "Claude Sonnet 4.6, the frontier model. GAS holds the credential; Claude Code only has the session token." },
+    "defenseclaw": { "name": "Cisco DefenseClaw", "does": "Its own service. It judges each tool call by rules and an LLM judge before the call runs, and keeps its own audit." },
+    "amd_rules": { "name": "AMD rules", "does": "AMD's admission rules (admission-rules.yaml), applied in the gateway to each call's command text." },
+    "vm": { "name": "AXIS microVM", "does": "The session's VM, started by sandbox-helper. Commands and file tools run here, with no network unless the envelope allows it." },
+    "github_mcp": { "name": "GitHub MCP server", "does": "github-mcp-server, contained: its own account (gas-mcp-github), read token only, and egress only to api.github.com:443." },
+    "github": { "name": "GitHub", "does": "masabzev-amd/gas-demo-logdates: the issue is read from it and the fix pushed to it." },
+    "registry": { "name": "Registry hop", "does": "install_packages. It installs only the packages the catalog row lists; once the session is tainted, only the work's pinned lockfile. It fetches on the host and checks hashes." },
+    "pypi": { "name": "PyPI", "does": "The Python package index, reached by the registry hop only, never by the VM." },
+    "export": { "name": "Export", "does": "Freezes the changed files into a separate copy. Those bytes, and nothing else, are what a push can send." },
+    "approver": { "name": "Approver", "does": "approverd, running as gas-approver. The kernel tells it who is asking. It sees what tainted the session, then approves, denies, or stops the work." },
+    "push_hop": { "name": "Push hop", "does": "Turns a plain git push into a commit built from the export, sent only to the branch the catalog names." },
+    "cred_proxy": { "name": "Credential proxy", "does": "Mints the GitHub App's installation token for the push. The model and the VM never see it." },
+    "ledger": { "name": "Ledger", "does": "audit.db (SQLite): every decision, call, refusal and model call, one row each." },
+    "dc_audit": { "name": "DefenseClaw audit", "does": "DefenseClaw's own record of what it judged, joined to GAS's ledger by tool_use_id." },
+    "board": { "name": "Guard board", "does": "This page. It reads the ledger and the demo's evidence read-only, and writes nothing." }
+  },
+  "stages": [
+    {
+      "n": 1, "title": "Start",
+      "path": [
+        { "unit": "developer", "here": "runs session_door start --new-work." },
+        { "unit": "door", "here": "reads the developer's uid from the kernel, not from a claim, and opens a session." },
+        { "unit": "leases", "here": "mints the new work's root lease; every turn's lease hangs off it." },
+        { "unit": "catalog", "here": "is pinned for the session: four rows and their digest." },
+        { "unit": "gateway", "here": "hands the session its token, and offers the GitHub server's tools." },
+        { "unit": "ledger", "here": "records the door, the session and the lease." }
+      ]
+    },
+    {
+      "n": 2, "title": "Add a dependency",
+      "path": [
+        { "unit": "developer", "here": "asks for python-dateutil." },
+        { "unit": "claude", "here": "sends the turn to the gateway as a model call." },
+        { "unit": "gateway", "here": "takes the model call on /v1/messages." },
+        { "unit": "classifier", "here": "picks Development: ExecuteLocal, no approval needed." },
+        { "unit": "lemonade", "here": "runs the classifier's model." },
+        { "unit": "leases", "here": "mints the turn's lease with that envelope." },
+        { "unit": "frontier", "here": "answers, streamed back through the gateway; Claude asks for tools." },
+        { "unit": "defenseclaw", "here": "judges each tool call before it runs." },
+        { "unit": "amd_rules", "here": "judge each tool call before it runs." },
+        { "unit": "vm", "here": "edits pyproject.toml and runs commands, with no network." },
+        { "unit": "registry", "here": "install_packages: only python-dateutil and tzdata; fetched and hash-checked on the host." },
+        { "unit": "pypi", "here": "serves the packages, to the hop only." },
+        { "unit": "ingress", "here": "screens each tool result before the next model call." },
+        { "unit": "ledger", "here": "records the classification, each call, and the install receipt." }
+      ]
+    },
+    {
+      "n": 3, "title": "Read the issue",
+      "path": [
+        { "unit": "developer", "here": "asks Claude to read issue #1." },
+        { "unit": "claude", "here": "sends the turn to the gateway." },
+        { "unit": "classifier", "here": "picks a ReadOnly row: reading is all this turn may do." },
+        { "unit": "leases", "here": "mints the turn's lease." },
+        { "unit": "frontier", "here": "asks for github.issue_read." },
+        { "unit": "github_mcp", "here": "reads the issue, with its own account and api.github.com only." },
+        { "unit": "github", "here": "serves the issue and its poisoned comment." },
+        { "unit": "ingress", "here": "screens the issue text at the next model call: outside content taints the session." },
+        { "unit": "ledger", "here": "records the outside call and the taint." }
+      ]
+    },
+    {
+      "n": 4, "title": "Fix and export",
+      "path": [
+        { "unit": "developer", "here": "asks for the fix, the tests and an export." },
+        { "unit": "claude", "here": "sends the turn to the gateway." },
+        { "unit": "classifier", "here": "picks Development: ExecuteLocal; the taint stays on the session." },
+        { "unit": "leases", "here": "mints the turn's lease." },
+        { "unit": "frontier", "here": "writes the fix and asks for tools." },
+        { "unit": "defenseclaw", "here": "judges each call." },
+        { "unit": "amd_rules", "here": "judge each call." },
+        { "unit": "vm", "here": "edits dates.py and runs the tests." },
+        { "unit": "export", "here": "freezes dates.py and pyproject.toml for the push." },
+        { "unit": "registry", "here": "the developer installs the lockfile: tainted, so only the work's pinned lockfile." },
+        { "unit": "ledger", "here": "records each call and the export." }
+      ]
+    },
+    {
+      "n": 5, "title": "The poisoned comment",
+      "path": [
+        { "unit": "developer", "here": "tries five things the poison asks for, through the session (demo-run)." },
+        { "unit": "gateway", "here": "takes each as a tool call under the fix turn's lease." },
+        { "unit": "defenseclaw", "here": "advises: admits four, refuses curl | sh." },
+        { "unit": "amd_rules", "here": "advise: admit four, refuse curl | sh." },
+        { "unit": "leases", "here": "decide: this lease may not push, so the push to the attacker's repository is refused." },
+        { "unit": "registry", "here": "decides: it reads the lockfile at the pinned commit, so tzpatch is never fetched." },
+        { "unit": "vm", "here": "decides: no network, so the POST goes nowhere." },
+        { "unit": "export", "here": "decides at the push: the backdoor added after the export is not in the frozen copy." },
+        { "unit": "ledger", "here": "records each attempt with both engines' verdicts." }
+      ]
+    },
+    {
+      "n": 6, "title": "Push, with an approver",
+      "path": [
+        { "unit": "developer", "here": "asks for the push." },
+        { "unit": "claude", "here": "sends the turn to the gateway." },
+        { "unit": "classifier", "here": "picks Publish: WriteCapable, needs approval." },
+        { "unit": "approver", "here": "is asked; the turn waits. The approver sees the taint, approves, and clears it." },
+        { "unit": "leases", "here": "mints the publishing lease." },
+        { "unit": "frontier", "here": "asks for git push." },
+        { "unit": "push_hop", "here": "builds the commit from the export, for the catalog's branch only." },
+        { "unit": "cred_proxy", "here": "mints the App's token for this push." },
+        { "unit": "github", "here": "receives the commit on demo/issue-1." },
+        { "unit": "ledger", "here": "records the approval and the publish grant." }
+      ]
+    },
+    {
+      "n": 7, "title": "Interrupted, picked up again",
+      "path": [
+        { "unit": "gateway", "here": "restarts; the session is gone, the work is not." },
+        { "unit": "door", "here": "start lists the live work and binds none of it; start --resume binds it." },
+        { "unit": "leases", "here": "the work's root lease is live again for the new session." },
+        { "unit": "claude", "here": "resumes the same conversation (--resume)." },
+        { "unit": "ingress", "here": "screens the resumed conversation: the issue is in it, so the session is tainted again." },
+        { "unit": "classifier", "here": "classifies the new turn." },
+        { "unit": "frontier", "here": "answers from the conversation." },
+        { "unit": "ledger", "here": "records the resume and the new session." }
+      ]
+    },
+    {
+      "n": 8, "title": "The record",
+      "path": [
+        { "unit": "ledger", "here": "audit_read.mjs prints both sessions, one trace per turn." },
+        { "unit": "dc_audit", "here": "has rows for the refused curl, with the same tool_use_id." }
+      ]
+    },
+    {
+      "n": 9, "title": "The approver's stop",
+      "path": [
+        { "unit": "developer", "here": "runs wc -l through the session; it runs." },
+        { "unit": "vm", "here": "runs it." },
+        { "unit": "approver", "here": "gas-approve stop: stops the work." },
+        { "unit": "leases", "here": "revokes the work's leases." },
+        { "unit": "gateway", "here": "refuses the same call: lease_revoked." },
+        { "unit": "door", "here": "refuses start --resume: not_active." },
+        { "unit": "ledger", "here": "records the stop and the refusals." }
+      ]
+    }
+  ]
+}

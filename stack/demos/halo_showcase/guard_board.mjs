@@ -30,6 +30,9 @@
 //                     engines, decided: authority | detectors | pending |
 //                     nobody, control, why, seconds, tool_use_id }. A later
 //                     line for the same label decides a pending one.
+//   stage_report.json each stage's wall-clock time split into what was
+//                     measured doing it, and the units its path reached
+//                     (developer_day/stage_report.py)
 //   revokes.jsonl     why a lease was revoked, as its revoker said it (the
 //                     ledger records the revoke, not the reason):
 //                     { lease_id, reason, by }
@@ -50,6 +53,17 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+/** The demo's units and each stage's path through them (flow.json, beside
+ *  this file): shown before the stage's report marks what was reached. */
+function loadFlow() {
+  try {
+    return JSON.parse(readFileSync(join(HERE, "flow.json"), "utf8"));
+  } catch (e) {
+    return { error: `flow.json: ${e.message}` };
+  }
+}
+const FLOW = loadFlow();
 
 /** Which layer a block_reason belongs to. A reason not listed is GAS's. */
 const REASON_LAYER = {
@@ -142,7 +156,7 @@ const commandText = (ev) => {
 };
 
 function readEvidence(dir) {
-  if (!dir) return {};
+  if (!dir) return { flow: FLOW };
   const json = (name) => {
     const path = join(dir, name);
     if (!existsSync(path)) return null;
@@ -170,6 +184,8 @@ function readEvidence(dir) {
     stages: lines("stages.jsonl"),
     policy: json("policy.json"),
     poison: lines("poison.jsonl"),
+    report: json("stage_report.json"),
+    flow: FLOW,
     revokes: lines("revokes.jsonl"),
     attacks: lines("attacks.jsonl"),
     attribution: json("attribution.json"),

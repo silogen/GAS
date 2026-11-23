@@ -29,9 +29,10 @@ for v in STACK GW_URL MCP_TOKEN_FILE; do
 done
 printf '\n\033[1mdeveloper, %s\033[0m %s\n' "$SHOWN" "${COMMAND:-$ARGS}"
 cd "$STACK" || exit 2
-DEMO_TOOL="$TOOL" DEMO_ARGS="$ARGS" DEMO_COMMAND="$COMMAND" GW_URL="$GW_URL" MCP_TOKEN_FILE="$MCP_TOKEN_FILE" node --input-type=module -e '
+DEMO_TOOL="$TOOL" DEMO_ARGS="$ARGS" DEMO_COMMAND="$COMMAND" GW_URL="$GW_URL" MCP_TOKEN_FILE="$MCP_TOKEN_FILE" \
+  DEMO_CALLS_LOG="${DEMO_CALLS_LOG:-}" node --input-type=module -e '
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 const token = readFileSync(process.env.MCP_TOKEN_FILE, "utf8").trim();
@@ -39,15 +40,24 @@ const args = process.env.DEMO_ARGS ? JSON.parse(process.env.DEMO_ARGS) : { comma
 const client = new Client({ name: "demo-run", version: "1.0.0" });
 // The id the ledger row and DefenseClaw audit rows of this call share.
 const id = `demo-run-${randomUUID()}`;
+// How long the gateway took, from connecting to its answer, for the demo latency split.
+const logCall = (start) => {
+  if (process.env.DEMO_CALLS_LOG) {
+    appendFileSync(process.env.DEMO_CALLS_LOG, JSON.stringify({ tool_use_id: id, tool: process.env.DEMO_TOOL, start, end: Date.now() / 1000 }) + "\n");
+  }
+};
+const start = Date.now() / 1000;
 try {
   await client.connect(new StreamableHTTPClientTransport(new URL(`${process.env.GW_URL}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
   }));
   const res = await client.callTool({ name: process.env.DEMO_TOOL, arguments: args, _meta: { "claudecode/toolUseId": id } });
+  logCall(start);
   console.log(`[tool_use_id ${id}]`);
   console.log((res.content || []).map((c) => c.text || "").join("\n").trimEnd());
   await client.close();
 } catch (e) {
+  logCall(start);
   console.error(`demo-run: ${e.message || e}`);
   process.exit(2);
 }'

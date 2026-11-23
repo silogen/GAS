@@ -37,6 +37,7 @@ set -uo pipefail
 USAGE="usage: $0 /path/to/gas-halo-demo.bundle"
 BUNDLE="$(realpath "${1:?$USAGE}")"
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FLOW="$KIT/../halo_showcase/flow.json"
 GAS_DEMO_HOME="${GAS_DEMO_HOME:-$HOME/gas-demo}"
 DEMO_ENV="${DEMO_ENV:-$GAS_DEMO_HOME/halo-demo.env}"
 # What the command line sets wins over the env file.
@@ -116,6 +117,7 @@ step_done() {
   if [ "$problems" -eq "$STEP_P" ]; then mark="✓"; else mark="✗ $((problems - STEP_P))"; fi
   SCORE+=("$(printf '  %-38s %-5s %7ss' "$STEP_NAME" "$mark" "$s")")
   story kind done step "$STEP_NAME" problems "$((problems - STEP_P))" seconds "$s"
+  case "$STEP_NAME" in [1-9].*) stage_report "${STEP_NAME%%.*}" ;; esac
 }
 rule() { echo "  ──────────────────────────────────────────────────────────────────────"; }
 wrap() { fold -s -w 70 | sed 's/^/  /'; }
@@ -134,7 +136,23 @@ stage() {
   rule
   printf '%s\n' "$3" | wrap
   [ -n "${4:-}" ] && printf 'Watch for: %s\n' "$4" | wrap
+  python3 - "$FLOW" "$1" <<'PY' 2>/dev/null | wrap
+import json, sys
+f = json.load(open(sys.argv[1]))
+s = next((s for s in f["stages"] if s["n"] == int(sys.argv[2])), None)
+if s:
+    print("The path: " + " → ".join(f["units"][p["unit"]]["name"] for p in s["path"]))
+PY
   echo
+}
+# stage_report [N | --total]: where the stage's time went and the units it
+# reached, from the ledger and the turns; stage_report.json for the board.
+stage_report() {
+  local what=()
+  case "${1:-}" in --total) what=(--print-total) ;; [1-9]) what=(--print "$1") ;; esac
+  [ -n "${AUDIT_DB:-}" ] && [ -f "$AUDIT_DB" ] || return 0
+  python3 "$KIT/stage_report.py" --db "$AUDIT_DB" --evidence "$RUN/evidence" --turns "$RUN/turns" --flow "$FLOW" "${what[@]}" \
+    2>>"$OUT/stage-report.err" || echo "    (no time split: $OUT/stage-report.err)"
 }
 # prep N TITLE: getting ready, before the audience arrives.
 prep() {
@@ -212,6 +230,9 @@ finish() {
   echo "  THE MORNING, STAGE BY STAGE"
   rule
   for s in "${SCORE[@]}"; do echo "$s"; done
+  rule
+  echo "  WHERE THE TIME WENT, measured (stage_report.py; the board's \"Where the time went\")"
+  stage_report --total
   rule
   if [ "$problems" -eq 0 ]; then echo "DEMO COMPLETE"; else echo "$problems problem(s) above"; fi
   story kind end problems "$problems"
@@ -822,6 +843,7 @@ GAS_SYSTEM_PROMPT_FILE=${GAS_SYSTEM_PROMPT_FILE:-}
 EXTRA_TOOLS=
 CLAUDE_MODEL=${CLAUDE_MODEL:-}
 LOCAL_MODEL=$LOCAL_MODEL
+DEMO_CALLS_LOG=$RUN/evidence/calls.jsonl
 EOF
 export DEMO_SESSION_ENV="$RUN/session.env"
 step_done
@@ -902,6 +924,7 @@ turn() { # LABEL PROMPT: one demo-turn, timed; sets TURN to its number
   bash "$KIT/demo-turn" "$1" | tee -a "$OUT/turns.txt"
   TURN="$(cat "$RUN/turns/count")"
   TIMES+=("$(printf '%-46s %7ss' "  $label (turn $TURN)" "$(secs "$t0" "$(ts)")")")
+  stage_report
 }
 IDE="$RUN/ide"
 mkdir -p "$IDE"

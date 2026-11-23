@@ -182,6 +182,12 @@ test("evidence files are read when present and named when unreadable", () => {
   assert.match(s.evidence.witness.error, /witness\.json/);
   assert.equal(s.evidence.ghost, null);
   assert.equal(s.evidence.poison, null);
+  assert.equal(s.evidence.report, null, "no stage_report.json until a stage ends");
+  assert.ok(s.evidence.flow.units.door.does, "the units' one-liners come from flow.json");
+  assert.deepEqual(s.evidence.flow.stages.map((x) => x.n), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  for (const st of s.evidence.flow.stages) {
+    for (const p of st.path) assert.ok(s.evidence.flow.units[p.unit], `stage ${st.n} names unit ${p.unit}, which flow.json defines`);
+  }
 });
 
 test("the poison's attacks are read with the detectors' advice and authority's decision, and an unreadable line is named", () => {

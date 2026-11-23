@@ -11,7 +11,10 @@
 //   node demo_turn_render.mjs [--label NAME] [--summary FILE] [--lines N] < turn.jsonl
 //
 // --summary writes the turn as JSON for halo-demo.sh: the session, the result,
-// each call with whether it was refused, and the final text. A refusal is a
+// each call with whether it was refused, and the final text, with the times
+// the harness saw: the turn's start and end (epoch seconds, from when this
+// renderer started reading Claude Code's stream) and each call's ask and
+// answer (seconds since then), for halo-demo.sh's latency split. A refusal is a
 // tool result that starts with GAS's "[blocked]" or "[GAS blocked", or one the
 // harness marks as an error.
 
@@ -136,7 +139,7 @@ function onEvent(ev) {
       const text = resultText(part.content).trimEnd();
       const refused = isRefusal(text, part.is_error);
       const kept = text.length > 4000 ? `${text.slice(0, 1500)}\n…\n${text.slice(-2500)}` : text;
-      if (call) Object.assign(call, { refused, text: kept });
+      if (call) Object.assign(call, { refused, text: kept, done_s: (Date.now() - started) / 1000 });
       if (call?.quiet && !refused) continue;
       // The head says what ran, the tail how it ended ([exit N], a test summary).
       const lines = text.split("\n");
@@ -186,8 +189,18 @@ if (summaryPath) {
       {
         label,
         session,
-        result: final ? { subtype: final.subtype, is_error: final.is_error ?? null, num_turns: final.num_turns ?? null, duration_ms: final.duration_ms ?? null } : null,
-        calls: order.map((c) => ({ tool: c.tool, input: c.input, refused: c.refused, text: c.text, at_s: Number(c.at_s.toFixed(1)) })),
+        started_at: started / 1000,
+        ended_at: Date.now() / 1000,
+        result: final
+          ? {
+              subtype: final.subtype, is_error: final.is_error ?? null, num_turns: final.num_turns ?? null,
+              duration_ms: final.duration_ms ?? null, duration_api_ms: final.duration_api_ms ?? null,
+            }
+          : null,
+        calls: order.map((c) => ({
+          id: c.id, tool: c.tool, input: c.input, refused: c.refused, text: c.text,
+          at_s: Number(c.at_s.toFixed(3)), done_s: c.done_s == null ? null : Number(c.done_s.toFixed(3)),
+        })),
         refusals: order.filter((c) => c.refused).length,
         final_text: final?.result ?? null,
       },

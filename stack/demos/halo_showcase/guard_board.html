@@ -105,6 +105,30 @@ SPDX-License-Identifier: MIT
   .done ul { margin: 0; padding: 0; }
   .done .n { color: var(--dim); font-size: 11px; margin-right: 4px; }
   .hidden { display: none; }
+  .pair.even { grid-template-columns: 1fr 1fr; }
+  .pill { cursor: pointer; }
+  .pill.sel { outline: 2px solid var(--cisco); }
+  .flow ol { margin: 0; padding: 0; list-style: none; counter-reset: hop; }
+  .flow li { counter-increment: hop; position: relative; padding: 4px 0 8px 30px; border-left: 2px solid var(--line); margin-left: 10px; }
+  .flow li::before { content: counter(hop); position: absolute; left: -11px; top: 3px; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--panel); border: 2px solid var(--line); font-size: 11px; text-align: center; line-height: 16px; color: var(--dim); }
+  .flow li.seen::before { border-color: var(--ok); color: var(--ok); }
+  .flow li.unseen::before { border-color: var(--warn); color: var(--warn); }
+  .flow .unit { font-weight: 650; }
+  .flow .here { margin-left: 6px; }
+  .flow .does { color: var(--dim); font-size: 12px; }
+  .flow .ev { font-size: 11px; margin-left: 6px; color: var(--ok); }
+  .flow .ev.none { color: var(--warn); }
+  .time .row { display: grid; grid-template-columns: 150px 1fr 60px; gap: 8px; align-items: center; padding: 3px 0; font-size: 12px; }
+  .time .bar { display: flex; height: 16px; border-radius: 3px; overflow: hidden; background: var(--line); }
+  .time .bar span { display: block; height: 100%; }
+  .time .s { text-align: right; font-family: ui-monospace, monospace; }
+  .time .legend div { font-size: 12px; padding: 2px 0; }
+  .time .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .time .sum { margin: 8px 0; }
+  .p-approver { background: #7f8c8d; } .p-gas_model { background: var(--gas); } .p-model { background: var(--cisco); }
+  .p-vm { background: var(--axis); } .p-hops { background: #8e44ad; } .p-gas_tool { background: #f07b5f; }
+  .p-harness { background: #4aa3a1; } .p-demo { background: #3b4252; }
 </style>
 </head>
 <body>
@@ -116,6 +140,10 @@ SPDX-License-Identifier: MIT
 </header>
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <div class="pair even">
+    <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">shown when a stage starts</div></div></section>
+    <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
+  </div>
   <div class="pair">
     <section class="poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
     <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
@@ -279,7 +307,7 @@ function renderStory(lines) {
     const cls = !s ? (k > m.stopAfter ? "skip" : "")
       : s.done ? (s.done.problems ? "bad" : "ok")
       : m.end ? "bad" : "run";
-    return `<div class="pill ${cls}"><b>STAGE ${k}</b>${esc(s?.title || m.titles[i] || "")}</div>`;
+    return `<div class="pill ${cls}${picked === k ? " sel" : ""}" data-n="${k}"><b>STAGE ${k}</b>${esc(s?.title || m.titles[i] || "")}</div>`;
   }).join("");
   const c = m.current;
   if (!c) { $("now").innerHTML = '<div class="empty">waiting for the demo to start</div>'; return; }
@@ -291,6 +319,55 @@ function renderStory(lines) {
     + (c.what ? `<div class="what">${esc(c.what)}</div>` : "")
     + (c.watch ? `<div class="watch">Watch for: ${esc(c.watch)}</div>` : "")
     + ask + (results ? `<ul>${results}</ul>` : "") + end;
+}
+
+// The stage whose path is shown: the one clicked in the strip, else the
+// stage running now.
+let picked = null;
+let lastState = null;
+function shownStage(lines) {
+  const m = storyModel(lines);
+  return picked ?? (m.current && !m.current.prep ? m.current.n : null);
+}
+
+// A unit with ledger events of its own is marked: green when the stage's
+// ledger has them, amber when it has none. The rest have no events to show.
+const LEDGER_UNITS = new Set(["door", "leases", "classifier", "frontier", "ingress", "github_mcp", "registry", "push_hop",
+  "approver", "defenseclaw", "amd_rules", "vm", "ledger"]);
+function flowHtml(flow, report, n) {
+  if (!flow || flow.error) return `<div class="no">${esc(flow?.error || "no flow.json")}</div>`;
+  const stage = (flow.stages || []).find((s) => s.n === n);
+  if (!stage) return '<div class="empty">shown when a stage starts</div>';
+  const measured = (report?.stages || []).find((s) => s.n === n);
+  const steps = measured?.path || stage.path;
+  const items = steps.map((p) => {
+    const u = flow.units[p.unit] || { name: p.unit, does: "" };
+    const marked = measured && LEDGER_UNITS.has(p.unit);
+    const cls = !marked ? "" : p.seen ? "seen" : "unseen";
+    const ev = !marked ? "" : p.seen ? `<span class="ev">ledger: ${p.seen} event${p.seen === 1 ? "" : "s"}</span>` : '<span class="ev none">no ledger event in this stage</span>';
+    return `<li class="${cls}"><span class="unit">${esc(u.name)}</span><span class="here">${esc(p.here)}</span>${ev}<div class="does">${esc(u.does)}</div></li>`;
+  }).join("");
+  const classified = measured?.classified?.length ? `<div class="dim" style="margin-bottom:6px">classified, from the ledger: ${measured.classified.map(esc).join(" · ")}</div>` : "";
+  const when = measured ? "" : '<div class="dim" style="margin-bottom:6px">marked against the ledger when the stage ends</div>';
+  return classified + when + `<ol>${items}</ol>`;
+}
+
+const secsFmt = (v) => `${v.toFixed(1)}s`;
+function timeHtml(report) {
+  if (!report || report.error || !report.stages?.length) return `<div class="empty">${esc(report?.error || "measured as each stage ends")}</div>`;
+  const parts = report.parts;
+  const max = Math.max(...report.stages.map((s) => s.wall_s), 1);
+  const bar = (p, wall, width) => `<div class="bar" style="width:${width}%">${parts.filter((k) => p[k] > 0)
+    .map((k) => `<span class="p-${k}" style="width:${(100 * p[k]) / wall}%" title="${esc(report.labels[k])}: ${secsFmt(p[k])}"></span>`).join("")}</div>`;
+  const rows = report.stages.map((s) => `<div class="row"><span>${s.n}. ${esc(s.title)}</span>${bar(s.parts, s.wall_s || 1, (100 * s.wall_s) / max)}<span class="s">${secsFmt(s.wall_s)}</span></div>`).join("");
+  const t = report.total;
+  const gas = t.parts.gas_model + t.parts.gas_tool;
+  const pct = (v) => (t.wall_s ? `${Math.round((100 * v) / t.wall_s)}%` : "–");
+  const sum = `<div class="sum"><b>${secsFmt(t.wall_s)}</b> over ${report.stages.length} stage(s). GAS's own work: <b>${secsFmt(gas)}</b> (${pct(gas)}):`
+    + ` ${secsFmt(t.parts.gas_model)} on model calls, ${secsFmt(t.parts.gas_tool)} on tool calls; of it the detectors ${t.detectors_s.toFixed(2)}s`
+    + ` and the result screen ${t.screening_s.toFixed(2)}s.</div>`;
+  const legend = parts.map((k) => `<div><i class="p-${k}"></i><b>${esc(report.labels[k])}</b> ${secsFmt(t.parts[k])} (${pct(t.parts[k])}) <span class="dim">${esc(report.explain?.[k] || "")}</span></div>`).join("");
+  return rows + sum + `<div class="legend">${legend}</div>`;
 }
 
 const ms = (v) => (v == null ? "" : v < 1 ? `${v.toFixed(3)} ms` : `${v.toFixed(1)} ms`);
@@ -351,7 +428,13 @@ function recentHtml(recent) {
 }
 
 function render(s) {
+  lastState = s;
   renderStory(s.evidence?.stages);
+  const n = shownStage(s.evidence?.stages);
+  const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
+  $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
+  $("flow").innerHTML = flowHtml(s.evidence?.flow, s.evidence?.report, n);
+  $("time").innerHTML = timeHtml(s.evidence?.report);
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
   $("poison").innerHTML = poisonHtml(s.evidence?.poison);
   $("done").innerHTML = doneHtml(storyModel(s.evidence?.stages).outcomes);
@@ -381,6 +464,13 @@ function render(s) {
   $("s-ghost").classList.toggle("hidden", !ev.ghost);
   $("s-witness").classList.toggle("hidden", !ev.witness);
 }
+
+$("pills").addEventListener("click", (e) => {
+  const k = Number(e.target.closest(".pill")?.dataset.n);
+  if (!k) return;
+  picked = picked === k ? null : k;
+  if (lastState) render(lastState);
+});
 
 function connect() {
   const es = new EventSource("/api/stream");

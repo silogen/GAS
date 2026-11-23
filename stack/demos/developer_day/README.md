@@ -185,12 +185,44 @@ happens, shows up as such.
 - **Log:** `PASS after the stop, the same call is refused …`, then
   `PASS (b) after the stop, start --resume … is refused: … not_active`
 
+## The path, and where the time went
+
+Each stage starts by printing its path: the units it goes through, in order.
+The guard board's "The path" panel shows the same path, with a line on what
+each unit does and what it does in this stage. Click a stage in the strip to
+see that stage's path. When the stage ends, each unit that writes ledger events of
+its own is marked: green when the stage's ledger window has them, amber when
+it has none. `../halo_showcase/flow.json` defines the units and the paths.
+
+Each stage also ends with where its time went (`stage_report.py`, the board's
+"Where the time went"), and the summary gives the same split for the whole
+demo. The stage's wall-clock time is split into parts that add up to it, from
+what was measured, never estimated:
+
+| Part | Measured from |
+| --- | --- |
+| waiting for the approver | `axis.approval.decided` latency |
+| GAS, on model calls | `llm.request` `result.before_upstream_ms`: the result screen, the turn classifier on Lemonade, routing |
+| the model (Anthropic) | the rest of `llm.request` `result.duration_ms` |
+| the microVM running commands | `axis.toolcall` `result.duration_ms` |
+| hops: GitHub, the registry, the push | the tool call as Claude Code saw it, less its VM run |
+| GAS, on tool calls | the same, for every other call: admission, lease and catalog checks, MCP |
+| Claude Code itself | the turn's time with none of the above running |
+| the demo script | the rest: the script's checks, pauses, the gateway restart, starting `demo-run` |
+
+The detectors' own latency (DefenseClaw and the AMD rules) and the result
+screen's are shown as part of GAS's share. `before_upstream_ms` comes with the
+gateway in the bundle. With an older gateway it is absent: GAS's work on model
+calls is then counted as the model's.
+
 ## What is here
 
 - `halo-demo.sh`: the demo. `bash halo-demo.sh /path/to/gas.bundle`.
 - `demo-turn`: one developer turn of Claude Code against the demo's gateway;
   `demo_turn_render.mjs` renders its stream.
 - `demo-run`: a command run through the session's run tool, as the developer.
+- `stage_report.py`: each stage's time split and the units it reached, from
+  the ledger and the turns (`python3 -m unittest test_stage_report` here).
 - `classifier-probe-halo.sh`, `classifier_probe.mjs`: everyday prompts through
   the turn classifier, read only.
 - `demo-interactive.catalog.json`, `demo-mcp-servers.template.json`: the demo's
