@@ -296,21 +296,22 @@ export function nameExportPaths({ workspace, paths, skipped = [] }) {
   const named = [];
   for (const raw of paths || []) {
     const n = relExportPath(workspace, raw);
-    if (!n.ok) return { ok: false, reason: n.reason, named };
+    if (!n.ok) return { ok: false, reason: n.reason, path: String(raw), named };
+    const path = n.rel;
     if (skippedCoversPath(n.rel, skipped)) {
-      return { ok: false, reason: "export_symlink", named };
+      return { ok: false, reason: "export_symlink", path, named };
     }
     if (pathHasSymlinkComponent(workspace, n.abs)) {
-      return { ok: false, reason: "export_symlink", named };
+      return { ok: false, reason: "export_symlink", path, named };
     }
     let st;
     try {
       st = lstatSync(n.abs);
     } catch {
-      return { ok: false, reason: "missing_path", named };
+      return { ok: false, reason: "missing_path", path, named };
     }
-    if (st.isSymbolicLink()) return { ok: false, reason: "export_symlink", named };
-    if (!st.isFile()) return { ok: false, reason: "not_a_file", named };
+    if (st.isSymbolicLink()) return { ok: false, reason: "export_symlink", path, named };
+    if (!st.isFile()) return { ok: false, reason: "not_a_file", path, named };
     named.push({ path: n.rel, abs: n.abs });
   }
   if (!named.length) return { ok: false, reason: "no_paths", named };
@@ -321,7 +322,7 @@ export function nameExportPaths({ workspace, paths, skipped = [] }) {
  *  or recorded, so a refused export leaves no intent behind. */
 export function readExportFiles({ workspace, paths, skipped = [] }) {
   const named = nameExportPaths({ workspace, paths, skipped });
-  if (!named.ok) return { ok: false, reason: named.reason, files: [], scan: null };
+  if (!named.ok) return { ok: false, reason: named.reason, path: named.path ?? null, files: [], scan: null };
   const files = named.named.map((n) => ({ path: n.path, bytes: readFileNoFollow(n.abs) }));
   const scan = scanPublish(files);
   if (scan.findings_total > 0) return { ok: false, reason: "publish_content", files: [], scan };

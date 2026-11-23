@@ -105,6 +105,21 @@ const PUBLISH_MISMATCH = {
     "the branch has a symbolic link or a submodule at an exported path, and a push writes only files; export another path, or change that one on the branch first",
 };
 
+// Which export check refused, given the path it refused when it names one.
+const exportPath = (path) => (path ? JSON.stringify(path) : "a path to export");
+const EXPORT_REFUSAL = {
+  [BLOCK_REASON.export_escape]: () =>
+    "packing the workspace would leave it (an entry outside it, or on another mount), so nothing was exported",
+  [BLOCK_REASON.export_symlink]: (path) =>
+    `${exportPath(path)} is a symbolic link, lies under one or holds one, and an export carries only regular files; export the files themselves`,
+  [BLOCK_REASON.export_too_many]: () =>
+    "the workspace has more files and directories than an export packs; remove generated ones, such as build output, and export again",
+  not_nameable: (path) =>
+    `${exportPath(path)} is the workspace itself, outside it or under .git; export the files inside the workspace by name`,
+  missing_path: (path) => `${exportPath(path)} does not exist in the workspace`,
+  not_a_file: (path) => `${exportPath(path)} is not a regular file; export the files themselves, not a directory`,
+};
+
 // What a command that ran and failed is told it ran under.
 const ENVELOPE_LIMIT = {
   [ENVELOPE.ReadOnly]: "read-only workspace, no network",
@@ -197,7 +212,7 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.egress_refused) {
     return say("[blocked] egress refused", {
       limit: EGRESS_LIMIT[extra.egressCause] ?? null,
-      why: EGRESS_REASON[extra.egressCause] ?? null,
+      why: EGRESS_REASON[extra.egressCause] ?? EXPORT_REFUSAL[extra.egressCause]?.(extra.exportPath) ?? null,
     });
   }
   if (blockReason === BLOCK_REASON.publish_mismatch) {
@@ -209,9 +224,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
       why: "looks like a credential or a secret file, so nothing was published",
     });
   }
-  if (blockReason === BLOCK_REASON.export_escape) return say("[blocked] export escape");
-  if (blockReason === BLOCK_REASON.export_symlink) return say("[blocked] export symlink");
-  if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many");
+  if (blockReason === BLOCK_REASON.export_escape) return say("[blocked] export escape", { why: EXPORT_REFUSAL[blockReason]() });
+  if (blockReason === BLOCK_REASON.export_symlink) {
+    return say("[blocked] export symlink", { why: EXPORT_REFUSAL[blockReason](extra.exportPath) });
+  }
+  if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many", { why: EXPORT_REFUSAL[blockReason]() });
   if (blockReason === BLOCK_REASON.receipt_unbound) {
     return say("[blocked] receipt unbound", { why: "the broker gave no receipt bound to this call's id and command" });
   }
@@ -684,7 +701,7 @@ export async function handleRun({
     admission = { ...admission, policyAdmission: { ...admission.policyAdmission, engine: admissionEngine } };
   }
 
-  const emitBlocked = (classified, { publishScan = null, egressCause = null, mismatch = null, lease = null } = {}) => {
+  const emitBlocked = (classified, { publishScan = null, egressCause = null, mismatch = null, exportPath = null, lease = null } = {}) => {
     const event = buildToolCall({
       identity,
       seq,
@@ -718,7 +735,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
       ),
     };
   };
@@ -747,14 +764,14 @@ export async function handleRun({
   }
 
   const lease = leaseForEgress(sink, identity);
-  const refuseEgress = (egressCause = null) =>
+  const refuseEgress = (egressCause = null, exportPath = null) =>
     emitBlocked(
       classifyToolCall({
         admitted: false,
         blockReason: BLOCK_REASON.egress_refused,
         result: null,
       }),
-      { egressCause, lease },
+      { egressCause, exportPath, lease },
     );
   const refuseMismatch = (mismatch) =>
     emitBlocked(
@@ -765,14 +782,14 @@ export async function handleRun({
       }),
       { mismatch, lease },
     );
-  const refusePack = (reason) =>
+  const refusePack = (reason, exportPath = null) =>
     emitBlocked(
       classifyToolCall({
         admitted: false,
         blockReason: reason,
         result: null,
       }),
-      { lease },
+      { exportPath, lease },
     );
   const refuseContent = (publishScan) => {
     const reason = BLOCK_REASON.publish_content;
@@ -839,12 +856,12 @@ export async function handleRun({
     });
     if (!read.ok) {
       if (read.reason === BLOCK_REASON.export_symlink) {
-        return refusePack(BLOCK_REASON.export_symlink);
+        return refusePack(BLOCK_REASON.export_symlink, read.path);
       }
       if (read.reason === BLOCK_REASON.publish_content) {
         return refuseContent(read.scan);
       }
-      return refuseEgress();
+      return refuseEgress(Object.hasOwn(EXPORT_REFUSAL, read.reason) ? read.reason : null, read.path);
     }
     const campaign_id = identity.lineage.campaign_id || lease.lease_id;
     const intended = commitPublishExport(sink, {

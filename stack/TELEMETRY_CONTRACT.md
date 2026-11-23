@@ -380,7 +380,10 @@ expired)`). In a tainted session it names what started the taint in force,
 with the tool and the time (UTC); a push refused for want of egress gives the
 taint as the cause: `[blocked] egress refused: ReadOnly has no network, because
 the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); command
-was not run`. A command that ran and failed ends with the envelope it ran
+was not run`. A refused export names the check and, when there is one, the
+path: `[blocked] egress refused under WriteCapable: "src" is not a regular
+file; export the files themselves, not a directory; command was not run`.
+A command that ran and failed ends with the envelope it ran
 under: `[envelope ExecuteLocal: no network]`. None of this text is in the row.
 
 ### 3.3 `axis.session_end`

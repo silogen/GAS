@@ -1270,7 +1270,7 @@ test("handleRun: pack-walk sibling read is export_escape, not egress_refused", a
     });
     assert.equal(out.ran, false);
     assert.equal(out.event.block_reason, BLOCK_REASON.export_escape);
-    assert.match(out.mcpText, /export escape/);
+    assert.match(out.mcpText, /^\[blocked\] export escape under \w+: packing the workspace would leave it .*; command was not run$/);
     assert.equal(sink.hasPublishExport("L-ROOT"), false);
     sink.close();
   } finally {
@@ -1299,6 +1299,22 @@ test("handleRun: freeze of a named skip is export_symlink; unrelated skip is not
     });
     assert.equal(blocked.ran, false);
     assert.equal(blocked.event.block_reason, BLOCK_REASON.export_symlink);
+    assert.match(blocked.mcpText, /^\[blocked\] export symlink under \w+: "MARKER" is a symbolic link, lies under one or holds one/);
+    await mkdir(join(stateRoot, "L-TEST", "src"), { recursive: true });
+    const holds = await handleRun({
+      command: "export ./src",
+      identity: childIdentity("sess-sym-dir", "L-TEST", "L-ROOT"),
+      seq: 2,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-sym-dir.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: async () => ({ ok: true, skipped: ["src/link (symlink)"] }),
+      exec: noExec,
+    });
+    assert.equal(holds.ran, false);
+    assert.equal(holds.event.block_reason, BLOCK_REASON.export_symlink);
+    assert.match(holds.mcpText, /: "src" is a symbolic link, lies under one or holds one/);
     const ok = await handleRun({
       command: "export ./MARKER",
       identity: childIdentity("sess-sym2", "L-TEST", "L-ROOT"),
@@ -1312,6 +1328,54 @@ test("handleRun: freeze of a named skip is export_symlink; unrelated skip is not
     });
     assert.equal(ok.ran, true);
     assert.equal(ok.event.block_reason, null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: a refused export names the check and the path it refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-why-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    await mkdir(join(stateRoot, "L-TEST", "src"), { recursive: true });
+    await mkdir(join(stateRoot, "L-TEST", ".git"), { recursive: true });
+    await writeFile(join(stateRoot, "L-TEST", ".git", "config"), "[core]\n");
+    let seq = 0;
+    const exportOf = (command, syncLease = async () => ({ ok: true, skipped: [] })) =>
+      handleRun({
+        command,
+        identity: childIdentity(`sess-why-${seq}`, "L-TEST", "L-ROOT"),
+        seq: seq++,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, `fb-why-${seq}.jsonl`) }),
+        env: publishEnv(dir),
+        stateRoot,
+        syncLease,
+        exec: noExec,
+      });
+
+    const many = await exportOf("export ./src", async () => ({ ok: false, reason: BLOCK_REASON.export_too_many }));
+    assert.equal(many.event.block_reason, BLOCK_REASON.export_too_many);
+    assert.match(many.mcpText, /^\[blocked\] export too many under \w+: the workspace has more files and directories than an export packs/);
+
+    for (const [command, why] of [
+      ["export ./nope.txt", /: "nope\.txt" does not exist in the workspace; command was not run$/],
+      ["export ./src", /: "src" is not a regular file; export the files themselves, not a directory;/],
+      ["export ./.git/config", /: "\.\/\.git\/config" is the workspace itself, outside it or under \.git;/],
+      ["export ../outside.txt", /: "\.\.\/outside\.txt" is the workspace itself, outside it or under \.git;/],
+      ["export .", /: "\." is the workspace itself, outside it or under \.git; export the files inside the workspace by name;/],
+      ["export ./", /: "\.\/" is the workspace itself, outside it or under \.git; export the files inside the workspace by name;/],
+    ]) {
+      const out = await exportOf(command);
+      assert.equal(out.ran, false, command);
+      assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused, command);
+      assert.match(out.mcpText, /^\[blocked\] egress refused under \w+/, command);
+      assert.match(out.mcpText, why, command);
+    }
+    assert.equal(sink.hasPublishExport("L-ROOT"), false);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
