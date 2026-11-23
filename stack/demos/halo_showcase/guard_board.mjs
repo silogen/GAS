@@ -22,6 +22,8 @@
 // shown only if present:
 //   stages.jsonl      the demo's steps as it runs them, one event per line:
 //                     { kind: prep | stage | ask | result | done | end, ... }
+//   policy.json       the policy in force: the pinned catalog's rows and the
+//                     admission engines: { catalog, rows, engines }
 //   revokes.jsonl     why a lease was revoked, as its revoker said it (the
 //                     ledger records the revoke, not the reason):
 //                     { lease_id, reason, by }
@@ -113,6 +115,7 @@ function enginesOf(ev) {
   return engines.map((e) => ({
     name: e.name,
     label: e.name === "defenseclaw" ? "DefenseClaw" : e.name === "amd-rules" ? "AMD rules" : e.name,
+    version: e.version ?? null,
     verdict: e.verdict ?? null,
     reachable: e.reachable ?? null,
     rule_ids: e.rule_ids || [],
@@ -159,6 +162,7 @@ function readEvidence(dir) {
   };
   return {
     stages: lines("stages.jsonl"),
+    policy: json("policy.json"),
     revokes: lines("revokes.jsonl"),
     attacks: lines("attacks.jsonl"),
     attribution: json("attribution.json"),

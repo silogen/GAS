@@ -80,8 +80,10 @@ SPDX-License-Identifier: MIT
   .now li.r0::before { content: "✗ "; color: var(--bad); }
   .now li.rnote::before { content: "• "; color: var(--dim); }
   .recent div { font-family: ui-monospace, monospace; font-size: 12px; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .recent .allow::before { content: "✓ "; color: var(--ok); }
-  .recent .block::before { content: "✗ "; color: var(--bad); }
+  .recent .allow .cmdline::before { content: "✓ "; color: var(--ok); }
+  .recent .block .cmdline::before { content: "✗ "; color: var(--bad); }
+  .pol { padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .pol .reach { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
   header .rows { font-size: 12px; color: var(--dim); }
   .eng { display: inline-block; font-family: ui-monospace, monospace; font-size: 11px; padding: 0 6px; border-radius: 4px; margin-right: 4px; border: 1px solid var(--line); }
   .eng.admit { color: var(--ok); }
@@ -108,6 +110,7 @@ SPDX-License-Identifier: MIT
     <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
   </div>
   <div class="col">
+    <section><h2>Policy in force</h2><div id="policy"><div class="empty">written when the catalog is pinned</div></div></section>
     <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
     <section class="save"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
     <section><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
@@ -231,9 +234,26 @@ function storyModel(lines) {
   return m;
 }
 
+function policyHtml(p, recent) {
+  if (!p) return '<div class="empty">written when the catalog is pinned</div>';
+  if (p.error) return `<div class="no">${esc(p.error)}</div>`;
+  const seen = new Map();
+  for (const c of recent || []) for (const e of c.engines || []) if (e.version && !seen.has(e.name)) seen.set(e.name, e.version);
+  const rows = (p.rows || []).map((r) => `<div class="pol"><b>${esc(r.label)}</b> · ${esc(r.envelope)} · `
+    + `<span class="${r.approval === "allow" ? "dim" : "no"}">${r.approval === "allow" ? "no approval" : "needs the approver"}</span>`
+    + `<div class="reach">${r.reach.length ? r.reach.map(esc).join("<br>") : "reaches nothing outside"}</div></div>`).join("");
+  const engines = (p.engines || []).map((e) => {
+    const v = e.version || seen.get(e.name === "AMD rules" ? "amd-rules" : "defenseclaw") || "";
+    return `<div><b>${esc(e.name)}</b> ${esc(v)} <span class="dim">${esc(e.detail || "")}</span></div>`;
+  }).join("");
+  return `<div class="dim" style="font-size:12px">what each kind of turn may do:</div>${rows}`
+    + `<div style="margin-top:8px" class="dim">every call is judged by:</div>${engines}`
+    + `<div class="dim" style="font-size:11px;margin-top:6px">catalog ${esc(p.catalog?.digest || "")}</div>`;
+}
+
 function renderStory(lines) {
   const m = storyModel(lines);
-  const n = Math.max(m.titles.length, ...m.stages.keys(), 0);
+  const n = Math.min(Math.max(m.titles.length, ...m.stages.keys(), 0), Math.max(m.stopAfter, ...m.stages.keys(), 0));
   $("pills").innerHTML = Array.from({ length: n }, (_, i) => {
     const k = i + 1;
     const s = m.stages.get(k);
@@ -273,6 +293,7 @@ function recentHtml(recent) {
 
 function render(s) {
   renderStory(s.evidence?.stages);
+  $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
   if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
   if (s.error) { $("work").textContent = `error: ${s.error}`; return; }
   const ev = s.evidence || {};

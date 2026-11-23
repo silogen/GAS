@@ -521,6 +521,20 @@ node --input-type=module -e "import { loadCatalogFile, githubCatalogDest } from 
   && pass "the catalog validates (stack/shared/catalog.js): $(cat "$OUT/catalog-check.json")" || die "the catalog does not validate: $(cat "$OUT/catalog-check.json")"
 node "$STACK/scripts/hash_policy.mjs" "$CAT" >"${CAT%.json}.digest" || die "could not pin the catalog"
 info "catalog pinned $(cat "${CAT%.json}.digest")"
+# The guard window's "policy in force": the pinned catalog's rows, and the
+# admission engines that judge every call.
+node -e '
+  const fs = require("fs");
+  const [cat, digest, out, dc, judge] = process.argv.slice(1);
+  const c = JSON.parse(fs.readFileSync(cat, "utf8"));
+  const reach = (e) => e.audience === "registry" ? `packages from ${e.index} (${(e.allow || []).join(", ")}), pip ${e.installer?.version}`
+    : e.audience === "github" ? `push to ${e.repo} ${e.ref}` : e.audience;
+  fs.writeFileSync(out, JSON.stringify({
+    catalog: { source: c.source, digest: fs.readFileSync(digest, "utf8").trim() },
+    rows: c.rows.map((r) => ({ label: r.label, envelope: r.envelope, approval: r.approval, reach: (r.egress || []).map(reach) })),
+    engines: [{ name: "Cisco DefenseClaw", version: dc, detail: `AMD pack, judge ${judge}` }, { name: "AMD rules", version: null, detail: "in the gateway" }],
+  }, null, 2) + "\n");' "$CAT" "${CAT%.json}.digest" "$RUN/evidence/policy.json" "$DC_REF" "$MODEL" \
+  || note "the guard window has no policy panel: policy.json was not written"
 
 # The GitHub MCP server: the release, checked, root-owned.
 tarball="github-mcp-server_Linux_x86_64.tar.gz"

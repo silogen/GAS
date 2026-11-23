@@ -175,7 +175,9 @@ test("evidence files are read when present and named when unreadable", () => {
   const ev = mkdtempSync(join(dir, "evidence-"));
   writeFileSync(join(ev, "attacks.jsonl"), '{"id":"curl","tool_use_id":"toolu_curl","title":"poisoned comment"}\n');
   writeFileSync(join(ev, "witness.json"), "{not json");
+  writeFileSync(join(ev, "policy.json"), '{"rows":[{"label":"Publish","envelope":"WriteCapable","approval":"require_approval","reach":["push to o/r demo/issue-1"]}]}');
   const s = read({ evidence: ev });
+  assert.equal(s.evidence.policy.rows[0].approval, "require_approval");
   assert.equal(s.evidence.attacks[0].title, "poisoned comment");
   assert.match(s.evidence.witness.error, /witness\.json/);
   assert.equal(s.evidence.ghost, null);
