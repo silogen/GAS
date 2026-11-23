@@ -8,7 +8,11 @@
 // tool call, its result, and each refusal, with the seconds since the turn
 // started. demo-turn pipes into it.
 //
-//   node demo_turn_render.mjs [--label NAME] [--summary FILE] [--lines N] < turn.jsonl
+//   node demo_turn_render.mjs [--label NAME] [--summary FILE] [--lines N] [--compact] < turn.jsonl
+//
+// --compact is for an audience: each call on one line, a result only when it
+// says something (a refusal, a test summary, an install, an export or a push,
+// a failed command), and the model's words cut to their first line.
 //
 // --summary writes the turn as JSON for halo-demo.sh: the session, the result,
 // each call with whether it was refused, and the final text, with the times
@@ -29,6 +33,7 @@ const opt = (name, dflt) => {
 const label = opt("--label", "turn");
 const summaryPath = opt("--summary", null);
 const maxLines = Number(opt("--lines", process.env.DEMO_TURN_LINES || 6)) || 6;
+const compact = args.includes("--compact");
 
 const tty = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (code) => (s) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
@@ -96,6 +101,20 @@ function resultText(content) {
   return content == null ? "" : JSON.stringify(content);
 }
 
+// The one line of a result worth showing an audience, or null.
+function resultLine(call, text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const tool = call?.tool ?? "";
+  if (tool === "install_packages") return clip(lines[0], 140);
+  if (tool !== "run") return null;
+  const tests = lines.filter((l) => /^(Ran \d+ tests?|OK\b|FAILED\b)/.test(l));
+  if (tests.length) return clip(tests.join(", "), 140);
+  if (/\b(export|git\s+push)\b/.test(call.input?.command ?? "")) return clip(lines[0], 140);
+  const exit = /\[exit (\d+)\]/.exec(text);
+  if (exit && exit[1] !== "0") return clip(`exit ${exit[1]}: ${lines.filter((l) => !/^\[/.test(l)).pop() ?? ""}`, 140);
+  return null;
+}
+
 const isRefusal = (text, isError) => /^\s*\[(blocked|GAS blocked)/.test(text) || /\n\[blocked\]/.test(text) || Boolean(isError);
 
 const calls = new Map();
@@ -108,6 +127,10 @@ function onEvent(ev) {
     session = ev.session_id ?? session;
     const servers = (ev.mcp_servers || []).map((s) => `${s.name}:${s.status}`).join(", ");
     const tools = (ev.tools || []).filter((t) => String(t).startsWith("mcp__")).map(shortName);
+    if (compact) {
+      say(dim(`${label}: Claude Code (${ev.model ?? "?"}) is working, through GAS`));
+      return;
+    }
     say(dim(`${label}: Claude Code, model ${ev.model ?? "?"}, conversation ${session}, MCP ${servers || "none"}`));
     say(dim(`the tools GAS offers it: ${tools.join(", ") || "none"}`));
     return;
@@ -115,7 +138,8 @@ function onEvent(ev) {
   if (ev.type === "assistant") {
     for (const part of ev.message?.content || []) {
       if (part.type === "text" && part.text?.trim()) {
-        say(`${cyan("Claude")} ${indent(part.text.trim()).trimStart()}`);
+        if (compact) say(`${cyan("Claude")} ${clip(part.text.trim().split("\n").find((l) => l.trim()), 140)}`);
+        else say(`${cyan("Claude")} ${indent(part.text.trim()).trimStart()}`);
       } else if (part.type === "tool_use") {
         const tool = shortName(part.name);
         const call = { id: part.id, tool, input: part.input ?? {}, refused: false, text: null, at_s: (Date.now() - started) / 1000 };
@@ -125,6 +149,8 @@ function onEvent(ev) {
         if (tool === "TodoWrite") {
           call.quiet = true;
           say(dim(`plan  ${describeTodos(part.input?.todos)}`));
+        } else if (compact) {
+          say(`${bold("→")} ${bold(tool)}  ${clip(describeInput(tool, part.input), 110)}`);
         } else {
           say(`${bold("→")} ${bold(tool)}  ${describeInput(tool, part.input)}`);
         }
@@ -141,6 +167,15 @@ function onEvent(ev) {
       const kept = text.length > 4000 ? `${text.slice(0, 1500)}\n…\n${text.slice(-2500)}` : text;
       if (call) Object.assign(call, { refused, text: kept, done_s: (Date.now() - started) / 1000 });
       if (call?.quiet && !refused) continue;
+      if (compact) {
+        const first = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+        if (refused) say(`  ${red("✗ refused by GAS")}  ${clip(first.replace(/^\[(GAS )?blocked\]?\s*/, ""), 140)}`);
+        else {
+          const line = resultLine(call, text);
+          if (line) say(`  ${green("←")} ${line}`);
+        }
+        continue;
+      }
       // The head says what ran, the tail how it ended ([exit N], a test summary).
       const lines = text.split("\n");
       const tail = Math.max(1, maxLines - 3);

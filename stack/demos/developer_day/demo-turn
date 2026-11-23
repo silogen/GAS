@@ -13,6 +13,7 @@
 # work's pinned commit, is appended to the system prompt (--bare reads none).
 # Each tool call, its result and each refusal print as they happen
 # (demo_turn_render.mjs); the raw stream stays in $TURN_LOG/turn-N.jsonl.
+# COMPACT_TURNS=1 (halo-demo.sh's default) prints one line per call.
 #
 # The session comes from $DEMO_SESSION_ENV (default
 # $GAS_DEMO_HOME/halo-demo-run/session.env), written by halo-demo.sh. Exits
@@ -68,6 +69,8 @@ if [ "${LOCAL_MODEL:-0}" = 1 ]; then
     CLAUDE_CODE_SUBAGENT_MODEL="$CLAUDE_MODEL"
 fi
 
+COMPACT=()
+[ "${COMPACT_TURNS:-0}" = 1 ] && COMPACT=(--compact)
 printf '\n  \033[1mDeveloper asks ›\033[0m %s\n\n' "$PROMPT"
 (
   unset ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_AUTH_TOKEN
@@ -80,7 +83,7 @@ printf '\n  \033[1mDeveloper asks ›\033[0m %s\n\n' "$PROMPT"
     --max-turns "${MAXTURNS:-40}" "${MODEL[@]}" "${AXIS_ISOLATION[@]}" "${MEMORY[@]}" \
     --allowedTools "$ALLOWED" --disallowedTools "$DISALLOWED" \
     --mcp-config "$MCP_JSON"
-) 2> "$RAW.err" | tee "$RAW" | node "$RENDER" --label "turn $n" --summary "$RAW.summary.json"
+) 2> "$RAW.err" | tee "$RAW" | node "$RENDER" --label "turn $n" --summary "$RAW.summary.json" "${COMPACT[@]}"
 rc=${PIPESTATUS[0]}
 # A conversation exists once Claude Code has written its first result.
 grep -q '"type":"result"' "$RAW" 2>/dev/null && touch "$CONV_STATE"

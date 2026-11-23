@@ -231,7 +231,10 @@ test("evidence files are read when present and named when unreadable", () => {
   assert.deepEqual(s.evidence.flow.stages.map((x) => x.n), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   for (const st of s.evidence.flow.stages) {
     for (const p of st.path) assert.ok(s.evidence.flow.units[p.unit], `stage ${st.n} names unit ${p.unit}, which flow.json defines`);
+    assert.ok(st.point && st.look, `stage ${st.n} says what it shows and where to look on the board`);
   }
+  assert.deepEqual(s.evidence.flow.acts.flatMap((a) => a.stages), [1, 2, 3, 4, 5, 6, 7, 8, 9], "the acts hold each stage once, in order");
+  for (const a of s.evidence.flow.acts) assert.ok(a.title && a.point, `act ${a.n} has a title and its point`);
   const turn = s.evidence.flow.turn;
   const steps = Array.isArray(turn) ? turn : turn?.path;
   assert.ok(steps?.length, "one turn's path, shown before any stage starts");

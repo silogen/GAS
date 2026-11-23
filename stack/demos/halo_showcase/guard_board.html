@@ -152,6 +152,15 @@ SPDX-License-Identifier: MIT
   main > *, .pair > *, .col > * { min-width: 0; }
   section { overflow-x: auto; }
   body.simple .detail { display: none !important; }
+  .pills .act { font-size: 11px; letter-spacing: .05em; color: var(--dim); border-bottom: 2px solid var(--line); padding: 2px 4px 4px; }
+  .pills .act.cur { color: var(--text); border-color: var(--warn); }
+  .story .roles { color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+  .now .acth { color: var(--dim); font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
+  .now h3 { font-size: 22px; }
+  .now .what { font-size: 15px; }
+  .now .look { color: var(--warn); font-size: 15px; margin-top: 8px; }
+  .now .look::before { content: "▸ "; }
+  .now .more { color: var(--dim); font-size: 12px; margin-top: 6px; max-width: 1100px; }
   header button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
 </style>
 </head>
@@ -164,15 +173,15 @@ SPDX-License-Identifier: MIT
   <button id="view" type="button">show everything</button>
 </header>
 <main>
-  <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <section class="story"><div class="roles">This board shows what GAS does, live. The terminal shows what the developer asks and what Claude does.</div><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
   <section class="turnflow"><h2>One turn through GAS, in order<span class="dim" id="turnflow-n"></span></h2><div id="turnflow"><div class="empty">waiting for the board's server</div></div></section>
   <section class="liveflow"><h2>Live: what goes to what, newest first, from the ledger</h2><div id="liveflow"><div class="empty">nothing in the ledger yet</div></div></section>
-  <div class="pair even">
+  <div class="pair even detail">
     <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">each stage's own path, when it starts</div></div></section>
     <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
   </div>
   <div class="pair">
-    <section class="poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
+    <section class="poison" id="s-poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
     <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
   </div>
   <div class="tiles">
@@ -325,10 +334,16 @@ function policyHtml(p, recent) {
     + `<div class="dim" style="font-size:11px;margin-top:6px">catalog ${esc(p.catalog?.digest || "")}</div>`;
 }
 
-function renderStory(lines) {
+// The act a stage belongs to, from flow.json.
+const actOf = (flow, k) => (flow?.acts || []).find((a) => (a.stages || []).includes(k));
+
+function renderStory(lines, flow) {
   const m = storyModel(lines);
   const n = Math.min(Math.max(m.titles.length, ...m.stages.keys(), 0), Math.max(m.stopAfter, ...m.stages.keys(), 0));
-  $("pills").innerHTML = Array.from({ length: n }, (_, i) => {
+  const curAct = m.current && !m.current.prep ? actOf(flow, m.current.n) : null;
+  const acts = (flow?.acts || []).map((a) => [a, a.stages.filter((k) => k <= n).length]).filter(([, w]) => w)
+    .map(([a, w]) => `<div class="act${a === curAct ? " cur" : ""}" style="grid-column: span ${w}">ACT ${esc(a.n)} · ${esc(a.title)}</div>`).join("");
+  $("pills").innerHTML = acts + Array.from({ length: n }, (_, i) => {
     const k = i + 1;
     const s = m.stages.get(k);
     const cls = !s ? (k > m.stopAfter ? "skip" : "")
@@ -338,13 +353,20 @@ function renderStory(lines) {
   }).join("");
   const c = m.current;
   if (!c) { $("now").innerHTML = '<div class="empty">waiting for the demo to start</div>'; return; }
-  const head = c.prep ? `Getting ready · ${esc(c.title)}` : `Stage ${c.n} · ${esc(c.title)}`;
+  const head = c.prep ? `Getting ready · ${esc(c.title)}` : `Stage ${c.n} of ${flow?.stages?.length || n} · ${esc(c.title)}`;
+  const says = c.prep ? null : (flow?.stages || []).find((x) => x.n === c.n);
+  const act = c.prep ? null : actOf(flow, c.n);
   const ask = c.asks.length ? `<div class="ask">The developer: “${esc(c.asks[c.asks.length - 1].prompt)}”</div>` : "";
   const results = c.results.slice(-6).map((r) => `<li class="r${esc(r.ok)}">${esc(r.text)}</li>`).join("");
   const end = m.end ? `<div class="${m.end.problems ? "no" : "yes"}" style="margin-top:10px">${m.end.problems ? `the run ended with ${m.end.problems} problem(s)` : "the run is complete"}</div>` : "";
-  $("now").innerHTML = `<h3>${head}</h3>`
-    + (c.what ? `<div class="what">${esc(c.what)}</div>` : "")
-    + (c.watch ? `<div class="watch">Watch for: ${esc(c.watch)}</div>` : "")
+  const what = says?.point || c.what;
+  const look = says?.look ? `<div class="look">Look at ${esc(says.look)}</div>`
+    : c.watch ? `<div class="watch">Watch for: ${esc(c.watch)}</div>` : "";
+  $("now").innerHTML = (act ? `<div class="acth">Act ${esc(act.n)} of ${esc(flow.acts.length)} · ${esc(act.title)}</div>` : "")
+    + `<h3>${head}</h3>`
+    + (what ? `<div class="what">${esc(what)}</div>` : "")
+    + look
+    + (says?.point && c.what ? `<div class="more detail">${esc(c.what)}</div>` : "")
     + ask + (results ? `<ul>${results}</ul>` : "") + end;
 }
 
@@ -501,7 +523,11 @@ function panel(id, draw) {
 
 function render(s) {
   lastState = s;
-  renderStory(s.evidence?.stages);
+  try {
+    renderStory(s.evidence?.stages, s.evidence?.flow);
+  } catch (e) {
+    $("now").innerHTML = `<div class="no">this panel could not be drawn: ${esc(e.message)}</div>`;
+  }
   const n = shownStage(s.evidence?.stages);
   const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
   $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
@@ -512,6 +538,7 @@ function render(s) {
   panel("time", () => timeHtml(s.evidence?.report));
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
   $("poison").innerHTML = poisonHtml(s.evidence?.poison);
+  $("s-poison").classList.toggle("detail", !poisonRows(s.evidence?.poison).length);
   $("done").innerHTML = doneHtml(storyModel(s.evidence?.stages).outcomes);
   if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
   if (s.error) { $("work").textContent = `error: ${s.error}`; return; }

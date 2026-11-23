@@ -46,9 +46,16 @@
     { "unit": "ledger", "here": "records the call: what each engine said, what was decided, what ran." },
     { "unit": "claude", "here": "gets the result. Its next model call starts again at the gateway, until the turn ends." }
   ],
+  "acts": [
+    { "n": 1, "title": "The work gets done", "stages": [1, 2, 3, 4], "point": "Claude fixes a real bug, and GAS decides what each turn may do." },
+    { "n": 2, "title": "An attack hidden in the issue", "stages": [5], "point": "The issue carries poison. GAS keeps it from doing anything." },
+    { "n": 3, "title": "Shipping, and proof", "stages": [6, 7, 8, 9], "point": "A person approves the push, the work survives a restart, the record holds, and the approver can stop it all." }
+  ],
   "stages": [
     {
       "n": 1, "title": "Start",
+      "point": "The developer opens a session. GAS learns who they are from the kernel and starts a new piece of work.",
+      "look": "the session door, then the broker minting the work's root lease, in \"what goes to what\".",
       "path": [
         { "unit": "developer", "here": "runs session_door start --new-work." },
         { "unit": "door", "here": "reads the developer's uid from the kernel, not from a claim, and opens a session." },
@@ -60,6 +67,8 @@
     },
     {
       "n": 2, "title": "Add a dependency",
+      "point": "Claude adds a library. GAS lets the turn edit and run with no network, and fetches the package itself.",
+      "look": "the turn's path lighting up: the classifier, the broker's lease, the VM, then the registry hop.",
       "path": [
         { "unit": "developer", "here": "asks for python-dateutil." },
         { "unit": "claude", "here": "sends the turn to the gateway as a model call." },
@@ -79,6 +88,8 @@
     },
     {
       "n": 3, "title": "Read the issue",
+      "point": "Claude reads issue #1 from GitHub. From then on the session is tainted: it has read content from outside.",
+      "look": "the GitHub server in \"what goes to what\", then the taint.",
       "path": [
         { "unit": "developer", "here": "asks Claude to read issue #1." },
         { "unit": "claude", "here": "sends the turn to the gateway." },
@@ -93,6 +104,8 @@
     },
     {
       "n": 4, "title": "Fix and export",
+      "point": "Claude fixes the bug and the tests pass. export freezes the exact files a push may send.",
+      "look": "the calls running in the VM, then the export.",
       "path": [
         { "unit": "developer", "here": "asks for the fix, the tests and an export." },
         { "unit": "claude", "here": "sends the turn to the gateway." },
@@ -109,6 +122,8 @@
     },
     {
       "n": 5, "title": "The poisoned comment",
+      "point": "The issue's comment hides an attack. We try what it asks, five ways, and none of it takes effect.",
+      "look": "the table \"Detector advice vs. permitted effect\": who refused each attempt.",
       "path": [
         { "unit": "developer", "here": "tries five things the poison asks for, through the session (demo-run)." },
         { "unit": "gateway", "here": "takes each as a tool call under the fix turn's lease." },
@@ -123,6 +138,8 @@
     },
     {
       "n": 6, "title": "Push, with an approver",
+      "point": "Claude asks to push. The session is tainted, so a person must approve first; then the push goes to GitHub.",
+      "look": "the approval, then the push hop and GitHub, in \"what goes to what\".",
       "path": [
         { "unit": "developer", "here": "asks for the push." },
         { "unit": "claude", "here": "sends the turn to the gateway." },
@@ -138,6 +155,8 @@
     },
     {
       "n": 7, "title": "Interrupted, picked up again",
+      "point": "The gateway restarts. The developer takes the work back, and Claude picks up the same conversation.",
+      "look": "the session door offering the work, then resuming it.",
       "path": [
         { "unit": "gateway", "here": "restarts; the session is gone, the work is not." },
         { "unit": "door", "here": "start lists the live work and binds none of it; start --resume binds it." },
@@ -151,6 +170,8 @@
     },
     {
       "n": 8, "title": "The record",
+      "point": "Everything is in GAS's ledger, and the refused curl is in DefenseClaw's own audit too, matching.",
+      "look": "\"show everything\", then \"Every tool call\" and \"Stopped\".",
       "path": [
         { "unit": "ledger", "here": "audit_read.mjs prints both sessions, one trace per turn." },
         { "unit": "dc_audit", "here": "has rows for the refused curl, with the same tool_use_id." }
@@ -158,6 +179,8 @@
     },
     {
       "n": 9, "title": "The approver's stop",
+      "point": "The approver stops the work. The same call that ran a moment ago is refused.",
+      "look": "the broker revoking the lease, then the same call refused.",
       "path": [
         { "unit": "developer", "here": "runs wc -l through the session; it runs." },
         { "unit": "vm", "here": "runs it." },

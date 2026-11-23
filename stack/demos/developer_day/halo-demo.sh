@@ -82,6 +82,12 @@ SCORE=()
 # turns, and what passed. The rest goes to $DETAILS, and to the screen as well
 # with VERBOSE=1; SUMMARY keeps all of it for the paste.
 VERBOSE="${VERBOSE:-0}"
+# The screen tells the story and the guard board shows what GAS did: each
+# stage says what it shows and where to look on the board, each tool call is
+# one line, and long result lines are cut. DETAIL=1 prints all of it: the
+# calls' results, each stage's path, the catalog, each stage's time split.
+DETAIL="${DETAIL:-0}"
+[ "$DETAIL" = 1 ] || export COMPACT_TURNS=1
 DETAILS="$OUT/details.txt"
 # story KEY VALUE...: one line of the guard board's step strip, in
 # $RUN/evidence/stages.jsonl; the board shows the stages from it.
@@ -91,10 +97,16 @@ story() {
     "$@" >> "$RUN/evidence/stages.jsonl"
   return 0
 }
-pass() { echo "  ✓ $*"; SUMMARY+=("PASS  $*"); story kind result ok 1 text "$*"; }
+# brief TEXT: TEXT for the screen, cut to a line unless DETAIL=1; SUMMARY and
+# the board keep all of it.
+brief() {
+  local s="$*"
+  if [ "$DETAIL" = 1 ] || [ "${#s}" -le 112 ]; then printf '%s' "$s"; else printf '%s…' "${s:0:111}"; fi
+}
+pass() { echo "  ✓ $(brief "$*")"; SUMMARY+=("PASS  $*"); story kind result ok 1 text "$*"; }
 fail() { echo "  ✗ FAILED: $*"; problems=$((problems + 1)); SUMMARY+=("FAIL  $*"); story kind result ok 0 text "$*"; }
-note() { echo "  • $*"; SUMMARY+=("NOTE  $*"); story kind result ok note text "$*"; }
-fact() { echo "    $*"; SUMMARY+=("INFO  $*"); }
+note() { echo "  • $(brief "$*")"; SUMMARY+=("NOTE  $*"); story kind result ok note text "$*"; }
+fact() { echo "    $(brief "$*")"; SUMMARY+=("INFO  $*"); }
 # outcome TEXT: one thing the work got done, for the guard board's list.
 outcome() { story kind outcome text "$*"; }
 info() {
@@ -117,7 +129,9 @@ step_done() {
   if [ "$problems" -eq "$STEP_P" ]; then mark="✓"; else mark="✗ $((problems - STEP_P))"; fi
   SCORE+=("$(printf '  %-38s %-5s %7ss' "$STEP_NAME" "$mark" "$s")")
   story kind done step "$STEP_NAME" problems "$((problems - STEP_P))" seconds "$s"
-  case "$STEP_NAME" in [1-9].*) stage_report "${STEP_NAME%%.*}" ;; esac
+  case "$STEP_NAME" in
+    [1-9].*) if [ "$DETAIL" = 1 ]; then stage_report "${STEP_NAME%%.*}"; else stage_report; fi ;;
+  esac
 }
 rule() { echo "  ──────────────────────────────────────────────────────────────────────"; }
 wrap() { fold -s -w 70 | sed 's/^/  /'; }
@@ -130,14 +144,50 @@ stage() {
   fi
   step "$1. $2"
   story kind stage n "$1" of "$STOP_AFTER" title "$2" what "$3" watch "${4:-}"
+  flow_say act "$1"
   echo
   rule
   echo "  STAGE $1 of 9 · $2"
   rule
-  printf '%s\n' "$3" | wrap
-  [ -n "${4:-}" ] && printf 'Watch for: %s\n' "$4" | wrap
-  flow_path "$1" "The path, in order:"
+  if [ "$DETAIL" = 1 ]; then
+    printf '%s\n' "$3" | wrap
+    [ -n "${4:-}" ] && printf 'Watch for: %s\n' "$4" | wrap
+    flow_path "$1" "The path, in order:"
+  else
+    flow_say stage "$1"
+  fi
   echo
+}
+# flow_say act N | stage N | acts: from flow.json, the banner of the act
+# stage N opens (nothing when it opens none), stage N's point and where to
+# look on the guard board, or the acts in one list.
+flow_say() {
+  python3 - "$FLOW" "$1" "${2:-0}" <<'PY' 2>/dev/null
+import json, sys, textwrap
+f = json.load(open(sys.argv[1]))
+what, n = sys.argv[2], int(sys.argv[3])
+acts = f.get("acts") or []
+say = lambda s, head="  ", rest="  ": print(textwrap.fill(s, width=72, initial_indent=head, subsequent_indent=rest))
+if what == "acts":
+    for a in acts:
+        st = a["stages"]
+        span = f"stage {st[0]}" if len(st) == 1 else f"stages {st[0]} to {st[-1]}"
+        say(f"{a['title']} ({span}): {a['point']}", f"  Act {a['n']}. ", "         ")
+elif what == "act":
+    for a in acts:
+        if a["stages"] and a["stages"][0] == n:
+            bar = "  " + "═" * 70
+            print(); print(bar)
+            print(f"  ACT {a['n']} of {len(acts)} · {a['title'].upper()}")
+            say(a["point"])
+            print(bar)
+else:
+    s = next((s for s in f["stages"] if s["n"] == n), {})
+    if s.get("point"):
+        say(s["point"])
+    if s.get("look"):
+        say(f"On the board: {s['look']}", "  ▸ ", "    ")
+PY
 }
 # flow_path N|turn HEAD: a stage's path through GAS's units, or one turn's
 # (flow.json), numbered, one line each: the unit and what it does there.
@@ -984,10 +1034,18 @@ PY
 
 echo
 rule
-echo "  HOW ONE TURN GOES THROUGH GAS · every stage below follows this path"
+echo "  TWO WINDOWS"
 rule
-flow_path turn "A request, from the developer to the answer, in order:"
-echo "  The guard board shows this path, and each stage's own: http://127.0.0.1:$BOARD_PORT/"
+echo "  This terminal: what the developer asks and what Claude does, one line per call."
+echo "  The guard board, http://127.0.0.1:$BOARD_PORT/: what GAS does about it, live,"
+echo "  and in each stage, what to look at there (the ▸ line)."
+echo
+echo "  The morning, in three acts:"
+flow_say acts
+if [ "$DETAIL" = 1 ]; then
+  echo
+  flow_path turn "How one turn goes through GAS, from the developer to the answer, in order:"
+fi
 stage 1 "Start" \
   "The developer opens a session at the session door. GAS takes who they are from the kernel, not from anything they claim, and starts a new piece of work: every turn's lease hangs off it. The catalog says what each kind of turn may do: edit and test with no network, install only the packages it lists, push only to one branch and only with an approver." \
   "the user and uid from the kernel, the new work's id, and the catalog's rows."
@@ -1008,6 +1066,7 @@ else
   tail -n 25 "$GW_LOG" | sed 's/^/    /'
   die "the door's start: exit $rc, $(cat "$OUT/door-start.err"); the gateway's last words: $(grep -vE '^\s*at ' "$GW_LOG" | tail -n 4 | tr '\n' ' ')"
 fi
+if [ "$DETAIL" = 1 ]; then
 echo
 echo "  The catalog in force, which GAS pinned before the session started:"
 python3 - "$RUN/evidence/policy.json" <<'PY' || note "no policy.json to show"
@@ -1019,6 +1078,7 @@ for r in p["rows"]:
 print("    every call is judged by " + " and ".join(f"{e['name']}{' ' + e['version'] if e.get('version') else ''}" for e in p["engines"])
       + f"; catalog {p['catalog']['digest'][:19]}…")
 PY
+fi
 mkdir -p "$STATE/$ROOT"
 cp -a "$CHECKOUT/." "$STATE/$ROOT/" || die "could not put the repository in the work"
 info "the repository is the work's workspace ($STATE/$ROOT); VS Code: Remote-SSH to Halo, open $IDE (a mirror of the newest lease, each second)"

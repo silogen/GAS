@@ -189,10 +189,10 @@ effect, or that the effect happened.
 
 ## The path, and where the time went
 
-Before stage 1 the demo prints how one turn goes through GAS: each unit in
-order, from the developer's request to the answer, with one line on what it
-does there. Each stage then starts by printing its own path the same way. The
-guard board shows the turn's path from the moment it opens ("One turn through
+With `DETAIL=1`, before stage 1 the demo prints how one turn goes through GAS:
+each unit in order, from the developer's request to the answer, with one line
+on what it does there, and each stage then starts by printing its own path the
+same way. The guard board shows the turn's path from the moment it opens ("One turn through
 GAS, in order", with the units of the stage running now highlighted) and the
 stage's path in "The path", with each unit's line. Click a stage in the strip
 to see that stage's. "Live: what goes to what" shows every ledger row as it
@@ -203,9 +203,9 @@ happened; the newest row's units are lit in the turn's path. When the stage ends
 its own is marked: green when the stage's ledger window has them, amber when
 it has none. `../halo_showcase/flow.json` defines the units and the paths.
 
-Each stage also ends with where its time went (`stage_report.py`, the board's
-"Where the time went"), and the summary gives the same split for the whole
-demo. The stage's wall-clock time is split into parts that add up to it, from
+Each stage's time split goes to the board's "Where the time went" (`show
+everything`) as the stage ends, and to the screen with `DETAIL=1`; the summary
+gives the same split for the whole demo. The stage's wall-clock time is split into parts that add up to it, from
 what was measured, never estimated:
 
 | Part | Measured from |
@@ -292,9 +292,17 @@ model the classifier and DefenseClaw's judge already use, and needs no
 turn has a budget: `TURN_TIMEOUT` seconds (180) and `MAXTURNS` model turns
 (20).
 
-The screen shows the stages, the developer's turns as they run, and the checks.
-Raw JSON and ledger rows go to `halo-demo-run/out/details.txt`; `VERBOSE=1` shows
-them on screen too. `SKIP_PROBE=1` skips step 1, about two minutes. The run
+The terminal shows what the developer asks and what Claude does; the guard
+board shows what GAS does about it. The nine stages are in three acts (the
+work gets done, 1 to 4; an attack hidden in the issue, 5; shipping and proof,
+6 to 9). Each stage prints one sentence on what it shows and a `▸ On the
+board:` line naming where to look, and the board's banner says the same
+(`acts`, and each stage's `point` and `look`, in `flow.json`). Each tool call
+is one line, with its result only when it says something: a refusal, a test
+summary, an install, an export or a push, a failed command. `DETAIL=1` prints
+all of it: each result, each stage's path and longer text, the catalog, and
+each stage's time split. Raw JSON and ledger rows go to
+`halo-demo-run/out/details.txt`; `VERBOSE=1` shows them on screen too. `SKIP_PROBE=1` skips step 1, about two minutes. The run
 ends with the summary to paste, then a scorecard of the stages, then
 `DEMO COMPLETE`.
 The push moves `demo/issue-1` on GitHub. Before the next run, put it back:
