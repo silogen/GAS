@@ -189,10 +189,13 @@ effect, or that the effect happened.
 
 ## The path, and where the time went
 
-Each stage starts by printing its path: the units it goes through, in order.
-The guard board's "The path" panel shows the same path, with a line on what
-each unit does and what it does in this stage. Click a stage in the strip to
-see that stage's path. When the stage ends, each unit that writes ledger events of
+Before stage 1 the demo prints how one turn goes through GAS: each unit in
+order, from the developer's request to the answer, with one line on what it
+does there. Each stage then starts by printing its own path the same way. The
+guard board shows the turn's path from the moment it opens ("One turn through
+GAS, in order", with the units of the stage running now highlighted) and the
+stage's path in "The path", with each unit's line. Click a stage in the strip
+to see that stage's. When the stage ends, each unit that writes ledger events of
 its own is marked: green when the stage's ledger window has them, amber when
 it has none. `../halo_showcase/flow.json` defines the units and the paths.
 

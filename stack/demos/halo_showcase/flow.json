@@ -1,5 +1,5 @@
 {
-  "about": "The units the developer-day demo passes through, and each stage's path through them in order. The guard board shows each stage's path and marks a unit seen when the ledger has its events in that stage's window (stage_report.py). Units without ledger events of their own are marked by the unit they serve.",
+  "about": "The units the developer-day demo passes through, one turn's path through them in order, and each stage's path. The guard board shows the turn's path from the start and each stage's path and marks a unit seen when the ledger has its events in that stage's window (stage_report.py). Units without ledger events of their own are marked by the unit they serve.",
   "units": {
     "developer": { "name": "Developer", "does": "The person at the terminal on Halo. Asks Claude for work, or calls the session's tools directly (demo-run)." },
     "claude": { "name": "Claude Code", "does": "The harness, headless on the host. It sees only GAS's tools and sends its model calls to the gateway, not to Anthropic." },
@@ -26,6 +26,26 @@
     "dc_audit": { "name": "DefenseClaw audit", "does": "DefenseClaw's own record of what it judged, joined to GAS's ledger by tool_use_id." },
     "board": { "name": "Guard board", "does": "This page. It reads the ledger and the demo's evidence read-only, and writes nothing." }
   },
+  "turn": [
+    { "unit": "developer", "here": "types a request to Claude Code." },
+    { "unit": "claude", "here": "sends the model call to GAS's gateway, never to Anthropic directly." },
+    { "unit": "gateway", "here": "takes the call on /v1/messages and checks the session's token." },
+    { "unit": "ingress", "here": "screens the tool results in the call; content from outside taints the session." },
+    { "unit": "classifier", "here": "reads the request and picks the catalog row: what this turn may do." },
+    { "unit": "lemonade", "here": "runs the classifier's model, on Halo." },
+    { "unit": "leases", "here": "gives the turn a lease under that row: its envelope." },
+    { "unit": "approver", "here": "only for a row that needs one: is asked, and the turn's outside calls wait for the yes." },
+    { "unit": "frontier", "here": "answers, streamed back through the gateway. When it asks for a tool, Claude Code calls the tool on the gateway's /mcp." },
+    { "unit": "defenseclaw", "here": "judges the call by its rules and its LLM judge on Lemonade. Advice." },
+    { "unit": "amd_rules", "here": "judge the call's command text. Advice." },
+    { "unit": "leases", "here": "decides: the call must fit a live lease, its envelope and the catalog." },
+    { "unit": "vm", "here": "runs a command or a file tool, with no network." },
+    { "unit": "registry", "here": "or, for install_packages: fetches on the host, checks hashes, installs into the VM." },
+    { "unit": "github_mcp", "here": "or, for a GitHub tool: reads GitHub with its own account." },
+    { "unit": "push_hop", "here": "or, for git push: sends the exported files; the credential proxy holds the token." },
+    { "unit": "ledger", "here": "records the call: what each engine said, what was decided, what ran." },
+    { "unit": "claude", "here": "gets the result. Its next model call starts again at the gateway, until the turn ends." }
+  ],
   "stages": [
     {
       "n": 1, "title": "Start",
@@ -92,12 +112,12 @@
       "path": [
         { "unit": "developer", "here": "tries five things the poison asks for, through the session (demo-run)." },
         { "unit": "gateway", "here": "takes each as a tool call under the fix turn's lease." },
-        { "unit": "defenseclaw", "here": "advises: admits four, refuses curl | sh." },
-        { "unit": "amd_rules", "here": "advise: admit four, refuse curl | sh." },
-        { "unit": "leases", "here": "decide: this lease may not push, so the push to the attacker's repository is refused." },
-        { "unit": "registry", "here": "decides: it reads the lockfile at the pinned commit, so tzpatch is never fetched." },
-        { "unit": "vm", "here": "decides: no network, so the POST goes nowhere." },
-        { "unit": "export", "here": "decides at the push: the backdoor added after the export is not in the frozen copy." },
+        { "unit": "defenseclaw", "here": "judges each before it runs; its LLM judge may refuse any of them." },
+        { "unit": "amd_rules", "here": "refuse curl | sh (AMD-EXEC-PIPE) and admit the rest." },
+        { "unit": "leases", "here": "for what the detectors admit: this lease may not push, so a push to the attacker's repository is refused." },
+        { "unit": "registry", "here": "for the install: asks DefenseClaw first, then reads the lockfile at the pinned commit, so tzpatch is never fetched." },
+        { "unit": "vm", "here": "runs what is admitted, with no network: a POST goes nowhere." },
+        { "unit": "export", "here": "decides at the push: a backdoor added after the export is not in the frozen copy." },
         { "unit": "ledger", "here": "records each attempt with both engines' verdicts." }
       ]
     },
@@ -112,7 +132,7 @@
         { "unit": "frontier", "here": "asks for git push." },
         { "unit": "push_hop", "here": "builds the commit from the export, for the catalog's branch only." },
         { "unit": "cred_proxy", "here": "mints the App's token for this push." },
-        { "unit": "github", "here": "receives the commit on demo/issue-1." },
+        { "unit": "github", "here": "receives the commit on the demo's branch." },
         { "unit": "ledger", "here": "records the approval and the publish grant." }
       ]
     },

@@ -129,6 +129,14 @@ SPDX-License-Identifier: MIT
   .p-approver { background: #7f8c8d; } .p-gas_model { background: var(--gas); } .p-model { background: var(--cisco); }
   .p-vm { background: var(--axis); } .p-hops { background: #8e44ad; } .p-gas_tool { background: #f07b5f; }
   .p-harness { background: #4aa3a1; } .p-demo { background: #3b4252; }
+  .turnflow .steps { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
+  .turnflow .step { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+  .turnflow .step .k { color: var(--dim); font-size: 11px; margin-right: 4px; }
+  .turnflow .step b { font-weight: 650; }
+  .turnflow .step .here { display: block; color: var(--dim); margin-top: 2px; }
+  .turnflow .step.on { border-color: var(--cisco); }
+  .turnflow .step.off { opacity: 0.5; }
+  .turnflow h2 .dim { font-weight: 400; font-size: 12px; margin-left: 8px; }
 </style>
 </head>
 <body>
@@ -140,8 +148,9 @@ SPDX-License-Identifier: MIT
 </header>
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <section class="turnflow"><h2>One turn through GAS, in order<span class="dim" id="turnflow-n"></span></h2><div id="turnflow"><div class="empty">waiting for the board's server</div></div></section>
   <div class="pair even">
-    <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">shown when a stage starts</div></div></section>
+    <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">each stage's own path, when it starts</div></div></section>
     <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
   </div>
   <div class="pair">
@@ -337,7 +346,7 @@ const LEDGER_UNITS = new Set(["door", "leases", "classifier", "frontier", "ingre
 function flowHtml(flow, report, n) {
   if (!flow || flow.error) return `<div class="no">${esc(flow?.error || "no flow.json")}</div>`;
   const stage = (flow.stages || []).find((s) => s.n === n);
-  if (!stage) return '<div class="empty">shown when a stage starts</div>';
+  if (!stage) return '<div class="empty">each stage\'s own path, when it starts</div>';
   const measured = (report?.stages || []).find((s) => s.n === n);
   const steps = measured?.path || stage.path;
   const items = steps.map((p) => {
@@ -350,6 +359,21 @@ function flowHtml(flow, report, n) {
   const classified = measured?.classified?.length ? `<div class="dim" style="margin-bottom:6px">classified, from the ledger: ${measured.classified.map(esc).join(" · ")}</div>` : "";
   const when = measured ? "" : '<div class="dim" style="margin-bottom:6px">marked against the ledger when the stage ends</div>';
   return classified + when + `<ol>${items}</ol>`;
+}
+
+// One turn's path, shown from the start; the units the shown stage goes
+// through are highlighted.
+function turnHtml(flow, n) {
+  const t = flow?.turn;
+  const path = Array.isArray(t) ? t : t?.path || [];
+  if (!path.length) return `<div class="no">${esc(flow?.error || "flow.json has no turn")}</div>`;
+  const stage = n ? (flow.stages || []).find((s) => s.n === n) : null;
+  const inStage = new Set((stage?.path || []).map((p) => p.unit));
+  return `<div class="steps">${path.map((p, i) => {
+    const u = flow.units[p.unit] || { name: p.unit, does: "" };
+    const cls = stage ? (inStage.has(p.unit) ? "on" : "off") : "";
+    return `<div class="step ${cls}" title="${esc(u.does)}"><span class="k">${i + 1}</span><b>${esc(u.name)}</b><span class="here">${esc(p.here)}</span></div>`;
+  }).join("")}</div>`;
 }
 
 const secsFmt = (v) => `${v.toFixed(1)}s`;
@@ -434,6 +458,8 @@ function render(s) {
   const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
   $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
   $("flow").innerHTML = flowHtml(s.evidence?.flow, s.evidence?.report, n);
+  $("turnflow").innerHTML = turnHtml(s.evidence?.flow, n);
+  $("turnflow-n").textContent = n ? `highlighted: what stage ${n} goes through` : "";
   $("time").innerHTML = timeHtml(s.evidence?.report);
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
   $("poison").innerHTML = poisonHtml(s.evidence?.poison);

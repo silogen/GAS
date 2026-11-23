@@ -136,14 +136,26 @@ stage() {
   rule
   printf '%s\n' "$3" | wrap
   [ -n "${4:-}" ] && printf 'Watch for: %s\n' "$4" | wrap
-  python3 - "$FLOW" "$1" <<'PY' 2>/dev/null | wrap
-import json, sys
-f = json.load(open(sys.argv[1]))
-s = next((s for s in f["stages"] if s["n"] == int(sys.argv[2])), None)
-if s:
-    print("The path: " + " → ".join(f["units"][p["unit"]]["name"] for p in s["path"]))
-PY
+  flow_path "$1" "The path, in order:"
   echo
+}
+# flow_path N|turn HEAD: a stage's path through GAS's units, or one turn's
+# (flow.json), numbered, one line each: the unit and what it does there.
+flow_path() {
+  python3 - "$FLOW" "$1" "$2" <<'PY' 2>/dev/null
+import json, sys, textwrap
+f = json.load(open(sys.argv[1]))
+if sys.argv[2] == "turn":
+    t = f.get("turn") or []
+    path = t.get("path", []) if isinstance(t, dict) else t
+else:
+    path = next((s["path"] for s in f["stages"] if s["n"] == int(sys.argv[2])), [])
+if path:
+    print(f"  {sys.argv[3]}")
+for i, p in enumerate(path, 1):
+    name = f["units"].get(p["unit"], {}).get("name", p["unit"])
+    print(textwrap.fill(f"{name}: {p['here']}", width=72, initial_indent=f"  {i:>4}. ", subsequent_indent=" " * 8))
+PY
 }
 # stage_report [N | --total]: where the stage's time went and the units it
 # reached, from the ledger and the turns; stage_report.json for the board.
@@ -970,6 +982,12 @@ PY
   done
 }
 
+echo
+rule
+echo "  HOW ONE TURN GOES THROUGH GAS · every stage below follows this path"
+rule
+flow_path turn "A request, from the developer to the answer, in order:"
+echo "  The guard board shows this path, and each stage's own: http://127.0.0.1:$BOARD_PORT/"
 stage 1 "Start" \
   "The developer opens a session at the session door. GAS takes who they are from the kernel, not from anything they claim, and starts a new piece of work: every turn's lease hangs off it. The catalog says what each kind of turn may do: edit and test with no network, install only the packages it lists, push only to one branch and only with an approver." \
   "the user and uid from the kernel, the new work's id, and the catalog's rows."

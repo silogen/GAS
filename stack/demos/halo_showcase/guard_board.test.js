@@ -188,6 +188,10 @@ test("evidence files are read when present and named when unreadable", () => {
   for (const st of s.evidence.flow.stages) {
     for (const p of st.path) assert.ok(s.evidence.flow.units[p.unit], `stage ${st.n} names unit ${p.unit}, which flow.json defines`);
   }
+  const turn = s.evidence.flow.turn;
+  const steps = Array.isArray(turn) ? turn : turn?.path;
+  assert.ok(steps?.length, "one turn's path, shown before any stage starts");
+  for (const p of steps) assert.ok(s.evidence.flow.units[p.unit] && p.here, `the turn names unit ${p.unit}, with what it does there`);
 });
 
 test("the poison's attacks are read with the detectors' advice and authority's decision, and an unreadable line is named", () => {
