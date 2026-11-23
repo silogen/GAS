@@ -36,6 +36,12 @@ GAS governs what AI agents may do on a developer's machine. It is security softw
 - Update the docs that describe the behavior you changed in the same pull request.
 - Write the description in your own words. Do not paste agent transcripts.
 
+## Skills
+
+- `.agents/skills/` holds the skills for working on GAS: `gas-local-checks` (what CI runs, run locally) and `gas-developer-e2e` (the developer journey, by hand, on a KVM host). Cursor loads them from there; `.claude/skills` links to the same folder for Claude Code. On Windows, git checks the link out as a plain file unless `core.symlinks` is on.
+- They are not GAS's skill set, the one an agent in a session gets (`GAS_SKILLS_DIR`, see `stack/README.md`).
+- When a change alters what a skill describes (a command, a setting, a port, a script), update the skill in the same pull request.
+
 ## Boundaries
 
 **Ask first**
