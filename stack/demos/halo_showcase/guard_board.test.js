@@ -115,6 +115,23 @@ const read = (opts) => {
   }
 };
 
+test("the live feed names the units each row went through, newest first", () => {
+  const { live, evidence } = read();
+  assert.ok(live.length > 0);
+  for (let i = 1; i < live.length; i += 1) assert.ok(live[i - 1].t >= live[i].t, "newest first");
+  for (const x of live) for (const u of x.units) assert.ok(evidence.flow.units[u], `${x.event} names unit ${u}, which flow.json defines`);
+  const curl = live.find((x) => x.event === "axis.toolcall" && /curl/.test(x.text));
+  assert.deepEqual(curl.units, ["claude", "gateway", "defenseclaw", "amd_rules", "ledger"], "the detectors' refusal stops it before the broker");
+  assert.equal(curl.ok, false);
+  const revoked = live.find((x) => x.event === "axis.toolcall" && /lease_revoked/.test(x.text));
+  assert.deepEqual(revoked.units.slice(-2), ["leases", "ledger"], "a revoked lease is the broker's refusal");
+  const ran = live.find((x) => x.event === "axis.toolcall" && x.ok);
+  assert.deepEqual(ran.units, ["claude", "gateway", "leases", "vm", "ledger"]);
+  assert.ok(live.some((x) => x.event === "lease" && /root/.test(x.text)), "the root lease minted");
+  assert.ok(live.some((x) => x.event === "revoke" && !x.ok), "the revoke");
+  assert.ok(live.some((x) => x.event === "llm.request" && x.units.includes("frontier")));
+});
+
 test("follows the newest work and names who stopped each call", () => {
   const s = read();
   assert.equal(s.campaign, campaign);

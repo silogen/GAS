@@ -6,7 +6,7 @@
     "door": { "name": "Session door", "does": "A Unix socket in the gateway. It takes the caller's uid from the kernel (SO_PEERCRED) and binds the session to the developer's work." },
     "gateway": { "name": "GAS gateway", "does": "One process (unified_server.js): the model calls on /v1/messages and the tool calls on /mcp, both with the session's token only." },
     "catalog": { "name": "Catalog", "does": "Pinned before the session starts. Each row gives a kind of turn its envelope, its approval gate, and what it may reach." },
-    "leases": { "name": "Lease authority", "does": "Gives the work one root lease and each turn a child lease under its catalog row. Every call is checked against a live lease, and revoking one ends it." },
+    "leases": { "name": "Broker (lease authority)", "does": "The broker (gateway/tool_plane/broker.js), in the gateway's process. Gives the work one root lease and each turn a child lease under its catalog row. Every call is checked against a live lease, and revoking one ends it." },
     "ingress": { "name": "Ingress screen", "does": "Checks each tool result before the model sees it (DefenseClaw's content check). Content from outside taints the session." },
     "classifier": { "name": "Turn classifier", "does": "Reads the developer's request and picks the catalog row, which sets the turn's envelope. Runs on Qwen3-Coder in Lemonade." },
     "lemonade": { "name": "Lemonade", "does": "The local model server on Halo's GPU. It serves the classifier and DefenseClaw's judge, so the developer's code never leaves the box for these checks." },

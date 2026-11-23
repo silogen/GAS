@@ -129,6 +129,7 @@ SPDX-License-Identifier: MIT
   .p-approver { background: #7f8c8d; } .p-gas_model { background: var(--gas); } .p-model { background: var(--cisco); }
   .p-vm { background: var(--axis); } .p-hops { background: #8e44ad; } .p-gas_tool { background: #f07b5f; }
   .p-harness { background: #4aa3a1; } .p-demo { background: #3b4252; }
+  .turnflow, .liveflow { grid-column: 1 / -1; }
   .turnflow .steps { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
   .turnflow .step { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
   .turnflow .step .k { color: var(--dim); font-size: 11px; margin-right: 4px; }
@@ -137,6 +138,16 @@ SPDX-License-Identifier: MIT
   .turnflow .step.on { border-color: var(--cisco); }
   .turnflow .step.off { opacity: 0.5; }
   .turnflow h2 .dim { font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .turnflow .step.now { box-shadow: 0 0 0 2px var(--ok); opacity: 1; }
+  .liveflow #liveflow { max-height: 380px; overflow: auto; }
+  .liveflow .entry { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+  .liveflow .entry .at { color: var(--dim); font-family: ui-monospace, monospace; }
+  .liveflow .entry .u { display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-radius: 9px; margin: 1px 0; }
+  .liveflow .entry .u.ledger { color: var(--dim); }
+  .liveflow .entry .to { color: var(--dim); margin: 0 3px; }
+  .liveflow .entry .txt { display: block; margin-top: 2px; }
+  .liveflow .entry.bad .txt { color: var(--warn); }
+  .liveflow .entry:first-child .u { border-color: var(--ok); }
 </style>
 </head>
 <body>
@@ -149,6 +160,7 @@ SPDX-License-Identifier: MIT
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
   <section class="turnflow"><h2>One turn through GAS, in order<span class="dim" id="turnflow-n"></span></h2><div id="turnflow"><div class="empty">waiting for the board's server</div></div></section>
+  <section class="liveflow"><h2>Live: what goes to what, newest first, from the ledger</h2><div id="liveflow"><div class="empty">nothing in the ledger yet</div></div></section>
   <div class="pair even">
     <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">each stage's own path, when it starts</div></div></section>
     <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
@@ -363,7 +375,7 @@ function flowHtml(flow, report, n) {
 
 // One turn's path, shown from the start; the units the shown stage goes
 // through are highlighted.
-function turnHtml(flow, n) {
+function turnHtml(flow, n, now) {
   const t = flow?.turn;
   const path = Array.isArray(t) ? t : t?.path || [];
   if (!path.length) return `<div class="no">${esc(flow?.error || "flow.json has no turn")}</div>`;
@@ -371,10 +383,31 @@ function turnHtml(flow, n) {
   const inStage = new Set((stage?.path || []).map((p) => p.unit));
   return `<div class="steps">${path.map((p, i) => {
     const u = flow.units[p.unit] || { name: p.unit, does: "" };
-    const cls = stage ? (inStage.has(p.unit) ? "on" : "off") : "";
+    const cls = `${stage ? (inStage.has(p.unit) ? "on" : "off") : ""}${now?.has(p.unit) ? " now" : ""}`;
     return `<div class="step ${cls}" title="${esc(u.does)}"><span class="k">${i + 1}</span><b>${esc(u.name)}</b><span class="here">${esc(p.here)}</span></div>`;
   }).join("")}</div>`;
 }
+
+// Each ledger row as the units it went through, in order. The newest row's
+// units are lit in the turn's path while it is fresh.
+const FRESH_S = 10;
+function liveHtml(live, flow) {
+  if (!live?.length) return '<div class="empty">nothing in the ledger yet</div>';
+  const name = (u) => flow?.units?.[u]?.name || u;
+  return live.map((x) => `<div class="entry${x.ok ? "" : " bad"}"><span class="at">${esc(clock(x.t))}</span><span>`
+    + x.units.map((u) => `<span class="u ${esc(u)}" title="${esc(flow?.units?.[u]?.does || "")}">${esc(name(u))}</span>`).join('<span class="to">→</span>')
+    + `<span class="txt">${esc(x.text)}</span></span></div>`).join("");
+}
+let receivedAt = 0;
+function freshUnits(s) {
+  const x = s.live?.[0];
+  const age = (s.generated_at ?? 0) - (x?.t ?? 0) + (Date.now() - receivedAt) / 1000;
+  return x && age < FRESH_S ? new Set(x.units) : null;
+}
+setInterval(() => {
+  if (!lastState) return;
+  $("turnflow").innerHTML = turnHtml(lastState.evidence?.flow, shownStage(lastState.evidence?.stages), freshUnits(lastState));
+}, 2000);
 
 const secsFmt = (v) => `${v.toFixed(1)}s`;
 function timeHtml(report) {
@@ -458,7 +491,8 @@ function render(s) {
   const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
   $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
   $("flow").innerHTML = flowHtml(s.evidence?.flow, s.evidence?.report, n);
-  $("turnflow").innerHTML = turnHtml(s.evidence?.flow, n);
+  $("turnflow").innerHTML = turnHtml(s.evidence?.flow, n, freshUnits(s));
+  $("liveflow").innerHTML = liveHtml(s.live, s.evidence?.flow);
   $("turnflow-n").textContent = n ? `highlighted: what stage ${n} goes through` : "";
   $("time").innerHTML = timeHtml(s.evidence?.report);
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
@@ -501,7 +535,7 @@ $("pills").addEventListener("click", (e) => {
 function connect() {
   const es = new EventSource("/api/stream");
   es.onopen = () => { $("live").className = "live on"; $("live").lastChild.textContent = "live"; };
-  es.onmessage = (m) => render(JSON.parse(m.data));
+  es.onmessage = (m) => { receivedAt = Date.now(); render(JSON.parse(m.data)); };
   es.onerror = () => { $("live").className = "live"; $("live").lastChild.textContent = "reconnecting"; };
 }
 connect();

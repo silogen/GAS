@@ -195,7 +195,11 @@ does there. Each stage then starts by printing its own path the same way. The
 guard board shows the turn's path from the moment it opens ("One turn through
 GAS, in order", with the units of the stage running now highlighted) and the
 stage's path in "The path", with each unit's line. Click a stage in the strip
-to see that stage's. When the stage ends, each unit that writes ledger events of
+to see that stage's. "Live: what goes to what" shows every ledger row as it
+lands, newest first, as the units it went through in order (for a tool call:
+Claude Code, the gateway, DefenseClaw, the AMD rules, the broker, then the VM
+or a hop, and the ledger; a refused call ends where it was refused) and what
+happened; the newest row's units are lit in the turn's path. When the stage ends, each unit that writes ledger events of
 its own is marked: green when the stage's ledger window has them, amber when
 it has none. `../halo_showcase/flow.json` defines the units and the paths.
 

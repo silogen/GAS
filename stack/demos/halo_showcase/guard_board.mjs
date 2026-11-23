@@ -195,6 +195,151 @@ function readEvidence(dir) {
   };
 }
 
+// What went to what, as the ledger has it: one entry per row (and per lease
+// minted, lease revoked and push sent), each with the units it passed
+// through, in order (flow.json's unit ids), and a line on what happened.
+const PUSH_RX = /(^|[;&|]\s*)git\s+push\b/;
+const secs = (ms) => (typeof ms === "number" ? `${(ms / 1000).toFixed(1)} s` : "");
+const enginesSaid = (ev) =>
+  enginesOf(ev)
+    .map((g) => `${g.label} ${g.reachable === false ? "unreachable" : g.verdict}${g.rule_ids.length ? ` ${g.rule_ids.join(",")}` : ""}${g.latency_ms != null ? ` ${g.latency_ms < 10 ? g.latency_ms.toFixed(2) : Math.round(g.latency_ms)} ms` : ""}`)
+    .join(", ");
+
+function toolcallEntry(r) {
+  const e = r.e;
+  const tool = e.attributes?.["tool.name"] ?? "run";
+  const cmd = commandText(e);
+  const fromDeveloper = String(e.harness?.tool_use_id ?? "").startsWith("demo-run-");
+  const engines = enginesOf(e);
+  const refused = engines.some((g) => g.verdict && g.verdict !== "admit");
+  const head = [fromDeveloper ? "developer" : "claude", "gateway", ...engines.map((g) => (g.name === "amd-rules" ? "amd_rules" : "defenseclaw"))];
+  const where = tool === "install_packages" ? "registry" : /(^|\s)export\s/.test(cmd) ? "export" : tool === "run" && PUSH_RX.test(cmd) ? "push_hop" : "vm";
+  const said = enginesSaid(e);
+  if (e.decision === "block") {
+    const why = e.block_reason ?? "refused";
+    // A detector's refusal stops the call at the detectors; any other is the
+    // broker's (the lease, its envelope), or the hop's for an egress refusal.
+    const stop = refused && why === "policy" ? [] : /egress/.test(why) ? ["leases", where] : ["leases"];
+    return { units: [...head, ...stop, "ledger"], text: `${tool} ${cmd}: refused (${why})${said ? `; ${said}` : ""}`, ok: false };
+  }
+  const ran = e.result?.duration_ms;
+  return {
+    units: [...head, "leases", where, ...(where === "push_hop" ? ["cred_proxy", "github"] : []), "ledger"],
+    text: `${tool} ${cmd}: ran${ran != null ? ` in ${secs(ran)}` : ""}${said ? `; ${said}` : ""}`,
+    ok: true,
+  };
+}
+
+function eventEntry(r) {
+  const e = r.e;
+  const a = e.approval || {};
+  switch (r.event) {
+    case "axis.session_start":
+      return { units: ["developer", "door", "gateway", "leases", "ledger"], text: `session ${r.session ?? ""} started for ${e.identity?.user ?? "?"} (uid ${e.identity?.uid ?? "?"}, from the ${e.identity?.user_source ?? "?"})` };
+    case "axis.session_door":
+      return { units: ["developer", "door", "ledger"], text: `the door refused: ${e.refused?.reason ?? "?"}`, ok: false };
+    case "axis.lineage.resume_offer":
+      return { units: ["door", "leases", "developer"], text: "the door listed the developer's live work to resume, and bound none" };
+    case "axis.session_end":
+      return { units: ["gateway", "leases", "ledger"], text: `session ${r.session ?? ""} ended` };
+    case "axis.harness.conversation":
+      return { units: ["claude", "gateway", "ledger"], text: `conversation ${e.conversation_id ?? ""}${e.resumed ? " (resumed)" : ""}` };
+    case "llm.turn_classified":
+      return { units: ["claude", "gateway", "classifier", ...(e.source === "llm" ? ["lemonade", "classifier"] : []), "leases", "ledger"], text: `turn ${e.turn ?? ""} classified ${e.category ?? "?"}: ${e.envelope ?? "?"}${e.approval ? `, approval ${typeof e.approval === "string" ? e.approval : "needed"}` : ""} (${e.source ?? "?"}); the broker mints its lease` };
+    case "llm.ingress": {
+      const i = e.ingress || {};
+      const c = i.consult || {};
+      return {
+        units: ["gateway", "ingress", ...(i.consult ? ["defenseclaw", "ingress"] : []), ...(i.taint?.length ? ["leases"] : []), "ledger"],
+        text: `screened ${i.tool ?? "?"}'s result (${i.source_class ?? "?"}): ${c.class ?? c.verdict ?? "not asked"}${c.latency_ms != null ? ` ${Math.round(c.latency_ms)} ms` : ""}${i.taint?.length ? `; taints: ${i.taint.join(", ")}` : ""}${i.withheld ? "; withheld from the model" : ""}`,
+        ok: !i.withheld,
+      };
+    }
+    case "axis.taint": {
+      const t = e.taint || {};
+      return { units: ["ingress", "leases", "ledger"], text: t.cleared || e.cleared ? "taint cleared by the approver" : `session tainted: ${(t.reasons || []).join(", ")} by ${(t.tools || []).join(", ")}${t.narrowed ? "; the turn's lease narrowed" : ""}`, ok: false };
+    }
+    case "llm.request": {
+      const res = e.result || {};
+      if (e.decision === "refused" || e.decision === "block") {
+        return { units: ["claude", "gateway", "ledger"], text: `model call refused (${e.request?.refusal ?? e.decision})`, ok: false };
+      }
+      const before = res.before_upstream_ms;
+      const asked = res.tool_use_ids?.length || 0;
+      return {
+        units: ["claude", "gateway", "frontier", "gateway", "claude", "ledger"],
+        text: `model call to ${e.request?.model ?? "?"}: ${secs(res.duration_ms)}${typeof before === "number" ? ` (GAS ${secs(before)} before it went upstream)` : ""}, ${res.completion_tokens ?? "?"} tokens out${asked ? `, asks for ${asked} tool call(s)` : ""}`,
+        ok: (res.status ?? 200) < 400,
+      };
+    }
+    case "axis.catalog.admit":
+      return { units: ["gateway", "catalog", "leases", "ledger"], text: `catalog rows minted: ${(e.authorities || []).filter((x) => x.mint || x.lease_id).map((x) => x.label ?? x.role_id).join(", ") || "none"}` };
+    case "axis.approval.pending":
+      return { units: ["gateway", "leases", "approver"], text: `${a.kind === "command" ? "call" : "turn " + (a.turn ?? "")} held for the approver (${a.reason ?? a.category ?? "row needs approval"})${a.taint ? "; the approver is shown the taint" : ""}`, ok: false };
+    case "axis.approval.decided":
+      return { units: ["approver", "leases", "gateway", "ledger"], text: `${a.decision ?? "?"} by ${a.approver ?? "?"} (${a.approver_source ?? "?"}) after ${secs(a.latency_ms)}${a.lease_id ? "; the broker mints the approved lease" : ""}`, ok: a.decision === "approved" };
+    case "axis.approval.recorded":
+    case "axis.approval.used":
+      return { units: ["approver", "leases", "ledger"], text: `${r.event.slice(14)}: approval ${a.approval_id ?? e.approval_id ?? ""}` };
+    case "axis.approval.carried":
+      return { units: ["leases", "ledger"], text: "the new turn kept the current turn's lease and approval" };
+    case "axis.approval.stop":
+      return { units: ["approver", "leases", "vm", "ledger"], text: `stopped by ${a.approver ?? e.approver ?? "?"}: ${(a.revoked ?? e.revoked ?? []).length} lease(s) revoked${(a.sandbox_killed ?? e.sandbox_killed) ? ", the VM killed" : ""}`, ok: false };
+    case "axis.turn_end": {
+      const t = e.turn_end || {};
+      return { units: ["leases", "ledger"], text: `turn ${t.turn ?? ""} ended: ${(t.revoked || []).length} lease(s) retired${t.kept?.length ? `, ${t.kept.length} kept for the push` : ""}` };
+    }
+    case "axis.outside_tools": {
+      const o = e.outside || {};
+      return { units: ["github_mcp", "gateway", "ledger"], text: o.withdrawn ? `${o.server ?? "?"}'s tools withdrawn: ${o.withdrawn.why ?? ""}` : `${o.server ?? "?"} offers ${(o.offered || []).length} tool(s), each screened first` };
+    }
+    case "axis.outside_call": {
+      const c = e.call || {};
+      const sent = c.decision === "sent";
+      return { units: ["claude", "gateway", ...(sent ? ["github_mcp", "github", "github_mcp", "gateway"] : []), "ledger"], text: `${c.server ?? "?"}.${c.tool ?? "?"}: ${c.decision ?? "?"}${c.latency_ms != null ? ` in ${secs(c.latency_ms)}` : ""}${c.reasons?.length ? ` (${c.reasons.join(", ")})` : ""}`, ok: sent };
+    }
+    case "axis.outside_egress": {
+      const g = e.egress || {};
+      return { units: ["github_mcp", "vm", ...(g.decision === "allowed" ? ["github"] : []), "ledger"], text: `AXIS's proxy for ${g.server ?? "?"}: ${g.decision ?? "?"} ${g.host ?? ""}${g.port ? `:${g.port}` : ""}`, ok: g.decision === "allowed" };
+    }
+    case "axis.registry_call": {
+      const g = e.registry || {};
+      if (g.stage === "receipt") return { units: ["gateway", "registry", "ledger"], text: `install_packages: receipt ${g.receipt ?? ""} (${g.kind ?? "?"}), before anything is fetched` };
+      const ok = g.decision === "installed";
+      return {
+        units: ["registry", ...(g.consult ? ["defenseclaw", "registry"] : []), ...(ok ? ["pypi", "registry", "vm"] : []), "ledger"],
+        text: `install_packages ${g.decision ?? "?"}${g.scope ? ` (${g.scope})` : ""}: DefenseClaw ${g.consult?.verdict ?? "not asked"}${ok ? `; ${(g.installed || g.delivered || []).map((p) => `${p.name}==${p.version}`).join(", ")}` : g.reason ? `; ${g.reason}` : ""}`,
+        ok,
+      };
+    }
+    case "axis.publish_grant":
+      return { units: ["push_hop", "leases", "ledger"], text: `publish grant refused: ${e.reason ?? e.publish_grant?.reason ?? ""}`, ok: false };
+    case "axis.sandbox_release":
+      return { units: ["vm", "leases", "ledger"], text: `the turn's VM released${e.sync_back?.skipped?.length ? `; ${e.sync_back.skipped.length} file(s) not synced back` : ""}` };
+    default:
+      return { units: [r.event.startsWith("llm.") ? "gateway" : "leases", "ledger"], text: r.event };
+  }
+}
+
+function liveFlow(rows, leaseRows, revokeRows, grantRows, keep = 40) {
+  const out = [];
+  for (const r of rows) {
+    const x = r.event === "axis.toolcall" ? toolcallEntry(r) : eventEntry(r);
+    out.push({ t: r.time, event: r.event, ok: x.ok ?? true, units: x.units, text: x.text });
+  }
+  for (const l of leaseRows) {
+    out.push({ t: l.created_at, event: "lease", ok: true, units: ["leases", "ledger"], text: l.parent_lease_id ? `lease minted: ${l.envelope ?? "no envelope named"}, under its parent` : "the work's root lease minted: every turn's lease hangs off it" });
+  }
+  for (const c of revokeRows) {
+    const retire = String(c.command_id).startsWith("retire:");
+    out.push({ t: c.created_at, event: "revoke", ok: retire, units: retire ? ["leases", "ledger"] : ["approver", "leases", "ledger"], text: retire ? "a turn's lease retired: the work moved on" : "lease revoked" });
+  }
+  for (const g of grantRows) {
+    out.push({ t: g.consumed_at, event: "push", ok: true, units: ["push_hop", "cred_proxy", "github", "push_hop", "ledger"], text: `pushed ${String(g.commit_sha ?? "").slice(0, 12)} to ${g.ref ?? "?"} with the App's token${g.named_approver ? `, approved by ${g.named_approver}` : ""}` });
+  }
+  return out.filter((x) => typeof x.t === "number").sort((p, q) => p.t - q.t).slice(-keep).reverse();
+}
+
 function newestCampaign(db) {
   const row = db
     .prepare("SELECT campaign_id FROM leases WHERE campaign_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
@@ -253,6 +398,14 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     )
     .all(work, work)
     .map((r) => ({ ...r, e: JSON.parse(r.data) }));
+  const grantRows = tableExists(db, "publish_grants")
+    ? db
+        .prepare(
+          `SELECT commit_sha, ref, named_approver, consumed_at FROM publish_grants
+            WHERE consumed_at IS NOT NULL AND (? IS NULL OR campaign_id = ?) ORDER BY consumed_at`,
+        )
+        .all(work, work)
+    : [];
 
   // The broker retires a turn's leases when the turn ends (`retire:<id>`):
   // that is the work moving on, not a revoke, and keeps nothing to save.
@@ -405,6 +558,7 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     ledger_rows: rows.length,
     admitted: calls.filter((c) => c.decision === "allow").length,
     recent: calls.slice(-12).reverse(),
+    live: liveFlow(rows, leaseRows, revokeRows, grantRows),
     leases,
     stops,
     taints,
