@@ -3296,23 +3296,27 @@ export function createUnifiedGateway({
     };
   }
 
-  // The names makeMcpServer lists, and under strip, strip-all and refuse the
-  // only tools under the gateway's server name the model is offered.
+  // The harness calls permission itself (--permission-prompt-tool); the model
+  // is never offered it.
+  const HARNESS_ONLY_TOOLS = new Set(["permission"]);
+
+  // The names makeMcpServer lists, read from a server it builds so the two
+  // cannot drift, and under strip, strip-all and refuse the only tools under
+  // the gateway's server name the model is offered.
   function servedToolNames() {
-    return [
-      "run",
-      ...(cfg.fileTools ? fileToolDefinitions(roleHelp).map((def) => def.name) : []),
-      "session_info",
-      ...(delegation.offered ? ["delegate"] : []),
-      ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
-      ...(nativeFiles ? ["native_denied", "native_bash"] : []),
-      ...outside.offered().map((t) => t.offered),
-    ];
+    return makeMcpServer().gasToolNames.filter((name) => !HARNESS_ONLY_TOOLS.has(name));
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
+    const gasToolNames = [];
+    const register = mcp.tool.bind(mcp);
+    mcp.tool = (name, ...rest) => {
+      gasToolNames.push(name);
+      return register(name, ...rest);
+    };
+    mcp.gasToolNames = gasToolNames;
     mcp.tool(
       "run",
       "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +

@@ -472,6 +472,44 @@ test("GAS_UNGOVERNED_TOOLS=strip-all: the model is offered what /mcp lists and n
   );
 });
 
+for (const mode of ["strip-all", "strip", "refuse"]) {
+  test(`GAS_UNGOVERNED_TOOLS=${mode}: the model is offered every tool /mcp lists, install_packages and the planning tools included, but permission, the harness's`, async () => {
+    const hop = process.platform !== "win32";
+    await withOutside(
+      async ({ client, post, rows, up }) => {
+        const listed = (await client.listTools()).tools.map((t) => `mcp__axis__${t.name}`);
+        const model = [...(hop ? ["mcp__axis__install_packages"] : []), "mcp__axis__submit_plan", "mcp__axis__ask_user"];
+        for (const name of [...model, "mcp__axis__permission"]) assert.ok(listed.includes(name), `/mcp serves ${name}`);
+        await post({
+          tools: listed.map((name) => ({ name, input_schema: { type: "object" } })),
+          messages: [{ role: "user", content: "add python-dateutil and run the tests" }],
+        });
+        const offered = JSON.parse(up.seen.at(-1)).tools.map((t) => t.name);
+        assert.deepEqual(offered, listed.filter((name) => name !== "mcp__axis__permission"));
+        assert.deepEqual(rows("llm.request").at(-1).request.tools_removed, ["mcp__axis__permission"]);
+      },
+      { env: { GAS_UNGOVERNED_TOOLS: mode, GAS_PLANNING: "on", ...(hop ? { GAS_REGISTRY_HOP: "on" } : {}) } },
+    );
+  });
+}
+
+test("GAS_UNGOVERNED_TOOLS=strip-all: with the registry hop and planning off, install_packages and the planning tools are not listed and are stripped", async () => {
+  await withOutside(
+    async ({ client, post, rows, up }) => {
+      const listed = (await client.listTools()).tools.map((t) => t.name);
+      const absent = ["install_packages", "submit_plan", "ask_user", "permission"];
+      for (const name of absent) assert.ok(!listed.includes(name), `/mcp does not serve ${name}`);
+      await post({
+        tools: ["run", ...absent].map((name) => ({ name: `mcp__axis__${name}`, input_schema: { type: "object" } })),
+        messages: [{ role: "user", content: "add python-dateutil and run the tests" }],
+      });
+      assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), ["mcp__axis__run"]);
+      assert.deepEqual(rows("llm.request").at(-1).request.tools_removed, absent.map((name) => `mcp__axis__${name}`));
+    },
+    { env: { GAS_UNGOVERNED_TOOLS: "strip-all", GAS_REGISTRY_HOP: "off", GAS_PLANNING: "off" } },
+  );
+});
+
 test("GAS_UNGOVERNED_TOOLS=strip: a name under the gateway's server that /mcp does not list goes too", async () => {
   await withOutside(
     async ({ post, rows, up }) => {

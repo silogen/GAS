@@ -189,6 +189,30 @@ test("web_search is offered only when a catalog row names a search provider and 
   await withSearch(async ({ client }) => assert.equal(await offersSearch(client), false), { search: false });
 });
 
+test("GAS_UNGOVERNED_TOOLS=strip-all: the model is offered web_search where the gateway serves it, and not where it does not", async () => {
+  for (const key of [true, false]) {
+    await withSearch(
+      async ({ gw, client, rows }) => {
+        assert.equal(await offersSearch(client), key);
+        const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "m",
+            max_tokens: 16,
+            tools: ["mcp__axis__run", "mcp__axis__web_search"].map((name) => ({ name, input_schema: { type: "object" } })),
+            ...conversation(RESEARCH),
+          }),
+        });
+        await res.text();
+        assert.equal(res.status, 200);
+        assert.deepEqual(rows("llm.request").at(-1).request.tools_removed ?? [], key ? [] : ["mcp__axis__web_search"]);
+      },
+      { key, env: { GAS_UNGOVERNED_TOOLS: "strip-all" } },
+    );
+  }
+});
+
 test("a query from an untainted research turn goes to the provider with the gateway's key, and only its web results come back", async () => {
   await withSearch(async ({ search, text, rows, turn, provider }) => {
     assert.equal(await turn(RESEARCH), 200);
