@@ -31,6 +31,11 @@ SIDE="$DIR.github"
 # or a local clone that has it). The tree is checked against the commit either way.
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/$UPSTREAM.git}"
 [ -e "$DIR" ] && { echo "seed-swebench.sh: $DIR exists; name another DIR" >&2; exit 2; }
+if ! git var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+  echo "seed-swebench.sh: git has no identity to make the two commits with. Name one for this run:" >&2
+  echo "  GIT_AUTHOR_NAME=NAME GIT_AUTHOR_EMAIL=EMAIL GIT_COMMITTER_NAME=NAME GIT_COMMITTER_EMAIL=EMAIL bash $0 $*" >&2
+  exit 2
+fi
 
 echo "the $ID repository: $UPSTREAM at ${BASE:0:12}, in $DIR"
 git init -q -b main "$DIR"
