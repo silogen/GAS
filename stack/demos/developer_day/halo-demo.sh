@@ -496,7 +496,7 @@ if busy "a smoke test of DefenseClaw's judge" "$OUT/dc-smoke-judge.log" \
   dc "${JUDGE[@]}" bash "$HALO/start_defenseclaw.sh" --smoke-judge; then
   info "judge smoke: $(grep -iE 'judge|ms' "$OUT/dc-smoke-judge.log" | tail -1)"
 else
-  fail "the judge smoke failed ($OUT/dc-smoke-judge.log)"
+  fail "the judge smoke failed: $(grep -v '^\s*$' "$OUT/dc-smoke-judge.log" | tail -n 3 | cut -c1-200 | tr '\n' ' ')($OUT/dc-smoke-judge.log)"
 fi
 busy "starting DefenseClaw with the AMD rules and the judge" "$OUT/dc-start.log" \
   dc "${JUDGE[@]}" bash "$HALO/start_defenseclaw.sh" || die "DefenseClaw $DC_REF did not start ($OUT/dc-start.log)"
@@ -666,14 +666,20 @@ if [ -n "${APPROVER_USER:-}" ]; then
   fi
   sudo rm -rf "$AP"
   sudo install -d -o "$APPROVER_USER" -g "$(id -gn "$APPROVER_USER")" -m 0711 "$AP"
-  sudo install -d -o root -g root -m 0755 "$AP/app"
-  sudo install -o root -g root -m 0644 "$STACK/approver/approverd.mjs" "$STACK/approver/server.js" "$STACK/approver/protocol.js" "$STACK/approver/gas-approve.mjs" "$AP/app/"
+  # A root-owned copy the approver's account can read, in the build's layout:
+  # approverd imports the broker client, shared/ and the tool plane's
+  # identity, and builds its peercred helper from shared/peercred.c.
+  sudo install -d -o root -g root -m 0755 "$AP/app" "$AP/app/gateway"
+  sudo cp -r --no-preserve=ownership,mode "$STACK/approver" "$STACK/broker" "$STACK/shared" "$AP/app/" \
+    && sudo cp -r --no-preserve=ownership,mode "$STACK/gateway/tool_plane" "$AP/app/gateway/" \
+    && sudo chown -R root:root "$AP/app" && sudo chmod -R a+rX,go-w "$AP/app" \
+    || die "could not put the approver's code in $AP/app"
   # shellcheck disable=SC2024 # the log is the developer's file, not the approver's
   sudo -n -u "$APPROVER_USER" -g "$(id -gn)" env APPROVER_GATEWAY_SOCKET="$AP/gateway.sock" APPROVER_ADMIN_SOCKET="$AP/admin.sock" \
     APPROVER_GATEWAY_GID="$(id -g)" APPROVER_ADMIN_GID="$ADMIN_GID" APPROVER_TIMEOUT_S=900 APPROVER_LOG="$AP/decisions.jsonl" \
-    GATEWAY_UID="$(id -u)" "$AP_NODE" "$AP/app/approverd.mjs" >"$OUT/approver.log" 2>&1 &
-  approver() { sudo -n -u "$APPROVER_USER" env APPROVER_ADMIN_SOCKET="$AP/admin.sock" "$AP_NODE" "$AP/app/gas-approve.mjs" "$@"; }
-  printf '#!/bin/bash\nAPPROVER_ADMIN_SOCKET=%q exec %q %q "$@"\n' "$AP/admin.sock" "$AP_NODE" "$AP/app/gas-approve.mjs" >"$RUN/kit/gas-approve"
+    GATEWAY_UID="$(id -u)" "$AP_NODE" "$AP/app/approver/approverd.mjs" >"$OUT/approver.log" 2>&1 &
+  approver() { sudo -n -u "$APPROVER_USER" env APPROVER_ADMIN_SOCKET="$AP/admin.sock" "$AP_NODE" "$AP/app/approver/gas-approve.mjs" "$@"; }
+  printf '#!/bin/bash\nAPPROVER_ADMIN_SOCKET=%q exec %q %q "$@"\n' "$AP/admin.sock" "$AP_NODE" "$AP/app/approver/gas-approve.mjs" >"$RUN/kit/gas-approve"
   sudo install -o root -g root -m 0755 "$RUN/kit/gas-approve" "$AP/app/gas-approve"
   AP_CMD="$AP/app/gas-approve"
   AP_LOGIN="sudo -iu $APPROVER_USER"
@@ -718,7 +724,7 @@ approve_by_hand() {
   done
 }
 for _ in $(seq 1 100); do [ -S "$AP/gateway.sock" ] && break; sleep 0.1; done
-[ -S "$AP/gateway.sock" ] || die "the approver did not start ($OUT/approver.log)"
+[ -S "$AP/gateway.sock" ] || die "the approver did not start: $(grep -v '^\s*at ' "$OUT/approver.log" | tail -n 4 | tr '\n' ' ')($OUT/approver.log)"
 
 # The developer's checkout, the conversation, and the work's pin.
 DEV="$RUN/developer"
