@@ -7,7 +7,8 @@
 //! tools execute code: everything in a `.git` directory but objects, refs,
 //! logs, the index and HEAD-like files (so no hooks, config, `commondir` or
 //! modules), a `.git` file (a `gitdir:` redirect), direnv, agent or editor
-//! configs that start commands, and the registry hop's virtual environments.
+//! configs that start commands, the registry hop's virtual environments, and
+//! Python bytecode.
 
 use std::{
     ffi::OsStr,
@@ -54,6 +55,15 @@ fn is_virtual_env(part: &str) -> bool {
     part == ".venv" || part.starts_with(".venv-")
 }
 
+/// A Python bytecode file (`*.pyc`, `*.pyo`; refused in `__pycache__` too):
+/// host Python runs an unchecked hash-based `.pyc` in place of the source
+/// beside it, whatever the source says, and a lone `mod.pyc` where no
+/// `mod.py` is.
+fn is_bytecode_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| matches!(extension, "pyc" | "pyo"))
+}
+
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
     let parts: Vec<String> = path
@@ -67,12 +77,13 @@ pub fn is_refused_path(path: &Path) -> bool {
         matches!(name.as_str(), ".envrc" | ".mcp.json" | ".mise.toml")
             || name.ends_with(".code-workspace")
             || name.ends_with(".run.xml")
+            || is_bytecode_name(name)
     }) {
         return true;
     }
-    parts
-        .iter()
-        .any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()) || is_virtual_env(part))
+    parts.iter().any(|part| {
+        TOOL_CONFIG_DIRS.contains(&part.as_str()) || is_virtual_env(part) || part == "__pycache__"
+    })
         || parts
             .windows(2)
             .any(|pair| pair[0] == ".git" && !GIT_DATA.iter().any(|data| fold(data) == pair[1]))

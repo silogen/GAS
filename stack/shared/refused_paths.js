@@ -7,10 +7,12 @@
 // make host tools execute code. Everything in a `.git` directory but
 // objects, refs, logs, the index and HEAD-like files (so no hooks, config,
 // `commondir` or modules), a `.git` file (a `gitdir:` redirect), direnv,
-// agent or editor configs that start commands, and the registry hop's virtual
-// environments (`.venv`, `.venv-*`), whose `.pth` files an editor would run.
-// The gateway refuses a native write to one at the hold, so it never appears
-// in the view announced.
+// agent or editor configs that start commands, the registry hop's virtual
+// environments (`.venv`, `.venv-*`), whose `.pth` files an editor would run,
+// and Python bytecode (`__pycache__`, `*.pyc`, `*.pyo`): host Python runs an
+// unchecked hash-based `.pyc` in place of the source beside it, and a lone
+// `mod.pyc` where no `mod.py` is. The gateway refuses a native write to one at
+// the hold, so it never appears in the view announced.
 
 const GIT_DATA = ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG", "description", "index", "packed-refs", "objects", "refs", "logs"];
 const TOOL_CONFIG_DIRS = [".claude", ".cursor", ".codex", ".gemini", ".devcontainer", ".vscode", ".idea"];
@@ -28,10 +30,14 @@ export function isRefusedPath(path) {
     .filter((part) => part && part !== "." && part !== "..")
     .map(fold);
   const last = parts.at(-1);
-  if (last && ([".envrc", ".mcp.json", ".mise.toml"].includes(last) || last.endsWith(".code-workspace") || last.endsWith(".run.xml"))) {
+  if (
+    last &&
+    ([".envrc", ".mcp.json", ".mise.toml"].includes(last) ||
+      [".code-workspace", ".run.xml", ".pyc", ".pyo"].some((suffix) => last.endsWith(suffix)))
+  ) {
     return true;
   }
-  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part) || part === ".venv" || part.startsWith(".venv-"))) return true;
+  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part) || part === ".venv" || part.startsWith(".venv-") || part === "__pycache__")) return true;
   return parts.some((part, i) => part === ".git" && i + 1 < parts.length && !FOLDED_GIT_DATA.has(parts[i + 1]));
 }
 

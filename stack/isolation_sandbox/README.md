@@ -80,7 +80,7 @@ gateway's `GAS_NATIVE_FILE_TOOLS=staged`:
   helper without the drive refuses a harness with `view`.
 - **Fill** (`view_fill`) makes the view hold one lease's files, in place, file
   by file: what GAS never syncs (`.git` internals, `.envrc`, editor and agent
-  configs) and anything no native file tool makes (links, FIFOs, a second
+  configs, virtual environments, Python bytecode) and anything no native file tool makes (links, FIFOs, a second
   name) is never copied in, and what GAS never syncs that the harness wrote
   there stays.
 - **Scan** (`view_scan`) hashes every file in the view with BLAKE3, never
@@ -299,7 +299,12 @@ rootless podman.
   - `.devcontainer/`;
   - editor configs, which can point an extension, a task or a run
     configuration at a program in the workspace: `.vscode/`, `.idea/`, and
-    any `*.code-workspace` or `*.run.xml` file.
+    any `*.code-workspace` or `*.run.xml` file;
+  - virtual environments (`.venv/`, `.venv-*/`), whose `.pth` files run when
+    an editor picks one up;
+  - Python bytecode: `__pycache__/` and any `*.pyc` or `*.pyo` file. Host
+    Python runs an unchecked hash-based `.pyc` instead of the source beside
+    it, and a lone `mod.pyc` where no `mod.py` is.
 
   At sync-back the host lease workspace keeps its own copies of these (its
   `.git/config`, hooks, `.envrc`), unless the sandbox removed the directory

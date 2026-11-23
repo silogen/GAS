@@ -22,7 +22,6 @@ import {
   isGitConfig,
   isGitFetchHead,
   isRefusedFile,
-  isRefusedPath,
   localState,
   mayLeaveWork,
   pullInto,
@@ -46,16 +45,23 @@ const facts = (root, rel) => {
   return { sha256: f.sha256, exec: f.exec };
 };
 
-test("the same refusals as the sandbox's export (export.rs)", () => {
-  for (const rel of [".git/hooks/pre-commit", "sub/.git/config", "a/.git/info/attributes", ".git/commondir", ".git/modules/sub/config",
-    ".vscode/settings.json", "x/.VSCODE/tasks.json", ".claude/settings.json", ".envrc", "a/.mcp.json", "w.code-workspace", ".idea/x.run.xml"]) {
-    assert.equal(isRefusedPath(rel), true, rel);
-  }
-  for (const rel of [".git/objects/ab/cd", ".git/HEAD", ".git/refs/heads/main", "src/main.c", "README.md"]) {
-    assert.equal(isRefusedPath(rel), false, rel);
-  }
+test("the same refusals as the sandbox's export: the shared vectors", () => {
+  const vectors = JSON.parse(readFileSync(new URL("./refused_paths.vectors.json", import.meta.url), "utf8"));
+  for (const rel of vectors.refused) assert.equal(mayLeaveWork(rel), false, rel);
+  for (const rel of vectors.allowed.filter((r) => !/^\.git\//i.test(r))) assert.equal(mayLeaveWork(rel), true, rel);
   assert.equal(isRefusedFile("sub/.git"), true);
   assert.equal(isRefusedFile("sub/.gitignore"), false);
+});
+
+test("a baseline path the work no longer lists, under a newer rule, stays in the checkout", async (t) => {
+  const checkout = tmp(t);
+  put(checkout, "src/__pycache__/mod.cpython-312.pyc", "developer's\n");
+  put(checkout, ".venv/pyvenv.cfg", "developer's\n");
+  const baseline = Object.fromEntries(["src/__pycache__/mod.cpython-312.pyc", ".venv/pyvenv.cfg"].map((r) => [r, facts(checkout, r)]));
+  const r = await pullInto({ checkout, remote: {}, baseline, fetch: async () => {} });
+  assert.deepEqual([r.written, r.removed, r.conflicts, r.baseline], [[], [], [], {}]);
+  assert.equal(readFileSync(join(checkout, "src/__pycache__/mod.cpython-312.pyc"), "utf8"), "developer's\n");
+  assert.equal(readFileSync(join(checkout, ".venv/pyvenv.cfg"), "utf8"), "developer's\n");
 });
 
 test("only work files leave: nothing in .git, nothing refused, not the lease's own names", () => {

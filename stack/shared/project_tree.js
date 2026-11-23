@@ -10,8 +10,8 @@
 // turn. From there each turn's lease is seeded as before.
 //
 // Out: the gateway lists the work head's files and serves them, leaving out
-// what the sandbox's export refuses (isRefusedPath and isRefusedFile, the same
-// rules as sandbox-helper's export.rs) and everything in a `.git` directory.
+// the paths GAS never syncs (shared/refused_paths.js, the sandbox's export's
+// rule) and everything in a `.git` directory.
 // The client, as the developer, writes what the agent changed into the
 // checkout one file at a time (a temporary file, then a rename), so an editor
 // keeps its watch and sees each change. It compares three versions: the
@@ -43,10 +43,10 @@ import {
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
-/** Entries of a `.git` directory that git only reads as data (export.rs GIT_DATA). */
-const GIT_DATA = ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG", "description", "index", "packed-refs", "objects", "refs", "logs"];
-/** Directories whose contents configure tools that run commands (export.rs TOOL_CONFIG_DIRS). */
-const TOOL_CONFIG_DIRS = [".claude", ".cursor", ".codex", ".gemini", ".devcontainer", ".vscode", ".idea"];
+import { isRefusedFile, isRefusedPath } from "./refused_paths.js";
+
+export { isRefusedFile, isRefusedPath };
+
 /** Top-level names of a lease directory that are the gateway's, not the work's. */
 export const LEASE_OWN = ["inbox", "tmp", ".axis-tmp"];
 const MAX_HEADER = 8192;
@@ -81,25 +81,6 @@ export function relativeParts(rel) {
   const parts = rel.split("/").filter((p) => p && p !== ".");
   if (!parts.length || parts.some((p) => p === "..") || rel.startsWith("/")) return null;
   return parts;
-}
-
-/** What the sandbox's export refuses at `rel` (export.rs is_refused_path). */
-export function isRefusedPath(rel) {
-  const parts = (relativeParts(rel) ?? []).map(fold);
-  const last = parts.at(-1) ?? "";
-  if ([".envrc", ".mcp.json", ".mise.toml"].includes(last) || last.endsWith(".code-workspace") || last.endsWith(".run.xml")) {
-    return true;
-  }
-  if (parts.some((p) => TOOL_CONFIG_DIRS.includes(p))) return true;
-  for (let i = 0; i + 1 < parts.length; i += 1) {
-    if (parts[i] === ".git" && !GIT_DATA.some((d) => fold(d) === parts[i + 1])) return true;
-  }
-  return false;
-}
-
-/** A regular file named `.git` is a `gitdir:` redirect (export.rs is_refused_file). */
-export function isRefusedFile(rel) {
-  return fold((relativeParts(rel) ?? []).at(-1) ?? "") === ".git";
 }
 
 /** Whether `rel` may go from a work into a checkout: not refused by the
@@ -653,6 +634,12 @@ export function planPull({ checkout, remote, baseline, guard = null, held = () =
   }
   for (const [rel, b] of Object.entries(baseline)) {
     if (remote[rel]) continue;
+    // A baseline saved under an older rule can hold a path the work no longer
+    // lists; the developer's copy is theirs.
+    if (!mayLeaveWork(rel)) {
+      delete next[rel];
+      continue;
+    }
     const why = held(rel);
     if (why) {
       conflicts.push({ path: rel, reason: why });

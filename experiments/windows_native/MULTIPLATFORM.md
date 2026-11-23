@@ -165,9 +165,10 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
    still checked completely before the host is touched.
 7. **Build caches dominate what changes**: in the SWE-bench session, 187 of
    the 189 files that differ after the tests are Python bytecode caches.
-   Whether sync-back should carry `__pycache__` (or tools should run with
-   `PYTHONDONTWRITEBYTECODE`) is a product decision; without bytecode the
-   second test run is slower (about 2.0 s instead of 1.0 s).
+   Sync-back no longer carries them: `__pycache__`, `*.pyc` and `*.pyo` are
+   paths GAS never syncs (`stack/shared/refused_paths.js`), since host Python
+   can run a `.pyc` instead of its source. A run that starts without
+   bytecode is slower (about 2.0 s instead of 1.0 s here).
 8. **Session end on Windows must fit the client's grace period**. The MCP
    SDK closes a stdio server's stdin, waits 2 s, then sends SIGTERM, which on
    Windows terminates at once. Any sync-back longer than that is cut off:

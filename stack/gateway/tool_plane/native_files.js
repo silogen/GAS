@@ -65,7 +65,7 @@ async function verdict(call, { envelope, admit, projectPath }) {
   if (where.reason) return refuse(`${where.reason}.`);
   const write = NATIVE_FILE_WRITES.includes(call.name);
   if (write && (isRefusedPath(where.rel) || isRefusedFile(where.rel))) {
-    return refuse(`${call.input.file_path} is a path GAS never syncs (git internals, direnv, editor and agent configs), so the change would never reach the project. Leave that file alone.`);
+    return refuse(`${call.input.file_path} is a path GAS never syncs (git internals, direnv, editor and agent configs, virtual environments, Python bytecode), so the change would never reach the project. Leave that file alone.`);
   }
   if (write && (envelope ?? "ReadOnly") === "ReadOnly") {
     return refuse("this turn's lease is ReadOnly, so it may not change files. Say what you would change instead.");

@@ -520,7 +520,8 @@ reached; nothing is synced back). `sync_back` is measured by the host helper,
 not reported by the guest; `skipped` lists the entries it refused to copy to
 the host (links, devices, `.git` entries other than objects/refs/logs/index/HEAD,
 a `.git` file, `.envrc`, `.mise.toml`, `.devcontainer/`, agent configs such as
-`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `retries`
+`.claude/`, `.cursor/`, `.mcp.json`, virtual environments, Python bytecode
+(`__pycache__/`, `*.pyc`, `*.pyo`), and conflicting entries). `retries`
 lists the exports before the one that held that arrived corrupt and were asked
 for again (at most two): `runner_sha256` (the digest the runner sent),
 `received_sha256` (of the bytes the helper read; the same when the archive
