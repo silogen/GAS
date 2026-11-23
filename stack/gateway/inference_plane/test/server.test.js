@@ -187,6 +187,27 @@ test("non-streaming: forwards body verbatim and emits llm.request(allow)", async
   });
 });
 
+test("llm.request splits its duration: GAS's work before the upstream, then the upstream's answer", async () => {
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "end_turn" }));
+      }, 150);
+    },
+    run: async ({ port, readEvents }) => {
+      const resp = await postJson(port, "/v1/messages", { model: "Qwen3-8B-GGUF", messages: [{ role: "user", content: "say ok" }] });
+      assert.equal(resp.status, 200);
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      const { duration_ms: total, before_upstream_ms: before } = call.result;
+      assert.ok(Number.isInteger(before) && before >= 0, `before_upstream_ms ${before}`);
+      assert.ok(before <= total, `${before} of ${total}`);
+      assert.ok(total - before >= 140, `the upstream's 150 ms are not GAS's: ${before} of ${total}`);
+    },
+  });
+});
+
 test("identity carries user_source; event records metadata only (no raw text)", async () => {
   const upstreamBody = JSON.stringify({
     content: [{ type: "text", text: "OK" }],

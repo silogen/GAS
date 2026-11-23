@@ -449,6 +449,7 @@ export function buildLlmRequest({
       ? {
           status: result.status ?? null,
           duration_ms: result.durationMs ?? null,
+          before_upstream_ms: result.beforeUpstreamMs ?? null,
           prompt_tokens: promptTokens,
           completion_tokens: completionTokens,
           total_tokens: totalTokens,
@@ -461,6 +462,7 @@ export function buildLlmRequest({
       : {
           status: null,
           duration_ms: null,
+          before_upstream_ms: null,
           prompt_tokens: null,
           completion_tokens: null,
           total_tokens: null,
