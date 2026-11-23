@@ -67,8 +67,9 @@ cat > "$D/helper/helper.json" <<EOF
 EOF
 RUST_LOG=info "$BIN/sandbox-helper" --config "$D/helper/helper.json" 2>"$D/helper.log" </dev/null &
 HELPER_PID=$!
-for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; done
-[ -S "$D/helper/helper.sock" ] || { cat "$D/helper.log"; exit 1; }
+for _ in $(seq 1 $(( ${HELPER_WAIT_S:-120} * 10 ))); do [ -S "$D/helper/helper.sock" ] && break; kill -0 "$HELPER_PID" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$HELPER_PID" 2>/dev/null && HELPER_WHY="did not listen within ${HELPER_WAIT_S:-120} s (HELPER_WAIT_S)" || HELPER_WHY="exited before it listened"
+[ -S "$D/helper/helper.sock" ] || { kill "$HELPER_PID" 2>/dev/null; cat "$D/helper.log"; echo "sandbox-helper $HELPER_WHY" >&2; exit 1; }
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID"
 
