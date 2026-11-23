@@ -481,16 +481,24 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     } else if (r.event === "axis.taint") {
       taints.push({ row: r.id, time: r.time, tool: r.e.taint?.tool ?? null, reasons: r.e.taint?.reasons ?? [] });
     } else if (r.event === "axis.sandbox_release") {
+      // One stop per reason in a release, not per file: a .venv alone is
+      // thousands of files the VM keeps.
+      const byWhy = new Map();
       for (const s of r.e.sync_back?.skipped ?? []) {
         const path = typeof s === "string" ? s : (s.path ?? JSON.stringify(s));
         const why = typeof s === "string" ? "not synced back" : (s.reason ?? s.why ?? "not synced back");
+        if (!byWhy.has(why)) byWhy.set(why, []);
+        byWhy.get(why).push(path);
+      }
+      for (const [why, paths] of byWhy) {
         stops.push({
           row: r.id,
           time: r.time,
           lease_id: lease,
           session: r.session,
           tool: "sync-back",
-          command: path,
+          command: paths.length === 1 ? paths[0] : `${paths.length} files, such as ${paths.slice(0, 3).join(", ")}`,
+          files: paths.length,
           reason: why,
           admission: null,
           rules: [],

@@ -148,14 +148,20 @@ SPDX-License-Identifier: MIT
   .liveflow .entry .txt { display: block; margin-top: 2px; }
   .liveflow .entry.bad .txt { color: var(--warn); }
   .liveflow .entry:first-child .u { border-color: var(--ok); }
+  main { min-width: 1180px; }
+  main > *, .pair > *, .col > * { min-width: 0; }
+  section { overflow-x: auto; }
+  body.simple .detail { display: none !important; }
+  header button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
 </style>
 </head>
-<body>
+<body class="simple">
 <header>
   <h1>GAS · what was stopped, and by whom</h1>
   <span class="work" id="work">waiting for the ledger…</span>
   <span class="rows" id="rows"></span>
   <span class="live" id="live"><b></b>connecting</span>
+  <button id="view" type="button">show everything</button>
 </header>
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
@@ -170,19 +176,19 @@ SPDX-License-Identifier: MIT
     <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
   </div>
   <div class="tiles">
-    <div class="tile"><div class="n" id="t-all">0</div><div class="l" id="t-all-l">stops in this work</div></div>
+    <div class="tile"><div class="n" id="t-all">0</div><div class="l" id="t-all-l">stops in this work: refused calls, and files a VM kept back (one per reason)</div></div>
     <div class="tile cisco"><div class="n" id="t-cisco">0</div><div class="l">stopped by Cisco DefenseClaw</div></div>
     <div class="tile axis"><div class="n" id="t-axis">0</div><div class="l">contained by AXIS / microVM</div></div>
-    <div class="tile gas"><div class="n" id="t-gas">0</div><div class="l">stopped only by the rest of GAS</div></div>
+    <div class="tile gas"><div class="n" id="t-gas">0</div><div class="l">stopped only by the rest of GAS: the lease, the envelope, the hops, sync-back</div></div>
     <div class="tile kept"><div class="n" id="t-kept">–</div><div class="l">work kept by revoking one lease</div></div>
   </div>
-  <div class="col">
+  <div class="col detail">
     <section><h2>Policy in force</h2><div id="policy"><div class="empty">written when the catalog is pinned</div></div></section>
     <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
     <section class="save hidden" id="s-savings"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
     <section class="hidden" id="s-witness"><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
   </div>
-  <div class="col">
+  <div class="col detail">
     <section><h2>Every tool call, newest first, and what each engine said</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
     <section><h2>Stopped, newest first</h2>
       <table><thead><tr><th>time</th><th>who stopped it</th><th>why</th><th>what</th><th>lease</th></tr></thead>
@@ -533,6 +539,17 @@ function render(s) {
   $("s-ghost").classList.toggle("hidden", !ev.ghost);
   $("s-witness").classList.toggle("hidden", !ev.witness);
 }
+
+// The simple view is the default; the choice is kept across reloads.
+function setView(everything) {
+  document.body.classList.toggle("simple", !everything);
+  $("view").textContent = everything ? "simple view" : "show everything";
+  try { localStorage.setItem("gas-board-view", everything ? "everything" : "simple"); } catch {}
+}
+let storedView = null;
+try { storedView = localStorage.getItem("gas-board-view"); } catch {}
+setView(storedView === "everything");
+$("view").addEventListener("click", () => setView(document.body.classList.contains("simple")));
 
 $("pills").addEventListener("click", (e) => {
   const k = Number(e.target.closest(".pill")?.dataset.n);

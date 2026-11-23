@@ -135,6 +135,30 @@ test("the live feed names the units each row went through, newest first", () => 
   assert.match(odd.text, /not shown/, "a row the feed cannot read is named, and the board still draws");
 });
 
+test("a release's skipped files are one stop per reason, not one per file", () => {
+  const p = join(dir, "sync.db");
+  const sink = new SqliteSink({ dbPath: p });
+  assert.ok(sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" }).ok);
+  const venv = Array.from({ length: 1500 }, (_, i) => ({ path: `.venv/lib/f${i}.py`, reason: "venv" }));
+  sink.insertEvent({
+    event: "axis.sandbox_release",
+    time: Date.now() / 1000,
+    lease_id: "R",
+    identity: { session: "s2" },
+    sync_back: { files: 3, bytes: 10, skipped: [...venv, { path: ".git/hooks/pre-push", reason: "git internals" }], retries: [] },
+  });
+  sink.close();
+  const db = new Database(p, { readonly: true });
+  try {
+    const s = snapshot(db);
+    assert.deepEqual(s.stops.map((x) => [x.reason, x.files]), [["venv", 1500], ["git internals", 1]]);
+    assert.match(s.stops[0].command, /^1500 files, such as \.venv\/lib\/f0\.py/);
+    assert.equal(s.stopped_by_group.gas, 2);
+  } finally {
+    db.close();
+  }
+});
+
 test("follows the newest work and names who stopped each call", () => {
   const s = read();
   assert.equal(s.campaign, campaign);
