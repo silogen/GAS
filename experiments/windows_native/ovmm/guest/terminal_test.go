@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,7 +77,7 @@ var size = TTYSize{24, 80}
 
 func port(t *testing.T) (*Terminal, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "terminal.sock")
+	path := sockPath(t, "terminal.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)

@@ -21,7 +21,7 @@ import (
 // vsock hands the helper on Windows.
 func unixPair(t *testing.T) (net.Conn, net.Conn) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "p.sock")
+	path := sockPath(t, "p.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
