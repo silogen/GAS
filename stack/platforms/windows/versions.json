@@ -9,5 +9,9 @@
   "claude_code_linux": {
     "version": "2.1.317",
     "integrity": "sha512-u19fYJ4llqi+dAGAj6P1BNu/CRSe0rv4O8Mv/5SQPU5oXCYmUssbJgrBI6rWbIFRAE3YcLCzKlwdHbzlSXBlSA=="
+  },
+  "claude_code_win32": {
+    "version": "2.1.317",
+    "integrity": "sha512-kqVqDRmi5iTQMPpCg9JmYuJm2Cwv8CIh9AVvkLEq4tpb3uOCcUvybmJ5l+6gouDlFa76FbFupvmRmmowFYygfA=="
   }
 }

@@ -23,10 +23,13 @@ gas.cmd claude ─▶ sandbox helper ─▶ OpenVMM (WHP) ─▶ Linux guest: Cl
 | Windows Hypervisor Platform | `gas.cmd check` asks WHP itself | an administrator runs `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform` once and reboots; virtualization must be on in the firmware |
 | Node 22.15 or later | | `winget install OpenJS.NodeJS.LTS` |
 | Git for Windows | `start` computes Claude Code's launch in its bash | `winget install Git.Git` |
-| Claude Code | | `install` takes the version Linux runs (`CLAUDE_CODE_VERSION` in [`platforms/halo/versions.env`](../halo/versions.env)) from npm: the Linux build, checked against the sha512 in [`versions.json`](./versions.json), which a VM writes onto the read-only harness drive (`%USERPROFILE%\.gas\vmm\harness.ext4`), and the Windows build in `%USERPROFILE%\.gas\claude-code`, for `HARNESS_IN_VM=0`; a Claude Code on `PATH` is not used |
+| Claude Code | | `install` takes the version Linux runs (`CLAUDE_CODE_VERSION` in [`platforms/halo/versions.env`](../halo/versions.env)) from npm's registry: the Linux build, which a VM writes onto the read-only harness drive (`%USERPROFILE%\.gas\vmm\harness.ext4`), and, when `install` runs with `HARNESS_IN_VM=0`, the Windows build's `claude.exe` in `%USERPROFILE%\.gas\claude-code`. Each package is checked against its sha512 in [`versions.json`](./versions.json) before anything in it runs, and npm does not install them, so no install script runs; a Claude Code on `PATH` is not used |
 | A model | Lemonade on `127.0.0.1:13305` with a model, or an Anthropic-compatible endpoint | [Lemonade](https://lemonade-server.ai) |
 
-No step after enabling WHP needs administrator rights.
+No step after enabling WHP needs administrator rights, and `install`,
+`start`, `claude` and `e2e` refuse to run from an elevated prompt: the
+gateway's low integrity would keep an administrator's reads, and the other
+processes would run as administrator.
 
 ## Install and run
 
@@ -73,8 +76,8 @@ When the ledger holds earlier work, `start` asks which, as `gas claude` does
 on Linux: it lists that work and stops. `start -Resume <root>` goes on with
 one (the conversation, the lease directory), `start -NewWork` starts fresh.
 
-`HARNESS_IN_VM=0` before `start` runs Claude Code on the host instead, as
-you, with its settings in `%USERPROFILE%\.gas\claude`: it reaches the
+`HARNESS_IN_VM=0` before `install` and `start` runs Claude Code on the host
+instead, as you, with its settings in `%USERPROFILE%\.gas\claude`: it reaches the
 gateway over loopback with a bearer token, its own tools that touch the
 machine are disallowed, and its commands and file tools still run in the
 VM. `claude` then runs it there, `-Prompt` as a `-p` run.
@@ -121,8 +124,11 @@ default; `minimal` or `native`), and its tools are never deferred
 the Claude Code release among it, and refuses a
 session that calls a tool it was not offered (`GAS_UNGOVERNED_TOOLS=refuse`,
 the default here). Its model calls carry the session's token, which the
-gateway requires (`GATEWAY_MODEL_AUTH=token`, the default here), so another
-process on the machine cannot move the session's turns. Set these before
+gateway requires (`GATEWAY_MODEL_AUTH=token`; `start` refuses any other
+value), so another process on the machine cannot move the session's turns. The environment
+`tool_gating.env.sh` sets for every launch reaches Claude Code in the VM and
+on the host alike, and `AXIS_WRAP_REQUIRED` stops `start`, as on Linux
+without a wrap: nothing wraps Claude Code in AXIS here. Set these before
 `start`; `claude` uses what `start` computed. `GAS_PROJECT_MEMORY`, `GAS_REGISTRY_HOP` and `GAS_SKILLS` are not on Windows yet: `start` stops when one is set. So does `GAS_DELEGATE=on` without `GAS_DELEGATE_HARNESS`: the default subagent harness is a bash script, which the gateway cannot run on Windows.
 
 `gas.cmd uninstall` stops everything and deletes `%USERPROFILE%\.gas`

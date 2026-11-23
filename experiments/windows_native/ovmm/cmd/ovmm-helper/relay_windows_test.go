@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -204,6 +206,27 @@ func TestALowProcessCannotServeOrOpenTheHelpersPipe(t *testing.T) {
 	out, _ = startLow(t, "OVMM_TEST_LOW_DIAL="+medium, true)
 	if !strings.Contains(out, medium+": open") || !strings.Contains(out, "Access is denied") {
 		t.Errorf("a low process opens the helper's pipe:\n%s", out)
+	}
+}
+
+func TestTheVMDirMustBeAFolderOfTheHelpersUser(t *testing.T) {
+	dir := t.TempDir()
+	if err := ownDir(dir, me(t)); err != nil {
+		t.Fatalf("own folder: %v", err)
+	}
+	other, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownDir(dir, other); err == nil || !strings.Contains(err.Error(), "is not owned by") {
+		t.Fatalf("someone else's folder: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, dir).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v %s", err, out)
+	}
+	if err := ownDir(link, me(t)); err == nil || !strings.Contains(err.Error(), "not a folder") {
+		t.Fatalf("a junction: %v", err)
 	}
 }
 

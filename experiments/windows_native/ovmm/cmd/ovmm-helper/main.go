@@ -154,6 +154,9 @@ func main() {
 		fatal(fmt.Errorf("-vms %s makes vsock paths of %d bytes; AF_UNIX allows 107", h.vms, n))
 	}
 	fatal(os.MkdirAll(h.vms, 0o755))
+	// The VMs' sockets and token drives live here: a folder someone else made
+	// first, or a link, could hand them to that someone.
+	fatal(ownDir(h.vms, sid))
 	// Sandboxes do not survive a helper restart (their VMs died with the
 	// previous helper's job objects), so what is left in -vms is stale.
 	if stale, err := filepath.Glob(filepath.Join(h.vms, "sbx-*")); err == nil {
@@ -789,6 +792,9 @@ func buildHarness(h *helper) error {
 		return fmt.Errorf("%s: %w", *makeHarness, err)
 	}
 	if err := os.MkdirAll(h.vms, 0o755); err != nil {
+		return err
+	}
+	if err := ownDir(h.vms, h.owner); err != nil {
 		return err
 	}
 	vmDir := filepath.Join(h.vms, "mkh-"+randomHex(4))

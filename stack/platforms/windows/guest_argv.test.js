@@ -5,12 +5,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { guestClaudeTtyArgv } from "./guest_argv.js";
+import { guestClaudeTtyArgv, isolationFlags, readPrompt } from "./guest_argv.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gating = join(here, "../../scripts/tool_gating.env.sh");
@@ -74,6 +74,54 @@ for (const [name, o] of Object.entries(cases)) {
   });
 }
 
+const hasBash = spawnSync("bash", ["-c", "true"]).status === 0;
+
+/** What axis_isolation_flags gives a launch in dir, with its tools and date. */
+function isolationFromGating(env, dir) {
+  const script = [
+    `. '${gating}'`,
+    "axis_isolation_flags || exit 2",
+    `printf '%s\\0' "$AXIS_HARNESS_TOOLS" "$(date +%F)" "\${AXIS_ISOLATION[@]}"`,
+  ].join("\n");
+  const r = spawnSync("bash", ["--noprofile", "--norc", "-c", script], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  const [tools, date, ...flags] = r.stdout.split("\0").slice(0, -1);
+  return { tools, date, flags };
+}
+
+for (const tools of ["none", "bookkeeping", "planning"]) {
+  for (const prompt of ["minimal", "native", "gas"]) {
+    test(`isolation flags match axis_isolation_flags: ${tools} tools, ${prompt} prompt`, { skip: !hasBash && "needs bash" }, () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "isolation-")));
+      const promptFile = join(dir, "system-prompt.md");
+      writeFileSync(promptFile, 'You are "GAS".\n\tUse run — only run.\n\n');
+      const env = { GAS_HARNESS_TOOLS: tools, GAS_HARNESS_PROMPT: prompt, GAS_SYSTEM_PROMPT_FILE: promptFile };
+      const linux = isolationFromGating(env, dir);
+      const promptText = readPrompt(promptFile);
+      assert.deepEqual(isolationFlags({ tools: linux.tools, prompt, cwd: dir, date: linux.date, promptText }), linux.flags);
+    });
+  }
+}
+
+test("isolation flags refuse an unknown prompt, and gas without one", () => {
+  assert.throws(() => isolationFlags({ tools: "", prompt: "other", cwd: "/" }), /must be minimal, native or gas/);
+  assert.throws(() => isolationFlags({ tools: "", prompt: "gas", cwd: "/" }), /was not planned/);
+});
+
+test("the command line gives a host launch its isolation from the planned prompt file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "guest-argv-"));
+  writeFileSync(join(dir, "system-prompt.md"), "GAS — été");
+  const l = { tools: "TaskCreate", prompt: "gas", cwd: "C:\\Users\\me\\.gas\\cwd", promptFile: join(dir, "system-prompt.md") };
+  writeFileSync(join(dir, "launch.json"), `\uFEFF${JSON.stringify(l)}`);
+  const r = spawnSync(process.execPath, [join(here, "guest_argv.js"), "--isolation", join(dir, "launch.json"), join(dir, "out")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "out"), "utf8")), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TaskCreate", "--system-prompt", "GAS — été"]);
+  writeFileSync(join(dir, "launch.json"), JSON.stringify({ ...l, promptFile: join(dir, "absent.md") }));
+  const missing = spawnSync(process.execPath, [join(here, "guest_argv.js"), "--isolation", join(dir, "launch.json"), join(dir, "out")], { encoding: "utf8" });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /was not planned/);
+});
+
 test("guest argv refuses what tool_gating.env.sh refuses", () => {
   const o = { allowed: "a", disallowed: "b", isolation: ["--bare"] };
   assert.throws(() => guestClaudeTtyArgv({ ...o, permissionMode: "bypassPermissions" }), /never runs in bypassPermissions/);
@@ -83,11 +131,14 @@ test("guest argv refuses what tool_gating.env.sh refuses", () => {
 
 test("the command line reads its inputs from a file, a byte order mark too, and writes the argv as UTF-8", () => {
   const dir = mkdtempSync(join(tmpdir(), "guest-argv-"));
-  const o = { allowed: "a", disallowed: "b", isolation: ["--system-prompt", "été — ünïcode"] };
+  writeFileSync(join(dir, "system-prompt.md"), "été — ünïcode");
+  const launch = { tools: "", prompt: "gas", cwd: "/home/harness", promptFile: join(dir, "system-prompt.md") };
+  const o = { allowed: "a", disallowed: "b", launch };
   writeFileSync(join(dir, "in.json"), `\uFEFF${JSON.stringify(o)}`);
   const r = spawnSync(process.execPath, [join(here, "guest_argv.js"), join(dir, "in.json"), join(dir, "out")], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(readFileSync(join(dir, "out"), "utf8"), guestClaudeTtyArgv(o));
+  const isolation = ["--setting-sources", "", "--strict-mcp-config", "--tools", "", "--system-prompt", "été — ünïcode"];
+  assert.equal(readFileSync(join(dir, "out"), "utf8"), guestClaudeTtyArgv({ ...o, isolation }));
   const bad = spawnSync(process.execPath, [join(here, "guest_argv.js"), join(dir, "in.json")], { encoding: "utf8" });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /usage/);

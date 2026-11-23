@@ -477,4 +477,6 @@ The helper, for the gateway (`SANDBOX_SOCKET` set to the pipe name):
 
 Keep `-vms` short: AF_UNIX paths are limited to 108 bytes on Windows too, and
 OpenVMM appends a 45-byte port suffix to the vsock path; the helper refuses a
-VM directory that would not fit.
+VM directory that would not fit, and one that is a link or not yours (any
+local user can make a folder in `C:\`, where a short one usually is).
+`gas.ps1` also makes such a folder yours alone.

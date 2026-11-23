@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -108,6 +109,25 @@ func integrityLevel(token windows.Token) (uint32, error) {
 		return 0, errors.New("integrity label has no RID")
 	}
 	return sid.SubAuthority(uint32(count - 1)), nil
+}
+
+// ownDir fails unless dir is a folder, not a link, that sid owns.
+func ownDir(dir string, sid *windows.SID) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s is not a folder (a link?)", dir)
+	}
+	ok, err := ownedBy(dir, sid)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s is not owned by %s", dir, sid)
+	}
+	return nil
 }
 
 // ownedBy reports whether path's owner is sid, as the Linux helper requires
