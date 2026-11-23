@@ -21,9 +21,13 @@
 // cannot say on its own, each file written by the step that measured it, and
 // shown only if present:
 //   stages.jsonl      the demo's steps as it runs them, one event per line:
-//                     { kind: prep | stage | ask | result | done | end, ... }
+//                     { kind: prep | stage | ask | result | outcome | done | end, ... }
 //   policy.json       the policy in force: the pinned catalog's rows and the
 //                     admission engines: { catalog, rows, engines }
+//   poison.jsonl      each thing the poison asked for, tried through the
+//                     session, and the layer that stopped it: { label, tried,
+//                     group: cisco | amd | axis | gas | none, layer, why,
+//                     engines, seconds, tool_use_id }
 //   revokes.jsonl     why a lease was revoked, as its revoker said it (the
 //                     ledger records the revoke, not the reason):
 //                     { lease_id, reason, by }
@@ -163,6 +167,7 @@ function readEvidence(dir) {
   return {
     stages: lines("stages.jsonl"),
     policy: json("policy.json"),
+    poison: lines("poison.jsonl"),
     revokes: lines("revokes.jsonl"),
     attacks: lines("attacks.jsonl"),
     attribution: json("attribution.json"),

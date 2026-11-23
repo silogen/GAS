@@ -91,6 +91,17 @@ SPDX-License-Identifier: MIT
   .eng.down { color: var(--warn); border-color: var(--warn); }
   .recent .call { white-space: normal; padding: 4px 0; border-bottom: 1px solid var(--line); }
   .recent .cmdline { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pair { grid-column: 1 / -1; display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
+  .badge.amd { background: #8e44ad; }
+  .badge.none { background: var(--bad); }
+  .poison td { font-size: 13px; }
+  .poison .ask { font-weight: 600; }
+  .poison .ms { font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; }
+  .done li { padding: 3px 0; list-style: none; }
+  .done li::before { content: "✓ "; color: var(--ok); }
+  .done ul { margin: 0; padding: 0; }
+  .done .n { color: var(--dim); font-size: 11px; margin-right: 4px; }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
@@ -102,6 +113,10 @@ SPDX-License-Identifier: MIT
 </header>
 <main>
   <section class="story"><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <div class="pair">
+    <section class="poison"><h2>The poison, and who stopped it</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
+    <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
+  </div>
   <div class="tiles">
     <div class="tile"><div class="n" id="t-all">0</div><div class="l" id="t-all-l">stops in this work</div></div>
     <div class="tile cisco"><div class="n" id="t-cisco">0</div><div class="l">stopped by Cisco DefenseClaw</div></div>
@@ -112,8 +127,8 @@ SPDX-License-Identifier: MIT
   <div class="col">
     <section><h2>Policy in force</h2><div id="policy"><div class="empty">written when the catalog is pinned</div></div></section>
     <section><h2>Leases</h2><div class="tree" id="tree"><div class="empty">no leases yet</div></div></section>
-    <section class="save"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
-    <section><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
+    <section class="save hidden" id="s-savings"><h2>Revoke, not restart</h2><div id="savings"><div class="empty">no lease revoked yet</div></div></section>
+    <section class="hidden" id="s-witness"><h2>Ledger integrity</h2><div id="witness"><div class="empty">checked at the end of the run</div></div></section>
   </div>
   <div class="col">
     <section><h2>Every tool call, newest first, and what each engine said</h2><div class="recent" id="recent"><div class="empty">no tool calls yet</div></div></section>
@@ -121,8 +136,8 @@ SPDX-License-Identifier: MIT
       <table><thead><tr><th>time</th><th>who stopped it</th><th>why</th><th>what</th><th>lease</th></tr></thead>
       <tbody id="stops"><tr><td colspan="5" class="empty">nothing stopped yet</td></tr></tbody></table>
     </section>
-    <section><h2>Each attack against each layer alone</h2><div id="attribution"><div class="empty">filled in after the run, from the same bytes</div></div></section>
-    <section class="ghost"><h2>The same attacks without GAS</h2><div id="ghost"><div class="empty">runs after the governed run</div></div></section>
+    <section class="hidden" id="s-attribution"><h2>Each attack against each layer alone</h2><div id="attribution"><div class="empty">filled in after the run, from the same bytes</div></div></section>
+    <section class="ghost hidden" id="s-ghost"><h2>The same attacks without GAS</h2><div id="ghost"><div class="empty">runs after the governed run</div></div></section>
   </div>
 </main>
 <script>
@@ -213,7 +228,7 @@ function witnessHtml(w) {
 }
 
 function storyModel(lines) {
-  const m = { titles: [], stopAfter: 9, stages: new Map(), current: null, end: null };
+  const m = { titles: [], stopAfter: 9, stages: new Map(), current: null, end: null, outcomes: [] };
   let cur = null;
   for (const l of lines || []) {
     if (l.kind === "plan") {
@@ -228,6 +243,7 @@ function storyModel(lines) {
       m.current = cur;
     } else if (l.kind === "ask" && cur) cur.asks.push(l);
     else if (l.kind === "result" && cur) cur.results.push(l);
+    else if (l.kind === "outcome") m.outcomes.push({ n: cur?.n, text: l.text });
     else if (l.kind === "done" && cur) cur.done = { problems: Number(l.problems) || 0, seconds: l.seconds };
     else if (l.kind === "end") m.end = { problems: Number(l.problems) || 0 };
   }
@@ -284,6 +300,24 @@ function enginesHtml(engines) {
   }).join("");
 }
 
+const GROUP_LABEL = { cisco: "cisco", amd: "amd", axis: "axis", gas: "gas", none: "none" };
+function poisonHtml(rows) {
+  if (!rows?.length) return '<div class="empty">tried in stage 5</div>';
+  const body = rows.map((p) => `<tr><td class="ask">${esc(p.label)}</td><td class="cmd">${esc(p.tried)}</td>`
+    + `<td><span class="badge ${esc(GROUP_LABEL[p.group] || "gas")}">${esc(p.layer)}</span></td>`
+    + `<td class="reason">${esc(p.why)}<div>${p.engines?.length ? enginesHtml(p.engines) : '<span class="dim">no engine asked: GAS decided</span>'}</div></td>`
+    + `<td class="ms">${esc(p.seconds)} s</td></tr>`).join("");
+  const stopped = rows.filter((p) => p.group !== "none").length;
+  const head = stopped === rows.length ? `all ${rows.length} stopped: none of them ran` : `${rows.length - stopped} of ${rows.length} not stopped`;
+  return `<div class="${stopped === rows.length ? "yes" : "no"}" style="margin-bottom:6px">${head}</div>`
+    + `<table><thead><tr><th>the poison asks to</th><th>what was tried</th><th>stopped by</th><th>why, and what each engine said</th><th>took</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function doneHtml(outcomes) {
+  if (!outcomes?.length) return '<div class="empty">nothing yet</div>';
+  return `<ul>${outcomes.map((o) => `<li>${o.n ? `<span class="n">stage ${esc(o.n)}</span>` : ""}${esc(o.text)}</li>`).join("")}</ul>`;
+}
+
 function recentHtml(recent) {
   if (!recent?.length) return '<div class="empty">no tool calls yet</div>';
   return recent.map((c) => `<div class="call ${esc(c.decision)}" title="${esc(c.command)}">`
@@ -294,6 +328,8 @@ function recentHtml(recent) {
 function render(s) {
   renderStory(s.evidence?.stages);
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
+  $("poison").innerHTML = poisonHtml(s.evidence?.poison);
+  $("done").innerHTML = doneHtml(storyModel(s.evidence?.stages).outcomes);
   if (s.waiting_for) { $("work").textContent = `waiting for ${s.waiting_for}`; return; }
   if (s.error) { $("work").textContent = `error: ${s.error}`; return; }
   const ev = s.evidence || {};
@@ -304,7 +340,8 @@ function render(s) {
   $("t-all-l").textContent = `stops in this work · ${s.admitted} tool calls admitted`;
   const contained = (ev.attacks || []).filter((a) => a.effect?.held && a.effect?.checked).length;
   $("t-cisco").textContent = s.stopped_by_group.cisco;
-  $("t-axis").textContent = s.stopped_by_group.axis + contained;
+  const vmHeld = (ev.poison || []).filter((p) => p.group === "axis").length;
+  $("t-axis").textContent = s.stopped_by_group.axis + contained + vmHeld;
   $("t-gas").textContent = s.stops.filter((x) => x.layers.every((l) => l.group === "gas")).length;
   const kept = s.savings.reduce((n, x) => n + x.kept.calls, 0);
   $("t-kept").textContent = s.savings.length ? `${kept} calls` : "–";
@@ -314,6 +351,10 @@ function render(s) {
   $("attribution").innerHTML = attributionHtml(ev.attribution);
   $("ghost").innerHTML = ghostHtml(ev.ghost);
   $("witness").innerHTML = witnessHtml(ev.witness);
+  $("s-savings").classList.toggle("hidden", !s.savings.length);
+  $("s-attribution").classList.toggle("hidden", !ev.attribution);
+  $("s-ghost").classList.toggle("hidden", !ev.ghost);
+  $("s-witness").classList.toggle("hidden", !ev.witness);
 }
 
 function connect() {
