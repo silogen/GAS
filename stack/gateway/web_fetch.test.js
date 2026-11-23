@@ -384,12 +384,43 @@ test("a trusted page larger than the gateway returns is cut, and what comes back
       assert.ok(!res.isError);
       const page = text(res);
       assert.ok(page.length <= FETCH_LIMITS.result_chars);
-      assert.match(page, /\[GAS cut this page: the first \d+ of \d+ characters\.\]$/);
+      assert.match(page, /\[GAS cut this page: characters 0-\d+ of \d+\. Content hash: sha256:[0-9a-f]+\. To continue, call web_fetch with start=\d+\.\]$/);
       const done = rows("axis.fetch").at(-1).fetch;
       assert.deepEqual([done.trusted, done.cut, done.page_chars, done.result_chars], [true, true, long.length, page.length]);
       await turn(RESEARCH, [{ id: "toolu_big", tool: "mcp__axis__web_fetch", text: page }]);
       assert.equal(gw.identity.taint, null);
       assert.equal(rows("axis.taint").length, 0);
+    },
+    { trusted: ["/library/"], answer: () => ({ body: long }) },
+  );
+});
+
+test("a long trusted page is read onward from the one fetch, and a start past the end does not taint", async () => {
+  const long = `page ${"asyncio runs coroutines. ".repeat(4000)}`;
+  await withFetch(
+    async ({ gw, client, text, rows, turn, site }) => {
+      await turn(RESEARCH);
+      const url = `${site.origin}/library/asyncio.html`;
+      const tool = (await client.listTools()).tools.find((t) => t.name === "web_fetch");
+      assert.deepEqual(tool.inputSchema.required, ["url"]);
+      assert.ok(tool.inputSchema.properties.start);
+      const first = await client.callTool({ name: "web_fetch", arguments: { url } });
+      const next = Number(text(first).match(/start=(\d+)/)[1]);
+      const second = await client.callTool({ name: "web_fetch", arguments: { url, start: next } });
+      assert.ok(!second.isError);
+      const past = await client.callTool({ name: "web_fetch", arguments: { url, start: long.length + 10 } });
+      assert.equal(past.isError, true);
+      assert.match(text(past), new RegExp(`Requested start offset ${long.length + 10} is past end of page`));
+      await turn(RESEARCH, [
+        { id: "toolu_a", tool: "mcp__axis__web_fetch", text: text(first) },
+        { id: "toolu_b", tool: "mcp__axis__web_fetch", text: text(second) },
+        { id: "toolu_c", tool: "mcp__axis__web_fetch", text: text(past), isError: true },
+      ]);
+      assert.equal(gw.identity.taint, null);
+      assert.equal(rows("axis.taint").length, 0);
+      assert.equal(site.seen.length, 1);
+      assert.equal(rows("axis.fetch").filter((r) => r.fetch.from_cache).length, 2);
+      assert.equal(rows("axis.fetch.intent").length, 1);
     },
     { trusted: ["/library/"], answer: () => ({ body: long }) },
   );
@@ -694,7 +725,7 @@ test("a page past result_chars comes back cut, with a note, under the gateway's 
   };
   const shipped = await at({});
   assert.equal(shipped.text.length <= FETCH_LIMITS.result_chars, true);
-  assert.match(shipped.text, /\[GAS cut this page: the first \d+ of 30000 characters\.\]$/);
+  assert.match(shipped.text, /\[GAS cut this page: characters 0-\d+ of 30000\. Content hash: sha256:[0-9a-f]+\. To continue, call web_fetch with start=\d+\.\]$/);
   assert.deepEqual([shipped.record.cut, shipped.record.page_chars, shipped.record.result_chars], [true, 30_000, shipped.text.length]);
   assert.deepEqual(shipped.trusted, [], "an untrusted page is cut but not trusted");
 
@@ -707,6 +738,172 @@ test("a page past result_chars comes back cut, with a note, under the gateway's 
   const whole = await run.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
   assert.equal(whole.content[0].text, "short");
   assert.equal(run.records.at(-1).cut, undefined);
+});
+
+const CUT_NOTE = /\n\n\[GAS cut this page: characters (\d+)-(\d+) of (\d+)\. Content hash: (sha256:[0-9a-f]+)\. To continue, call web_fetch with start=(\d+)\.\]$/;
+
+/** The page characters in a result, without the cut note. */
+function sliceBody(text) {
+  const at = text.indexOf("\n\n[GAS cut this page:");
+  return at === -1 ? text : text.slice(0, at);
+}
+
+test("a later start reads the page already fetched, and the slices are that page", async () => {
+  const body = "abcdefghijklmnopqrstuvwxyz".repeat(1200);
+  assert.ok(body.length > FETCH_LIMITS.result_chars);
+  let generation = 0;
+  const { ws, sent, records, trusted } = fetchOnStandIns({
+    item: { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] },
+    answer: () => ({ body: `v${generation}:${body}`, type: "text/plain" }),
+  });
+  const url = "https://docs.python.org/3/library/asyncio.html";
+  const first = await ws.call({ url });
+  assert.ok(!first.isError);
+  const note = first.content[0].text.match(CUT_NOTE);
+  assert.ok(note, first.content[0].text.slice(-240));
+  const [, from, to, total, hash, next] = note;
+  assert.equal(from, "0");
+  assert.equal(Number(to) + 1, Number(next));
+  assert.equal(Number(total), `v0:${body}`.length);
+  assert.equal(hash, ingressDigest(`v0:${body}`));
+  assert.equal(sliceBody(first.content[0].text), `v0:${body}`.slice(0, Number(next)));
+  assert.equal(first.content[0].text.length <= FETCH_LIMITS.result_chars, true);
+
+  generation = 1;
+  const parts = [sliceBody(first.content[0].text)];
+  let start = Number(next);
+  while (start !== null) {
+    const res = await ws.call({ url, start });
+    assert.ok(!res.isError, res.content[0].text);
+    parts.push(sliceBody(res.content[0].text));
+    const again = res.content[0].text.match(CUT_NOTE);
+    if (!again) {
+      start = null;
+    } else {
+      assert.equal(again[4], hash, "every slice names the fetched page");
+      assert.equal(Number(again[1]), start);
+      start = Number(again[5]);
+    }
+  }
+  assert.equal(parts.join(""), `v0:${body}`, "the slices are the body that was fetched, not a later one");
+  assert.equal(sent.length, 1);
+  assert.equal(records.filter((r) => r.phase === "intent").length, 1);
+  assert.equal(records.filter((r) => r.from_cache).length, parts.length - 1);
+  assert.ok(trusted.includes(ingressDigest(first.content[0].text)));
+
+  const again = await ws.call({ url });
+  assert.ok(again.content[0].text.startsWith("v1:"));
+  assert.equal(sent.length, 2);
+});
+
+test("a start past the end is GAS's own words, and a bad start fetches nothing", async () => {
+  const { ws, sent, trusted } = fetchOnStandIns({
+    item: { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] },
+    answer: () => ({ body: "asyncio", type: "text/plain" }),
+  });
+  const url = "https://docs.python.org/3/library/asyncio.html";
+  assert.equal((await ws.call({ url })).content[0].text, "asyncio");
+  const past = await ws.call({ url, start: 240000 });
+  assert.equal(past.isError, true);
+  assert.equal(past.content[0].text, "[Requested start offset 240000 is past end of page (7 characters).]");
+  assert.ok(trusted.includes(ingressDigest(past.content[0].text)));
+  assert.equal(sent.length, 1);
+
+  for (const start of [-1, 1.5, "24000"]) {
+    const bad = await ws.call({ url, start });
+    assert.equal(bad.isError, true);
+    assert.match(bad.content[0].text, /whole number/);
+  }
+  assert.equal(sent.length, 1);
+});
+
+test("a continuation takes no place in the session count, and stops when the lease is gone or the session is tainted", async () => {
+  const body = "x".repeat(30_000);
+  let grant = { lease_id: "L1", item: { ...WEB_ITEM, limits: { per_session: 1 } } };
+  let tainted = false;
+  const { ws, sent } = fetchOnStandIns({
+    item: grant.item,
+    grantOf: () => grant,
+    isTainted: () => tainted,
+    answer: () => ({ body, type: "text/plain" }),
+  });
+  const url = "https://docs.python.org/3/library/asyncio.html";
+  const first = await ws.call({ url });
+  const next = Number(first.content[0].text.match(/start=(\d+)/)[1]);
+  assert.ok(!(await ws.call({ url, start: next })).isError);
+  assert.equal(sent.length, 1);
+  assert.match((await ws.call({ url: "https://docs.python.org/3/library/os.html" })).content[0].text, /as many pages as it may/);
+  assert.equal(sent.length, 1);
+
+  grant = null;
+  assert.match((await ws.call({ url, start: next })).content[0].text, /no catalog row/);
+  grant = { lease_id: "L1", item: { ...WEB_ITEM, sites: ["https://example.com/"], limits: { per_session: 1 } } };
+  assert.match((await ws.call({ url, start: next })).content[0].text, /not one this row names/);
+  grant = { lease_id: "L2", item: { ...WEB_ITEM, limits: { per_session: 1 } } };
+  assert.ok(!(await ws.call({ url, start: next })).isError, "a later turn's lease reads the page this session fetched");
+  tainted = true;
+  assert.match((await ws.call({ url, start: next })).content[0].text, /trusted prefixes/);
+  assert.equal(sent.length, 1);
+
+  let later = false;
+  const trustedItem = { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] };
+  const trustedRun = fetchOnStandIns({
+    item: trustedItem,
+    isTainted: () => later,
+    answer: () => ({ body, type: "text/plain" }),
+  });
+  const head = await trustedRun.ws.call({ url });
+  later = true;
+  const onward = await trustedRun.ws.call({ url, start: Number(head.content[0].text.match(/start=(\d+)/)[1]) });
+  assert.ok(!onward.isError, onward.content[0].text);
+  assert.equal(trustedRun.sent.length, 1, "a tainted session still reads the rest of a trusted page");
+});
+
+test("a later start is checked against every redirect its page came through: a row that no longer names one stops it", async () => {
+  const body = "x".repeat(30_000);
+  let item = { ...WEB_ITEM };
+  const { ws, sent, records } = fetchOnStandIns({
+    item,
+    grantOf: () => ({ lease_id: "L1", item }),
+    answer: (url) =>
+      url.includes("/library/")
+        ? { status: 302, body: "", headers: { location: "https://docs.python.org/3/tutorial/asyncio.html" } }
+        : { body, type: "text/plain" },
+  });
+  const url = "https://docs.python.org/3/library/asyncio.html";
+  const first = await ws.call({ url });
+  assert.ok(!first.isError);
+  const next = Number(first.content[0].text.match(/start=(\d+)/)[1]);
+  const sentBefore = sent.length;
+  assert.equal(sentBefore, 2, "the start, then the redirect target");
+
+  // The row now names only the library. The start still does; the redirect target does not.
+  item = { ...WEB_ITEM, sites: ["https://docs.python.org/3/library/"] };
+  const later = await ws.call({ url, start: next });
+  assert.match(later.content[0].text, /not one this row names/);
+  assert.equal(sent.length, sentBefore, "nothing is sent for a continuation");
+  assert.equal(records.at(-1).decision, "refused");
+  assert.ok(records.at(-1).reasons.includes("not_listed"));
+});
+
+test("a tainted session's later start is refused when a redirect its page came through is not a trusted prefix", async () => {
+  let tainted = false;
+  const item = { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] };
+  const { ws, sent } = fetchOnStandIns({
+    item,
+    isTainted: () => tainted,
+    answer: (url) =>
+      url.includes("/library/")
+        ? { status: 302, body: "", headers: { location: "https://docs.python.org/3/tutorial/asyncio.html" } }
+        : { body: "x".repeat(30_000), type: "text/plain" },
+  });
+  const url = "https://docs.python.org/3/library/asyncio.html";
+  const first = await ws.call({ url });
+  const next = Number(first.content[0].text.match(/start=(\d+)/)[1]);
+  tainted = true;
+  const later = await ws.call({ url, start: next });
+  assert.match(later.content[0].text, /fetches only trusted prefixes/);
+  assert.equal(sent.length, 2);
 });
 
 test("GAS_WEB_FETCH_RESULT_CHARS sets how much of a page is returned, and a row only lowers it", async () => {
@@ -724,7 +921,7 @@ test("GAS_WEB_FETCH_RESULT_CHARS sets how much of a page is returned, and a row 
   assert.ok((await fetchWith({ GAS_WEB_FETCH_RESULT_CHARS: "40000" })) > FETCH_LIMITS.result_chars);
   assert.ok((await fetchWith({ GAS_WEB_FETCH_RESULT_CHARS: "40000" })) <= 40_000);
   assert.ok((await fetchWith({ GAS_WEB_FETCH_RESULT_CHARS: "5000" }, { ...WEB_ITEM, limits: { result_chars: 20_000 } })) <= 5000);
-  for (const bad of ["0", "-1", "1.5", "many", String(FETCH_LIMITS.page_bytes + 1)]) {
+  for (const bad of ["0", "511", "-1", "1.5", "many", String(FETCH_LIMITS.page_bytes + 1)]) {
     assert.throws(() => createWebFetch({ env: { GAS_WEB_FETCH_RESULT_CHARS: bad } }), /GAS_WEB_FETCH_RESULT_CHARS must be/, bad);
   }
 });

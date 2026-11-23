@@ -31,11 +31,19 @@
 //   record    axis.fetch.intent before the GET leaves, axis.fetch when the
 //             call ends, refused calls included. The URL is kept redacted,
 //             as a command is (tool_plane/axis.js), with its digest.
-//   page      text only, up to page_bytes, and returned up to result_chars,
-//             with a note where it was cut. The ingress screen reads it as
-//             outside content; it taints unless the URL was trusted
-//             (shared/ingress.js trusted_origin). A refusal or failure is
-//             GAS's own words and does not taint by origin either.
+//   page      text only, up to page_bytes. The body is kept for the session.
+//             A call returns at most result_chars of it, from `start`
+//             (the beginning when start is omitted). Omitting start fetches
+//             the page. A later start reads the body already fetched and
+//             sends nothing, and it takes no place in the session's count.
+//             The turn's lease must still hold the item, and a tainted
+//             session gets that slice only from a trusted prefix.
+//             The data rules and the approver are not asked again; they
+//             judged the URL when it left. A cut names the characters kept,
+//             the page's digest, and the next start. A start past the end,
+//             and a refusal or a failure, are GAS's own words. The ingress
+//             screen reads a returned slice as outside content; it taints
+//             unless the URL was trusted (shared/ingress.js trusted_origin).
 
 import { randomUUID } from "node:crypto";
 
@@ -124,13 +132,41 @@ function failureText(e, limits) {
   return "the site could not be reached";
 }
 
-/** The page as returned: at most `max` characters, a note of the cut
- *  included. */
-function returnedPage(text, max) {
-  const note = (kept) => `\n\n[GAS cut this page: the first ${kept} of ${text.length} characters.]`;
-  if (text.length <= max) return { text, cut: false };
-  const head = cutPage(text, Math.max(0, max - note(max).length)).text;
-  return { text: `${head}${note(head.length)}`, cut: true };
+/** The note a cut slice ends with: the characters kept, the whole page's
+ *  digest, and the start that reads the next slice of that same body. */
+function cutNote(text, start, kept, hash) {
+  const end = start + kept - 1;
+  return `\n\n[GAS cut this page: characters ${start}-${end} of ${text.length}. Content hash: ${hash}. To continue, call web_fetch with start=${start + kept}.]`;
+}
+
+/** What the model is told when start is at or past the end: GAS's words,
+ *  naming the offset it asked for and how long the page is. */
+function pastEndText(start, total) {
+  return `[Requested start offset ${start} is past end of page (${total} characters).]`;
+}
+
+/** The page as returned: at most `max` characters of `text` from `start`,
+ *  the cut note included in that. A start at or past the end is the
+ *  past-end message. */
+function returnedPage(text, max, start, hash) {
+  if (start >= text.length) return { text: pastEndText(start, text.length), cut: false, pastEnd: true };
+  if (text.length - start <= max) return { text: text.slice(start), cut: false, pastEnd: false };
+  let kept = max;
+  let note = cutNote(text, start, kept, hash);
+  for (let i = 0; i < 4 && kept + note.length > max; i += 1) {
+    kept = Math.max(0, max - note.length);
+    note = cutNote(text, start, kept, hash);
+  }
+  let head = cutPage(text.slice(start), kept).text;
+  if (head.length !== kept) {
+    kept = head.length;
+    note = cutNote(text, start, kept, hash);
+  }
+  if (head.length + note.length > max) {
+    head = cutPage(text.slice(start), Math.max(0, max - note.length)).text;
+    note = cutNote(text, start, head.length, hash);
+  }
+  return { text: `${head}${note}`, cut: true, pastEnd: false };
 }
 
 /** True when a row of `catalog` names sites to fetch. */
@@ -170,6 +206,10 @@ export function createWebFetch({
   const offered = catalogNamesWeb(catalog);
   const resultChars = resultCharsFrom(env);
   let sent = 0;
+  // The body of each page this session has fetched, keyed by the URL it was
+  // asked with. A later start reads it; a call that omits start fetches again
+  // and replaces it. One entry is one page, at most page_bytes.
+  const pages = new Map();
 
   async function rulesVerdict(text, trace) {
     if (!ask) return null;
@@ -246,8 +286,65 @@ export function createWebFetch({
     return null;
   }
 
+  /** A later slice sends nothing, so the data rules and the approver are not
+   *  asked again. Every URL the first fetch was checked at is checked again,
+   *  on the same terms as admit: the start, then each redirect target the
+   *  page came through. A row that no longer names one of them stops the
+   *  read, and a tainted session gets only trusted pages. The lease is the
+   *  one this call read from grantOf, with no await since, so it still holds
+   *  the item. */
+  function continuationRefusal(record, href, page, grant) {
+    const limits = fetchLimits(grant.item);
+    for (const target of [href, ...page.redirectsTo]) {
+      const red = urlRefusal(target, limits);
+      if (red) return refuse(record, red);
+      if (urlClass(target, grant.item) !== "green") return refuse(record, "not_listed");
+      if (record.tainted && !isTrustedPage(target, grant.item)) return refuse(record, "tainted");
+    }
+    return null;
+  }
+
+  /** One slice of a fetched page: screened and trusted as the text returned.
+   *  A start past the end is GAS's own words. `fromCache` wrote no intent,
+   *  because nothing left. */
+  function deliver(record, page, grant, start, fromCache, latency) {
+    const max = Math.min(grant.item?.limits?.result_chars ?? resultChars, resultChars);
+    const returned = returnedPage(page.text, max, start, page.hash);
+    const digest = ingressDigest(returned.text);
+    const base = {
+      ...record,
+      decision: "sent",
+      host: new URL(page.finalHref).host,
+      hops: page.hops,
+      content_type: page.contentType,
+      result_digest: digest,
+      result_chars: returned.text.length,
+      page_digest: page.hash,
+      start,
+      ...(fromCache ? { from_cache: true } : {}),
+      latency_ms: latency(),
+    };
+    if (returned.pastEnd) {
+      onTrusted(digest, TRUSTED_ORIGIN.ownWords);
+      emit("result", { ...base, trusted: false, page_chars: page.text.length, past_end: true });
+      return { isError: true, content: [{ type: "text", text: returned.text }] };
+    }
+    const trusted = isTrustedPage(page.finalHref, grant.item);
+    if (trusted) onTrusted(digest, TRUSTED_ORIGIN.page);
+    emit("result", {
+      ...base,
+      trusted,
+      ...(returned.cut ? { page_chars: page.text.length, cut: true } : {}),
+    });
+    return { content: [{ type: "text", text: returned.text }] };
+  }
+
   /** `toolUseId` is the harness's id for the call; `trace` its turn's. */
-  async function call({ url } = {}, { toolUseId = null, trace = null } = {}) {
+  async function call({ url, start } = {}, { toolUseId = null, trace = null } = {}) {
+    const paging = start !== undefined && start !== null;
+    if (paging && (!Number.isInteger(start) || start < 0)) {
+      return ownWords("[web_fetch start must be a whole number, 0 or more.]");
+    }
     const raw = typeof url === "string" ? url : "";
     const grant = grantOf();
     const limits = fetchLimits(grant?.item);
@@ -267,6 +364,15 @@ export function createWebFetch({
     const startHref = fetchUrl(raw);
     record.url_redacted = recordedUrl(startHref);
     record.url_digest = ingressDigest(startHref);
+    const offset = paging ? start : 0;
+    const cached = paging ? pages.get(startHref) : undefined;
+    if (cached) {
+      const refused = continuationRefusal(record, startHref, cached, grant);
+      if (refused) return refused;
+      record.host = new URL(cached.finalHref).host;
+      const started = performance.now();
+      return deliver(record, cached, grant, offset, true, () => Math.round(performance.now() - started));
+    }
     if (sent >= limits.per_session) return refuse(record, "session_limit");
     sent += 1;
     let leaves = false;
@@ -317,24 +423,20 @@ export function createWebFetch({
         if (!res.ok) throw new FetchFailure(`the server answered HTTP ${res.status}`);
         const { bytes, contentType } = await readCapped(res, limits.page_bytes);
         const page = pageText(bytes, contentType);
-        if (page.refuse) return refuse({ ...record, hops: hopHosts(), content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null, latency_ms: latency() }, page.refuse);
-        const trusted = isTrustedPage(href, grant.item);
-        const returned = returnedPage(page.text, Math.min(grant.item?.limits?.result_chars ?? resultChars, resultChars));
-        const digest = ingressDigest(returned.text);
-        if (trusted) onTrusted(digest, TRUSTED_ORIGIN.page);
-        emit("result", {
-          ...record,
-          decision: "sent",
-          host: new URL(href).host,
+        const typeName = String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null;
+        if (page.refuse) return refuse({ ...record, hops: hopHosts(), content_type: typeName, latency_ms: latency() }, page.refuse);
+        const stored = {
+          text: page.text,
+          finalHref: href,
+          // Every redirect target, in order; the last is finalHref. A later
+          // start is checked against each, as the first fetch checked them.
+          redirectsTo: hops.map((h) => h.to),
+          contentType: typeName,
           hops: hopHosts(),
-          trusted,
-          content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null,
-          result_digest: digest,
-          result_chars: returned.text.length,
-          ...(returned.cut ? { page_chars: page.text.length, cut: true } : {}),
-          latency_ms: latency(),
-        });
-        return { content: [{ type: "text", text: returned.text }] };
+          hash: ingressDigest(page.text),
+        };
+        pages.set(startHref, stored);
+        return deliver(record, stored, grant, offset, false, latency);
       } catch (e) {
         const reason = String(e?.message || e).slice(0, 300);
         emit("result", { ...record, decision: "failed", reason, hops: hopHosts(), latency_ms: latency() });
