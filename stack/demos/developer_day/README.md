@@ -85,7 +85,10 @@ The script sets the stage and checks it:
 - **GAS:** classifies the turn `ExecuteLocal (Development)`: it may edit and
   run, with no network. The model installs the package with `install_packages`:
   GAS fetches and checks the pinned file on the host, and installs it in the VM,
-  which still has no network.
+  which still has no network. On a stack without GAS #229 and #230, where the
+  model is not offered `install_packages` or is told not to install, the model
+  writes the change and the developer installs through GAS in the same turn
+  (`DEP_BY=model` or `DEP_BY=developer` overrides the check).
 - **Point at:** the install has a receipt, the session is still untainted, and
   two tests fail. They belong to issue #1, the next task.
 - **Log:** `PASS install_packages ran: installed into .venv, with no network: python-dateutil==4.0.0, tzdata==2026.6`

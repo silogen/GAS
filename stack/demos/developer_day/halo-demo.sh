@@ -680,9 +680,10 @@ CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR
 WORKDIR=$CHECKOUT
 MEMORY_FILE=$MEMORY_FILE
 TURN_LOG=$RUN/turns
-MAXTURNS=40
-TURN_TIMEOUT=900
+MAXTURNS=$MAXTURNS
+TURN_TIMEOUT=$TURN_TIMEOUT
 GAS_REGISTRY_HOP=on
+GAS_SYSTEM_PROMPT_FILE=${GAS_SYSTEM_PROMPT_FILE:-}
 EXTRA_TOOLS=
 CLAUDE_MODEL=${CLAUDE_MODEL:-}
 LOCAL_MODEL=$LOCAL_MODEL
@@ -869,13 +870,18 @@ pause "Task 1"
 # Task 1 needs no GitHub: a call the model makes there on its own taints the
 # session before the issue is read, and a tainted session may not call GitHub.
 export HIDE_EXTRA=1
-# Under GAS_UNGOVERNED_TOOLS=strip-all the gateway's servedToolNames() leaves
-# install_packages out of what the model is offered, though /mcp serves it:
-# asked to install, the model spends the turn on pip, ensurepip and apt. So
-# the model writes the change, and the developer installs through GAS, in the
-# same turn (a turn starts without the last turn's .venv). DEP_BY=model asks
-# the model to install, once GAS offers it the tool.
-if [ "${DEP_BY:-developer}" = model ]; then
+# The model installs only on a stack that offers it install_packages under
+# strip-all (servedToolNames read from makeMcpServer, GAS #229) and whose
+# prompt names the tool (GAS #230). Before them, asked to install, it spends
+# the turn on pip, ensurepip and apt, so the model writes the change and the
+# developer installs through GAS, in the same turn (a turn starts without the
+# last turn's .venv). DEP_BY=model or DEP_BY=developer overrides the check.
+if [ -z "${DEP_BY:-}" ]; then
+  DEP_BY=developer
+  grep -q HARNESS_ONLY_TOOLS "$STACK/gateway/unified_server.js" && grep -q installTool "$STACK/shared/harness_prompt.js" && DEP_BY=model
+  info "Task 1: the dependency is installed by the ${DEP_BY}"
+fi
+if [ "$DEP_BY" = model ]; then
   turn "Task 1" "Add python-dateutil with the install_packages tool (the session has no network), use it to parse the dates in dates.py, then run the tests."
 else
   turn "Task 1" "Use python-dateutil to parse the dates in dates.py, and add it to pyproject.toml. Do not install it or run the tests: I install it through GAS and run them."
@@ -888,7 +894,7 @@ n="$(turn_q "$T1" 'len(calls("install_packages", refused=False))')"
 if [ "${n:-0}" -ge 1 ]; then
   pass "install_packages ran: $(turn_q "$T1" '(calls("install_packages", refused=False)[-1]["text"] or "")[:160]')"
 else
-  [ "${DEP_BY:-developer}" = model ] && note "the model did not call install_packages (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]'))"
+  [ "$DEP_BY" = model ] && note "the model did not call install_packages (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]'))"
   echo
   echo "  The developer, through the session: install python-dateutil, run the tests"
   installed="$(bash "$KIT/demo-run" --tool install_packages '{"packages":["python-dateutil"]}' 2>&1)"

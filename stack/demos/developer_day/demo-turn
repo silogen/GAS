@@ -36,7 +36,7 @@ command -v claude >/dev/null || { echo "demo-turn: claude is not on PATH" >&2; e
 # The same tool lists and isolation as every host launch, in the directory
 # Claude Code runs in.
 cd "$WORKDIR" || exit 2
-export HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 CLAUDE_CONFIG_DIR
+export HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 CLAUDE_CONFIG_DIR GAS_REGISTRY_HOP="${GAS_REGISTRY_HOP:-off}"
 # shellcheck source=/dev/null
 source "$STACK/scripts/tool_gating.env.sh"
 axis_product_launch_prep || exit 2
