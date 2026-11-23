@@ -15,11 +15,14 @@ from stage_report import report  # noqa: E402  (run from this directory, or with
 FLOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "halo_showcase", "flow.json")
 
 
-def ledger(path, rows):
+def ledger(path, rows, pushed=()):
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, time REAL, event TEXT, session TEXT, data TEXT)")
     db.execute("CREATE TABLE leases (lease_id TEXT, created_at REAL)")
     db.execute("INSERT INTO leases VALUES ('L-turn', 1001.0)")
+    db.execute("CREATE TABLE publish_grants (command_id TEXT, consumed_at REAL, created_at REAL)")
+    for i, t in enumerate(pushed):
+        db.execute("INSERT INTO publish_grants VALUES (?, ?, ?)", (f"C{i}", t, t - 1))
     for t, ev, d in rows:
         db.execute("INSERT INTO events (time, event, session, data) VALUES (?, ?, 's', ?)", (t, ev, json.dumps(d)))
     db.commit()
@@ -95,6 +98,27 @@ class StageReport(unittest.TestCase):
         self.assertAlmostEqual(p["gas_model"], 2.0, places=3)
         self.assertAlmostEqual(p["model"], 5.0, places=3)
         self.assertAlmostEqual(sum(p.values()), 30.0, places=3)
+
+    def test_a_hop_calls_admission_is_gas_and_a_used_grant_is_the_push_hop(self):
+        # A git push the harness saw 3004..3010: 2 s of it the engines'
+        # admission, the rest the push hop and GitHub. The grant is used at 3009.
+        self.write("stages.jsonl", [{"kind": "stage", "n": "6", "title": "Push", "t": 3000.0},
+                                    {"kind": "done", "step": "6. Push", "t": 3012.0}])
+        with open(os.path.join(self.turns, "turn-4.jsonl.summary.json"), "w") as f:
+            json.dump({"started_at": 3001.0, "ended_at": 3011.0, "calls": [
+                {"id": "toolu_push", "tool": "run", "input": {"command": "git push origin demo/x"}, "at_s": 3.0, "done_s": 9.0}]}, f)
+        eng = {"engine": {"engines": [{"name": "defenseclaw", "latency_ms": 1990}, {"name": "amd-rules", "latency_ms": 10}]}}
+        ledger(os.path.join(self.dir, "audit.db"), [
+            (3010.0, "axis.toolcall", {"harness": {"tool_use_id": "toolu_push"}, "admission": eng}),
+        ], pushed=[3009.0])
+        s = report(os.path.join(self.dir, "audit.db"), self.ev, self.turns, FLOW)["stages"][0]
+        p = s["parts"]
+        self.assertAlmostEqual(p["gas_tool"], 2.0, places=3)
+        self.assertAlmostEqual(p["hops"], 4.0, places=3)
+        self.assertLessEqual(s["detectors_s"], p["gas_tool"])
+        self.assertAlmostEqual(sum(p.values()), 12.0, places=3)
+        seen = {x["unit"]: x["seen"] for x in s["path"]}
+        self.assertTrue(seen["push_hop"] and seen["cred_proxy"] and seen["github"])
 
 
 if __name__ == "__main__":

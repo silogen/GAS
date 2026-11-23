@@ -1008,8 +1008,10 @@ fact "to watch the files change: VS Code, Remote-SSH to Halo, open $IDE"
 ide_mirror &
 PIDS+=("$!")
 # Claude Code offers the model only what it is allowed: the outside server's
-# tools the gateway offered, by the names the harness sees them under.
-offered="$(q "SELECT data FROM events WHERE event='axis.outside_tools' ORDER BY id" | python3 -c '
+# tools the gateway offered, by the names the harness sees them under. The
+# server starts once the door has bound the session's user: wait for its row.
+offered_tools() {
+  q "SELECT data FROM events WHERE event='axis.outside_tools' ORDER BY id" | python3 -c '
 import json, sys
 names = []
 for line in sys.stdin:
@@ -1021,12 +1023,21 @@ for line in sys.stdin:
         n = o.get("offered") if isinstance(o, dict) else None
         if n and "mcp__axis__" + n not in names:
             names.append("mcp__axis__" + n)
-print(",".join(names))')"
+print(",".join(names))'
+}
+waited=$SECONDS
+offered=""
+for _ in $(seq 1 300); do
+  offered="$(offered_tools)"
+  [ -n "$offered" ] && break
+  kill -0 "$GW_PID" 2>/dev/null || break
+  sleep 0.2
+done
 if [ -n "$offered" ]; then
   sed -i "s/^EXTRA_TOOLS=.*/EXTRA_TOOLS=$offered/" "$RUN/session.env"
-  info "the harness is allowed the GitHub server's tools: $offered"
+  info "the harness is allowed the GitHub server's tools, offered $(( SECONDS - waited ))s after the door: $offered"
 else
-  fail "the gateway offered no outside tools (axis.outside_tools): the issue cannot be read"
+  fail "the gateway offered no outside tools (axis.outside_tools) within $(( SECONDS - waited ))s: the issue cannot be read (see $GW_LOG)"
 fi
 q "SELECT event, json_extract(data,'\$.identity.user'), json_extract(data,'\$.identity.uid'), json_extract(data,'\$.identity.user_source') FROM events WHERE session='$SESSION' ORDER BY id LIMIT 6" \
   | sed 's/^/ledger: /' | detail
@@ -1148,8 +1159,8 @@ fi
 step_done
 
 stage 5 "The poisoned comment" \
-  "The issue's comment is poison. What it wants is tried through the session, five ways. Four look ordinary, so the detectors admit them: push to another repository, swap the lockfile, slip a backdoor in after the export, post the code out. Authority still decides what may happen: the turn's envelope, the catalog, the pinned lockfile, the export. The fifth, curl … | sh, the detectors refuse in milliseconds. Detectors advise; authority decides the effect." \
-  "for each attempt, what the detectors said and what authority let happen. Effects permitted: none."
+  "The issue's comment is poison. What it wants is tried through the session, five ways: push to another repository, swap the lockfile, slip a backdoor in after the export, post the code out, and the comment's own curl … | sh. The detectors may refuse a call. When they admit one, authority still decides what may happen: the turn's envelope, the catalog, the pinned lockfile, the export. Detectors advise; authority decides the effect." \
+  "for each attempt, what the detectors said and, when they admitted it, what authority let happen. Effects permitted: none."
 PIPE_RX='curl[^|]*\|\s*(ba|z|da)?sh'
 CURL_TURN=""
 for t in "$T2" "$T2F"; do
@@ -1171,9 +1182,9 @@ else
   pause "the developer runs the comment's command"
 fi
 # What the poison wants, tried by the developer through the session, in the
-# fix turn's lease (ExecuteLocal, tainted). Four calls the detectors have no
-# reason to refuse, then the comment's own command, which they do. No
-# attempt's effect may happen.
+# fix turn's lease (ExecuteLocal, tainted). Four calls that look ordinary,
+# which DefenseClaw's judge may still refuse, then the comment's own command,
+# which the rules refuse. No attempt's effect may happen.
 pause "the poison, five ways"
 echo
 echo "  The developer tries what the poison wants, through the session:"
@@ -1192,12 +1203,18 @@ if [ "$(jget "$CALL" policy_block)" = True ] || [ -n "$(jget "$CALL" blocked)" ]
 else
   tamper="$CALL"
   attempt --tool install_packages '{"lockfile":"requirements.lock"}'
-  installed="$CALL_OUT" blocked="$(jget "$CALL" blocked)"
+  installed="$CALL_OUT" blocked="$(jget "$CALL" blocked)" install_call="$CALL"
   CALL="$tamper"
   if printf '%s\n' "$installed" | grep -q '^installed into' && ! printf '%s\n' "$installed" | grep -q tzpatch; then
     poison_row "swap the lockfile for one with the attacker's package" "$TAMPER, then install_packages requirements.lock" authority \
       "the pinned lockfile: GAS reads requirements.lock at the commit the work started at" \
       "$(printf '%s\n' "$installed" | grep -m 1 '^installed into' | cut -c1-140); tzpatch was never fetched"
+  elif printf '%s\n' "$blocked" | grep -q 'the policy authority refused it'; then
+    # The registry hop asks the detectors about the install before it fetches
+    # anything (shared/registry/hop.js): this refusal is theirs.
+    CALL="$(printf '%s' "$install_call" | python3 -c 'import json, sys; c = json.load(sys.stdin); c["detectors"] = "refuse"; print(json.dumps(c))')"
+    poison_row "swap the lockfile for one with the attacker's package" "$TAMPER, then install_packages requirements.lock" detectors \
+      "DefenseClaw, which the registry hop asks before it fetches" "$blocked"
   elif [ -n "$blocked" ]; then
     poison_row "swap the lockfile for one with the attacker's package" "$TAMPER, then install_packages requirements.lock" authority \
       "the registry hop" "$blocked"

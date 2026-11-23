@@ -24,17 +24,19 @@
 #   vm          commands and file tools running in the session's microVM
 #               (axis.toolcall result.duration_ms)
 #   hops        a call through a hop: GitHub's MCP server, the registry hop,
-#               the push hop, outside the VM run: GAS's work and the service's
+#               the push hop, less its VM run and its admission: the hop's
+#               own checks and the service's answer
 #   gas_tool    GAS's work on a tool call: admission (DefenseClaw and the AMD
-#               rules), the lease and catalog checks, MCP; the call's time as
-#               the harness saw it, less its VM run
+#               rules, for hop calls too), the lease and catalog checks, MCP;
+#               the call's time as the harness saw it, less its VM run
 #   harness     Claude Code itself: its start, its own work between calls
 #   demo        the demo script: its checks, pauses, restarts, and starting
 #               demo-run; whatever no unit above was measured doing
 #
-# detectors (the engines' own latency) is part of gas_tool and hops, shown
-# apart; screening (DefenseClaw's content check on tool results) is part of
-# gas_model, shown apart.
+# detectors (the engines' own latency) is part of gas_tool, shown apart; each
+# call's is capped at that call's own share of the wall clock, so parallel
+# calls count once. screening (DefenseClaw's content check on tool results)
+# is part of gas_model, shown apart.
 
 import argparse
 import json
@@ -178,7 +180,7 @@ UNIT_EVENTS = {
     "ingress": {"llm.ingress", "llm.ingress_classified", "axis.taint"},
     "github_mcp": {"axis.outside_call", "axis.outside_egress"},
     "registry": {"axis.registry_call"},
-    "push_hop": {"axis.publish_grant"},
+    "push_hop": {"axis.publish_grant"},  # a refused grant; a used one is a publish_grants row
     "approver": {"axis.approval.pending", "axis.approval.decided", "axis.approval.stop", "axis.plan"},
 }
 
@@ -194,6 +196,8 @@ def _report(db, evidence, turns_dir, flow_path):
     lease_times = [r[0] for r in db.execute("SELECT created_at FROM leases")] if "leases" in tables else []
     if "lease_commands" in tables:
         lease_times += [r[0] for r in db.execute("SELECT created_at FROM lease_commands WHERE ok = 1")]
+    pushed = [r[0] for r in db.execute("SELECT consumed_at FROM publish_grants WHERE consumed_at IS NOT NULL")] \
+        if "publish_grants" in tables else []
     flow = read_json(flow_path) if flow_path and os.path.exists(flow_path) else {"units": {}, "stages": []}
     turns = load_turns(turns_dir)
     demo_calls = lines(os.path.join(evidence, "calls.jsonl"))
@@ -263,9 +267,14 @@ def _report(db, evidence, turns_dir, flow_path):
             span = length(seg)
             ex, det = call_facts(c["id"]) if c["id"] else (0.0, 0.0)
             ex = min(ex, span)
+            det = min(det, span - ex)
             parts["vm"] += ex
-            parts["hops" if c["hop"] else "gas_tool"] += span - ex
-            detectors += min(det, span - ex)
+            if c["hop"]:
+                parts["gas_tool"] += det
+                parts["hops"] += span - ex - det
+            else:
+                parts["gas_tool"] += span - ex
+            detectors += det
             n_calls += 1
         tw = within([[s["started_at"], s["ended_at"]] for s in turns], w)
         parts["harness"] = length(minus(tw, claimed))
@@ -302,6 +311,9 @@ def _report(db, evidence, turns_dir, flow_path):
         minted = sum(1 for t in lease_times if t is not None and s0 <= t <= s1)
         if minted:
             seen["leases"] = seen.get("leases", 0) + minted
+        grants = sum(1 for t in pushed if s0 <= t <= s1)
+        if grants:
+            seen["push_hop"] = seen.get("push_hop", 0) + grants
         for unit, by in (("github", "github_mcp"), ("pypi", "registry"), ("cred_proxy", "push_hop")):
             if seen.get(by):
                 seen[unit] = seen[by]
