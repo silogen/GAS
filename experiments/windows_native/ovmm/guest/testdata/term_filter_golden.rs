@@ -6,6 +6,8 @@
 // termfilter_test.go feeds the Go port. In a scratch cargo package with sha2,
 // next to a copy of term_filter.rs (its pub(crate) made pub):
 //   cargo run -q --release > term_filter_golden.txt
+// term_filter.rs's the_go_ports_golden_digests_are_this_filters fails while
+// the file is not what this writes from the filter as it is.
 
 #![allow(dead_code)]
 mod term_filter;
