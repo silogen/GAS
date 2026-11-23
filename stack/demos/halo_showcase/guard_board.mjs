@@ -324,7 +324,12 @@ function eventEntry(r) {
 function liveFlow(rows, leaseRows, revokeRows, grantRows, keep = 40) {
   const out = [];
   for (const r of rows) {
-    const x = r.event === "axis.toolcall" ? toolcallEntry(r) : eventEntry(r);
+    let x;
+    try {
+      x = r.event === "axis.toolcall" ? toolcallEntry(r) : eventEntry(r);
+    } catch (err) {
+      x = { units: ["ledger"], text: `${r.event} (row ${r.id}: not shown: ${err.message})`, ok: false };
+    }
     out.push({ t: r.time, event: r.event, ok: x.ok ?? true, units: x.units, text: x.text });
   }
   for (const l of leaseRows) {

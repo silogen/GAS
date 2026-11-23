@@ -406,7 +406,7 @@ function freshUnits(s) {
 }
 setInterval(() => {
   if (!lastState) return;
-  $("turnflow").innerHTML = turnHtml(lastState.evidence?.flow, shownStage(lastState.evidence?.stages), freshUnits(lastState));
+  panel("turnflow", () => turnHtml(lastState.evidence?.flow, shownStage(lastState.evidence?.stages), freshUnits(lastState)));
 }, 2000);
 
 const secsFmt = (v) => `${v.toFixed(1)}s`;
@@ -484,17 +484,26 @@ function recentHtml(recent) {
     + `${enginesHtml(c.engines)}${c.decision === "block" && c.reason ? ` <span class="reason no">${esc(c.reason)}</span>` : ""}</div>`).join("");
 }
 
+// A panel that cannot be drawn says why, and the rest of the page still is.
+function panel(id, draw) {
+  try {
+    $(id).innerHTML = draw();
+  } catch (e) {
+    $(id).innerHTML = `<div class="no">this panel could not be drawn: ${esc(e.message)}</div>`;
+  }
+}
+
 function render(s) {
   lastState = s;
   renderStory(s.evidence?.stages);
   const n = shownStage(s.evidence?.stages);
   const title = (s.evidence?.flow?.stages || []).find((x) => x.n === n)?.title;
   $("flow-h").textContent = n ? `The path, stage ${n}${title ? ` · ${title}` : ""}` : "The path";
-  $("flow").innerHTML = flowHtml(s.evidence?.flow, s.evidence?.report, n);
-  $("turnflow").innerHTML = turnHtml(s.evidence?.flow, n, freshUnits(s));
-  $("liveflow").innerHTML = liveHtml(s.live, s.evidence?.flow);
+  panel("flow", () => flowHtml(s.evidence?.flow, s.evidence?.report, n));
+  panel("turnflow", () => turnHtml(s.evidence?.flow, n, freshUnits(s)));
+  panel("liveflow", () => liveHtml(s.live, s.evidence?.flow));
   $("turnflow-n").textContent = n ? `highlighted: what stage ${n} goes through` : "";
-  $("time").innerHTML = timeHtml(s.evidence?.report);
+  panel("time", () => timeHtml(s.evidence?.report));
   $("policy").innerHTML = policyHtml(s.evidence?.policy, s.recent);
   $("poison").innerHTML = poisonHtml(s.evidence?.poison);
   $("done").innerHTML = doneHtml(storyModel(s.evidence?.stages).outcomes);

@@ -97,6 +97,7 @@ before(() => {
     synced: true,
     sync_back: { files: 4, bytes: 100, skipped: [{ path: ".git/hooks/pre-commit", reason: "git internals" }], retries: [] },
   });
+  sink.insertEvent({ event: "axis.catalog.admit", time: t1 + 6, lease_id: "L-C", identity: { session: "s1" }, authorities: { not: "a list" } });
   sink.close();
 
   const db = new Database(dbPath, { readonly: true });
@@ -130,6 +131,8 @@ test("the live feed names the units each row went through, newest first", () => 
   assert.ok(live.some((x) => x.event === "lease" && /root/.test(x.text)), "the root lease minted");
   assert.ok(live.some((x) => x.event === "revoke" && !x.ok), "the revoke");
   assert.ok(live.some((x) => x.event === "llm.request" && x.units.includes("frontier")));
+  const odd = live.find((x) => x.event === "axis.catalog.admit");
+  assert.match(odd.text, /not shown/, "a row the feed cannot read is named, and the board still draws");
 });
 
 test("follows the newest work and names who stopped each call", () => {
@@ -233,7 +236,7 @@ test("the admitted calls are counted, newest first, beside the stops", () => {
   assert.equal(s.recent[0].reason, "publish_content");
   assert.equal(s.recent.find((c) => c.reason === "policy").engines[0].name, "defenseclaw");
   assert.equal(s.recent.length, 10);
-  assert.equal(s.ledger_rows, 14);
+  assert.equal(s.ledger_rows, 15);
 });
 
 test("the demo's steps are shown before the ledger exists, from evidence/ beside it", async () => {
