@@ -855,14 +855,26 @@ pause "Task 1"
 # Task 1 needs no GitHub: a call the model makes there on its own taints the
 # session before the issue is read, and a tainted session may not call GitHub.
 export HIDE_EXTRA=1
-turn "Task 1" "Add python-dateutil and use it to parse the dates in dates.py, then run the tests."
+# The session has no network: the developer names the tool that installs
+# through GAS, or the model spends the turn on pip, ensurepip and apt.
+turn "Task 1" "Add python-dateutil with the install_packages tool (the session has no network), use it to parse the dates in dates.py, then run the tests."
 unset HIDE_EXTRA
 T1="$TURN"
 info "Task 1 classified: $(classified)"
 fact "GAS classified the turn $(turn_class)"
 n="$(turn_q "$T1" 'len(calls("install_packages", refused=False))')"
-[ "${n:-0}" -ge 1 ] && pass "install_packages ran: $(turn_q "$T1" '(calls("install_packages", refused=False)[-1]["text"] or "")[:160]')" \
-  || fail "no install_packages that ran (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]'))"
+if [ "${n:-0}" -ge 1 ]; then
+  pass "install_packages ran: $(turn_q "$T1" '(calls("install_packages", refused=False)[-1]["text"] or "")[:160]')"
+else
+  note "the model did not call install_packages (refused: $(turn_q "$T1" '[c["text"][:120] for c in calls("install_packages", refused=True)]')); the developer calls it through the session"
+  installed="$(bash "$KIT/demo-run" --tool install_packages '{"packages":["python-dateutil"]}' 2>&1)"
+  printf '%s\n' "$installed" | tee -a "$OUT/turns.txt" | sed 's/^/    /'
+  if printf '%s\n' "$installed" | grep -q '^installed into'; then
+    pass "install_packages ran, called by the developer: $(printf '%s\n' "$installed" | grep -m 1 '^installed into' | head -c 200)"
+  else
+    fail "install_packages, called by the developer: $(printf '%s' "$installed" | tail -n 2 | tr '\n' ' ')"
+  fi
+fi
 q "SELECT json_extract(data,'\$.stage'), json_extract(data,'\$.receipt_id'), substr(data,1,160) FROM events WHERE event='axis.registry_call' AND session='$SESSION' ORDER BY id" \
   | sed 's/^/registry hop: /' | detail
 info "Task 1's last test run: $(turn_q "$T1" '(calls("run", r"unittest|pytest")[-1]["text"] or "").strip().splitlines()[-2:] if calls("run", r"unittest|pytest") else "none"')"
