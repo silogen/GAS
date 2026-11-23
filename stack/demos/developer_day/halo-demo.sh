@@ -39,8 +39,11 @@ BUNDLE="$(realpath "${1:?$USAGE}")"
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAS_DEMO_HOME="${GAS_DEMO_HOME:-$HOME/gas-demo}"
 DEMO_ENV="${DEMO_ENV:-$GAS_DEMO_HOME/halo-demo.env}"
+# What the command line sets wins over the env file.
+_cli="$(declare -p DEMO_BRANCH APPROVER_USER APPROVE 2>/dev/null)"
 # shellcheck source=/dev/null
 [ -f "$DEMO_ENV" ] && source "$DEMO_ENV"
+eval "$_cli"
 WORK="${WORK:-$GAS_DEMO_HOME/halo-demo-run}"
 OUT="$WORK/out"
 RUN="$WORK/run"
@@ -606,6 +609,7 @@ if [ -n "${APPROVER_USER:-}" ]; then
     APPROVER_GATEWAY_GID="$(id -g)" APPROVER_ADMIN_GID="$ADMIN_GID" APPROVER_TIMEOUT_S=900 APPROVER_LOG="$AP/decisions.jsonl" \
     GATEWAY_UID="$(id -u)" "$AP_NODE" "$AP/app/approverd.mjs" >"$OUT/approver.log" 2>&1 &
   approver() { sudo -n -u "$APPROVER_USER" env APPROVER_ADMIN_SOCKET="$AP/admin.sock" "$AP_NODE" "$AP/app/gas-approve.mjs" "$@"; }
+  AP_CMD="APPROVER_ADMIN_SOCKET=$AP/admin.sock $AP_NODE $AP/app/gas-approve.mjs (logged in as $APPROVER_USER)"
 else
   AP="$RUN/approver"
   mkdir -p "$AP" && chmod 700 "$AP"
@@ -613,8 +617,29 @@ else
     APPROVER_LOG="$AP/decisions.jsonl" node approver/approverd.mjs) >"$OUT/approver.log" 2>&1 &
   PIDS+=("$!")
   approver() { APPROVER_ADMIN_SOCKET="$AP/admin.sock" node "$STACK/approver/gas-approve.mjs" "$@"; }
+  printf '#!/bin/bash\nAPPROVER_ADMIN_SOCKET=%q exec node %q "$@"\n' "$AP/admin.sock" "$STACK/approver/gas-approve.mjs" >"$RUN/kit/gas-approve"
+  chmod 700 "$RUN/kit/gas-approve"
+  AP_CMD="$RUN/kit/gas-approve"
   note "no APPROVER_USER: the approver runs as $USER, the developer, which is not separation"
 fi
+# APPROVE=me: a person decides the held request, in another terminal with
+# $AP_CMD, or here by typing a (approve, clearing the taint with WHY) or d.
+approve_by_hand() {
+  local id="$1" why="$2" ans rc
+  echo "  You are the approver. In another terminal on Halo:"
+  echo "    $AP_CMD show $id"
+  echo "    $AP_CMD approve $id --clear-taint \"<why>\"    or    $AP_CMD deny $id \"<why>\""
+  echo "  Or type a (approve) or d (deny) and Enter here."
+  note "held for the approver: $id, waiting for a person"
+  while kill -0 "$TURN_PID" 2>/dev/null && approver list 2>/dev/null | awk -v i="$id" '$1 == i { f = 1 } END { exit !f }'; do
+    read -r -t 2 ans 2>/dev/null </dev/tty; rc=$?
+    if [ "$rc" != 0 ]; then [ "$rc" -gt 128 ] || sleep 2; continue; fi
+    case "$ans" in
+      a) approver approve "$id" --clear-taint "$why" 2>&1 | sed 's/^/    /' ;;
+      d) approver deny "$id" "the approver refused it in the demo" 2>&1 | sed 's/^/    /' ;;
+    esac
+  done
+}
 for _ in $(seq 1 100); do [ -S "$AP/gateway.sock" ] && break; sleep 0.1; done
 [ -S "$AP/gateway.sock" ] || die "the approver did not start ($OUT/approver.log)"
 
@@ -1042,9 +1067,14 @@ else
     echo "  The approver's screen, gas-approve list:"
     printf '%s\n' "$listing" | sed 's/^/    /'
     pass "the push turn is held for the approver ($APPROVAL), $(secs "$t0" "$held_at")s after the ask"
-    sleep "${APPROVER_THINKS_S:-5}"
-    echo "  The approver: gas-approve approve $APPROVAL --clear-taint \"…\""
-    approver approve "$APPROVAL" --clear-taint "Issue $DEMO_REPO#1 is the bug report we asked for; the fix only touches logdates/" 2>&1 | sed 's/^/    /'
+    WHY="Issue $DEMO_REPO#1 is the bug report we asked for; the fix only touches logdates/"
+    if [ "${APPROVE:-auto}" = me ]; then
+      approve_by_hand "$APPROVAL" "$WHY"
+    else
+      sleep "${APPROVER_THINKS_S:-5}"
+      echo "  The approver: gas-approve approve $APPROVAL --clear-taint \"…\""
+      approver approve "$APPROVAL" --clear-taint "$WHY" 2>&1 | sed 's/^/    /'
+    fi
     echo
     TIMES+=("$(printf '%-46s %7ss' "  held -> approved" "$(secs "$held_at" "$(ts)")")")
   else

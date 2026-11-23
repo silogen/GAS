@@ -214,8 +214,13 @@ git bundle create gas-demo.bundle <branch>    # a GAS build with the PRs below
 bash halo-demo.sh gas-demo.bundle 2>&1 | tee halo-demo.log
 ```
 
-`APPROVER_USER` names a second account in `gas-approvers`; without it the
-approver runs as the developer, and the summary says that is not separation.
+`APPROVER_USER` names a second account in `gas-approvers`. Without it the
+approver runs as the developer, and on Linux the approver service refuses an
+approve from the account whose session asked (`self_approval`), so stage 6
+does not push. `APPROVE=me` leaves the decision to a person: stage 6 prints
+the held request and the `gas-approve` commands for another terminal, or
+takes `a` or `d` typed in the demo's. `DEMO_BRANCH`, `APPROVER_USER` and
+`APPROVE` set on the command line win over `$DEMO_ENV`.
 
 `LOCAL_MODEL=1` serves Claude Code's turns from `LEMON_MODEL` on Lemonade, the
 model the classifier and DefenseClaw's judge already use, and needs no
