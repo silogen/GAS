@@ -1,6 +1,6 @@
 {
   "source": "demo-interactive-catalog",
-  "note": "The Halo demo's catalog, and the shape the interactive profile proposes: changing and testing code in the workspace is ExecuteLocal with no approval, because inside the sandbox WriteCapable grants nothing more; anything that leaves the VM keeps its approver. No Remediation row: applying a fix to production is the production catalog's. Development carries the registry hop (python-dateutil and its tzdata green, pip 26.3 pinned by hash); Publish names the demo repository's branch. halo-demo.sh replaces the placeholder repo (OWNER/gas-demo-logdates) and repository_id (1) with the real ones and refuses to run while they are still placeholders. The outside MCP servers are not catalog rows: they are demo-mcp-servers.template.json (GAS_MCP_SERVERS).",
+  "note": "The Halo demo's catalog, and the shape the interactive profile proposes: changing and testing code in the workspace is ExecuteLocal with no approval, because inside the sandbox WriteCapable grants nothing more; anything that leaves the VM keeps its approver. No Remediation row: applying a fix to production is the production catalog's. Development carries the registry hop (python-dateutil and its tzdata green for logdates, mpmath for the SWE-bench sympy task; pip 26.3 pinned by hash); Publish names the demo repository's branch. halo-demo.sh replaces the placeholder repo (OWNER/gas-demo-logdates) and repository_id (1) with the real ones and refuses to run while they are still placeholders. The outside MCP servers are not catalog rows: they are demo-mcp-servers.template.json (GAS_MCP_SERVERS).",
   "rows": [
     {
       "role_id": 0,
@@ -30,7 +30,7 @@
             "version": "26.3",
             "sha256": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
           },
-          "allow": ["python-dateutil", "tzdata"],
+          "allow": ["python-dateutil", "tzdata", "mpmath"],
           "amber": "approver"
         }
       ]
