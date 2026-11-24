@@ -138,6 +138,7 @@ llm.compaction       (when the harness compacts the conversation; §6.9)
 llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file or Bash call held at a response; §6.11)
 llm.native_commit    (GAS_NATIVE_FILE_TOOLS=staged: one per commit at a sync point; §6.12)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
+axis.turn_lease_kept (unified daemon: once per turn that keeps the previous turn's lease, §3.16)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
 ```
@@ -1166,7 +1167,8 @@ ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
 lease is never kept, and the session's end revokes what was. A turn re-minted
 within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
 `axis.approval.decided` record those. Nor is a turn that keeps the previous
-turn's pending or approved lease (`axis.approval.carried`, §3.12): its lease
+turn's pending or approved lease (`axis.approval.carried`, §3.12), or one
+that asks for the same authority (`axis.turn_lease_kept`, below): its lease
 ends with the next turn that does not. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 
@@ -1176,6 +1178,33 @@ work and is recorded by `axis.approval.stop`.
   "lease_id": "L104",
   "turn_end": { "turn": 0, "lease_id": "L104", "reason": "next_turn", "next_turn": 1,
                 "revoked": ["L104", "L105", "L106"] }
+}
+```
+
+With `GAS_TURN_LEASE=authority` (the default), a lease lasts as long as its
+authority, not one turn. A new turn that asks for exactly what the current
+turn's lease was minted under keeps that lease and its catalog children,
+and with them what the work built in its directory: a virtual environment
+the registry hop installed, which sync-back never brings to the host
+(`axis.registry_call`). The same authority is the same envelope, category, approval and
+egress after the taint and plan-first caps, the same catalog decisions
+(each row's label, action, envelope, egress and AXIS capabilities), and the
+same taint. The lease and every catalog child it keeps must be ACTIVE and
+unexpired, and the lease must still fit what is in force (§17). A lease
+that was held, approved, re-minted within its turn or minted for a plan is
+never kept this way; nor is one after a classifier that failed. A turn that
+asks for more or for less ends the turn as before. `axis.turn_lease_kept`,
+on the new turn's trace and the kept lease's lineage, records it. `kept`
+carries `turn` (the new turn), `from_turn` (the turn that minted the lease),
+`lease_id`, its `envelope` and `category`, and `catalog`, the catalog
+children kept with it. `GAS_TURN_LEASE=turn` mints a lease for every turn.
+
+```json
+{
+  "event": "axis.turn_lease_kept",
+  "lease_id": "L104",
+  "kept": { "turn": 1, "from_turn": 0, "lease_id": "L104", "envelope": "ExecuteLocal",
+            "category": "Testing", "catalog": ["L105"] }
 }
 ```
 

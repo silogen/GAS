@@ -52,6 +52,9 @@
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   axis.turn_end       { lineage of the ended turn, turn_end{turn, lease_id,
 //                         reason, next_turn, revoked[]} } — on the ended turn's trace
+//   axis.turn_lease_kept { lineage of the kept lease, kept{turn, from_turn,
+//                         lease_id, envelope, category, catalog[]} } — a turn that
+//                         asked for the same authority kept the lease
 //   axis.model_auth_denied { lineage at the refusal, once bound, model_auth{at,
 //                         reason, method, path, credential_digest, client, turn,
 //                         turn_lease_id, suppressed} } — a model call without the
@@ -673,6 +676,25 @@ export function buildTurnEnd(identity, trace, turnEnd) {
     ...lineage,
     identity: identity.identityBlock(),
     turn_end: turnEnd,
+  };
+}
+
+/** axis.turn_lease_kept: a new turn asked for the authority the current
+ *  turn's lease was minted under, and kept that lease and its catalog
+ *  children instead of ending them. On the new turn's trace; `kept` names the
+ *  turn, the turn that minted the lease, the lease, its envelope and
+ *  category, and the catalog children kept with it. */
+export function buildTurnLeaseKept(identity, trace, kept) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.turn_lease_kept",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace, spanId: newSpanId(), parentSpanId: trace?.root_span_id ?? null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    kept,
   };
 }
 

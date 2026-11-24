@@ -475,7 +475,24 @@ async function plainSession(approver, catalog) {
       `${outcome(again)}; leases ${again.done?.lease_id} ${again.done?.turn_lease_id}`,
     );
 
+    const receiptsBefore = receiptsNow();
+    await s.turn("run the tests once more");
+    const same = s.leases();
+    const reimport = await s.run(IMPORT_REQUESTS);
+    const kept = ledger(s.env.AUDIT_DB, "axis.turn_lease_kept").map((d) => d.kept);
+    check(
+      "same authority: a second Testing turn keeps the turn's lease, and its .venv imports requests with nothing installed again",
+      same.turn === L.turn && reimport.code === 0 && receiptsNow() === receiptsBefore && kept.length === 1 && kept[0].lease_id === L.turn,
+      `lease ${same.turn} (was ${L.turn}), exit ${reimport.code}, receipts ${receiptsNow() - receiptsBefore}, kept ${JSON.stringify(kept)}; ${reimport.stderr}`,
+    );
+
     await s.turn("fix and patch and edit the code, then run the tests");
+    const fresh = await s.run("test ! -e .venv");
+    check(
+      "other authority: the Remediation turn's new lease starts from the host's copy, with no .venv",
+      s.leases().turn !== L.turn && fresh.ran && fresh.code === 0,
+      fresh.ran ? `exit ${fresh.code}` : fresh.text,
+    );
     const second = await s.install({ packages: ["requests"], environment: ".venv-turn2" });
     const L2 = s.leases();
     check(

@@ -186,7 +186,7 @@ async function compactionOpensNoTurn(trailing) {
       assert.deepEqual([r.trace_id, r.lease_id], [first.trace_id, first.lease_id], `request ${r.request.seq} stays in the user's turn`);
     }
     assert.notEqual(requests[6].trace_id, first.trace_id);
-    assert.notEqual(requests[6].lease_id, first.lease_id);
+    assert.equal(requests[6].lease_id, first.lease_id, "the second prompt asks for the first one's authority, so it keeps the lease");
 
     const screened = rows("llm.ingress").filter((r) => r.ingress.tool === "compaction_summary");
     assert.deepEqual(screened.map((r) => [r.request_seq, r.ingress.source_class]), [[4, "workspace"]]);

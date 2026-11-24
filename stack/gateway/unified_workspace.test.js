@@ -25,6 +25,9 @@ import { startBrokerProcess } from "../broker/test_support.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+// "run the build" and "run the tests" ask for one authority, which keeps the
+// lease; a test of the hand-off from one turn lease to the next asks for one per turn.
+const perTurn = { GAS_TURN_LEASE: "turn" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** `write FILE TEXT` and `read FILE` in `cwd`, standing in for bash. */
@@ -139,7 +142,7 @@ async function fixture(extra = {}) {
 }
 
 test("sandbox: turn 2 sees turn 1's files, synced back first; restart + AXIS_LEASE_ID still sees them; a new work does not", async () => {
-  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", ...perTurn });
   const helpers = [];
   const gateway = (env) => {
     const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
@@ -331,7 +334,7 @@ test("sandbox: an idle sandbox is synced back and destroyed before the helper co
 });
 
 test("sandbox: a turn whose previous turn did not sync back runs nothing; once it syncs, the next turn has its files", async () => {
-  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", ...perTurn });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
   try {
@@ -401,7 +404,7 @@ test("sandbox: after a gateway that ran the work dies, its next session does not
 test("sandbox, with the broker: a turn whose previous turn did not sync back runs nothing", async (t) => {
   const broker = await startBrokerProcess(t);
   // The broker's ledger is the only one: the gateway has no AUDIT_DB of its own.
-  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET });
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET, ...perTurn });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
   try {
@@ -421,7 +424,7 @@ test("sandbox, with the broker: a turn whose previous turn did not sync back run
 });
 
 test("sandbox: a sync-back that failed and a gateway that died after it still leave the next session no stale lease to run on", async () => {
-  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", ...perTurn });
   const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
   const dead = createUnifiedGateway({ env: { ...f.env }, createSandbox: helpers[0].create });
   let resumed = null;
@@ -491,7 +494,7 @@ test("sandbox: a first import that fails is tried again on the lease's next call
 });
 
 test("an export keeps its turn's lease ACTIVE past the turn, so a push in a later turn is granted; its children and other turns' leases end", async () => {
-  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", ...perTurn });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
   const db = new Database(f.env.AUDIT_DB, { readonly: true });
@@ -642,7 +645,7 @@ test("a turn narrowed for taint after its export keeps the export's writer, so a
 });
 
 test("host AXIS: turn 2 and a resumed session see turn 1's files", async () => {
-  const f = await fixture();
+  const f = await fixture(perTurn);
   const exec = async (command, ctx = {}) => run(command, ctx.cwd);
   try {
     const gw = createUnifiedGateway({ env: { ...f.env }, exec });

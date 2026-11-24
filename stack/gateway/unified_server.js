@@ -57,6 +57,7 @@ import {
   buildSearchEvent,
   buildSubagentEvent,
   buildTurnEnd,
+  buildTurnLeaseKept,
   buildModelAuthDenied,
   buildProjectLanded,
   buildProjectTransfer,
@@ -491,6 +492,13 @@ export function createUnifiedGateway({
   // category, egress, the lease it minted, and when.
   let grant = null;
   const carryMs = Math.max(0, Number(env.GAS_APPROVAL_CARRY_S ?? 900) || 0) * 1000;
+  // GAS_TURN_LEASE: `authority` (the default) keeps the turn's lease while
+  // the next turn asks for the same authority (keepTo); `turn` mints one per
+  // turn, as before.
+  const leasePerAuthority = String(env.GAS_TURN_LEASE ?? "").trim().toLowerCase() !== "turn";
+  // The turn lease mintTurnIfNeeded minted without a hold or an approval, the
+  // turn it was minted for, and what that turn asked for (authorityKey).
+  let turnAuthority = null;
   // The outside tools this gateway offers, as a turn's stamp names them
   // (shared/authority_epoch.js). Every lease mint and run admit reports them;
   // the ledger's writer stamps and checks the rest itself.
@@ -785,6 +793,25 @@ export function createUnifiedGateway({
       log(`turn ${turn}: asks no more than turn ${from.turn}'s ${from.state} ${from.envelope}; keeps lease ${identity.turnLeaseId}`);
       return;
     }
+    const same = keepTo(turn);
+    if (same) {
+      lastMintedTurn = turn;
+      turnTrace = infProxy.traceState.ensure();
+      emitDurable({
+        sqliteSink: sink,
+        fallbackSink: fallback,
+        event: buildTurnLeaseKept(identity, turnTrace, {
+          turn,
+          from_turn: same.turn,
+          lease_id: identity.turnLeaseId,
+          envelope: same.envelope,
+          category: same.category,
+          catalog: (identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id),
+        }),
+      });
+      log(`turn ${turn}: asks for turn ${same.turn}'s authority; keeps lease ${identity.turnLeaseId}`);
+      return;
+    }
     if (identity.turnLeaseId) endTurn(turn);
     identity.held = null;
     approvedHold = null;
@@ -804,6 +831,8 @@ export function createUnifiedGateway({
       turnTrace = infProxy.traceState.ensure();
       const cls = turnState.get(identity.session, turn);
       if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r);
+      const key = r.held ? null : authorityKey(turn);
+      turnAuthority = key ? { leaseId: r.lease.lease_id, turn, key, envelope: r.envelope, category: r.category ?? null } : null;
       log(
         `turn ${turn}: minted child ${r.lease.lease_id} ` +
           `envelope=${r.envelope} category=${r.category || "?"}`,
@@ -841,6 +870,49 @@ export function createUnifiedGateway({
     const allowed = new Set((from.egress || []).map((e) => JSON.stringify(e)));
     if ((cls.egress || []).some((e) => !allowed.has(JSON.stringify(e)))) return null;
     return from;
+  }
+
+  // What a turn asks for, as its lease and catalog children would be minted:
+  // the envelope, category, approval and egress after the taint and
+  // plan-first caps (turnSource), each catalog decision's label, action,
+  // envelope, egress and AXIS capabilities, and the taint the session holds.
+  // Null for a turn that was not classified, or whose classifier failed.
+  function authorityKey(turn) {
+    const cls = turnSource()(identity.session, turn);
+    const full = turnState.get(identity.session, turn);
+    if (!cls || !full || full.source === "fail_closed") return null;
+    const list = (items) => (Array.isArray(items) ? items.map((i) => JSON.stringify(i)).sort() : []);
+    const decisions = (full.decisions ?? [])
+      .map((d) => JSON.stringify([d.label, d.action, d.mint === true, d.envelope ?? null, list(d.egress), list(d.axis)]))
+      .sort();
+    return JSON.stringify({
+      envelope: cls.envelope,
+      category: cls.category ?? null,
+      approval: cls.approval ?? null,
+      egress: list(cls.egress),
+      plan_first: cls.plan_first === true,
+      decisions,
+      taint: isTainted() ? taintSeen(taintSummary(identity.taint)) : null,
+    });
+  }
+
+  // A new turn that asks for exactly the authority the current turn's lease
+  // was minted under keeps that lease and its catalog children instead of
+  // ending them, so what the work built there (a .venv the registry hop
+  // installed, which sync-back never brings back) stays. Asking for more or
+  // for less, or with other taint, ends the turn as before; so does a lease
+  // that was held, approved, re-minted within its turn, or no longer fits.
+  function keepTo(turn) {
+    if (!leasePerAuthority || !turnAuthority || turnAuthority.leaseId !== identity.turnLeaseId || identity.held) return null;
+    const leases = sink.leases?.();
+    const live = (id) => {
+      const lease = id ? leases?.get?.(id) : null;
+      return lease?.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
+    };
+    if (!live(identity.turnLeaseId) || !stillGranted(identity.turnLeaseId)) return null;
+    if (!(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).every((a) => live(a.lease_id))) return null;
+    const key = authorityKey(turn);
+    return key && key === turnAuthority.key ? turnAuthority : null;
   }
 
   function admitTurnCatalog(cls, decisions, minted, { approved = false } = {}) {
