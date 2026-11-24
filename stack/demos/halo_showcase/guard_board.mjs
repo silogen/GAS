@@ -302,6 +302,10 @@ function eventEntry(r) {
       return { units: ["leases", "ledger"], text: "the new turn kept the current turn's lease and approval" };
     case "axis.approval.stop":
       return { units: ["approver", "leases", "vm", "ledger"], text: `stopped by ${a.approver ?? e.approver ?? "?"}: ${(a.revoked ?? e.revoked ?? []).length} lease(s) revoked${(a.sandbox_killed ?? e.sandbox_killed) ? ", the VM killed" : ""}`, ok: false };
+    case "axis.turn_lease_kept": {
+      const k = e.kept || {};
+      return { units: ["leases", "ledger"], text: `turn ${k.turn ?? ""} asks for turn ${k.from_turn ?? "?"}'s authority (${k.envelope ?? "?"}): it keeps that lease, and what was installed there` };
+    }
     case "axis.turn_end": {
       const t = e.turn_end || {};
       return { units: ["leases", "ledger"], text: `turn ${t.turn ?? ""} ended: ${(t.revoked || []).length} lease(s) retired${t.kept?.length ? `, ${t.kept.length} kept for the push` : ""}` };

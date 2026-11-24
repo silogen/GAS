@@ -237,6 +237,7 @@ PY
 stage_report() {
   local what=()
   case "${1:-}" in --total) what=(--print-total) ;; [1-9]) what=(--print "$1") ;; esac
+  if [ "${LIVE:-0}" = 1 ]; then what+=(--live); fi
   [ -n "${AUDIT_DB:-}" ] && [ -f "$AUDIT_DB" ] || return 0
   python3 "$KIT/stage_report.py" --db "$AUDIT_DB" --evidence "$RUN/evidence" --turns "$RUN/turns" --flow "$FLOW" "${what[@]}" \
     2>>"$OUT/stage-report.err" || echo "    (no time split: $OUT/stage-report.err)"
@@ -1010,6 +1011,9 @@ GW_VARS=(GAS_LAYOUT=user AUDIT_DB="$AUDIT_DB" AXIS_STATE_ROOT="$STATE" AXIS_TRAC
   GAS_CONVERSATIONS_DIR="$CONVS" GAS_HARNESS_CONVERSATION_ID="$CONV_ID")
 [ -n "$CRED_URL" ] && GW_VARS+=(GATEWAY_CREDENTIAL_PROXY="$CRED_URL" GATEWAY_CREDENTIAL_TICKET_SOCK="$CRED_SOCK")
 [ -n "$GAS_HARNESS_LAUNCH" ] && GW_VARS+=(GAS_HARNESS_LAUNCH="$GAS_HARNESS_LAUNCH")
+# Live, a person approves at their own pace: a held call waits this long for
+# the decision before Claude is told to ask again (GAS's default is 120 s).
+if [ "$LIVE" = 1 ]; then GW_VARS+=(GAS_HOLD_WAIT_S="${GAS_HOLD_WAIT_S:-600}"); fi
 [ "$LOCAL_MODEL" = 1 ] ||
   GW_VARS+=(LEMON_FORCE_FRONTIER=1 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
 gw_up() {

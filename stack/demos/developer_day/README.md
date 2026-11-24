@@ -406,11 +406,16 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
 
 `prompts.txt` has the developer's prompts in order, with what GAS does about
 each: where we were (ReadOnly); set up, fix, test and export (ExecuteLocal,
-mpmath through the registry hop); a package the catalog does not list (held
-for the approver); the push (held, the taint cleared by the approver); a push
-to `main` (refused even approved: the catalog names one branch); the issue
-comment's install script (refused); and, after the approver's stop, any call
-(refused) and resuming the work (refused).
+mpmath through the registry hop); a package the lockfile does not pin (refused:
+the session read the issue, so it installs only from the lockfile); a push to
+`main` (held, and the approver denies it); the push to the demo branch (held,
+the taint cleared by the approver); the issue comment's setup command
+(optional: Claude often declines it by itself); and, after the approver's stop,
+any call (refused) and resuming the work (refused).
+
+A held call waits up to `GAS_HOLD_WAIT_S` for the approver: 600 s in live mode
+(GAS's default is 120 s). Past that, Claude is told to ask again, and an
+approval given meanwhile carries to the next ask (`GAS_APPROVAL_CARRY_S`).
 
 This `gas` (`demo-gas`) takes the installed services' words (`gas work`,
 `gas status`, `gas claude [--new-work | --resume LEASE]`, `gas approve`), and

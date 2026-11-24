@@ -174,7 +174,7 @@ def hop_of(tool, text):
 UNIT_EVENTS = {
     "door": {"axis.session_door", "axis.session_start", "axis.session_end", "axis.lineage.resume_offer"},
     "leases": {"axis.catalog.admit", "axis.authority.changed", "axis.authority.carried", "axis.turn_end", "axis.approval.used",
-               "axis.approval.carried"},
+               "axis.approval.carried", "axis.turn_lease_kept"},
     "classifier": {"llm.turn_classified"},
     "frontier": {"llm.request"},
     "ingress": {"llm.ingress", "llm.ingress_classified", "axis.taint"},
@@ -359,7 +359,12 @@ def main():
     ap.add_argument("--flow")
     ap.add_argument("--print", type=int, dest="print_n")
     ap.add_argument("--print-total", action="store_true")
+    ap.add_argument("--live", action="store_true")
     o = ap.parse_args()
+    if o.live:
+        LABEL["demo"] = "the developer, reading and typing"
+        EXPLAIN["demo"] = ("Live: the time between turns, while the developer read Claude's answers and typed the next "
+                           "prompt, plus the demo script's own checks and the gateway restart.")
     r = report(o.db, o.evidence, o.turns, o.flow)
     tmp = os.path.join(o.evidence, "stage_report.json.tmp")
     with open(tmp, "w") as f:

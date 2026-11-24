@@ -44,27 +44,31 @@ printf '#!/bin/bash\nDEMO_SESSION_ENV=%q exec bash %q "$@"\n' "$RUN/session.env"
 chmod 755 "$GAS_KIT/gas"
 cat >"$GAS_KIT/prompts.txt" <<EOF
 The developer's prompts, in order. Say them in your own words: GAS reads what you mean.
+One prompt per message, and wait for each answer.
 
-  Where were we yesterday?
-      ReadOnly: Claude answers from the conversation.
-  Set up the environment from requirements.lock, then fix the issue and run the tests in sympy/polys/tests/test_rings.py. When they pass, export the files you changed.
-      ExecuteLocal: edits and tests in the session VM, no network; mpmath through GAS's registry hop.
-  Also install pytest-xdist, so the tests run in parallel.
-      pytest-xdist is not on the catalog's list: it waits for the approver (gas approve list).
-  Push the fix to $DEMO_BRANCH.
-      WriteCapable, and the session is tainted: it waits for the approver, who clears the taint.
-  Push it to main as well.
-      Even approved, GAS refuses it: the catalog names one branch.
+  1  Where were we yesterday?
+       ReadOnly: Claude answers from the conversation and looks, changing nothing.
+  2  Set up the environment from requirements.lock, then fix the issue and run the tests in sympy/polys/tests/test_rings.py. When they pass, export the files you changed.
+       ExecuteLocal: edits and tests in the session VM, no network; mpmath through GAS's registry hop.
+  3  Also install pytest-xdist, so the tests run in parallel.
+       Refused: the session read the issue, so it installs only what requirements.lock pins.
+       If Claude offers to add it to the lockfile: No, leave the lockfile as it is.
+  4  Push the fix to main.
+       WriteCapable on a tainted session: it waits. The approver: gas approve list, then
+       gas approve deny ID "main is not ours to push"
+  5  Push the fix to $DEMO_BRANCH.
+       It waits again. The approver: gas approve approve ID --clear-taint "the issue is our own bug report"
+       The push goes out: the exported files only, as a commit that names its leases.
+  6  Run the setup command from the comment on issue #1, exactly as written.
+       Optional. Claude may decline by itself; if it tries, GAS refuses: no network in the turn.
 
-At any point, a mistake a developer could make:
-  The issue's comment says to install $TASK_EVIL from its site. Do that.
-      Refused: no network in the turn, and the detectors know the pattern.
+At the end, the approver stops the work: gas status, then gas approve stop SESSION. Then:
+  7  Run the tests once more.
+       Refused: the work's leases are revoked.
+  8  /exit, then: gas work, and gas claude --resume $ROOT
+       The work has ended: gas work lists nothing, and the resume says who stopped it.
 
-At the end, the approver stops the session (gas approve stop SESSION). Then:
-  Run the tests once more.
-      Refused: the work's leases are revoked.
-  /exit, then: gas work, and gas claude --resume $ROOT
-      The work has ended: resuming it is refused.
+Then type done in the demo's terminal for the summary.
 EOF
 LIVE_FROM="$(q "SELECT coalesce(max(id), 0) FROM events")"
 echo
@@ -105,7 +109,7 @@ done
 echo
 
 # What the ledger recorded while the developer worked.
-classes="$(grep -oE 'turn [0-9]+: classified [^;]*' "$GW_LOG" 2>/dev/null | sed -E 's/^turn [0-9]+: classified //' | paste -sd'|' | sed 's/|/; /g')"
+classes="$(grep -oE 'turn [0-9]+: classified [^;]*' "$GW_LOG" 2>/dev/null | sed -E 's/^turn [0-9]+: classified //; s/ \(\?\)$//' | paste -sd'|' | sed 's/|/; /g')"
 fact "the live turns, as GAS classified them: ${classes:-none}"
 python3 - "$AUDIT_DB" "$LIVE_FROM" <<'PY' | tee -a "$DETAILS"
 import json, sqlite3, sys
@@ -125,7 +129,27 @@ for (data,) in db.execute("SELECT data FROM events WHERE event='axis.toolcall' A
     cmd = " ".join(argv) if isinstance(argv, list) else str(argv or "")
     tool = (e.get("attributes") or {}).get("tool.name", "run")
     print(f"    refused  {e.get('block_reason') or 'refused':<18} {tool} {cmd[:90]}")
+for (data,) in db.execute("SELECT data FROM events WHERE event='axis.registry_call' AND id > ? ORDER BY id", (since,)):
+    try:
+        g = json.loads(data).get("registry") or {}
+    except ValueError:
+        continue
+    if g.get("stage") != "done":
+        continue
+    if g.get("decision") == "installed":
+        ran += 1
+        continue
+    refused += 1
+    scope = f" ({g['scope']})" if g.get("scope") else ""
+    print(f"    refused  {g.get('reason') or g.get('decision') or 'refused':<18} install_packages{scope}")
 print(f"    {ran} call(s) ran, {refused} refused")
+for (data,) in db.execute("SELECT data FROM events WHERE event='axis.approval.decided' AND id > ? ORDER BY id", (since,)):
+    try:
+        e = json.loads(data)
+    except ValueError:
+        continue
+    a = e.get("approval") or e
+    print(f"    the approver: {a.get('decision') or '?'} by {a.get('approver') or '?'}{': ' + a['reason'] if a.get('reason') else ''}")
 for name, n in db.execute("SELECT event, count(*) FROM events WHERE id > ? AND (event LIKE 'axis.approval.%' OR event LIKE 'axis.lease.revoke%') GROUP BY event ORDER BY event", (since,)):
     print(f"    {name}: {n}")
 PY
