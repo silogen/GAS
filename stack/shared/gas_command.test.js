@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +25,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
   for (const args of [[], ["start"], ["status", "extra"], ["work", "extra"]]) {
     const r = gas(args);
     assert.equal(r.code, 2, args.join(" "));
-    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \| gas status \| gas work \| gas approve/, args.join(" "));
+    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
   }
 });
 
@@ -48,13 +48,14 @@ test("gas claude: nothing, --new-work or --resume LEASE; a stray or missing argu
   for (const [args, why] of [
     [["typo"], /gas claude: typo is not an option/],
     [[""], /gas claude:  is not an option/],
-    [["--new-work", "typo"], /--new-work takes nothing after it \(typo\)/],
-    [["--new-work", "--resume", "lease-1"], /--new-work takes nothing after it/],
+    [["--new-work", "typo"], /--new-work takes no argument \(typo is extra\)/],
+    [["--new-work", "--resume", "lease-1"], /one of --new-work or --resume LEASE \(--resume is extra\)/],
+    [["--new-work", "--new-work"], /one of --new-work or --resume LEASE \(--new-work is extra\)/],
     [["--resume"], /--resume needs a LEASE/],
     [["--resume", ""], /--resume needs a LEASE/],
     [["--resume", "--new-work"], /--resume needs a LEASE/],
     [["--resume", "lease-1", "typo"], /--resume takes one LEASE \(typo is extra\)/],
-    [["--resume", "lease-1", "--new-work"], /--resume takes one LEASE/],
+    [["--resume", "lease-1", "--new-work"], /one of --new-work or --resume LEASE \(--new-work is extra\)/],
   ]) {
     const r = gas(["claude", ...args]);
     assert.equal(r.code, 2, JSON.stringify(args));
@@ -63,6 +64,46 @@ test("gas claude: nothing, --new-work or --resume LEASE; a stray or missing argu
   }
   for (const args of [[], ["--new-work"], ["--resume", "lease-1"]]) {
     assert.match(gas(["claude", ...args]).err, /needs a terminal/, `${JSON.stringify(args)} parses`);
+  }
+});
+
+test("gas claude --project: one existing directory, beside --new-work or --resume LEASE; anything else is refused before the door", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-command-"));
+  try {
+    const checkout = join(dir, "checkout");
+    const file = join(dir, "file");
+    mkdirSync(checkout);
+    writeFileSync(file, "");
+    for (const [args, why] of [
+      [["--project"], /--project needs a DIR/],
+      [["--project", ""], /--project needs a DIR/],
+      [["--project", "--new-work"], /--project needs a DIR/],
+      [["--new-work", "--project"], /--project needs a DIR/],
+      [["--project", join(dir, "missing")], /--project .*missing: not a directory/],
+      [["--project", file], /--project .*file: not a directory/],
+      [["--project", checkout, "typo"], /--project takes one DIR \(typo is extra\)/],
+      [["--project", checkout, "--project", checkout], /one --project DIR \(--project is extra\)/],
+      [["--project", checkout, "--interactive"], /unknown option --interactive/],
+      [[`--project=${checkout}`], /unknown option --project=/],
+      [["--new-work", "--project", checkout, "--resume", "lease-1"], /one of --new-work or --resume LEASE \(--resume is extra\)/],
+      [["--resume", "lease-1", "--project", checkout, "typo"], /--project takes one DIR \(typo is extra\)/],
+    ]) {
+      const r = gas(["claude", ...args]);
+      assert.equal(r.code, 2, JSON.stringify(args));
+      assert.match(r.err, why, JSON.stringify(args));
+      assert.doesNotMatch(r.err, /needs a terminal/, `${JSON.stringify(args)} is refused before anything else`);
+    }
+    for (const args of [
+      ["--project", checkout],
+      ["--new-work", "--project", checkout],
+      ["--project", checkout, "--new-work"],
+      ["--resume", "lease-1", "--project", checkout],
+      ["--project", checkout, "--resume", "lease-1"],
+    ]) {
+      assert.match(gas(["claude", ...args]).err, /needs a terminal/, `${JSON.stringify(args)} parses`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
