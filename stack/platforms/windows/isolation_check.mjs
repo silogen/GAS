@@ -52,7 +52,8 @@ const dial = (pipe) =>
 
 if (mode === "low") {
   const groups = execFileSync("whoami", ["/groups"], { encoding: "utf8" });
-  check(/Mandatory Label\\Low Mandatory Level/.test(groups), "runs at low integrity");
+  // The label's name is in the system's language; its SID is not.
+  check(/\bS-1-16-4096\b/.test(groups), "runs at low integrity");
   try {
     closeSync(openSync(opts.ledger, "r+"));
     check(false, `the ledger cannot be written (${opts.ledger})`, "opened for writing");

@@ -164,6 +164,9 @@ func me(t *testing.T) *windows.SID {
 	return sid
 }
 
+// What the low child prints for a refused pipe, in this system's language.
+var accessDenied = windows.ERROR_ACCESS_DENIED.Error()
+
 func TestALowProcessReachesTheRelayButNotThePipeBehindIt(t *testing.T) {
 	public, private := testPipe(t, "public"), testPipe(t, "private")
 	mediumServer(t, private, "medium")
@@ -174,7 +177,7 @@ func TestALowProcessReachesTheRelayButNotThePipeBehindIt(t *testing.T) {
 	if !strings.Contains(out, public+": answered medium") {
 		t.Errorf("a low process does not reach the relay:\n%s", out)
 	}
-	if !strings.Contains(out, private+": open") || !strings.Contains(out, "Access is denied") {
+	if !strings.Contains(out, private+": open") || !strings.Contains(out, accessDenied) {
 		t.Errorf("a low process reaches the pipe behind the relay:\n%s", out)
 	}
 }
@@ -197,14 +200,14 @@ func TestALowProcessCannotServeOrOpenTheHelpersPipe(t *testing.T) {
 	listenSDDL(t, medium, pipeSDDL(me(t)))
 	listenSDDL(t, low, lowPipeSDDL(me(t)))
 	out, _ := startLow(t, "OVMM_TEST_LOW_INSTANCE="+medium+";"+low, true)
-	if !strings.Contains(out, medium+": instance Access is denied") {
+	if !strings.Contains(out, medium+": instance "+accessDenied) {
 		t.Errorf("a low process serves the helper's pipe:\n%s", out)
 	}
 	if !strings.Contains(out, low+": instance served") {
 		t.Errorf("a low process cannot serve the gateway's pipe either, so this test shows nothing:\n%s", out)
 	}
 	out, _ = startLow(t, "OVMM_TEST_LOW_DIAL="+medium, true)
-	if !strings.Contains(out, medium+": open") || !strings.Contains(out, "Access is denied") {
+	if !strings.Contains(out, medium+": open") || !strings.Contains(out, accessDenied) {
 		t.Errorf("a low process opens the helper's pipe:\n%s", out)
 	}
 }

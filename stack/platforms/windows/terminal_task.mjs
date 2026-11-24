@@ -27,7 +27,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { StringDecoder } from "node:string_decoder";
 
-import { attachTerminal, encodeFrame, FRAME, resizeFrame } from "../../isolation_sandbox/client/terminal.js";
+import { attachTerminal, keyFrames, resizeFrame } from "../../isolation_sandbox/client/terminal.js";
 
 const require = createRequire(import.meta.url);
 const Database = require("better-sqlite3");
@@ -105,7 +105,9 @@ socket.on("close", () => {
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const send = (text) => socket.write(encodeFrame(FRAME.DATA, Buffer.from(text, "utf8")));
+const send = (text) => {
+  for (const f of keyFrames(Buffer.from(text, "utf8"))) socket.write(f);
+};
 await sleep(500);
 socket.write(resizeFrame({ rows: 40, cols: 120 }));
 const db = new Database(opts.db, { readonly: true, fileMustExist: true });
