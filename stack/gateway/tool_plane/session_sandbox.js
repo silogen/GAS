@@ -803,6 +803,12 @@ export class SessionSandboxExecutor {
     return this.leases.has(leaseId);
   }
 
+  /** Whether the lease's next call brings its directory in from the host's
+   *  copy, which holds nothing sync-back refuses (a .venv). */
+  fresh(leaseId) {
+    return !this.leases.has(leaseId) && !this.unsynced.has(leaseId) && !this.#held(leaseId);
+  }
+
   /** Syncs the lease's directory back to the host without releasing it. */
   syncLease(leaseId) {
     return this.#serial(() => this.#syncLease(leaseId));

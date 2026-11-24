@@ -441,8 +441,10 @@ export function createUnifiedGateway({
     sessionId: identity.session,
     stateRoot,
     log,
-    onRelease: (released) =>
-      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+    onRelease: (released) => {
+      registryTool?.released(released.leaseId);
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
+    },
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
     onViewCopyBack: (copied) => nativeView?.copied(copied),
@@ -2186,6 +2188,7 @@ export function createUnifiedGateway({
         emitApproval,
         requester,
         runTool,
+        fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
         fetchImpl: registryFetch,
         log,
       });
@@ -2261,6 +2264,7 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+    if (registryTool) await registryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (!channelLeaseId && out.event?.block_reason === "authority_changed" && readmitTurn()) out = await once();

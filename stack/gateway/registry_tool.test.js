@@ -21,7 +21,7 @@ import { FACTS_COMMAND, FACTS_MARKER, INSTALLED_MARKER } from "../shared/registr
 import { fakeIndex, sha256Hex, wheel } from "../shared/registry/test_fixtures.js";
 import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
 import { harnessConfigDir } from "../shared/work_conversation.js";
-import { createRegistryTool } from "./registry_tool.js";
+import { createRegistryTool, restoreArgs } from "./registry_tool.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
 
 const PROJECTS = {
@@ -35,7 +35,7 @@ const LOCK = ["requests==2.34.2", "idna==3.20", "certifi==2026.10.23"]
   .map((pin, i) => `${pin} --hash=sha256:${sha(["requests", "idna", "certifi"][i])}`)
   .join("\n");
 
-async function world(fn, { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal" } = {}) {
+async function world(fn, { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "registry-tool-"));
   try {
     const [claim] = normalizeEgress([
@@ -71,8 +71,22 @@ async function world(fn, { tainted = false, scopes = [], judge = async () => ({}
     const runs = [];
     const approvals = [];
     const stateRoot = join(dir, "state");
-    const env = { GAS_REGISTRY_HOP: "on", GAS_CONVERSATIONS_DIR: join(dir, "conversations"), GAS_REGISTRY_CACHE: join(dir, "cache") };
+    const env = { GAS_REGISTRY_HOP: "on", GAS_CONVERSATIONS_DIR: join(dir, "conversations"), GAS_REGISTRY_CACHE: join(dir, "cache"), ...extraEnv };
     const idx = fakeIndex(PROJECTS);
+    // As the gateway runs a call: the rebuild first, then the call brings the turn's lease into the sandbox.
+    const inSandbox = new Set();
+    const gateway = async () => {
+      await tool.restore();
+      inSandbox.add(identity.turnLeaseId);
+    };
+    const call = async (command) => {
+      await gateway();
+      runs.push({ command, turnLeaseId: identity.turnLeaseId });
+    };
+    const leave = (id) => {
+      inSandbox.delete(id);
+      tool.released(id);
+    };
     const tool = createRegistryTool({
       env,
       auditDb: join(dir, "audit.db"),
@@ -92,8 +106,10 @@ async function world(fn, { tainted = false, scopes = [], judge = async () => ({}
       taintSummary: (t) => (t ? { taint_id: t.taint_id } : null),
       emitApproval: () => {},
       fetchImpl: idx.fetch,
+      fresh: (id) => !inSandbox.has(id),
       runTool: async (command, _exec, _harness, _authority, leaseId) => {
-        runs.push({ command, leaseId });
+        await gateway();
+        runs.push({ command, leaseId, turnLeaseId: identity.turnLeaseId });
         if (command === FACTS_COMMAND) {
           const facts = `${FACTS_MARKER}${JSON.stringify({ version: [3, 12, 3], machine: "x86_64", libc: "glibc 2.39", release: "6.1" })}`;
           return { ran: true, result: { code: 0, stdout: facts, stdoutRaw: `[axis] trace: exec\n${facts}\n[axis] trace: exit 0\n` } };
@@ -108,7 +124,7 @@ async function world(fn, { tainted = false, scopes = [], judge = async () => ({}
       },
     });
     const rows = () => events.filter((e) => e.event === "axis.registry_call").map((e) => e.registry);
-    await fn({ dir, env, tool, runs, rows, approvals, idx });
+    await fn({ dir, env, tool, runs, rows, approvals, idx, identity, leases, call, leave, inSandbox });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -199,4 +215,126 @@ test("the policy authority: no answer refuses; an alert holds the request for th
     },
     { judge: async () => ({ admissionEngine: { name: "defenseclaw", reachable: true, verdict: "admit", reason: "alert", rule_ids: ["PKG-TYPO"] } }) },
   );
+});
+
+const NEXT = ["L-next", { lease_id: "L-next", state: "ACTIVE", envelope: "ExecuteLocal", egress: [] }];
+
+test("a turn lease that comes in from the host's copy gets the session's installs again, asking nobody, once until it leaves the sandbox", async () => {
+  await world(
+    async ({ tool, rows, approvals, identity, idx, call, leave, inSandbox }) => {
+      assert.equal(tool.restore(), null, "nothing installed yet: nothing to rebuild");
+      assert.match(await tool.installPackages({ packages: ["requests>=2"], environment: ".venv-app" }), /^installed/);
+      const before = rows().length;
+      const fetched = idx.calls.filter((u) => u.endsWith(".whl")).length;
+
+      identity.turnLeaseId = "L-next";
+      inSandbox.add("L-next");
+      assert.equal(tool.restore(), null, "a lease already in the sandbox keeps its own");
+      inSandbox.delete("L-next");
+      await call("python -c 'import requests'");
+      const [receipt, done] = rows().slice(before);
+      assert.deepEqual(
+        [receipt.stage, receipt.restore, done.stage, done.restore, done.decision, done.lease_id, done.turn_lease_id, done.environment],
+        ["receipt", true, "done", true, "installed", "L-dep", "L-next", ".venv-app"],
+      );
+      assert.deepEqual(done.requested, ["requests==2.34.2"], "the name asked for, pinned to the version installed");
+      assert.deepEqual(done.installed.map((i) => i.name).sort(), ["certifi", "idna", "requests"]);
+      assert.equal(idx.calls.filter((u) => u.endsWith(".whl")).length, fetched, "every wheel from the cache");
+      assert.deepEqual(approvals, []);
+
+      await call("python -c 'import requests'");
+      assert.equal(rows().length, before + 2, "once while the lease stays in the sandbox");
+      leave("L-next");
+      await call("python -c 'import requests'");
+      assert.equal(rows().filter((r) => r.restore && r.stage === "done").length, 2, "again after it left the sandbox");
+    },
+    { leases: [NEXT] },
+  );
+});
+
+test("the model's install as a fresh lease's first call comes after the rebuild, each receipt directly followed by its done row", async () => {
+  await world(
+    async ({ tool, rows, identity }) => {
+      await tool.installPackages({ packages: ["requests"] });
+      const before = rows().length;
+      identity.turnLeaseId = "L-next";
+      assert.match(await tool.installPackages({ packages: ["idna"], environment: ".venv-more" }), /^installed/);
+      assert.deepEqual(
+        rows().slice(before).map((r) => [r.stage, r.restore === true, r.environment]),
+        [["receipt", true, ".venv"], ["done", true, ".venv"], ["receipt", false, ".venv-more"], ["done", false, ".venv-more"]],
+      );
+    },
+    { leases: [NEXT] },
+  );
+});
+
+test("a rebuild asks nobody: what the policy authority holds is refused and recorded, and the model's own install asks as before", async () => {
+  await world(
+    async ({ tool, rows, approvals, identity, call }) => {
+      assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed/);
+      assert.equal(approvals.length, 1, "the model's install was held for the approver");
+      identity.turnLeaseId = "L-next";
+      await call("python -c 'import requests'");
+      const done = rows().pop();
+      assert.deepEqual([done.restore, done.decision, done.reason, done.turn_lease_id], [true, "refused", "restore_needs_approval", "L-next"]);
+      assert.equal(approvals.length, 1, "nobody was asked again");
+      assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed/);
+      assert.equal(approvals.length, 2);
+    },
+    {
+      leases: [NEXT],
+      judge: async () => ({ admissionEngine: { name: "defenseclaw", reachable: true, verdict: "admit", reason: "alert", rule_ids: ["PKG-TYPO"] } }),
+    },
+  );
+});
+
+test("no rebuild into a turn that cannot install, or with GAS_REGISTRY_RESTORE=off", async () => {
+  await world(
+    async ({ tool, rows, runs, identity, call }) => {
+      await tool.installPackages({ packages: ["requests"] });
+      const before = rows().length;
+      identity.turnLeaseId = "L-read";
+      await call("ls");
+      assert.equal(rows().length, before, "nothing recorded");
+      assert.deepEqual(runs.filter((r) => r.turnLeaseId === "L-read").map((r) => r.command), ["ls"], "nothing run but the call");
+    },
+    { leases: [["L-read", { lease_id: "L-read", state: "ACTIVE", envelope: "ReadOnly", egress: [] }]] },
+  );
+  await world(
+    async ({ tool, rows, identity, call }) => {
+      await tool.installPackages({ packages: ["requests"] });
+      const before = rows().length;
+      identity.turnLeaseId = "L-next";
+      await call("ls");
+      assert.equal(rows().length, before);
+    },
+    { leases: [NEXT], env: { GAS_REGISTRY_RESTORE: "off" } },
+  );
+});
+
+test("calls that arrive while a rebuild runs wait for it, and run after its install", async () => {
+  await world(
+    async ({ tool, runs, rows, identity, call }) => {
+      await tool.installPackages({ packages: ["requests"] });
+      identity.turnLeaseId = "L-next";
+      await Promise.all([call("first"), call("second")]);
+      assert.deepEqual(rows().filter((r) => r.restore && r.stage === "done").map((r) => r.decision), ["installed"], "one rebuild");
+      const order = runs.filter((r) => r.turnLeaseId === "L-next").map((r) => (r.command.includes("pip install") ? "install" : r.command));
+      assert.deepEqual(order, ["install", "first", "second"]);
+    },
+    { leases: [NEXT] },
+  );
+});
+
+test("restoreArgs: the names asked for, pinned to what was installed, or the same lockfile", () => {
+  const installed = [{ name: "Requests", version: "2.34.2" }, { name: "idna", version: "3.20" }];
+  assert.deepEqual(
+    restoreArgs({}, { decision: "installed", kind: "names", environment: ".venv", requested: ["requests[socks]>=2", "absent"], installed }),
+    { packages: ["requests[socks]==2.34.2"], environment: ".venv" },
+  );
+  assert.deepEqual(
+    restoreArgs({ lockfile: "requirements.txt" }, { decision: "installed", kind: "lockfile", environment: ".venv-t" }),
+    { lockfile: "requirements.txt", environment: ".venv-t" },
+  );
+  assert.equal(restoreArgs({}, { decision: "refused", kind: "names" }), null);
 });

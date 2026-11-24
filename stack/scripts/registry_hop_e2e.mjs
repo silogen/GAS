@@ -290,8 +290,8 @@ async function openSession(name, { catalog, approver, repo, launch = null, conve
         text,
         at,
         added,
-        receipt: added.find((r) => r?.stage === "receipt") ?? null,
-        done: added.find((r) => r?.stage === "done") ?? null,
+        receipt: added.find((r) => r?.stage === "receipt" && !r.restore) ?? null,
+        done: added.find((r) => r?.stage === "done" && !r.restore) ?? null,
         fetched: fetches.slice(at.fetches),
         asked: approver.seen.slice(at.asked),
       };
@@ -487,11 +487,18 @@ async function plainSession(approver, catalog) {
     );
 
     await s.turn("fix and patch and edit the code, then run the tests");
-    const fresh = await s.run("test ! -e .venv");
+    const rowsBefore = s.registryRows().length;
+    const atRebuild = { wheels: wheelCount(), asked: approver.seen.length };
+    const rebuiltImport = await s.run(IMPORT_REQUESTS);
+    const remediation = s.leases().turn;
+    const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
     check(
-      "other authority: the Remediation turn's new lease starts from the host's copy, with no .venv",
-      s.leases().turn !== L.turn && fresh.ran && fresh.code === 0,
-      fresh.ran ? `exit ${fresh.code}` : fresh.text,
+      "other authority: before the Remediation turn's first call, its new lease gets the session's install again, asking nobody and fetching no wheel, and .venv imports requests",
+      remediation !== L.turn && rebuiltImport.code === 0 && rebuilt.length === 1 && rebuilt[0].decision === "installed" &&
+        rebuilt[0].turn_lease_id === remediation && JSON.stringify(rebuilt[0].requested) === JSON.stringify([`requests==${version}`]) &&
+        wheelCount() === atRebuild.wheels && approver.seen.length === atRebuild.asked,
+      `lease ${remediation} (was ${L.turn}), exit ${rebuiltImport.code}; rebuild ${JSON.stringify(rebuilt.map((r) => [r.decision, r.reason, r.turn_lease_id, r.requested]))}; ` +
+        `wheels ${wheelCount() - atRebuild.wheels}, asked ${approver.seen.length - atRebuild.asked}; ${rebuiltImport.stderr}`,
     );
     const second = await s.install({ packages: ["requests"], environment: ".venv-turn2" });
     const L2 = s.leases();
@@ -661,7 +668,7 @@ async function strictSession(approver, catalog) {
 /** A real harness's session, after it ended: --verify-run <audit.db> <state root>. */
 function verifyRun(auditDb, stateRoot) {
   console.log("== A real Claude Code session");
-  const done = ledger(auditDb, "axis.registry_call").map((d) => d.registry).filter((r) => r?.stage === "done");
+  const done = ledger(auditDb, "axis.registry_call").map((d) => d.registry).filter((r) => r?.stage === "done" && !r.restore);
   const installed = done.find((r) => r.decision === "installed" && (r.installed ?? []).some((i) => norm(i.name) === "requests"));
   check("the model's install_packages call installed requests", Boolean(installed), JSON.stringify(done.map((r) => [r.decision, r.reason])));
   const calls = ledger(auditDb, "axis.toolcall").map((c) => ({ argv: JSON.stringify(c.command?.argv_redacted ?? ""), exit: c.result?.exit }));

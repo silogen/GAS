@@ -12,7 +12,17 @@
 // authority's verdict, the approver, a durable receipt before anything is
 // fetched, the turn lease's inbox, the install as a run under the turn lease,
 // and the ledger.
+//
+// Sync-back never brings a .venv to the host, so a turn lease whose directory
+// comes into the sandbox from the host's copy (a new lease, a sandbox closed
+// idle, a lease after a lost sandbox) has none. Unless GAS_REGISTRY_RESTORE=off,
+// before that lease's first call the session's earlier installs run again
+// into it: the same hop under the leases the turn holds now, each check
+// again, from the cache, with the approver never asked. What would need
+// approval, or what the turn may not install, is refused and recorded, and
+// the model's own install_packages asks for it as before.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join, parse as parsePath, resolve } from "node:path";
 
@@ -24,6 +34,7 @@ import { FACTS_COMMAND, parseFacts, runRegistryHop } from "../shared/registry/ho
 import { createIndexClient } from "../shared/registry/index_client.js";
 import { createQuarantine } from "../shared/registry/quarantine.js";
 import { refuse } from "../shared/registry/refusal.js";
+import { normalizeName, parseRequirement } from "../shared/registry/requirements.js";
 import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
 import { conversationsDir, harnessConfigDir, readBinding } from "../shared/work_conversation.js";
 import { admissionCwd } from "./tool_plane/admission.js";
@@ -33,6 +44,23 @@ import { buildRegistryCallEvent } from "./tool_plane/sqlite_events.js";
 const MAX_LOCKFILE = 4 * 1024 * 1024;
 
 export const registryHopOn = (env = {}) => String(env.GAS_REGISTRY_HOP ?? "").trim() === "on";
+export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?? "").trim().toLowerCase() !== "off";
+
+/** What a rebuild asks for to install again what one call installed: the
+ *  names the model asked for, each pinned to the version installed (their
+ *  dependencies resolve again), or the same lockfile. Null when nothing was. */
+export function restoreArgs(args, rec) {
+  if (rec?.decision !== "installed") return null;
+  if (rec.kind === "lockfile") return { lockfile: args.lockfile, environment: rec.environment };
+  const versions = new Map((rec.installed ?? []).map((i) => [normalizeName(i.name), i.version]));
+  const packages = [];
+  for (const spec of rec.requested ?? []) {
+    const r = parseRequirement(spec);
+    const version = versions.get(r.key);
+    if (version) packages.push(`${r.name}${r.extras.length ? `[${r.extras.join(",")}]` : ""}==${version}`);
+  }
+  return packages.length ? { packages, environment: rec.environment } : null;
+}
 
 export const INSTALL_PACKAGES_DESCRIPTION =
   "Install Python packages into a virtual environment in the workspace, through GAS: GAS resolves and fetches them on the host " +
@@ -63,12 +91,21 @@ export function createRegistryTool({
   emitApproval,
   requester = () => null,
   runTool,
+  fresh = () => false,
   fetchImpl = undefined,
   log = () => {},
 }) {
   const cacheRoot = registryCacheRoot(auditDb, env);
   const tools = new Map();
   let facts = null;
+  const restoreOn = registryRestoreOn(env);
+  /** @type {Map<string, object>} the session's installs, oldest first, each as a rebuild asks for it */
+  const installs = new Map();
+  /** Turn leases a rebuild was tried for since they last came into the sandbox. */
+  const tried = new Set();
+  /** Set while a hop runs: its own calls are not rebuilt before. */
+  const inHop = new AsyncLocalStorage();
+  let restoring = null;
 
   const record = (rec) => {
     const out = emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildRegistryCallEvent(identity, rec) });
@@ -190,20 +227,37 @@ export function createRegistryTool({
 
   /** One install_packages call. Returns the text the model reads. */
   async function installPackages(args, harness = null) {
+    await restore(harness);
+    const out = await inHop.run(true, () => hop(args, harness));
+    const again = restoreArgs(args, out.record);
+    if (again) {
+      const key = JSON.stringify(again);
+      installs.delete(key);
+      installs.set(key, again);
+    }
+    return out.text;
+  }
+
+  /** The hop under the leases this turn holds: { text, record }, the record
+   *  null when refused before the hop. A rebuild (`restore`) asks nobody and
+   *  is marked so in the ledger. */
+  async function hop(args, harness, { restore = false } = {}) {
+    const mark = restore ? { restore: true } : {};
     const found = registryLease();
     if (!found) {
-      record({ stage: "done", decision: "refused", reason: "no_registry_lease", tainted: Boolean(isTainted()) });
-      return "[blocked] install_packages refused: no lease this turn carries a registry route (the catalog's registry row was not admitted for this request)\n";
+      record({ stage: "done", ...mark, decision: "refused", reason: "no_registry_lease", tainted: Boolean(isTainted()) });
+      return { text: "[blocked] install_packages refused: no lease this turn carries a registry route (the catalog's registry row was not admitted for this request)\n", record: null };
     }
     const turn = turnLease();
     if (!turn.leaseId) {
-      record({ stage: "done", decision: "refused", reason: turn.reason, lease_id: found.leaseId, tainted: Boolean(isTainted()) });
-      return turn.reason === "read_only_turn"
+      record({ stage: "done", ...mark, decision: "refused", reason: turn.reason, lease_id: found.leaseId, tainted: Boolean(isTainted()) });
+      const text = turn.reason === "read_only_turn"
         ? `[blocked] install_packages refused: this turn is ${turn.envelope ?? "ReadOnly"}, and an install changes the workspace\n`
         : "[blocked] install_packages refused: this turn has no lease to install under\n";
+      return { text, record: null };
     }
     const registry = found.claim;
-    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId };
+    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...mark };
     const { index, quarantine } = toolsFor(registry);
     const out = await runRegistryHop(args, {
       registry,
@@ -214,7 +268,11 @@ export function createRegistryTool({
       index,
       quarantine,
       consult,
-      approve: (request) => approve(request, registry),
+      approve: restore
+        ? async ({ items }) => {
+            throw refuse("restore_needs_approval", `a rebuild installs only what needs nobody's approval, and these do: ${items.map((i) => i.name).join(", ")}`);
+          }
+        : (request) => approve(request, registry),
       receipt: async (summary) => {
         const id = randomUUID();
         if (!record({ stage: "receipt", receipt: id, ...where, ...summary })) {
@@ -226,9 +284,39 @@ export function createRegistryTool({
       install: (command) => install(command, harness),
       record: (rec) => record({ stage: "done", ...where, ...rec }),
     });
-    log(`install_packages: ${out.record.decision}${out.record.reason ? ` (${out.record.reason})` : ""}`);
-    return out.text;
+    log(`install_packages${restore ? " (rebuild)" : ""}: ${out.record.decision}${out.record.reason ? ` (${out.record.reason})` : ""}`);
+    return out;
   }
 
-  return { installPackages };
+  /**
+   * Before a call: when the turn's lease comes into the sandbox from the
+   * host's copy on it (`fresh(leaseId)`), the session's earlier installs run
+   * again into it, once until the lease leaves the sandbox. Calls that arrive
+   * meanwhile wait; a hop's own calls go straight through.
+   */
+  function restore(harness = null) {
+    if (!restoreOn || !installs.size || inHop.getStore()) return null;
+    if (restoring) return restoring;
+    const leaseId = identity.turnLeaseId;
+    if (!leaseId || tried.has(leaseId) || !fresh(leaseId)) return null;
+    tried.add(leaseId);
+    // A turn that cannot install has nothing to rebuild into.
+    if (!registryLease() || !turnLease().leaseId) return null;
+    restoring = inHop
+      .run(true, async () => {
+        for (const args of [...installs.values()]) await hop(args, harness, { restore: true });
+      })
+      .catch((e) => log(`install_packages (rebuild): ${e.message || e}`))
+      .finally(() => {
+        restoring = null;
+      });
+    return restoring;
+  }
+
+  /** `leaseId` left the sandbox: its next import comes from the host's copy again. */
+  function released(leaseId) {
+    tried.delete(leaseId);
+  }
+
+  return { installPackages, restore, released };
 }

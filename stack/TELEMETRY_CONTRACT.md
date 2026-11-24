@@ -1302,7 +1302,18 @@ installed), and:
   `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
-  `no_pin`, `no_registry_lease`, `read_only_turn`) and `message`.
+  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`)
+  and `message`.
+
+A rebuild writes the same rows with `restore: true` on both. Sync-back never
+brings a `.venv` to the host, so when a turn's lease comes into the sandbox
+from the host's copy (a new lease, a sandbox closed idle), the gateway runs the
+session's earlier installs again into it before that lease's first call,
+unless `GAS_REGISTRY_RESTORE=off`. Each asks for the names the model asked for,
+pinned to the versions installed, or the same lockfile, under the leases the
+turn holds now, with every check again. Nobody is asked: what would need the
+approver is refused as `restore_needs_approval`. A turn that cannot install
+(no registry claim, or `ReadOnly`) gets no rebuild and no row.
 
 The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
