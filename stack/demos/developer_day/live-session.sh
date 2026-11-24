@@ -71,6 +71,12 @@ At the end, the approver stops the work: gas status, then gas approve stop SESSI
 Then type done in the demo's terminal for the summary.
 EOF
 LIVE_FROM="$(q "SELECT coalesce(max(id), 0) FROM events")"
+# The board's story while the developer works: each message typed, and what
+# GAS did about it.
+python3 "$KIT/live-feed.py" "$AUDIT_DB" "$LIVE_FROM" "$RUN/evidence/stages.jsonl" \
+  "$CLAUDE_CONFIG_DIR/projects/*/*.jsonl" 2>>"$OUT/live-feed.err" &
+FEED_PID=$!
+PIDS+=("$FEED_PID")
 echo
 rule
 echo "  THE DEVELOPER'S TERMINAL (a second ssh to Halo as $USER; a large font)"
@@ -106,6 +112,8 @@ while :; do
   [ "$ans" = done ] && break
   echo "  (still running: type done to end the session)"
 done
+sleep 1.5
+kill "$FEED_PID" 2>/dev/null
 echo
 
 # What the ledger recorded while the developer worked.

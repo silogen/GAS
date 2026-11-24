@@ -519,6 +519,14 @@ rm -rf "$OUT" "$RUN"
 mkdir -p "$OUT" "$RUN/evidence"
 if [ "$LIVE" = 1 ]; then
   STAGE_TITLES="Start|Yesterday|Your session, live"
+  # flow-live.json's acts and stages over flow.json's units and turn.
+  python3 - "$KIT/../halo_showcase/flow-live.json" "$RUN/flow.json" <<'PY' || die "could not merge flow-live.json"
+import json, os, sys
+live = json.load(open(sys.argv[1]))
+base = json.load(open(os.path.join(os.path.dirname(sys.argv[1]), live.pop("extends"))))
+json.dump({**base, **live}, open(sys.argv[2], "w"), indent=1)
+PY
+  FLOW="$RUN/flow.json"
 else
   STAGE_TITLES="$(sed -n 's/^stage [0-9]* "\([^"]*\)".*/\1/p' "${BASH_SOURCE[0]}" | paste -sd'|')"
 fi
@@ -566,8 +574,17 @@ if [ -s "$BOARD_PID_FILE" ]; then
   ps -o args= -p "$old" 2>/dev/null | grep -q guard_board.mjs && kill "$old" 2>/dev/null && sleep 0.5
   rm -f "$BOARD_PID_FILE"
 fi
-if [ "${BOARD:-1}" = 1 ] && [ -e "$STACK/demos/halo_showcase/guard_board.mjs" ]; then
-  setsid nohup node "$STACK/demos/halo_showcase/guard_board.mjs" --db "$RUN/audit.db" --evidence "$RUN/evidence" \
+BOARD_DIR="$STACK/demos/halo_showcase"
+# Live, the board is this kit's, beside the build's node_modules, with the
+# live flow: its stages are the live mode's, not the scripted demo's.
+if [ "$LIVE" = 1 ] && [ -e "$KIT/../halo_showcase/guard_board.mjs" ]; then
+  BOARD_DIR="$STACK/demos/halo_showcase_live"
+  mkdir -p "$BOARD_DIR"
+  cp "$KIT/../halo_showcase/guard_board.mjs" "$KIT/../halo_showcase/guard_board.html" "$BOARD_DIR/"
+  cp "$FLOW" "$BOARD_DIR/flow.json"
+fi
+if [ "${BOARD:-1}" = 1 ] && [ -e "$BOARD_DIR/guard_board.mjs" ]; then
+  setsid nohup node "$BOARD_DIR/guard_board.mjs" --db "$RUN/audit.db" --evidence "$RUN/evidence" \
     --port "$BOARD_PORT" >"$OUT/board.log" 2>&1 </dev/null &
   BOARD_PID=$!
   sleep 1
@@ -616,7 +633,7 @@ else
   [ -r "$GW_ENV" ] || die "no frontier settings at GW_ENV=$GW_ENV"
 fi
 for f in classifier-probe-halo.sh classifier_probe.mjs demo-interactive.catalog.json demo-mcp-servers.template.json demo-turn demo_turn_render.mjs swebench.py \
-  demo-claude demo-gas live-session.sh; do
+  demo-claude demo-gas live-session.sh live-feed.py; do
   [ -f "$KIT/$f" ] || die "no $f beside this script"
 done
 echo "  sudo, once: the GitHub MCP server's folder, the MCP launcher, the approver's account"
