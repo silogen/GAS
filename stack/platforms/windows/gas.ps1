@@ -806,6 +806,8 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:AXIS_USER = $env:USERNAME
   $env:AXIS_TENANT = "client-deskside"
   $env:LEMON_UPSTREAM = $Lemonade
+  # Node drops an upstream silent for 300 s; Qwen3 on a laptop can think longer.
+  if (-not $env:UPSTREAM_TIMEOUT_MS) { $env:UPSTREAM_TIMEOUT_MS = "1200000" }
   $env:LEMON_CLASSIFY = "on"
   if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
   $env:SANDBOX_SOCKET = $HelperGwPipe

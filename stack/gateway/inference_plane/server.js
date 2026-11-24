@@ -10,7 +10,9 @@
 // at this proxy instead of directly at Lemonade. Every request is forwarded
 // byte-for-byte to the upstream, except a tool result the ingress screen
 // withholds (GAS_INGRESS=on), which is replaced by a notice, and what
-// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. On the side
+// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. A streamed
+// response comes back as the upstream sent it, plus Anthropic's ping event
+// between events while the upstream is silent (GAS_SSE_PING_MS). On the side
 // it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
 //   1a. release    — place the harness release by the User-Agent; under
@@ -110,6 +112,9 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
 
 const USAGE_POLICY_TEXT = /usage[\s-]*policy/i;
 const USAGE_POLICY_LOG_CHARS = 400;
+
+const SSE_PING = 'event: ping\ndata: {"type": "ping"}\n\n';
+const NO_KEEPALIVE = { sent() {}, stop() {} };
 
 // A usage-policy refusal is a 400 whose provider error message says so.
 // Anthropic and Bedrock put that text on error.message; an AWS body uses a
@@ -233,7 +238,11 @@ export function createInferenceProxy({
       model: env.GAS_RESPONSES_MODEL || "",
       namespaces: String(env.GAS_RESPONSES_NAMESPACES || "keep").trim(),
     },
+    ssePingMs: env.GAS_SSE_PING_MS == null || String(env.GAS_SSE_PING_MS).trim() === "" ? 15_000 : Number(env.GAS_SSE_PING_MS),
   };
+  if (!Number.isInteger(cfg.ssePingMs) || cfg.ssePingMs < 0) {
+    throw new Error(`GAS_SSE_PING_MS must be a whole number of ms (0: no ping), got ${env.GAS_SSE_PING_MS}`);
+  }
   if (!["keep", "expand"].includes(cfg.responses.namespaces)) {
     throw new Error(`GAS_RESPONSES_NAMESPACES must be keep|expand, got ${cfg.responses.namespaces}`);
   }
@@ -943,12 +952,20 @@ export function createInferenceProxy({
     if (providerRefusal) {
       /* the one line is already written */
     } else if (translate && upstream.ok) {
+      // The whole OpenAI stream is read before it is translated, so a stream
+      // starts at once and pings while it is read.
+      let keepalive = NO_KEEPALIVE;
+      if (upstreamIsSSE) {
+        resHeaders["content-type"] = "text/event-stream";
+        res.writeHead(upstream.status, resHeaders);
+        keepalive = sseKeepalive(res);
+      }
       const oaiRaw = await upstream.text().catch(() => "");
+      keepalive.stop();
       let clientBody;
       if (upstreamIsSSE) {
         const meta = {};
         clientBody = openAISSEtoAnthropic(oaiRaw, reqInfo.model, meta);
-        resHeaders["content-type"] = "text/event-stream";
         parsed = parseAnthropicSSE(clientBody);
         if (!parsed.completionText && meta.completionText) parsed.completionText = meta.completionText;
       } else {
@@ -962,8 +979,8 @@ export function createInferenceProxy({
           const src = extractResponseJson(oai);
           if (src.completionText) parsed.completionText = src.completionText;
         }
+        res.writeHead(upstream.status, resHeaders);
       }
-      res.writeHead(upstream.status, resHeaders);
       if (nativeHold) {
         const held = upstreamIsSSE
           ? await nativeHold.relaySse([clientBody], (text) => res.write(text))
@@ -1017,7 +1034,7 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
+      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null, upstreamIsSSE);
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -1101,7 +1118,34 @@ export function createInferenceProxy({
 
   // `rewriter` ({ push(text), end() }, responses.js namespaceRestorer) hands
   // back what to write in place of what came.
-  async function streamAndCollect(upstream, res, rewriter = null) {
+  // A local model can think for minutes and send nothing meanwhile (Lemonade
+  // drops Qwen3's thinking from the stream), and the harness gives up on a
+  // silent stream and sends the request again. Pings go only between events
+  // and never into what is recorded.
+  function sseKeepalive(res) {
+    if (!cfg.ssePingMs) return NO_KEEPALIVE;
+    let between = true;
+    let timer = null;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (between && !res.writableEnded) res.write(SSE_PING);
+        arm();
+      }, cfg.ssePingMs);
+    };
+    arm();
+    return {
+      sent(buf) {
+        between = /\n\n$/.test(buf.subarray(-2).toString("latin1")) || /\r\n\r\n$/.test(buf.subarray(-4).toString("latin1"));
+        arm();
+      },
+      stop() {
+        clearTimeout(timer);
+      },
+    };
+  }
+
+  async function streamAndCollect(upstream, res, rewriter = null, sse = false) {
     const chunks = [];
     if (!upstream.body) {
       let txt = await upstream.text().catch(() => "");
@@ -1112,11 +1156,13 @@ export function createInferenceProxy({
     }
     const reader = upstream.body.getReader();
     const decoder = rewriter ? new TextDecoder() : null;
+    const keepalive = sse ? sseKeepalive(res) : NO_KEEPALIVE;
     const send = (out) => {
       if (!out) return;
       const buf = Buffer.from(out);
       chunks.push(buf);
       res.write(buf);
+      keepalive.sent(buf);
     };
     try {
       for (;;) {
@@ -1129,6 +1175,7 @@ export function createInferenceProxy({
       /* client/upstream hangup: end with what we have */
     }
     if (rewriter) send(rewriter.push(decoder.decode()) + rewriter.end());
+    keepalive.stop();
     res.end();
     return Buffer.concat(chunks).toString("utf8");
   }

@@ -254,6 +254,69 @@ test("streaming SSE: tees text back and records token usage", async () => {
   });
 });
 
+const PING = 'event: ping\ndata: {"type": "ping"}\n\n';
+
+test("a silent stream gets pings between events, never inside one, and none are recorded", async () => {
+  const start = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":0}}}\n\n';
+  const half = 'event: content_block_delta\ndata: {"type":"content_block_delta",';
+  const rest = '"delta":{"type":"text_delta","text":"thought"}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await withProxy({
+    upstreamHandler: async (req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(start);
+      await sleep(400);
+      res.write(half);
+      await sleep(400);
+      res.end(rest);
+    },
+    extraEnv: { GAS_SSE_PING_MS: "100" },
+    run: async ({ port, readEvents }) => {
+      const resp = await postJson(port, "/v1/messages", { model: "Qwen3-8B-GGUF", stream: true, messages: [{ role: "user", content: "hi" }] });
+      assert.equal(resp.status, 200);
+      const [afterStart, afterHalf] = resp.body.split(half);
+      assert.ok(afterStart.startsWith(start) && afterStart.slice(start.length).split(PING).every((s) => s === ""), "pings after the first event");
+      assert.ok(afterStart.includes(PING));
+      assert.equal(afterHalf, rest, "no ping inside an event");
+      assert.equal(resp.body.split(PING).join(""), start + half + rest);
+      await sleep(200);
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      assert.equal(call.result.completion_chars, "thought".length);
+      assert.equal(call.result.stop_reason, "end_turn");
+    },
+  });
+});
+
+test("a translated stream starts at once and pings while the OpenAI stream is read; GAS_SSE_PING_MS=0 sends none", async () => {
+  const oai = [
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}',
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}',
+    "data: [DONE]",
+    "",
+  ].join("\n\n");
+  for (const ping of ["100", "0"]) {
+    await withProxy({
+      upstreamHandler: async (req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        await new Promise((r) => setTimeout(r, 400));
+        res.end(oai);
+      },
+      extraEnv: { LEMON_TRANSLATE_LOCAL: "1", GAS_SSE_PING_MS: ping },
+      run: async ({ port, readEvents }) => {
+        const resp = await postJson(port, "/v1/messages", { model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "say ok" }] });
+        assert.equal(resp.status, 200);
+        assert.match(resp.headers["content-type"], /event-stream/);
+        assert.equal(resp.body.startsWith(PING), ping !== "0");
+        assert.match(resp.body.split(PING).join(""), /^event: message_start/);
+        await new Promise((r) => setTimeout(r, 200));
+        const call = (await readEvents()).find((e) => e.event === "llm.request");
+        assert.equal(call.result.completion_chars, 2);
+      },
+    });
+  }
+});
+
 test("non-message path is forwarded without emitting an event", async () => {
   await withProxy({
     upstreamHandler: (req, res) => {

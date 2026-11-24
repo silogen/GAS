@@ -210,19 +210,22 @@ managed device; enterprise policy may forbid virtualization.
 
 - **Lemonade's defaults do not fit Claude Code.** It loads a model with a
   4,096-token context, and Claude Code's first request is about 5,000
-  tokens, so it is refused. With Qwen3's thinking on, a reply on this GPU
-  took longer than Claude Code waits (about 5.5 minutes), and Claude Code
-  sent the request again from the start, so the turn never finished: the
-  gateway sends nothing back until the model's whole reply is in. Load the
-  model with a larger context and without thinking, once:
+  tokens, so it is refused. With Qwen3's thinking on, Lemonade streams
+  nothing while the model thinks, minutes on this GPU. The gateway sends
+  Claude Code a ping every 15 s meanwhile (`GAS_SSE_PING_MS`), and `start`
+  lets the model stay silent for 20 minutes (`UPSTREAM_TIMEOUT_MS`; Node's
+  default cut it at 300 s, and Claude Code sent the request again from the
+  start), so such a turn finishes, slowly. Load the model with a larger
+  context, and for faster turns without thinking, once:
 
   ```powershell
   lemonade load Qwen3-8B-GGUF --ctx-size 32768 --llamacpp-args "--reasoning-budget 0" --save-options
   ```
 
-  `e2e`'s turns then took 34 s and 25 s. `e2e` stops a turn as soon as its
-  model call is refused, three fail, or Claude Code shows the error it gave
-  up on, rather than after 600 s.
+  Without thinking, `e2e`'s turns took 34 s and 25 s; with it, about 3
+  minutes each. `e2e` stops a turn as soon as its model call is refused,
+  three fail, or Claude Code shows the error it gave up on, rather than
+  after 600 s.
 
 - **One terminal per session.** A second `claude` is refused while one is
   attached, as on Linux.
