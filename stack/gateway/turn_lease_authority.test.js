@@ -6,19 +6,21 @@
 // the default): a new turn that asks for exactly what the current turn's
 // lease was minted under keeps that lease and its catalog children, recorded
 // as axis.turn_lease_kept, so what the work built in the lease stays. A turn
-// that asks for more or for less, a session tainted since, or a lease that no
-// longer lives ends the turn as before. GAS_TURN_LEASE=turn mints one per turn.
+// that asks for more or for less, a session tainted since, a catalog edited
+// since, or a lease that no longer lives ends the turn as before.
+// GAS_TURN_LEASE=turn mints one per turn.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 
 const INVESTIGATE = "investigate and read the logs to inspect the bug";
 const INVESTIGATE_AGAIN = "investigate the bug again and read more of the logs";
@@ -153,6 +155,31 @@ test("a session tainted since the lease was minted ends the turn, even when it a
     assert.equal(state(first), "DRAINING");
     assert.equal(rows("axis.turn_lease_kept").length, 0);
   });
+});
+
+test("a catalog edited since the lease was minted ends the turn, even when the prompt asks for the same", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "turn-lease-catalog-"));
+  const catalog = join(dir, "deskside.catalog.json");
+  await copyFile(defaultCatalogPath(), catalog);
+  try {
+    await withGateway({ AXIS_CATALOG: catalog }, async ({ gw, turn, rows, state }) => {
+      const first = await turn(TEST);
+      const minted = (gw.identity.catalogAdmit?.authorities ?? []).find((a) => a?.mint);
+      assert.ok(minted, "the turn minted a catalog child");
+      // role_id must equal the row's position.
+      const raw = JSON.parse(await readFile(catalog, "utf8"));
+      raw.rows = raw.rows.filter((r) => r.label !== minted.label).map((r, i) => ({ ...r, role_id: i }));
+      await writeFile(catalog, JSON.stringify(raw, null, 2));
+      const second = await turn(TEST_AGAIN);
+      assert.equal(rows("llm.turn_classified").length, 2, "a second turn");
+      assert.notEqual(second, first);
+      assert.equal(state(first), "DRAINING");
+      assert.equal(rows("axis.turn_end").length, 1);
+      assert.equal(rows("axis.turn_lease_kept").length, 0);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a lease that no longer lives is not kept", async () => {
