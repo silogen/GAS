@@ -20,7 +20,8 @@ import { createHash } from "node:crypto";
 //                           writer_ancestor_revoked | writer_walk_truncated |
 //                           writer_lease_stale_epoch | egress_refused |
 //                           publish_mismatch | export_escape | export_symlink |
-//                           export_too_many | receipt_unbound
+//                           export_too_many | export_needs_development |
+//                           receipt_unbound
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -66,6 +67,9 @@ import { createHash } from "node:crypto";
 // they are behind a sandbox that has not handed them back (workspace_seed.js).
 // An approval would be asked for a call that cannot run, so it comes first.
 // export_too_many is the inode cap. These are not a generic tar failure.
+// export_needs_development is an export from a lease that may not export: one
+// that can push (Publish) or only reads. Only a turn that writes and cannot
+// push exports, so an approval of this turn would not let it.
 // receipt_unbound is a native Bash call (GAS_NATIVE_FILE_TOOLS=staged) whose
 // admission came back without a receipt bound to its tool_use_id and argv:
 // no ledger, or a broker that does not bind. AXIS never ran.
@@ -108,6 +112,7 @@ export const BLOCK_REASON = {
   export_escape: "export_escape",
   export_symlink: "export_symlink",
   export_too_many: "export_too_many",
+  export_needs_development: "export_needs_development",
   receipt_unbound: "receipt_unbound",
 };
 

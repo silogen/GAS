@@ -1226,7 +1226,7 @@ test("handleRun: Publish lease cannot export; sibling path is not nameable", asy
       exec: noExec,
     });
     assert.equal(fromPub.ran, false);
-    assert.equal(fromPub.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(fromPub.event.block_reason, BLOCK_REASON.export_needs_development);
 
     await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
     await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
@@ -1602,6 +1602,64 @@ test("refusals: a push with nothing exported, or with no credential proxy, says 
       (await push(1)).mcpText,
       "[blocked] egress refused under WriteCapable: no credential proxy is set for the destination; command was not run",
     );
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: an export from a Publish or a read-only lease names the turn it needs, packs nothing, and a Development lease still exports", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-export-turn-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({
+      command_id: "mint:L-RO",
+      op: LEASE_OP.mint,
+      lease_id: "L-RO",
+      parent_lease_id: "L-ROOT",
+      envelope: ENVELOPE.ReadOnly,
+      egress: [],
+    });
+    const stateRoot = join(dir, "state");
+    let synced = 0;
+    const exportFrom = async (lease_id) => {
+      await mkdir(join(stateRoot, lease_id), { recursive: true });
+      await writeFile(join(stateRoot, lease_id, "rings.py"), "fixed\n");
+      return handleRun({
+        command: "export rings.py",
+        identity: childIdentity(`sess-${lease_id}`, lease_id, "L-ROOT"),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        syncLease: async () => {
+          synced += 1;
+          return { ok: true };
+        },
+        exec: noExec,
+      });
+    };
+    const why =
+      "an export runs only in a turn that changes the project's files and cannot push, not in one that pushes or only reads; " +
+      "ask for the export in a turn of its own (the session carries on), then push in a later turn; command was not run";
+
+    for (const [lease_id, envelope] of [["L-PUB", "WriteCapable"], ["L-RO", "ReadOnly"]]) {
+      const out = await exportFrom(lease_id);
+      assert.equal(out.ran, false, lease_id);
+      assert.equal(out.event.decision, "block", lease_id);
+      assert.equal(out.event.outcome, "not_run", lease_id);
+      assert.equal(out.event.block_reason, BLOCK_REASON.export_needs_development, lease_id);
+      assert.equal(out.mcpText, `[blocked] export needs a development turn under ${envelope}: ${why}`);
+      assert.equal(shortOfEnvelope(out), false, "approving the turn would not let it export");
+    }
+    assert.equal(synced, 0, "a refused export packs nothing");
+    assert.equal(sink.campaignPublishExport("L-ROOT", "git://example/dest.git").ok, false, "a refused export freezes nothing");
+
+    const dev = await exportFrom("L-TEST");
+    assert.equal(dev.ran, true);
+    assert.equal(dev.result.stdout, "exported rings.py");
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

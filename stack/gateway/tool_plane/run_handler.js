@@ -120,6 +120,10 @@ const EXPORT_REFUSAL = {
   not_a_file: (path) => `${exportPath(path)} is not a regular file; export the files themselves, not a directory`,
 };
 
+const EXPORT_TURN =
+  "an export runs only in a turn that changes the project's files and cannot push, not in one that pushes or only reads; " +
+  "ask for the export in a turn of its own (the session carries on), then push in a later turn";
+
 // What a command that ran and failed is told it ran under.
 const ENVELOPE_LIMIT = {
   [ENVELOPE.ReadOnly]: "read-only workspace, no network",
@@ -229,6 +233,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] export symlink", { why: EXPORT_REFUSAL[blockReason](extra.exportPath) });
   }
   if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many", { why: EXPORT_REFUSAL[blockReason]() });
+  if (blockReason === BLOCK_REASON.export_needs_development) {
+    return say("[blocked] export needs a development turn", { why: EXPORT_TURN });
+  }
   if (blockReason === BLOCK_REASON.receipt_unbound) {
     return say("[blocked] receipt unbound", { why: "the broker gave no receipt bound to this call's id and command" });
   }
@@ -829,8 +836,11 @@ export async function handleRun({
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
-    if (!lease || !canExportFromLease(lease)) {
+    if (!lease?.lease_id) {
       return refuseEgress("cannot_export");
+    }
+    if (!canExportFromLease(lease)) {
+      return refusePack(BLOCK_REASON.export_needs_development);
     }
     if (!cwd || !stateRoot || !receipt?.command_id) {
       return refuseEgress();

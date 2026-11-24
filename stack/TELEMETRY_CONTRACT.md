@@ -1350,6 +1350,7 @@ What happened **after** admission.
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
+| `export_needs_development` | An `export <files>` from a lease that may not export: one that can push (GitHub egress, the Publish row) or only reads. Only a lease that writes and cannot push exports, so the request belongs in a Development turn of its own; approving this turn would not let it. Nothing is packed or frozen. AXIS never ran. |
 | `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
