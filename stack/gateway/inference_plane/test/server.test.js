@@ -287,6 +287,49 @@ test("a silent stream gets pings between events, never inside one, and none are 
   });
 });
 
+test("an event whose blank line ends across two reads is followed by pings", async () => {
+  const start = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":0}}}\n';
+  const rest = 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await withProxy({
+    upstreamHandler: async (req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(start);
+      await sleep(100);
+      res.write("\n");
+      await sleep(400);
+      res.end(rest);
+    },
+    extraEnv: { GAS_SSE_PING_MS: "100" },
+    run: async ({ port }) => {
+      const resp = await postJson(port, "/v1/messages", { model: "Qwen3-8B-GGUF", stream: true, messages: [{ role: "user", content: "hi" }] });
+      assert.ok(resp.body.startsWith(`${start}\n${PING}`), resp.body);
+      assert.equal(resp.body.split(PING).join(""), `${start}\n${rest}`);
+    },
+  });
+});
+
+test("a silent OpenAI chat stream gets SSE comments, not Anthropic's ping event", async () => {
+  const first = 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}\n\n';
+  const rest = 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  await withProxy({
+    upstreamHandler: async (req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(first);
+      await new Promise((r) => setTimeout(r, 400));
+      res.end(rest);
+    },
+    extraEnv: { GAS_SSE_PING_MS: "100" },
+    run: async ({ port }) => {
+      const resp = await postJson(port, "/v1/chat/completions", { model: "Qwen3-8B-GGUF", stream: true, messages: [{ role: "user", content: "hi" }] });
+      assert.equal(resp.status, 200);
+      assert.ok(!resp.body.includes("event: ping"), resp.body);
+      assert.ok(resp.body.startsWith(`${first}: ping\n\n`), resp.body);
+      assert.equal(resp.body.split(": ping\n\n").join(""), first + rest);
+    },
+  });
+});
+
 test("a translated stream starts at once and pings while the OpenAI stream is read; GAS_SSE_PING_MS=0 sends none", async () => {
   const oai = [
     'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}',

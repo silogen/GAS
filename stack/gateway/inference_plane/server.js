@@ -11,8 +11,9 @@
 // byte-for-byte to the upstream, except a tool result the ingress screen
 // withholds (GAS_INGRESS=on), which is replaced by a notice, and what
 // GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. A streamed
-// response comes back as the upstream sent it, plus Anthropic's ping event
-// between events while the upstream is silent (GAS_SSE_PING_MS). On the side
+// response comes back as the upstream sent it, plus a ping between events
+// while the upstream is silent (GAS_SSE_PING_MS): Anthropic's ping event on
+// /v1/messages, an SSE comment on the OpenAI wires. On the side
 // it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
 //   1a. release    — place the harness release by the User-Agent; under
@@ -114,6 +115,9 @@ const USAGE_POLICY_TEXT = /usage[\s-]*policy/i;
 const USAGE_POLICY_LOG_CHARS = 400;
 
 const SSE_PING = 'event: ping\ndata: {"type": "ping"}\n\n';
+// An OpenAI client decodes every event as a chunk of its wire, so it gets an
+// SSE comment instead, which every SSE parser skips.
+const SSE_COMMENT_PING = ": ping\n\n";
 const NO_KEEPALIVE = { sent() {}, stop() {} };
 
 // A usage-policy refusal is a 400 whose provider error message says so.
@@ -1034,7 +1038,8 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null, upstreamIsSSE);
+      const ping = wire.id === "anthropic-messages" ? SSE_PING : SSE_COMMENT_PING;
+      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null, upstreamIsSSE, ping);
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -1122,21 +1127,24 @@ export function createInferenceProxy({
   // drops Qwen3's thinking from the stream), and the harness gives up on a
   // silent stream and sends the request again. Pings go only between events
   // and never into what is recorded.
-  function sseKeepalive(res) {
+  function sseKeepalive(res, ping = SSE_PING) {
     if (!cfg.ssePingMs) return NO_KEEPALIVE;
     let between = true;
+    let tail = "";
     let timer = null;
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (between && !res.writableEnded) res.write(SSE_PING);
+        if (between && !res.writableEnded) res.write(ping);
         arm();
       }, cfg.ssePingMs);
     };
     arm();
     return {
+      // An event's blank line can end across two reads.
       sent(buf) {
-        between = /\n\n$/.test(buf.subarray(-2).toString("latin1")) || /\r\n\r\n$/.test(buf.subarray(-4).toString("latin1"));
+        tail = (tail + buf.subarray(-4).toString("latin1")).slice(-4);
+        between = tail.endsWith("\n\n") || tail.endsWith("\r\n\r\n");
         arm();
       },
       stop() {
@@ -1145,7 +1153,7 @@ export function createInferenceProxy({
     };
   }
 
-  async function streamAndCollect(upstream, res, rewriter = null, sse = false) {
+  async function streamAndCollect(upstream, res, rewriter = null, sse = false, ping = SSE_PING) {
     const chunks = [];
     if (!upstream.body) {
       let txt = await upstream.text().catch(() => "");
@@ -1156,7 +1164,7 @@ export function createInferenceProxy({
     }
     const reader = upstream.body.getReader();
     const decoder = rewriter ? new TextDecoder() : null;
-    const keepalive = sse ? sseKeepalive(res) : NO_KEEPALIVE;
+    const keepalive = sse ? sseKeepalive(res, ping) : NO_KEEPALIVE;
     const send = (out) => {
       if (!out) return;
       const buf = Buffer.from(out);
