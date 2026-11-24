@@ -41,8 +41,9 @@ check (`guard_board.mjs` names each file).
 | The stages, the one running, what it shows, the developer's ask, what passed | `evidence/stages.jsonl`, written by the demo's `stage`, `turn`, `pass` and `fail` |
 | Tool calls, newest first, the number admitted, and what each admission engine said and in how long | `axis.toolcall`, its `admission.engine.engines` (`verdict`, `rule_ids`, `latency_ms`) |
 | Leases, their state, calls allowed and stopped | `leases`, `lease_commands`, `axis.toolcall` |
-| A call stopped and who stopped it | `axis.toolcall` with `decision=block`: the refusing engines of `admission.engine.engines` (`defenseclaw` is Cisco, `amd-rules` is GAS), otherwise the layer its `block_reason` belongs to |
-| A file not synced back from the VM | `axis.sandbox_release` `sync_back.skipped` |
+| A call stopped and who stopped it (the stop tiles count these only) | `axis.toolcall` with `decision=block`: the refusing engines of `admission.engine.engines` (`defenseclaw` is Cisco, `amd-rules` is GAS), otherwise the layer its `block_reason` belongs to |
+| Files kept back from the host (one line per release and reason, with the file count) | `axis.sandbox_release` `sync_back.skipped`. Not a stop: nothing was refused, and no tile counts it |
+| A call held, then approved | an `axis.toolcall` refused `lease_revoked` on a lease an approval replaced, and a later allowed `axis.toolcall` on the lease that approval minted, with the same harness `tool_use_id`, session and redacted argv. The approval links the leases: the broker's `approvals` table (`held_lease_id`, `turn_lease_id`), else `axis.approval.recorded` and `.used`, else `axis.approval.pending` (`held_lease_id`) and `.decided` (`lease_id`). Not a stop. A call without a `tool_use_id`, or whose rerun was refused or differs, stays a stop |
 | Work kept by a revoke | the work's allowed calls, tokens and seconds up to the revoke, less those of the revoked lease and its descendants |
 
 A lease the broker retires when its turn ends (`retire:<id>`) is shown as

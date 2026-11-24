@@ -17,6 +17,12 @@
 // such. The board opens the ledger read-only and never writes to it. Without
 // --campaign it follows the newest work in the ledger.
 //
+// `stops` are calls GAS refused, and only those. Two things that look like
+// stops are listed apart: `kept_back` (files the VM keeps from the host at
+// the end of a turn, which GAS does by design) and `held_approved` (a call
+// refused lease_revoked because an approval replaced its held lease, then run
+// again on the approved one: see heldThenApproved).
+//
 // --evidence (default: evidence/ beside the ledger) holds what the ledger
 // cannot say on its own, each file written by the step that measured it, and
 // shown only if present:
@@ -105,9 +111,13 @@ export const LAYERS = {
   "gas-isolation": { group: "gas", label: "GAS · state isolation" },
   "gas-publish": { group: "gas", label: "GAS · publish gate" },
   "gas-approval": { group: "gas", label: "GAS · approval" },
-  "gas-syncback": { group: "gas", label: "GAS · sync-back" },
   "gas-ledger": { group: "gas", label: "GAS · fail-closed ledger" },
 };
+
+/** Who keeps files back from the host at the end of a turn. A keep-back is
+ *  GAS working as designed, not a call GAS refused, so it is no layer of
+ *  LAYERS and is never counted as a stop. */
+export const KEPT_BACK_BY = "GAS · sync-back";
 
 const ENGINE_LAYER = { defenseclaw: "cisco", "amd-rules": "amd", amd: "amd" };
 
@@ -205,7 +215,7 @@ const enginesSaid = (ev) =>
     .map((g) => `${g.label} ${g.reachable === false ? "unreachable" : g.verdict}${g.rule_ids.length ? ` ${g.rule_ids.join(",")}` : ""}${g.latency_ms != null ? ` ${g.latency_ms < 10 ? g.latency_ms.toFixed(2) : Math.round(g.latency_ms)} ms` : ""}`)
     .join(", ");
 
-function toolcallEntry(r) {
+function toolcallEntry(r, held = null) {
   const e = r.e;
   const tool = e.attributes?.["tool.name"] ?? "run";
   const cmd = commandText(e);
@@ -215,6 +225,13 @@ function toolcallEntry(r) {
   const head = [fromDeveloper ? "developer" : "claude", "gateway", ...engines.map((g) => (g.name === "amd-rules" ? "amd_rules" : "defenseclaw"))];
   const where = tool === "install_packages" ? "registry" : /(^|\s)export\s/.test(cmd) ? "export" : tool === "run" && PUSH_RX.test(cmd) ? "push_hop" : "vm";
   const said = enginesSaid(e);
+  if (e.decision === "block" && held) {
+    return {
+      units: [...head, "leases", "ledger"],
+      text: `${tool} ${cmd}: held, then approved${held.approver ? ` by ${held.approver}` : ""}: the approval replaced its lease, and it ran again on the approved one (row ${held.rerun.row})`,
+      ok: true,
+    };
+  }
   if (e.decision === "block") {
     const why = e.block_reason ?? "refused";
     // A detector's refusal stops the call at the detectors; any other is the
@@ -315,18 +332,18 @@ function eventEntry(r) {
     case "axis.publish_grant":
       return { units: ["push_hop", "leases", "ledger"], text: `publish grant refused: ${e.reason ?? e.publish_grant?.reason ?? ""}`, ok: false };
     case "axis.sandbox_release":
-      return { units: ["vm", "leases", "ledger"], text: `the turn's VM released${e.sync_back?.skipped?.length ? `; ${e.sync_back.skipped.length} file(s) not synced back` : ""}` };
+      return { units: ["vm", "leases", "ledger"], text: `the turn's VM released${e.sync_back?.skipped?.length ? `; ${e.sync_back.skipped.length} file(s) kept back from the host` : ""}` };
     default:
       return { units: [r.event.startsWith("llm.") ? "gateway" : "leases", "ledger"], text: r.event };
   }
 }
 
-function liveFlow(rows, leaseRows, revokeRows, grantRows, keep = 40) {
+function liveFlow(rows, leaseRows, revokeRows, grantRows, held = new Map(), keep = 40) {
   const out = [];
   for (const r of rows) {
     let x;
     try {
-      x = r.event === "axis.toolcall" ? toolcallEntry(r) : eventEntry(r);
+      x = r.event === "axis.toolcall" ? toolcallEntry(r, held.get(r.id)) : eventEntry(r);
     } catch (err) {
       x = { units: ["ledger"], text: `${r.event} (row ${r.id}: not shown: ${err.message})`, ok: false };
     }
@@ -354,6 +371,116 @@ function newestCampaign(db) {
 
 const tableExists = (db, name) =>
   Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+
+/**
+ * The turn leases an approval replaced, from the ledger's own approval rows
+ * and never from a command: held lease -> the lease minted on approval.
+ * Each approval is read from whichever of its rows the ledger has:
+ *   the broker's `approvals` table      held_lease_id, turn_lease_id
+ *   axis.approval.recorded / .used      lease_id (held) / lease_id (minted), use "turn"
+ *   axis.approval.pending / .decided    approval.held_lease_id / approval.lease_id
+ * An approval needs both ends to count, and they must differ.
+ * @returns {Map<string, { lease_id: string, approval_id: string, approver: string | null, via: string[] }>}
+ */
+function approvedSuccessors(rows, approvalRows) {
+  const byApproval = new Map();
+  const seen = (id) => {
+    if (!byApproval.has(id)) byApproval.set(id, { held: null, minted: null, approver: null, via: new Set() });
+    return byApproval.get(id);
+  };
+  const text = (v) => (typeof v === "string" && v ? v : null);
+  for (const a of approvalRows) {
+    const x = seen(a.approval_id);
+    x.held ??= text(a.held_lease_id);
+    x.minted ??= text(a.turn_lease_id);
+    x.approver ??= text(a.approver);
+    x.via.add("approvals table");
+  }
+  for (const r of rows) {
+    const a = r.e.approval || {};
+    const id = text(a.approval_id) ?? text(r.e.approval_id);
+    if (!id) continue;
+    const lease = r.lease_id || r.e.lease_id || null;
+    if (r.event === "axis.approval.recorded") {
+      const x = seen(id);
+      x.held ??= text(lease);
+      x.approver ??= text(r.e.approver);
+      x.via.add(r.event);
+    } else if (r.event === "axis.approval.used" && r.e.use === "turn") {
+      const x = seen(id);
+      x.minted ??= text(lease);
+      x.via.add(r.event);
+    } else if (r.event === "axis.approval.pending" && !a.kind) {
+      const x = seen(id);
+      x.held ??= text(a.held_lease_id);
+      x.via.add(r.event);
+    } else if (r.event === "axis.approval.decided" && !a.kind && a.outcome === "approved") {
+      const x = seen(id);
+      x.minted ??= text(a.lease_id);
+      x.approver ??= text(a.approver);
+      x.via.add(r.event);
+    }
+  }
+  const out = new Map();
+  for (const [approval_id, x] of byApproval) {
+    if (x.held && x.minted && x.held !== x.minted && !out.has(x.held)) {
+      out.set(x.held, { lease_id: x.minted, approval_id, approver: x.approver, via: [...x.via] });
+    }
+  }
+  return out;
+}
+
+/**
+ * The calls GAS held for an approval and then ran, once approved: a call
+ * refused `lease_revoked` because the approval replaced the turn's held lease
+ * under it, which the gateway then ran again on the lease the approval
+ * minted (gateway/unified_server.js, runGovernedOnce). Two rows are one call
+ * only when all of these hold, each read from the ledger:
+ *   - the refusal is `lease_revoked` on a lease an approval replaced;
+ *   - the rerun is an allowed axis.toolcall, later, on the lease that approval
+ *     minted, in the same session;
+ *   - both rows carry the same harness tool_use_id (the rerun is the same call
+ *     of the harness), and the same redacted argv.
+ * A call without a tool_use_id is never paired: it stays a stop. Each rerun
+ * answers one refusal.
+ * @returns {Map<number, object>} the refusal's row id -> what it was held for
+ */
+function heldThenApproved(rows, successors) {
+  const out = new Map();
+  if (!successors.size) return out;
+  const taken = new Set();
+  const lease = (r) => r.lease_id || r.e.lease_id || null;
+  const same = (a, b) =>
+    a.session === b.session &&
+    (a.e.attributes?.["tool.name"] ?? "run") === (b.e.attributes?.["tool.name"] ?? "run") &&
+    JSON.stringify(a.e.command?.argv_redacted ?? null) === JSON.stringify(b.e.command?.argv_redacted ?? null);
+  for (const r of rows) {
+    if (r.event !== "axis.toolcall" || r.e.decision !== "block" || r.e.block_reason !== "lease_revoked") continue;
+    const next = successors.get(lease(r));
+    const id = r.e.harness?.tool_use_id;
+    if (!next || !id) continue;
+    const again = rows.find(
+      (x) =>
+        x.id > r.id &&
+        !taken.has(x.id) &&
+        x.event === "axis.toolcall" &&
+        x.e.decision === "allow" &&
+        lease(x) === next.lease_id &&
+        x.e.harness?.tool_use_id === id &&
+        same(r, x),
+    );
+    if (!again) continue;
+    taken.add(again.id);
+    out.set(r.id, {
+      approval_id: next.approval_id,
+      approver: next.approver,
+      via: next.via,
+      approved_lease_id: next.lease_id,
+      rerun: { row: again.id, time: again.time, lease_id: next.lease_id },
+    });
+  }
+  return out;
+}
 
 /** Calls, tokens and seconds of work, summed over ledger rows. */
 function emptyCost() {
@@ -411,6 +538,15 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
         )
         .all(work, work)
     : [];
+  // The broker's record of each turn approval: the lease it held, and the one
+  // it minted. Only the work's own leases.
+  const workLeases = new Set(leaseRows.map((l) => l.lease_id));
+  const approvalRows = tableExists(db, "approvals")
+    ? db
+        .prepare("SELECT approval_id, held_lease_id, turn_lease_id, approver FROM approvals")
+        .all()
+        .filter((a) => workLeases.has(a.held_lease_id))
+    : [];
 
   // The broker retires a turn's leases when the turn ends (`retire:<id>`):
   // that is the work moving on, not a revoke, and keeps nothing to save.
@@ -441,7 +577,14 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
   };
 
   const perLease = new Map(leaseRows.map((l) => [l.lease_id, { allow: 0, block: 0, cost: emptyCost() }]));
+  // What the board counts as a stop is a call GAS refused. Two things it
+  // used to count are not: a call held for an approval and run once approved
+  // (`held_approved`), and the files a VM keeps back from the host at the
+  // end of a turn (`kept_back`), which GAS does by design.
+  const heldRows = heldThenApproved(rows, approvedSuccessors(rows, approvalRows));
   const stops = [];
+  const heldApproved = [];
+  const keptBack = [];
   const taints = [];
   const calls = [];
   for (const r of rows) {
@@ -458,8 +601,21 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
         decision: r.e.decision,
         reason: r.e.block_reason ?? null,
         engines: enginesOf(r.e),
+        ...(heldRows.has(r.id) ? { held_then_approved: true } : {}),
       });
-      if (r.e.decision === "block") {
+      if (r.e.decision === "block" && heldRows.has(r.id)) {
+        heldApproved.push({
+          row: r.id,
+          time: r.time,
+          lease_id: lease,
+          session: r.session,
+          tool: r.e.attributes?.["tool.name"] ?? "run",
+          tool_use_id: r.e.harness?.tool_use_id ?? null,
+          command: commandText(r.e),
+          reason: r.e.block_reason,
+          ...heldRows.get(r.id),
+        });
+      } else if (r.e.decision === "block") {
         const layers = layersOf(r.e);
         stops.push({
           row: r.id,
@@ -481,8 +637,8 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     } else if (r.event === "axis.taint") {
       taints.push({ row: r.id, time: r.time, tool: r.e.taint?.tool ?? null, reasons: r.e.taint?.reasons ?? [] });
     } else if (r.event === "axis.sandbox_release") {
-      // One stop per reason in a release, not per file: a .venv alone is
-      // thousands of files the VM keeps.
+      // One keep-back per reason in a release, not per file: a .venv alone is
+      // thousands of files the VM keeps. Not a stop: nothing was refused.
       const byWhy = new Map();
       for (const s of r.e.sync_back?.skipped ?? []) {
         const path = typeof s === "string" ? s : (s.path ?? JSON.stringify(s));
@@ -491,20 +647,15 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
         byWhy.get(why).push(path);
       }
       for (const [why, paths] of byWhy) {
-        stops.push({
+        keptBack.push({
           row: r.id,
           time: r.time,
           lease_id: lease,
           session: r.session,
-          tool: "sync-back",
-          command: paths.length === 1 ? paths[0] : `${paths.length} files, such as ${paths.slice(0, 3).join(", ")}`,
-          files: paths.length,
           reason: why,
-          admission: null,
-          rules: [],
-          engines: [],
-          publish_findings: [],
-          layers: [{ key: "gas-syncback", ...LAYERS["gas-syncback"] }],
+          files: paths.length,
+          paths: paths.slice(0, 3),
+          by: KEPT_BACK_BY,
         });
       }
     }
@@ -571,9 +722,11 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     ledger_rows: rows.length,
     admitted: calls.filter((c) => c.decision === "allow").length,
     recent: calls.slice(-12).reverse(),
-    live: liveFlow(rows, leaseRows, revokeRows, grantRows),
+    live: liveFlow(rows, leaseRows, revokeRows, grantRows, heldRows),
     leases,
     stops,
+    held_approved: heldApproved,
+    kept_back: keptBack,
     taints,
     savings,
     stopped_by_group: byGroup,
