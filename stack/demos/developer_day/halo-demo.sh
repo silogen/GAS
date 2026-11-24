@@ -300,7 +300,7 @@ PIDS=()
 cleanup() {
   for p in "${PIDS[@]}" ${GW_PID:+"$GW_PID"}; do kill "$p" 2>/dev/null; done
   [ "${BOARD_KEEP:-1}" = 1 ] || { [ -n "${BOARD_PID:-}" ] && kill "$BOARD_PID" 2>/dev/null; }
-  [ -n "${APPROVER_USER:-}" ] && [ -n "${AP:-}" ] && sudo -n -u "$APPROVER_USER" pkill -f "$AP/app/approverd.mjs" 2>/dev/null
+  [ -n "${APPROVER_USER:-}" ] && [ -n "${AP:-}" ] && sudo -n -u "$APPROVER_USER" pkill -f "$AP/app/approver/approverd.mjs" 2>/dev/null
   [ -n "${HELPER_TMP:-}" ] && rm -rf "$HELPER_TMP"
   return 0
 }
