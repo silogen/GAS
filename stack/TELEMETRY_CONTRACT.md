@@ -963,7 +963,12 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   other egress, the session is not tainted, its classifier did not fail, the
   lease still fits and the approval's `authority_id` is still the one in
   force, and the approval is pending or was approved within
-  `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
+  `GAS_APPROVAL_CARRY_S`. An approved one carries only to a turn of its own
+  category: a turn with none or another gets a lease of its own and no row.
+  If that turn is ReadOnly the approved lease is set aside, ACTIVE but out of
+  reach of its calls, and a later turn of the approved category within the
+  window carries it again: `from_turn` is then the approved turn, not the one
+  before. `approval_id`, `state` (`pending` \| `approved`),
   `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
   `lease_id`. With `kind` `packages`: a registry rebuild (§3.10) took the
   work's earlier approval of the same request instead of asking:
@@ -1166,11 +1171,14 @@ under it: its catalog children, any subagent's lease minted under it, and
 that subagent's own turns. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
-ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
+ended turn), `lease_id` (its lease), `reason` (`next_turn`, or `carry_expired` below), `next_turn`, and
 `revoked`: every lease id the revoke reached. A lease of the turn that froze
 an export (`export`), and the leases between it and the turn's, stay ACTIVE for
 the push in a later turn, which needs its writer and the writer's ancestors
-ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
+ACTIVE; `kept` names them, and is absent when nothing was kept. An approved lease a
+ReadOnly turn set aside (§3.12 `carried`) ends with the next turn that does
+not carry it (`next_turn`), or when `GAS_APPROVAL_CARRY_S` runs out (`reason`
+`carry_expired`, `next_turn` null); the session's end revokes it. A subagent's
 lease is never kept, and the session's end revokes what was. A turn re-minted
 within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
 `axis.approval.decided` record those. Nor is a turn that keeps the previous
