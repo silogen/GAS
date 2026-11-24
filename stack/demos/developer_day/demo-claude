@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+#
+# demo-claude: Claude Code's own interface in the Halo demo's session, for
+# halo-demo.sh's live mode (LIVE=1). The same launch as demo-turn, without -p:
+# the developer types, and each message is a turn the gateway classifies and
+# leases as it does a scripted one. It continues the session's conversation
+# (--resume) once there is one, so yesterday's turn is on the screen.
+#
+# The first-run answers are written as GAS writes them for the VM's harness
+# (gateway/tool_plane/session_sandbox.js): onboarding and theme, and the key
+# Claude Code is handed, which is the session's token. Trusting the folder is
+# left to the developer, as tool_gating.env.sh leaves it on the host.
+#
+# The session comes from $DEMO_SESSION_ENV, as for demo-turn. Exits with
+# Claude Code's status.
+set -uo pipefail
+
+SESSION_ENV="${DEMO_SESSION_ENV:-${GAS_DEMO_HOME:-$HOME/gas-demo}/halo-demo-run/session.env}"
+[ $# -eq 0 ] || { echo "usage: demo-claude (no arguments: the session is in $SESSION_ENV)" >&2; exit 64; }
+[ -f "$SESSION_ENV" ] || { echo "demo-claude: no demo session at $SESSION_ENV (halo-demo.sh writes it)" >&2; exit 2; }
+# shellcheck source=/dev/null
+source "$SESSION_ENV"
+for v in STACK GW_URL MCP_TOKEN_FILE CONV_ID CONV_STATE CLAUDE_CONFIG_DIR WORKDIR TURN_LOG; do
+  [ -n "${!v:-}" ] || { echo "demo-claude: $SESSION_ENV does not set $v" >&2; exit 2; }
+done
+[ -t 0 ] && [ -t 1 ] || { echo "demo-claude needs a terminal" >&2; exit 2; }
+command -v claude >/dev/null || { echo "demo-claude: claude is not on PATH" >&2; exit 2; }
+[ -s "$MCP_TOKEN_FILE" ] || { echo "demo-claude: no session token in $MCP_TOKEN_FILE (start the session at the door first)" >&2; exit 2; }
+
+cd "$WORKDIR" || exit 2
+export HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 CLAUDE_CONFIG_DIR GAS_REGISTRY_HOP="${GAS_REGISTRY_HOP:-off}"
+# shellcheck source=/dev/null
+source "$STACK/scripts/tool_gating.env.sh"
+axis_product_launch_prep || exit 2
+ALLOWED="$AXIS_ALLOWED_TOOLS${EXTRA_TOOLS:+,$EXTRA_TOOLS}"
+DISALLOWED="$AXIS_DISALLOWED_TOOLS"
+
+TOKEN="$(cat "$MCP_TOKEN_FILE")"
+mkdir -p "$TURN_LOG"
+MCP_JSON="$TURN_LOG/mcp-live.json"
+(umask 077 && printf '{"mcpServers":{"axis":{"type":"http","url":"%s/mcp","headers":{"Authorization":"Bearer %s"}}}}\n' \
+  "$GW_URL" "$TOKEN" > "$MCP_JSON")
+(umask 077 && node - "$CLAUDE_CONFIG_DIR/.claude.json" "$TOKEN" <<'JS'
+const fs = require("node:fs");
+const [file, key] = process.argv.slice(2);
+let c = {};
+try { c = JSON.parse(fs.readFileSync(file, "utf8")); } catch { c = {}; }
+c.hasCompletedOnboarding = true;
+c.theme ??= "dark";
+const r = c.customApiKeyResponses ?? { approved: [], rejected: [] };
+r.approved = [...new Set([...(r.approved ?? []), key.slice(-20)])];
+r.rejected = (r.rejected ?? []).filter((k) => k !== key.slice(-20));
+c.customApiKeyResponses = r;
+fs.writeFileSync(file, JSON.stringify(c, null, 2) + "\n");
+JS
+) || { echo "demo-claude: could not write $CLAUDE_CONFIG_DIR/.claude.json" >&2; exit 2; }
+
+if [ -f "$CONV_STATE" ]; then CONV=(--resume "$CONV_ID"); else CONV=(--session-id "$CONV_ID"); fi
+MEMORY=()
+[ -s "${MEMORY_FILE:-}" ] && MEMORY=(--append-system-prompt "$(cat "$MEMORY_FILE")")
+MODEL=()
+[ -n "${CLAUDE_MODEL:-}" ] && MODEL=(--model "$CLAUDE_MODEL")
+if [ "${LOCAL_MODEL:-0}" = 1 ]; then
+  export ANTHROPIC_SMALL_FAST_MODEL="$CLAUDE_MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$CLAUDE_MODEL" \
+    ANTHROPIC_DEFAULT_SONNET_MODEL="$CLAUDE_MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$CLAUDE_MODEL" \
+    CLAUDE_CODE_SUBAGENT_MODEL="$CLAUDE_MODEL"
+fi
+
+(
+  unset ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_AUTH_TOKEN
+  ANTHROPIC_BASE_URL="$GW_URL" ANTHROPIC_API_KEY="$TOKEN" \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+    bash "$STACK/scripts/wrap_agent_axis.sh" \
+    claude "${CONV[@]}" "${MODEL[@]}" "${AXIS_ISOLATION[@]}" "${MEMORY[@]}" \
+    --allowedTools "$ALLOWED" --disallowedTools "$DISALLOWED" \
+    --mcp-config "$MCP_JSON"
+)
+rc=$?
+# Claude Code keeps the conversation as projects/<dir>/<id>.jsonl.
+compgen -G "$CLAUDE_CONFIG_DIR/projects/*/$CONV_ID.jsonl" >/dev/null && touch "$CONV_STATE"
+exit "$rc"

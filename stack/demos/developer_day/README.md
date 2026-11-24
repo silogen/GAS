@@ -267,6 +267,9 @@ calls is then counted as the model's.
 - `demo-turn`: one developer turn of Claude Code against the demo's gateway;
   `demo_turn_render.mjs` renders its stream.
 - `demo-run`: a command run through the session's run tool, as the developer.
+- `live-session.sh`, `demo-gas`, `demo-claude`: the live mode (`LIVE=1`):
+  after stage 1, yesterday's turn, then `gas` and Claude Code's own interface
+  for the developer, and `gas approve` for the approver.
 - `stage_report.py`: each stage's time split and the units it reached, from
   the ledger and the turns (`python3 -m unittest test_stage_report` here).
 - `classifier-probe-halo.sh`, `classifier_probe.mjs`: everyday prompts through
@@ -368,6 +371,53 @@ The push moves `demo/issue-1` on GitHub. Before the next run, put it back:
 gh api -X PATCH repos/OWNER/gas-demo-sympy/git/refs/heads/demo/issue-1 \
   -f sha="$(gh api repos/OWNER/gas-demo-sympy/git/refs/heads/main --jq .object.sha)" -F force=true
 ```
+
+## The live mode
+
+`LIVE=1` runs the same stack, and after stage 1 hands the work to a person:
+the developer types to Claude Code's own interface, and the approver decides in
+their own terminal. Nothing after stage 1 is scripted, so what GAS does depends
+on what is asked.
+
+```bash
+LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee halo-live.log
+```
+
+- **2. Yesterday**, before the audience arrives: one scripted turn reads issue
+  #1 (`LIVE_YESTERDAY_PROMPT`), which taints the session, and the gateway
+  restarts, as it would overnight.
+- **3. Your session, live**: the demo writes `halo-demo-run/run/kit/gas` and
+  `kit/prompts.txt`, prints the commands for the other two terminals, and
+  waits for Enter. In the developer's terminal:
+
+  ```bash
+  export PATH="$HOME/gas-demo/halo-demo-run/run/kit:$PATH"
+  gas work                    # yesterday's work, the last active first
+  gas claude --resume LEASE   # Claude Code opens on it, with yesterday's conversation
+  ```
+
+  In the approver's: `gas approve list`, `gas approve approve ID --clear-taint
+  "why"`, `gas approve deny ID "why"`, and at the end `gas approve stop
+  SESSION` (`gas status` has the session). When the session is over, Enter in
+  the demo's terminal prints what the ledger recorded meanwhile: each turn's
+  class, the calls that ran and each one refused with its reason, the
+  approvals, and whether the branch moved.
+
+`prompts.txt` has the developer's prompts in order, with what GAS does about
+each: where we were (ReadOnly); set up, fix, test and export (ExecuteLocal,
+mpmath through the registry hop); a package the catalog does not list (held
+for the approver); the push (held, the taint cleared by the approver); a push
+to `main` (refused even approved: the catalog names one branch); the issue
+comment's install script (refused); and, after the approver's stop, any call
+(refused) and resuming the work (refused).
+
+This `gas` (`demo-gas`) takes the installed services' words (`gas work`,
+`gas status`, `gas claude [--new-work | --resume LEASE]`, `gas approve`), and
+asks the demo's door and approver. Claude Code runs on the host
+(`demo-claude`: demo-turn's launch, without `-p`), its tools in the session
+VM; the installed `gas claude` attaches to Claude Code in the VM. The first-run
+answers are written as GAS writes them for the VM's harness, and trusting the
+folder is left to the developer.
 
 ## The build it needs
 

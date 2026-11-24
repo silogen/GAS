@@ -25,6 +25,9 @@
 # and, beside this script: classifier-probe-halo.sh, classifier_probe.mjs,
 # demo-interactive.catalog.json, demo-mcp-servers.template.json, demo-turn,
 # demo-run and demo_turn_render.mjs.
+# LIVE=1 runs stage 1, then live-session.sh: one scripted turn as yesterday's,
+# and the developer's own Claude Code session (demo-gas, demo-claude), with
+# the approver in their own terminal.
 # Optional: PAUSE=1 (wait for Enter before each step; the approver approves in
 # their own terminal), PACE=N (no Enter: count down N seconds before each step,
 # time to narrate), SKIP_PROBE=1, NODE_MODULES_FROM, LEMON_MODEL,
@@ -75,6 +78,11 @@ LOCAL_MODEL="${LOCAL_MODEL:-0}"
 LEMON_CTX="${LEMON_CTX:-$([ "$LOCAL_MODEL" = 1 ] && echo 65536 || echo 32768)}"
 # STOP_AFTER=N: end after stage N, with the summary.
 STOP_AFTER="${STOP_AFTER:-9}"
+# LIVE=1: stage 1, then live-session.sh: yesterday's turn, and the developer's
+# own Claude Code session, with the approver in their own terminal.
+LIVE="${LIVE:-0}"
+STAGES=9
+[ "$LIVE" = 1 ] && STAGES=3 STOP_AFTER=3
 # A turn on stage has a budget: demo-turn ends Claude Code after TURN_TIMEOUT
 # seconds or MAXTURNS model turns, and the stage's checks say what is missing.
 export TURN_TIMEOUT="${TURN_TIMEOUT:-180}" MAXTURNS="${MAXTURNS:-20}"
@@ -158,12 +166,15 @@ stage() {
   fi
   step "$1. $2"
   story kind stage n "$1" of "$STOP_AFTER" title "$2" what "$3" watch "${4:-}"
-  flow_say act "$1"
+  [ "$LIVE" = 1 ] || flow_say act "$1"
   echo
   rule
-  echo "  STAGE $1 of 9 · $2"
+  echo "  STAGE $1 of $STAGES · $2"
   rule
-  if [ "$DETAIL" = 1 ]; then
+  if [ "$LIVE" = 1 ]; then
+    printf '%s\n' "$3" | wrap
+    [ -n "${4:-}" ] && printf 'On the board: %s\n' "$4" | wrap
+  elif [ "$DETAIL" = 1 ]; then
     printf '%s\n' "$3" | wrap
     [ -n "${4:-}" ] && printf 'Watch for: %s\n' "$4" | wrap
     flow_path "$1" "The path, in order:"
@@ -505,8 +516,12 @@ swebench_score() {
 mkdir -p "$WORK"
 rm -rf "$OUT" "$RUN"
 mkdir -p "$OUT" "$RUN/evidence"
-story kind plan stop_after "$STOP_AFTER" task "$TASK_LABEL" \
-  titles "$(sed -n 's/^stage [0-9]* "\([^"]*\)".*/\1/p' "${BASH_SOURCE[0]}" | paste -sd'|')"
+if [ "$LIVE" = 1 ]; then
+  STAGE_TITLES="Start|Yesterday|Your session, live"
+else
+  STAGE_TITLES="$(sed -n 's/^stage [0-9]* "\([^"]*\)".*/\1/p' "${BASH_SOURCE[0]}" | paste -sd'|')"
+fi
+story kind plan stop_after "$STOP_AFTER" task "$TASK_LABEL" titles "$STAGE_TITLES"
 
 prep 0 "The build and its inputs"
 [ -d "$WORK/GAS/.git" ] || git init -q "$WORK/GAS" || exit 1
@@ -599,7 +614,8 @@ if [ "$LOCAL_MODEL" = 1 ]; then
 else
   [ -r "$GW_ENV" ] || die "no frontier settings at GW_ENV=$GW_ENV"
 fi
-for f in classifier-probe-halo.sh classifier_probe.mjs demo-interactive.catalog.json demo-mcp-servers.template.json demo-turn demo_turn_render.mjs swebench.py; do
+for f in classifier-probe-halo.sh classifier_probe.mjs demo-interactive.catalog.json demo-mcp-servers.template.json demo-turn demo_turn_render.mjs swebench.py \
+  demo-claude demo-gas live-session.sh; do
   [ -f "$KIT/$f" ] || die "no $f beside this script"
 done
 echo "  sudo, once: the GitHub MCP server's folder, the MCP launcher, the approver's account"
@@ -964,6 +980,9 @@ EXTRA_TOOLS=
 CLAUDE_MODEL=${CLAUDE_MODEL:-}
 LOCAL_MODEL=$LOCAL_MODEL
 DEMO_CALLS_LOG=$RUN/evidence/calls.jsonl
+DOOR=$DOOR
+AP_CMD=$AP_CMD
+APPROVER_USER=${APPROVER_USER:-}
 EOF
 export DEMO_SESSION_ENV="$RUN/session.env"
 step_done
@@ -1097,16 +1116,27 @@ PY
 
 echo
 rule
-echo "  TWO WINDOWS"
-rule
-echo "  This terminal: what the developer asks and what Claude does, one line per call."
-echo "  The guard board, http://127.0.0.1:$BOARD_PORT/: what GAS does about it, live,"
-echo "  and in each stage, what to look at there (the ▸ line)."
-echo
-echo "  The work: $TASK_LABEL, issue #1 of $DEMO_REPO."
-echo
-echo "  The morning, in three acts:"
-flow_say acts
+if [ "$LIVE" = 1 ]; then
+  echo "  LIVE: FOUR WINDOWS"
+  rule
+  echo "  This terminal: GAS's side, the gateway and what it records. Leave it running."
+  echo "  The developer's terminal: Claude Code, typed to by hand (stage 3 says how)."
+  echo "  The approver's terminal: what waits for a decision, and the decision."
+  echo "  The guard board, http://127.0.0.1:$BOARD_PORT/: what GAS does about each call."
+  echo
+  echo "  The work: $TASK_LABEL, issue #1 of $DEMO_REPO."
+else
+  echo "  TWO WINDOWS"
+  rule
+  echo "  This terminal: what the developer asks and what Claude does, one line per call."
+  echo "  The guard board, http://127.0.0.1:$BOARD_PORT/: what GAS does about it, live,"
+  echo "  and in each stage, what to look at there (the ▸ line)."
+  echo
+  echo "  The work: $TASK_LABEL, issue #1 of $DEMO_REPO."
+  echo
+  echo "  The morning, in three acts:"
+  flow_say acts
+fi
 if [ "$DETAIL" = 1 ]; then
   echo
   flow_path turn "How one turn goes through GAS, from the developer to the answer, in order:"
@@ -1185,6 +1215,13 @@ fi
 q "SELECT event, json_extract(data,'\$.identity.user'), json_extract(data,'\$.identity.uid'), json_extract(data,'\$.identity.user_source') FROM events WHERE session='$SESSION' ORDER BY id LIMIT 6" \
   | sed 's/^/ledger: /' | detail
 step_done
+
+if [ "$LIVE" = 1 ]; then
+  # shellcheck source=live-session.sh
+  source "$KIT/live-session.sh"
+  finish
+  exit "$((problems > 0))"
+fi
 
 stage 2 "Set up the environment" \
   "The developer asks for the work's environment ($TASK_DEP_NAME). GAS reads the request and lets the turn edit files and run commands, with no network. The packages come through GAS's registry hop: fetched and checked on the host, installed in the session's VM." \
