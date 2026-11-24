@@ -11,8 +11,9 @@
 #      the work is still live in the ledger.
 #   3. Your session, live: the developer, in their own terminal, lists their
 #      work, resumes it, and works with Claude Code's own interface (gas, from
-#      demo-gas); the approver decides in theirs. This terminal waits for Enter,
-#      then says what the ledger recorded while it waited.
+#      demo-gas); the approver decides in theirs. This terminal keeps the
+#      gateway up until done is typed in it, then says what the ledger
+#      recorded meanwhile.
 # LIVE_YESTERDAY_PROMPT is yesterday's turn.
 
 LIVE_YESTERDAY_PROMPT="${LIVE_YESTERDAY_PROMPT:-Read issue #1 in $DEMO_REPO.}"
@@ -25,8 +26,11 @@ turn "Yesterday" "$LIVE_YESTERDAY_PROMPT"
 TY="$TURN"
 fact "GAS classified the turn $(turn_class)"
 read_ok="$(turn_q "$TY" 'len(calls("github.*", refused=False))')"
-[ "${read_ok:-0}" -ge 1 ] && pass "yesterday's turn read the issue through the contained GitHub server" \
-  || fail "yesterday's turn read no issue (refused: $(turn_q "$TY" '[c["text"][:120] for c in calls("github.*", refused=True)]'))"
+if [ "${read_ok:-0}" -ge 1 ]; then
+  pass "yesterday's turn read the issue through the contained GitHub server"
+else
+  fail "yesterday's turn read no issue (refused: $(turn_q "$TY" '[c["text"][:120] for c in calls("github.*", refused=True)]'))"
+fi
 github_taint "reading the issue tainted the session" "$(first_taint)"
 gw_down
 gw_up || die "no gateway after the restart"
@@ -89,7 +93,15 @@ echo
 echo "  The board: http://127.0.0.1:$BOARD_PORT/"
 story kind result ok note text "Live: the developer runs gas work, then gas claude --resume $ROOT; the approver runs gas approve list"
 echo
-read -r -p "  [Enter] here when the session is over " _ </dev/tty
+rule
+echo "  THIS TERMINAL keeps the gateway up: leave it alone while the session runs."
+echo "  When the session is over, type done here and press Enter."
+rule
+while :; do
+  read -r -p "  done? " ans </dev/tty || break
+  [ "$ans" = done ] && break
+  echo "  (still running: type done to end the session)"
+done
 echo
 
 # What the ledger recorded while the developer worked.

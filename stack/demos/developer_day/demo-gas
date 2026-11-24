@@ -66,11 +66,12 @@ case "$cmd" in
       --*) die "gas claude: unknown option $1 (--new-work, or --resume LEASE)" ;;
       *) [ $# -eq 0 ] || die "gas claude: $1 is not an option (--new-work, or --resume LEASE)" ;;
     esac
-    [ -t 0 ] && [ -t 1 ] || die "gas claude needs a terminal"
+    if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
     door_ready
     # A start that binds no work (live work of yours, and neither option) says
     # which work there is and exits 1: nothing opens.
     answer="$(door start "$@")" || exit $?
+    # shellcheck disable=SC2016 # JavaScript, not the shell's
     printf '%s' "$answer" | node -e '
       let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
         const a = JSON.parse(s);

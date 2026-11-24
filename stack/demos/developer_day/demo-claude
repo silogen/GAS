@@ -26,7 +26,7 @@ source "$SESSION_ENV"
 for v in STACK GW_URL MCP_TOKEN_FILE CONV_ID CONV_STATE CLAUDE_CONFIG_DIR WORKDIR TURN_LOG; do
   [ -n "${!v:-}" ] || { echo "demo-claude: $SESSION_ENV does not set $v" >&2; exit 2; }
 done
-[ -t 0 ] && [ -t 1 ] || { echo "demo-claude needs a terminal" >&2; exit 2; }
+if [ ! -t 0 ] || [ ! -t 1 ]; then echo "demo-claude needs a terminal" >&2; exit 2; fi
 command -v claude >/dev/null || { echo "demo-claude: claude is not on PATH" >&2; exit 2; }
 [ -s "$MCP_TOKEN_FILE" ] || { echo "demo-claude: no session token in $MCP_TOKEN_FILE (start the session at the door first)" >&2; exit 2; }
 

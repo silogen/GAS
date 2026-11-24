@@ -388,7 +388,8 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
   restarts, as it would overnight.
 - **3. Your session, live**: the demo writes `halo-demo-run/run/kit/gas` and
   `kit/prompts.txt`, prints the commands for the other two terminals, and
-  waits for Enter. In the developer's terminal:
+  keeps the gateway up until `done` is typed in its own. In the developer's
+  terminal:
 
   ```bash
   export PATH="$HOME/gas-demo/halo-demo-run/run/kit:$PATH"
@@ -398,7 +399,7 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
 
   In the approver's: `gas approve list`, `gas approve approve ID --clear-taint
   "why"`, `gas approve deny ID "why"`, and at the end `gas approve stop
-  SESSION` (`gas status` has the session). When the session is over, Enter in
+  SESSION` (`gas status` has the session). When the session is over, `done` in
   the demo's terminal prints what the ledger recorded meanwhile: each turn's
   class, the calls that ran and each one refused with its reason, the
   approvals, and whether the branch moved.
