@@ -36,6 +36,10 @@ export const REQUIRED_FILES = Object.freeze([
   "envelope/WriteCapable",
 ]);
 export const OPTIONAL_FILES = Object.freeze(["axis-capabilities", "lease-limits"]);
+// A manifest naming a catalog at schema_version 2 is itself at 2, which a
+// process from before catalogs had that version refuses: it would read the
+// catalog and drop what it does not know, such as a row's approver.
+export const MANIFEST_SCHEMA_VERSIONS = Object.freeze([1, 2]);
 
 const KNOWN_FILES = new Set([...REQUIRED_FILES, ...OPTIONAL_FILES]);
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -130,8 +134,8 @@ export function parseManifest(bytes) {
   const reason = "manifest_invalid";
   const doc = parseObject(bytes, "manifest", reason);
   onlyKeys(doc, ["schema_version", "kind", "version", "created_at", "created_by", "files"], "manifest", reason);
-  if (doc.schema_version !== 1 || doc.kind !== MANIFEST_KIND) {
-    refuse(reason, `want schema_version 1 and kind ${MANIFEST_KIND}`);
+  if (!MANIFEST_SCHEMA_VERSIONS.includes(doc.schema_version) || doc.kind !== MANIFEST_KIND) {
+    refuse(reason, `want schema_version ${MANIFEST_SCHEMA_VERSIONS.join(" or ")} and kind ${MANIFEST_KIND}`);
   }
   if (!Number.isSafeInteger(doc.version) || doc.version < 1) refuse(reason, "version must be a positive whole number");
   if (typeof doc.created_at !== "string" || Number.isNaN(Date.parse(doc.created_at))) {
@@ -150,7 +154,7 @@ export function parseManifest(bytes) {
   for (const name of REQUIRED_FILES) {
     if (!files.has(name)) refuse(reason, `files: ${name} is required`);
   }
-  return { version: doc.version, created_at: doc.created_at, created_by: doc.created_by, files };
+  return { schema_version: doc.schema_version, version: doc.version, created_at: doc.created_at, created_by: doc.created_by, files };
 }
 
 /** { key_id, alg, sig: Buffer }. Throws an AuthorityRefusal. */

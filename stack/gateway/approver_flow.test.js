@@ -214,6 +214,7 @@ test("with a broker to record in, a turn is approved only once the broker record
       assert.ok(decided_at > 0);
       assert.deepEqual(recorded, {
         approval_id: held.approval_id,
+        kind: "turn",
         session: held.session,
         turn: held.turn,
         held_lease_id: held.held_lease_id,
@@ -223,6 +224,8 @@ test("with a broker to record in, a turn is approved only once the broker record
         approver: "bob",
         approver_uid: null,
         approver_source: "claimed",
+        approver_role: "approver",
+        requester_uid: held.requester.uid,
       });
       const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);

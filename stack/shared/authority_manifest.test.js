@@ -4,8 +4,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, fstatSync, openSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, openSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import {
@@ -174,6 +174,40 @@ test("with a manifest, a policy or the catalog rewritten together with its .dige
     checkAuthorityFiles(f.env).filter((x) => !x.ok).map((x) => x.name).sort(),
     ["axis-capabilities", "catalog", "envelope/ReadOnly", "lease-limits"],
   );
+});
+
+test("a manifest is read at schema_version 1 or 2 and no other", () => {
+  const key = keyPair();
+  const anchors = parseAnchors(anchorsFor([{ key_id: "k1", alg: "ed25519", publicKey: key.publicKey }]));
+  for (const v of [1, 2]) assert.equal(verifyAuthority({ ...signed(1, key, "k1", { top: { schema_version: v } }), anchors }).schema_version, v);
+  for (const v of [0, 3, "2", null]) {
+    assert.equal(refusal(() => verifyAuthority({ ...signed(1, key, "k1", { top: { schema_version: v } }), anchors })), "manifest_invalid", String(v));
+  }
+});
+
+test("a catalog at schema_version 2 is signed into a manifest at 2, and is not used under one at 1", (t) => {
+  const f = authorityFixture(t, { version: 2 });
+  assert.equal(loadAuthority(f.env).schema_version, 1, "a catalog without a schema_version signs at 1");
+  f.tamperCatalog((doc) => {
+    doc.schema_version = 2;
+    doc.rows.find((r) => r.label === "Testing").approver = "self";
+  });
+  f.sign({ version: 3 });
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).schema_version, 2);
+  assert.equal(loadPinnedCatalog(f.env)?.schema_version, 2);
+
+  // The same files under a manifest at 1, which a process from before catalog version 2 accepts.
+  const doc = JSON.parse(readFileSync(f.manifest, "utf8"));
+  const old = Buffer.from(`${JSON.stringify({ ...doc, schema_version: 1, version: 4 }, null, 2)}\n`);
+  writeFileSync(f.manifest, old);
+  writeFileSync(`${f.manifest}.sig`, JSON.stringify(signManifest(old, createPrivateKey(readFileSync(f.keyPath)), TEST_KEY_ID)));
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).ok, true);
+  assert.equal(authorityDigest("catalog", f.env), doc.files.catalog, "it names the catalog as it is");
+  const logged = [];
+  assert.equal(loadPinnedCatalog(f.env, { log: (m) => logged.push(m) }), null);
+  assert.match(logged.join("\n"), /catalog schema_version 2 needs an authority manifest at schema_version 2, not 1/);
 });
 
 test("a refused manifest refuses every file it would name, in dev too", (t) => {

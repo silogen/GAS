@@ -324,9 +324,15 @@ set is the catalog's: measure it on the interactive one with
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
-upgrade keeps it, and the plan shows it. A push's plan stays an approver's
-(Publish holds for approval; `APPROVER_SELF_APPROVE` in
-[README.md](./README.md)).
+upgrade keeps it, and the plan shows it. The interactive catalog's rows say
+who approves them (`approver`, at `schema_version` 2): Investigation,
+Development and Research are `self`, so their plans are the developer's within
+`--self-approve`; Publish is `approvers`, and a push's plan stays an
+approver's whatever `--self-approve` says (`APPROVER_SELF_APPROVE` in
+[README.md](./README.md)). A catalog at `schema_version` 2 needs its authority
+manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
+installer, and the gateway under the production profile, refuse it under a
+manifest at 1, which a GAS from before the field would read without the rule.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes

@@ -12,6 +12,7 @@
 // approved, and for each approved label's catalog child once, under that turn
 // lease.
 
+import { approverRuleFor, publishRow } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
 
 /** How long after it is recorded an approval can still mint its turn lease. */
@@ -23,11 +24,34 @@ function text(v, max = 256) {
   return typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
 }
 
+const APPROVER_ROLES = new Set(["approver", "requester"]);
+
+/**
+ * Why the broker's own catalog does not let the session's developer have
+ * approved this, or null. Whatever the approver decided: a row that says
+ * approvers, or that holds work leaving the host, is never the requester's; a
+ * held turn is theirs only on rows that all say self; a plan on a row without
+ * a rule only when the row did not hold it. No catalog, no requester approval.
+ */
+export function requesterRefusal(catalog, { kind, category, labels = [] }) {
+  if (!catalog) return "requester_no_catalog";
+  if (kind !== "turn" && kind !== "plan") return "requester_not_allowed";
+  const named = [category, ...labels].filter(Boolean);
+  const rows = new Map((catalog.rows ?? []).map((r) => [r.label, r]));
+  if (named.some((l) => publishRow(rows.get(l)))) return "requester_publish";
+  const rule = approverRuleFor(catalog, named);
+  if (rule === "approvers") return "requester_not_allowed";
+  if (rule === "self") return null;
+  if (kind === "turn") return "requester_not_allowed";
+  return named.some((l) => rows.get(l)?.approval === "require_approval") ? "requester_not_allowed" : null;
+}
+
 /**
  * The record to store from an approver's `approval.record` request, or the
- * reason it is refused. The held lease must be in the ledger.
+ * reason it is refused. The held lease must be in the ledger. A record the
+ * session's own developer made is checked against `catalog`, the one in force.
  */
-export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttlS = APPROVAL_USE_TTL_S } = {}) {
+export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttlS = APPROVAL_USE_TTL_S, catalog = null } = {}) {
   const approval_id = text(msg?.approval_id, 128);
   if (!approval_id || !ID.test(approval_id)) return { ok: false, reason: "invalid_approval_id" };
   const session = text(msg.session, 128);
@@ -39,6 +63,13 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
   const approver = text(msg.approver);
   if (!approver) return { ok: false, reason: "invalid_approver" };
   const labels = Array.isArray(msg.labels) ? [...new Set(msg.labels.map((l) => text(l, 128)).filter(Boolean))] : [];
+  // An approver from before roles were recorded sends none: an approver's.
+  const approver_role = msg.approver_role === undefined || msg.approver_role === null ? "approver" : text(msg.approver_role, 16);
+  if (!APPROVER_ROLES.has(approver_role)) return { ok: false, reason: "invalid_approver_role" };
+  if (approver_role === "requester") {
+    const why = requesterRefusal(catalog, { kind: msg.kind, category: text(msg.category, 128), labels });
+    if (why) return { ok: false, reason: why };
+  }
   return {
     ok: true,
     row: {
@@ -52,6 +83,7 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
       approver,
       approver_uid: Number.isInteger(msg.approver_uid) && msg.approver_uid >= 0 ? msg.approver_uid : null,
       approver_source: text(msg.approver_source, 64),
+      approver_role,
       decided_at: Number.isFinite(msg.decided_at) ? msg.decided_at : null,
       recorded_at: now,
       expires_at: now + ttlS,

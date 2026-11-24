@@ -10,7 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -190,6 +190,39 @@ test("the catalog in force is the loaded one narrowed by the file: the overlap o
   assert.notEqual(authorityId(loaded, { label: "Testing" }), authorityId(narrower, { label: "Testing" }));
   assert.equal(authorityId(loaded, { label: "Remediation" }), authorityId(narrower, { label: "Remediation" }), "an approval for another row holds");
   assert.notEqual(authorityId(loaded, { label: "Remediation", tools: [QA] }), authorityId(loaded, { label: "Remediation" }));
+});
+
+test("a row's approver is part of what an approval is asked under, and the overlap keeps the narrower one", () => {
+  const loaded = loadCatalogFile(defaultCatalogPath());
+  const ruled = (rule) => ({ ...loaded, schema_version: 2, rows: loaded.rows.map((r) => (r.label === "Testing" ? { ...r, approver: rule } : r)) });
+  const testing = (cat) => ({ id: authorityId(cat, { label: "Testing" }), row: rowDigest(cat, "Testing") });
+  const [none, self, approvers] = [loaded, ruled("self"), ruled("approvers")].map(testing);
+  assert.notEqual(self.id, none.id);
+  assert.notEqual(self.id, approvers.id, "self to approvers: a pending approval is asked again");
+  assert.notEqual(approvers.id, none.id);
+  // A row without a rule digests as it did before rows had one, so an upgrade changes no approval's authority_id.
+  const r = loaded.rows.find((x) => x.label === "Testing");
+  const before = {
+    envelope: r.envelope,
+    egress: r.egress,
+    axis: [...r.axis].sort(),
+    approval: r.approval,
+    authority_boundary: r.authority_boundary,
+  };
+  assert.equal(none.row, `sha256:${createHash("sha256").update(JSON.stringify(before)).digest("hex")}`);
+
+  const row = (cat, label) => cat.rows.find((x) => x.label === label);
+  for (const [a, b, want] of [
+    [ruled("self"), ruled("approvers"), "approvers"],
+    [ruled("approvers"), ruled("self"), "approvers"],
+    [ruled("self"), loaded, undefined],
+    [loaded, ruled("self"), undefined],
+    [ruled("self"), ruled("self"), "self"],
+  ]) {
+    const overlap = overlapCatalogs(a, b);
+    assert.equal(row(overlap, "Testing").approver, want, `${row(a, "Testing").approver} with ${row(b, "Testing").approver}`);
+    assert.equal(Object.hasOwn(row(overlap, "Testing"), "approver"), want !== undefined, "no rule is no field, not an undefined one");
+  }
 });
 
 test("the writer stamps every lease it mints with its own row", () => {

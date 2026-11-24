@@ -402,7 +402,7 @@ test("through a broker with an approver socket, the developer's own approval of 
     const { approval } = await requestOnce(sockets.requester, { op: "show", approval_id: listed.approval_id });
     const answer = await requestOnce(sockets.requester, { op: "approve", approval_id: listed.approval_id, plan_digest: approval.plan_digest });
     const db = broker.db();
-    const recorded = db.prepare("SELECT approver, approver_uid, envelope FROM approvals WHERE approval_id = ?").get(listed.approval_id);
+    const recorded = db.prepare("SELECT approver, approver_uid, approver_role, envelope FROM approvals WHERE approval_id = ?").get(listed.approval_id);
     db.close();
     if (refused) {
       assert.equal(listed.self_approvable, refused);
@@ -415,7 +415,7 @@ test("through a broker with an approver socket, the developer's own approval of 
     const r = await submitted;
     const after = await gw.runTool("echo after");
     assert.deepEqual([r.outcome, r.envelope, after.event.envelope], ["approved", "ExecuteLocal", "ExecuteLocal"]);
-    assert.deepEqual({ ...recorded }, { approver: "alice", approver_uid: DEV, envelope: "ExecuteLocal" });
+    assert.deepEqual({ ...recorded }, { approver: "alice", approver_uid: DEV, approver_role: "requester", envelope: "ExecuteLocal" });
   }
 });
 

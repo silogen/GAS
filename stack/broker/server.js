@@ -501,7 +501,7 @@ export async function startBroker({
   const approverOps = {
     health: () => ({ ok: true }),
     "approval.record": (msg) => {
-      const parsed = approvalRecordFromWire(sink, msg);
+      const parsed = approvalRecordFromWire(sink, msg, { catalog: inForce() });
       const out = parsed.ok ? sink.recordApproval(parsed.row) : parsed;
       if (!out.ok) {
         log(`approval ${str(msg.approval_id) ?? "?"} not recorded: ${out.reason}`);

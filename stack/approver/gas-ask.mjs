@@ -10,15 +10,19 @@
 //   gas-ask show <approval_id>                 the whole plan, with its digest, or question
 //   gas-ask answer <approval_id> <answer>
 //   gas-ask approve <approval_id> <plan digest>  a plan the admin's limit lets you approve
+//   gas-ask approve <approval_id>              a held turn whose catalog row says approver: self
 //   gas-ask deny <approval_id> [reason]
-//   gas-ask watch [--notify]                   stay open: each new plan or question as it
-//                                              arrives, with a bell (and notify-send with
-//                                              --notify), and each as it is settled
+//   gas-ask watch [--notify]                   stay open: each new plan, question or held
+//                                              turn as it arrives, with a bell (and
+//                                              notify-send with --notify), and each as it is settled
 //
 // APPROVER_REQUESTER_SOCKET (default /run/gas-approver/requester.sock). The
 // approver takes who you are from the kernel and shows only your session's
-// plans and questions. A plan wider than APPROVER_SELF_APPROVE, than your
-// request, or on a held or tainted turn waits for an approver (gas-approve).
+// plans and questions, and its held turns whose row says approver: self. A
+// plan wider than APPROVER_SELF_APPROVE or than your request, one on a turn
+// held by anything but its own row, on a row that says approver: approvers,
+// on a held push or mail, or on a tainted session waits for an approver
+// (gas-approve).
 
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -30,7 +34,7 @@ const socketPath = process.env.APPROVER_REQUESTER_SOCKET || "/run/gas-approver/r
 const [cmd, arg, ...rest] = process.argv.slice(2);
 
 function usage() {
-  console.error("usage: gas-ask list | show <id> | answer <id> <answer> | approve <id> <plan digest> | deny <id> [reason] | watch [--notify]");
+  console.error("usage: gas-ask list | show <id> | answer <id> <answer> | approve <id> [<plan digest>] | deny <id> [reason] | watch [--notify]");
   process.exit(64);
 }
 
@@ -55,6 +59,12 @@ function print(p, { whole = false } = {}) {
     console.log(`    answer with: gas-ask answer ${p.approval_id} "<answer>"`);
     return;
   }
+  if (p.kind === "turn") {
+    console.log(`${p.approval_id}  turn=${p.turn} held for ${shown(p.category ?? "?")}, needs ${shown(p.envelope)} waiting ${age(p.requested_at)}`);
+    if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
+    else console.log(`    its row says approver: self; approve it with: gas-ask approve ${p.approval_id}`);
+    return;
+  }
   console.log(`${p.approval_id}  turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
   console.log(indent(p.plan, n));
   if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
@@ -68,7 +78,7 @@ function watch({ notify }) {
     process.stdout.write("\x07");
     if (!notify) return;
     const start = shown(Array.from(String(p.question ?? "")).slice(0, 120).join(""));
-    const what = p.kind === "question" ? `question: ${start}` : `plan needing ${shown(p.needs)}`;
+    const what = p.kind === "question" ? `question: ${start}` : p.kind === "turn" ? `turn held for ${shown(p.category ?? "?")}` : `plan needing ${shown(p.needs)}`;
     spawn("notify-send", ["GAS: your agent is waiting", what], { stdio: "ignore" }).on("error", () => {});
   };
   socket.on("error", (e) => {
@@ -108,6 +118,7 @@ else if (cmd === "list") msg = { op: "list" };
 else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
 else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, answer: rest.join(" ").trim() };
 else if (cmd === "approve" && arg && /^sha256:[0-9a-f]{64}$/.test(rest[0] ?? "")) msg = { op: "approve", approval_id: arg, plan_digest: rest[0] };
+else if (cmd === "approve" && arg && rest.length === 0) msg = { op: "approve", approval_id: arg };
 else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, reason: rest.join(" ") || null };
 else usage();
 

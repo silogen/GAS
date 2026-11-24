@@ -24,6 +24,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -62,6 +63,45 @@ test("selfApprovable: within the admin's limit, the request, and a clean, unheld
     [{ ...plan, held: true }, "ExecuteLocal", "held"],
     [{ ...plan, held: null }, "ExecuteLocal", "held"],
     [{ ...plan, taint: { cleared: false } }, "ExecuteLocal", "tainted"],
+  ];
+  for (const [approval, limit, why] of refused) assert.equal(selfApprovable(approval, limit), why, JSON.stringify({ approval, limit }));
+});
+
+test("selfApprovable: a row's approver narrows the admin's limit; a held turn is the developer's only on a row that says self, and never past the floor", () => {
+  const plan = { kind: "plan", needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, taint: null };
+  const turn = { kind: "turn", envelope: "ExecuteLocal", approver_rule: "self", held_by: ["row"], egress: [], taint: null };
+  const self = { ...plan, approver_rule: "self" };
+  for (const [approval, limit] of [
+    [self, "ExecuteLocal"],
+    [{ ...self, held: true, held_by: ["row"] }, "ExecuteLocal"],
+    [turn, "ExecuteLocal"],
+    [{ ...turn, envelope: "WriteCapable", held_by: ["envelope", "row"] }, "WriteCapable"],
+    [{ ...turn, held_by: ["envelope"] }, "ExecuteLocal"],
+    [{ ...turn, taint: { cleared: true } }, "ExecuteLocal"],
+    [{ ...turn, egress: [{ audience: "web" }] }, "ExecuteLocal"],
+  ]) {
+    assert.equal(selfApprovable(approval, limit), null, JSON.stringify(approval));
+  }
+  const refused = [
+    [{ ...plan, approver_rule: "approvers" }, "WriteCapable", "row_approvers"],
+    [{ ...turn, approver_rule: "approvers" }, "WriteCapable", "not_a_plan"],
+    [{ ...turn, approver_rule: null }, "WriteCapable", "not_a_plan"],
+    [turn, "off", "self_approve_off"],
+    [{ ...turn, envelope: "WriteCapable", held_by: ["envelope", "row"] }, "ExecuteLocal", "beyond_limit"],
+    [{ ...turn, envelope: "Root" }, "WriteCapable", "beyond_limit"],
+    [{ ...turn, held_by: ["confirm"] }, "WriteCapable", "floor_hold"],
+    [{ ...turn, held_by: ["confirm", "row"] }, "WriteCapable", "floor_hold"],
+    [{ ...turn, held_by: ["other"] }, "WriteCapable", "floor_hold"],
+    [{ ...turn, held_by: [] }, "WriteCapable", "floor_hold"],
+    [{ ...turn, held_by: undefined }, "WriteCapable", "floor_hold"],
+    [{ ...turn, egress: [{ audience: "github", scopes: ["repo.push"] }] }, "WriteCapable", "floor_publish"],
+    [{ ...turn, taint: { cleared: false } }, "WriteCapable", "tainted"],
+    [{ ...self, held: true, held_by: ["confirm"] }, "ExecuteLocal", "floor_hold"],
+    [{ ...self, held: true, held_by: ["row"], egress: [{ audience: "mail" }] }, "ExecuteLocal", "floor_publish"],
+    [{ ...self, held: null, held_by: ["row"], egress: ["github"] }, "ExecuteLocal", "floor_publish"],
+    [{ ...plan, held: true, held_by: ["row"] }, "ExecuteLocal", "held"],
+    [{ ...self, taint: { cleared: false } }, "ExecuteLocal", "tainted"],
+    [{ ...self, needs: "WriteCapable" }, "WriteCapable", "beyond_request"],
   ];
   for (const [approval, limit, why] of refused) assert.equal(selfApprovable(approval, limit), why, JSON.stringify({ approval, limit }));
 });
@@ -375,6 +415,52 @@ test("watch: what is already waiting comes first, and a plan nobody decides is s
   );
 });
 
+test("a held turn whose row says self is the developer's to see and approve; one whose row says approvers, or does not say, is not", async () => {
+  await withRequester(async ({ submit, as, admin, approver, decisions, log, sockets, peer }) => {
+    const held = { kind: "turn", envelope: "ExecuteLocal", category: "Testing", held_by: ["row"], egress: [] };
+    await submit({ approval_id: "mine", ...held, approver_rule: "self" });
+    await submit({ approval_id: "theirs", ...held, approver_rule: "approvers" });
+    await submit({ approval_id: "unruled", ...held });
+    await submit({ approval_id: "unknown", ...held, approver_rule: "Self" });
+    await submit({ approval_id: "confirm", ...held, approver_rule: "self", held_by: ["confirm"] });
+    await submit({ approval_id: "tainted", ...held, approver_rule: "self", taint: { taint_id: "t1", reasons: ["web"], tools: ["web_fetch"] } });
+    const dev = as(DEV);
+    const listed = Object.fromEntries((await dev({ op: "list" })).pending.map((p) => [p.approval_id, p.self_approvable]));
+    assert.deepEqual(listed, { mine: true, confirm: "floor_hold", tainted: "tainted" });
+    assert.equal(approver.pending.get("unknown").approval.approver_rule, "approvers", "a rule the approver does not know is approvers'");
+    assert.deepEqual(
+      log().filter((e) => e.type === "pending").map((e) => [e.approval_id, e.approver_rule, e.self_approvable]),
+      [
+        ["mine", "self", true],
+        ["theirs", "approvers", "not_a_plan"],
+        ["unruled", null, "not_a_plan"],
+        ["unknown", "approvers", "not_a_plan"],
+        ["confirm", "self", "floor_hold"],
+        ["tainted", "self", "tainted"],
+      ],
+    );
+    for (const id of ["theirs", "unruled", "unknown"]) assert.match((await dev({ op: "approve", approval_id: id })).error, /not your session's/, id);
+    assert.match((await dev({ op: "approve", approval_id: "confirm" })).error, /\(floor_hold\)/);
+    assert.match((await dev({ op: "approve", approval_id: "tainted" })).error, /\(tainted\)/);
+
+    peer.uid = DEV;
+    const shownByAsk = (await run(GAS_ASK, ["list"], { APPROVER_REQUESTER_SOCKET: sockets.requester })).stdout;
+    assert.match(shownByAsk, /mine {2}turn=1 held for Testing, needs ExecuteLocal/);
+    assert.match(shownByAsk, /approve it with: gas-ask approve mine\n/);
+    assert.match(shownByAsk, /confirm {2}turn=1 held for Testing.*\n {4}waits for an approver \(floor_hold\)/);
+    assert.match((await run(GAS_ASK, ["approve", "mine"], { APPROVER_REQUESTER_SOCKET: sockets.requester })).stdout, /approved mine as alice/);
+    await waitFor(() => decisions.has("mine"));
+    assert.deepEqual([decisions.get("mine").decision, decisions.get("mine").approver_role], ["approved", "requester"]);
+
+    // An approver still decides what the developer may not, and never their own.
+    assert.equal((await admin({ op: "approve", approval_id: "theirs" })).type, "ok");
+    await waitFor(() => decisions.has("theirs"));
+    assert.equal(decisions.get("theirs").approver_role, "approver");
+    peer.uid = DEV;
+    assert.match((await requestOnce(sockets.admin, { op: "approve", approval_id: "unruled" })).error, /\(self_approval\)/);
+  });
+});
+
 test("the developer cannot clear a taint, and on the admin socket still cannot approve their own plan", async () => {
   await withRequester(async ({ plan, as, sockets }) => {
     await plan("p", { taint: { taint_id: "t1", reasons: ["web"], tools: ["web_fetch"] } });
@@ -384,6 +470,76 @@ test("the developer cannot clear a taint, and on the admin socket still cannot a
     const own = await requestOnce(sockets.admin, { op: "approve", approval_id: "p", plan_digest: approval.plan_digest });
     assert.match(own.error, /\(self_approval\)/);
   });
+});
+
+test("through the gateway: a turn its row holds, on a row that says self, carries the rule and what held it, and the developer's approval mints its lease", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "req-row-"));
+  const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin"), requester: ipc(dir, "req") };
+  const peer = { uid: DEV };
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    requesterSocket: sockets.requester,
+    selfApprove: "ExecuteLocal",
+    timeoutS: 30,
+    readPeer: () => ({ uid: peer.uid }),
+    lookupAccount: (uid) => ({ name: uid === DEV ? "alice" : "carol" }),
+  });
+  // The production catalog with its Testing row held for approval, and its developer's to approve.
+  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  catalog.schema_version = 2;
+  Object.assign(
+    catalog.rows.find((r) => r.label === "Testing"),
+    { approval: "require_approval", approver: "self" },
+  );
+  const catalogPath = join(dir, "catalog.json");
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_CATALOG: catalogPath,
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: `req-${randomUUID().slice(0, 8)}`,
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_POLICY_ENGINES: "none",
+    APPROVER_GATEWAY_SOCKET: sockets.gateway,
+  };
+  const okExec = async () => ({ code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const dev = (msg) => requestOnce(sockets.requester, msg);
+  try {
+    Object.assign(gw.identity, { userSource: "kernel", uid: DEV, user: "alice" });
+    await gw.classifyRequest({ messages: [{ role: "user", content: "run the unit tests" }] });
+    assert.equal((await gw.runTool("echo held")).event.envelope, "ReadOnly", "held for approval");
+    await waitFor(() => approver.pending.size === 1);
+    const [pending] = approver.pending.values();
+    assert.deepEqual(
+      [pending.approval.kind, pending.approval.category, pending.approval.approver_rule, pending.approval.held_by],
+      ["turn", "Testing", "self", ["row"]],
+    );
+    const [listed] = (await dev({ op: "list" })).pending;
+    assert.deepEqual([listed.approval_id, listed.self_approvable], [pending.approval.approval_id, true]);
+    assert.equal((await dev({ op: "approve", approval_id: listed.approval_id })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal((await gw.runTool("echo approved")).event.envelope, "ExecuteLocal");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const events = db
+      .prepare("SELECT event, data FROM events WHERE event LIKE 'axis.approval.%' ORDER BY id")
+      .all()
+      .map((row) => [row.event, JSON.parse(row.data).approval]);
+    db.close();
+    const [, asked] = events.find(([e]) => e === "axis.approval.pending");
+    const [, decided] = events.find(([e]) => e === "axis.approval.decided");
+    assert.deepEqual([asked.approver_rule, asked.held_by], ["self", ["row"]]);
+    assert.deepEqual([decided.outcome, decided.approver, decided.approver_role], ["approved", "alice", "requester"]);
+  } finally {
+    await gw.close();
+    await approver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("through the gateway: a plan carries what the request was classified as and whether it was held, and the developer's approval mints its lease", async () => {

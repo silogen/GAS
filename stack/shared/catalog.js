@@ -37,6 +37,71 @@ function catalogFullName(value) {
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
+ *  and refuses a row field it does not know. */
+export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis"]);
+
+/** A row's `approver`: who may approve what the row holds and plans. Absent,
+ *  the host's APPROVER_SELF_APPROVE alone decides, as before version 2. */
+export const APPROVER_RULES = Object.freeze(["self", "approvers"]);
+
+/** Egress whose purpose is an effect outside the host. A row that holds such
+ *  work for approval is never its requester's to approve (publishRow). */
+const EFFECT_AUDIENCES = new Set(["github", "mail"]);
+
+export function catalogSchemaVersion(catalog) {
+  return catalog && Object.hasOwn(catalog, "schema_version") ? catalog.schema_version : 1;
+}
+
+/** A row that holds, for a person, work that leaves the host: a push, a mail. */
+export function publishRow(row) {
+  return row?.approval === "require_approval" && normalizeEgress(row.egress).some((e) => EFFECT_AUDIENCES.has(e.audience));
+}
+
+/** Whether `egress` (a request's, as the approver is shown it) makes an effect outside the host. */
+export function egressLeavesHost(egress) {
+  return Array.isArray(egress) && egress.some((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience));
+}
+
+/** A row's approver rule: "self", "approvers", or null when the row has none. */
+export function rowApprover(row) {
+  return APPROVER_RULES.includes(row?.approver) ? row.approver : null;
+}
+
+const RULE_WIDTH = { approvers: 0, null: 1, self: 2 };
+
+/** The narrower of two approver rules: approvers, then none, then self. */
+export function narrowerApprover(a, b) {
+  return RULE_WIDTH[a ?? null] <= RULE_WIDTH[b ?? null] ? (a ?? null) : (b ?? null);
+}
+
+/**
+ * The approver rule for a request that involves `labels` of `catalog`: the
+ * narrowest of their rows'. A label the catalog lacks is approvers'; no label
+ * at all is no rule.
+ */
+export function approverRuleFor(catalog, labels) {
+  const rows = new Map((catalog?.rows ?? []).map((r) => [r.label, r]));
+  const named = [...new Set((labels ?? []).filter(Boolean))];
+  if (named.length === 0) return null;
+  return named.map((l) => (rows.has(l) ? rowApprover(rows.get(l)) : "approvers")).reduce(narrowerApprover);
+}
+
+function assertRowApprover(row, version) {
+  if (version === 1) {
+    if (Object.hasOwn(row, "approver")) throw new Error(`catalog ${row.label} approver needs schema_version 2`);
+    return;
+  }
+  const unknown = Object.keys(row).find((k) => !V2_ROW_FIELDS.has(k));
+  if (unknown) throw new Error(`catalog ${row.label}: ${unknown} is not a row field`);
+  if (!Object.hasOwn(row, "approver")) return;
+  if (!APPROVER_RULES.includes(row.approver)) throw new Error(`catalog ${row.label} approver must be self|approvers`);
+  if (row.approver === "self" && publishRow(row)) {
+    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, so its approver cannot be self`);
+  }
+}
+
 const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
 const SQL_PARAM_TYPES = new Set(["text", "int"]);
 
@@ -587,6 +652,10 @@ export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
   }
+  const version = catalogSchemaVersion(catalog);
+  if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
+    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.join(" or ")}, not ${JSON.stringify(version)}`);
+  }
   const seen = new Set();
   const seenRole = new Set();
   const fileRoots = [];
@@ -617,6 +686,7 @@ export function assertCatalog(catalog) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
     row.egress = normalizeEgress(row.egress);
+    assertRowApprover(row, version);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
       if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);

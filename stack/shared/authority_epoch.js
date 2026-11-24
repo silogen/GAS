@@ -40,7 +40,7 @@
 
 import { createHash } from "node:crypto";
 
-import { loadCatalogFile, normalizeAxis, normalizeEgress } from "./catalog.js";
+import { loadCatalogFile, narrowerApprover, normalizeAxis, normalizeEgress, rowApprover } from "./catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
@@ -140,14 +140,17 @@ function safeList(normalize, raw) {
   }
 }
 
-/** What a row grants, the fields a lease's fit depends on. */
+/** What a row grants, the fields a lease's fit depends on. A row without an
+ *  approver rule digests as it did before rows had one. */
 function rowGrant(row) {
+  const approver = rowApprover(row);
   return {
     envelope: Object.hasOwn(ENVELOPE_RANK, row?.envelope ?? "") ? row.envelope : "ReadOnly",
     egress: safeList(normalizeEgress, row?.egress),
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
     authority_boundary: row?.authority_boundary === true,
+    ...(approver ? { approver } : {}),
   };
 }
 
@@ -224,8 +227,11 @@ export function overlapCatalogs(a, b) {
     .map((row) => {
       const mine = rowGrant(row);
       const other = rowGrant(theirs.get(row.label));
+      const { approver: _approver, ...rest } = row;
+      const approver = narrowerApprover(mine.approver, other.approver);
       return {
-        ...row,
+        ...rest,
+        ...(approver ? { approver } : {}),
         envelope: narrower(mine.envelope, other.envelope),
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),
