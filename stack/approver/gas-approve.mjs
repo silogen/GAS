@@ -16,7 +16,8 @@
 //                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
 //   gas-approve answer <approval_id> <answer>
-//   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
+//   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox;
+//                                           exits 1 unless a gateway says it held the session
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
@@ -129,8 +130,8 @@ else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reas
 else usage();
 
 try {
-  // An approve that clears a taint is answered once the gateway says what it did.
-  const reply = await requestOnce(socketPath, msg, msg.clear_taint ? { timeoutMs: 15000 } : {});
+  // An approve that clears a taint, and a stop, are answered once the gateway says what it did.
+  const reply = await requestOnce(socketPath, msg, msg.clear_taint || msg.op === "stop" ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
@@ -173,7 +174,11 @@ try {
       printTaint(p.taint, p.approval_id);
     }
   } else if (cmd === "stop") {
-    console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
+    if (reply.stopped !== true) {
+      console.error(`gas-approve: the approver did not confirm stopping ${arg}`);
+      process.exit(1);
+    }
+    console.log(`stopped ${arg}: ${reply.revoked} lease(s) revoked`);
   } else if (cmd === "answer") {
     console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {
