@@ -454,6 +454,10 @@ done
 go test ./...    # hostfs and guest tests; also run them on Windows
 ```
 
+CI's `go` job runs `gofmt`, `go vet` for Linux and Windows, and
+`go test -race ./...` on Linux; the `*_windows_test.go` files run only on a
+Windows machine.
+
 Put these in one Windows directory: `openvmm.exe`, the guest kernel as
 `vmlinux-6.18`, the GAS `rootfs.ext4` and an empty ext4 `workspace.ext4`.
 
