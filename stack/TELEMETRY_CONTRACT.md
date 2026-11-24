@@ -2347,6 +2347,16 @@ child cannot share up to its parent. Gateway-mediated undeclared share is
 as leases and events; store down stays `audit_unavailable`, never a fake
 refuse.
 
+The envelope source must be a regular file reached without a symlink: the
+writer workspace and every component under it are checked with `lstat`, the
+real path must stay inside the workspace, and the bytes are read with
+`O_NOFOLLOW` from the inode that was checked. A link is refused even when it
+points back inside the workspace, as `export_symlink` does for publish. The
+recipient's workspace, `inbox/` and inbox object are held to the same rule
+before anything is written, and the copy is written without following links.
+The envelope code is `envelope_symlink`; at admission it is
+`reason=cross_lease_state`, like every other refused share.
+
 This increment does not parse `run` argv for paths (that would be a checker).
 Halo `{tmpdir}` in the AXIS yaml remains shared — durable isolation is the
 lease workspace. It adds nothing to `evidence[]`. Schema stays 1.2. Demo:

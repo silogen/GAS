@@ -11,13 +11,25 @@
 // D3   = can this authority continue?
 // M1   = can this state be shared?
 
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import {
   isAbsolute,
   join,
   parse as parsePath,
   relative,
   resolve,
+  sep,
 } from "node:path";
 
 export const ENVELOPE_CODE = {
@@ -26,7 +38,10 @@ export const ENVELOPE_CODE = {
   cross_lease_state: "cross_lease_state",
   store_unavailable: "store_unavailable",
   invalid: "invalid",
+  envelope_symlink: "envelope_symlink",
 };
+
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW || 0;
 
 const NAME_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -83,6 +98,103 @@ export function resolveInWorkspace(workspace, relPath) {
     return { ok: false, code: ENVELOPE_CODE.not_nameable, path: null };
   }
   return { ok: true, code: ENVELOPE_CODE.ok, path: target };
+}
+
+function isInside(root, path) {
+  const rel = relative(root, path);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** lstat root, then each component of target below it. `stat` is null when a
+ *  component does not exist. resolveInWorkspace is lexical; this is not. */
+function walkNoFollow(root, target) {
+  let cur = root;
+  let st = null;
+  for (const part of [null, ...relative(root, target).split(sep).filter(Boolean)]) {
+    if (part) cur = join(cur, part);
+    try {
+      st = lstatSync(cur, { bigint: true });
+    } catch (e) {
+      if (e?.code === "ENOENT") return { symlink: false, stat: null, error: null };
+      return { symlink: false, stat: null, error: e };
+    }
+    if (st.isSymbolicLink()) return { symlink: true, stat: st, error: null };
+  }
+  return { symlink: false, stat: st, error: null };
+}
+
+/** Writer bytes for an envelope. Any symlink on the way, including one that
+ *  points back inside the workspace, is refused, as export_symlink does for
+ *  publish. The fd must be the inode the walk saw. */
+function readSourceNoFollow(root, path) {
+  const refuse = (code, error) => ({ ok: false, code, error, bytes: null });
+  const walk = walkNoFollow(root, path);
+  if (walk.symlink) return refuse(ENVELOPE_CODE.envelope_symlink, "source path is or crosses a symlink");
+  if (walk.error) return refuse(ENVELOPE_CODE.invalid, "source object cannot be checked");
+  if (!walk.stat) return refuse(ENVELOPE_CODE.invalid, "source object does not exist");
+  if (!walk.stat.isFile()) return refuse(ENVELOPE_CODE.invalid, "source object is not a regular file");
+  try {
+    if (!isInside(realpathSync.native(root), realpathSync.native(path))) {
+      return refuse(ENVELOPE_CODE.envelope_symlink, "source real path leaves the writer workspace");
+    }
+  } catch {
+    return refuse(ENVELOPE_CODE.invalid, "source object cannot be checked");
+  }
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW);
+  } catch (e) {
+    if (e?.code === "ELOOP") return refuse(ENVELOPE_CODE.envelope_symlink, "source path is a symlink");
+    return refuse(ENVELOPE_CODE.invalid, "source object cannot be opened");
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.dev !== walk.stat.dev || st.ino !== walk.stat.ino) {
+      return refuse(ENVELOPE_CODE.invalid, "source object changed while it was checked");
+    }
+    return {
+      ok: true,
+      code: ENVELOPE_CODE.ok,
+      error: null,
+      bytes: readFileSync(fd),
+      mode: Number(st.mode & 0o777n),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Recipient inbox and dest must not be links either: copyFileSync and
+ *  mkdirSync({ recursive }) both follow them. */
+function checkDest(recipientRoot, dest) {
+  const walk = walkNoFollow(recipientRoot, dest);
+  if (walk.symlink) return { ok: false, code: ENVELOPE_CODE.envelope_symlink, error: "inbox path is or crosses a symlink" };
+  if (walk.error) return { ok: false, code: ENVELOPE_CODE.invalid, error: "inbox path cannot be checked" };
+  if (walk.stat && !walk.stat.isFile()) {
+    return { ok: false, code: ENVELOPE_CODE.invalid, error: "inbox object is not a regular file" };
+  }
+  return { ok: true };
+}
+
+/** Same bytes and mode copyFileSync gave, without following dest. */
+function writeDestNoFollow(dest, bytes, mode) {
+  let fd;
+  try {
+    fd = openSync(dest, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW, mode);
+  } catch (e) {
+    if (e?.code === "ELOOP") return { ok: false, code: ENVELOPE_CODE.envelope_symlink, error: "inbox object is a symlink" };
+    throw e;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) {
+      return { ok: false, code: ENVELOPE_CODE.invalid, error: "inbox object is not a regular file" };
+    }
+    fchmodSync(fd, mode);
+    writeFileSync(fd, bytes);
+    return { ok: true };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function migrateEnvelopes(db) {
@@ -168,9 +280,8 @@ export function declareEnvelope({
   const srcRel = sourceRelPath == null || sourceRelPath === "" ? objectName : sourceRelPath;
   const src = resolveInWorkspace(writerRoot, srcRel);
   if (!src.ok) return fail(ENVELOPE_CODE.not_nameable);
-  if (!existsSync(src.path)) {
-    return fail(ENVELOPE_CODE.invalid, { error: "source object does not exist" });
-  }
+  const source = readSourceNoFollow(writerRoot, src.path);
+  if (!source.ok) return fail(source.code, { error: source.error });
 
   const payload = JSON.stringify({ writer, name: objectName, audience: recipients });
   const prev = db
@@ -185,12 +296,22 @@ export function declareEnvelope({
     return ok({ replay: true, writer, name: objectName, audience: recipients });
   }
 
+  const targets = [];
   for (const id of recipients) {
+    const root = workspacePath(stateRoot, id);
     const inbox = inboxPath(stateRoot, id);
-    if (!inbox) return fail(ENVELOPE_CODE.invalid, { error: `audience ${id} not nameable` });
-    mkdirSync(inbox, { recursive: true });
+    if (!root || !inbox) return fail(ENVELOPE_CODE.invalid, { error: `audience ${id} not nameable` });
     const dest = join(inbox, objectName);
-    copyFileSync(src.path, dest);
+    const before = checkDest(root, dest);
+    if (!before.ok) return fail(before.code, { error: before.error });
+    mkdirSync(inbox, { recursive: true });
+    const after = checkDest(root, dest);
+    if (!after.ok) return fail(after.code, { error: after.error });
+    targets.push(dest);
+  }
+  for (const dest of targets) {
+    const wrote = writeDestNoFollow(dest, source.bytes, source.mode);
+    if (!wrote.ok) return fail(wrote.code, { error: wrote.error });
   }
 
   let campaign_id = null;
