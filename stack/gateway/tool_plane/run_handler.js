@@ -140,16 +140,22 @@ const utc = (at) => (Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISO
 export function describeHold(held) {
   if (!held) return null;
   const asked = `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  const unconfirmed =
+    held.why === "cross_check"
+      ? held.failed
+        ? `, as the cross-check of ${held.category} failed`
+        : `, as the cross-check did not confirm ${held.category} (it picked ${held.other ?? "no row"})`
+      : "";
   if (held.state === "pending") {
     const since = utc(held.since);
-    return `${asked} and is held for approval${since ? ` since ${since}` : ""}: wait for the approver's decision, then try again`;
+    return `${asked} and is held for approval${since ? ` since ${since}` : ""}${unconfirmed}: wait for the approver's decision, then try again`;
   }
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
     denied: "and the approver denied it",
     expired: "and its approval expired with no decision",
   }[held.state];
-  return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
+  return `${asked}${unconfirmed}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
 const READ_ONLY_WHY = {
@@ -166,13 +172,8 @@ const READ_ONLY_WHY = {
  *  or wider. */
 export function describeClassification(classification) {
   if (!classification) return null;
-  const { turn, why, picked, other, failed } = classification;
-  const reason = why === "cross_check"
-    ? failed
-      ? `the cross-check of ${picked} failed`
-      : `the cross-check did not confirm ${picked} (it picked ${other ?? "no row"})`
-    : READ_ONLY_WHY[why] ?? "classification picked no row";
-  return `turn ${turn}: ${reason}, so this turn is ReadOnly`;
+  const { turn, why } = classification;
+  return `turn ${turn}: ${READ_ONLY_WHY[why] ?? "classification picked no row"}, so this turn is ReadOnly`;
 }
 
 const DENIED = /permission denied|read-only file system|operation not permitted/i;

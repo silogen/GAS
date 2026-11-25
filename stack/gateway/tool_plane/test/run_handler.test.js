@@ -1925,6 +1925,16 @@ test("refusals: in a held turn a failed command names the hold, and says to wait
     assert.match(await last(hold("no_approver")), /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
     assert.match(await last(hold("mint_failed")), /and the approval did not widen it \(mint_failed\): the turn stays ReadOnly\]$/);
     assert.equal(await last(null), "[envelope ReadOnly: read-only workspace, no network]");
+
+    const unconfirmed = (state, extra) => ({ turn: 3, envelope: "ExecuteLocal", category: "Development", state, since, approval_id: "a-2", why: "cross_check", ...extra });
+    assert.equal(
+      await last(unconfirmed("pending", { other: "Investigation", failed: false })),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development) and is held for approval since 2026-11-04T05:08:11Z, as the cross-check did not confirm Development (it picked Investigation): wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(unconfirmed("no_approver", { other: null, failed: true })),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development), as the cross-check of Development failed, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly]",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1984,16 +1994,4 @@ test("describeClassification: each other way a turn ends up ReadOnly without a r
   assert.equal(says({ why: "empty" }), "turn 5: the request had no text to classify, so this turn is ReadOnly");
   assert.equal(says({ why: "consult_veto" }), "turn 5: the prompt check vetoed what was asked, so this turn is ReadOnly");
   assert.equal(says({ why: "no_row" }), "turn 5: no catalog row matched what was asked, so this turn is ReadOnly");
-  assert.equal(
-    says({ why: "cross_check", picked: "Remediation", other: "Testing", failed: false }),
-    "turn 5: the cross-check did not confirm Remediation (it picked Testing), so this turn is ReadOnly",
-  );
-  assert.equal(
-    says({ why: "cross_check", picked: "Remediation", other: null, failed: false }),
-    "turn 5: the cross-check did not confirm Remediation (it picked no row), so this turn is ReadOnly",
-  );
-  assert.equal(
-    says({ why: "cross_check", picked: "Remediation", other: null, failed: true }),
-    "turn 5: the cross-check of Remediation failed, so this turn is ReadOnly",
-  );
 });

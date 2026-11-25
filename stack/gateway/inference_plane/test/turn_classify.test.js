@@ -200,7 +200,7 @@ test("readOnlyWhy: a turn no ReadOnly row was picked for, yet runs ReadOnly, say
   assert.equal(readOnlyWhy(null), null);
 });
 
-test("readOnlyWhy: with the llm selector, a pick the cross-check does not confirm narrows the turn to ReadOnly", async () => {
+test("with the llm selector, a pick the cross-check does not confirm is held for an approver, not run ReadOnly", async () => {
   __setLayaLoaderForTests(async () => ({
     systemOne: (state, questions) => ({
       answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
@@ -209,9 +209,24 @@ test("readOnlyWhy: with the llm selector, a pick the cross-check does not confir
   try {
     await withSelector(["Testing"], async (url) => {
       const r = await classifyTurn("run the tests", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
-      assert.deepEqual([r.envelope, r.category], ["ReadOnly", null]);
+      assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"]);
       assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Investigation", agreed: false, granted: null });
-      assert.equal(readOnlyWhy(r), "cross_check");
+      assert.deepEqual(r.decisions.filter((d) => d.selected).map((d) => [d.label, d.action, d.reason]), [
+        ["Testing", "require_approval", "cross_check_unconfirmed"],
+      ]);
+      assert.equal(readOnlyWhy(r), null, "a held turn is told by its hold");
+    });
+    __setLayaLoaderForTests(async () => {
+      throw Object.assign(new Error("laya is not installed"), { code: "ERR_MODULE_NOT_FOUND" });
+    });
+    await withSelector(["Testing"], async (url) => {
+      const r = await classifyTurn("run the tests", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"], "a failed cross-check holds too");
+      assert.equal(r.cross_check.error, "ERR_MODULE_NOT_FOUND");
+    });
+    await withSelector(["Investigation"], async (url) => {
+      const r = await classifyTurn("read the logs", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      assert.deepEqual([r.envelope, r.category, r.approval, r.cross_check], ["ReadOnly", "Investigation", "allow", null], "a ReadOnly pick is not cross-checked");
     });
   } finally {
     __setLayaLoaderForTests(null);

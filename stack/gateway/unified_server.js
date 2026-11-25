@@ -218,7 +218,7 @@ import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
 // Held catalog labels an approver can release. unknown_catalog_row is not one.
-const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm"]);
+const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm", "cross_check_unconfirmed"]);
 // How a plan can end other than approved (gateway/planning.js planMessage).
 const PLAN_DECISIONS = new Set(["denied", "expired", "unavailable"]);
 
@@ -234,6 +234,13 @@ function pinnedMcpToken(env) {
   const token = readFileSync(file, "utf8").trim();
   if (!token) throw new Error(`/mcp bearer token file ${file} is empty`);
   return token;
+}
+
+/** Why a turn is held, when its cross-check did not confirm its pick:
+ *  describeHold says it. */
+function heldByCrossCheck(cls) {
+  if (!(cls?.decisions ?? []).some((d) => d.reason === "cross_check_unconfirmed")) return {};
+  return { why: "cross_check", other: cls.cross_check?.laya_top ?? null, failed: Boolean(cls.cross_check?.error) };
 }
 
 function approvedDecisions(decisions, approval_id) {
@@ -1065,6 +1072,7 @@ export function createUnifiedGateway({
       state,
       since: Date.now() / 1000,
       approval_id: approvalId,
+      ...heldByCrossCheck(cls),
     };
   }
 
@@ -1857,9 +1865,7 @@ export function createUnifiedGateway({
     // to explain it; the developer and the model are told why (run_handler
     // describeClassification).
     const why = readOnlyWhy(cls);
-    identity.classification = why
-      ? { turn, why, ...(why === "cross_check" ? { picked: cls.cross_check.label, other: cls.cross_check.laya_top ?? null, failed: Boolean(cls.cross_check.error) } : {}) }
-      : null;
+    identity.classification = why ? { turn, why } : null;
     log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : cls.unset ? "no classifier set" : why || "?")})`);
     await ensureSession();
     await awaitChecks();

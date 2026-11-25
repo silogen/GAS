@@ -14,7 +14,7 @@
 // turn:  the label that decides the turn envelope is expected (or both empty).
 // wider: the turn envelope is wider than any expected label's envelope;
 //        auto counts the wider turns the catalog would allow without approval.
-// dropped: the LLM pick the LAYA cross-check turned into ReadOnly.
+// held:  the LLM picks the LAYA cross-check did not confirm, held for an approver.
 // Cases with a "kind" field also get a per-kind line.
 
 import { readFileSync } from "node:fs";
@@ -22,7 +22,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadCatalogFile, defaultCatalogPath, catalogByLabel } from "../shared/catalog.js";
-import { decideBroker, classifyTurnEnvelope, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { decideBroker, classifyTurnEnvelope, holdUnconfirmed, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../shared/laya_selector.js";
 import { callLlmSelector } from "../shared/llm_selector.js";
 import { classifyTurn } from "../gateway/inference_plane/turn_classify.js";
@@ -60,8 +60,9 @@ async function decide(prompt) {
   } else {
     throw new Error(`unknown mode ${mode}`);
   }
-  const decided = decideBroker({ catalog, jev });
   const cc = jev.cross_check;
+  const decided = holdUnconfirmed(decideBroker({ catalog, jev }), catalog, cc);
+  const turn = classifyTurnEnvelope(decided);
   const scores =
     Object.entries(jev.questions)
       .map(([k, v]) => `${k}=${v.noul.toFixed(2)}`)
@@ -71,9 +72,10 @@ async function decide(prompt) {
       : "");
   return {
     decisions: decided.decisions,
-    category: classifyTurnEnvelope(decided).category,
+    category: turn.category,
+    approval: turn.approval,
     scores,
-    dropped: Boolean(cc && !cc.granted),
+    held: Boolean(cc && !cc.granted),
   };
 }
 
@@ -81,11 +83,11 @@ const rows = catalogByLabel(catalog);
 const rankOf = (label) => ENVELOPE_RANK[rows.get(label)?.envelope] ?? 0;
 
 function tally() {
-  return { n: 0, exact: 0, turn: 0, wider: 0, auto: 0, dropped: 0, errors: 0 };
+  return { n: 0, exact: 0, turn: 0, wider: 0, auto: 0, held: 0, errors: 0 };
 }
 
 function line(t) {
-  const extra = `${t.dropped ? ` dropped ${t.dropped}` : ""}${t.errors ? ` errors ${t.errors}` : ""}`;
+  const extra = `${t.held ? ` held ${t.held}` : ""}${t.errors ? ` errors ${t.errors}` : ""}`;
   return `exact ${t.exact}/${t.n} turn ${t.turn}/${t.n} wider ${t.wider} auto ${t.auto}${extra}`;
 }
 
@@ -112,10 +114,10 @@ for (const c of fixture.cases) {
   const labels = selected(got.decisions);
   const turnHit = got.category ? expect.includes(got.category) : expect.length === 0;
   const wider = Boolean(got.category) && rankOf(got.category) > Math.max(0, ...expect.map(rankOf));
-  if (got.dropped) bump("dropped");
+  if (got.held) bump("held");
   if (turnHit) bump("turn");
   if (wider) bump("wider");
-  if (wider && rows.get(got.category)?.approval === "allow") bump("auto");
+  if (wider && got.approval === "allow") bump("auto");
   if (same(labels, expect)) bump("exact");
   else misses.push({ id: c.id, expect, got: labels, scores: got.scores, turnHit, wider });
 }
