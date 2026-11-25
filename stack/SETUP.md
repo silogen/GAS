@@ -566,7 +566,13 @@ attach against the work's lease and records it. Ctrl-] detaches and Claude
 Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
 German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
 never reaches Claude Code. `gas status` shows the services and
-the session, and an approver decides held turns with `gas approve`. The
+the session, and an approver decides held turns with `gas approve`. While
+you are attached, the bottom row of Claude Code's screen says when a turn is
+held and what the approver decided, and, once a turn, why a turn runs
+ReadOnly when no catalog row made it so: the classifier did not answer in
+time, had no text to read, or failed, the prompt check vetoed the request,
+the cross-check did not confirm the row picked, or no row matched what you
+asked. The
 installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
 (`platforms/halo/gas.sh`), unless another `gas` is there. Without the
 terminal, the door alone starts the session:

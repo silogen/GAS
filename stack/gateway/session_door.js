@@ -187,6 +187,23 @@ export function holdTitle(held) {
 /** One hold's decision, once: a new turn, approval or state is a new one. */
 export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""} ${held.state}` : null);
 
+/**
+ * What an attached terminal says of the session's state `body` that it has
+ * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
+ * no catalog row made it so, once a turn, and each new decision on the turn's
+ * hold; on attach (`first`) only a hold still waiting, not one decided before.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null } }}
+ */
+export function doorNotices(body, seen = null, { first = false } = {}) {
+  const classification = body?.classification ?? null;
+  const held = body?.held ?? null;
+  const hold = holdKey(held);
+  const notices = [];
+  if (classification && classification !== seen?.classification) notices.push(classification);
+  if (held && hold !== seen?.hold && (!first || held.state === "pending")) notices.push(holdLine(held));
+  return { notices, seen: { classification, hold } };
+}
+
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
 export function keptLine(conflicts, log) {
   const first = conflicts.slice(0, 2).map((c) => `${c.path} (${c.reason})`);
@@ -523,7 +540,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   deskMcp?: ((ask: { op: "list"|"add"|"remove", uid: number, user: string, body: object|null }) =>
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
- *   classification?: () => string|null, // a timed-out classification, for `classification`
+ *   classification?: () => string|null, // why the turn runs ReadOnly without a row or a hold, for `classification`
  *   // The session's bearer for /mcp and model calls, in a start's answer only:
  *   // only the account that started the session gets one.
  *   sessionToken?: () => string|null,

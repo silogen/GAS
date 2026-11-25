@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, holdKey, holdLine, holdTitle, keptLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, doorNotices, holdKey, holdLine, holdTitle, keptLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -47,7 +47,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, listWork = undefined, workEnded = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, classification = undefined, listWork = undefined, workEnded = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -71,6 +71,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     ...(signinRequired ? { signinRequired } : {}),
     ...(deskMcp ? { deskMcp } : {}),
     ...(hold ? { hold } : {}),
+    ...(classification ? { classification } : {}),
     ...(listWork ? { listWork } : {}),
     ...(workEnded ? { workEnded } : {}),
   });
@@ -426,6 +427,40 @@ test("an attached terminal titles a hold only while it waits, and says each deci
   assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, state: "approved" }));
   assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, turn: 4, approval_id: "ap-2", state: "pending" }));
   assert.equal(holdKey(null), null);
+});
+
+test("both answers carry why the turn runs ReadOnly while the gateway has a reason", async () => {
+  let note = null;
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.classification, undefined, "with none, the answer leaves it out");
+      note = "turn 2: no catalog row matched what was asked, so this turn is ReadOnly";
+      assert.equal((await ask(true)).body.classification, note);
+      assert.equal((await ask(false)).body.classification, note);
+    },
+    { classification: () => note },
+  );
+});
+
+test("doorNotices: an attached terminal says why a turn runs ReadOnly once a turn, and each hold decision once", () => {
+  const why = (turn) => `turn ${turn}: no catalog row matched what was asked, so this turn is ReadOnly`;
+  const pending = { turn: 3, envelope: "WriteCapable", category: "Remediation", approval_id: "ap-1", state: "pending" };
+  let said = doorNotices({ classification: why(2) }, null, { first: true });
+  assert.deepEqual(said.notices, [why(2)], "an attach says it for the turn under way");
+  said = doorNotices({ classification: why(2) }, said.seen);
+  assert.deepEqual(said.notices, [], "once a turn");
+  said = doorNotices({ classification: why(4) }, said.seen);
+  assert.deepEqual(said.notices, [why(4)], "the next turn's says it again");
+  said = doorNotices({ held: pending }, said.seen);
+  assert.deepEqual(said.notices, [holdLine(pending)], "a held turn is told by its hold");
+  said = doorNotices({ held: { ...pending, waiting: 2 } }, said.seen);
+  assert.deepEqual(said.notices, []);
+  said = doorNotices({ held: { ...pending, state: "approved", decided_by: "bob" } }, said.seen);
+  assert.deepEqual(said.notices, ["turn 3: WriteCapable (Remediation) approved by bob"]);
+  assert.deepEqual(doorNotices({ held: { ...pending, state: "denied" } }, null, { first: true }).notices, [], "an attach leaves out a hold decided before it");
+  assert.deepEqual(doorNotices({ held: pending }, null, { first: true }).notices, [holdLine(pending)]);
+  assert.deepEqual(doorNotices({}, null).notices, []);
 });
 
 test("keptLine names the developer's files a pull left alone, two at most, and the log", () => {

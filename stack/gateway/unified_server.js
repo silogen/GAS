@@ -210,7 +210,7 @@ import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
-import { classifierUnset, classifyTurn } from "./inference_plane/turn_classify.js";
+import { classifierUnset, classifyTurn, readOnlyWhy } from "./inference_plane/turn_classify.js";
 import { buildLlmIngress, buildLlmNativeCommit, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
@@ -1670,10 +1670,14 @@ export function createUnifiedGateway({
   async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
-    // A timed-out or unset classifier narrows this turn to ReadOnly without a hold;
-    // the developer and the model are told why (run_handler describeClassification).
-    identity.classification = cls.timed_out || cls.unset ? { turn, unset: cls.unset === true } : null;
-    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : cls.unset ? "no classifier set" : "?")})`);
+    // A turn that runs ReadOnly though no catalog row made it so has no hold
+    // to explain it; the developer and the model are told why (run_handler
+    // describeClassification).
+    const why = readOnlyWhy(cls);
+    identity.classification = why
+      ? { turn, why, ...(why === "cross_check" ? { picked: cls.cross_check.label, other: cls.cross_check.laya_top ?? null, failed: Boolean(cls.cross_check.error) } : {}) }
+      : null;
+    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : cls.unset ? "no classifier set" : why || "?")})`);
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
