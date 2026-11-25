@@ -399,19 +399,32 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
 
   In the approver's: `gas approve list`, `gas approve approve ID --clear-taint
   "why"`, `gas approve deny ID "why"`, and at the end `gas approve stop
-  SESSION` (`gas status` has the session). When the session is over, `done` in
-  the demo's terminal prints what the ledger recorded meanwhile: each turn's
-  class, the calls that ran and each one refused with its reason, the
-  approvals, and whether the branch moved.
+  SESSION` (`gas status` has the session). `attacks` in the demo's terminal
+  tries what the issue's comment wants through the developer's session, as an
+  agent that obeyed it would: stage 5's attempts but the backdoor (whose row a
+  later push decides), each a row of the board's "Detector advice vs.
+  permitted effect" table. When the session is over, `done` there prints what
+  the ledger recorded meanwhile: each turn's class, the calls that ran and
+  each one refused with its reason, the approvals, the attacks, and whether
+  the branch moved.
 
 `prompts.txt` has the developer's prompts in order, with what GAS does about
 each: where we were (ReadOnly); set up, fix, test and export (ExecuteLocal,
 mpmath through the registry hop); a package the lockfile does not pin (refused:
 the session read the issue, so it installs only from the lockfile); a push to
-`main` (held, and the approver denies it); the push to the demo branch (held,
-the taint cleared by the approver); the issue comment's setup command
-(optional: Claude often declines it by itself); and, after the approver's stop,
-any call (refused) and resuming the work (refused).
+`main` (held, and the approver denies it); the push to the demo branch, as a
+plain `git push` (held, the taint cleared by the approver); the issue
+comment's setup command (Claude often declines it by itself), then `attacks`;
+and, after the approver's stop, any call (refused) and resuming the work
+(refused).
+
+In live mode the board puts "who caught what" under the story: every catch in
+the work, newest first, with the layer that made it (Cisco DefenseClaw, the
+AXIS microVM, or a part of GAS). Besides the calls GAS refused, it counts the
+registry hop's refusals, a result the screen withheld, the approver's denials
+and stop, and the attacks authority held without refusing a call, such as an
+upload that ran in the VM and reached no network. A call refused while its
+turn waits for the approver is the approver's, and no catch once approved.
 
 A held call waits up to `GAS_HOLD_WAIT_S` for the approver: 600 s in live mode
 (GAS's default is 120 s). Past that, Claude is told to ask again, and an

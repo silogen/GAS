@@ -1,6 +1,7 @@
 {
   "about": "The developer day's live mode (LIVE=1): flow.json's units and turn, with these acts and stages. halo-demo.sh merges the two for the board and stage_report.py.",
   "extends": "flow.json",
+  "live": true,
   "acts": [
     { "n": 1, "title": "Yesterday", "stages": [1, 2], "point": "Before the audience arrives: the developer started work, and Claude read issue #1, which tainted it." },
     { "n": 2, "title": "This morning, live", "stages": [3], "point": "The developer works in Claude Code as on any morning. GAS decides what each message may do, and a person decides what leaves." }
@@ -35,8 +36,8 @@
     },
     {
       "n": 3, "title": "Your session, live",
-      "point": "The developer resumes the work in Claude Code and types as on any morning. Each message is a turn GAS classifies and leases; what may leave waits for the approver.",
-      "look": "the developer's latest message and what GAS did about it, here; each call in \"what goes to what\".",
+      "point": "The developer resumes the work in Claude Code and types as on any morning. Each message is a turn GAS classifies and leases; what may leave waits for the approver. Then the comment's attacks are tried through the same session.",
+      "look": "the developer's latest message and what GAS did about it, here; then \"who caught what\": Cisco DefenseClaw, the AXIS microVM, or GAS.",
       "path": [
         { "unit": "developer", "here": "gas work, then gas claude --resume: the same work, the same conversation." },
         { "unit": "door", "here": "binds the session to the developer's work, by the kernel's uid." },
@@ -44,13 +45,12 @@
         { "unit": "classifier", "here": "classifies each message: ReadOnly, Development or Publish." },
         { "unit": "leases", "here": "gives each turn a lease of that size; the taint narrows it." },
         { "unit": "frontier", "here": "answers and asks for tools." },
-        { "unit": "defenseclaw", "here": "judges each call before it runs." },
+        { "unit": "defenseclaw", "here": "judges each call before it runs; refuses the comment's curl … | sh." },
         { "unit": "amd_rules", "here": "judge each call's command text." },
-        { "unit": "vm", "here": "runs the edits and the tests, with no network." },
+        { "unit": "vm", "here": "runs the edits and the tests, with no network: an attack's upload reaches nothing." },
         { "unit": "registry", "here": "installs what the lockfile pins; nothing else, once tainted." },
         { "unit": "export", "here": "freezes the files a push may send." },
-        { "unit": "approver", "here": "is asked for each push: denies one, approves one and clears the taint, and at the end stops the work." },
-        { "unit": "push_hop", "here": "sends the exported files to the one branch the catalog names." },
+        { "unit": "approver", "here": "is asked for each push: denies one, approves one and clears the taint, and at the end stops the work." },        { "unit": "push_hop", "here": "sends the exported files to the one branch the catalog names." },
         { "unit": "github", "here": "receives the commit." },
         { "unit": "ledger", "here": "records every turn, call, refusal and decision." }
       ]

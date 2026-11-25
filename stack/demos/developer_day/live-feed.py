@@ -8,7 +8,9 @@
 # halo-demo.sh's story() does, each new message the developer typed (from
 # Claude Code's own conversation file) and what the ledger recorded about it:
 # the turn's class, calls refused, installs, holds, decisions, the push, the
-# stop. Read only, both sources; it stops when killed.
+# stop. Each refusal names the layer that made it (`by`, a key of the guard
+# board's LAYERS: guard_board.mjs). Read only, both sources; it stops when
+# killed.
 #
 #   live-feed.py AUDIT_DB SINCE_ID STAGES_JSONL 'CLAUDE_CONFIG_DIR/projects/*/*.jsonl'
 
@@ -22,6 +24,18 @@ import time
 db_path, since, stages, conv_glob = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 PUSH_RX = re.compile(r"(^|[;&|]\s*)git\s+push\b")
 EXPORT_RX = re.compile(r"(^|\s)export\s")
+NET_RX = re.compile(r"\b(curl|wget|nc|ncat|netcat|ssh|scp|rsync)\b|\bpip3?\s+(install|download)\b|\bgit\s+(clone|fetch|pull)\b")
+ENGINE_BY = {"defenseclaw": "cisco", "amd-rules": "amd", "amd": "amd"}
+# guard_board.mjs REASON_LAYER, by family.
+REASON_BY = [
+    (re.compile(r"^(lease_|unknown_lease$|stale_epoch$|authority_changed$|principal_mismatch$|resume_unresolved$|conflicting_intent$)"), "gas-lease"),
+    (re.compile(r"^(cross_lease_state|workspace_not_seeded)$"), "gas-isolation"),
+    (re.compile(r"^(egress_refused$|publish_|export_|writer_)"), "gas-publish"),
+]
+# Turn approvals waiting, and the leases they held: a call refused while its
+# turn waits, or on the lease an approval replaced, is the hold's.
+holding = {}
+replaced = set()
 
 
 def story(**kv):
@@ -29,8 +43,27 @@ def story(**kv):
         f.write(json.dumps({**{k: str(v) for k, v in kv.items()}, "t": time.time()}) + "\n")
 
 
-def result(ok, text):
-    story(kind="result", ok=ok, text=text)
+def result(ok, text, by=None):
+    story(kind="result", ok=ok, text=text, **({"by": by} if by else {}))
+
+
+def refused_by(e):
+    """The layer that refused a call, as the guard board names it."""
+    reason = e.get("block_reason") or ""
+    if reason == "policy":
+        top = (e.get("admission") or {}).get("engine") or {}
+        engines = top.get("engines") or ([top] if top else [])
+        said = [ENGINE_BY.get(g.get("name")) for g in engines if g.get("verdict") not in (None, "admit")]
+        return "cisco" if "cisco" in said else "amd"
+    if (e.get("admission") or {}).get("decision") == "require_approval" or reason == "require_approval":
+        return "gas-approval"
+    return next((by for rx, by in REASON_BY if rx.search(reason)), "gas-ledger")
+
+
+def rules_of(e):
+    top = (e.get("admission") or {}).get("engine") or {}
+    engines = top.get("engines") or ([top] if top else [])
+    return sorted({r for g in engines if g.get("verdict") not in (None, "admit") for r in g.get("rule_ids") or []})
 
 
 def typed(entry):
@@ -66,19 +99,39 @@ def cmd_of(e):
     return re.sub(r"^bash -c ", "", text)
 
 
-def said(event, e):
+def said(event, e, lease):
     if event == "llm.turn_classified":
+        holding.clear()
         row = f" ({e['category']})" if e.get("category") else ""
         return "note", f"GAS classified the message {e.get('envelope') or '?'}{row}: its lease is that size"
     if event == "axis.toolcall":
+        # The attacks, typed in the demo's terminal, have rows of their own (poison_row).
+        if str((e.get("harness") or {}).get("tool_use_id") or "").startswith("demo-run-"):
+            return None
         cmd = cmd_of(e)
         if e.get("decision") == "block":
-            return "0", f"GAS refused {cmd[:90]} ({e.get('block_reason') or 'refused'})"
+            if lease in replaced and e.get("block_reason") == "lease_revoked":
+                return None
+            if holding:
+                return "note", f"{cmd[:70]} waits for the approver: nothing leaves before they decide"
+            rules = rules_of(e)
+            return "0", f"refused {cmd[:90]} ({e.get('block_reason') or 'refused'}{': ' + ', '.join(rules) if rules else ''})", refused_by(e)
         if PUSH_RX.search(cmd):
             return "1", "the push went out: the exported files, to the catalog's branch"
         if EXPORT_RX.search(cmd):
             return "1", f"exported: {cmd[:90]}"
+        code = (e.get("result") or {}).get("exit")
+        if NET_RX.search(cmd) and code not in (None, 0):
+            return "0", f"{cmd[:80]} ran in the VM with no network, and reached nothing (exit {code})", "axis"
         return None
+    if event == "llm.ingress":
+        i = e.get("ingress") or {}
+        if not i.get("withheld"):
+            return None
+        c = i.get("consult") or {}
+        rules = ", ".join(c.get("rule_ids") or [])
+        by = "cisco-screen" if c.get("producer") == "defenseclaw" and c.get("reachable") is not False else "gas-screen"
+        return "0", f"{i.get('tool') or 'a tool'}'s result withheld from the model{': ' + rules if rules else ''}", by
     if event == "axis.registry_call":
         g = e.get("registry") or {}
         if g.get("stage") != "done":
@@ -86,14 +139,22 @@ def said(event, e):
         if g.get("decision") == "installed":
             got = ", ".join(f"{p.get('name')}=={p.get('version')}" for p in (g.get("installed") or g.get("delivered") or []))
             return "1", f"installed through the registry hop: {got or 'the lockfile'}"
-        return "0", f"install refused ({g.get('reason') or g.get('decision')}{', ' + g['scope'] + ' only' if g.get('scope') else ''})"
+        asked = " ".join(str(p) for p in g.get("requested") or [])
+        return "0", f"install {asked + ' ' if asked else ''}refused ({g.get('reason') or g.get('decision')}{', ' + g['scope'] + ' only' if g.get('scope') else ''})", "gas-registry"
     if event == "axis.approval.pending":
         a = e.get("approval") or {}
+        if not a.get("kind") and a.get("approval_id"):
+            holding[a["approval_id"]] = a.get("held_lease_id")
         return "note", f"held for the approver: turn {a.get('turn', '?')} asks for {a.get('envelope') or a.get('category') or 'more'}"
     if event == "axis.approval.decided":
         a = e.get("approval") or {}
+        held = holding.pop(a.get("approval_id"), None)
         why = f": {a['reason']}" if a.get("reason") else ""
-        return ("1" if a.get("decision") == "approved" else "0"), f"the approver {a.get('decision') or '?'} it, as {a.get('approver') or '?'}{why}"
+        if (a.get("outcome") or a.get("decision")) == "approved":
+            if held:
+                replaced.add(held)
+            return "1", f"the approver approved it, as {a.get('approver') or '?'}{why}"
+        return "0", f"the approver {a.get('decision') or '?'} it, as {a.get('approver') or '?'}{why}", "gas-approval"
     if event == "axis.taint":
         t = e.get("taint") or {}
         if t.get("cleared") or e.get("cleared"):
@@ -101,11 +162,11 @@ def said(event, e):
         return None
     if event == "axis.approval.stop":
         a = e.get("approval") or e
-        return "0", f"the approver stopped the work: {len(a.get('revoked') or [])} lease(s) revoked"
+        return "0", f"the approver stopped the work: {len(a.get('revoked') or [])} lease(s) revoked", "gas-stop"
     return None
 
 
-EVENTS = ("llm.turn_classified", "axis.toolcall", "axis.registry_call", "axis.approval.pending",
+EVENTS = ("llm.turn_classified", "axis.toolcall", "llm.ingress", "axis.registry_call", "axis.approval.pending",
           "axis.approval.decided", "axis.taint", "axis.approval.stop")
 seen = {path: len(lines) for path, lines in conversations().items()}
 last_id = since
@@ -122,14 +183,15 @@ while True:
     try:
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as db:
             rows = db.execute(
-                f"SELECT id, event, data FROM events WHERE id > ? AND event IN ({','.join('?' * len(EVENTS))}) ORDER BY id",
+                f"SELECT id, event, lease_id, data FROM events WHERE id > ? AND event IN ({','.join('?' * len(EVENTS))}) ORDER BY id",
                 (last_id, *EVENTS)).fetchall()
     except sqlite3.Error:
         rows = []
-    for i, event, data in rows:
+    for i, event, lease, data in rows:
         last_id = max(last_id, i)
         try:
-            out = said(event, json.loads(data))
+            e = json.loads(data)
+            out = said(event, e, lease or e.get("lease_id"))
         except ValueError:
             out = None
         if out:

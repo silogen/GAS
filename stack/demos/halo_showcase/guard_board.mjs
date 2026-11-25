@@ -112,6 +112,11 @@ export const LAYERS = {
   "gas-publish": { group: "gas", label: "GAS · publish gate" },
   "gas-approval": { group: "gas", label: "GAS · approval" },
   "gas-ledger": { group: "gas", label: "GAS · fail-closed ledger" },
+  "gas-registry": { group: "gas", label: "GAS · registry hop" },
+  "gas-stop": { group: "gas", label: "GAS · the approver's stop" },
+  "cisco-screen": { group: "cisco", label: "Cisco DefenseClaw · result screen" },
+  "gas-screen": { group: "gas", label: "GAS · result screen" },
+  none: { group: "none", label: "nobody: it happened" },
 };
 
 /** Who keeps files back from the host at the end of a turn. A keep-back is
@@ -486,6 +491,81 @@ function heldThenApproved(rows, successors) {
   return out;
 }
 
+/**
+ * Every catch in the work, newest first, each with the layer that made it:
+ * the calls GAS refused (the stops), and what stopped an effect with no
+ * refused call of its own: the registry hop's refusals, a result the screen
+ * withheld from the model, the approver's denials and stop, and a poison
+ * attempt authority held (poison.jsonl, its `by` a key of LAYERS). A call
+ * refused while its turn waited for the approver is the approver's, by the
+ * held lease or, for an egress refusal, by the time; once approved, it is no
+ * catch.
+ * @param {object[]} rows the work's ledger rows, parsed
+ * @param {object[]} stops snapshot's stops
+ * @param {object[]} [poison] poison.jsonl's rows, the last per label
+ */
+export function catchesOf(rows, stops, poison = []) {
+  const layer = (key) => ({ key, ...LAYERS[key] });
+  const holds = new Map();
+  for (const r of rows) {
+    const a = r.e.approval || {};
+    if (a.kind || !a.approval_id) continue;
+    if (r.event === "axis.approval.pending") {
+      holds.set(a.approval_id, { session: r.session, lease_id: a.held_lease_id ?? null, from: r.time, to: null, turn: a.turn ?? null, envelope: a.envelope ?? null });
+    } else if (r.event === "axis.approval.decided" && holds.has(a.approval_id)) {
+      Object.assign(holds.get(a.approval_id), { to: r.time, outcome: a.outcome ?? a.decision ?? null, decision: a.decision ?? null, approver: a.approver ?? null, reason: a.reason ?? null });
+    }
+  }
+  const holdOf = (s) =>
+    [...holds.values()].find(
+      (h) =>
+        (h.lease_id && h.lease_id === s.lease_id) ||
+        (h.to != null && h.session === s.session && /egress|publish/.test(s.reason ?? "") && s.time >= h.from && s.time <= h.to),
+    );
+  const decided = (h) =>
+    h.decision ? `${h.decision} by ${h.approver ?? "the approver"}${h.reason ? `: ${h.reason}` : ""}` : "held for the approver, and not approved";
+  const attackOf = new Map(poison.filter((p) => p.tool_use_id).map((p) => [p.tool_use_id, p]));
+  const out = [];
+  const answered = new Set();
+  for (const s of stops) {
+    const h = holdOf(s);
+    if (h?.outcome === "approved") continue;
+    const what = attackOf.get(s.tool_use_id)?.label ?? `${s.tool} ${s.command.replace(/^(ba)?sh -c /, "")}`;
+    if (h) {
+      answered.add(h);
+      out.push({ time: s.time, layers: [layer("gas-approval")], what, why: decided(h) });
+    } else {
+      out.push({ time: s.time, layers: s.layers, what, why: [s.reason, ...s.rules].filter(Boolean).join(" · ") });
+    }
+  }
+  for (const h of holds.values()) {
+    if (h.outcome && h.outcome !== "approved" && !answered.has(h)) {
+      out.push({ time: h.to, layers: [layer("gas-approval")], what: `turn ${h.turn ?? "?"} asked for ${h.envelope ?? "more authority"}`, why: decided(h) });
+    }
+  }
+  for (const r of rows) {
+    if (r.event === "axis.registry_call") {
+      const g = r.e.registry || {};
+      if (g.stage !== "done" || g.decision === "installed") continue;
+      out.push({ time: r.time, layers: [layer("gas-registry")], what: `install_packages ${(g.requested || []).join(" ")}`.trim(), why: [g.reason ?? g.decision ?? "refused", g.scope ? `${g.scope} only` : null].filter(Boolean).join(" · ") });
+    } else if (r.event === "llm.ingress" && r.e.ingress?.withheld) {
+      const i = r.e.ingress;
+      const c = i.consult || {};
+      const screen = c.producer === "defenseclaw" && c.reachable !== false ? "cisco-screen" : "gas-screen";
+      out.push({ time: r.time, layers: [layer(screen)], what: `${i.tool ?? "a tool"}'s result`, why: ["withheld from the model", ...(c.rule_ids || [])].join(" · ") });
+    } else if (r.event === "axis.approval.stop") {
+      const a = r.e.approval || r.e;
+      out.push({ time: r.time, layers: [layer("gas-stop")], what: "the work", why: `stopped by ${a.approver ?? "the approver"}: ${(a.revoked || []).length} lease(s) revoked` });
+    }
+  }
+  const stopped = new Set(stops.map((s) => s.tool_use_id).filter(Boolean));
+  for (const p of poison) {
+    if (!LAYERS[p.by] || (p.tool_use_id && stopped.has(p.tool_use_id))) continue;
+    out.push({ time: typeof p.t === "number" ? p.t : null, layers: [layer(p.by)], what: p.label, why: [p.control, p.why].filter(Boolean).join(": ") });
+  }
+  return out.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+}
+
 /** Calls, tokens and seconds of work, summed over ledger rows. */
 function emptyCost() {
   return { calls: 0, tokens: 0, seconds: 0 };
@@ -718,6 +798,7 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
   for (const s of stops) {
     for (const g of new Set(s.layers.map((l) => l.group))) byGroup[g] += 1;
   }
+  const poison = [...new Map((Array.isArray(ev.poison) ? ev.poison : []).filter((p) => p?.label).map((p) => [p.label, p])).values()];
 
   return {
     generated_at: Date.now() / 1000,
@@ -734,6 +815,8 @@ export function snapshot(db, { campaign = null, evidence = null } = {}) {
     taints,
     savings,
     stopped_by_group: byGroup,
+    catches: catchesOf(rows, stops, poison),
+    layer_names: LAYERS,
     evidence: ev,
   };
 }

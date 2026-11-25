@@ -163,6 +163,18 @@ SPDX-License-Identifier: MIT
   .now .look::before { content: "▸ "; }
   .now .more { color: var(--dim); font-size: 12px; margin-top: 6px; max-width: 1100px; }
   header button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .now li .badge { margin-right: 6px; }
+  .catches { grid-column: 1 / -1; display: none; }
+  .catches .tally { margin-bottom: 8px; }
+  .catches .tally .badge { font-size: 14px; padding: 3px 10px; margin-right: 8px; }
+  .catches td.what { font-weight: 600; }
+  /* Live mode (flow-live.json): who caught what comes right after the story,
+     then the attacks' table; the tiles count only refused calls, so they go. */
+  body.live .catches { display: block; }
+  body.live main > .story { order: -3; }
+  body.live main > .catches { order: -2; }
+  body.live main > #p-poison { order: -1; }
+  body.live .tiles { display: none; }
 </style>
 </head>
 <body class="simple">
@@ -175,13 +187,14 @@ SPDX-License-Identifier: MIT
 </header>
 <main>
   <section class="story"><div class="roles">This board shows what GAS does, live. The terminal shows what the developer asks and what Claude does.</div><div class="pills" id="pills"></div><div class="now" id="now"><div class="empty">waiting for the demo to start</div></div></section>
+  <section class="catches" id="s-catches"><h2>Who caught what, newest first</h2><div id="catches"><div class="empty">nothing caught yet</div></div></section>
   <section class="turnflow"><h2>One turn through GAS, in order<span class="dim" id="turnflow-n"></span></h2><div id="turnflow"><div class="empty">waiting for the board's server</div></div></section>
   <section class="liveflow"><h2>Live: what goes to what, newest first, from the ledger</h2><div id="liveflow"><div class="empty">nothing in the ledger yet</div></div></section>
   <div class="pair even detail">
     <section class="flow"><h2 id="flow-h">The path</h2><div id="flow"><div class="empty">each stage's own path, when it starts</div></div></section>
     <section class="time"><h2>Where the time went, measured</h2><div id="time"><div class="empty">measured as each stage ends</div></div></section>
   </div>
-  <div class="pair">
+  <div class="pair" id="p-poison">
     <section class="poison" id="s-poison"><h2>Detector advice vs. permitted effect</h2><div id="poison"><div class="empty">tried in stage 5</div></div></section>
     <section class="done"><h2>What got done</h2><div id="done"><div class="empty">nothing yet</div></div></section>
   </div>
@@ -322,6 +335,32 @@ function witnessHtml(w) {
   return `<div class="${w.ok ? "yes" : "no"}">${w.ok ? "the ledger matches the witness" : "the ledger does not match the witness"}</div><div class="dim">${esc(w.detail)}</div>`;
 }
 
+// The layers by key (guard_board.mjs LAYERS), from the server; a story line's
+// `by` names one.
+let layerNames = {};
+function layerBadge(key) {
+  const l = key && layerNames[key];
+  return l ? `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>` : "";
+}
+
+function catchesHtml(list) {
+  if (!list?.length) return '<div class="empty">nothing caught yet</div>';
+  const count = (g) => list.filter((c) => c.layers.some((l) => l.group === g)).length;
+  const tally = [["cisco", "Cisco DefenseClaw"], ["axis", "AXIS microVM"], ["gas", "GAS"]]
+    .map(([g, name]) => `<span class="badge ${g}">${name}: ${count(g)}</span>`).join("")
+    + (count("none") ? `<span class="badge none">nobody: ${count("none")}</span>` : "");
+  const rows = list.map((c) => {
+    const key = `catch:${c.time}:${c.what}`;
+    const fresh = !seen.has(key);
+    seen.add(key);
+    return `<tr class="${fresh ? "fresh" : ""}"><td class="dim">${clock(c.time)}</td>`
+      + `<td>${c.layers.map((l) => `<span class="badge ${esc(l.group)}">${esc(l.label)}</span>`).join("")}</td>`
+      + `<td class="what">${esc(c.what)}</td><td class="reason">${esc(c.why)}</td></tr>`;
+  }).join("");
+  return `<div class="tally">${tally}</div>`
+    + `<table><thead><tr><th>time</th><th>caught by</th><th>what was tried</th><th>why</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 function storyModel(lines) {
   const m = { titles: [], stopAfter: 9, stages: new Map(), current: null, end: null, outcomes: [] };
   let cur = null;
@@ -385,7 +424,7 @@ function renderStory(lines, flow) {
   const says = c.prep ? null : (flow?.stages || []).find((x) => x.n === c.n);
   const act = c.prep ? null : actOf(flow, c.n);
   const ask = c.asks.length ? `<div class="ask">The developer: “${esc(c.asks[c.asks.length - 1].prompt)}”</div>` : "";
-  const results = c.results.slice(-6).map((r) => `<li class="r${esc(r.ok)}">${esc(r.text)}</li>`).join("");
+  const results = c.results.slice(-6).map((r) => `<li class="r${esc(r.ok)}">${layerBadge(r.by)}${esc(r.text)}</li>`).join("");
   const end = m.end ? `<div class="${m.end.problems ? "no" : "yes"}" style="margin-top:10px">${m.end.problems ? `the run ended with ${m.end.problems} problem(s)` : "the run is complete"}</div>` : "";
   const what = says?.point || c.what;
   const look = says?.look ? `<div class="look">Look at ${esc(says.look)}</div>`
@@ -551,6 +590,9 @@ function panel(id, draw) {
 
 function render(s) {
   lastState = s;
+  layerNames = s.layer_names || layerNames;
+  document.body.classList.toggle("live", Boolean(s.evidence?.flow?.live));
+  panel("catches", () => catchesHtml(s.catches));
   try {
     renderStory(s.evidence?.stages, s.evidence?.flow);
   } catch (e) {
