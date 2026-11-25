@@ -5,8 +5,8 @@
 // Who may drive a gateway session's model calls.
 //
 // A model call is what moves a turn: on a new user prompt the gateway
-// classifies it, revokes the previous turn's leases and mints the next. The
-// session's token (GATEWAY_MCP_TOKEN, the one /mcp already requires) is the
+// classifies it, revokes the previous turn's leases and mints the next, or
+// keeps them for a turn that asks for the same authority. The session's token (GATEWAY_MCP_TOKEN, the one /mcp already requires) is the
 // right to do that. With GATEWAY_MODEL_AUTH=token a model call without it is
 // refused before the inference plane reads it, so a subagent's harness, or any
 // other process that reaches the port, cannot start, revoke or re-classify

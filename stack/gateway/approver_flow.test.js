@@ -806,6 +806,34 @@ test("approved, a turn of another category, or any turn with carry off, ends the
   }
 });
 
+test("a held or an approved lease is never kept for a turn that asks for the same authority (GAS_TURN_LEASE)", async () => {
+  const keptRows = (env) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT 1 FROM events WHERE event = 'axis.turn_lease_kept'").all().length;
+    } finally {
+      db.close();
+    }
+  };
+  await withApprover(async ({ gw, env, approver, admin }) => {
+    await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const held = gw.identity.turnLeaseId;
+    await gw.classifyRequest(newTurn(FIX));
+    assert.notEqual(gw.identity.turnLeaseId, held, "the held lease is not kept");
+    assert.equal(keptRows(env), 0);
+
+    await waitFor(() => approver.pending.size === 2);
+    await admin({ op: "approve", approval_id: [...approver.pending.keys()].at(-1) });
+    await gw.approvalsSettled();
+    const approved = await gw.runTool("echo approved");
+    assert.equal(approved.event.envelope, "WriteCapable");
+    await gw.classifyRequest(newTurn(FIX));
+    assert.notEqual((await gw.runTool("echo next")).event.lease_id, approved.event.lease_id, "the approved lease is not kept");
+    assert.equal(keptRows(env), 0);
+  }, { env: { GAS_APPROVAL_CARRY_S: "0" } });
+});
+
 // A copy of the catalog whose rows a test edits while the gateway runs.
 async function editableCatalog() {
   const dir = await mkdtemp(join(tmpdir(), "authority-"));

@@ -144,6 +144,7 @@ test("staged: each turn's first native call fills the view from its lease, a GAS
     GPU_TELEMETRY: "off",
     SANDBOX_SOCKET: "/nonexistent/helper.sock",
     GAS_NATIVE_FILE_TOOLS: "staged",
+    GAS_TURN_LEASE: "turn",
   };
   const helper = fakeHelper();
   const gw = createUnifiedGateway({ env, createSandbox: helper.create, startGate: false });
@@ -182,6 +183,26 @@ test("staged: each turn's first native call fills the view from its lease, a GAS
     assert.deepEqual(start.native_file_tools, { mode: "staged", baseline_digest: digestFile(baseline), baseline_entries: 1 }, "the session names the baseline it took");
   } finally {
     if (!closed) await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("staged: a turn that keeps the lease keeps its view, filled once and not synced back between the turns", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-native-kept-"));
+  const helper = fakeHelper();
+  const gw = createUnifiedGateway({ env: stagedEnv(dir, "uni-native-kept"), createSandbox: helper.create, startGate: false });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const t1 = gw.identity.turnLeaseId;
+    assert.equal((await gw.native.judge(READ)).allow, true);
+    await gw.classifyRequest(newTurn("run the tests"));
+    assert.equal(gw.identity.turnLeaseId, t1);
+    assert.equal((await gw.native.judge({ ...READ, id: "toolu_r2" })).allow, true);
+    assert.equal(gw.native.view.lease, t1);
+    assert.deepEqual(helper.calls.filter((c) => c[0] === "view_fill").map((c) => c[1]), [t1]);
+    assert.equal(helper.calls.some((c) => c[0] === "sync_back"), false);
+  } finally {
+    await gw.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
