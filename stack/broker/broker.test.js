@@ -196,6 +196,25 @@ test("after a row is narrowed on disk, the broker grants a new turn the narrowed
   assert.equal(wider.run(0).admission.run, true, "a widening revokes nothing");
 });
 
+test("registry.history: through the broker process, the gateway reads one ACTIVE work's installs and package approvals, and no other socket asks", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-history");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const at = (body) => sink.emit({ time: Date.now() / 1000, lease_id: root, identity: { session: "s-history" }, ...body });
+  at({ event: "axis.registry_call", registry: { stage: "done", decision: "installed", kind: "names", requested: ["requests"] } });
+  at({ event: "axis.approval.pending", approval: { approval_id: "a1", kind: "packages", stage: "names" } });
+  assert.deepEqual(
+    sink.registryHistory(root).map((r) => [r.event, r.session]),
+    [["axis.registry_call", "s-history"], ["axis.approval.pending", "s-history"]],
+  );
+  assert.deepEqual(sink.registryHistory("no-such-work"), []);
+  assert.equal((await b.helper({ op: "registry.history", campaign_id: root })).error, "op_not_allowed");
+  retireLeaseCone(sink, root);
+  assert.deepEqual(sink.registryHistory(root), [], "a revoked work's history is not read");
+});
+
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
