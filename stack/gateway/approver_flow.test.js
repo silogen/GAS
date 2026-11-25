@@ -924,7 +924,11 @@ test("a held or an approved lease is never kept for a turn that asks for the sam
     assert.equal(keptRows(env), 0);
 
     await waitFor(() => approver.pending.size === 2);
-    await admin({ op: "approve", approval_id: [...approver.pending.keys()].at(-1) });
+    const [first, second] = [...approver.pending.keys()];
+    // approvalsSettled waits for every approval: the first turn's is decided
+    // too, or it would be waited out (timeoutS).
+    await admin({ op: "deny", approval_id: first });
+    await admin({ op: "approve", approval_id: second });
     await gw.approvalsSettled();
     const approved = await gw.runTool("echo approved");
     assert.equal(approved.event.envelope, "WriteCapable");
