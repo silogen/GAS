@@ -1321,13 +1321,25 @@ export function createUnifiedGateway({
   // expired.
   let stoppedBy = null;
   const rootLive = (row) => row?.state === LEASE_STATE.ACTIVE && !(Number.isFinite(row.expiry) && row.expiry <= Date.now() / 1000);
-  async function onApproverStop(msg) {
-    if (msg.session !== identity.session) return;
+  // The approver hears whether this gateway held the session once its leases
+  // are revoked, before the sandbox is closed.
+  async function onApproverStop(msg, answer) {
+    if (msg.session !== identity.session) {
+      answer({ held: false, revoked: 0 });
+      return;
+    }
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
-    const before = root ? sink?.leases?.()?.get?.(root) : null;
-    const revoked = root ? retire(root) : [];
-    if (root && revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
+    // Before the first turn there is nothing to revoke, and the stop does not
+    // hold back the turns that come after it: not a stop to confirm.
+    if (!root) {
+      answer({ held: false, no_work: true, revoked: 0 });
+      log(`approver stop by ${msg.approver}: the session has no work yet; nothing stopped`);
+      return;
+    }
+    const before = sink?.leases?.()?.get?.(root);
+    const revoked = retire(root);
+    if (revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
       stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
     }
     killInFlight(revoked);
@@ -1335,6 +1347,7 @@ export function createUnifiedGateway({
     grant = null;
     holdDecision = null;
     approvedHold = null;
+    answer({ held: true, revoked: revoked.length });
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
       approver: msg.approver ?? null,
@@ -1346,8 +1359,8 @@ export function createUnifiedGateway({
     });
     log(`approver stop by ${msg.approver}: revoked ${revoked.length} lease(s), sandbox_killed=${killed}`);
   }
-  approver?.onStop((msg) => {
-    const p = onApproverStop(msg).catch((e) => log(`approver stop: ${e.message || e}`));
+  approver?.onStop((msg, answer = () => {}) => {
+    const p = onApproverStop(msg, answer).catch((e) => log(`approver stop: ${e.message || e}`));
     approvalsInFlight.add(p);
     p.finally(() => approvalsInFlight.delete(p));
   });
