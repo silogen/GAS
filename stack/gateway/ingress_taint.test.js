@@ -505,7 +505,9 @@ test("an approval whose lease cannot be minted leaves the taint on, clear_taint 
         await approve(admin, id, CLEAR);
         if (planned) assert.equal((await planned).outcome, "mint_failed", kind);
         await waitFor(() => !approver.pending.has(id));
-        await gw.approvalsSettled();
+        // A plan's decision is settled once the plan has its outcome; the turn's
+        // own hold is still waiting, and approvalsSettled would wait it out.
+        if (!planned) await gw.approvalsSettled();
         assert.equal(restore(), 1, `${kind}: one mint failed`);
         const decided = rows("axis.approval.decided").map((e) => e.approval).find((a) => a.approval_id === id);
         assert.equal(decided.outcome, "mint_failed", kind);
