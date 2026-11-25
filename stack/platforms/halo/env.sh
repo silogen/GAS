@@ -41,6 +41,14 @@ fi
 # against (scripts/tool_gating.env.sh, CLAUDE_KNOWN_GOOD).
 export DISABLE_AUTOUPDATER=1
 
+# A release (pack_release.sh) carries AXIS, sandbox-helper, axis-channel and
+# the microVM's kernel, rootfs and Firecracker, built in CI, under prebuilt/:
+# setup.sh and install_microvm.sh install those and compile none of them. Set
+# from this tree only, never from the caller, so a clone always builds its own.
+GAS_PREBUILT=""
+[ -f "$HALO_DIR/../../../prebuilt/SHA256SUMS" ] && GAS_PREBUILT="$(cd "$HALO_DIR/../../../prebuilt" && pwd)"
+export GAS_PREBUILT
+
 # Optional components, where install.sh puts them.
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
 export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"

@@ -722,8 +722,12 @@ rm -f "$harness_check"
 
 # --- the plan, before anything changes ---
 gitc(){ git -c safe.directory='*' -C "$STACK" "$@" 2>/dev/null; }
-NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
-[ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+# A release (get-gas.sh) records its commit in .gas-ref; it is not a git tree.
+if [ -f "$STACK/../.gas-ref" ]; then NEW_REF="$(cat "$STACK/../.gas-ref")"
+else
+  NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
+  [ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+fi
 OLD_REF="$(cat "$OPT/.gas-ref" 2>/dev/null || echo "a commit it did not record")"
 planned_catalog="" planned_servers=""
 [ ! -s "${CATALOG:-$ETC/catalog.json}" ] || planned_catalog="$ETC/catalog.json"

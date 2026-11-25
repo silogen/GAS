@@ -475,6 +475,10 @@ AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency
 ```
 
+`e2e-firecracker.sh` builds `sandbox-helper` with cargo first; with
+`HELPER_BIN_DIR=<dir>` it runs the one built there instead (a GAS release's
+`target/release`, which `install_microvm.sh` tests that way).
+
 If the probe reports `not_enforcing`, its `detail` carries AXIS's own error.
 AXIS 0.3.5 needs Landlock ABI >= 3 (kernel >= 6.2); the Firecracker CI
 kernels have no Landlock at all.

@@ -238,7 +238,10 @@ managed device; enterprise policy may forbid virtualization.
   prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build; the guest image is
-  `guest/build-rootfs.sh`'s build on Linux, attached by hand.
+  `guest/build-rootfs.sh`'s build on Linux, attached by hand. A GAS release
+  (`vX.Y.Z`, `.github/workflows/release.yml`) has no Windows archive of its
+  own: on Windows it is that tag's source, whose `artifacts.json` names the
+  `windows-v*` release `install` downloads.
 - **One release per clone.** The helper and guest speak the sandbox protocol
   of the commit that pins them in `artifacts.json`, so `start` refuses an
   installed release this clone does not pin; run `install` after pulling. A

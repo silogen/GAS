@@ -96,8 +96,26 @@ What the box needs first:
 | git, curl, python3 with venv, gcc, make, pkg-config | the build | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
 | outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
-| `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
+
+### Install a release
+
+```bash
+gh release download -R silogen/GAS -p get-gas.sh -O - | bash    # the latest release; bash -s -- --version vX.Y.Z for another
+cd gas-<version> && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
+```
+
+A release (`gas-<version>-linux-x86_64.tar.gz`, built by
+`.github/workflows/release.yml` for Ubuntu 24.04) brings AXIS, the sandbox
+helper and the session microVM's kernel, rootfs and Firecracker built in CI:
+no Rust, no docker or podman, no kernel build. `get-gas.sh` checks the archive
+against the release's `SHA256SUMS`, unpacks it to `./gas-<version>` and runs
+its `install.sh` (arguments after `--` go to it, `install.sh` options below).
+While the repository is private it downloads with `gh`, signed in. The
+semantic router still builds from source and needs Rust: without it the
+install skips the router and says so. To change GAS itself, install from a
+clone. On Windows, a release is its tag's source and `gas.cmd install`.
 
 ### Install with your coding agent
 
@@ -174,7 +192,8 @@ shell sources `env.sh`. Versions are pinned in
 (Rust is rustup stable).
 
 AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
-to follow `main` instead. 0.4.0 is the first release with the
+to follow `main` instead. A GAS release carries AXIS's own nightly build of
+that commit, checked against its sha256, and refuses another `AXIS_REF`. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after
 [ROCm/axis#98](https://github.com/ROCm/axis/pull/98) keeps a call away from host

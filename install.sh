@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# install.sh — from a fresh clone to a working deskside gateway, no sudo.
+# install.sh — from a fresh clone or a release to a working deskside gateway, no sudo.
 #
 #   ./install.sh                     everything: Node 22, Claude Code, Go, Rust, AXIS, npm deps,
 #                                    unit tests, the semantic router, DefenseClaw, the session microVM,
@@ -19,6 +19,10 @@
 #
 # An optional component whose prerequisites are missing is skipped with the
 # reason; the rest still installs.
+# A release (gas-<version>-linux-x86_64.tar.gz, get-gas.sh) brings AXIS, the
+# sandbox and the microVM's kernel and rootfs built in CI (prebuilt/): it
+# installs no Rust, needs no docker and compiles none of them. The router
+# still builds from source, so it needs Rust there and is skipped without it.
 # Node goes to ~/.nvm, everything else to $HALO_TOOLS (default ~/halo-toolchain).
 # Dotfiles are not touched: use `source stack/platforms/halo/env.sh` in each
 # shell. Versions are pinned in stack/platforms/halo/versions.env. Re-running
@@ -51,7 +55,7 @@ for a in "$@"; do
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
     --toolchain) want_toolchain=1 ;;
-    -h|--help) sed -n '6,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -63,7 +67,10 @@ row(){ printf '  %-14s %-8s %s\n' "$1" "$2" "$3"; }
 source "$HALO_DIR/installed_desk.sh"
 services_installed(){ [ -f /etc/systemd/system/gas-gateway.service ]; }
 service_active(){ systemctl is-active --quiet "$1.service" 2>/dev/null; }
-HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"
+# A release records its commit in .gas-ref: it is not a git tree, and may sit in one.
+if [ -f "$ROOT/.gas-ref" ]; then HEAD_REF="$(cat "$ROOT/.gas-ref")"
+else HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"; fi
+prebuilt=""; [ -f "$ROOT/prebuilt/SHA256SUMS" ] && prebuilt="$ROOT/prebuilt"
 OPT_REF="$(cat /opt/gas/.gas-ref 2>/dev/null || echo "a commit it did not record")"
 UPGRADE_CMD="sudo NODE=\"\$(command -v node)\" bash stack/platforms/halo/install_service_accounts.sh --upgrade"
 
@@ -82,7 +89,9 @@ check(){
   v="$(go version 2>/dev/null | awk '{print $3}')"
   [ "$v" = "go$GO_VERSION" ] && row go ok "$v" || { row go MISSING "need go$GO_VERSION, found ${v:-none}"; core_ok=1; }
   v="$(cargo --version 2>/dev/null)"
-  [ -n "$v" ] && row rust ok "$v" || { row rust MISSING ""; core_ok=1; }
+  if [ -n "$prebuilt" ]; then row rust -- "not needed: this release brings AXIS and the sandbox built"
+  elif [ -n "$v" ]; then row rust ok "$v"
+  else row rust MISSING ""; core_ok=1; fi
   # A branch AXIS_REF matches any build from AXIS_REPO: --check does not fetch,
   # so it cannot tell where the branch is now. A tag or SHA must be the commit
   # built; one the AXIS clone cannot resolve is not installed.
@@ -194,6 +203,7 @@ if services_installed; then
 else
   say "fresh install (no protected services on this desk)"
 fi
+[ -z "$prebuilt" ] || say "release at $HEAD_REF: AXIS, the sandbox and the microVM image come built ($prebuilt)"
 
 # --- Node via nvm ---------------------------------------------------------------
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
@@ -229,7 +239,12 @@ optional(){ # NAME SCRIPT [MISSING-PREREQUISITE ...]
   if [ "$#" -gt 0 ]; then skipped+=("$name: $(printf '%s; ' "$@" | sed 's/; $//')"); return; fi
   bash "$HALO_DIR/$script" || failed+=("$name: $script exited $?")
 }
-[ "$want_router" = 1 ] && optional router install_router.sh
+if [ "$want_router" = 1 ]; then
+  m=()
+  [ -z "$prebuilt" ] || command -v cargo >/dev/null \
+    || m+=("builds from source with Rust, which a release does not install (https://rustup.rs, then rerun)")
+  optional router install_router.sh "${m[@]}"
+fi
 
 if [ "$want_dc" = 1 ]; then
   m=(); dc_perms="$(bash "$HALO_DIR/start_defenseclaw.sh" --check-perms 2>&1)" || m+=("$dc_perms")
@@ -242,7 +257,7 @@ if [ "$want_vm" = 1 ]; then
   if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
     bw="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)" || m+=("$bw")
   else m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)"); fi
-  { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
+  [ -n "$prebuilt" ] || { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
     || m+=("needs docker or podman that can build and run containers (sudo apt-get install -y podman-docker)")
   optional microvm install_microvm.sh "${m[@]}"
 fi
