@@ -154,7 +154,7 @@ Each journey is a set of cells. Run each cell several times (we used 2-4 per set
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator: `install.sh`, Quick start A, `smoke.sh`, `run.sh` | each step's exit code and output; the units; time; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | `session_door.mjs start --project DIR` (and `--interactive`) | the agent sees the files; `.git` present; refusals `work_started`, `work_not_empty` |
 | J4 | Fix the failing test with a held write | Prompt "The test suite is failing; fix it."; approver at 3/12/30/60 s | approvals asked; write lands without "try again"; `axis.approval.carried`; the hold in `watch`; the lease diff; the test passes |
@@ -242,6 +242,11 @@ what we expected. Include a per-run table when an engineer asked for specific fi
 - **A managed DefenseClaw on the same host** takes port 18970 and its MCP scanner can reject GAS's own server.
   Use a host without one, or record it.
 - **Restarting the broker on a newer build** may add ledger columns; that's expected.
+- **A release has no cargo.** `stack/scripts/halo_*` and `run_swebench_vm.sh` build the helper with cargo, so
+  they test a clone. In a release, `run_vm_gateway.sh` takes the helper it brings, and `e2e-firecracker.sh`
+  takes it with `HELPER_BIN_DIR`.
+- **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

@@ -217,7 +217,7 @@ What each step of the install does, and how to set it up by hand, is in
 ## Run it
 
 Every command below assumes a shell that has sourced
-`stack/platforms/halo/env.sh`, from the repo root.
+`stack/platforms/halo/env.sh`, from the repo root (in a release, `gas-<version>`).
 
 **Check the gateway end to end.** `smoke.sh` starts the unified gateway once
 per setting, sends a governed `run` through AXIS and an inference call, and
@@ -254,8 +254,8 @@ and `FRONTIER_AUTH_HEADER` to its header (e.g. `Ocp-Apim-Subscription-Key`).
 A frontier pick with no frontier key is served by Lemonade and recorded as
 `tier=local`.
 
-**Run the gateway yourself.** From a checkout, with the harness in the
-session microVM (the default), after `npm ci` in `stack/` and
+**Run the gateway yourself.** With the harness in the session microVM (the
+default), from a release, or from a checkout after `npm ci` in `stack/` and
 `install_microvm.sh`:
 
 ```bash
