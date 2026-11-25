@@ -1176,8 +1176,10 @@ ended turn), `lease_id` (its lease), `reason` (`next_turn`, or `carry_expired` b
 an export (`export`), and the leases between it and the turn's, stay ACTIVE for
 the push in a later turn, which needs its writer and the writer's ancestors
 ACTIVE; `kept` names them, and is absent when nothing was kept. An approved lease a
-ReadOnly turn set aside (§3.12 `carried`) ends with the next turn that does
-not carry it (`next_turn`), or when `GAS_APPROVAL_CARRY_S` runs out (`reason`
+ReadOnly turn set aside (§3.12 `carried`) stays set aside through further
+ReadOnly turns, and ends with the next turn that neither carries it nor is
+ReadOnly, a failed classification or a tainted session included
+(`next_turn`), or when `GAS_APPROVAL_CARRY_S` runs out (`reason`
 `carry_expired`, `next_turn` null); the session's end revokes it. A subagent's
 lease is never kept, and the session's end revokes what was. A turn re-minted
 within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and

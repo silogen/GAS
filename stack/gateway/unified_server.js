@@ -981,7 +981,8 @@ export function createUnifiedGateway({
   }
 
   // The set-aside lease ends as its turn would have: at the next turn that
-  // does not carry it, or when the carry window closes (next_turn null).
+  // neither carries it nor asks for less, or when the carry window closes
+  // (next_turn null).
   function endAside(nextTurn) {
     const a = aside;
     if (!a) return;
