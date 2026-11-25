@@ -1860,4 +1860,9 @@ test("refusals: a failed command names the taint it was admitted under, not one 
 test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
   assert.equal(describeClassification(null), null);
   assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+  assert.equal(describeClassification({ turn: 4, unset: false }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+  assert.equal(
+    describeClassification({ turn: 2, unset: true }),
+    "turn 2: no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
+  );
 });

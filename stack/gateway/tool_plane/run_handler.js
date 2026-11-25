@@ -148,10 +148,14 @@ export function describeHold(held) {
   return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
-/** The current turn's classification timed out, so it runs ReadOnly without a
- *  hold (identity.classification). Null when the classifier answered. */
+/** The current turn's classification timed out, or no classifier is set, so it
+ *  runs ReadOnly without a hold (identity.classification). Null when the
+ *  classifier answered. */
 export function describeClassification(classification) {
   if (!classification) return null;
+  if (classification.unset) {
+    return `turn ${classification.turn}: no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly`;
+  }
   return `turn ${classification.turn}: classification did not answer in time, so this turn is ReadOnly`;
 }
 
