@@ -759,7 +759,7 @@ test("approved, a \"try again\" that asks for no more keeps the approved lease, 
     const approved = await gw.runTool("echo approved");
     assert.equal(approved.event.envelope, "WriteCapable");
 
-    const next = await gw.classifyRequest(newTurn("try again"));
+    const next = await gw.classifyRequest(newTurn("try the fix again"));
     assert.equal(next.turn, first.turn + 1);
     const after = await gw.runTool("echo again");
     assert.equal(after.event.envelope, "WriteCapable");
@@ -789,7 +789,107 @@ test("while pending, a \"try again\" keeps the hold, and the approval applies to
   });
 });
 
-test("approved, a turn of another category, or any turn with carry off, ends the approved lease as before", async () => {
+test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
+  // The replay classifier scores every prompt alike: each turn is given its scores first.
+  const scoreAs = (env, scores) => {
+    const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+    const questions = Object.fromEntries(rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  };
+  await withApprover(
+    async ({ gw, env, approver, admin, approvalRows }) => {
+      const first = await gw.classifyRequest(newTurn("push the change"));
+      const held = await approveOnly(approver, admin);
+      assert.equal(held.category, "Publish");
+      await gw.approvalsSettled();
+      const approved = await gw.runTool(PUSH_OTHER_REF);
+      assert.equal(approved.event.envelope, "WriteCapable");
+      assert.equal(approved.event.block_reason, "publish_mismatch", approved.mcpText);
+
+      scoreAs(env, {});
+      const question = await gw.classifyRequest(newTurn("which branch is this on?"));
+      assert.equal(question.envelope, "ReadOnly");
+      const read = await gw.runTool(PUSH_OTHER_REF);
+      assert.equal(read.event.envelope, "ReadOnly", "no push authority for a ReadOnly question");
+      assert.notEqual(read.event.lease_id, approved.event.lease_id);
+      assert.notEqual(read.event.block_reason, "publish_mismatch");
+      assert.equal(publishAuthority(gw), undefined, "the approved turn's Publish child is not this turn's");
+      assert.deepEqual(carriedRows(approvalRows), []);
+
+      scoreAs(env, { Publish: 0.99 });
+      const again = await gw.classifyRequest(newTurn("push it now"));
+      const pushed = await gw.runTool(PUSH_OTHER_REF);
+      assert.equal(pushed.event.envelope, "WriteCapable");
+      assert.equal(pushed.event.lease_id, approved.event.lease_id);
+      assert.equal(pushed.event.block_reason, "publish_mismatch", pushed.mcpText);
+      assert.equal(approver.pending.size, 0, "no new approval");
+      const [carried] = carriedRows(approvalRows);
+      assert.deepEqual(
+        [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.lease_id],
+        [held.approval_id, "approved", first.turn, again.turn, approved.event.lease_id],
+      );
+      const db = new Database(env.AUDIT_DB, { readonly: true });
+      const state = db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(read.event.lease_id)?.state;
+      db.close();
+      assert.notEqual(state, "ACTIVE", "the question's own lease ended with its turn");
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) },
+  );
+});
+
+test("approved Publish set aside, further ReadOnly questions leave it set aside, and it ends when the carry window closes (carry_expired)", async () => {
+  const scoreAs = (env, scores) => {
+    const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+    const questions = Object.fromEntries(rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  };
+  const leaseState = (env, id) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id)?.state;
+    } finally {
+      db.close();
+    }
+  };
+  const turnEnds = (env, id) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT data FROM events WHERE event = 'axis.turn_end'").all().map((r) => JSON.parse(r.data)).filter((e) => e.turn_end?.lease_id === id);
+    } finally {
+      db.close();
+    }
+  };
+  await withApprover(
+    async ({ gw, env, approver, admin }) => {
+      await gw.classifyRequest(newTurn("push the change"));
+      await approveOnly(approver, admin);
+      await gw.approvalsSettled();
+      const approved = await gw.runTool(PUSH_OTHER_REF);
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      scoreAs(env, {});
+      for (const q of ["which branch is this on?", "and what is its last commit?"]) {
+        await gw.classifyRequest(newTurn(q));
+        assert.equal((await gw.runTool("echo q")).event.envelope, "ReadOnly", q);
+      }
+      assert.equal(leaseState(env, approved.event.lease_id), "ACTIVE", "two ReadOnly questions leave it set aside");
+      assert.deepEqual(turnEnds(env, approved.event.lease_id), []);
+
+      await waitFor(() => leaseState(env, approved.event.lease_id) !== "ACTIVE", 5000);
+      assert.equal(leaseState(env, approved.event.lease_id), "DRAINING");
+      const [end] = turnEnds(env, approved.event.lease_id);
+      assert.deepEqual([end.turn_end.reason, end.turn_end.next_turn], ["carry_expired", null]);
+
+      scoreAs(env, { Publish: 0.99 });
+      await gw.classifyRequest(newTurn("push it now"));
+      await waitFor(() => approver.pending.size === 1);
+      assert.notEqual(gw.identity.turnLeaseId, approved.event.lease_id, "after the window a push asks again");
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }), env: { GAS_APPROVAL_CARRY_S: "1" } },
+  );
+});
+
+test("approved, a turn of another category, or any turn with carry off, does not act on the approved lease", async () => {
   for (const [prompt, env] of [["investigate the logs", {}], ["try again", { GAS_APPROVAL_CARRY_S: "0" }]]) {
     await withApprover(async ({ gw, approver, admin, approvalRows }) => {
       await gw.classifyRequest(newTurn(FIX));
