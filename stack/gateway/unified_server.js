@@ -1330,9 +1330,16 @@ export function createUnifiedGateway({
     }
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
-    const before = root ? sink?.leases?.()?.get?.(root) : null;
-    const revoked = root ? retire(root) : [];
-    if (root && revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
+    // Before the first turn there is nothing to revoke, and the stop does not
+    // hold back the turns that come after it: not a stop to confirm.
+    if (!root) {
+      answer({ held: false, no_work: true, revoked: 0 });
+      log(`approver stop by ${msg.approver}: the session has no work yet; nothing stopped`);
+      return;
+    }
+    const before = sink?.leases?.()?.get?.(root);
+    const revoked = retire(root);
+    if (revoked.includes(root) && (before ? rootLive(before) : !stoppedBy)) {
       stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
     }
     killInFlight(revoked);

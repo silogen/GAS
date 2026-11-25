@@ -1043,8 +1043,11 @@ test("stop revokes the session's leases, says how many, and the next call refuse
     assert.equal(stop.approver, "bob");
     assert.ok(stop.revoked.length >= 2);
     assert.deepEqual(reply, { type: "ok", stopped: true, session: env.AXIS_SESSION, gateways: 1, answered: 1, held: 1, revoked: stop.revoked.length });
-    const [logged] = approverLog(logPath).filter((e) => e.type === "stop");
-    assert.equal(logged.session, env.AXIS_SESSION);
+    const [sent] = approverLog(logPath).filter((e) => e.type === "stop");
+    const [logged] = approverLog(logPath).filter((e) => e.type === "stop_outcome");
+    assert.equal(sent.session, env.AXIS_SESSION);
+    assert.equal(sent.reason, "runaway");
+    assert.deepEqual([logged.stop_id, logged.session], [sent.stop_id, env.AXIS_SESSION]);
     assert.deepEqual(logged.outcome, { result: "stopped", gateways: 1, answered: 1, held: 1, revoked: stop.revoked.length });
   });
 });
@@ -1079,9 +1082,49 @@ test("a stop for a session no gateway has is an error, revokes nothing, and gas-
     await gw.approvalsSettled();
     assert.equal((await gw.runTool("echo after")).ran, true, "the gateway's own session still runs");
     assert.equal(approvalRows().filter((r) => r.event === "axis.approval.stop").length, 0);
-    const logged = approverLog(logPath).filter((e) => e.type === "stop");
+    const logged = approverLog(logPath).filter((e) => e.type === "stop_outcome");
     assert.deepEqual(logged.map((e) => [e.session, e.outcome.result]), [["SESSION", "no_session"], ["SESSION", "no_session"]]);
   });
+});
+
+test("a stop before the session's first turn is an error: there is no work to stop, and the next turn runs", async () => {
+  await withApprover(async ({ gw, env, admin, sockets, approvalRows, logPath }) => {
+    const reply = await admin({ op: "stop", session: env.AXIS_SESSION, reason: "early" });
+    const error = `session ${env.AXIS_SESSION} has no work yet, so nothing was stopped, and its later turns are not held back`;
+    assert.deepEqual(reply, { type: "error", error, stop: { result: "no_work", gateways: 1, answered: 1, held: 0, revoked: 0 } });
+    const out = await gasApprove(sockets, "stop", env.AXIS_SESSION, "early");
+    assert.deepEqual([out.code, out.stdout, out.stderr], [1, "", `gas-approve: ${error}\n`]);
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().filter((r) => r.event === "axis.approval.stop").length, 0);
+    const logged = approverLog(logPath).filter((e) => e.type === "stop_outcome");
+    assert.deepEqual(logged.map((e) => e.outcome.result), ["no_work", "no_work"]);
+
+    await gw.classifyRequest(newTurn("run the build"));
+    assert.equal((await gw.runTool("echo after")).ran, true);
+    assert.equal((await admin({ op: "stop", session: env.AXIS_SESSION })).stopped, true, "once it has work, a stop stops it");
+  });
+});
+
+test("the approver logs a stop when it sends it, before any gateway answers", async () => {
+  await withApprover(
+    async ({ admin, sockets, logPath }) => {
+      const silent = net.createConnection(sockets.gateway);
+      const heard = [];
+      let greeted = 0;
+      readLines(silent, (msg) => (msg.type === "stop" ? heard.push(msg) : (greeted += 1)));
+      silent.on("connect", () => send(silent, { op: "hello" }));
+      await waitFor(() => greeted === 1);
+      const reply = admin({ op: "stop", session: "s1", reason: "runaway" });
+      await waitFor(() => heard.length === 1);
+      const sent = approverLog(logPath).filter((e) => e.type === "stop");
+      assert.deepEqual(sent.map((e) => [e.stop_id, e.session, e.reason]), [[heard[0].stop_id, "s1", "runaway"]]);
+      assert.equal(approverLog(logPath).filter((e) => e.type === "stop_outcome").length, 0, "no outcome yet");
+      send(silent, { op: "stopped", stop_id: heard[0].stop_id, held: true, revoked: 2 });
+      assert.equal((await reply).stopped, true);
+      silent.destroy();
+    },
+    { approverOpts: { stopReportS: 30 }, env: { APPROVER_GATEWAY_SOCKET: "" } },
+  );
 });
 
 test("a stop no gateway answers is not confirmed: a silent one, one that closes first, or none at all", async () => {
@@ -1104,7 +1147,7 @@ test("a stop no gateway answers is not confirmed: a silent one, one that closes 
       const reply = await admin({ op: "stop", session: "s1" });
       assert.deepEqual(reply, {
         type: "error",
-        error: "no gateway has session s1 (2 of 2 gateway connection(s) did not answer within 0.2s)",
+        error: "no gateway confirmed stopping session s1 (2 of 2 gateway connection(s) did not answer within 0.2s)",
         stop: { result: "unanswered", gateways: 2, answered: 0, held: 0, revoked: 0 },
       });
       assert.equal(heard.length, 1, "the stop was sent");
@@ -1112,9 +1155,9 @@ test("a stop no gateway answers is not confirmed: a silent one, one that closes 
 
       const out = await gasApprove(sockets, "stop", "s1");
       assert.equal(out.code, 1);
-      assert.match(out.stderr, /^gas-approve: no gateway has session s1 \(1 of 1 gateway connection\(s\) did not answer within 0\.2s\)\n$/);
+      assert.match(out.stderr, /^gas-approve: no gateway confirmed stopping session s1 \(1 of 1 gateway connection\(s\) did not answer within 0\.2s\)\n$/);
       silent.destroy();
-      const logged = approverLog(logPath).filter((e) => e.type === "stop");
+      const logged = approverLog(logPath).filter((e) => e.type === "stop_outcome");
       assert.deepEqual(logged.map((e) => e.outcome.result), ["no_session", "unanswered", "unanswered"]);
     },
     { approverOpts: { stopReportS: 0.2 }, env: { APPROVER_GATEWAY_SOCKET: "" } },

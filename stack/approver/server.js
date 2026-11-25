@@ -46,8 +46,9 @@
 //   <- {type:"decision", approval_id, decision: approved|denied|expired|answered, approver, approver_uid,
 //       approver_source, reason, decided_at, clear_taint?:{reason}, answer?}
 //   <- {type:"stop", stop_id, session, approver, approver_uid, approver_source, reason, at}
-//   -> {op:"stopped", stop_id, held, revoked}
-//      whether this gateway held the stop's session, and how many leases it revoked.
+//   -> {op:"stopped", stop_id, held, revoked, no_work?}
+//      whether this gateway held the stop's session, and how many leases it
+//      revoked; no_work: it has the session, but no turn yet, so nothing to stop.
 //   -> {op:"applied", approval_id, clear_taint:{cleared, why}}
 //      what the gateway did with a decision's clear_taint: cleared, or not and why.
 // Admin protocol (approver: the client's name, used only without readPeer):
@@ -66,7 +67,9 @@
 //                          | {type:"error", error, stop:{result, gateways, answered, held, revoked}}
 //      Answered once every gateway written to has said whether it held the
 //      session, or after stopReportS. A stop no gateway said it held is an
-//      error: no_session when they all answered, unanswered when some did not.
+//      error: no_work when one has the session with no work yet, no_session
+//      when they all answered, unanswered when some did not. The log records
+//      the stop when it is sent, and stop_outcome once it is answered.
 // clear_taint, on a tainted held turn or plan, also lifts the session's taint
 // until the next result that taints; it needs a written reason, which goes to
 // the gateway's ledger and this log. The approve is answered once the gateway
@@ -411,6 +414,7 @@ export async function startApprover({
     if (!s || !s.waiting.delete(socket)) return;
     s.answers.push({
       held: report?.held === true,
+      no_work: report?.held !== true && report?.no_work === true,
       revoked: Number.isInteger(report?.revoked) && report.revoked >= 0 ? report.revoked : 0,
     });
     if (!s.waiting.size) endStop(id);
@@ -427,19 +431,25 @@ export async function startApprover({
     awaitingStop.delete(id);
     const held = s.answers.filter((a) => a.held);
     const unanswered = s.gateways - s.answers.length;
+    const noWork = s.answers.some((a) => a.no_work);
     const outcome = {
-      result: held.length ? "stopped" : unanswered ? "unanswered" : "no_session",
+      result: held.length ? "stopped" : noWork ? "no_work" : unanswered ? "unanswered" : "no_session",
       gateways: s.gateways,
       answered: s.answers.length,
       held: held.length,
       revoked: held.reduce((n, a) => n + a.revoked, 0),
     };
-    record({ ...s.stop, outcome });
-    const { session } = s.stop;
+    const { session, stop_id } = s.stop;
+    record({ type: "stop_outcome", stop_id, session, outcome });
     const { result, ...counts } = outcome;
     if (result === "stopped") return s.reply({ type: "ok", stopped: true, session, ...counts });
     const silent = unanswered ? ` (${unanswered} of ${s.gateways} gateway connection(s) did not answer within ${stopReportS}s)` : "";
-    s.reply({ type: "error", error: `no gateway has session ${session}${silent}`, stop: outcome });
+    const error = {
+      no_work: `session ${session} has no work yet, so nothing was stopped, and its later turns are not held back`,
+      unanswered: `no gateway confirmed stopping session ${session}`,
+      no_session: `no gateway has session ${session}`,
+    }[result];
+    s.reply({ type: "error", error: `${error}${silent}`, stop: outcome });
   }
 
   async function approve(id, who, reason, clearTaint, reply) {
@@ -679,6 +689,7 @@ export async function startApprover({
           reason: str(msg.reason),
           at: now() / 1000,
         };
+        record(stop);
         collectStop(stop, [...gatewayConns].filter((c) => send(c, stop)), (out) => send(socket, out));
         return;
       }

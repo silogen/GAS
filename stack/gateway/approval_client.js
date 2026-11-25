@@ -32,8 +32,9 @@ export class ApprovalClient {
     return this;
   }
 
-  /** fn(msg, answer): answer({ held, revoked }) tells the approver, on the
-   *  connection the stop came on, whether this gateway held its session. */
+  /** fn(msg, answer): answer({ held, revoked, no_work? }) tells the approver,
+   *  on the connection the stop came on, whether this gateway held its
+   *  session, or had it with no work yet (no_work). */
   onStop(fn) {
     this.#stopHandlers.push(fn);
   }
@@ -90,7 +91,7 @@ export class ApprovalClient {
       else if (msg.type === "error" && msg.approval_id) this.#settle(msg.approval_id, { decision: "unavailable", reason: msg.error });
       else if (msg.type === "stop") {
         const answer = (report) => {
-          if (typeof msg.stop_id === "string") send(socket, { op: "stopped", stop_id: msg.stop_id, held: report.held, revoked: report.revoked });
+          if (typeof msg.stop_id === "string") send(socket, { op: "stopped", stop_id: msg.stop_id, held: report.held, revoked: report.revoked, no_work: report.no_work === true });
         };
         for (const fn of this.#stopHandlers) fn(msg, answer);
       }
