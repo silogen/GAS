@@ -1859,5 +1859,25 @@ test("refusals: a failed command names the taint it was admitted under, not one 
 
 test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
   assert.equal(describeClassification(null), null);
-  assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+  assert.equal(describeClassification({ turn: 4, why: "timed_out" }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+});
+
+test("describeClassification: each other way a turn ends up ReadOnly without a row says which", () => {
+  const says = (c) => describeClassification({ turn: 5, ...c });
+  assert.equal(says({ why: "failed" }), "turn 5: classification failed, so this turn is ReadOnly");
+  assert.equal(says({ why: "empty" }), "turn 5: the request had no text to classify, so this turn is ReadOnly");
+  assert.equal(says({ why: "consult_veto" }), "turn 5: the prompt check vetoed what was asked, so this turn is ReadOnly");
+  assert.equal(says({ why: "no_row" }), "turn 5: no catalog row matched what was asked, so this turn is ReadOnly");
+  assert.equal(
+    says({ why: "cross_check", picked: "Remediation", other: "Testing", failed: false }),
+    "turn 5: the cross-check did not confirm Remediation (it picked Testing), so this turn is ReadOnly",
+  );
+  assert.equal(
+    says({ why: "cross_check", picked: "Remediation", other: null, failed: false }),
+    "turn 5: the cross-check did not confirm Remediation (it picked no row), so this turn is ReadOnly",
+  );
+  assert.equal(
+    says({ why: "cross_check", picked: "Remediation", other: null, failed: true }),
+    "turn 5: the cross-check of Remediation failed, so this turn is ReadOnly",
+  );
 });

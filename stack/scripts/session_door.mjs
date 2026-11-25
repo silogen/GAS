@@ -42,8 +42,9 @@
 // against the work's lease and records it, and Ctrl-] (or GAS_DETACH_KEY) detaches while the
 // harness goes on (scripts/terminal_client.mjs). While attached, the turn's
 // hold is said on the bottom row of the harness's screen each time its state
-// changes, and in the window title while it waits for a decision; with
-// --project, so is each file kept yours, as the log has it. --quiet leaves the answer's
+// changes, and in the window title while it waits for a decision; that row
+// also says, once a turn, why the turn runs ReadOnly when no catalog row made
+// it so; with --project, so is each file kept yours, as the log has it. --quiet leaves the answer's
 // JSON out of that terminal (platforms/halo/gas.sh). --door defaults to
 // GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
 // each outside MCP server the session goes without because you have not
@@ -62,7 +63,7 @@ import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSy
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { askSessionDoor, holdKey, holdLine, holdTitle, keptLine, openDoorTerminal } from "../gateway/session_door.js";
+import { askSessionDoor, doorNotices, holdLine, holdTitle, keptLine, openDoorTerminal } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
@@ -382,7 +383,8 @@ if (interactive && checkout) {
   });
 }
 
-/** The current turn's hold, as the door keeps it, on the screen: each new decision once, and in the title while it waits. */
+/** The current turn's hold, as the door keeps it, on the screen: each new decision once, and in the title while it waits;
+ *  and why a turn runs ReadOnly when no catalog row made it so, once a turn. */
 async function followHold() {
   let seen = null;
   let title = null;
@@ -390,12 +392,10 @@ async function followHold() {
     try {
       const answer = await askSessionDoor(door, { timeoutMs: 5_000 });
       if (answer.status === 200) {
-        const held = answer.body?.held ?? null;
-        const key = holdKey(held);
-        // An attach shows a hold still waiting, not one decided before it.
-        if (held && key !== seen && (!first || held.state === "pending")) screen.notify(holdLine(held));
-        seen = key;
-        const now = holdTitle(held);
+        const said = doorNotices(answer.body, seen, { first });
+        for (const notice of said.notices) screen.notify(notice);
+        seen = said.seen;
+        const now = holdTitle(answer.body?.held ?? null);
         if (now !== title) screen.titleNote(now);
         title = now;
       }

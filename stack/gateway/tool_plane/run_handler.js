@@ -148,11 +148,26 @@ export function describeHold(held) {
   return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
-/** The current turn's classification timed out, so it runs ReadOnly without a
- *  hold (identity.classification). Null when the classifier answered. */
+const READ_ONLY_WHY = {
+  timed_out: "classification did not answer in time",
+  empty: "the request had no text to classify",
+  failed: "classification failed",
+  consult_veto: "the prompt check vetoed what was asked",
+  no_row: "no catalog row matched what was asked",
+};
+
+/** Why the current turn runs ReadOnly without a hold (identity.classification,
+ *  from turn_classify readOnlyWhy). Null when a catalog row made it ReadOnly,
+ *  or wider. */
 export function describeClassification(classification) {
   if (!classification) return null;
-  return `turn ${classification.turn}: classification did not answer in time, so this turn is ReadOnly`;
+  const { turn, why, picked, other, failed } = classification;
+  const reason = why === "cross_check"
+    ? failed
+      ? `the cross-check of ${picked} failed`
+      : `the cross-check did not confirm ${picked} (it picked ${other ?? "no row"})`
+    : READ_ONLY_WHY[why] ?? "classification picked no row";
+  return `turn ${turn}: ${reason}, so this turn is ReadOnly`;
 }
 
 const DENIED = /permission denied|read-only file system|operation not permitted/i;

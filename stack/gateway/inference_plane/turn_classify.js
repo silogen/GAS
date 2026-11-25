@@ -124,7 +124,7 @@ export async function classifyTurn(
     scores_digest: null,
     source: "fail_closed",
     // true when the classifier ran out of time, as opposed to an empty prompt
-    // or a broken replay: the developer is told this turn is ReadOnly for that.
+    // (empty) or a broken replay: readOnlyWhy tells the developer which.
     timed_out: false,
     cross_check: null,
     decisions: [],
@@ -134,7 +134,7 @@ export async function classifyTurn(
   try {
     const prompt = String(promptText || "").trim();
     const { text: state, hidden } = visiblePrompt(prompt);
-    if (!state) return failClosed;
+    if (!state) return { ...failClosed, empty: true };
     const catalog =
       gatewayCatalog === undefined
         ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
@@ -174,4 +174,20 @@ export async function classifyTurn(
 /** A classifier that did not answer in time: a fetch or LAYA timeout. */
 export function isTimeout(err) {
   return err?.name === "TimeoutError" || err?.name === "AbortError" || /timed? ?out/i.test(String(err?.message ?? ""));
+}
+
+/**
+ * Why a classified turn runs ReadOnly though no catalog row made it so, or
+ * null: "timed_out", "empty" or "failed" (the classifier failed closed),
+ * "consult_veto" (the prompt check vetoed it), "cross_check" (the cross-check
+ * did not confirm the pick) or "no_row" (no row was picked). A turn a
+ * ReadOnly row was picked for is not narrowed, nor is one that asked for more
+ * (a held turn acts ReadOnly, and describeHold says why).
+ */
+export function readOnlyWhy(cls) {
+  if (!cls || cls.envelope !== "ReadOnly") return null;
+  if (cls.source === "fail_closed") return cls.timed_out ? "timed_out" : cls.empty ? "empty" : "failed";
+  if (cls.category === "consult_veto") return "consult_veto";
+  if (cls.category) return null;
+  return cls.cross_check && !cls.cross_check.granted ? "cross_check" : "no_row";
 }
