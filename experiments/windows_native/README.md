@@ -26,13 +26,36 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
 - `hostfs/`: the host-side file rules on NTFS: import packing, and sync-back
   with the export filter (refused paths compared without case, NTFS names
   refused, junctions never followed), either by whole-tree swap or in place.
-  The pinned release's filter does not yet refuse the editor configs
-  `sandbox-helper` does (`.vscode/` beyond `tasks.json` and `launch.json`,
-  `.idea/`, `*.code-workspace`, `*.run.xml`); it follows with the next
-  release.
+  It refuses what `sandbox-helper`'s `export.rs` does: the tool and editor
+  config directories (`.claude/`, `.cursor/`, `.codex/`, `.gemini/`,
+  `.devcontainer/`, `.vscode/`, `.idea/`), `.envrc`, `.mcp.json`,
+  `.mise.toml`, `*.code-workspace`, `*.run.xml`, virtual environments and
+  `.git/` beyond its data.
 - `cmd/ovmm-helper`: speaks `sandbox-helper`'s control protocol on a named
   pipe that only the desk user can open, and checks the caller's SID. The
-  gateway's `isolation_sandbox` client talks to it unchanged.
+  gateway's `isolation_sandbox` client talks to it for `create`, `exec`,
+  `import`, `sync_back`, `export`, `destroy` and `list`, with
+  `sandbox-helper`'s answers: a command the runner refuses is `rejected`, and
+  an export that arrives other than as the runner sent it (sha256) is
+  exported again, up to three times, each retry in the result. With
+  `-harness` (the read-only harness drive, which `-make-harness` writes from
+  Claude Code's Linux npm package in a VM of its own) and `-harness-pipe`
+  (the gateway's pipe) it also does `start_harness` and `attach_terminal`:
+  the harness starts in the session VM, its HTTP reaches the gateway's pipe
+  through vsock 10241, and its terminal comes in on vsock 10242 from the
+  runner, through a Go port of `sandbox-helper`'s filter (`term_filter.rs`,
+  checked against it byte for byte by `guest/termfilter_test.go`). With
+  `-broker` (the broker's helper pipe) it runs an `exec` or `start_harness`
+  only with a receipt it has redeemed there, as `sandbox-helper` does with
+  its `broker` config (the digests are `broker/`'s, checked against the Rust
+  and JS vectors). Each `-relay public=private` serves `public` to the desk
+  user at any integrity level and passes each connection to `private` only
+  when a process of the desk user at medium integrity or above serves it:
+  that is how `gas.ps1` lets the gateway, at low integrity, reach the broker
+  and the approver. `-pipe` takes only clients at medium integrity or above;
+  `-gateway-pipe` serves the same API at any integrity level, without
+  `attach_terminal`, for the gateway. It has no `import_archive` or
+  `fetch_archive`.
 - `cmd/ovmm-replay`: the measurement driver used for the tables below; it
   calls `guest/` directly and never writes an export to disk.
 - `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how
@@ -158,7 +181,9 @@ is the host side:
   recorded in the ledger, and the VM kept running until removed by hand.
   In place with bytecode finishes about 0.1 s inside the limit.
 
-Without bytecode the warm test run is no faster than the cold one.
+Without bytecode the warm test run is no faster than the cold one. These
+runs predate sync-back refusing Python bytecode (`__pycache__`, `*.pyc`,
+`*.pyo`), as Linux does: the bytecode now stays in the VM.
 
 ### Claude Code on native Windows
 
@@ -263,11 +288,19 @@ Done for that:
   policies and catalog against their pins before the gateway starts.
 - **Approver.** The approver service listens on named pipes (its tests run on
   Windows); it runs as the desk user (see the limits below).
+- **Broker.** The broker owns the ledger as on Linux: `gas.ps1` starts
+  `brokerd.mjs` on named pipes, the gateway sends it every event and
+  authority write, the approver records approvals with it, and the helper
+  redeems each run and harness receipt with it. The gateway runs at low
+  integrity, so it cannot write the ledger or open the helper's and the
+  approver's broker pipes (`stack/platforms/windows/README.md`, "Who can
+  write what").
 - **WriteCapable.** Its policies named a `{deploy}` path AXIS never expands,
   so a WriteCapable command failed to start on every platform; they now rely
   on `{workspace}`, which holds the lease's `deploy/`.
 
-Still open:
+Still open (the full list of gaps to Linux, with why, is in
+[`stack/platforms/windows/README.md`](../../stack/platforms/windows/README.md#gaps-to-linux)):
 
 1. **Sandbox helper.** The host side is `ovmm/`, the Go prototype. The product
    `sandbox-helper` (Rust) is Linux-only: 28 compile errors for a Windows
@@ -278,14 +311,17 @@ Still open:
    Linux bubblewrap also limits what files the VMM process can reach. The
    agent's commands are still confined by the VM and AXIS; a compromised VMM
    process is not.
-3. **Approver principal.** On Linux the approver runs as its own user, so the
-   gateway cannot approve its own turns. Creating that user on Windows needs
-   an administrator, so here the approver runs as the desk user.
+3. **Broker and approver principal.** On Linux each runs as its own user.
+   Creating those users on Windows needs an administrator, so here they run
+   as the desk user and only the gateway runs below it, at low integrity:
+   the gateway cannot write to them, another program of the desk user can.
+   Named pipes carry no peer credentials, so the approver records the name
+   an approver sends and cannot refuse a self-approval as Linux does.
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
-   tools and guest image and pins them in `artifacts.json`. `windows-v0.2.0`
-   is a GitHub prerelease: CI builds the host tools, the guest image is
+   tools and guest image and pins them in `artifacts.json`. Each `windows-v*`
+   release is a GitHub prerelease: CI builds the host tools, the guest image is
    attached by hand. `.github/scripts/windows-release-pin.sh` fails a PR
    that changes what they are built from without a new pin.
    `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
@@ -316,14 +352,15 @@ inside the sandbox need host AXIS, which waits on MXC.
 | AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
 | AXIS on the host | no | blocked in MXC and the Windows build, not needed for the microVM path; see [below](#host-axis-on-native-windows) |
 | `sandbox-helper` (Rust) | no | Linux-only today (28 compile errors for a Windows target); the Go prototype stands in |
-| Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
+| Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token; the server's SID and integrity level checked before the helper trusts a pipe it dials |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
-| Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
-| Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
+| Claude Code | works, in the session VM | the Linux build on the harness drive, on a terminal (`start_harness`, `attach_terminal`); on the host with `HARNESS_IN_VM=0`, where `-p` mode needs `MCP_CONNECTION_NONBLOCKING=false` |
+| Approver service | works | named pipes, as the desk user (`gas.cmd approve`); approvers recorded by the name they send, no self-approval check, no `gas-ask` pipe |
+| Broker (ledger writer, receipts) | works | named pipes, as the desk user; the gateway at low integrity |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
-| DefenseClaw | works | 1.0.2 Windows release: policy engine, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
+| DefenseClaw | works | 1.0.8 Windows release, as on Linux: policy engine, turn consult and ingress screen; measured with 1.0.2, see [above](#with-main-merged-and-defenseclaw) |
 | Semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
 | Gateway unit tests | 847 of 880 pass, 19 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
@@ -417,6 +454,10 @@ done
 go test ./...    # hostfs and guest tests; also run them on Windows
 ```
 
+CI's `go` job runs `gofmt`, `go vet` for Linux and Windows, and
+`go test -race ./...` on Linux; the `*_windows_test.go` files run only on a
+Windows machine.
+
 Put these in one Windows directory: `openvmm.exe`, the guest kernel as
 `vmlinux-6.18`, the GAS `rootfs.ext4` and an empty ext4 `workspace.ext4`.
 
@@ -442,4 +483,6 @@ The helper, for the gateway (`SANDBOX_SOCKET` set to the pipe name):
 
 Keep `-vms` short: AF_UNIX paths are limited to 108 bytes on Windows too, and
 OpenVMM appends a 45-byte port suffix to the vsock path; the helper refuses a
-VM directory that would not fit.
+VM directory that would not fit, and one that is a link or not yours (any
+local user can make a folder in `C:\`, where a short one usually is).
+`gas.ps1` also makes such a folder yours alone.

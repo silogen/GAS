@@ -402,6 +402,14 @@ test("GAS_FORWARD_HEADERS adds a name to the allow-list, and refuses a credentia
   }
 });
 
+test("GAS_SSE_PING_MS takes a whole number of ms, 0 for no ping", () => {
+  for (const value of ["1.5", "-1", "soon"]) {
+    assert.throws(() => createInferenceProxy({ env: { GAS_SSE_PING_MS: value }, sink: { emit() {}, close() {} } }), /GAS_SSE_PING_MS/, value);
+  }
+  assert.equal(createInferenceProxy({ env: {}, sink: { emit() {}, close() {} } }).cfg.ssePingMs, 15_000);
+  assert.equal(createInferenceProxy({ env: { GAS_SSE_PING_MS: "0" }, sink: { emit() {}, close() {} } }).cfg.ssePingMs, 0);
+});
+
 test("in every mode, keep included: a model call the gateway cannot govern, such as the Responses API, is refused and recorded, not passed through", async () => {
   for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
     await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: mode }, async ({ post, send, local, frontier, requests }) => {

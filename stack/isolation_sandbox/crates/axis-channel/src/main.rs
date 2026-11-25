@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::thread;
@@ -236,15 +236,26 @@ fn guest_proxy(mut args: impl Iterator<Item = String>) {
 fn proxy_one(tcp: TcpStream, cid: u32, port: u32) -> io::Result<()> {
     let vsock = vsock_connect(cid, port)?;
     tcp.set_nodelay(true)?;
-    let a = tcp.try_clone()?;
-    let mut b = vsock.try_clone()?;
-    let mut tcp_rd = tcp;
-    thread::spawn(move || {
-        let _ = io::copy(&mut std::io::BufReader::new(a), &mut b);
-    });
-    let mut vsock_rd = vsock;
-    io::copy(&mut vsock_rd, &mut tcp_rd)?;
-    Ok(())
+    relay(OwnedFd::from(tcp), OwnedFd::from(vsock))
+}
+
+/// Copies between two sockets both ways. A direction that ends shuts down the
+/// other socket's write side: the gateway closes an idle keep-alive
+/// connection (Node's default is 5 s, less than a slow model's answer), and
+/// the harness has to see that close then, not as a reset on its next request.
+fn relay(a: OwnedFd, b: OwnedFd) -> io::Result<()> {
+    let (mut a_rd, a_wr) = (fs::File::from(a.try_clone()?), fs::File::from(a));
+    let (mut b_rd, b_wr) = (fs::File::from(b.try_clone()?), fs::File::from(b));
+    let up = thread::spawn(move || copy_then_shutdown(&mut a_rd, b_wr));
+    let down = copy_then_shutdown(&mut b_rd, a_wr);
+    let up = up.join().unwrap_or_else(|_| Err(io::Error::other("relay thread panicked")));
+    down.and(up)
+}
+
+fn copy_then_shutdown(from: &mut fs::File, mut to: fs::File) -> io::Result<()> {
+    let copied = io::copy(from, &mut to);
+    let _ = nix::sys::socket::shutdown(to.as_raw_fd(), nix::sys::socket::Shutdown::Write);
+    copied.map(drop)
 }
 
 fn vsock_connect(cid: u32, port: u32) -> io::Result<std::fs::File> {
@@ -269,5 +280,53 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<std::fs::File> {
             return Err(err);
         }
         Ok(std::fs::File::from_raw_fd(fd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay between a harness's socket pair and a gateway's, as guest-proxy
+    /// runs one; returns the harness's and the gateway's ends.
+    fn relayed() -> (UnixStream, UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let (harness, near) = UnixStream::pair().unwrap();
+        let (far, gateway) = UnixStream::pair().unwrap();
+        let relay = thread::spawn(move || relay(OwnedFd::from(near), OwnedFd::from(far)));
+        for end in [&harness, &gateway] {
+            end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        (harness, gateway, relay)
+    }
+
+    fn read_to_end(mut s: &UnixStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).expect("EOF within 2 s");
+        got
+    }
+
+    #[test]
+    fn a_gateway_that_closes_an_idle_connection_closes_the_harness_one() {
+        let (harness, mut gateway, relay) = relayed();
+        (&harness).write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut request = [0_u8; 18];
+        gateway.read_exact(&mut request).unwrap();
+        gateway.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        drop(gateway);
+        assert_eq!(read_to_end(&harness), b"HTTP/1.1 200 OK\r\n\r\n");
+        drop(harness);
+        relay.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_harness_that_half_closes_still_gets_the_answer() {
+        let (harness, mut gateway, relay) = relayed();
+        (&harness).write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        harness.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(read_to_end(&gateway), b"GET / HTTP/1.1\r\n\r\n");
+        gateway.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        drop(gateway);
+        assert_eq!(read_to_end(&harness), b"HTTP/1.1 200 OK\r\n\r\n");
+        relay.join().unwrap().unwrap();
     }
 }

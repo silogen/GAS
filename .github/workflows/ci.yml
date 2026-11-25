@@ -189,6 +189,25 @@ jobs:
           GAS_REQUIRE_USERNS: "1"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The Windows helper, broker port, guest and hostfs build and test on Linux
+  # too; their *_windows_test.go files need a Windows runner, which CI has not.
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: experiments/windows_native/ovmm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.4"
+          cache: false
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: GOOS=windows go vet ./...
+      - run: go test -race ./...
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -387,7 +406,7 @@ jobs:
   # aggregate, so the gate stays accurate as jobs come and go.
   ci-gate:
     if: always()
-    needs: [node, redteam, admission-rules, rust, python, lint, windows-release-pin]
+    needs: [node, redteam, admission-rules, rust, go, python, lint, windows-release-pin]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

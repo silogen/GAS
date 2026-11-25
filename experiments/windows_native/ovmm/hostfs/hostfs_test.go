@@ -7,6 +7,7 @@ package hostfs
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,19 +59,51 @@ func TestNamesWindowsWouldReinterpret(t *testing.T) {
 	}
 }
 
-func TestRefusalIgnoresCase(t *testing.T) {
-	for _, p := range []string{".git/hooks/pre-commit", ".GIT/hooks/pre-commit", ".Git/config", "x/.Claude/settings.json",
-		".VSCode/Tasks.json", "sub/.ENVRC", ".mcp.json"} {
+// The paths the Rust and JS rules are tested on (stack/shared), so a name
+// added there fails here until Windows refuses it too; and a few more case
+// foldings, which only NTFS adds.
+func TestRefusalMatchesTheSharedVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "stack", "shared", "refused_paths.vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ Refused, Allowed []string }
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Refused) == 0 || len(v.Allowed) == 0 {
+		t.Fatalf("the vectors hold %d refused and %d allowed paths", len(v.Refused), len(v.Allowed))
+	}
+	for _, p := range append(v.Refused, ".VENV/pyvenv.cfg", "x/.Claude/settings.json", "sub/.ENVRC", "SRC/__PYCACHE__/m.txt", "m.PYO") {
 		parts, _ := SplitRelative(p)
 		if !Refused(parts) {
 			t.Errorf("%q not refused", p)
 		}
 	}
-	for _, p := range []string{".git/objects/ab/cd", ".GIT/HEAD", "src/git/hooks.py", ".vscode/settings.json"} {
+	for _, p := range append(v.Allowed, "src/git/hooks.py") {
 		parts, _ := SplitRelative(p)
 		if Refused(parts) {
 			t.Errorf("%q refused", p)
 		}
+	}
+}
+
+// Every character that export.rs fold (Rust's to_uppercase then
+// to_lowercase) turns into ASCII, and what it turns it into: a name made of
+// them must be refused here when export.rs refuses it.
+func TestFoldIsExportRsFold(t *testing.T) {
+	for in, want := range map[string]string{
+		"\u00df": "ss", "\u0131": "i", "\u017f": "s", "\u212a": "k",
+		"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st",
+		".VSCODE": ".vscode", "\u0130": "i\u0307",
+	} {
+		if got := fold(in); got != want {
+			t.Errorf("fold(%q) = %q, want %q", in, got, want)
+		}
+	}
+	parts, _ := SplitRelative(".\u0131dea/workspace.xml")
+	if !Refused(parts) {
+		t.Error("a dotless i in .idea is not refused")
 	}
 }
 
@@ -133,6 +166,47 @@ func TestSwapInKeepsHostConfigAndInbox(t *testing.T) {
 	siblings, _ := os.ReadDir(filepath.Dir(src))
 	if len(siblings) != 1 {
 		t.Errorf("leftover sync dirs: %v", siblings)
+	}
+}
+
+func TestSyncBackKeepsHostEditorConfigs(t *testing.T) {
+	for _, mode := range []string{"swap", "inplace"} {
+		src := filepath.Join(t.TempDir(), "lease")
+		for p, body := range map[string]string{".vscode/settings.json": "host", "proj.code-workspace": "host", "a.txt": "old"} {
+			os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755)
+			os.WriteFile(filepath.Join(src, p), []byte(body), 0o644)
+		}
+		guest := archive(t,
+			entry{name: "a.txt", body: "new"},
+			entry{name: ".vscode/settings.json", body: "guest"},
+			entry{name: ".vscode/mcp.json", body: "guest"},
+			entry{name: "proj.code-workspace", body: "guest"},
+			entry{name: ".idea/watcherTasks.xml", body: "guest"},
+			entry{name: "svc/App.run.xml", body: "guest"},
+			entry{name: ".venv/lib/hook.pth", body: "guest"},
+		)
+		var err error
+		if mode == "swap" {
+			var discard func()
+			_, discard, err = SwapIn(guest, src, nil)
+			if err == nil {
+				discard()
+			}
+		} else {
+			_, err = SyncInPlace(guest, src, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		read := func(p string) string { b, _ := os.ReadFile(filepath.Join(src, p)); return string(b) }
+		if read("a.txt") != "new" || read(".vscode/settings.json") != "host" || read("proj.code-workspace") != "host" {
+			t.Errorf("%s: a=%q settings=%q workspace=%q", mode, read("a.txt"), read(".vscode/settings.json"), read("proj.code-workspace"))
+		}
+		for _, p := range []string{".vscode/mcp.json", ".idea", "svc/App.run.xml", ".venv"} {
+			if _, err := os.Lstat(filepath.Join(src, p)); err == nil {
+				t.Errorf("%s: the sandbox's %s reached the host", mode, p)
+			}
+		}
 	}
 }
 
