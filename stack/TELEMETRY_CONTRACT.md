@@ -965,7 +965,14 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   force, and the approval is pending or was approved within
   `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
   `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
-  `lease_id`.
+  `lease_id`. With `kind` `packages`: a registry rebuild (§3.10) took the
+  work's earlier approval of the same request instead of asking:
+  `approval_id` (the approval taken), `from_session` (the session it was
+  given in), `turn`, `registry`, `stage`, `packages` (as the approver was
+  shown them), `lease_id` (the turn lease rebuilt into). The packages are
+  compared by `class`, `why`, `required_by` and name: at the `names` and
+  `consult` stages the project alone, since a rebuild pins the version the
+  approved request installed; at the others with its version.
 - **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
   `revoked` (the lease ids retired), `sandbox_killed`.
 
@@ -1290,6 +1297,7 @@ installed), and:
   `installer`, `environment`.
 - `done`: `registry` (the catalog row's slot), `scope` (`full` \| `lockfile`,
   the claim as a tainted session narrows it), `tainted`, `kind`,
+  `lockfile` (its path in the repository, for a lockfile),
   `environment`, `requested` (the names and versions asked for, or the
   lockfile's pins), `approvals` (per `stage`: how many items, `decision`,
   `approver`), `consult` (`verdict` `admit` \| `hold` \| `refuse`, `engine`,
@@ -1307,13 +1315,20 @@ installed), and:
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox
-from the host's copy (a new lease, a sandbox closed idle), the gateway runs the
-session's earlier installs again into it before that lease's first call,
-unless `GAS_REGISTRY_RESTORE=off`. Each asks for the names the model asked for,
-pinned to the versions installed, or the same lockfile, under the leases the
-turn holds now, with every check again. Nobody is asked: what would need the
-approver is refused as `restore_needs_approval`. A turn that cannot install
-(no registry claim, or `ReadOnly`) gets no rebuild and no row.
+from the host's copy (a new lease, a sandbox closed idle, the first turn of a
+resumed session), the gateway runs the work's earlier installs again into it
+before that lease's first call, unless `GAS_REGISTRY_RESTORE=off`: this
+session's, and the `done` rows that installed in the work's earlier sessions,
+which the gateway reads once a session from the ledger while the work's root
+is `ACTIVE` (through the broker, `registry.history`). Each asks for the names
+the model asked for, pinned to the versions installed, or the same lockfile,
+under the leases the turn holds now, with every check again. Nobody is asked:
+what needs the approver takes the work's earlier approval of exactly that
+request (an `axis.approval.decided` `approved` for a packages request of the
+same `registry`, `stage` and packages, §3.12), recorded as
+`axis.approval.carried`, and the `done` row's `approvals` name that approver;
+without one it is refused as `restore_needs_approval`. A turn that cannot
+install (no registry claim, or `ReadOnly`) gets no rebuild and no row.
 
 The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.

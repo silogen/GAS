@@ -382,6 +382,10 @@ export class RemoteLedger {
     return session ? this.call("turn_envelope", { session, turn })?.result ?? null : null;
   }
 
+  registryHistory(campaign_id) {
+    return campaign_id ? this.call("registry.history", { campaign_id })?.result ?? null : null;
+  }
+
   flush() {
     return Promise.resolve();
   }

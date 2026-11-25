@@ -222,7 +222,7 @@ export function writeRules(path) {
 }
 
 /** One gateway session, in its own directory, with its own microVM. */
-async function openSession(name, { catalog, approver, repo, launch = null, conversation = null }) {
+async function openSession(name, { catalog, approver, repo, launch = null, conversation = null, resume = null }) {
   const dir = join(OUT, name);
   mkdirSync(dir, { recursive: true });
   const env = { ...process.env };
@@ -246,6 +246,8 @@ async function openSession(name, { catalog, approver, repo, launch = null, conve
     SANDBOX_PROFILE: "high_assurance",
     ...(launch ? { GAS_HARNESS_LAUNCH: launch } : {}),
     ...(conversation ? { GAS_HARNESS_CONVERSATION_ID: conversation } : {}),
+    // The same work again: its ledger, its state root and its root lease.
+    ...(resume ? { AUDIT_DB: resume.audit, AXIS_STATE_ROOT: resume.stateRoot, AXIS_LEASE_ID: resume.root } : {}),
   });
   const gw = createUnifiedGateway({ env, registryFetch });
   const registryRows = () => ledger(env.AUDIT_DB, "axis.registry_call").map((d) => d.registry);
@@ -350,6 +352,7 @@ async function plainSession(approver, catalog) {
   const s = await openSession("plain", { catalog, approver, repo });
   let lockfile = null;
   let firstTurn = null;
+  let resume = null;
   try {
     await s.turn("run the tests");
     const green = await s.install({ packages: ["requests"] });
@@ -475,6 +478,15 @@ async function plainSession(approver, catalog) {
       `${outcome(again)}; leases ${again.done?.lease_id} ${again.done?.turn_lease_id}`,
     );
 
+    approver.answer("approved");
+    const six = await s.install({ packages: ["six"] });
+    const sixVersion = (six.done?.installed ?? []).find((i) => norm(i.name) === "six")?.version;
+    check(
+      "approved name: six, which the approver approves, installs into .venv",
+      six.done?.decision === "installed" && six.asked.length === 1 && six.asked[0].stage === "names" && Boolean(sixVersion),
+      `${outcome(six)}; asked ${JSON.stringify(six.asked.map((a) => [a.stage, a.decision]))}`,
+    );
+
     const receiptsBefore = receiptsNow();
     await s.turn("run the tests once more");
     const same = s.leases();
@@ -493,14 +505,35 @@ async function plainSession(approver, catalog) {
     const remediation = s.leases().turn;
     const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
     check(
-      "other authority: before the Remediation turn's first call, its new lease gets the session's install again, asking nobody and fetching no wheel, and .venv imports requests",
-      remediation !== L.turn && rebuiltImport.code === 0 && rebuilt.length === 1 && rebuilt[0].decision === "installed" &&
-        rebuilt[0].turn_lease_id === remediation && JSON.stringify(rebuilt[0].requested) === JSON.stringify([`requests==${version}`]) &&
+      "other authority: before the Remediation turn's first call, its new lease gets the session's installs again, asking nobody and fetching no wheel, and .venv imports requests",
+      remediation !== L.turn && rebuiltImport.code === 0 && rebuilt.length === 2 && rebuilt.every((r) => r.decision === "installed" && r.turn_lease_id === remediation) &&
+        JSON.stringify(rebuilt.map((r) => r.requested)) === JSON.stringify([[`requests==${version}`], [`six==${sixVersion}`]]) &&
         wheelCount() === atRebuild.wheels && approver.seen.length === atRebuild.asked,
       `lease ${remediation} (was ${L.turn}), exit ${rebuiltImport.code}; rebuild ${JSON.stringify(rebuilt.map((r) => [r.decision, r.reason, r.turn_lease_id, r.requested]))}; ` +
         `wheels ${wheelCount() - atRebuild.wheels}, asked ${approver.seen.length - atRebuild.asked}; ${rebuiltImport.stderr}`,
     );
+    const approvedIds = new Set(ledger(s.env.AUDIT_DB, "axis.approval.decided").map((d) => d.approval).filter((a) => a?.decision === "approved").map((a) => a.approval_id));
+    const sixApproval = ledger(s.env.AUDIT_DB, "axis.approval.pending")
+      .map((d) => d.approval)
+      .find((a) => a?.kind === "packages" && a.stage === "names" && a.packages?.[0]?.name === "six" && approvedIds.has(a.approval_id));
+    const carriedRows = ledger(s.env.AUDIT_DB, "axis.approval.carried").map((d) => d.approval).filter((a) => a?.kind === "packages");
+    const sixImport = await s.run(".venv/bin/python -c 'import six'");
+    check(
+      "approved name again: the rebuild takes the approval six had, recorded as carried on the Remediation lease, and .venv imports six",
+      Boolean(sixApproval) && approvedIds.has(sixApproval.approval_id) && carriedRows.length === 1 && carriedRows[0].approval_id === sixApproval.approval_id &&
+        carriedRows[0].stage === "names" && carriedRows[0].lease_id === remediation && sixImport.code === 0,
+      `carried ${JSON.stringify(carriedRows.map((c) => [c.approval_id, c.stage, c.lease_id]))}, approval ${sixApproval?.approval_id ?? "none"}; exit ${sixImport.code} ${sixImport.stderr}`,
+    );
+    resume = {
+      audit: s.env.AUDIT_DB,
+      stateRoot: s.stateRoot,
+      repo,
+      root: s.gw.identity.lineage.campaign_id || null,
+      installed: [[".venv", `requests==${version}`], [".venv", `six==${sixVersion}`]],
+      sixApproval: sixApproval?.approval_id ?? null,
+    };
     const second = await s.install({ packages: ["requests"], environment: ".venv-turn2" });
+    if (resume && second.done?.decision === "installed") resume.installed.push([".venv-turn2", `requests==${version}`]);
     const L2 = s.leases();
     check(
       "claim on a catalog lease: the turn is Remediation's; the hop fetches under the Testing lease and installs into the turn's own lease",
@@ -527,13 +560,68 @@ async function plainSession(approver, catalog) {
       readOnly.done?.decision === "refused" && ["read_only_turn", "no_registry_lease"].includes(readOnly.done.reason) && readOnly.fetched.length === 0,
       outcome(readOnly),
     );
+    // The resumed session starts from the work's head, which moves to a turn
+    // lease at its first call; a head retired by a gateway that is gone seeds
+    // nothing (source_not_active, tool_plane/workspace_seed.js).
+    await s.run("ls");
   } catch (e) {
     check("the session without taint ran to the end", false, e?.stack || e);
   } finally {
     await s.close();
   }
   afterSession(s, { marker: firstTurn });
-  return lockfile;
+  return { lockfile, resume };
+}
+
+async function resumedSession(approver, catalog, resume) {
+  console.log("== The same work in a new session: its installs and approvals, from the ledger");
+  if (!resume?.root) {
+    check("resumed: the session without taint named its work's root", false, "the session without taint did not reach its rebuild");
+    return;
+  }
+  const s = await openSession("plain-resumed", { catalog, approver, repo: resume.repo, resume });
+  try {
+    await s.turn("run the tests");
+    const rowsBefore = s.registryRows().length;
+    const at = { wheels: wheelCount(), asked: approver.seen.length };
+    const imported = await s.run(IMPORT_REQUESTS);
+    const six = await s.run(".venv/bin/python -c 'import six'");
+    const turn = s.leases().turn;
+    const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
+    const got = rebuilt.map((r) => [r.environment, ...(r.requested ?? [])]).map((x) => JSON.stringify(x)).sort();
+    const want = resume.installed.map((x) => JSON.stringify(x)).sort();
+    check(
+      "resumed: the new session acts under the work's root, and its first turn has a lease of its own",
+      s.gw.identity.lineage.campaign_id === resume.root && Boolean(turn),
+      `root ${s.gw.identity.lineage.campaign_id} (was ${resume.root}), turn ${turn}`,
+    );
+    check(
+      "resumed: before the first call, the turn's lease gets every install of the work's earlier session from the ledger, asking nobody and fetching no wheel; .venv imports requests and six",
+      imported.code === 0 && six.code === 0 && JSON.stringify(got) === JSON.stringify(want) &&
+        rebuilt.every((r) => r.decision === "installed" && r.turn_lease_id === turn) && wheelCount() === at.wheels && approver.seen.length === at.asked,
+      `rebuilt ${got.join(" ")} (want ${want.join(" ")}); wheels ${wheelCount() - at.wheels}, asked ${approver.seen.length - at.asked}; exits ${imported.code} ${six.code} ${imported.stderr}${six.stderr}`,
+    );
+    const carriedRows = ledger(s.env.AUDIT_DB, "axis.approval.carried")
+      .filter((d) => d.identity?.session === s.env.AXIS_SESSION)
+      .map((d) => d.approval)
+      .filter((a) => a?.kind === "packages");
+    check(
+      "resumed: six's install takes the approval the earlier session had, recorded as carried from that session",
+      carriedRows.length === 1 && carriedRows[0].approval_id === resume.sixApproval && carriedRows[0].stage === "names" && carriedRows[0].lease_id === turn &&
+        Boolean(carriedRows[0].from_session) && carriedRows[0].from_session !== s.env.AXIS_SESSION,
+      JSON.stringify(carriedRows.map((c) => [c.approval_id, c.stage, c.from_session, c.lease_id])),
+    );
+  } catch (e) {
+    check("the resumed session ran to the end", false, e?.stack || e);
+  } finally {
+    await s.close();
+  }
+  const leaked = s.turnLeases.flatMap((id) => venvsUnder(workspacePath(s.stateRoot, id)));
+  check(
+    `sync-back: no .venv or .venv-* reached the host's copy of the resumed session's ${s.turnLeases.length} turn lease(s)`,
+    s.turnLeases.length > 0 && leaked.length === 0,
+    leaked.length ? leaked.slice(0, 3).join(", ") : "no turn lease was seen",
+  );
 }
 
 async function taintedSession(approver, catalog, lockfile) {
@@ -702,8 +790,9 @@ async function main(argv) {
     note(`catalog: ${INDEX} with ${FILE_HOSTS.join(", ")}; installer pip ${PIP.version}, sha256 ${PIP.sha256.slice(0, 12)}...`);
     const approver = await startDecider(OUT);
     try {
-      const lockfile = await plainSession(approver, catalog);
-      await taintedSession(approver, catalog, lockfile);
+      const plain = await plainSession(approver, catalog);
+      await resumedSession(approver, catalog, plain.resume);
+      await taintedSession(approver, catalog, plain.lockfile);
       await strictSession(approver, strict);
     } finally {
       await approver.close();
