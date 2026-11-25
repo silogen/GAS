@@ -460,12 +460,14 @@ def main():
     ap.add_argument("--print", type=int, dest="print_n")
     ap.add_argument("--print-total", action="store_true")
     ap.add_argument("--live", action="store_true")
-    ap.add_argument("--messages-since", type=float, help="live: split each message typed since this time (epoch s)")
+    ap.add_argument("--messages-since", type=float, help="split each message classified since this time (epoch s)")
     o = ap.parse_args()
     if o.live:
         LABEL["demo"] = "the developer, reading and typing"
         EXPLAIN["demo"] = ("Live: the time between turns, while the developer read Claude's answers and typed the next "
                            "prompt, plus the demo script's own checks and the gateway restart.")
+    else:
+        MESSAGE_LABEL["demo"] = "the demo's own steps, until the next prompt"
     r = report(o.db, o.evidence, o.turns, o.flow, o.messages_since)
     tmp = os.path.join(o.evidence, "stage_report.json.tmp")
     with open(tmp, "w") as f:
@@ -488,7 +490,7 @@ def main():
         print(f"    GAS's own work, both paths:            {gas:7.1f}s  {100 * gas / t['wall_s'] if t['wall_s'] else 0:4.0f}%"
               f"  (detectors {t['detectors_s']:.2f}s, result screen {t['screening_s']:.2f}s)")
         if r.get("messages"):
-            print("  each message the developer typed, from its first model call to its last event:")
+            print("  each message, from its first model call to its last event:")
             for m in r["messages"]:
                 print(fmt_message(m))
 

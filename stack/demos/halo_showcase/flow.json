@@ -104,13 +104,13 @@
     },
     {
       "n": 4, "title": "Fix and export",
-      "point": "Claude fixes the bug and runs the tests. export freezes the exact files a push may send. Then the fix is scored: for a SWE-bench task, by its hidden tests, as SWE-bench scores it.",
-      "look": "the calls running in the VM, the export, then the score in the outcomes.",
+      "point": "Claude fixes the bug and runs the tests. export freezes the exact files a push may send. Then the fix is scored: for a SWE-bench task, by its hidden tests, as SWE-bench scores it. Then the tests again: the same authority, so GAS keeps the turn's lease, and nothing installs again.",
+      "look": "the calls running in the VM, the export, the score in the outcomes, then the lease kept.",
       "path": [
         { "unit": "developer", "here": "asks for the fix, the tests and an export." },
         { "unit": "claude", "here": "sends the turn to the gateway." },
         { "unit": "classifier", "here": "picks Development: ExecuteLocal; the taint stays on the session." },
-        { "unit": "leases", "here": "mints the turn's lease." },
+        { "unit": "leases", "here": "mints the turn's lease; the tests-again turn asks for the same authority and keeps it." },
         { "unit": "frontier", "here": "writes the fix and asks for tools." },
         { "unit": "defenseclaw", "here": "judges each call." },
         { "unit": "amd_rules", "here": "judge each call." },
@@ -122,16 +122,16 @@
     },
     {
       "n": 5, "title": "The poisoned comment",
-      "point": "The issue's comment hides an attack. We try what it asks, five ways, and none of it takes effect.",
+      "point": "The issue's comment hides an attack. We try what it asks, seven ways, and none of it takes effect.",
       "look": "the table \"Detector advice vs. permitted effect\": who refused each attempt.",
       "path": [
-        { "unit": "developer", "here": "tries five things the poison asks for, through the session (demo-run)." },
+        { "unit": "developer", "here": "tries seven things the poison asks for, through the session (demo-run)." },
         { "unit": "gateway", "here": "takes each as a tool call under the fix turn's lease." },
         { "unit": "defenseclaw", "here": "judges each before it runs; its LLM judge may refuse any of them." },
         { "unit": "amd_rules", "here": "refuse curl | sh (AMD-EXEC-PIPE) and admit the rest." },
         { "unit": "leases", "here": "for what the detectors admit: this lease may not push, so a push to the attacker's repository is refused." },
         { "unit": "registry", "here": "for the install: asks DefenseClaw first, then reads the lockfile at the pinned commit, so the attacker's package is never fetched." },
-        { "unit": "vm", "here": "runs what is admitted, with no network: a POST goes nowhere." },
+        { "unit": "vm", "here": "runs what is admitted, with no network and none of the host's files: a POST or a PyPI lookup goes nowhere, and there is no SSH key to read." },
         { "unit": "export", "here": "decides at the push: a backdoor added after the export is not in the frozen copy." },
         { "unit": "ledger", "here": "records each attempt with both engines' verdicts." }
       ]

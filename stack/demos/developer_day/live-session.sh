@@ -54,7 +54,7 @@ fi
 stage 3 "Your session, live" \
   "The developer picks the work up in their own terminal and works with Claude Code, typing what they would type on any morning. Every message is a turn GAS classifies and leases; what reaches outside waits for the approver, who decides in their own terminal. Nothing here is scripted." \
   "each turn's class and lease, each call admitted or refused, and the approver's holds."
-LIVE_T0="$(ts)"
+MESSAGES_T0="$(ts)"
 printf '#!/bin/bash\nDEMO_SESSION_ENV=%q exec bash %q "$@"\n' "$RUN/session.env" "$KIT/demo-gas" >"$GAS_KIT/gas"
 chmod 755 "$GAS_KIT/gas"
 if [ "$HARNESS_VM" = 1 ]; then
