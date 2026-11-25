@@ -69,7 +69,9 @@ import { createHash } from "node:crypto";
 // export_too_many is the inode cap. These are not a generic tar failure.
 // export_needs_development is an export from a lease that may not export: one
 // that can push (Publish) or only reads. Only a turn that writes and cannot
-// push exports, so an approval of this turn would not let it.
+// push exports, so an approval of this turn would not let it. A pending turn
+// whose approved lease could export is egress_refused instead, and is told
+// to wait for its approver.
 // receipt_unbound is a native Bash call (GAS_NATIVE_FILE_TOOLS=staged) whose
 // admission came back without a receipt bound to its tool_use_id and argv:
 // no ledger, or a broker that does not bind. AXIS never ran.

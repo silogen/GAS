@@ -840,7 +840,13 @@ export async function handleRun({
       return refuseEgress("cannot_export");
     }
     if (!canExportFromLease(lease)) {
-      return refusePack(BLOCK_REASON.export_needs_development);
+      // Approved, a pending turn that asked for a lease that may export could
+      // export: it is told to wait for its approver, not to ask in another turn.
+      const held = identity.held;
+      const approvalExports =
+        held?.state === "pending" &&
+        canExportFromLease({ lease_id: held.approval_id ?? "held", envelope: held.envelope, egress: held.egress ?? [] });
+      return approvalExports ? refuseEgress("cannot_export") : refusePack(BLOCK_REASON.export_needs_development);
     }
     if (!cwd || !stateRoot || !receipt?.command_id) {
       return refuseEgress();

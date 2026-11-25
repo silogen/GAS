@@ -1666,6 +1666,60 @@ test("refusals: an export from a Publish or a read-only lease names the turn it 
   }
 });
 
+test("refusals: an export on a held turn's ReadOnly lease waits for the approver when the approved lease could export, and names the turn it needs when it could not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-export-held-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({
+      command_id: "mint:L-HELD",
+      op: LEASE_OP.mint,
+      lease_id: "L-HELD",
+      parent_lease_id: "L-ROOT",
+      envelope: ENVELOPE.ReadOnly,
+      egress: [],
+    });
+    const stateRoot = join(dir, "state");
+    await mkdir(join(stateRoot, "L-HELD"), { recursive: true });
+    await writeFile(join(stateRoot, "L-HELD", "notes.md"), "notes\n");
+    let synced = 0;
+    const exportHeld = (held) => {
+      const identity = childIdentity("sess-held", "L-HELD", "L-ROOT");
+      identity.held = { turn: 1, since: 1_700_000_000, approval_id: "a1", ...held };
+      return handleRun({
+        command: "export notes.md",
+        identity,
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        syncLease: async () => {
+          synced += 1;
+          return { ok: true };
+        },
+        exec: noExec,
+      });
+    };
+    const wait = "turn 1 asked for WriteCapable (Remediation) and is held for approval since 2023-11-14T22:13:20Z: wait for the approver's decision, then try again";
+
+    const write = await exportHeld({ envelope: "WriteCapable", category: "Remediation", egress: [], state: "pending" });
+    assert.equal(write.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(write.mcpText, `[blocked] egress refused under ReadOnly: this lease cannot export; ${wait}; command was not run`);
+
+    const push = await exportHeld({ envelope: "WriteCapable", category: "Publish", egress: githubDest, state: "pending" });
+    assert.equal(push.event.block_reason, BLOCK_REASON.export_needs_development, "approved, a push turn still cannot export");
+    assert.equal(shortOfEnvelope(push), false);
+
+    const denied = await exportHeld({ envelope: "WriteCapable", category: "Remediation", egress: [], state: "denied" });
+    assert.equal(denied.event.block_reason, BLOCK_REASON.export_needs_development, "no approval is coming");
+    assert.equal(synced, 0, "a refused export packs nothing");
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: an admission refusal names the envelope and the taint in force", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-admission-"));
   try {

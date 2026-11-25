@@ -891,6 +891,7 @@ export function createUnifiedGateway({
       turn,
       envelope: cls.envelope,
       category: cls.category ?? null,
+      egress: cls.egress ?? [],
       state,
       since: Date.now() / 1000,
       approval_id: approvalId,
