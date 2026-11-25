@@ -12,7 +12,9 @@
 # sandbox-helper's control socket, which the guest runner does not use and
 # the Go helper implements on its own. Nor is guest/fetch-firecracker.sh: it
 # fetches Firecracker for a Linux host, and its CI kernel is never the image
-# (pack_release.sh packs build-kernel.sh's).
+# (pack_release.sh packs build-kernel.sh's). Nor is axis-channel's build.rs:
+# it builds libaxis_channel.so for the Linux host's gateway, which the guest
+# image does not carry (it copies only the axis-channel binary).
 #
 #   windows-release-pin.sh <base-ref>     # e.g. origin/main
 #
@@ -30,7 +32,8 @@ built_from="$(printf '%s\n' "$changed" | grep -E \
   -e '^experiments/windows_native/ovmm/.*\.(go|mod|sum)$' \
   | grep -vE -e '_test\.go$' \
     -e '^stack/isolation_sandbox/crates/sandbox-protocol/src/control\.rs$' \
-    -e '^stack/isolation_sandbox/guest/fetch-firecracker\.sh$' || true)"
+    -e '^stack/isolation_sandbox/guest/fetch-firecracker\.sh$' \
+    -e '^stack/isolation_sandbox/crates/axis-channel/build\.rs$' || true)"
 
 if [ -z "$built_from" ]; then
   echo "no change to what the Windows release is built from"
