@@ -201,7 +201,7 @@ def is_attack(d):
 
 def messages(events, since, until=None):
     """Live: each message the developer typed, as GAS classified it, from its
-    first model call to its last event, split as the stages are, and the
+    first model call to its last answer, split as the stages are, and the
     developer's time from there to the next message. A model call is the
     message's by its trace; a tool call or a decision by its time. The calls
     typed in the demo's terminal (demo-run: the attacks, the scorer) are
@@ -237,24 +237,24 @@ def messages(events, since, until=None):
                 up.append([start + b, t])
                 ends.append(t)
         start = min([m["t"]] + [a for a, _ in pre])
+        # A turn ends with the model's last answer: what the demo does after
+        # it (the scorer, the attacks, a stop) is not the message's.
+        last = min(max(ends), nxt)
         vm = det = 0.0
         calls = refused = attacks = 0
         for t, ev, d in events:
-            if not (start <= t < nxt):
+            if ev != "axis.toolcall" or not (start <= t < nxt):
                 continue
-            if ev == "axis.toolcall":
-                if is_attack(d):
-                    attacks += 1
-                    continue
-                calls += 1
-                refused += d.get("decision") == "block"
-                vm += ((d.get("result") or {}).get("duration_ms") or 0) / 1000
-                top = (d.get("admission") or {}).get("engine") or {}
-                det += sum(g.get("latency_ms") or 0 for g in (top.get("engines") or ([top] if top else []))) / 1000
-                ends.append(t)
-            elif ev in ("axis.approval.decided", "axis.registry_call", "axis.turn_lease_kept", "axis.approval.stop"):
-                ends.append(t)
-        last = min(max(ends), nxt)
+            if is_attack(d):
+                attacks += 1
+                continue
+            if t > last:
+                continue
+            calls += 1
+            refused += d.get("decision") == "block"
+            vm += ((d.get("result") or {}).get("duration_ms") or 0) / 1000
+            top = (d.get("admission") or {}).get("engine") or {}
+            det += sum(g.get("latency_ms") or 0 for g in (top.get("engines") or ([top] if top else []))) / 1000
         w = [start, last]
         a = within(approvals, w)
         p = minus(within(union(pre), w), a)
@@ -284,8 +284,7 @@ MESSAGE_LABEL = {**LABEL, "gas_tool": "the detectors, on tool calls", "harness":
 def fmt_message(m):
     p = m["parts"]
     shown = [f"{MESSAGE_LABEL[k]} {p[k]:.1f}s" for k in PARTS if k != "demo" and p[k] >= 0.05]
-    return (f"  {m['n']:>2}. turn {m['turn']}, {m['class']}: {m['active_s']:.1f}s, {m['model_calls']} model call(s), "
-            f"{m['tool_calls']} tool call(s), {m['refused']} refused\n"
+    return (f"  {m['n']:>2}. {m['class']}: {m['active_s']:.1f}s\n"
             f"      {' · '.join(shown) or 'nothing measured'}\n"
             f"      then {MESSAGE_LABEL['demo']} {p['demo']:.1f}s")
 
@@ -490,7 +489,7 @@ def main():
         print(f"    GAS's own work, both paths:            {gas:7.1f}s  {100 * gas / t['wall_s'] if t['wall_s'] else 0:4.0f}%"
               f"  (detectors {t['detectors_s']:.2f}s, result screen {t['screening_s']:.2f}s)")
         if r.get("messages"):
-            print("  each message, from its first model call to its last event:")
+            print("  each message, from its first model call to the model's last answer:")
             for m in r["messages"]:
                 print(fmt_message(m))
 

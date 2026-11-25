@@ -522,14 +522,14 @@ function timeHtml(report) {
   return rows + sum + `<div class="legend">${legend}</div>` + messagesHtml(report, bar);
 }
 
-// Live mode: each message, from its first model call to its last call, then
-// the developer's time until the next one.
+// Each message, from its first model call to the model's last answer, then
+// the time until the next one.
 function messagesHtml(report, bar) {
   const ms = report.messages || [];
   if (!ms.length) return "";
   const labels = report.message_labels || report.labels;
   const max = Math.max(...ms.map((m) => m.wall_s), 1);
-  const rows = ms.map((m) => `<div class="row"><span>${m.n}. turn ${esc(String(m.turn ?? "?"))}, ${esc(m.class)}</span>`
+  const rows = ms.map((m) => `<div class="row"><span>${m.n}. ${esc(m.class)}</span>`
     + `${bar(m.parts, m.wall_s || 1, (100 * m.wall_s) / max, labels)}`
     + `<span class="s" title="${m.model_calls} model call(s), ${m.tool_calls} tool call(s), ${m.refused} refused">${secsFmt(m.active_s)} + ${secsFmt(m.parts.demo)}</span></div>`).join("");
   const keys = report.parts.filter((k) => ms.some((m) => m.parts[k] > 0));

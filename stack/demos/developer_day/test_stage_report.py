@@ -123,8 +123,9 @@ class StageReport(unittest.TestCase):
     def test_live_each_message_splits_from_its_first_model_call_and_the_developer_has_the_gap(self):
         # Message 1 (trace A): a model call 4000..4010, 1 s before upstream; a
         # run call at 4012, 3 s in the VM, 0.2 s the engines; a model call
-        # 4013..4015. An attack typed in the demo's terminal at 4020 is not
-        # the message's. Message 2 (trace B) is classified at 4030: a model
+        # 4013..4015. What comes after its last answer is not the message's:
+        # an attack typed in the demo's terminal at 4020, an install at 4022,
+        # a call at 4024, a stop at 4025. Message 2 (trace B) is classified at 4030: a model
         # call 4030..4045, 12 s of it before upstream, 10 s of them the
         # approver's (4031..4041).
         self.write("stages.jsonl", [{"kind": "stage", "n": "3", "title": "Your session, live", "t": 3990.0}])
@@ -136,6 +137,9 @@ class StageReport(unittest.TestCase):
             (4012.0, "axis.toolcall", {"trace_id": "A", "harness": {"tool_use_id": "toolu_1"}, "admission": eng, "result": {"duration_ms": 3000}}),
             (4015.0, "llm.request", {"trace_id": "A", "result": {"duration_ms": 2000, "before_upstream_ms": 0}}),
             (4020.0, "axis.toolcall", {"trace_id": "A", "harness": {"tool_use_id": "demo-run-x"}, "result": {"duration_ms": 500}}),
+            (4022.0, "axis.registry_call", {"registry": {"stage": "done", "decision": "installed"}}),
+            (4024.0, "axis.toolcall", {"trace_id": "A", "harness": {"tool_use_id": "toolu_late"}, "result": {"duration_ms": 900}}),
+            (4025.0, "axis.approval.stop", {}),
             (4030.0, "llm.turn_classified", {"trace_id": "B", "turn": 3, "envelope": "WriteCapable", "category": "Publish"}),
             (4041.0, "axis.approval.decided", {"approval": {"latency_ms": 10000}}),
             (4045.0, "llm.request", {"trace_id": "B", "result": {"duration_ms": 15000, "before_upstream_ms": 12000}}),

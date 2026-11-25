@@ -1572,7 +1572,7 @@ done_rows="event='axis.registry_call' AND id > $from AND json_extract(data,'\$.r
 rebuilt="$(q "SELECT count(*) FROM events WHERE $done_rows AND json_extract(data,'\$.registry.restore') = 1")"
 asked="$(q "SELECT count(*) FROM events WHERE $done_rows AND json_extract(data,'\$.registry.restore') IS NULL")"
 if [ -n "$kept" ]; then
-  pass "the turn asked for turn ${kept%% *}'s authority: GAS kept its lease ${kept#* }, and what it installed stayed (installs this turn: ${asked:-0})"
+  pass "the turn asked for the same authority as the fix turn: GAS kept that lease, ${kept#* } (the ledger's turn ${kept%% *}), and what it installed stayed (installs this turn: ${asked:-0})"
   outcome "the tests again, on the fix turn's lease: GAS kept it, and nothing installed again"
 elif [ "${rebuilt:-0}" -ge 1 ]; then
   pass "GAS minted a new lease for the turn, and rebuilt the work's installs into it from the ledger ($rebuilt), asking nobody"
