@@ -156,10 +156,11 @@ async function withHelper(name, damage, setup, fn) {
     });
     const up = await waitFor(() => existsSync(socket) || helper.exitCode !== null, 120_000, 100);
     if (!up || helper.exitCode !== null) throw new Error(`sandbox-helper did not start:\n${log.slice(-2000)}`);
+    const plain = log.replace(/\x1b\[[0-9;]*m/g, "");
     check(
-      log.includes(`fault injection: the first exports will arrive damaged`) && log.includes(`exports=${damage}`),
+      plain.includes("fault injection: the first exports will arrive damaged") && plain.includes(`exports=${damage}`),
       `the helper says it will damage the first ${damage} export(s)`,
-      log.slice(-500),
+      plain.split("\n").filter((l) => l.includes("fault injection")).join(" | ") || plain.slice(-300),
     );
     mkdirSync(env.AXIS_STATE_ROOT, { recursive: true });
     mkdirSync(env.AXIS_WORKSPACE, { recursive: true });
