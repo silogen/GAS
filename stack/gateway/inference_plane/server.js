@@ -61,7 +61,7 @@ import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
-import { createIngressScreen } from "./ingress_screen.js";
+import { assertIngressReadable, createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
   ingressConfig,
@@ -210,6 +210,7 @@ export function createInferenceProxy({
   onNativeCalls = null,
 } = {}) {
   assertSessionSeam(env);
+  assertIngressReadable(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),

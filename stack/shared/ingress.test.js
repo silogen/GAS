@@ -368,9 +368,7 @@ test("the default workspace tools are the gateway's under GAS_MCP_SERVER_NAME, n
 test("ingressPosture: ingress without the DefenseClaw consult says what reads tool results, and with it says nothing", () => {
   assert.equal(ingressPosture(null), null);
   assert.deepEqual(ingressPosture({ consult: true, router: false }), { consult: true, router_checks: false });
-  const bare = ingressPosture({ consult: false, router: false });
-  assert.equal(bare.consult, false);
-  assert.match(bare.note, /without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+  assert.deepEqual(ingressPosture({ consult: true, router: true }), { consult: true, router_checks: true });
   assert.match(ingressPosture({ consult: false, router: true }).note, /only the router's security check reads tool results/);
 });
 

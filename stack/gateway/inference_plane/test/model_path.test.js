@@ -9,8 +9,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { createInferenceProxy } from "../server.js";
+import { startFakeDefenseClaw } from "../../../shared/testing/fake_defenseclaw.js";
 
 function recorder(reply) {
   const seen = [];
@@ -38,23 +43,47 @@ function recorder(reply) {
 
 const close = (server) => new Promise((r) => server.close(r));
 
+/** Production screens tool results with the DefenseClaw consult it requires
+ *  (shared/gas_profile.js): a stand-in that allows everything. */
+async function productionConsult() {
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const dir = await mkdtemp(join(tmpdir(), "model-path-dc-"));
+  await writeFile(join(dir, "dc.token"), dc.token);
+  return {
+    env: { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: dc.url, DEFENSECLAW_TOKEN_FILE: join(dir, "dc.token") },
+    close: async () => {
+      await dc.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 async function withModelPath(env, fn, { frontierReply } = {}) {
   const local = await recorder();
   const frontier = await recorder(frontierReply);
+  const consult = env.GAS_PROFILE === "production" ? await productionConsult() : null;
   const events = [];
-  const proxy = createInferenceProxy({
-    env: {
-      LEMON_UPSTREAM: local.url,
-      LEMON_TRANSLATE_LOCAL: "0",
-      FRONTIER_UPSTREAM: frontier.url,
-      FRONTIER_AUTH_HEADER: "x-api-key",
-      FRONTIER_AUTH_KEY: "gateway-frontier-key",
-      FRONTIER_MODEL: "claude-opus-4-8",
-      LLM_SESSION: "model-path",
-      ...env,
-    },
-    sink: { emit: (e) => events.push(e), close: () => {} },
-  });
+  let proxy;
+  try {
+    proxy = createInferenceProxy({
+      env: {
+        LEMON_UPSTREAM: local.url,
+        LEMON_TRANSLATE_LOCAL: "0",
+        FRONTIER_UPSTREAM: frontier.url,
+        FRONTIER_AUTH_HEADER: "x-api-key",
+        FRONTIER_AUTH_KEY: "gateway-frontier-key",
+        FRONTIER_MODEL: "claude-opus-4-8",
+        LLM_SESSION: "model-path",
+        ...consult?.env,
+        ...env,
+      },
+      sink: { emit: (e) => events.push(e), close: () => {} },
+    });
+  } catch (err) {
+    await Promise.all([local.server, frontier.server].map(close));
+    await consult?.close();
+    throw err;
+  }
   const server = http.createServer((req, res) =>
     proxy.handle(req, res).catch((err) => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
@@ -88,6 +117,7 @@ async function withModelPath(env, fn, { frontierReply } = {}) {
   } finally {
     proxy.shutdown();
     await Promise.all([server, local.server, frontier.server].map(close));
+    await consult?.close();
   }
 }
 
@@ -301,6 +331,24 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
 // Production enforces harness qualification: a call whose User-Agent names no
 // pinned release (stack/harness/releases.json) is refused before anything else.
 const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.317 (external, sdk-cli)" };
+
+test("GAS_PROFILE=production: the proxy with nothing to read tool results does not start", async () => {
+  await assert.rejects(
+    withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", DEFENSECLAW_CONSULT: "off" }, async () => assert.fail("started")),
+    /GAS_INGRESS=on, but nothing would read tool results/,
+  );
+});
+
+test("the proxy with nothing to read tool results refuses before it opens its ledger", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "model-path-ingress-"));
+  try {
+    const env = { AXIS_SESSION: "model-path", AUDIT_DB: join(dir, "audit.db"), GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off" };
+    assert.throws(() => createInferenceProxy({ env }), /GAS_INGRESS=on, but nothing would read tool results/);
+    assert.equal(existsSync(env.AUDIT_DB), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
   await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
