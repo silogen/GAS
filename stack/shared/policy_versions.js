@@ -40,10 +40,16 @@ export function rulesDigest(path) {
   }
 }
 
-/** The policy files, by the name an axis.policy.changed event gives them. */
+/** The policy files, by the name an axis.policy.changed event gives them.
+ *  An envelope that runs under another's policy (WriteCapable) is not listed again. */
 export function policyFiles(env = process.env) {
   const dir = policyDir(env);
-  const files = Object.values(ENVELOPE).map((e) => [`policy:${e}`, policyPathForEnvelope(e, env)]);
+  const byPath = new Map();
+  for (const e of Object.values(ENVELOPE)) {
+    const path = policyPathForEnvelope(e, env);
+    if (!byPath.has(path)) byPath.set(path, `policy:${e}`);
+  }
+  const files = [...byPath].map(([path, name]) => [name, path]);
   files.push(["axis_capabilities", capabilitiesPath(dir)], ["lease_limits", leaseLimitsPath(dir)], ["admission_rules", rulesPathFromEnv(env)]);
   return files;
 }

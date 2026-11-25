@@ -4,11 +4,14 @@
 
 // Envelope -> AXIS policy selection, with the H0 digest pin per policy.
 //
-// Each catalog envelope (ReadOnly | ExecuteLocal | WriteCapable) maps to its own
+// Each catalog envelope (ReadOnly | ExecuteLocal | WriteCapable) maps to an
 // AXIS policy file under platforms/halo/, each with a sibling .digest pin (same
 // convention as require_policy_digest.sh: foo.yaml -> foo.digest), or, with an
-// authority manifest configured, the digest the manifest names. Every one
-// keeps the sandbox's network blocked: a lease's egress claim is carried out by
+// authority manifest configured, the digest the manifest names. WriteCapable
+// is ExecuteLocal plus an approval and the effect grants its catalog row names
+// (a push, a file, SQL, mail), all applied outside the sandbox, so it runs
+// under ExecuteLocal's policy and nothing in the sandbox tells them apart.
+// Every policy keeps the sandbox's network blocked: a lease's egress claim is carried out by
 // the gateway's egress hop on the host (the parsed git push), never by opening
 // the sandbox's network. The connector selects the acting lease's envelope
 // policy per call instead of one fixed process-wide policy, and verifies the
@@ -44,7 +47,7 @@ export const DEFAULT_ENVELOPE = ENVELOPE.ReadOnly;
 const POLICY_BASENAME = {
   [ENVELOPE.ReadOnly]: "axis-policy-readonly",
   [ENVELOPE.ExecuteLocal]: "axis-policy-execlocal",
-  [ENVELOPE.WriteCapable]: "axis-policy-writecapable",
+  [ENVELOPE.WriteCapable]: "axis-policy-execlocal",
 };
 
 const KNOWN = new Set(Object.values(ENVELOPE));

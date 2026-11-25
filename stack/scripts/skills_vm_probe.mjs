@@ -60,7 +60,7 @@ function policyFolder(name, paths) {
   const dir = join(args.work, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  for (const env of ["readonly", "execlocal", "writecapable"]) {
+  for (const env of ["readonly", "execlocal"]) {
     for (const ext of ["yaml", "digest"]) copyFileSync(join(STACK, "platforms/halo", `axis-policy-${env}.${ext}`), join(dir, `axis-policy-${env}.${ext}`));
   }
   const caps = readFileSync(join(STACK, "platforms/halo/axis-capabilities.yaml"), "utf8").replace(/\s*$/, "\n");

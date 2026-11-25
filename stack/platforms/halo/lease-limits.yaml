@@ -7,7 +7,8 @@
 # share it and no lease's load counts against another's. In the session
 # microVM the guest's runner applies the set to each call, within the VM's own
 # size. Pinned like the envelope policies (lease-limits.digest); not in the
-# catalog, so a role cannot change them.
+# catalog, so a role cannot change them. A WriteCapable lease takes
+# ExecuteLocal's set: in the sandbox the two are the same envelope.
 #   tasks      processes and threads together (pids.max)
 #   memory_mb  memory.max, with no swap (memory.swap.max 0)
 #   cpus       CPUs' worth of time (cpu.max); Strix Halo has 32 threads
@@ -18,10 +19,6 @@ envelopes:
     memory_mb: 8192
     cpus: 4
   ExecuteLocal:
-    tasks: 2048
-    memory_mb: 32768
-    cpus: 16
-  WriteCapable:
     tasks: 2048
     memory_mb: 32768
     cpus: 16

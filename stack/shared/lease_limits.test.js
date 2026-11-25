@@ -15,7 +15,7 @@ import { digestFile } from "./policy_digest.js";
 const HALO = join(dirname(fileURLToPath(import.meta.url)), "..", "platforms", "halo");
 const SET = { tasks: 64, memory_mb: 512, cpus: 1.5 };
 const doc = (envelopes) => ({ version: 1, envelopes });
-const ALL = { ReadOnly: SET, ExecuteLocal: SET, WriteCapable: SET };
+const ALL = { ReadOnly: SET, ExecuteLocal: SET };
 
 function withDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "lease-limits-"));
@@ -35,20 +35,21 @@ const YAML = `version: 1
 envelopes:
   ReadOnly: { tasks: 64, memory_mb: 512, cpus: 1.5 }
   ExecuteLocal: { tasks: 128, memory_mb: 1024, cpus: 2 }
-  WriteCapable: { tasks: 128, memory_mb: 1024, cpus: 2 }
 `;
 
-test("leaseLimitDefinitions: one set of tasks, memory_mb and cpus for each envelope", () => {
-  const limits = leaseLimitDefinitions(doc(ALL));
+test("leaseLimitDefinitions: one set of tasks, memory_mb and cpus for each envelope, WriteCapable ExecuteLocal's", () => {
+  const limits = leaseLimitDefinitions(doc({ ReadOnly: SET, ExecuteLocal: { ...SET, tasks: 128 } }));
   assert.deepEqual([...limits.keys()].sort(), ["ExecuteLocal", "ReadOnly", "WriteCapable"]);
   assert.deepEqual(limits.get("ReadOnly"), SET);
+  assert.deepEqual(limits.get("WriteCapable"), { ...SET, tasks: 128 });
 });
 
 test("leaseLimitDefinitions refuses anything but a full, well-formed set per envelope", () => {
   const bad = [
     [{ version: 2, envelopes: ALL }, /version 1/],
     [doc({ ...ALL, Admin: SET }), /unknown envelope Admin/],
-    [doc({ ReadOnly: SET, ExecuteLocal: SET }), /no limits for WriteCapable/],
+    [doc({ ReadOnly: SET }), /no limits for ExecuteLocal/],
+    [doc({ ...ALL, WriteCapable: SET }), /WriteCapable takes ExecuteLocal's limits/],
     [doc({ ...ALL, ReadOnly: { tasks: 64, memory_mb: 512 } }), /exactly tasks, memory_mb and cpus/],
     [doc({ ...ALL, ReadOnly: { ...SET, devices: 1 } }), /exactly tasks, memory_mb and cpus/],
     [doc({ ...ALL, ReadOnly: { ...SET, tasks: 0 } }), /tasks must be a positive integer/],
@@ -107,4 +108,5 @@ test("the Halo limits load against their pin, ReadOnly the tightest", () => {
     const set = loaded.limits.get(envelope);
     assert.ok(ro.tasks <= set.tasks && ro.memory_mb <= set.memory_mb && ro.cpus <= set.cpus, envelope);
   }
+  assert.equal(loaded.limits.get("WriteCapable"), loaded.limits.get("ExecuteLocal"));
 });

@@ -314,11 +314,7 @@ mod tests {
     #[test]
     fn policy_digest_matches_the_committed_pins() {
         let halo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../platforms/halo");
-        for stem in [
-            "axis-policy-readonly",
-            "axis-policy-execlocal",
-            "axis-policy-writecapable",
-        ] {
+        for stem in ["axis-policy-readonly", "axis-policy-execlocal"] {
             let policy = std::fs::read_to_string(halo.join(format!("{stem}.yaml"))).unwrap();
             let pin = std::fs::read_to_string(halo.join(format!("{stem}.digest"))).unwrap();
             let pin = pin

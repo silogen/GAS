@@ -19,7 +19,8 @@ import { fileURLToPath } from "node:url";
 import { digestFile, digestsMatch } from "../shared/policy_digest.js";
 import { verifyAuthorityEnv } from "./verify_authority_manifest.mjs";
 
-const ENVELOPES = ["readonly", "execlocal", "writecapable"];
+// WriteCapable runs under execlocal's (shared/envelope_policy.js).
+const ENVELOPES = ["readonly", "execlocal"];
 const LEASE_PINS = ["axis-capabilities", "lease-limits"];
 
 function readPin(path) {

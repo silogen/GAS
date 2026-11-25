@@ -96,7 +96,7 @@ DC_ENV=(DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" 
 # grants SKILLS to every lease.
 policy_dir() {
   mkdir -p "$1"
-  cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal,writecapable}.{yaml,digest} "$1/"
+  cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal}.{yaml,digest} "$1/"
   {
     sed -n '/^version:/,$p' "$STACK/platforms/halo/axis-capabilities.yaml"
     printf '  gas-skills:\n    description: the e2e skill set, read-only.\n    read_only:\n      - %s\n' "$2"

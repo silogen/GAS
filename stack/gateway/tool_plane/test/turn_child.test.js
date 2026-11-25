@@ -239,7 +239,7 @@ test("tool calls after binding the child carry the child lease_id + envelope on 
 test("a turn whose envelope's policy fails its pin gets a ReadOnly child, and its calls say why", async () => {
   const policies = await mkdtemp(join(tmpdir(), "turn-child-pins-"));
   try {
-    for (const f of ["readonly", "execlocal", "writecapable"]) {
+    for (const f of ["readonly", "execlocal"]) {
       await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(policies, `axis-policy-${f}.yaml`));
       await copyFile(join(HALO, `axis-policy-${f}.digest`), join(policies, `axis-policy-${f}.digest`));
     }

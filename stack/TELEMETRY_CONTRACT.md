@@ -1058,7 +1058,9 @@ Written by the broker process itself, in the transaction they record:
   version other than the last one it recorded (§17, policy versions).
   `changed` (`{file, from, to}` for each file that moved: `from` null the
   first time the ledger records it), `versions` (every file's version now).
-  Files: `policy:<Envelope>` (each envelope's AXIS policy), `axis_capabilities`,
+  Files: `policy:<Envelope>` (each envelope's AXIS policy: `policy:ReadOnly`
+  and `policy:ExecuteLocal`; WriteCapable runs under ExecuteLocal's, and a
+  ledger from before that also has `policy:WriteCapable`), `axis_capabilities`,
   `lease_limits`, `admission_rules`. A version is the file's `sha256:`, or
   `unreadable[:code]`. Recorded when the writer first sees the change and at
   its start against the last event; no lease is revoked and `lease_epoch`

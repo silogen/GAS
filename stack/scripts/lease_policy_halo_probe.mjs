@@ -250,12 +250,12 @@ await withGateway(
     check(r.event.envelope === ENVELOPE.WriteCapable, `the turn's lease is WriteCapable (${r.event.envelope})`);
     check(
       /^create=0$/m.test(out) && existsSync(join(workspace(r.event.lease_id), "probe.txt")),
-      `AXIS loaded the WriteCapable policy and the workspace write succeeded (exit ${r.result?.code})`,
+      `AXIS loaded ExecuteLocal's policy for the WriteCapable lease and the workspace write succeeded (exit ${r.result?.code})`,
     );
     check(/^outside=[1-9]/m.test(out) && !existsSync(outside), "a write outside the workspace was refused");
     check(
-      r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable, env).actual,
-      "the call recorded the WriteCapable policy digest",
+      r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal, env).actual,
+      "the call recorded ExecuteLocal's policy digest: WriteCapable has no policy of its own",
     );
   },
 );
@@ -370,18 +370,18 @@ try {
 
   const policies = join(gateDir, "policies");
   mkdirSync(policies);
-  for (const f of ["axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable", "axis-capabilities"]) {
+  for (const f of ["axis-policy-readonly", "axis-policy-execlocal", "axis-capabilities"]) {
     copyFileSync(join(HALO, `${f}.yaml`), join(policies, `${f}.yaml`));
     copyFileSync(join(HALO, `${f}.digest`), join(policies, `${f}.digest`));
   }
-  const wc = join(policies, "axis-policy-writecapable.yaml");
-  writeFileSync(wc, readFileSync(wc, "utf8").replace('    - "{tmpdir}"\n', '    - "{tmpdir}"\n    - "{deploy}"\n'));
-  writeFileSync(join(policies, "axis-policy-writecapable.digest"), `${digestFile(wc)}\n`);
+  const el = join(policies, "axis-policy-execlocal.yaml");
+  writeFileSync(el, readFileSync(el, "utf8").replace('    - "{tmpdir}"\n', '    - "{tmpdir}"\n    - "{deploy}"\n'));
+  writeFileSync(join(policies, "axis-policy-execlocal.digest"), `${digestFile(el)}\n`);
   const auditDb = join(gateDir, "refused.db");
   const refused = startGate({ AXIS_POLICY_DIR: policies, AUDIT_DB: auditDb });
   check(
-    refused.status === 1 && /FAIL WriteCapable .*not_loaded/.test(refused.stderr),
-    `it refuses a pinned WriteCapable policy that names {deploy} (exit ${refused.status})`,
+    refused.status === 1 && /FAIL ExecuteLocal .*not_loaded/.test(refused.stderr) && /FAIL WriteCapable .*not_loaded/.test(refused.stderr),
+    `it refuses a pinned ExecuteLocal policy that names {deploy}, for WriteCapable too (exit ${refused.status})`,
   );
   const db = new Database(auditDb, { readonly: true });
   const reason = db
@@ -602,7 +602,7 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
   const policyDir = (name, readOnly) => {
     const dir = join(base, name);
     mkdirSync(dir);
-    for (const f of ["readonly", "execlocal", "writecapable"]) {
+    for (const f of ["readonly", "execlocal"]) {
       const yaml = join(dir, `axis-policy-${f}.yaml`);
       const text = readFileSync(join(HALO, `axis-policy-${f}.yaml`), "utf8");
       writeFileSync(yaml, text.replace("  read_only:\n", "  read_only:\n    - /sys/fs/cgroup\n"));
@@ -614,7 +614,7 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
     writeFileSync(
       limits,
       `version: 1\nenvelopes:\n  ReadOnly: ${readOnly}\n` +
-        "  ExecuteLocal: { tasks: 128, memory_mb: 640, cpus: 1 }\n  WriteCapable: { tasks: 128, memory_mb: 640, cpus: 1 }\n",
+        "  ExecuteLocal: { tasks: 128, memory_mb: 640, cpus: 1 }\n",
     );
     writeFileSync(join(dir, "lease-limits.digest"), `${digestFile(limits)}\n`);
     return dir;
