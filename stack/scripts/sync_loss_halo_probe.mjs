@@ -138,6 +138,8 @@ async function main() {
     SANDBOX_PROFILE: haveVm ? "high_assurance" : "standard",
     // Nothing syncs the lease back but a turn's end: the helper's reap wins.
     SANDBOX_IDLE_CLOSE_MS: "0",
+    // A lease per turn, so turn 2 is seeded from turn 1's.
+    GAS_TURN_LEASE: "turn",
     AUDIT_DB: join(run, "gw", "audit.db"),
     AXIS_STATE_ROOT: join(work, "gw"),
     AXIS_WORKSPACE: join(run, "gw"),

@@ -53,6 +53,13 @@ pub struct HelperConfig {
     /// Firecracker sandbox splices guest vsock `HARNESS_VSOCK_PORT` to it.
     #[serde(default)]
     pub harness_http_unix: Option<PathBuf>,
+    /// The first this many exports the helper reads, whatever asked for
+    /// them, arrive with one byte changed, so their digest check fails and
+    /// the re-export runs as it does on a damaged vsock stream. Only with the
+    /// `fault-injection` feature; any other build refuses the field.
+    #[cfg(feature = "fault-injection")]
+    #[serde(default)]
+    pub damage_exports: u32,
 }
 
 /// The broker's helper socket and the uid that must be on the other end.
