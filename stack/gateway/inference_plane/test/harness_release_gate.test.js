@@ -98,7 +98,7 @@ test("record (the default outside production): every release gets its call, and 
     );
     const start = events.find((e) => e.event === "llm.session_start");
     assert.equal(start.governance.harness_qualification.mode, "record");
-    assert.equal(start.governance.ungoverned_tools, "keep");
+    assert.equal(start.governance.ungoverned_tools, "strip-all");
     assert.match(start.governance.harness_qualification.digest, /^sha256:[0-9a-f]{64}$/);
   });
 });
