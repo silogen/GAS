@@ -84,6 +84,7 @@ How the components fit together is in the
 ## Install
 
 Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
+Install a release to use GAS; install from a clone to change it.
 
 On Windows (no WSL), see [`stack/platforms/windows/`](./stack/platforms/windows/README.md):
 `gas.cmd install`, then `gas.cmd start` and `gas.cmd claude`. Every command
@@ -93,8 +94,9 @@ What the box needs first:
 
 | Need | For | If missing |
 |------|-----|------------|
-| git, curl, python3 with venv, gcc, make, pkg-config | the build | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
-| outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
+| git, curl, python3 with venv, gcc, make, pkg-config | the install (gcc builds an npm addon, from a release too) | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
+| [`gh`](https://cli.github.com), signed in | a release, while the repository is private | `gh auth login` |
+| outbound HTTPS to GitHub, npm, Hugging Face, and crates.io from a clone | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
@@ -129,8 +131,10 @@ itself connected to GAS.
 
 ```text
 Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
-this machine. Clone it if it is not here yet, then read the "Install" section of
-its README.md and stack/SETUP.md, and follow them.
+this machine. Read the "Install" section of its README.md and stack/SETUP.md,
+and follow them. Use its latest release: run get-gas.sh with --no-install and
+work in the gas-<version> directory it unpacks. Install from a clone instead
+only if I want to change GAS or there is no release.
 - First run ./install.sh --check and tell me what is installed and what is missing.
 - Ask me one question at a time, e.g. which optional components I want
   (semantic router, DefenseClaw, session microVM).
@@ -147,7 +151,9 @@ its README.md and stack/SETUP.md, and follow them.
   explain its result.
 ```
 
-### Install in your terminal
+### Install from a clone
+
+To change GAS, or to run a commit that is not a release:
 
 ```bash
 git clone https://github.com/silogen/GAS.git && cd GAS
