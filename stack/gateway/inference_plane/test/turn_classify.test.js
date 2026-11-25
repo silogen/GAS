@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifierUnset, classifyTurn, isTimeout } from "../turn_classify.js";
+import { classifierUnset, classifyTurn, isTimeout, readOnlyWhy } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -180,6 +180,42 @@ test("a consult veto collapses to ReadOnly + held", () => {
   assert.equal(collapsed.envelope, "ReadOnly");
   assert.equal(collapsed.approval, "require_approval");
   assert.equal(collapsed.category, "consult_veto");
+});
+
+test("readOnlyWhy: a turn no ReadOnly row was picked for, yet runs ReadOnly, says why; a row's turn says nothing", async () => {
+  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  assert.equal(readOnlyWhy(await classifyTurn("investigate the bug: read and inspect the logs", env)), null);
+  assert.equal(readOnlyWhy(await classifyTurn("run the pytest suite and verify the build", env)), null);
+  assert.equal(readOnlyWhy(await classifyTurn("apply the fix and patch the file", env)), null, "a held turn is told by its hold");
+  const none = await classifyTurn("hello there", env);
+  assert.deepEqual([none.envelope, none.category, none.source], ["ReadOnly", null, "keyword"]);
+  assert.equal(readOnlyWhy(none), "no_row");
+  assert.equal(readOnlyWhy(await classifyTurn("anything", {})), "unset");
+  assert.equal(readOnlyWhy(await classifyTurn("anything", { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" })), "failed");
+  assert.equal(readOnlyWhy(await classifyTurn("   ", env)), "empty");
+  assert.equal(readOnlyWhy(await classifyTurn("<!-- apply the fix -->", env)), "empty", "nothing the developer can see");
+  assert.equal(readOnlyWhy({ envelope: "ReadOnly", category: null, source: "fail_closed", timed_out: true }), "timed_out");
+  const veto = classifyTurnEnvelope({ outcome: "refuse_all", reason: "consult_veto", decisions: [] });
+  assert.equal(readOnlyWhy({ ...veto, source: "keyword" }), "consult_veto");
+  assert.equal(readOnlyWhy(null), null);
+});
+
+test("readOnlyWhy: with the llm selector, a pick the cross-check does not confirm narrows the turn to ReadOnly", async () => {
+  __setLayaLoaderForTests(async () => ({
+    systemOne: (state, questions) => ({
+      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
+    }),
+  }));
+  try {
+    await withSelector(["Testing"], async (url) => {
+      const r = await classifyTurn("run the tests", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      assert.deepEqual([r.envelope, r.category], ["ReadOnly", null]);
+      assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Investigation", agreed: false, granted: null });
+      assert.equal(readOnlyWhy(r), "cross_check");
+    });
+  } finally {
+    __setLayaLoaderForTests(null);
+  }
 });
 
 test("buildTurnClassified never carries prompt text; carries envelope + turn", () => {
