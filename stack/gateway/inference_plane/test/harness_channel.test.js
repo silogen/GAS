@@ -60,6 +60,7 @@ async function withProxy(harnessInVm, run) {
     LEMON_FORCE_FRONTIER: "1",
     LEMON_TRANSLATE_LOCAL: "0",
     LLM_SESSION: "harness-channel",
+    GAS_UNGOVERNED_TOOLS: "keep",
   };
   const proxy = createInferenceProxy({ env, sink: { emit: (e) => events.push(e), close() {} }, harnessInVm });
   const gateway = http.createServer((req, res) => proxy.handle(req, res));

@@ -838,7 +838,8 @@ test("GAS_NATIVE_FILE_TOOLS=staged starts only in the session VM's own interface
   assert.doesNotMatch(why({ GAS_HARNESS: "claude-code" }), /GAS_HARNESS/);
   assert.match(why({ SANDBOX_PROFILE: "standard" }), /SANDBOX_PROFILE=high_assurance on Firecracker/);
   assert.match(why({ SANDBOX_SOCKET: "" }), /needs SANDBOX_SOCKET/);
-  for (const mode of ["", "keep", "strip"]) assert.match(why({ GAS_UNGOVERNED_TOOLS: mode }), /GAS_UNGOVERNED_TOOLS=strip-all or refuse/, mode);
+  for (const mode of ["keep", "strip"]) assert.match(why({ GAS_UNGOVERNED_TOOLS: mode }), /GAS_UNGOVERNED_TOOLS=strip-all or refuse/, mode);
+  assert.doesNotMatch(why({ GAS_UNGOVERNED_TOOLS: "" }), /GAS_UNGOVERNED_TOOLS/, "unset is strip-all");
   assert.match(why({ HARNESS_CWD: "/home/harness" }), /the harness at \/work\/project/);
   const argv = (edit) => JSON.stringify(edit(JSON.parse(STAGED_ARGV)));
   assert.match(why({ HARNESS_ARGV: argv((a) => ["/harness/bin/claude", "--bare", ...a.slice(1)]) }), /no --bare/);

@@ -53,6 +53,7 @@ import { join, relative, resolve } from "node:path";
 import { ulimitPrefix } from "./axis.js";
 import { GUEST_PROJECT_PATH } from "./native_files.js";
 import { isProduction } from "../../shared/gas_profile.js";
+import { DEFAULT_UNGOVERNED_TOOLS } from "../../shared/ingress.js";
 import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
 import { SESSION_VM_SKILLS } from "../../shared/skills.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
@@ -290,7 +291,7 @@ export function nativeFileToolsStartReasons(env = process.env) {
     needs("SANDBOX_PROFILE=high_assurance on Firecracker: the container backend runs on the host's kernel");
   }
   if (!String(env.SANDBOX_SOCKET ?? "").trim()) needs("SANDBOX_SOCKET, a session microVM helper with the view drive");
-  if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim())) {
+  if (!["strip-all", "refuse"].includes(String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || DEFAULT_UNGOVERNED_TOOLS)) {
     needs("GAS_UNGOVERNED_TOOLS=strip-all or refuse: every other native tool, Task among them, stays stripped");
   }
   if (String(env.GAS_RESPONSES_UPSTREAM ?? "").trim()) {

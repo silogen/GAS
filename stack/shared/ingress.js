@@ -189,6 +189,7 @@ export const INGRESS_MODES = Object.freeze(["off", "on"]);
 export const ROUTER_CHECK_MODES = Object.freeze(["off", "on"]);
 export const INGRESS_FALLBACK_MODES = Object.freeze(["off", "router"]);
 export const UNGOVERNED_TOOL_MODES = Object.freeze(["keep", "strip", "strip-all", "refuse"]);
+export const DEFAULT_UNGOVERNED_TOOLS = "strip-all";
 
 const DEFAULT_SCAN_CHARS = 262144;
 const DEFAULT_ROUTER_CHECK_DEADLINE_MS = 5000;
@@ -226,8 +227,8 @@ export function ingressPosture(checks) {
  * GAS_INGRESS_FALLBACK (off|router: when DefenseClaw gives no answer on a
  * WebFetch page from a trusted prefix, the router's check judges it in
  * DefenseClaw's place, by the same deadline; off unless set),
- * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default in
- * production: strip takes other MCP servers' tools out of the tool list the
+ * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default, in
+ * dev and production alike: strip takes other MCP servers' tools out of the tool list the
  * model is offered; strip-all offers the model only what the gateway serves
  * and keeps provider-side tools, fields, betas and the harness's other headers
  * off the model path; refuse also stops the session's model calls at a call
@@ -246,7 +247,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
   const fallback = String(env.GAS_INGRESS_FALLBACK ?? "").trim() || "off";
   if (!INGRESS_FALLBACK_MODES.includes(fallback)) throw new Error(`GAS_INGRESS_FALLBACK must be off|router, got ${fallback}`);
-  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip-all" : "keep");
+  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || DEFAULT_UNGOVERNED_TOOLS;
   if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
     throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
   }

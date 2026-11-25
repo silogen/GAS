@@ -118,8 +118,8 @@ const OPEN_HARNESS = {
   },
 };
 
-test("keep (the dev default): the body reaches the frontier as the harness sent it, with the allowed headers and the gateway's credential", async () => {
-  await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+test("keep: the body reaches the frontier as the harness sent it, with the allowed headers and the gateway's credential", async () => {
+  await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "keep" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "mcp__other__fetch", "web_search"]);

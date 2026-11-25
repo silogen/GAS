@@ -90,7 +90,8 @@
 #                                          one runs contained, through the launcher
 #   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
 #                                          (root; platforms/halo/install_mcp_launcher.sh)
-#   GAS_UNGOVERNED_TOOLS  keep (production strip-all)  strip: the model is offered no MCP
+#   GAS_UNGOVERNED_TOOLS  strip-all        keep: the tool list stays as the harness sent
+#                                          it. strip: the model is offered no MCP
 #                                          tool the gateway does not serve.
 #                                          strip-all: only the gateway's tools and the
 #                                          harness's bookkeeping; no provider-side tool

@@ -374,13 +374,14 @@ test("ingressPosture: ingress without the DefenseClaw consult says what reads to
   assert.match(ingressPosture({ consult: false, router: true }).note, /only the router's security check reads tool results/);
 });
 
-test("ingressConfig: ungoverned tools are kept in dev and strip-all in production; any mode when set, keep in production included", () => {
+test("ingressConfig: ungoverned tools are strip-all in dev and production; any mode when set, keep included", () => {
   const modes = (env, opts) => {
     const c = ingressConfig(env, opts);
     return [c.stripUngoverned, c.stripAll, c.refuseUngoverned];
   };
-  assert.deepEqual(modes({}), [false, false, false]);
+  assert.deepEqual(modes({}), [false, true, false]);
   assert.deepEqual(modes({}, { production: true }), [false, true, false]);
+  assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "keep" }), [false, false, false]);
   assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "keep" }, { production: true }), [false, false, false]);
   assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "strip" }, { production: true }), [true, false, false]);
   assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "strip" }), [true, false, false]);
