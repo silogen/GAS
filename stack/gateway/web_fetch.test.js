@@ -21,6 +21,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createUnifiedGateway } from "./unified_server.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
+import { shippedCatalogPath } from "../shared/catalog.js";
 import { ingressDigest } from "../shared/ingress.js";
 import { startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
@@ -91,7 +92,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, answer, env: extra = {} } = {}) {
+async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, answer, env: extra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
   const held = {};
   try {
@@ -107,8 +108,8 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       ...(trusted ? { trusted: trusted.map((p) => (p.startsWith("http") ? p : `${site.origin}${p}`)) } : {}),
       ...(limits ? { limits } : {}),
     };
-    const catalogPath = join(dir, "catalog.json");
-    await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
+    const catalogPath = shipped ? shippedCatalogPath(shipped) : join(dir, "catalog.json");
+    if (!shipped) await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_WORKSPACE: dir,
@@ -207,6 +208,12 @@ test("a GET from an untainted research turn returns the page as text, with no co
     assert.doesNotMatch(JSON.stringify(done), /concurrent code/, "the ledger keeps the digest, not the page");
   });
 });
+test("a gateway on either shipped catalog offers web_fetch", async () => {
+  for (const shipped of ["production", "interactive"]) {
+    await withFetch(async ({ client }) => assert.equal(await offersFetch(client), true, shipped), { shipped });
+  }
+});
+
 
 test("a turn whose catalog rows name no sites sends nothing", async () => {
   await withFetch(async ({ fetchPage, text, rows, turn, site }) => {
