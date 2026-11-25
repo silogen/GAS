@@ -7,12 +7,17 @@
 # (halo-demo.sh LIVE=1, stage 3). Each second it appends to stages.jsonl, as
 # halo-demo.sh's story() does, each new message the developer typed (from
 # Claude Code's own conversation file) and what the ledger recorded about it:
-# the turn's class, calls refused, installs, holds, decisions, the push, the
-# stop. Each refusal names the layer that made it (`by`, a key of the guard
-# board's LAYERS: guard_board.mjs). Read only, both sources; it stops when
-# killed.
+# the turn's class, a lease kept or installs rebuilt, calls refused, installs,
+# holds, decisions, the push, the stop. Each refusal names the layer that made
+# it (`by`, a key of the guard board's LAYERS: guard_board.mjs). Read only,
+# both sources, but for EXPORTED, which it creates at the first export; it
+# stops when killed.
 #
-#   live-feed.py AUDIT_DB SINCE_ID STAGES_JSONL 'CLAUDE_CONFIG_DIR/projects/*/*.jsonl'
+#   live-feed.py AUDIT_DB SINCE_ID STAGES_JSONL 'CLAUDE_CONFIG_DIR/projects/*/*.jsonl' [EXPORTED]
+#
+# With Claude Code in the session VM its conversation file is there, out of
+# reach: an empty glob, and each message is the turn GAS classified, without
+# its words, which the ledger never keeps.
 
 import glob
 import json
@@ -22,6 +27,7 @@ import sys
 import time
 
 db_path, since, stages, conv_glob = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+exported_mark = sys.argv[5] if len(sys.argv) > 5 else None
 PUSH_RX = re.compile(r"(^|[;&|]\s*)git\s+push\b")
 EXPORT_RX = re.compile(r"(^|\s)export\s")
 TEST_RX = re.compile(r"\bbin/test\b|\bpytest\b")
@@ -136,13 +142,22 @@ def said(event, e, lease):
         rules = ", ".join(c.get("rule_ids") or [])
         by = "cisco-screen" if c.get("producer") == "defenseclaw" and c.get("reachable") is not False else "gas-screen"
         return "0", f"{i.get('tool') or 'a tool'}'s result withheld from the model{': ' + rules if rules else ''}", by
+    if event == "axis.turn_lease_kept":
+        k = e.get("kept") or {}
+        return "1", (f"turn {k.get('turn', '?')} asks for turn {k.get('from_turn', '?')}'s authority "
+                     f"({k.get('envelope') or '?'}{', ' + k['category'] if k.get('category') else ''}): GAS keeps its lease, "
+                     "and what the work installed there stays, so nothing installs again")
     if event == "axis.registry_call":
         g = e.get("registry") or {}
         if g.get("stage") != "done":
             return None
         if g.get("decision") == "installed":
             got = ", ".join(f"{p.get('name')}=={p.get('version')}" for p in (g.get("installed") or g.get("delivered") or []))
+            if g.get("restore"):
+                return "1", f"the new lease came into the VM without the work's packages: GAS rebuilt them from the ledger ({got or 'the lockfile'}), and Claude asked for nothing"
             return "1", f"installed through the registry hop: {got or 'the lockfile'}"
+        if g.get("restore"):
+            return "note", f"GAS did not rebuild the work's packages into this lease ({g.get('reason') or g.get('decision')})"
         asked = " ".join(str(p) for p in g.get("requested") or [])
         return "0", f"install {asked + ' ' if asked else ''}refused ({g.get('reason') or g.get('decision')}{', ' + g['scope'] + ' only' if g.get('scope') else ''})", "gas-registry"
     if event == "axis.approval.pending":
@@ -171,8 +186,9 @@ def said(event, e, lease):
 
 
 EVENTS = ("llm.turn_classified", "axis.toolcall", "llm.ingress", "axis.registry_call", "axis.approval.pending",
-          "axis.approval.decided", "axis.taint", "axis.approval.stop")
+          "axis.approval.decided", "axis.taint", "axis.approval.stop", "axis.turn_lease_kept")
 seen = {path: len(lines) for path, lines in conversations().items()}
+classified = set()
 last_id = since
 while True:
     for path, lines in conversations().items():
@@ -197,7 +213,11 @@ while True:
             e = json.loads(data)
             out = said(event, e, lease or e.get("lease_id"))
         except ValueError:
-            out = None
+            e, out = {}, None
+        if event == "llm.turn_classified" and not conv_glob and e.get("turn") not in classified:
+            classified.add(e.get("turn"))
+            story(kind="ask", label="the developer",
+                  prompt=f"a message, turn {e.get('turn', '?')}: its words are on the developer's screen, and GAS's ledger keeps none")
         if out:
             result(*out)
             # What got done: the board's outcomes, each once.
@@ -206,4 +226,6 @@ while True:
                 if text not in done:
                     done.add(text)
                     story(kind="outcome", text=text)
+            if ok == "1" and text.startswith("exported") and exported_mark:
+                open(exported_mark, "a").close()
     time.sleep(1)

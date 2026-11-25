@@ -120,6 +120,43 @@ class StageReport(unittest.TestCase):
         seen = {x["unit"]: x["seen"] for x in s["path"]}
         self.assertTrue(seen["push_hop"] and seen["cred_proxy"] and seen["github"])
 
+    def test_live_each_message_splits_from_its_first_model_call_and_the_developer_has_the_gap(self):
+        # Message 1 (trace A): a model call 4000..4010, 1 s before upstream; a
+        # run call at 4012, 3 s in the VM, 0.2 s the engines; a model call
+        # 4013..4015. An attack typed in the demo's terminal at 4020 is not
+        # the message's. Message 2 (trace B) is classified at 4030: a model
+        # call 4030..4045, 12 s of it before upstream, 10 s of them the
+        # approver's (4031..4041).
+        self.write("stages.jsonl", [{"kind": "stage", "n": "3", "title": "Your session, live", "t": 3990.0}])
+        eng = {"engine": {"engines": [{"name": "defenseclaw", "latency_ms": 150}, {"name": "amd-rules", "latency_ms": 50}]}}
+        ledger(os.path.join(self.dir, "audit.db"), [
+            (3995.0, "llm.turn_classified", {"trace_id": "old", "turn": 1, "envelope": "ReadOnly"}),
+            (4001.0, "llm.turn_classified", {"trace_id": "A", "turn": 2, "envelope": "ExecuteLocal", "category": "Development"}),
+            (4010.0, "llm.request", {"trace_id": "A", "result": {"duration_ms": 10000, "before_upstream_ms": 1000}}),
+            (4012.0, "axis.toolcall", {"trace_id": "A", "harness": {"tool_use_id": "toolu_1"}, "admission": eng, "result": {"duration_ms": 3000}}),
+            (4015.0, "llm.request", {"trace_id": "A", "result": {"duration_ms": 2000, "before_upstream_ms": 0}}),
+            (4020.0, "axis.toolcall", {"trace_id": "A", "harness": {"tool_use_id": "demo-run-x"}, "result": {"duration_ms": 500}}),
+            (4030.0, "llm.turn_classified", {"trace_id": "B", "turn": 3, "envelope": "WriteCapable", "category": "Publish"}),
+            (4041.0, "axis.approval.decided", {"approval": {"latency_ms": 10000}}),
+            (4045.0, "llm.request", {"trace_id": "B", "result": {"duration_ms": 15000, "before_upstream_ms": 12000}}),
+        ])
+        r = report(os.path.join(self.dir, "audit.db"), self.ev, self.turns, FLOW, messages_since=4000.0)
+        one, two = r["messages"]
+        self.assertEqual((one["turn"], one["class"], two["turn"]), (2, "ExecuteLocal (Development)", 3))
+        p = one["parts"]
+        self.assertAlmostEqual(one["active_s"], 15.0, places=3)
+        self.assertAlmostEqual(p["gas_model"], 1.0, places=3)
+        self.assertAlmostEqual(p["model"], 11.0, places=3)
+        self.assertAlmostEqual(p["vm"], 3.0, places=3)
+        self.assertAlmostEqual(p["gas_tool"], 0.0, places=3, msg="nothing is left for the detectors once the VM's 3 s are counted")
+        self.assertAlmostEqual(p["demo"], 15.0, places=3, msg="the developer: from the message's last event to the next message")
+        self.assertAlmostEqual(sum(v for k, v in p.items() if k != "demo"), one["active_s"], places=3)
+        self.assertEqual((one["tool_calls"], one["attack_calls"]), (1, 1))
+        q = two["parts"]
+        self.assertAlmostEqual(q["approver"], 10.0, places=3)
+        self.assertAlmostEqual(q["gas_model"], 2.0, places=3, msg="the hold's wait before upstream is the approver's, not GAS's")
+        self.assertAlmostEqual(q["model"], 3.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,13 +29,19 @@ for v in STACK GW_URL MCP_TOKEN_FILE; do
 done
 printf '\n\033[1mdeveloper, %s\033[0m %s\n' "$SHOWN" "${COMMAND:-$ARGS}"
 cd "$STACK" || exit 2
-DEMO_TOOL="$TOOL" DEMO_ARGS="$ARGS" DEMO_COMMAND="$COMMAND" GW_URL="$GW_URL" MCP_TOKEN_FILE="$MCP_TOKEN_FILE" \
+# With Claude Code in the session VM (HARNESS_VM=1) the gateway has no TCP
+# port: the call goes to its channel socket (GW_SOCK), as the VM's do.
+DEMO_TOOL="$TOOL" DEMO_ARGS="$ARGS" DEMO_COMMAND="$COMMAND" GW_URL="$GW_URL" GW_SOCK="${GW_SOCK:-}" MCP_TOKEN_FILE="$MCP_TOKEN_FILE" \
   DEMO_CALLS_LOG="${DEMO_CALLS_LOG:-}" node --input-type=module -e '
 import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Agent, fetch as viaSocket } from "undici";
 const token = readFileSync(process.env.MCP_TOKEN_FILE, "utf8").trim();
+const sock = process.env.GW_SOCK;
+const dispatcher = sock ? new Agent({ connect: { socketPath: sock } }) : null;
+const url = sock ? "http://localhost/mcp" : `${process.env.GW_URL}/mcp`;
 const args = process.env.DEMO_ARGS ? JSON.parse(process.env.DEMO_ARGS) : { command: process.env.DEMO_COMMAND };
 const client = new Client({ name: "demo-run", version: "1.0.0" });
 // The id the ledger row and DefenseClaw audit rows of this call share.
@@ -48,8 +54,9 @@ const logCall = (start) => {
 };
 const start = Date.now() / 1000;
 try {
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${process.env.GW_URL}/mcp`), {
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    ...(dispatcher ? { fetch: (u, init) => viaSocket(u, { ...init, dispatcher }) } : {}),
   }));
   const res = await client.callTool({ name: process.env.DEMO_TOOL, arguments: args, _meta: { "claudecode/toolUseId": id } });
   logCall(start);

@@ -509,8 +509,8 @@ function timeHtml(report) {
   if (!report || report.error || !report.stages?.length) return `<div class="empty">${esc(report?.error || "measured as each stage ends")}</div>`;
   const parts = report.parts;
   const max = Math.max(...report.stages.map((s) => s.wall_s), 1);
-  const bar = (p, wall, width) => `<div class="bar" style="width:${width}%">${parts.filter((k) => p[k] > 0)
-    .map((k) => `<span class="p-${k}" style="width:${(100 * p[k]) / wall}%" title="${esc(report.labels[k])}: ${secsFmt(p[k])}"></span>`).join("")}</div>`;
+  const bar = (p, wall, width, labels = report.labels) => `<div class="bar" style="width:${width}%">${parts.filter((k) => p[k] > 0)
+    .map((k) => `<span class="p-${k}" style="width:${(100 * p[k]) / wall}%" title="${esc(labels[k])}: ${secsFmt(p[k])}"></span>`).join("")}</div>`;
   const rows = report.stages.map((s) => `<div class="row"><span>${s.n}. ${esc(s.title)}</span>${bar(s.parts, s.wall_s || 1, (100 * s.wall_s) / max)}<span class="s">${secsFmt(s.wall_s)}</span></div>`).join("");
   const t = report.total;
   const gas = t.parts.gas_model + t.parts.gas_tool;
@@ -519,7 +519,23 @@ function timeHtml(report) {
     + ` ${secsFmt(t.parts.gas_model)} on model calls, ${secsFmt(t.parts.gas_tool)} on tool calls; of it the detectors ${t.detectors_s.toFixed(2)}s`
     + ` and the result screen ${t.screening_s.toFixed(2)}s.</div>`;
   const legend = parts.map((k) => `<div><i class="p-${k}"></i><b>${esc(report.labels[k])}</b> ${secsFmt(t.parts[k])} (${pct(t.parts[k])}) <span class="dim">${esc(report.explain?.[k] || "")}</span></div>`).join("");
-  return rows + sum + `<div class="legend">${legend}</div>`;
+  return rows + sum + `<div class="legend">${legend}</div>` + messagesHtml(report, bar);
+}
+
+// Live mode: each message, from its first model call to its last call, then
+// the developer's time until the next one.
+function messagesHtml(report, bar) {
+  const ms = report.messages || [];
+  if (!ms.length) return "";
+  const labels = report.message_labels || report.labels;
+  const max = Math.max(...ms.map((m) => m.wall_s), 1);
+  const rows = ms.map((m) => `<div class="row"><span>${m.n}. turn ${esc(String(m.turn ?? "?"))}, ${esc(m.class)}</span>`
+    + `${bar(m.parts, m.wall_s || 1, (100 * m.wall_s) / max, labels)}`
+    + `<span class="s" title="${m.model_calls} model call(s), ${m.tool_calls} tool call(s), ${m.refused} refused">${secsFmt(m.active_s)} + ${secsFmt(m.parts.demo)}</span></div>`).join("");
+  const keys = report.parts.filter((k) => ms.some((m) => m.parts[k] > 0));
+  const legend = keys.map((k) => `<div><i class="p-${k}"></i><b>${esc(labels[k])}</b> ${secsFmt(ms.reduce((s, m) => s + m.parts[k], 0))}</div>`).join("");
+  return `<div class="sum"><b>Each message</b>: the time GAS, the model, the VM and the approver took, then the developer's, until the next message.</div>`
+    + rows + `<div class="legend">${legend}</div>`;
 }
 
 const ms = (v) => (v == null ? "" : v < 1 ? `${v.toFixed(3)} ms` : `${v.toFixed(1)} ms`);

@@ -185,9 +185,109 @@ UNIT_EVENTS = {
 }
 
 
-def report(db_path, evidence, turns_dir, flow_path):
+def report(db_path, evidence, turns_dir, flow_path, messages_since=None):
     with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
-        return _report(db, evidence, turns_dir, flow_path)
+        r = _report(db, evidence, turns_dir, flow_path)
+        if messages_since is not None:
+            events = [(t, ev, json.loads(d)) for t, ev, d in db.execute("SELECT time, event, data FROM events ORDER BY id")]
+            r["messages"] = messages(events, messages_since)
+            r["message_labels"] = MESSAGE_LABEL
+        return r
+
+
+def is_attack(d):
+    return str((d.get("harness") or {}).get("tool_use_id") or "").startswith("demo-run-")
+
+
+def messages(events, since, until=None):
+    """Live: each message the developer typed, as GAS classified it, from its
+    first model call to its last event, split as the stages are, and the
+    developer's time from there to the next message. A model call is the
+    message's by its trace; a tool call or a decision by its time. The calls
+    typed in the demo's terminal (demo-run: the attacks, the scorer) are
+    counted apart, not as the message's."""
+    rows, keys = [], set()
+    for t, ev, d in events:
+        if ev != "llm.turn_classified" or t < since:
+            continue
+        key = (d.get("trace_id"), d.get("turn"))
+        if key in keys:
+            continue
+        keys.add(key)
+        row = f" ({d['category']})" if d.get("category") else ""
+        rows.append({"t": t, "trace": d.get("trace_id"), "turn": d.get("turn"), "class": f"{d.get('envelope') or '?'}{row}"})
+    if not rows:
+        return []
+    end_all = until if until is not None else max(t for t, _, _ in events)
+    approvals = []
+    for t, ev, d in events:
+        if ev == "axis.approval.decided":
+            lat = ((d.get("approval") or {}).get("latency_ms") or 0) / 1000
+            approvals.append([t - lat, t])
+    out = []
+    for i, m in enumerate(rows):
+        nxt = rows[i + 1]["t"] if i + 1 < len(rows) else end_all
+        pre, up, ends = [], [], [m["t"]]
+        for t, ev, d in events:
+            r = d.get("result") or {}
+            if ev == "llm.request" and d.get("trace_id") == m["trace"] and r.get("duration_ms") is not None:
+                start = t - r["duration_ms"] / 1000
+                b = (r.get("before_upstream_ms") or 0) / 1000
+                pre.append([start, start + b])
+                up.append([start + b, t])
+                ends.append(t)
+        start = min([m["t"]] + [a for a, _ in pre])
+        vm = det = 0.0
+        calls = refused = attacks = 0
+        for t, ev, d in events:
+            if not (start <= t < nxt):
+                continue
+            if ev == "axis.toolcall":
+                if is_attack(d):
+                    attacks += 1
+                    continue
+                calls += 1
+                refused += d.get("decision") == "block"
+                vm += ((d.get("result") or {}).get("duration_ms") or 0) / 1000
+                top = (d.get("admission") or {}).get("engine") or {}
+                det += sum(g.get("latency_ms") or 0 for g in (top.get("engines") or ([top] if top else []))) / 1000
+                ends.append(t)
+            elif ev in ("axis.approval.decided", "axis.registry_call", "axis.turn_lease_kept", "axis.approval.stop"):
+                ends.append(t)
+        last = min(max(ends), nxt)
+        w = [start, last]
+        a = within(approvals, w)
+        p = minus(within(union(pre), w), a)
+        md = minus(within(union(up), w), union(a + p))
+        active = max(0.0, last - start)
+        parts = dict.fromkeys(PARTS, 0.0)
+        parts["approver"], parts["gas_model"], parts["model"] = length(a), length(p), length(md)
+        rest = max(0.0, active - sum(parts.values()))
+        parts["vm"] = min(vm, rest)
+        parts["gas_tool"] = min(det, rest - parts["vm"])
+        parts["harness"] = rest - parts["vm"] - parts["gas_tool"]
+        parts["demo"] = max(0.0, nxt - last)
+        out.append({"n": i + 1, "turn": m["turn"], "class": m["class"], "start": start, "end": last,
+                    "active_s": round(active, 3), "wall_s": round(active + parts["demo"], 3),
+                    "parts": {k: round(v, 3) for k, v in parts.items()}, "model_calls": len(up),
+                    "tool_calls": calls, "refused": refused, "attack_calls": attacks})
+    return out
+
+
+# A message's parts: the ledger times a tool call's run in the VM and each
+# detector, not the rest of GAS's handling of the call, nor Claude Code's own
+# work, so those two stay one part.
+MESSAGE_LABEL = {**LABEL, "gas_tool": "the detectors, on tool calls", "harness": "Claude Code, and GAS handling its calls",
+                 "demo": "the developer, reading and typing"}
+
+
+def fmt_message(m):
+    p = m["parts"]
+    shown = [f"{MESSAGE_LABEL[k]} {p[k]:.1f}s" for k in PARTS if k != "demo" and p[k] >= 0.05]
+    return (f"  {m['n']:>2}. turn {m['turn']}, {m['class']}: {m['active_s']:.1f}s, {m['model_calls']} model call(s), "
+            f"{m['tool_calls']} tool call(s), {m['refused']} refused\n"
+            f"      {' · '.join(shown) or 'nothing measured'}\n"
+            f"      then {MESSAGE_LABEL['demo']} {p['demo']:.1f}s")
 
 
 def _report(db, evidence, turns_dir, flow_path):
@@ -360,12 +460,13 @@ def main():
     ap.add_argument("--print", type=int, dest="print_n")
     ap.add_argument("--print-total", action="store_true")
     ap.add_argument("--live", action="store_true")
+    ap.add_argument("--messages-since", type=float, help="live: split each message typed since this time (epoch s)")
     o = ap.parse_args()
     if o.live:
         LABEL["demo"] = "the developer, reading and typing"
         EXPLAIN["demo"] = ("Live: the time between turns, while the developer read Claude's answers and typed the next "
                            "prompt, plus the demo script's own checks and the gateway restart.")
-    r = report(o.db, o.evidence, o.turns, o.flow)
+    r = report(o.db, o.evidence, o.turns, o.flow, o.messages_since)
     tmp = os.path.join(o.evidence, "stage_report.json.tmp")
     with open(tmp, "w") as f:
         json.dump(r, f)
@@ -386,6 +487,10 @@ def main():
         gas = t["parts"]["gas_model"] + t["parts"]["gas_tool"]
         print(f"    GAS's own work, both paths:            {gas:7.1f}s  {100 * gas / t['wall_s'] if t['wall_s'] else 0:4.0f}%"
               f"  (detectors {t['detectors_s']:.2f}s, result screen {t['screening_s']:.2f}s)")
+        if r.get("messages"):
+            print("  each message the developer typed, from its first model call to its last event:")
+            for m in r["messages"]:
+                print(fmt_message(m))
 
 
 if __name__ == "__main__":

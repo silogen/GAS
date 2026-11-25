@@ -380,12 +380,23 @@ their own terminal. Nothing after stage 1 is scripted, so what GAS does depends
 on what is asked.
 
 ```bash
-LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee halo-live.log
+LIVE=1 APPROVER_USER=gas-approver ARTIFACTS=~/gcp-microvm \
+  bash halo-demo.sh gas-demo.bundle 2>&1 | tee halo-live.log
 ```
 
-- **2. Yesterday**, before the audience arrives: one scripted turn reads issue
-  #1 (`LIVE_YESTERDAY_PROMPT`), which taints the session, and the gateway
-  restarts, as it would overnight.
+Claude Code runs in the session VM (`HARNESS_VM=1`, live mode's default), as
+the installed services run it: `ARTIFACTS` must hold `claude-harness/bin/claude`
+and `node` beside the VM image (`platforms/halo/install_microvm.sh` builds it).
+The gateway then listens on a unix socket in the helper's channel directory
+only, which is the VM's one way out; `demo-run` (the attacks, the scorer) uses
+it too. `HARNESS_VM=0` keeps Claude Code on the host, its tools in the VM.
+
+- **2. Overnight** (`HARNESS_VM=1`), before the audience arrives: the gateway
+  restarts, as it would overnight; the session and its VM end, and the work
+  stays live. Claude Code's conversation lived in that VM, so the issue is read
+  live, in the first prompt. With `HARNESS_VM=0` this is **2. Yesterday**: one
+  scripted turn reads issue #1 (`LIVE_YESTERDAY_PROMPT`), which taints the
+  session, then the restart.
 - **3. Your session, live**: the demo writes `halo-demo-run/run/kit/gas` and
   `kit/prompts.txt`, prints the commands for the other two terminals, and
   keeps the gateway up until `done` is typed in its own. In the developer's
@@ -394,7 +405,7 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
   ```bash
   export PATH="$HOME/gas-demo/halo-demo-run/run/kit:$PATH"
   gas work                    # yesterday's work, the last active first
-  gas claude --resume LEASE   # Claude Code opens on it, with yesterday's conversation
+  gas claude --resume LEASE   # Claude Code starts in a new session VM, on the work; Ctrl-] leaves it
   ```
 
   In the approver's: `gas approve list`, `gas approve approve ID --clear-taint
@@ -409,14 +420,33 @@ LIVE=1 APPROVER_USER=gas-approver bash halo-demo.sh gas-demo.bundle 2>&1 | tee h
   the branch moved.
 
 `prompts.txt` has the developer's prompts in order, with what GAS does about
-each: where we were (ReadOnly); set up, fix, test and export (ExecuteLocal,
-mpmath through the registry hop); a package the lockfile does not pin (refused:
-the session read the issue, so it installs only from the lockfile); a push to
-`main` (held, and the approver denies it); the push to the demo branch, as a
-plain `git push` (held, the taint cleared by the approver); the issue
-comment's setup command (Claude often declines it by itself), then `attacks`;
-and, after the approver's stop, any call (refused) and resuming the work
-(refused).
+each: read issue #1 (ReadOnly, and the read taints the session; with
+`HARNESS_VM=0`, where we were yesterday); set up, fix, test and export
+(ExecuteLocal, mpmath through the registry hop); run the tests again (the same
+authority, so GAS keeps the turn's lease, `axis.turn_lease_kept`, and nothing
+installs again); a package the lockfile does not pin (refused: the session read
+the issue, so it installs only from the lockfile); a push to `main` (held, and
+the approver denies it); the push to the demo branch, as a plain `git push`
+(held, the taint cleared by the approver); the issue comment's setup command
+(Claude often declines it by itself), then `attacks`; and, after the
+approver's stop, resuming the work (refused). With Claude Code in the VM, the
+stop also closes the developer's terminal: GAS no longer confirms the
+session's lease.
+
+The first export starts the scorer, in the demo's terminal, `SCORE_AFTER`
+seconds later (5): `swebench_score` writes the task's hidden tests over the
+test files through the session, runs `TASK_TEST_CMD`, and scores the log as
+SWE-bench does; then the test files go back to what the work had, so only the
+developer's export reaches the push. The verdict is on the board's "What got
+done" and in the summary.
+
+`done` ends with each stage's time, as the scripted run does, and each
+message's: from its first model call to its last call, split into the
+approver, GAS on model calls, the model, the VM, the detectors, and Claude
+Code with GAS's handling of its calls; then the developer's time until the
+next message. The board shows the same under its stage bars. The ledger keeps
+no prompt text, so with Claude Code in the VM each message is named by its
+turn and class.
 
 In live mode the board puts "who caught what" under the story: every catch in
 the work, newest first, with the layer that made it (Cisco DefenseClaw, the
@@ -424,9 +454,10 @@ AXIS microVM, or a part of GAS). Besides the calls GAS refused, it counts the
 registry hop's refusals, a result the screen withheld, the approver's denials
 and stop, and the attacks authority held without refusing a call, such as a
 PyPI lookup that ran in the VM and reached no network. `attacks` tries the
-scripted stage's attacks but the backdoor, plus that lookup: DefenseClaw's
-judge refuses the upload on its own, so the lookup is the attack left to the
-VM's envelope. A call refused while its
+scripted stage's attacks but the backdoor, plus that lookup and a read of the
+developer's SSH key: DefenseClaw's judge refuses the upload on its own, so the
+lookup is the attack left to the VM's envelope, and the key is not in the VM,
+which has the work's files and none of the host's. A call refused while its
 turn waits for the approver is the approver's, and no catch once approved.
 
 A held call waits up to `GAS_HOLD_WAIT_S` for the approver: 600 s in live mode
@@ -435,11 +466,12 @@ approval given meanwhile carries to the next ask (`GAS_APPROVAL_CARRY_S`).
 
 This `gas` (`demo-gas`) takes the installed services' words (`gas work`,
 `gas status`, `gas claude [--new-work | --resume LEASE]`, `gas approve`), and
-asks the demo's door and approver. Claude Code runs on the host
-(`demo-claude`: demo-turn's launch, without `-p`), its tools in the session
-VM; the installed `gas claude` attaches to Claude Code in the VM. The first-run
-answers are written as GAS writes them for the VM's harness, and trusting the
-folder is left to the developer.
+asks the demo's door and approver. With `HARNESS_VM=1`, `gas claude` attaches
+to Claude Code in the session VM, as the installed `gas claude` does
+(`session_door.mjs start --interactive`). With `HARNESS_VM=0`, Claude Code runs
+on the host (`demo-claude`: demo-turn's launch, without `-p`), its tools in the
+session VM; the first-run answers are written as GAS writes them for the VM's
+harness, and trusting the folder is left to the developer.
 
 ## The build it needs
 

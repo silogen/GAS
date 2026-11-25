@@ -6,8 +6,9 @@
 # demo-gas: the `gas` command of halo-demo.sh's live mode (LIVE=1), against the
 # demo's own gateway, door and approver. The installed services' gas
 # (platforms/halo/gas.sh) takes the same words; this one asks the demo's
-# session door, and opens Claude Code on the host through demo-claude, where
-# the installed one attaches to Claude Code in the session VM.
+# session door. With HARNESS_VM=1 it attaches to Claude Code in the session VM,
+# as the installed one does; with HARNESS_VM=0 it opens Claude Code on the host
+# through demo-claude.
 #
 #   gas work                                    your work you can resume, the last active first
 #   gas status                                  your session as the door shows it, whether a turn
@@ -68,6 +69,13 @@ case "$cmd" in
     esac
     if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
     door_ready
+    # Claude Code in the session VM (HARNESS_VM=1): the door starts the session,
+    # the gateway starts Claude Code there, and this terminal attaches to it, as
+    # the installed gas does. Ctrl-] detaches and leaves it running.
+    if [ "${HARNESS_VM:-0}" = 1 ]; then
+      echo "gas: Claude Code runs in the session VM; Ctrl-] detaches and leaves it running, and gas claude attaches again" >&2
+      GAS_SESSION_TOKEN_FILE="$MCP_TOKEN_FILE" exec node "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
+    fi
     # A start that binds no work (live work of yours, and neither option) says
     # which work there is and exits 1: nothing opens.
     answer="$(door start "$@")" || exit $?
