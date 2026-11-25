@@ -7,12 +7,14 @@ name: Release
 # The Linux release, gas-<tag>-linux-x86_64.tar.gz: the commit's sources with
 # AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs
 # and Firecracker built here (stack/platforms/halo/pack_release.sh), so
-# install.sh compiles none of them. A vX.Y.Z tag builds it, installs it with
-# get-gas.sh on a fresh runner, and attaches it, get-gas.sh and SHA256SUMS to
-# a draft release, which a maintainer reads and publishes. An existing
-# release is never replaced. A pull request that changes how the release is
-# built or installed runs the same build and install and keeps the archive as
-# a workflow artifact.
+# install.sh compiles none of them. A vX.Y.Z tag runs the unit tests on its
+# commit, builds the archive twice and requires the same bytes, writes its SPDX
+# SBOM, installs it with get-gas.sh on a fresh runner, signs build provenance
+# for each file in SHA256SUMS (what get-gas.sh verifies), and attaches them to
+# a draft release, which a maintainer reads and publishes. An existing release
+# is never replaced. A pull request that changes how the release is built or
+# installed runs all but the release and keeps the files as a workflow
+# artifact.
 #
 # Windows keeps its windows-v* releases (windows-release.yml): a vX.Y.Z on
 # Windows is its source and gas.cmd install, which downloads the windows-v*
@@ -40,15 +42,41 @@ permissions:
 
 env:
   VERSION: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0-pr' }}
+  SYFT_VERSION: 1.57.2
+  SYFT_LINUX_AMD64_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
 
 jobs:
+  # ci.yml's node job on the release's own commit: main's commits have no CI
+  # run, and install.sh from a release does not run these again.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: stack
+      - name: Gateway tests
+        run: npm test
+        working-directory: stack
+      - name: Session-sandbox client tests
+        run: node --test
+        working-directory: stack/isolation_sandbox/client
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: "1.98.1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: |
           echo "AXIS_DIR=$RUNNER_TEMP/axis-linux-x86_64" >>"$GITHUB_ENV"
           echo "VM=$RUNNER_TEMP/microvm" >>"$GITHUB_ENV"
@@ -72,15 +100,19 @@ jobs:
           . stack/platforms/halo/versions.env
           bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$VM"
 
-      # The same key as ci.yml's microvm job, so the two share the kernel.
+      # A pull request takes the kernel ci.yml's microvm job cached (the same
+      # key); a release builds its own (about 11 minutes), so nothing it ships
+      # comes from a cache.
       - name: Guest kernel cache key
+        if: github.event_name == 'pull_request'
         id: kernel
         run: |
           key=$({ grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
                   cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
                 | sha256sum | cut -c1-16)
           echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'pull_request'
         id: kernel-cache
         with:
           path: ${{ runner.temp }}/kernel
@@ -100,14 +132,34 @@ jobs:
       - name: sandbox-helper and axis-channel
         run: cargo build --release --locked --manifest-path stack/isolation_sandbox/Cargo.toml --bin sandbox-helper --bin axis-channel
 
-      - name: Pack (pack_release.sh)
+      - name: Pack (pack_release.sh), twice, to the same bytes
         run: |
           bash stack/platforms/halo/pack_release.sh "$VERSION" "$AXIS_DIR" "$VM" "$OUT"
+          bash stack/platforms/halo/pack_release.sh "$VERSION" "$AXIS_DIR" "$VM" "$RUNNER_TEMP/again"
+          cmp "$OUT/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS" \
+            || { echo "::error::two packs of one commit differ"; diff "$OUT/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS"; exit 1; }
+
+      - name: SBOM (Syft, SPDX)
+        run: |
+          set -o pipefail
+          syft_tgz="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/$syft_tgz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/$syft_tgz"
+          echo "$SYFT_LINUX_AMD64_SHA256  $RUNNER_TEMP/$syft_tgz" | sha256sum -c --strict
+          tar -xzf "$RUNNER_TEMP/$syft_tgz" -C "$RUNNER_TEMP" syft
+          mkdir "$RUNNER_TEMP/tree"
+          tar -xzf "$OUT/gas-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/tree"
+          SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft" scan "dir:$RUNNER_TEMP/tree/gas-$VERSION" \
+            --source-name gas --source-version "$VERSION" -o "spdx-json=$OUT/gas-$VERSION-linux-x86_64.spdx.json"
+          jq -e '.packages | length > 0' "$OUT/gas-$VERSION-linux-x86_64.spdx.json" >/dev/null
+
+      - name: get-gas.sh and SHA256SUMS
+        run: |
           install -m 0755 stack/platforms/halo/get-gas.sh "$OUT/get-gas.sh"
-          (cd "$OUT" && sha256sum get-gas.sh >> SHA256SUMS && LC_ALL=C sort -k2 -o SHA256SUMS SHA256SUMS)
+          (cd "$OUT" && sha256sum get-gas.sh "gas-$VERSION-linux-x86_64.spdx.json" >> SHA256SUMS && LC_ALL=C sort -k2 -o SHA256SUMS SHA256SUMS)
+          cat "$OUT/SHA256SUMS"
           ls -l "$OUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gas-linux
           path: ${{ env.OUT }}
@@ -148,7 +200,7 @@ jobs:
           if command -v cargo; then echo "::error::cargo is still on PATH"; exit 1; fi
           if docker info >/dev/null 2>&1; then echo "::error::docker still answers"; exit 1; fi
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gas-linux
           path: ${{ runner.temp }}/out
@@ -166,9 +218,36 @@ jobs:
           grep -E '^ +axis +ok ' check.txt
           grep -E '^ +microvm +ok ' check.txt
 
+  # SLSA build provenance for every file SHA256SUMS names, then the check
+  # get-gas.sh makes (a pull request's is for its refs/pull/N/merge).
+  attest:
+    needs: [test, build, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/out/SHA256SUMS
+      - name: Verify as get-gas.sh does
+        run: |
+          gh attestation verify "$RUNNER_TEMP/out/gas-$VERSION-linux-x86_64.tar.gz" -R "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+
   publish:
     if: github.event_name == 'push'
-    needs: [build, install]
+    needs: [test, build, install, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -176,9 +255,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: The tag is on main and has no release yet
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
@@ -186,7 +266,7 @@ jobs:
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "::error::$VERSION already has a release; a release is never replaced, tag a new version"; exit 1
           fi
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gas-linux
           path: ${{ runner.temp }}/out
@@ -194,7 +274,8 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           **Linux (x86_64, Ubuntu 24.04):** \`gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh -O - | bash -s -- --version $VERSION\`
-          downloads \`gas-$VERSION-linux-x86_64.tar.gz\`, checks it against \`SHA256SUMS\`, unpacks it to \`./gas-$VERSION\` and runs its \`install.sh\`.
+          downloads \`gas-$VERSION-linux-x86_64.tar.gz\`, checks it against \`SHA256SUMS\` and its build provenance (\`gh attestation verify\`), unpacks it to \`./gas-$VERSION\` and runs its \`install.sh\`.
+          \`gas-$VERSION-linux-x86_64.spdx.json\` is its SBOM.
           AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs and Firecracker come built; Node, Claude Code and DefenseClaw install as from a clone.
 
           **Windows:** this tag's source, then \`stack\\platforms\\windows\\gas.cmd install\`, which downloads the \`windows-v*\` release its \`artifacts.json\` pins.

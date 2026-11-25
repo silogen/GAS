@@ -109,9 +109,13 @@ cd gas-<version> && source stack/platforms/halo/env.sh && bash stack/platforms/h
 A release (`gas-<version>-linux-x86_64.tar.gz`, built by
 `.github/workflows/release.yml` for Ubuntu 24.04) brings AXIS, the sandbox
 helper and the session microVM's kernel, rootfs and Firecracker built in CI:
-no Rust, no docker or podman, no kernel build. `get-gas.sh` checks the archive
-against the release's `SHA256SUMS`, unpacks it to `./gas-<version>` and runs
-its `install.sh` (arguments after `--` go to it, `install.sh` options below).
+no Rust, no docker or podman, no kernel build, and no unit tests: `release.yml`
+ran them on the release's commit before packing it. `get-gas.sh` checks the
+archive against the release's `SHA256SUMS` and its build provenance
+(`gh attestation verify`: signed by `release.yml` for that tag on a
+GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
+`install.sh` (arguments after `--` go to it, `install.sh` options below).
+`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM.
 While the repository is private it downloads with `gh`, signed in. The
 semantic router still builds from source and needs Rust: without it the
 install skips the router and says so. To change GAS itself, install from a

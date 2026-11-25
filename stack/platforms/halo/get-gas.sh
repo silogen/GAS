@@ -16,7 +16,9 @@
 #   -- ARGS            passed to install.sh (./install.sh --help)
 #
 # The repository is private, so the download signs in with gh (gh auth login).
-# The archive must match the release's SHA256SUMS, or nothing is unpacked.
+# The archive must match the release's SHA256SUMS and, from a release, carry
+# the provenance release.yml signed for that tag on a GitHub-hosted runner
+# (gh attestation verify), or nothing is unpacked.
 set -euo pipefail
 
 repo="${GAS_RELEASE_REPO:-silogen/GAS}"
@@ -28,7 +30,7 @@ while [ $# -gt 0 ]; do
     --no-install) install=0; shift ;;
     --from) from="${2:?--from needs a value}"; shift 2 ;;
     --) shift; break ;;
-    -h|--help) sed -n '6,20p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "see the header of get-gas.sh"; exit 0 ;;
+    -h|--help) sed -n '6,21p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "see the header of get-gas.sh"; exit 0 ;;
     *) echo "get-gas.sh: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -54,6 +56,13 @@ else
 fi
 grep "  $tgz\$" "$tmp/SHA256SUMS" > "$tmp/want" || { echo "get-gas.sh: SHA256SUMS of $version names no $tgz" >&2; exit 1; }
 ( cd "$tmp" && sha256sum -c --quiet --strict want ) || { echo "get-gas.sh: $tgz is not the one $version's SHA256SUMS names" >&2; exit 1; }
+if [ -z "$from" ]; then
+  gh attestation verify --help >/dev/null 2>&1 || { echo "get-gas.sh: this gh has no 'attestation verify'; update gh (https://cli.github.com)" >&2; exit 2; }
+  gh attestation verify "$tmp/$tgz" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$version" --deny-self-hosted-runners >/dev/null \
+    || { echo "get-gas.sh: $tgz has no provenance from $repo's release.yml for $version" >&2; exit 1; }
+  echo "[get-gas] provenance: built by release.yml for $version on a GitHub-hosted runner"
+fi
 
 mkdir -p "$dir"
 tar -xzf "$tmp/$tgz" -C "$dir" --strip-components=1

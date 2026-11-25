@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // A Linux release (pack_release.sh): get-gas.sh unpacks only the archive its
-// release's SHA256SUMS names, prebuilt_verify refuses a prebuilt file that is
+// release's SHA256SUMS names and, from a release, only one release.yml
+// attested for that tag; prebuilt_verify refuses a prebuilt file that is
 // not the one packed, microvm_inputs is the same on every host, and env.sh
 // takes GAS_PREBUILT from the tree, never from the caller.
 
@@ -97,6 +98,61 @@ test("get-gas.sh refuses an existing --dir and a version that is not vX.Y.Z", { 
   r = spawnSync("/bin/bash", [GET, "--from", rel, "--dir", join(dir, "y")], { encoding: "utf8" });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /--from needs --version/);
+});
+
+// A gh that serves rel as the release and answers attestation verify with
+// GH_ATTEST_RC; each call is a line of GH_LOG.
+function fakeGh(dir, rel) {
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash
+echo "$*" >> "$GH_LOG"
+case "$1 $2" in
+  "release download") while [ $# -gt 0 ]; do [ "$1" = -D ] && d="$2"; shift; done; cp "${rel}"/* "$d"/ ;;
+  "attestation verify") [ "$3" = --help ] && exit "\${GH_NO_ATTEST:-0}"; exit "\${GH_ATTEST_RC:-0}" ;;
+  *) exit 9 ;;
+esac
+`, { mode: 0o755 });
+  const log = join(dir, "gh.log");
+  return (out, env = {}) => {
+    rmSync(log, { force: true });
+    const r = spawnSync("/bin/bash", [GET, "--version", "v0.1.0", "--dir", out, "--no-install"], {
+      encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_LOG: log, ...env },
+    });
+    return { ...r, gh: existsSync(log) ? readFileSync(log, "utf8") : "" };
+  };
+}
+
+test("get-gas.sh from a release unpacks only an archive with release.yml's provenance for that tag", { skip }, (t) => {
+  const dir = scratch(t);
+  const { rel, tgz } = release(dir);
+  const getRelease = fakeGh(dir, rel);
+
+  let r = getRelease(join(dir, "ok"));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(dir, "ok", "install.sh")));
+  const verify = r.gh.split("\n").find((l) => l.startsWith("attestation verify ") && !l.includes("--help"));
+  assert.ok(verify, r.gh);
+  assert.match(verify, new RegExp(`/${tgz} -R silogen/GAS `));
+  assert.match(verify, / --signer-workflow silogen\/GAS\/\.github\/workflows\/release\.yml /);
+  assert.match(verify, / --source-ref refs\/tags\/v0\.1\.0 /);
+  assert.match(verify, / --deny-self-hosted-runners$/);
+
+  r = getRelease(join(dir, "unsigned"), { GH_ATTEST_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /has no provenance from silogen\/GAS's release\.yml for v0\.1\.0/);
+  assert.ok(!existsSync(join(dir, "unsigned")));
+
+  r = getRelease(join(dir, "oldgh"), { GH_NO_ATTEST: "1" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /update gh/);
+  assert.ok(!existsSync(join(dir, "oldgh")));
+
+  writeFileSync(join(rel, "SHA256SUMS"), `${"0".repeat(64)}  ${tgz}\n`);
+  r = getRelease(join(dir, "swapped"));
+  assert.equal(r.status, 1);
+  assert.doesNotMatch(r.gh, /attestation verify .*\.tar\.gz/, "the checksum fails first");
+  assert.ok(!existsSync(join(dir, "swapped")));
 });
 
 test("prebuilt_verify passes the files packed and refuses a changed, a missing or an unlisted set", { skip }, (t) => {

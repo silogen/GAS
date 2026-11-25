@@ -98,16 +98,22 @@ ln -sfn "$HALO_TOOLS/repos/lemonade-sdk" "$HOME/repos/lemonade-sdk"
 # + shared) resolves better-sqlite3 and the MCP SDK from $CSI/node_modules.
 say "installing npm deps"
 ( cd "$CSI" && npm install --no-audit --no-fund >/dev/null )
-say "running unit tests"
-tests_log="$HALO_TOOLS/unit-tests.log"
-tests_rc=0
-( cd "$CSI" && node --test 'gateway/**/*.test.js' ) > "$tests_log" 2>&1 || tests_rc=$?
-grep -E '^# (tests|pass|fail)' "$tests_log" || true
-if [ "$tests_rc" != 0 ]; then
-  echo "FAILED unit tests (node --test exited $tests_rc):" >&2
-  grep -E '^[[:space:]]*not ok ' "$tests_log" | sed -E 's/^[[:space:]]*not ok [0-9]+ - /  /' | sort -u >&2
-  echo "the full output is $tests_log" >&2
-  exit 1
+# release.yml runs these on the release's commit before it packs it; the smoke
+# tests below still check this host.
+if [ -n "$GAS_PREBUILT" ]; then
+  say "unit tests: run by release.yml on $(cat "$CSI/../.gas-ref"), not again here"
+else
+  say "running unit tests"
+  tests_log="$HALO_TOOLS/unit-tests.log"
+  tests_rc=0
+  ( cd "$CSI" && node --test 'gateway/**/*.test.js' ) > "$tests_log" 2>&1 || tests_rc=$?
+  grep -E '^# (tests|pass|fail)' "$tests_log" || true
+  if [ "$tests_rc" != 0 ]; then
+    echo "FAILED unit tests (node --test exited $tests_rc):" >&2
+    grep -E '^[[:space:]]*not ok ' "$tests_log" | sed -E 's/^[[:space:]]*not ok [0-9]+ - /  /' | sort -u >&2
+    echo "the full output is $tests_log" >&2
+    exit 1
+  fi
 fi
 
 # --- AXIS smoke test -------------------------------------------------------

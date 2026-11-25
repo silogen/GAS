@@ -21,8 +21,9 @@
 # reason; the rest still installs.
 # A release (gas-<version>-linux-x86_64.tar.gz, get-gas.sh) brings AXIS, the
 # sandbox and the microVM's kernel and rootfs built in CI (prebuilt/): it
-# installs no Rust, needs no docker and compiles none of them. The router
-# still builds from source, so it needs Rust there and is skipped without it.
+# installs no Rust, needs no docker and compiles none of them, and skips the
+# unit tests, which release.yml ran on its commit. The router still builds
+# from source, so it needs Rust there and is skipped without it.
 # Node goes to ~/.nvm, everything else to $HALO_TOOLS (default ~/halo-toolchain).
 # Dotfiles are not touched: use `source stack/platforms/halo/env.sh` in each
 # shell. Versions are pinned in stack/platforms/halo/versions.env. Re-running
@@ -55,7 +56,7 @@ for a in "$@"; do
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
     --toolchain) want_toolchain=1 ;;
-    -h|--help) sed -n '6,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
