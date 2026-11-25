@@ -337,6 +337,14 @@ export function createInferenceProxy({
         },
       })
     : null;
+  // Ingress with nothing to read the results would screen nothing: refused in
+  // dev mode too, as production refuses ingress without the consult.
+  if (ingress && !ingress.checks.consult && !ingress.checks.router) {
+    throw new Error(
+      "GAS_INGRESS=on, but nothing would read tool results: set DEFENSECLAW_CONSULT=enforce (DefenseClaw reads them) " +
+        "or GAS_ROUTER_CHECKS=on (the router's security check does), or set GAS_INGRESS=off",
+    );
+  }
 
   // Claude Code's own file tools (GAS_NATIVE_FILE_TOOLS=staged): a response
   // is held from its first tool call, and each native call judged by the

@@ -202,7 +202,8 @@ const positiveInt = (value, fallback) => {
  * What reads tool results when GAS_INGRESS is on, from the screen's `checks`
  * ({ consult, router }); null when ingress is off. `note` is set when no
  * DefenseClaw consult reads them: production refuses that setup, dev mode
- * allows it.
+ * allows it when the router's check does. With neither, the inference proxy
+ * refuses to start.
  */
 export function ingressPosture(checks) {
   if (!checks) return null;
