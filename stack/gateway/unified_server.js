@@ -476,7 +476,7 @@ export function createUnifiedGateway({
   // work's head when it is the only one that may change files.
   function seedCall(call, turnLease) {
     const lease = call.lineage.lease_id;
-    if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call);
+    if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call, aside ? { takeHead: false } : undefined);
     if (turnLease || !launcherChild(call.catalogAdmit, lease)) return null;
     return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
   }
@@ -503,6 +503,10 @@ export function createUnifiedGateway({
   // The turn lease mintTurnIfNeeded minted without a hold or an approval, the
   // turn it was minted for, and what that turn asked for (authorityKey).
   let turnAuthority = null;
+  // The grant's lease while a turn that asks for less acts on its own
+  // (setAside): its lineage, catalog children and trace, to act on again.
+  // No call reaches it until a turn carries it; it ends with the carry window.
+  let aside = null;
   // The outside tools this gateway offers, as a turn's stamp names them
   // (shared/authority_epoch.js). Every lease mint and run admit reports them;
   // the ledger's writer stamps and checks the rest itself.
@@ -781,8 +785,10 @@ export function createUnifiedGateway({
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
+    if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
     const from = carryTo(turn);
     if (from) {
+      if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
       emitApproval("carried", {
@@ -797,6 +803,8 @@ export function createUnifiedGateway({
       log(`turn ${turn}: asks no more than turn ${from.turn}'s ${from.state} ${from.envelope}; keeps lease ${identity.turnLeaseId}`);
       return;
     }
+    if (!asksLess(turn)) endAside(turn);
+    else if (identity.turnLeaseId === grant.lease_id) setAside();
     const same = keepTo(turn);
     if (same) {
       lastMintedTurn = turn;
@@ -851,11 +859,14 @@ export function createUnifiedGateway({
   }
 
   // A follow-up from the user ("try again", "continue") is a new turn. While
-  // the current turn's approval is pending, or within GAS_APPROVAL_CARRY_S of
-  // it being approved, a new turn that asks for no wider envelope, no other
-  // category and no other egress keeps the current lease and that approval
-  // instead of ending them. A turn that asks for more, a classifier that
-  // failed, or a tainted session ends the turn as before.
+  // the current turn's approval is pending, a new turn that asks for no wider
+  // envelope, no other category and no other egress keeps the held lease and
+  // that approval. Within GAS_APPROVAL_CARRY_S of it being approved, only a
+  // turn of the approved category does, and no wider: one with no category
+  // or another gets a lease of its own, and if it is ReadOnly the approved
+  // lease is set aside for a later turn that asks for it again (asksLess).
+  // A turn that asks for more, a classifier that failed, or a tainted
+  // session ends the turn as before.
   function carryTo(turn) {
     if (!carryMs || !identity.turnLeaseId || isTainted()) return null;
     const cls = turnState.get(identity.session, turn);
@@ -863,11 +874,12 @@ export function createUnifiedGateway({
     let from = null;
     const held = identity.held;
     if (held?.state === "pending" && holdDecision?.approval_id === held.approval_id && holdDecision.held_lease_id === identity.turnLeaseId) {
-      from = { ...held, state: "pending", authority_id: holdDecision.authority_id, egress: turnState.get(identity.session, held.turn)?.egress ?? [] };
-    } else if (grant && grant.lease_id === identity.turnLeaseId && Date.now() - grant.at <= carryMs) {
+      from = { ...held, state: "pending", lease_id: identity.turnLeaseId, authority_id: holdDecision.authority_id, egress: turnState.get(identity.session, held.turn)?.egress ?? [] };
+    } else if (liveGrant()) {
+      if (!cls.category || cls.category !== grant.category) return null;
       from = { ...grant, state: "approved" };
     }
-    if (!from || !stillGranted(identity.turnLeaseId)) return null;
+    if (!from || !stillGranted(from.lease_id)) return null;
     if (!from.authority_id || from.authority_id !== authorityOf(from.category)) return null;
     if ((ENVELOPE_RANK[cls.envelope] ?? 0) > (ENVELOPE_RANK[from.envelope] ?? 0)) return null;
     if (cls.category && cls.category !== from.category) return null;
@@ -921,6 +933,81 @@ export function createUnifiedGateway({
     if (!(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).every((a) => live(a.lease_id))) return null;
     const key = authorityKey(turn);
     return key && key === turnAuthority.key ? turnAuthority : null;
+  }
+
+  // The approved grant a turn may still carry: within GAS_APPROVAL_CARRY_S,
+  // on the turn's lease or set aside, in an untainted session.
+  function liveGrant() {
+    if (!carryMs || !grant || isTainted() || Date.now() - grant.at > carryMs) return false;
+    return grant.lease_id === identity.turnLeaseId || grant.lease_id === aside?.lease_id;
+  }
+
+  // A ReadOnly turn after a wider grant, with no category or another, that
+  // its classifier did not fail on: the grant is set aside for it, not ended.
+  // Only ReadOnly: its lease cannot change the work's files, so it leaves the
+  // work's head with the set-aside lease (seedCall), which a later turn may
+  // act on again. A turn that may change them ends the grant.
+  function asksLess(turn) {
+    if (!liveGrant()) return false;
+    const cls = turnState.get(identity.session, turn);
+    if (!cls || cls.source === "fail_closed" || cls.envelope !== "ReadOnly") return false;
+    if (!stillGranted(grant.lease_id) || !grant.authority_id || grant.authority_id !== authorityOf(grant.category)) return false;
+    return (ENVELOPE_RANK[grant.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly;
+  }
+
+  function setAside() {
+    const lineage = {
+      ...identity.lineage,
+      egress: Array.isArray(identity.lineage.egress) ? [...identity.lineage.egress] : [],
+      axis: Array.isArray(identity.lineage.axis) ? [...identity.lineage.axis] : [],
+    };
+    const timer = setTimeout(() => endAside(null), Math.max(0, grant.at + carryMs - Date.now()));
+    timer.unref?.();
+    aside = { lease_id: grant.lease_id, turn: lastMintedTurn, lineage, catalogAdmit: identity.catalogAdmit, trace: turnTrace, timer };
+    identity.turnLeaseId = null;
+    identity.catalogAdmit = null;
+    turnTrace = null;
+    log(`turn ${aside.turn}: approved lease ${aside.lease_id} set aside while a turn that asks for less acts on its own`);
+  }
+
+  // The turn that asks for the grant again ends the one that acted on its
+  // own lease, and acts on the grant's.
+  function takeAside(turn) {
+    const a = aside;
+    aside = null;
+    clearTimeout(a.timer);
+    if (identity.turnLeaseId) endTurn(turn);
+    Object.assign(identity.lineage, a.lineage);
+    identity.catalogAdmit = a.catalogAdmit;
+    identity.turnLeaseId = a.lease_id;
+  }
+
+  // The set-aside lease ends as its turn would have: at the next turn that
+  // neither carries it nor asks for less, or when the carry window closes
+  // (next_turn null).
+  function endAside(nextTurn) {
+    const a = aside;
+    if (!a) return;
+    aside = null;
+    clearTimeout(a.timer);
+    endedHere.add(a.lease_id);
+    const { revoked, kept } = retireTurnLease(a.lease_id);
+    seeder.retired(a.lease_id);
+    const view = identity.forCall();
+    Object.assign(view.lineage, a.lineage);
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTurnEnd(view, a.trace, {
+        turn: a.turn,
+        lease_id: a.lease_id,
+        reason: nextTurn === null ? "carry_expired" : "next_turn",
+        next_turn: nextTurn,
+        revoked,
+        ...(kept.length ? { kept } : {}),
+      }),
+    });
+    log(`turn ${a.turn}: set-aside lease ${a.lease_id} ended (${nextTurn === null ? "carry window closed" : `turn ${nextTurn}`})`);
   }
 
   function admitTurnCatalog(cls, decisions, minted, { approved = false } = {}) {
@@ -1426,6 +1513,8 @@ export function createUnifiedGateway({
     killInFlight(revoked);
     identity.turnLeaseId = null;
     grant = null;
+    clearTimeout(aside?.timer);
+    aside = null;
     holdDecision = null;
     approvedHold = null;
     answer({ held: true, revoked: revoked.length });
@@ -3317,7 +3406,13 @@ export function createUnifiedGateway({
     await Promise.allSettled([...delegations.values()]);
     modelAuthRefusals.close();
     stopExpiryWatcher();
-    // What retireTurnLease kept ACTIVE for an export ends with the session.
+    // What retireTurnLease kept ACTIVE for an export ends with the session,
+    // as does a set-aside grant.
+    if (aside) {
+      clearTimeout(aside.timer);
+      retire(aside.lease_id);
+      aside = null;
+    }
     for (const leaseId of keptTurns) retire(leaseId);
     keptTurns.clear();
     exported.clear();
@@ -3644,7 +3739,8 @@ if (invokedAsMain()) {
             console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
           }).catch((e) => {
             console.error("[gateway] FAIL: guest harness session:", e.message || e);
-            process.exit(2);
+            // The door's start waits on this session too, and answers session_start_failed with why: let it go out first.
+            setTimeout(() => process.exit(2), gw.door ? 1000 : 0);
           });
         }
       });

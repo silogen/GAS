@@ -106,7 +106,7 @@ before, until it is cleared itself.
   needs more is held for the approver.
 - A sub-agent starts tainted if its parent is tainted or the work is. A
   sub-agent's own taint that isn't cleared when it ends taints its parent.
-  The `delegate` tool proposed in #69 already does both, and reuses the
+  The `delegate` tool (#69) already does both, and reuses the
   parent's `taint_id`; this design adds the work's taint, and the evidence,
   which #69's copy leaves empty.
 - A session that can't hold taint refuses to start on a tainted work. Only
@@ -474,7 +474,7 @@ which the screen and the conditions above limit.
   `start`. A `start` past the end is GAS's own words. Omitting `start`
   fetches the page again and replaces the kept body.
 - Not yet: saving a fetched page to disk with its outside origin, taint
-  that lasts the work (Part G), or the registry hop and the service envelope.
+  that lasts the work (Part G), or the service envelope.
 
 ## WebSearch
 

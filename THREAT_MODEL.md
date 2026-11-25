@@ -158,8 +158,11 @@ per-call control that does.
   leases comes from per-lease directories, inbox delivery that a lease cannot
   forge, and selective revocation, not from per-call isolation.
 - **Taint across sessions.** Taint lasts only the session today: a session
-  resumed on the same work, or a sub-agent, starts untainted, and what a
-  tainted session wrote reaches it as workspace content.
+  resumed on the same work starts untainted, and what a tainted session wrote
+  reaches it as workspace content. A sub-agent the `delegate` tool starts
+  (`GAS_DELEGATE=on`) starts tainted when its session is, and its own taint
+  taints the session; one started by `scripts/spawn_subagent_session.sh`
+  starts untainted.
   [Planned routes](#planned-routes-not-built) carries taint with the work.
   The registry hop planned there checks where a package comes from, not
   what its text says, so it does not change what "Steering the next call"
@@ -193,7 +196,7 @@ the table above). The rest are not controls yet.
 
 | Threat | Today | Planned control |
 |---|---|---|
-| Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
+| Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent started by `spawn_subagent_session.sh`, starts untainted and reads them as workspace content. A `delegate` sub-agent starts tainted when its session is. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
 | A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
 | A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
 
