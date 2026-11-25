@@ -9,6 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -336,6 +337,17 @@ test("GAS_PROFILE=production: the proxy with nothing to read tool results does n
     withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", DEFENSECLAW_CONSULT: "off" }, async () => assert.fail("started")),
     /GAS_INGRESS=on, but nothing would read tool results/,
   );
+});
+
+test("the proxy with nothing to read tool results refuses before it opens its ledger", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "model-path-ingress-"));
+  try {
+    const env = { AXIS_SESSION: "model-path", AUDIT_DB: join(dir, "audit.db"), GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off" };
+    assert.throws(() => createInferenceProxy({ env }), /GAS_INGRESS=on, but nothing would read tool results/);
+    assert.equal(existsSync(env.AUDIT_DB), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {

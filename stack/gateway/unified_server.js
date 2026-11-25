@@ -209,6 +209,7 @@ import {
 } from "../shared/state_namespace.js";
 import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
 import { brokerLedgerFromEnv } from "../broker/client.js";
+import { assertIngressReadable } from "./inference_plane/ingress_screen.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
@@ -288,6 +289,7 @@ export function createUnifiedGateway({
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
   applySessionDefault(env);
   assertProductionReady(env);
+  assertIngressReadable(env);
   const pinnedToken = pinnedMcpToken(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",

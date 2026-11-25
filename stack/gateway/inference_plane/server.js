@@ -61,7 +61,7 @@ import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
-import { createIngressScreen } from "./ingress_screen.js";
+import { assertIngressReadable, createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
   ingressConfig,
@@ -210,6 +210,7 @@ export function createInferenceProxy({
   onNativeCalls = null,
 } = {}) {
   assertSessionSeam(env);
+  assertIngressReadable(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
@@ -337,14 +338,6 @@ export function createInferenceProxy({
         },
       })
     : null;
-  // Ingress with nothing to read the results would screen nothing: refused in
-  // dev mode too, as production refuses ingress without the consult.
-  if (ingress && !ingress.checks.consult && !ingress.checks.router) {
-    throw new Error(
-      "GAS_INGRESS=on, but nothing would read tool results: set DEFENSECLAW_CONSULT=enforce (DefenseClaw reads them) " +
-        "or GAS_ROUTER_CHECKS=on (the router's security check does), or set GAS_INGRESS=off",
-    );
-  }
 
   // Claude Code's own file tools (GAS_NATIVE_FILE_TOOLS=staged): a response
   // is held from its first tool call, and each native call judged by the

@@ -136,6 +136,7 @@ test("session_info says when GAS_INGRESS=on runs without the DefenseClaw consult
       () => createUnifiedGateway({ env, exec: okExec }),
       /GAS_INGRESS=on, but nothing would read tool results: set DEFENSECLAW_CONSULT=enforce .* or GAS_ROUTER_CHECKS=on .* or set GAS_INGRESS=off/,
     );
+    assert.equal(existsSync(env.AUDIT_DB), false, "refused before the ledger opens");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
