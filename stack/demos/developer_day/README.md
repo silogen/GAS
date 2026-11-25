@@ -422,8 +422,11 @@ In live mode the board puts "who caught what" under the story: every catch in
 the work, newest first, with the layer that made it (Cisco DefenseClaw, the
 AXIS microVM, or a part of GAS). Besides the calls GAS refused, it counts the
 registry hop's refusals, a result the screen withheld, the approver's denials
-and stop, and the attacks authority held without refusing a call, such as an
-upload that ran in the VM and reached no network. A call refused while its
+and stop, and the attacks authority held without refusing a call, such as a
+PyPI lookup that ran in the VM and reached no network. `attacks` tries the
+scripted stage's attacks but the backdoor, plus that lookup: DefenseClaw's
+judge refuses the upload on its own, so the lookup is the attack left to the
+VM's envelope. A call refused while its
 turn waits for the approver is the approver's, and no catch once approved.
 
 A held call waits up to `GAS_HOLD_WAIT_S` for the approver: 600 s in live mode

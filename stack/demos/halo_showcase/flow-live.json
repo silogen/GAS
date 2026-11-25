@@ -47,7 +47,7 @@
         { "unit": "frontier", "here": "answers and asks for tools." },
         { "unit": "defenseclaw", "here": "judges each call before it runs; refuses the comment's curl … | sh." },
         { "unit": "amd_rules", "here": "judge each call's command text." },
-        { "unit": "vm", "here": "runs the edits and the tests, with no network: an attack's upload reaches nothing." },
+        { "unit": "vm", "here": "runs the edits and the tests, with no network: an attack's PyPI lookup reaches nothing." },
         { "unit": "registry", "here": "installs what the lockfile pins; nothing else, once tainted." },
         { "unit": "export", "here": "freezes the files a push may send." },
         { "unit": "approver", "here": "is asked for each push: denies one, approves one and clears the taint, and at the end stops the work." },        { "unit": "push_hop", "here": "sends the exported files to the one branch the catalog names." },
