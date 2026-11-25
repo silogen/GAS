@@ -56,7 +56,8 @@ fi
 node - "$here/artifacts.json" "$tag" "$repo" "$out" "$host" "$img" "$stage" <<'EOF'
 const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
 const [file, tag, repo, out, host, img, stage] = process.argv.slice(2);
-const sha = (p) => execFileSync("sha256sum", [p], { encoding: "utf8" }).split(" ")[0];
+// sha256sum escapes a path with a backslash (any Windows path) and starts its line with "\".
+const sha = (p) => execFileSync("sha256sum", [p], { encoding: "utf8" }).split(" ")[0].replace(/^\\/, "");
 const files = (dir) => Object.fromEntries(fs.readdirSync(dir).sort().map((n) => [n, sha(path.join(dir, n))]));
 const hostEntry = { name: host, sha256: sha(path.join(out, host)), files: files(path.join(stage, "host")) };
 const imgEntry = fs.existsSync(path.join(out, img))

@@ -832,7 +832,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   # (gateway/model_auth.js): the host's port is open to every process on the
   # machine, and in the VM the token is Claude Code's key. Never off here.
   if ($env:GATEWAY_MODEL_AUTH -and $env:GATEWAY_MODEL_AUTH -ne "token") {
-    Fail "GATEWAY_MODEL_AUTH=$env:GATEWAY_MODEL_AUTH: on Windows model calls always need the session's token; unset it"
+    Fail "GATEWAY_MODEL_AUTH=${env:GATEWAY_MODEL_AUTH}: on Windows model calls always need the session's token; unset it"
   }
   $env:GATEWAY_MODEL_AUTH = "token"
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
