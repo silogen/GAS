@@ -89,6 +89,12 @@ function classifyMode(env) {
   return isProduction(env) ? "llm" : "";
 }
 
+/** No classifier is configured: every turn fails closed to ReadOnly. Off a
+ *  production profile with no LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE. */
+export function classifierUnset(env = process.env) {
+  return classifyMode(env) === "" && !flag(env, "JEV_LIVE") && !flag(env, "AXIS_JEV_LIVE") && !String(env.AXIS_JEV_REPLAY || "").trim();
+}
+
 /** Digest of the JEV scores — audits WHAT was classified without storing the prompt. */
 function scoresDigest(jev) {
   try {
@@ -126,6 +132,8 @@ export async function classifyTurn(
     // true when the classifier ran out of time, as opposed to an empty prompt
     // or a broken replay: the developer is told this turn is ReadOnly for that.
     timed_out: false,
+    // true when no classifier is configured (classifierUnset): told the same way.
+    unset: false,
     cross_check: null,
     decisions: [],
     task_digest: null,
@@ -167,7 +175,7 @@ export async function classifyTurn(
       hidden_chars: hidden,
     };
   } catch (err) {
-    return { ...failClosed, timed_out: isTimeout(err) };
+    return { ...failClosed, timed_out: isTimeout(err), unset: classifierUnset(env) };
   }
 }
 

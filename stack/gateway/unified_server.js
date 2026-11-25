@@ -212,7 +212,7 @@ import { brokerLedgerFromEnv } from "../broker/client.js";
 import { assertIngressReadable } from "./inference_plane/ingress_screen.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
-import { classifyTurn } from "./inference_plane/turn_classify.js";
+import { classifierUnset, classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildLlmIngress, buildLlmNativeCommit, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
@@ -344,6 +344,9 @@ export function createUnifiedGateway({
   if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
     cfg.fileTools = false;
     log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
+  }
+  if (env.LEMON_CLASSIFY !== "off" && classifierUnset(env)) {
+    log("no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE): every turn is ReadOnly");
   }
   /** The work's lineage once the broker has bound it, else null.
    *  parent_session is the session that started this one when it is a
@@ -1850,10 +1853,10 @@ export function createUnifiedGateway({
   async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
-    // A timed-out classification narrows this turn to ReadOnly without a hold;
+    // A timed-out or unset classifier narrows this turn to ReadOnly without a hold;
     // the developer and the model are told why (run_handler describeClassification).
-    identity.classification = cls.timed_out ? { turn } : null;
-    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : "?")})`);
+    identity.classification = cls.timed_out || cls.unset ? { turn, unset: cls.unset === true } : null;
+    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : cls.unset ? "no classifier set" : "?")})`);
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);

@@ -472,7 +472,7 @@ The platform's `axis-capabilities.yaml` may list capabilities every lease gets, 
 |-----|---------|---------|
 | `LEMON_UPSTREAM` | `http://127.0.0.1:13305` | local Lemonade upstream |
 | `LEMON_CLASSIFY` | `on` | per-turn envelope classification + catalog children |
-| `LEMON_CLASSIFY_MODE` | _(JEV)_ | `keyword` (dev); `llm` (production default: local Lemonade model names one label; requires `AXIS_SELECTOR_MODEL`, a loopback URL, and LAYA for the cross-check); `laya`. Replay is refused when `GAS_PROFILE=production` |
+| `LEMON_CLASSIFY_MODE` | _(JEV)_ | `keyword` (dev); `llm` (production default: local Lemonade model names one label; requires `AXIS_SELECTOR_MODEL`, a loopback URL, and LAYA for the cross-check); `laya`. Replay is refused when `GAS_PROFILE=production`. Unset off production with no `AXIS_JEV_REPLAY` or `JEV_LIVE`, every turn is ReadOnly: the gateway logs that at start, and each turn's notes say so |
 | `AXIS_SELECTOR_RULE` | `top` | LAYA: `top` selects the single best label if it clears the floor and beats "other"; `threshold` selects every label at or above `AXIS_JEV_THRESHOLD` |
 | `AXIS_SELECTOR_FLOOR` | `0.4` | Minimum LAYA score for `top` |
 | `AXIS_SELECTOR_CROSSCHECK` | _(on)_ | With `llm`, a pick that would auto-mint more than ReadOnly (Testing) must grant no more than LAYA's top label would. It stands if LAYA's top label agrees. If LAYA names another label that also auto-mints more than ReadOnly, both rows have an authority boundary, and one of the two rows' grants fits inside the other's (envelope, egress, AXIS capabilities, and every other field the same), the turn gets the narrower one. Otherwise ReadOnly. `llm.turn_classified` records the outcome as `cross_check`. `off` skips it in dev; production refuses `off` |

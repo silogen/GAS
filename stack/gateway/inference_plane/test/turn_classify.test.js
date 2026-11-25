@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifyTurn, isTimeout } from "../turn_classify.js";
+import { classifierUnset, classifyTurn, isTimeout } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -96,6 +96,28 @@ test("isTimeout: a classifier that ran out of time, not one that broke or had no
 test("a classifier that breaks is not a timeout: the empty and failed cases stay timed_out false", async () => {
   assert.equal((await classifyTurn("anything", {})).timed_out, false);
   assert.equal((await classifyTurn("   ", { LEMON_CLASSIFY_MODE: "keyword" })).timed_out, false);
+});
+
+test("no classifier set: the turn fails closed to ReadOnly and says it was unset, not broken or late", async () => {
+  const unset = await classifyTurn("apply the fix and patch the file", {});
+  assert.deepEqual([unset.envelope, unset.source, unset.unset, unset.timed_out], ["ReadOnly", "fail_closed", true, false]);
+  assert.equal(classifierUnset({}), true);
+  assert.equal(classifierUnset({ LEMON_CLASSIFY_MODE: "  " }), true, "blank is unset");
+  assert.equal(classifierUnset({ JEV_LIVE: "0", AXIS_JEV_REPLAY: " " }), true);
+  for (const env of [
+    { LEMON_CLASSIFY_MODE: "keyword" },
+    { LEMON_CLASSIFY_MODE: "llm" },
+    { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" },
+    { JEV_LIVE: "1" },
+    { AXIS_JEV_LIVE: "true" },
+    { GAS_PROFILE: "production" },
+  ]) {
+    assert.equal(classifierUnset(env), false, JSON.stringify(env));
+  }
+  const broken = await classifyTurn("look at the logs", { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" });
+  assert.deepEqual([broken.envelope, broken.source, broken.unset], ["ReadOnly", "fail_closed", false], "a broken replay is not an unset classifier");
+  const empty = await classifyTurn("   ", {});
+  assert.deepEqual([empty.envelope, empty.unset], ["ReadOnly", false], "an empty prompt is not an unset classifier");
 });
 
 test("keyword classifier maps prompts to envelopes deterministically", async () => {
