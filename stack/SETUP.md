@@ -622,18 +622,29 @@ gas claude --resume <root>
 ```
 
 **Your checkout in and out of the session.** `--project` brings a checkout
-into new work before its first turn, and `project watch` then keeps writing
-the agent's edits into it, so your editor and `git status` show each one:
+into new work before its first turn, and keeps writing the agent's edits into
+it while you are attached, so your editor and `git status` show each one:
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --door /run/gas-session/door.sock
+gas claude --new-work --project ~/src/myproject
+```
+
+`gas claude --project ~/src/myproject` attaches again later and goes on
+writing them, first the ones made while you were detached. `gas claude` takes
+one `--project`, an existing directory, and refuses anything else before it
+reaches the door. While you are detached nothing lands; to keep the edits
+coming then, run the door's watcher in a terminal of its own, and stop it
+(Ctrl-C) before you attach again, since two writers into one checkout can
+report each other's files as conflicts:
+
+```bash
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs project watch --project ~/src/myproject --door /run/gas-session/door.sock
 ```
 
-`start --interactive` does the writing itself while it attaches you to the
-harness's terminal, which only a harness on a pty in the session microVM
-(`HARNESS_TTY=1`) has. The installed services run it on the host
-(`--harness host`), so there it ends in `no_terminal`.
+Without a terminal, the door alone does the same (`start --new-work --project
+DIR`, then `project watch`). Attaching needs a harness on a pty in the
+session microVM (`HARNESS_TTY=1`), the install's default; with `--harness
+host`, `gas claude` ends in `no_terminal`.
 
 The door's client does the reading and writing, as you: the gateway's account
 never opens your checkout, and you never open its state tree. The checkout
@@ -674,8 +685,9 @@ With `LEMON_CLASSIFY=off`, where the catalog children `AXIS_TASK` minted run
 the calls, a pull brings the edits of the one child that may change files; when
 more than one may, a pull is refused (`work_ambiguous`), since none of them
 holds all of the work's edits. Resumed work keeps its
-own files: `--project` with `--resume` only brings edits out, into the
-checkout that started the work. `axis.project_in` and `axis.project_out` record
+own files: `--project` with `--resume` (`gas claude --resume <root>
+--project DIR`) only brings edits out, into the checkout that started the
+work; another checkout is refused. `axis.project_in` and `axis.project_out` record
 each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
