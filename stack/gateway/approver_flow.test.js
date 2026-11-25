@@ -732,6 +732,21 @@ test("Claude Code's background request (no tools, after the conversation offered
 });
 
 const FIX = "apply the fix and patch the production file";
+
+test("while a write turn is held, an export on its ReadOnly lease is told to wait for the approver, not to ask in another turn", async () => {
+  await withApprover(async ({ gw, approver }) => {
+    const { turn } = await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const out = await gw.runTool("export notes.md");
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.equal(out.event.block_reason, "egress_refused");
+    assert.match(
+      out.mcpText,
+      new RegExp(`^\\[blocked\\] egress refused under ReadOnly: this lease cannot export; turn ${turn} asked for WriteCapable \\(Remediation\\) and is held for approval since [^:]+:\\d\\d:\\d\\dZ: wait for the approver's decision, then try again; command was not run$`),
+    );
+    assert.doesNotMatch(out.mcpText, /development turn|a turn of its own/);
+  }, { env: { GAS_HOLD_WAIT_S: "0" } });
+});
 const carriedRows = (approvalRows) => approvalRows().filter((r) => r.event === "axis.approval.carried");
 
 test("approved, a \"try again\" that asks for no more keeps the approved lease, and the carry is recorded", async () => {
