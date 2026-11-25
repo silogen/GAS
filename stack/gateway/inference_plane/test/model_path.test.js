@@ -490,6 +490,30 @@ test("in every mode, keep included: a model call the gateway cannot govern, such
   }
 });
 
+test("a refused request retried in the same turn is answered the same and recorded once; another request or a new turn is recorded", async () => {
+  await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, send, requests }) => {
+    const codex = { model: "gpt-5", input: "run ls -la", tools: [{ type: "function", name: "shell" }] };
+    const answers = [];
+    for (let i = 0; i < 5; i++) answers.push(await post(codex, CLIENT_CREDENTIALS, "/v1/responses"));
+    assert.deepEqual(answers.map((a) => a.status), [404, 404, 404, 404, 404]);
+    assert.equal(new Set(answers.map((a) => a.body.error.message)).size, 1);
+    const blocks = () => requests().filter((e) => e.decision === "block").map((e) => e.request.endpoint);
+    assert.deepEqual(blocks(), ["/v1/responses"]);
+
+    await post({ ...codex, input: "now run pwd" }, CLIENT_CREDENTIALS, "/v1/responses");
+    await send("DELETE", "/api/v1/delete", { model_name: "x" });
+    await send("DELETE", "/api/v1/delete", { model_name: "x" });
+    await post("not json", {}, "/api/v1/pull");
+    await post("not json", {}, "/api/v1/pull");
+    await post("other bytes", {}, "/api/v1/pull");
+    assert.deepEqual(blocks(), ["/v1/responses", "/v1/responses", "/api/v1/delete", "/api/v1/pull", "/api/v1/pull"]);
+
+    assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
+    assert.equal(blocks().length, 6, "the same request in a later turn is recorded again");
+  });
+});
+
 test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {
   await withModelPath(
     { LEMON_FORCE_FRONTIER: "1", FRONTIER_AUTH_HEADER: "Ocp-Apim-Subscription-Key", FRONTIER_AUTH_KEY: "gateway-subscription-key" },
