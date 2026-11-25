@@ -49,7 +49,7 @@ function ask(port, method, path, body) {
   });
 }
 
-async function withProxy(harnessInVm, run) {
+async function withProxy(harnessInVm, run, extraEnv = {}) {
   const lemonade = upstream();
   const frontier = upstream();
   const events = [];
@@ -60,6 +60,7 @@ async function withProxy(harnessInVm, run) {
     LEMON_FORCE_FRONTIER: "1",
     LEMON_TRANSLATE_LOCAL: "0",
     LLM_SESSION: "harness-channel",
+    ...extraEnv,
   };
   const proxy = createInferenceProxy({ env, sink: { emit: (e) => events.push(e), close() {} }, harnessInVm });
   const gateway = http.createServer((req, res) => proxy.handle(req, res));
@@ -109,7 +110,7 @@ test("a harness in the VM can still count tokens", async () => {
   });
 });
 
-test("server tools, mcp_servers and container from a harness in the VM never reach the provider", async () => {
+test("server tools, mcp_servers and container from a harness in the VM never reach the provider, under keep too", async () => {
   await withProxy(true, async ({ port, frontier, requests }) => {
     const own = { name: "mcp__axis__run", description: "run", input_schema: { type: "object" } };
     assert.equal(await ask(port, "POST", "/v1/messages", {
@@ -123,10 +124,10 @@ test("server tools, mcp_servers and container from a harness in the VM never rea
     assert.equal(sent.mcp_servers, undefined);
     assert.equal(sent.container, undefined);
     assert.deepEqual((await requests()).at(-1).request.server_side_removed, ["mcp_servers", "container", "web_fetch_20250910"]);
-  });
+  }, { GAS_UNGOVERNED_TOOLS: "keep" });
 });
 
-test("with the harness on the host the passthrough and the request body are as before", async () => {
+test("with the harness on the host, under keep, the passthrough and the request body are as before", async () => {
   await withProxy(false, async ({ port, lemonade, frontier, requests }) => {
     assert.equal(await ask(port, "GET", "/api/v1/system-info"), 200);
     assert.equal(lemonade.seen.length, 1);
@@ -135,7 +136,7 @@ test("with the harness on the host the passthrough and the request body are as b
     }), 200);
     assert.equal(frontier.seen.at(-1).body.mcp_servers.length, 1);
     assert.equal((await requests()).at(-1).request.server_side_removed, undefined);
-  });
+  }, { GAS_UNGOVERNED_TOOLS: "keep" });
 });
 
 test("stripServerSide keeps the plain tools of either format", () => {

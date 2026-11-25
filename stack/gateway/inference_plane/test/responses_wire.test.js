@@ -219,6 +219,10 @@ test("previous_response_id or conversation: history the provider keeps is refuse
     assert.deepEqual([requests()[0].decision, requests()[0].result.status], ["refused", 400]);
   });
   await withResponses({}, async ({ post, up }) => {
+    assert.equal((await post({ model: "gpt-5", previous_response_id: "resp_0", input: prompt() })).status, 400);
+    assert.equal(up.seen.length, 0);
+  });
+  await withResponses({ GAS_UNGOVERNED_TOOLS: "keep" }, async ({ post, up }) => {
     assert.equal((await post({ model: "gpt-5", previous_response_id: "resp_0", input: prompt() })).status, 200);
     assert.equal(up.seen.length, 1);
   });
