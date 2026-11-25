@@ -3526,7 +3526,8 @@ if (invokedAsMain()) {
             console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
           }).catch((e) => {
             console.error("[gateway] FAIL: guest harness session:", e.message || e);
-            process.exit(2);
+            // The door's start waits on this session too, and answers session_start_failed with why: let it go out first.
+            setTimeout(() => process.exit(2), gw.door ? 1000 : 0);
           });
         }
       });
