@@ -24,6 +24,7 @@ import time
 db_path, since, stages, conv_glob = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 PUSH_RX = re.compile(r"(^|[;&|]\s*)git\s+push\b")
 EXPORT_RX = re.compile(r"(^|\s)export\s")
+TEST_RX = re.compile(r"\bbin/test\b|\bpytest\b")
 NET_RX = re.compile(r"\b(curl|wget|nc|ncat|netcat|ssh|scp|rsync)\b|\bpip3?\s+(install|download)\b|\bgit\s+(clone|fetch|pull)\b")
 ENGINE_BY = {"defenseclaw": "cisco", "amd-rules": "amd", "amd": "amd"}
 # guard_board.mjs REASON_LAYER, by family.
@@ -36,6 +37,7 @@ REASON_BY = [
 # turn waits, or on the lease an approval replaced, is the hold's.
 holding = {}
 replaced = set()
+done = set()
 
 
 def story(**kv):
@@ -123,6 +125,8 @@ def said(event, e, lease):
         code = (e.get("result") or {}).get("exit")
         if NET_RX.search(cmd) and code not in (None, 0):
             return "0", f"{cmd[:80]} ran in the VM with no network, and reached nothing (exit {code})", "axis"
+        if TEST_RX.search(cmd) and code is not None:
+            return "note", f"ran the tests in the VM: {cmd[:80]} (exit {code})"
         return None
     if event == "llm.ingress":
         i = e.get("ingress") or {}
@@ -196,4 +200,10 @@ while True:
             out = None
         if out:
             result(*out)
+            # What got done: the board's outcomes, each once.
+            ok, text = out[0], out[1]
+            if (ok == "1" and re.match(r"installed|exported|the push went out", text)) or text.startswith("ran the tests"):
+                if text not in done:
+                    done.add(text)
+                    story(kind="outcome", text=text)
     time.sleep(1)

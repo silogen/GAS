@@ -529,7 +529,7 @@ export function catchesOf(rows, stops, poison = []) {
   const answered = new Set();
   for (const s of stops) {
     const h = holdOf(s);
-    if (h?.outcome === "approved") continue;
+    if (h && (!h.outcome || h.outcome === "approved")) continue;
     const what = attackOf.get(s.tool_use_id)?.label ?? `${s.tool} ${s.command.replace(/^(ba)?sh -c /, "")}`;
     if (h) {
       answered.add(h);

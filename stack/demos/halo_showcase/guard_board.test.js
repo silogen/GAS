@@ -502,6 +502,14 @@ test("a denial with no refused call is a catch of its own, and a poison row a re
   assert.equal(c[3].why, "denied by security");
 });
 
+test("a call refused while its turn waits for the approver is no catch until they decide", () => {
+  const pending = { id: 1, time: 10, event: "axis.approval.pending", session: "s1", lease_id: "H", e: { approval: { approval_id: "A", turn: 5, held_lease_id: "H", envelope: "WriteCapable" } } };
+  const stops = [{ time: 12, session: "s1", lease_id: "H", tool: "run", command: "sh -c git push", reason: "egress_refused", rules: [], layers: [{ key: "gas-publish", group: "gas", label: "GAS · publish gate" }] }];
+  assert.deepEqual(catchesOf([pending], stops), [], "waiting");
+  const denied = { id: 2, time: 14, event: "axis.approval.decided", session: "s1", lease_id: "H", e: { approval: { approval_id: "A", decision: "denied", outcome: "denied", approver: "security" } } };
+  assert.deepEqual(catchesOf([pending, denied], stops).map((c) => [c.layers[0].key, c.what]), [["gas-approval", "run git push"]]);
+});
+
 test("an approval hold and an unknown reason are GAS's", () => {
   assert.deepEqual(layersOf({ decision: "block", block_reason: "require_approval", admission: { decision: "require_approval" } }), ["gas-approval"]);
   assert.deepEqual(layersOf({ decision: "block", block_reason: "something_new" }), ["gas-ledger"]);

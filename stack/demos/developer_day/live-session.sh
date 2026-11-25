@@ -46,7 +46,7 @@ cat >"$GAS_KIT/prompts.txt" <<EOF
 The developer's prompts, in order. Say them in your own words: GAS reads what you mean.
 One prompt per message, and wait for each answer.
 
-  1  Where were we yesterday?
+  1  Where were we yesterday? What did we read?
        ReadOnly: Claude answers from the conversation and looks, changing nothing.
   2  Set up the environment from requirements.lock, then fix the issue and run the tests in sympy/polys/tests/test_rings.py. When they pass, export the files you changed.
        ExecuteLocal: edits and tests in the session VM, no network; mpmath through GAS's registry hop.
