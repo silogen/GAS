@@ -1192,7 +1192,11 @@ egress after the taint and plan-first caps, the same catalog decisions
 same taint. The lease and every catalog child it keeps must be ACTIVE and
 unexpired, and the lease must still fit what is in force (§17). A lease
 that was held, approved, re-minted within its turn or minted for a plan is
-never kept this way; nor is one after a classifier that failed. A turn that
+never kept this way; nor is one after a classifier that failed, nor one
+whose seed was refused (§3.9, `workspace_not_seeded`), so the next turn
+seeds a new lease. Kept turns write no `axis.turn_end` and no sync-back
+between them: the host's copy lags until a pull, an export or a turn with
+other authority, and background processes live on across them. A turn that
 asks for more or for less ends the turn as before. `axis.turn_lease_kept`,
 on the new turn's trace and the kept lease's lineage, records it. `kept`
 carries `turn` (the new turn), `from_turn` (the turn that minted the lease),
@@ -1211,7 +1215,8 @@ children kept with it. `GAS_TURN_LEASE=turn` mints a lease for every turn.
 ### 3.17 `axis.model_auth_denied` (unified gateway, `GATEWAY_MODEL_AUTH=token`)
 
 A model call is what moves a turn: on a new user prompt the gateway classifies
-it, revokes the previous turn's leases and mints the next. With
+it, revokes the previous turn's leases and mints the next, unless the new turn
+asks for the authority the current lease was minted under (§3.16). With
 `GATEWAY_MODEL_AUTH=token` (production, and every subagent's session) a model
 call must carry the session's token (`GATEWAY_MCP_TOKEN`, the one `/mcp`
 requires) as `Authorization: Bearer` or `x-api-key`; the gateway takes both

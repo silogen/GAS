@@ -253,6 +253,16 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
   const retired = new Set();
   const seeded = new Map();
+  // Leases whose seed left them without the work's files, the session
+  // catalog children excepted: those try again on their next call.
+  const unseeded = new Set();
+  const track = (target, seeding) => {
+    seeded.set(target, seeding);
+    seeding.then((s) => {
+      if (unseededReason(s) && seeded.get(target) === seeding) unseeded.add(target);
+    });
+    return seeding;
+  };
   const get = (id) => {
     try {
       return sink?.leases?.()?.get?.(id) ?? null;
@@ -420,10 +430,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
         const before = seeded.get(leaseId) ?? Promise.resolve(null);
-        seeded.set(
-          target,
-          before.then(() => seed(identity, target)).catch((e) => failed(identity, target, e)),
-        );
+        track(target, before.then(() => seed(identity, target)).catch((e) => failed(identity, target, e)));
       }
       return seeded.get(target);
     },
@@ -434,17 +441,18 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       const source = safeLeaseId(from);
       const target = safeLeaseId(to);
       if (!source || !target) return Promise.resolve(null);
-      if (!seeded.has(target)) {
-        seeded.set(
-          target,
-          handover(identity, source, target).catch((e) => failed(identity, target, e)),
-        );
-      }
+      if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
       return seeded.get(target);
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {
       return seeded.has(safeLeaseId(leaseId));
+    },
+    /** True when `leaseId`'s seed left it without the work's files, so every
+     *  call on it is refused (workspace_not_seeded) and only a new lease,
+     *  seeded again, can run the work. */
+    refused(leaseId) {
+      return unseeded.has(safeLeaseId(leaseId));
     },
     /** Seeds the call's lease once; every call of that lease waits for it.
      *  With `catalogChild`, a session catalog child with no turn lease above
@@ -454,11 +462,13 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
         const seeding = seed(identity, target, { catalogChild, takeHead }).catch((e) => failed(identity, target, e));
-        seeded.set(target, seeding);
         if (catalogChild) {
+          seeded.set(target, seeding);
           seeding.then((s) => {
             if (unseededReason(s) && seeded.get(target) === seeding) seeded.delete(target);
           });
+        } else {
+          track(target, seeding);
         }
       }
       return seeded.get(target);

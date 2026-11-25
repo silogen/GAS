@@ -193,6 +193,16 @@ test("a lease that no longer lives is not kept", async () => {
   });
 });
 
+test("after a failed classification nothing is kept", async () => {
+  await withGateway({ AXIS_CATALOG: join(tmpdir(), "turn-lease-missing.catalog.json") }, async ({ turn, rows }) => {
+    const first = await turn(INVESTIGATE);
+    const second = await turn(INVESTIGATE_AGAIN);
+    assert.deepEqual(rows("llm.turn_classified").map((r) => r.data.classification?.source ?? r.data.source), ["fail_closed", "fail_closed"]);
+    assert.notEqual(second, first);
+    assert.equal(rows("axis.turn_lease_kept").length, 0);
+  });
+});
+
 test("GAS_TURN_LEASE=turn mints a lease per turn, as before", async () => {
   await withGateway({ GAS_TURN_LEASE: "turn" }, async ({ turn, rows, state }) => {
     const first = await turn(TEST);

@@ -901,13 +901,17 @@ export function createUnifiedGateway({
   // ending them, so what the work built there (a .venv the registry hop
   // installed, which sync-back never brings back) stays. Asking for more or
   // for less, or with other taint, ends the turn as before; so does a lease
-  // that was held, approved, re-minted within its turn, or no longer fits.
+  // that was held, approved, re-minted within its turn, or no longer fits,
+  // and one whose seed was refused, so the next turn seeds a new lease.
+  // Unlike carryTo, a tainted session may keep: the key holds the taint, so
+  // the kept lease was minted under the same taint caps a new one would get,
+  // and an approval, which taint must not carry, is never kept.
   function keepTo(turn) {
     if (!leasePerAuthority || !turnAuthority || turnAuthority.leaseId !== identity.turnLeaseId || identity.held) return null;
     const leases = sink.leases?.();
     const live = (id) => {
       const lease = id ? leases?.get?.(id) : null;
-      return lease?.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
+      return lease?.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000) && !seeder.refused(id);
     };
     if (!live(identity.turnLeaseId) || !stillGranted(identity.turnLeaseId)) return null;
     if (!(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).every((a) => live(a.lease_id))) return null;

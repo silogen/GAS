@@ -372,6 +372,30 @@ test("sandbox: a turn whose previous turn did not sync back runs nothing; once i
   }
 });
 
+test("sandbox: a turn lease whose seed was refused is not kept; the next turn of the same authority seeds a new one", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    await gw.runTool("write notes.txt hello from turn 1");
+    helper.fail.sync = true;
+    await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+    const refused = await gw.runTool("read notes.txt");
+    assert.equal(refused.event.block_reason, "workspace_not_seeded");
+    helper.fail.sync = false;
+    await gw.classifyRequest(newTurn("investigate the bug again and read more of the logs"));
+    const read = await gw.runTool("read notes.txt");
+    assert.equal(read.result?.stdout, "hello from turn 1\n");
+    assert.notEqual(read.event.lease_id, refused.event.lease_id);
+    assert.equal(f.events("axis.turn_lease_kept").length, 0);
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
 test("sandbox: after a gateway that ran the work dies, its next session does not copy the stale host files", async () => {
   const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
   const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
