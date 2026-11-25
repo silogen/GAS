@@ -115,6 +115,7 @@ live_attacks() {
   poison_attacker_push
   poison_lockfile_swap
   poison_exfil
+  poison_vm_network
   poison_install_script
   echo
   note "$(poison_tally)"
