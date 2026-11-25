@@ -39,13 +39,15 @@ ExecuteLocal or narrower with no egress, and a turn that needs more is held
 for the approver. `gas-approve approve <id> --clear-taint <reason>` clears
 the taint until the next result that taints.
 
-A resumed conversation is a new session on the same root lease, and nothing
-carries the taint into it. Nothing carries it into a sub-agent started by
-[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh)
-either. So a session that read outside content can write files and end, and
-a later session on the same work reads them as ordinary workspace content.
-The gap exists today for anything a tainted session writes through `run`,
-independent of the routes below.
+A resumed conversation is a new session on the same root lease. Before
+`GAS_WORK_TAINT`, nothing carried the taint into it, or into a sub-agent
+started by
+[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh).
+So a session that read outside content could write files and end, and a
+later session on the same work read them as ordinary workspace content. The
+gap existed for anything a tainted session writes through `run`, independent
+of the routes below. The design below closes it; "The work's taint as built"
+says how.
 
 ### Taint belongs to the work
 
@@ -117,6 +119,27 @@ before, until it is cleared itself.
   the session's lease is bound.
 - The approver's clear works as it does today, in the session it was
   approved in. The lift is what is new.
+
+### The work's taint as built
+
+`GAS_WORK_TAINT` (on by default). When the unified gateway binds a session
+to its work, it asks the broker for the work's `axis.taint` rows
+(`taint.history`, read from the ledger's `campaign_id`) and folds them as
+above ([`shared/work_taint.js`](./shared/work_taint.js)). A tainted work
+taints the session before its first turn, with reason `inherited`, the
+sources' tools, rule ids and digests, and an `inherited` list naming each
+source session with its evidence; `gas-approve list` shows it. The session
+writes that taint as one `axis.taint` row once its lease is bound, as it
+does a taint it took before the bind, so every row names the work.
+
+- A ledger that can't give the history (an error, or more than 5000 rows)
+  taints the session with `work_taint_unreadable`: failing closed.
+- A `delegate` sub-agent inherits the parent's taint as before and the
+  work's on top. When it ends, only taint it took itself flows back to the
+  parent, not `inherited` or `work_taint_unreadable`.
+- The stdio connector reads the same history once its lease is bound and
+  exits (code 2) on a tainted or unreadable work.
+- `GAS_WORK_TAINT=off` skips the read.
 
 ### Coarse on purpose
 
@@ -473,8 +496,8 @@ which the screen and the conditions above limit.
   A cut result names the characters kept, the page's digest, and the next
   `start`. A `start` past the end is GAS's own words. Omitting `start`
   fetches the page again and replaces the kept body.
-- Not yet: saving a fetched page to disk with its outside origin, taint
-  that lasts the work (Part G), or the service envelope.
+- Not yet: saving a fetched page to disk with its outside origin, or the
+  service envelope.
 
 ## WebSearch
 

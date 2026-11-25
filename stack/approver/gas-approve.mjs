@@ -108,6 +108,10 @@ function printTaint(t, id, kind = "turn") {
     const why = e.consult_reason ? ` (${shown(e.consult_reason)})` : "";
     console.log(`      ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
+  for (const s of t.inherited ?? []) {
+    console.log(`      inherited from session ${shown(s.session)} on this work: ${s.reasons.join(", ") || "?"} from ${s.tools.map(shown).join(", ") || "unknown tool"}`);
+    for (const e of s.evidence ?? []) console.log(`        ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}`);
+  }
   if (kind === "turn" || kind === "plan") {
     console.log(`    clear with: gas-approve approve ${id}${kind === "plan" ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
   }

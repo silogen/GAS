@@ -6,7 +6,8 @@
 // gateway reads an outside tool result and its turns are held to the taint
 // cap; a subagent minted under such a turn runs in its own gateway, which has
 // an approver and never saw the content, and its turns are still held to that
-// cap, because they are minted under the subagent's lease and within it.
+// cap, because they are minted under the subagent's lease and within it. It
+// also starts tainted, since taint belongs to the work it shares with its parent.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -120,7 +121,12 @@ test("a subagent of a tainted session is held to the taint cap, though its own g
     const own = sub.gw.sink.leases().get(call.event.lease_id);
     assert.equal(own.parent_lease_id, lease.lease_id);
     assert.deepEqual(own.egress, []);
-    assert.equal(sub.gw.identity.taint, null, "the subagent saw nothing; its lease is what holds it");
+    const taint = sub.gw.identity.taint;
+    assert.deepEqual(
+      [[...taint.reasons], taint.inherited.map((s) => s.session)],
+      [["inherited"], ["parent"]],
+      "the subagent saw nothing, and starts tainted from the work it shares with its parent",
+    );
   } finally {
     for (const g of gateways.reverse()) await g.close();
     await dc.close();

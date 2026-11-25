@@ -579,6 +579,8 @@ const TAINT_CAUSES = [
   ["consult_unreachable", "a tool result could not be checked"],
   ["classifier_unreachable", "a tool result could not be checked in time"],
   ["unscanned", "a tool result was too long to check in full"],
+  ["inherited", "an earlier session on this work was tainted"],
+  ["work_taint_unreadable", "this work's earlier taint could not be read"],
 ];
 
 /** The taint in force as a refusal names it: what started it, why DefenseClaw
@@ -587,11 +589,12 @@ const TAINT_CAUSES = [
 export function describeTaint(taint) {
   if (!taint || taint.cleared) return null;
   if (!taint.began) return "the session is tainted";
-  const { tool, reasons = [], at, consult_reason: why = null } = taint.began;
+  const { tool, session = null, reasons = [], at, consult_reason: why = null } = taint.began;
   const found = TAINT_CAUSES.find(([reason]) => reasons.includes(reason));
   const cause = !found ? "the session is tainted" : found[0] === "consult_unreachable" && why ? `${found[1]}: ${why}` : found[1];
   const when = Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null;
-  return `${cause} (${[tool || "unknown tool", when].filter(Boolean).join(", ")})`;
+  const what = tool || (session ? `session ${session}` : found?.[0] === "work_taint_unreadable" ? "the ledger" : "unknown tool");
+  return `${cause} (${[what, when].filter(Boolean).join(", ")})`;
 }
 
 /** Unicode tag characters spell ASCII nobody sees. Returns what they spell. */

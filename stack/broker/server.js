@@ -245,6 +245,7 @@ export async function startBroker({
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
     turn_envelope: ({ session, turn }) => ({ ok: true, result: sink.latestTurnEnvelope(str(session), turn) }),
     "registry.history": ({ campaign_id }) => ({ ok: true, result: sink.registryHistory(str(campaign_id)) }),
+    "taint.history": ({ campaign_id }) => ({ ok: true, result: sink.taintHistory(str(campaign_id)) }),
     commitLineageStart: ({ identity: wire, env: claimed }) => {
       const identity = identityFromWire(wire);
       const result = writers.commitLineageStart(sink, { identity, env: callEnv(env, claimed) });

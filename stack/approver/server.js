@@ -176,6 +176,17 @@ function taintOf(t) {
       reasons: strs(e?.reasons, 32),
       classifier: CLASSIFIER_VERDICTS.has(e?.classifier) ? e.classifier : null,
     })),
+    // The sessions on the same work this one started tainted from.
+    inherited: (Array.isArray(t.inherited) ? t.inherited : []).slice(0, 16).map((s) => ({
+      session: str(s?.session, 128),
+      reasons: strs(s?.reasons, 32),
+      tools: strs(s?.tools, 128),
+      evidence: (Array.isArray(s?.evidence) ? s.evidence : []).slice(-4).map((e) => ({
+        tool: str(e?.tool, 128),
+        source_class: str(e?.source_class, 16),
+        reasons: strs(e?.reasons, 32),
+      })),
+    })),
     cleared:
       t.cleared && typeof t.cleared === "object"
         ? {

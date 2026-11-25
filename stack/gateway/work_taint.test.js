@@ -1,0 +1,300 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Taint that lasts the work (stack/PLANNED_ROUTES.md, "Provenance across
+// sessions"). A session that reads outside content ends; the next session on
+// the same work starts tainted and is held to the cap, and the approver's
+// clear there lifts it for the sessions after.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { commitLineageStart } from "./tool_plane/broker.js";
+import { SessionIdentity } from "./tool_plane/identity.js";
+import { SqliteEventSink } from "./tool_plane/sqlite_events.js";
+import { startApprover } from "../approver/server.js";
+import { requestOnce } from "../approver/protocol.js";
+import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
+
+const ipc = (dir, name) =>
+  process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
+const okExec = async () => ({
+  code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
+});
+const FIX = "apply the fix and patch the production file";
+const OUTSIDE = [{ id: "toolu_q", tool: "mcp__qa__ask", text: "Anchor the regex at both ends." }];
+const CLEAR = { clear_taint: { reason: "read the answer: plain documentation" } };
+
+async function waitFor(pred, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function startUpstream() {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        type: "message", role: "assistant", content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 },
+      }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` })));
+}
+
+function conversation(userText, calls = []) {
+  const messages = [{ role: "user", content: userText }];
+  for (const c of calls) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: c.id, name: c.tool, input: {} }] });
+    messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: c.id, content: c.text }] });
+  }
+  return { messages };
+}
+
+/** Gateways one after another on one ledger, as sessions on the same work are. */
+async function withLedger(fn, { approver: withApprover = false } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "work-taint-"));
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const tokenFile = join(dir, "dc.token");
+  await writeFile(tokenFile, dc.token);
+  const up = await startUpstream();
+  const common = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    GAS_POLICY_ENGINES: "none",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    LEMON_UPSTREAM: up.url,
+    LEMON_TRANSLATE_LOCAL: "0",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GAS_INGRESS: "on",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: tokenFile,
+  };
+  let approver = null;
+  let admin = null;
+  if (withApprover) {
+    const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
+    approver = await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30 });
+    common.APPROVER_GATEWAY_SOCKET = sockets.gateway;
+    common.GAS_HOLD_WAIT_S = "0";
+    admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
+  } else {
+    common.GATEWAY_APPROVER = "ops";
+  }
+  const open = [];
+  const start = async (extra = {}) => {
+    const session = `s-${randomUUID().slice(0, 8)}`;
+    const gw = createUnifiedGateway({ env: { ...common, AXIS_SESSION: session, ...extra }, exec: okExec });
+    await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+    const port = gw.httpServer.address().port;
+    const post = async (body) => {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "m", max_tokens: 16, ...body }),
+      });
+      await res.text();
+      return res.status;
+    };
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await new Promise((r) => gw.httpServer.close(r));
+      await gw.close();
+    };
+    const g = { gw, post, close, session, root: () => gw.identity.lineage.campaign_id };
+    open.push(g);
+    return g;
+  };
+  const rows = (event) => {
+    const db = new Database(common.AUDIT_DB, { readonly: true });
+    const out = db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(event).map((r) => JSON.parse(r.data));
+    db.close();
+    return out;
+  };
+  try {
+    await fn({ start, rows, approver, admin });
+  } finally {
+    for (const g of open.reverse()) await g.close();
+    if (approver) await approver.close();
+    await dc.close();
+    up.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** A session that reads outside content on new work and ends. Returns its session and the work's root. */
+async function taintedWork(start) {
+  const a = await start();
+  assert.equal(await a.post(conversation(FIX)), 200);
+  assert.equal((await a.gw.runTool("echo before")).event.envelope, "WriteCapable");
+  assert.equal(await a.post(conversation(FIX, OUTSIDE)), 200);
+  assert.equal((await a.gw.runTool("echo after")).event.envelope, "ReadOnly");
+  const root = a.root();
+  await a.close();
+  return { session: a.session, root };
+}
+
+test("a session resumed on a work another session left tainted starts tainted: its write turn is held, and its first taint row names where the taint came from", async () => {
+  await withLedger(async ({ start, rows }) => {
+    const a = await taintedWork(start);
+    const b = await start({ AXIS_LEASE_ID: a.root });
+    assert.equal(await b.post(conversation(FIX)), 200);
+    assert.equal(b.root(), a.root, "the same work");
+    const call = await b.gw.runTool("echo resumed");
+    assert.equal(call.event.envelope, "ReadOnly", "the write turn is held to the cap, though this session saw nothing");
+
+    const mine = rows("axis.taint").filter((r) => r.identity.session === b.session);
+    assert.equal(mine.length, 1);
+    const { taint } = mine[0];
+    assert.deepEqual(taint.reasons, ["inherited"]);
+    assert.equal(taint.since_turn, 0);
+    assert.deepEqual(taint.inherited.map((s) => [s.session, s.reasons, s.tools]), [[a.session, ["outside_source"], ["mcp__qa__ask"]]]);
+    assert.deepEqual(taint.tools, ["mcp__qa__ask"]);
+    assert.equal(mine[0].campaign_id, a.root);
+    assert.match(
+      (await b.gw.runTool("git push origin main")).mcpText,
+      new RegExp(`an earlier session on this work was tainted \\(session ${a.session}, `),
+      "a refusal says the taint came from an earlier session, and which",
+    );
+  });
+});
+
+test("the approver's clear in the resumed session lifts the taint it inherited: the next session on the work starts clean", async () => {
+  await withLedger(
+    async ({ start, approver, admin }) => {
+      const a = await start();
+      await a.post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: (await admin({ op: "list" })).pending[0].approval_id });
+      await waitFor(() => approver.pending.size === 0);
+      await a.gw.approvalsSettled();
+      await a.post(conversation(FIX, OUTSIDE));
+      assert.ok(a.gw.identity.taint && !a.gw.identity.taint.cleared);
+      const root = a.root();
+      await a.close();
+
+      const b = await start({ AXIS_LEASE_ID: root });
+      await b.post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.deepEqual(held.taint.inherited.map((s) => [s.session, s.tools]), [[a.session, ["mcp__qa__ask"]]], "the approver sees where the taint came from");
+      const ok = await admin({ op: "approve", approval_id: held.approval_id, ...CLEAR });
+      assert.deepEqual(ok.clear_taint, { cleared: true, why: null });
+      await waitFor(() => approver.pending.size === 0);
+      await b.gw.approvalsSettled();
+      assert.equal((await b.gw.runTool("echo cleared")).event.envelope, "WriteCapable");
+      await b.close();
+
+      const c = await start({ AXIS_LEASE_ID: root });
+      await c.post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal(c.gw.identity.taint, null, "the clear lifted the session it inherited from");
+    },
+    { approver: true },
+  );
+});
+
+test("new work starts clean though another work on the ledger is tainted, and GAS_WORK_TAINT=off reads nothing", async () => {
+  await withLedger(async ({ start, rows }) => {
+    const a = await taintedWork(start);
+    const fresh = await start({ AXIS_USER: "carol" });
+    await fresh.post(conversation(FIX));
+    assert.notEqual(fresh.root(), a.root);
+    const call = await fresh.gw.runTool("echo new");
+    assert.equal(call.event?.envelope, "WriteCapable", call.mcpText);
+    assert.equal(fresh.gw.identity.taint, null);
+    await fresh.close();
+
+    const off = await start({ AXIS_LEASE_ID: a.root, GAS_WORK_TAINT: "off" });
+    await off.post(conversation(FIX));
+    assert.equal((await off.gw.runTool("echo off")).event.envelope, "WriteCapable");
+    assert.equal(off.gw.identity.taint, null);
+    assert.deepEqual(rows("axis.taint").map((r) => r.identity.session), [a.session]);
+  });
+});
+
+test("a ledger that cannot give the work's taint fails closed: the session starts tainted and says why", async () => {
+  await withLedger(async ({ start, rows }) => {
+    const b = await start();
+    b.gw.sink.taintHistory = () => null;
+    await b.post(conversation(FIX));
+    assert.equal((await b.gw.runTool("echo unread")).event.envelope, "ReadOnly");
+    assert.deepEqual(rows("axis.taint").map((r) => [r.identity.session, r.taint.reasons, r.taint.inherited ?? null]), [
+      [b.session, ["work_taint_unreadable"], null],
+    ]);
+    assert.match((await b.gw.runTool("git push origin main")).mcpText, /this work's earlier taint could not be read \(the ledger, /);
+  });
+});
+
+test("the stdio connector, which has no taint cap, refuses to run on a tainted work", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "work-taint-stdio-"));
+  try {
+    const base = { AUDIT_DB: join(dir, "audit.db"), AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), AXIS_USER: "alice" };
+    const sink = new SqliteEventSink({ dbPath: base.AUDIT_DB });
+    const identity = new SessionIdentity({ ...base, AXIS_SESSION: "s-old" });
+    assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+    const root = identity.lineage.lease_id;
+    sink.emit({
+      event: "axis.taint", time: Date.now() / 1000, lease_id: root, identity: { session: "s-old" },
+      taint: { taint_id: "t-old", reasons: ["outside_source"], tools: ["mcp__qa__ask"], cleared: null },
+    });
+    sink.close();
+
+    const rpc = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { command: "echo hi" } } },
+    ];
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL("./tool_plane/server.js", import.meta.url))], {
+      env: {
+        ...process.env,
+        ...base,
+        AXIS_SESSION: "s-connector",
+        AXIS_LEASE_ID: root,
+        GAS_LAYOUT: "user",
+        GAS_LEASE_LIMITS: "off",
+        GAS_POLICY_ENGINES: "none",
+        AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),
+      },
+      encoding: "utf8",
+      timeout: 20000,
+      input: rpc.map((m) => JSON.stringify(m)).join("\n") + "\n",
+    });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, new RegExp(`refusing to run: work ${root} is tainted by session s-old, and this connector has no taint cap`));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GAS_WORK_TAINT takes on or off, and refuses anything else", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "work-taint-env-"));
+  try {
+    const env = { AUDIT_DB: join(dir, "audit.db"), AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), GAS_POLICY_ENGINES: "none", GAS_WORK_TAINT: "maybe" };
+    assert.throws(() => createUnifiedGateway({ env, exec: okExec }), /GAS_WORK_TAINT must be on or off, not "maybe"/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

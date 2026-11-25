@@ -41,6 +41,7 @@ import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
+import { workTaint } from "../../shared/work_taint.js";
 import { sessionHarness } from "../../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -175,6 +176,24 @@ function bindConversation() {
   }
 }
 
+// This connector has no taint cap, so it does not run on a work that another
+// session left tainted (shared/work_taint.js), or whose taint the ledger
+// cannot give, unless GAS_WORK_TAINT=off.
+function refuseTaintedWork() {
+  if (String(process.env.GAS_WORK_TAINT ?? "").trim() === "off" || !identity.lineageBound) return;
+  const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+  const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
+  const work = Array.isArray(rows) ? workTaint(rows) : null;
+  if (work && !work.tainted) return;
+  log(
+    work
+      ? `refusing to run: work ${root} is tainted by session ${work.sources.map((s) => s.session).join(", ")}, ` +
+          "and this connector has no taint cap (run it through the unified gateway, where an approver can clear the taint)"
+      : `refusing to run: the taint of work ${root} could not be read from the ledger, and this connector has no taint cap`,
+  );
+  process.exit(2);
+}
+
 // This connector has no taint cap (the unified gateway has one): a launch
 // whose record says it passed project memory nobody named by
 // GAS_PROJECT_MEMORY_REF would need one, so it does not start.
@@ -249,6 +268,7 @@ async function ensureSessionStarted() {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       if (started?.ok) bindConversation();
+      if (started?.ok) refuseTaintedWork();
       sink.emit(buildSessionStart(identity, extra));
       if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
@@ -355,6 +375,7 @@ server.tool(
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       if (s?.ok) bindConversation();
+      if (s?.ok) refuseTaintedWork();
     }
     // New user turn → mint the turn's child lease (under the work-root, or a
     // subagent's own lease) and switch the acting lease to it, before any
