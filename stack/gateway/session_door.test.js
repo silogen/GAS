@@ -1252,6 +1252,69 @@ test("a session sandbox that failed to boot after the work was bound boots on th
   }
 });
 
+test("session_door.mjs says why the gateway could not start the session: a microVM rootfs older than the harness's settings, or the gateway's log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-start-failed-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const cli = (...args) =>
+    new Promise((resolve) => {
+      execFile(process.execPath, [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), ...args], { timeout: 30_000 }, (e, stdout, stderr) =>
+        resolve({ code: e ? e.code : 0, stdout, stderr }),
+      );
+    });
+  const open = [];
+  try {
+    for (const [why, said] of [
+      [
+        'invalid_request: environment variable "DISABLE_INSTALLATION_CHECKS" is not allowed',
+        /refused: session_start_failed; the session microVM's rootfs is older than the harness's settings\. An operator rebuilds it with install_microvm\.sh and installs it with install_service_accounts\.sh --upgrade --microvm DIR\n/,
+      ],
+      ["the microVM did not boot", /refused: session_start_failed; the gateway could not start the session \(detail above\) and restarts \(journalctl -u gas-gateway\)\n/],
+    ]) {
+      const kernel = fakeKernel();
+      kernel.set({ uid: 1001, gid: 1001, pid: 960 + open.length });
+      const gw = createUnifiedGateway({
+        env: {
+          ...base,
+          AXIS_SESSION: `gw-start-failed-${open.length}`,
+          GATEWAY_SESSION_DOOR: doorPath(mkdtempSync(join(dir, "door-"))),
+          SANDBOX_SOCKET: join(dir, "helper.sock"),
+          SANDBOX_PREWARM: "1",
+        },
+        exec: okExec,
+        sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+      });
+      open.push(gw);
+      gw.sandbox.warm = async () => {
+        throw new Error(why);
+      };
+      await gw.door.listen();
+      const r = await cli("start", "--new-work", "--interactive", "--quiet", "--door", gw.door.path);
+      assert.equal(r.code, 1, r.stderr);
+      const answer = JSON.parse(r.stdout);
+      assert.equal(answer.error, "session_start_failed");
+      assert.match(answer.detail, new RegExp(why.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "the gateway's own words reach the desk user");
+      assert.match(r.stderr, said);
+      assert.doesNotMatch(r.stderr, /this session's token is in/, "a start that failed hands out no token");
+    }
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
 test("the person resumes their own work at the door; another account's is refused and recorded, and that start can still ask for new work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "session-door-resume-"));
   const auditDb = join(dir, "audit.db");

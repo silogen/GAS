@@ -325,6 +325,9 @@ if (answer.status !== 200) {
     session_belongs_to_another_user: "this gateway already has a session for another desk user. One gateway is one session",
     desk_users_missing: "the gateway's desk-user list is missing or empty",
     desk_users_unreadable: "the gateway cannot read its desk-user list",
+    session_start_failed: /environment variable "[^"]+" is not allowed/.test(String(answer.body?.detail ?? ""))
+      ? "the session microVM's rootfs is older than the harness's settings. An operator rebuilds it with install_microvm.sh and installs it with install_service_accounts.sh --upgrade --microvm DIR"
+      : "the gateway could not start the session (detail above) and restarts (journalctl -u gas-gateway)",
   }[answer.body?.error];
   console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}${hint ? `; ${hint}` : ""}`);
   process.exit(1);
