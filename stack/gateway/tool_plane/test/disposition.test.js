@@ -435,6 +435,18 @@ test("citeAdmissionEvidence cites GAS's skill set as skill only when the launch 
   assert.doesNotThrow(() => buildPolicyAdmission({ decision: "admit", evidence: loaded }));
 });
 
+test("citeAdmissionEvidence cites the developer's skills as developer_skill, beside GAS's, only when the launch had GAS_DEVELOPER_SKILLS on", () => {
+  assert.ok(!citeAdmissionEvidence({}).some((c) => c.kind === EVIDENCE_KIND.developer_skill));
+  const both = citeAdmissionEvidence({ skills: { digest: "sha256:gas", reason: null }, developerSkills: { digest: "sha256:own", reason: null } });
+  assert.deepEqual(both.slice(-2), [
+    { kind: "skill", digest: "sha256:gas" },
+    { kind: "developer_skill", digest: "sha256:own" },
+  ]);
+  const refused = citeAdmissionEvidence({ developerSkills: { digest: "sha256:none", reason: "refused" } });
+  assert.deepEqual(refused.at(-1), { kind: "developer_skill", digest: "sha256:none", reason: "refused" });
+  assert.doesNotThrow(() => buildPolicyAdmission({ decision: "admit", evidence: both }));
+});
+
 test("citeAdmissionEvidence cites the newest 16 tainting tool results as ingress, never as retrieve", () => {
   const digests = Array.from({ length: 17 }, (_, i) => `sha256:${String(i).padStart(64, "0")}`);
   const cited = citeAdmissionEvidence({ ingress: digests }).filter((c) => c.kind !== EVIDENCE_KIND.memory);

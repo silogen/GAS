@@ -17,7 +17,9 @@
 // --prompt-cwd DIR (the directory the harness runs in: a guest's own, for the
 // harness in the session VM), else --workdir; GAS_SKILLS=on
 // sets GAS_SKILLS_STATE and, when the set passed every check, GAS_SKILLS_FILE,
-// its list. These files are what every harness gets; its job script passes
+// its list; GAS_DEVELOPER_SKILLS=on sets GAS_DEVELOPER_SKILLS_STATE and, when
+// at least one of the developer's skills passed, GAS_DEVELOPER_SKILLS_FILE.
+// These files are what every harness gets; its job script passes
 // them its own way (claude_job.sh: --system-prompt, --append-system-prompt).
 // With --mcp-config it writes FILE.launch.json, the same config with
 // GAS_HARNESS_LAUNCH in the env of a stdio axis server, and sets
@@ -47,6 +49,7 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
 import { approvalClientFromEnv } from "../gateway/approval_client.js";
+import { developerSkillsConfig, planDeveloperSkills } from "../shared/developer_skills.js";
 import { isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
@@ -144,6 +147,7 @@ async function main(argv) {
     memoryMode = projectMemoryMode(env);
     prompt = planPrompt(env, { cwd: promptCwd, date: opt("--date") || today(), runTool: runTool(env) });
     skillsConfig(env);
+    developerSkillsConfig(env);
   } catch (e) {
     console.error(`[harness-launch] ${e.message}`);
     return 2;
@@ -237,6 +241,18 @@ async function main(argv) {
     out.push(`GAS_SKILLS_STATE=${quote(skills.state)}`);
     if (text) out.push(`GAS_SKILLS_FILE=${quote(fileFor("skills.md", text))}`);
   }
+  const developer = await planDeveloperSkills({
+    env,
+    workdir,
+    ...pins(env, env.AUDIT_DB || "./audit.db"),
+    takenNames: skills?.state === "loaded" ? skills.skills : [],
+  });
+  if (developer) {
+    const { text, ...kept } = developer;
+    record.developer_skills = kept;
+    out.push(`GAS_DEVELOPER_SKILLS_STATE=${quote(developer.state)}`);
+    if (text) out.push(`GAS_DEVELOPER_SKILLS_FILE=${quote(fileFor("developer-skills.md", text))}`);
+  }
   let harness = null;
   if (opt("--harness-version") !== undefined) {
     harness = placeRelease(opt("--harness") || "claude-code", opt("--harness-version"), env);
@@ -246,7 +262,11 @@ async function main(argv) {
   // started at, so the work is pinned with the hop on, memory or not. Memory
   // from GAS_PROJECT_MEMORY_REF names a commit for the memory only, and does
   // not pin the work.
-  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && !["work_start", "work"].includes(memory?.pinned_by)) {
+  if (
+    String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" &&
+    !["work_start", "work"].includes(memory?.pinned_by) &&
+    !["work_start", "work"].includes(developer?.pinned_by)
+  ) {
     record.work_pin = pinWork({ workdir, ...pins(env, env.AUDIT_DB || "./audit.db") });
   }
   const launch = JSON.stringify(record);
@@ -270,6 +290,10 @@ async function main(argv) {
         : " memory=off") +
       ` prompt=${prompt.mode}` +
       (skills ? ` skills=${skills.state}${skills.reason ? ` (${skills.reason})` : ""}${skills.skills?.length ? ` ${skills.skills.join(",")}` : ""}` : "") +
+      (developer
+        ? ` developer_skills=${developer.state}${developer.reason ? ` (${developer.reason})` : ""}` +
+          (developer.skills?.length ? ` ${developer.skills.map((s) => `${s.name}:${s.source}:${s.state}`).join(",")}` : "")
+        : "") +
       (harness ? ` harness=${harness.name}@${harness.version ?? "?"} (${harness.release})` : ""),
   );
   if (harness && harness.release !== "pinned") {

@@ -127,9 +127,12 @@ axis_planning_on() {
 }
 
 # Whether this launch looks for GAS's skill set (stack/shared/skills.js):
-# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR.
+# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR; or
+# for the developer's own (stack/shared/developer_skills.js):
+# GAS_DEVELOPER_SKILLS=on.
 axis_skills_on() {
-  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; }
+  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; } ||
+    [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]
 }
 
 # GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
@@ -290,9 +293,9 @@ axis_product_launch_prep() {
 }
 
 # What a launch appends to Claude Code's system prompt, as claude_job.sh does
-# for a host launch: the project memory, then GAS's skills list, with a blank
-# line between.
-#   axis_append_text MEMORY_FILE SKILLS_FILE
+# for a host launch: the project memory, then GAS's skills list, then the
+# developer's skills list, with a blank line between.
+#   axis_append_text MEMORY_FILE SKILLS_FILE DEVELOPER_SKILLS_FILE
 axis_append_text() {
   local text="" f
   for f in "$@"; do
@@ -404,11 +407,12 @@ axis_guest_launch() {
     }
     GAS_PROJECT_MEMORY_FILE=""
     GAS_SKILLS_FILE=""
+    GAS_DEVELOPER_SKILLS_FILE=""
     GAS_SYSTEM_PROMPT_FILE=""
     eval "$launch"
-    AXIS_GUEST_APPEND="$(axis_append_text "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE")"
+    AXIS_GUEST_APPEND="$(axis_append_text "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_DEVELOPER_SKILLS_FILE")"
     [ -n "$GAS_SYSTEM_PROMPT_FILE" ] && text="$(cat "$GAS_SYSTEM_PROMPT_FILE")"
-    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
+    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_DEVELOPER_SKILLS_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
       [ -n "$f" ] && rm -rf "$(dirname "$f")"
     done
   fi

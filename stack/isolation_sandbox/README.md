@@ -446,6 +446,37 @@ same set and its pin:
   listed. Without `skills_source` there is no skills drive and neither field.
 - Only the firecracker backend takes `skills_source`.
 
+### The developer's skills
+
+GAS's launcher can also list the developer's own skills (`GAS_DEVELOPER_SKILLS`),
+which differ from one session to the next. A helper started with
+
+```json
+"backend": { "kind": "firecracker", "developer_skills": true }
+```
+
+builds the skills drive per sandbox instead of sharing one:
+
+- **The request.** `create` may carry `developer_skills`: the set's `digest`
+  (the pin above) and its `entries`, each folder (`{ "path", "dir": true }`)
+  and each file with its text and whether it is executable. Paths are
+  relative, name by name, with no `..`, `.`, empty name or `\`.
+- **The drive.** The helper copies GAS's set (the startup copy, checked again
+  against `skills_digest`) and writes the request's set under `.developer`,
+  with the same limits, hashes what it wrote, and packs both into the
+  sandbox's own `skills.ext4`, labelled `skills`, so the guest mounts it at
+  `/skills` as before and the developer's set is at `/skills/.developer`.
+  Every VM has the drive, empty with neither set; the view, when configured,
+  comes after it. A snapshot clone opens its own drive, as it does its
+  workspace.
+- **A refused set.** A request set that does not hash to its digest, or
+  breaks a limit, is left out, not fatal: the sandbox gets GAS's set alone and
+  the handle says why in `image.developer_skills_refused`. Otherwise
+  `image.developer_skills_digest` names what the drive holds. `describe`
+  reports `image.developer_skills: true`, which GAS's launcher asks before it
+  lists any.
+- Neither the guest nor the runner changes: the drive is the same `vde`.
+
 ## Run it
 
 Local, no KVM. The runner runs as a host process, which is **not isolated**. A

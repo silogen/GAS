@@ -19,7 +19,7 @@ use std::{
 };
 
 use sandbox_protocol::{
-    read_json_line, ImageRef, RunnerTemplateReady, GUEST_HARNESS_GID, GUEST_HARNESS_UID,
+    read_json_line, ImageRef, RunnerTemplateReady, SkillSetSpec, GUEST_HARNESS_GID, GUEST_HARNESS_UID,
     GUEST_TOOL_GID, GUEST_TOOL_UID, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
     TERMINAL_VSOCK_PORT, VIEW_DRIVE_LABEL,
 };
@@ -60,7 +60,8 @@ const TOKEN_DRIVE: &str = "token.img";
 /// Read-only harness tree, one image for every VM like the rootfs.
 /// Firecracker `is_read_only: true`; guest mounts `ro`.
 const HARNESS_DRIVE: &str = "harness.ext4";
-/// Read-only skill set, one image for every VM; only when `skills_source` is set.
+/// Read-only skill set, one image for every VM; only when `skills_source` is
+/// set. With `developer_skills`, each sandbox's own, in its dir.
 const SKILLS_DRIVE: &str = "skills.ext4";
 /// The set is at most `skills::MAX_TOTAL_BYTES` in `skills::MAX_FILES` files.
 const SKILLS_SIZE_MIB: u64 = 8;
@@ -90,6 +91,8 @@ pub struct LaunchRequest<'a> {
     pub boot_timeout: Duration,
     /// When set, splice guest harness vsock to this gateway HTTP unix socket.
     pub harness_http_unix: Option<&'a Path>,
+    /// The developer's skill set for this sandbox's skills drive.
+    pub developer_skills: Option<&'a SkillSetSpec>,
 }
 
 pub struct Launched {
@@ -98,6 +101,9 @@ pub struct Launched {
     /// The terminal port a harness on a `tty` is relayed on; `None` where
     /// the backend has none (a container, the snapshot template).
     pub terminal: Option<UnixListener>,
+    /// What became of the request's developer skill set: its digest on the
+    /// drive, or why it is not there. `None` where the backend takes none.
+    pub developer_skills: Option<Result<String, String>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -210,6 +216,7 @@ impl Backend {
                 }
                 let (template, (skills_digest, skills_refused)) =
                     build_candidate_state(&mut fc, state_dir, boot_timeout).await?;
+                let developer_skills = fc.developer_skills;
                 Ok(Self::Firecracker {
                     config: fc,
                     image: ImageRef {
@@ -217,6 +224,8 @@ impl Backend {
                         rootfs_sha256: Some(rootfs),
                         skills_digest,
                         skills_refused,
+                        developer_skills,
+                        ..ImageRef::default()
                     },
                     template,
                 })
@@ -344,7 +353,7 @@ async fn boot_firecracker(
     vm_config: &serde_json::Value,
     request: &LaunchRequest<'_>,
 ) -> Result<Launched, HelperError> {
-    prepare_drives(config, request).await?;
+    let developer_skills = prepare_drives(config, request).await?;
     write_private(
         &dir.join("vm.json"),
         &serde_json::to_vec_pretty(vm_config).map_err(internal)?,
@@ -359,7 +368,10 @@ async fn boot_firecracker(
     let process = command
         .spawn()
         .map_err(|error| HelperError::Unavailable(format!("spawn firecracker: {error}")))?;
-    accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await
+    let mut launched =
+        accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await?;
+    launched.developer_skills = developer_skills;
+    Ok(launched)
 }
 
 /// Restores a fresh VM from the template's snapshot. Its memory is mapped
@@ -372,7 +384,7 @@ async fn restore_firecracker(
 ) -> Result<Launched, HelperError> {
     let started = Instant::now();
     let dir = request.dir;
-    prepare_drives(config, request).await?;
+    let developer_skills = prepare_drives(config, request).await?;
     let sockets = SocketDir::open(dir)?;
     let (listener, listener_path) = runner_listener(&sockets, dir)?;
     if let Some(http) = request.harness_http_unix {
@@ -417,6 +429,7 @@ async fn restore_firecracker(
         .max(Duration::from_secs(1));
     let mut launched = accept_runner(listener, &listener_path, process, remaining, dir).await?;
     launched.terminal = Some(terminal);
+    launched.developer_skills = developer_skills;
     Ok(launched)
 }
 
@@ -440,6 +453,7 @@ async fn build_template(
         workspace_source: None,
         boot_timeout,
         harness_http_unix: None,
+        developer_skills: None,
     };
     let failed = |error: HelperError| {
         HelperError::Config(format!(
@@ -507,6 +521,7 @@ async fn build_template(
         WORKSPACE_DRIVE,
         VIEW_DRIVE,
         TOKEN_DRIVE,
+        SKILLS_DRIVE,
         "pid",
         "api.sock",
         VSOCK_SOCKET,
@@ -524,10 +539,12 @@ async fn build_template(
     Ok(Template { snapshot, memory })
 }
 
+/// Writes the sandbox's own drives, and returns what became of the request's
+/// developer skill set (see [`Launched::developer_skills`]).
 async fn prepare_drives(
     config: &FirecrackerConfig,
     request: &LaunchRequest<'_>,
-) -> Result<(), HelperError> {
+) -> Result<Option<Result<String, String>>, HelperError> {
     build_workspace_image(
         config,
         &request.dir.join(WORKSPACE_DRIVE),
@@ -537,6 +554,11 @@ async fn prepare_drives(
     if config.view_drive {
         build_view_image(config, &request.dir.join(VIEW_DRIVE)).await?;
     }
+    let developer_skills = if config.developer_skills {
+        build_session_skills(config, request.dir, request.developer_skills).await?
+    } else {
+        None
+    };
     // The token travels on its own root-only block device rather than the
     // kernel command line, which every guest process can read. The host
     // time rides along: a clone's clock otherwise resumes at the moment the
@@ -547,7 +569,90 @@ async fn prepare_drives(
     write_private(
         &request.dir.join(TOKEN_DRIVE),
         &token_drive(request.token, now),
-    )
+    )?;
+    Ok(developer_skills)
+}
+
+/// Packs this sandbox's skills drive: GAS's set, copied again from the copy
+/// the helper hashed at start, at its root, and the developer's set under
+/// [`crate::skills::DEVELOPER_DIR`]. A developer set that is refused or does
+/// not hash to its digest stays off the drive, which then holds GAS's set
+/// alone; only a failure to pack the drive stops the sandbox.
+async fn build_session_skills(
+    config: &FirecrackerConfig,
+    dir: &Path,
+    set: Option<&SkillSetSpec>,
+) -> Result<Option<Result<String, String>>, HelperError> {
+    let tree = dir.join("skills-tree");
+    let source = dir.join("skills-developer");
+    let staged = stage_session_skills(
+        config.skills_tree.as_deref().map(|(tree, digest)| (tree.as_path(), digest.as_str())),
+        set,
+        &source,
+        &tree,
+    );
+    let packed = match staged {
+        Ok(outcome) => build_skills_image(config, &dir.join(SKILLS_DRIVE), &tree)
+            .await
+            .map(|()| outcome),
+        Err(error) => Err(error),
+    };
+    let _ = fs::remove_dir_all(&tree);
+    let _ = fs::remove_dir_all(&source);
+    packed
+}
+
+/// The tree [`build_session_skills`] packs; see there.
+fn stage_session_skills(
+    gas: Option<(&Path, &str)>,
+    set: Option<&SkillSetSpec>,
+    source: &Path,
+    tree: &Path,
+) -> Result<Option<Result<String, String>>, HelperError> {
+    if let Some((from, digest)) = gas {
+        let copied = crate::skills::stage(from, tree)
+            .map_err(|reason| HelperError::Unavailable(format!("GAS's skill set: {reason}")))?;
+        if !copied.eq_ignore_ascii_case(digest) {
+            return Err(HelperError::Unavailable(format!(
+                "GAS's skill set changed since the helper started: {copied}, not {digest}"
+            )));
+        }
+    } else {
+        crate::skills::make_dir(tree).map_err(HelperError::Internal)?;
+    }
+    let Some(set) = set else {
+        return Ok(None);
+    };
+    let developer = tree.join(crate::skills::DEVELOPER_DIR);
+    if fs::symlink_metadata(&developer).is_ok() {
+        return Ok(Some(Err(format!(
+            "GAS's skill set has its own {}",
+            crate::skills::DEVELOPER_DIR
+        ))));
+    }
+    let outcome = if crate::config::is_tree_digest(&set.digest) {
+        crate::skills::write_set(set, source)
+            .and_then(|()| crate::skills::stage(source, &developer))
+            .and_then(|digest| {
+                if digest.eq_ignore_ascii_case(&set.digest) {
+                    Ok(digest)
+                } else {
+                    Err(format!(
+                        "developer skills digest mismatch: expected {}, found {digest}",
+                        set.digest
+                    ))
+                }
+            })
+    } else {
+        Err(format!(
+            "developer skills digest must be sha256:<64 hex>, got {:?}",
+            set.digest.chars().take(80).collect::<String>()
+        ))
+    };
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&developer);
+    }
+    Ok(Some(outcome))
 }
 
 /// Builds the shared harness image, the skills image when configured, and,
@@ -569,6 +674,9 @@ async fn build_candidate_state(
             Skills::Unset => (None, None),
             Skills::Packed { image, digest } => {
                 fc.skills_image = Some(image);
+                if fc.developer_skills {
+                    fc.skills_tree = Some(Box::new((state_dir.join(SKILLS_DIR).join("tree"), digest.clone())));
+                }
                 (Some(digest), None)
             }
             Skills::Refused(reason) => (None, Some(reason)),
@@ -585,6 +693,7 @@ async fn build_candidate_state(
         return built;
     };
     fc.skills_image = None;
+    fc.skills_tree = None;
     let _ = fs::remove_dir_all(state_dir.join(HARNESS_DIR));
     let _ = fs::remove_dir_all(state_dir.join(SKILLS_DIR));
     let template = state_dir.join(TEMPLATE_DIR);
@@ -664,7 +773,10 @@ async fn build_shared_skills(
         .map_err(|error| HelperError::Config(format!("skills dir: {error}")))?;
     let tree = dir.join("tree");
     let packed = pack_skills(config, source, pin, dir, &tree).await;
-    let _ = fs::remove_dir_all(&tree);
+    // With developer_skills each sandbox's drive is packed from this copy.
+    if packed.is_err() || !config.developer_skills {
+        let _ = fs::remove_dir_all(&tree);
+    }
     match packed {
         Ok((image, digest)) => {
             tracing::info!(
@@ -789,7 +901,7 @@ fn jail_args(
     bind("--ro-bind", &config.kernel, JAIL_KERNEL);
     bind("--ro-bind", &config.rootfs, JAIL_ROOTFS);
     bind("--ro-bind", &config.harness_image, JAIL_HARNESS);
-    if let Some(skills) = &config.skills_image {
+    if let Some(skills) = config.skills_image.as_ref().filter(|_| !config.developer_skills) {
         bind("--ro-bind", skills, JAIL_SKILLS);
     }
     bind("--bind", dir, JAIL_SANDBOX);
@@ -905,12 +1017,16 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
         json!({"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true}),
         json!({"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true}),
     ];
-    if let Some(skills) = &config.skills_image {
-        let skills = if config.jail.enabled {
-            PathBuf::from(JAIL_SKILLS)
-        } else {
-            skills.clone()
-        };
+    // With developer_skills every VM has the drive, each its own: relative to
+    // the sandbox dir, so a clone of the template opens its own.
+    let skills = if config.developer_skills {
+        Some(PathBuf::from(SKILLS_DRIVE))
+    } else if config.jail.enabled {
+        config.skills_image.as_ref().map(|_| PathBuf::from(JAIL_SKILLS))
+    } else {
+        config.skills_image.clone()
+    };
+    if let Some(skills) = skills {
         drives.push(
             json!({"drive_id": "skills", "path_on_host": skills, "is_root_device": false, "is_read_only": true}),
         );
@@ -1202,6 +1318,7 @@ pub(crate) async fn accept_runner(
             process,
             stream,
             terminal: None,
+            developer_skills: None,
         }),
         Ok(Err(error)) => {
             let _ = process.kill().await;
@@ -1325,6 +1442,8 @@ mod tests {
             skills_source: None,
             skills_digest: None,
             skills_image: None,
+            developer_skills: false,
+            skills_tree: None,
             mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
             boot_args_extra: String::new(),
             snapshot_template: false,
@@ -1438,6 +1557,110 @@ mod tests {
             binds.contains(&"/state/sbx-skills/skills.ext4 /skills.ext4".to_owned()),
             "{binds:?}"
         );
+    }
+
+    #[test]
+    fn with_developer_skills_every_vm_has_its_own_skills_drive() {
+        let config = FirecrackerConfig { developer_skills: true, view_drive: true, ..fc_config() };
+        for template in [false, true] {
+            let vm = vm_config(&config, template);
+            let drives = vm["drives"].as_array().unwrap();
+            let ids: Vec<&str> = drives.iter().map(|d| d["drive_id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["rootfs", "workspace", "token", "harness", "skills", "view"], "vde, with no set of GAS's too");
+            assert_eq!(drives[4]["path_on_host"], SKILLS_DRIVE, "relative to the sandbox dir, so each clone opens its own");
+            assert_eq!(drives[4]["is_read_only"], true);
+        }
+        let jailed = FirecrackerConfig {
+            developer_skills: true,
+            skills_image: Some("/state/sbx-skills/skills.ext4".into()),
+            jail: crate::config::JailConfig { enabled: true, ..Default::default() },
+            ..fc_config()
+        };
+        assert_eq!(vm_config(&jailed, false)["drives"][4]["path_on_host"], SKILLS_DRIVE);
+        let args = jail_args(&jailed, Path::new("/state/sbx-1"), None);
+        assert!(!args.iter().any(|a| a == JAIL_SKILLS), "the shared image is not the VM's drive");
+    }
+
+    fn developer_set(dir: &Path, script: &str) -> SkillSetSpec {
+        let spec = |digest: String| SkillSetSpec {
+            digest,
+            entries: vec![
+                sandbox_protocol::SkillSetEntry { path: "lint".into(), dir: true, executable: false, text: None },
+                sandbox_protocol::SkillSetEntry {
+                    path: "lint/SKILL.md".into(),
+                    dir: false,
+                    executable: false,
+                    text: Some("---\nname: lint\ndescription: Lint it.\n---\n".into()),
+                },
+                sandbox_protocol::SkillSetEntry { path: "lint/run.sh".into(), dir: false, executable: true, text: Some(script.into()) },
+            ],
+        };
+        crate::skills::write_set(&spec(String::new()), &dir.join("probe")).unwrap();
+        let digest = crate::skills::stage(&dir.join("probe"), &dir.join("probe-tree")).unwrap();
+        spec(digest)
+    }
+
+    #[test]
+    fn a_sandbox_s_skills_tree_holds_gas_s_set_and_the_developer_s_beside_it() {
+        let dir = std::env::temp_dir().join(format!("sbx-session-skills-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("gas/review")).unwrap();
+        fs::write(dir.join("gas/review/SKILL.md"), "---\nname: review\ndescription: Review it.\n---\n").unwrap();
+        let gas = crate::skills::stage(&dir.join("gas"), &dir.join("gas-tree")).unwrap();
+        let gas_tree = dir.join("gas-tree");
+        let set = developer_set(&dir, "#!/bin/sh\necho lint\n");
+
+        let tree = dir.join("t1");
+        let out = stage_session_skills(Some((&gas_tree, &gas)), Some(&set), &dir.join("s1"), &tree).unwrap();
+        assert_eq!(out, Some(Ok(set.digest.clone())));
+        assert!(tree.join("review/SKILL.md").is_file() && tree.join(".developer/lint/run.sh").is_file());
+
+        let mut wrong = set.clone();
+        wrong.digest = gas.clone();
+        let tree = dir.join("t2");
+        let out = stage_session_skills(Some((&gas_tree, &gas)), Some(&wrong), &dir.join("s2"), &tree).unwrap();
+        assert!(matches!(&out, Some(Err(why)) if why.contains("developer skills digest mismatch")), "{out:?}");
+        assert!(tree.join("review/SKILL.md").is_file() && !tree.join(".developer").exists(), "GAS's set alone");
+
+        let mut bad = set.clone();
+        bad.entries.push(sandbox_protocol::SkillSetEntry { path: "../escape".into(), dir: false, executable: false, text: Some("x".into()) });
+        let out = stage_session_skills(None, Some(&bad), &dir.join("s3"), &dir.join("t3")).unwrap();
+        assert!(matches!(&out, Some(Err(why)) if why.contains("bad_name")), "{out:?}");
+        assert!(!dir.join("escape").exists() && !dir.join("t3/.developer").exists());
+
+        let out = stage_session_skills(None, None, &dir.join("s4"), &dir.join("t4")).unwrap();
+        assert_eq!(out, None);
+        assert!(dir.join("t4").is_dir(), "an empty drive still has its root");
+
+        assert!(stage_session_skills(Some((&gas_tree, &set.digest)), None, &dir.join("s5"), &dir.join("t5")).is_err(),
+            "a copy of GAS's set that no longer hashes to its digest stops the sandbox");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_s_skills_drive_is_packed_with_both_sets() {
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sbx-session-drive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sbx")).unwrap();
+        let set = developer_set(&dir, "#!/bin/sh\necho lint\n");
+        let config = FirecrackerConfig { developer_skills: true, ..fc_config() };
+        let out = build_session_skills(&config, &dir.join("sbx"), Some(&set)).await.unwrap();
+        assert_eq!(out, Some(Ok(set.digest.clone())));
+        let image = dir.join("sbx").join(SKILLS_DRIVE);
+        let ask = |request: &str| {
+            let out = std::process::Command::new(debugfs).args(["-R", request]).arg(&image).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(ask("stats").contains("Filesystem volume name:   skills"), "{}", ask("stats"));
+        assert!(ask("ls -l /.developer/lint").contains("run.sh"), "{}", ask("ls -l /.developer/lint"));
+        assert!(!dir.join("sbx/skills-tree").exists() && !dir.join("sbx/skills-developer").exists(), "only the image stays");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

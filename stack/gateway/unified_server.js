@@ -151,7 +151,8 @@ import {
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
-import { harnessLaunchFromEnv, projectMemoryTaint } from "../shared/harness_launch.js";
+import { developerSkillsTaint, harnessLaunchFromEnv, projectMemoryTaint } from "../shared/harness_launch.js";
+import { unrecordedDeveloperSkills } from "../shared/developer_skills.js";
 import { unrecordedMemory } from "../shared/project_memory.js";
 import { unrecordedSkills } from "../shared/skills.js";
 import { toolNaming, userText } from "../shared/harness_profile.js";
@@ -647,6 +648,15 @@ export function createUnifiedGateway({
             taintSession(identity.session, currentTurn, memoryTaint);
           } catch (e) {
             log("project memory taint not recorded:", e.message || e);
+          }
+        }
+        // The same for the project's skills from such a commit.
+        const skillsTaint = developerSkillsTaint(harnessLaunch);
+        if (skillsTaint) {
+          try {
+            taintSession(identity.session, currentTurn, skillsTaint);
+          } catch (e) {
+            log("project skills taint not recorded:", e.message || e);
           }
         }
         if (dcSession) await dcSession.start();
@@ -1565,11 +1575,18 @@ export function createUnifiedGateway({
   const recordedMemory = harnessLaunch?.project_memory?.state === "loaded" ? harnessLaunch.project_memory : null;
   // The same for a GAS skills list (shared/skills.js) the record does not account for.
   const recordedSkills = harnessLaunch?.skills?.state === "loaded" ? harnessLaunch.skills : null;
+  // And for a developer skills list (shared/developer_skills.js).
+  const recordedDeveloperSkills = harnessLaunch?.developer_skills?.state === "loaded" ? harnessLaunch.developer_skills : null;
   const memoryBlocksSeen = new Set();
   function checkSystemMemory(_session, turn, texts) {
     const unrecorded = [
       ...unrecordedMemory(texts, recordedMemory).map((digest) => ({ digest, reason: "project_memory_unrecorded", source_class: "project_memory" })),
       ...unrecordedSkills(texts, recordedSkills).map((digest) => ({ digest, reason: "skills_unrecorded", source_class: "skills" })),
+      ...unrecordedDeveloperSkills(texts, recordedDeveloperSkills).map((digest) => ({
+        digest,
+        reason: "developer_skills_unrecorded",
+        source_class: "developer_skills",
+      })),
     ];
     for (const { digest, reason, source_class } of unrecorded) {
       if (memoryBlocksSeen.has(digest)) continue;

@@ -40,7 +40,7 @@ import {
 import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
-import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
+import { developerSkillsTaint, harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
 import { sessionHarness } from "../../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -181,6 +181,13 @@ function bindConversation() {
 if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
   log(
     "refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF, " +
+      "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
+  );
+  process.exit(2);
+}
+if (developerSkillsTaint(harnessLaunchFromEnv(process.env))) {
+  log(
+    "refusing to start: the launch passed project skills from a commit nobody named by GAS_PROJECT_MEMORY_REF, " +
       "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
   );
   process.exit(2);

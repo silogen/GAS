@@ -98,9 +98,10 @@ case "$_CC_VERSION" in "$CLAUDE_KNOWN_GOOD (Claude Code)"*) _CC_PINNED=1 ;; esac
 # --bare); GAS_PROJECT_MEMORY=on passes the repository's CLAUDE.md, read from the
 # work's pinned commit and screened; GAS_HARNESS_PROMPT picks the system prompt
 # (GAS's by default), and GAS's pinned skill set is listed when one is installed
-# (GAS_SKILLS, axis_skills_on). GAS writes the same files for
-# any harness; this adapter passes GAS's prompt with --system-prompt and the
-# memory and skills list, in that order, with --append-system-prompt. The record
+# (GAS_SKILLS, axis_skills_on), as are the developer's own skills with
+# GAS_DEVELOPER_SKILLS=on when calls run in the session VM. GAS writes the same
+# files for any harness; this adapter passes GAS's prompt with --system-prompt
+# and the memory and the skills lists, in that order, with --append-system-prompt. The record
 # goes to the connector, which writes it on axis.session_start.
 _CC_APPEND=()
 if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] ||
@@ -111,13 +112,13 @@ if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] ||
   eval "$_launch"
   MCP_JSON="$GAS_MCP_CONFIG"
   _append=""
-  for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}"; do
+  for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}" "${GAS_DEVELOPER_SKILLS_FILE:-}"; do
     [ -n "$_f" ] && _append="${_append:+$_append$'\n\n'}$(cat "$_f")"
   done
   [ -n "$_append" ] && _CC_APPEND=(--append-system-prompt "$_append")
 fi
 axis_isolation_flags || exit 2
-for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}" "${GAS_SYSTEM_PROMPT_FILE:-}"; do
+for _f in "${GAS_PROJECT_MEMORY_FILE:-}" "${GAS_SKILLS_FILE:-}" "${GAS_DEVELOPER_SKILLS_FILE:-}" "${GAS_SYSTEM_PROMPT_FILE:-}"; do
   [ -n "$_f" ] && rm -rf "$(dirname "$_f")"
 done
 

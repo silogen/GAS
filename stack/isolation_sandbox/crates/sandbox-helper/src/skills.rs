@@ -6,7 +6,8 @@
 //! is hashed the way GAS's launcher pins the set (`GAS_SKILLS_DIGEST`), so the
 //! drive holds the bytes that were hashed and nothing read later. Folders and
 //! regular files only, within the launcher's limits: a link, a device or a set
-//! past a limit is refused, never packed.
+//! past a limit is refused, never packed. The developer's set comes in the
+//! create request instead ([`write_set`]) and is staged the same way.
 
 use std::{
     fmt::Write as _,
@@ -16,6 +17,7 @@ use std::{
     path::Path,
 };
 
+use sandbox_protocol::SkillSetSpec;
 use sha2::{Digest, Sha256};
 
 /// The launcher's limits: past them it refuses the set too.
@@ -143,8 +145,54 @@ impl Walk {
     }
 }
 
+/// The folder of the skills drive that holds the developer's set (GAS's
+/// launcher's `DEVELOPER_DIR`).
+pub const DEVELOPER_DIR: &str = ".developer";
+
+/// Writes a set sent in a request into `root`, a folder this creates, so
+/// [`stage`] can then copy and hash it like a set on disk. Every entry's
+/// parent must come before it; a path that leaves the set, a name `stage`
+/// would refuse, a file with no text or a folder with text is refused.
+pub fn write_set(set: &SkillSetSpec, root: &Path) -> Result<(), String> {
+    make_dir(root)?;
+    for entry in &set.entries {
+        let path = entry.path.as_str();
+        let parts: Vec<&str> = path.split('/').collect();
+        if path.is_empty()
+            || parts.len() > MAX_DEPTH + 1
+            || parts.iter().any(|p| {
+                p.is_empty()
+                    || *p == "."
+                    || *p == ".."
+                    || p.chars().any(|c| c <= '\u{1f}' || c == '\\')
+            })
+        {
+            return Err(format!("bad_name: {path:?}"));
+        }
+        let to = root.join(path);
+        if !to.parent().is_some_and(Path::is_dir) {
+            return Err(format!("no_parent: {path}"));
+        }
+        match (entry.dir, &entry.text) {
+            (true, None) => make_dir(&to)?,
+            (false, Some(text)) => {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)
+                    .map_err(|error| format!("copy {path}: {error}"))?;
+                file.write_all(text.as_bytes())
+                    .map_err(|error| format!("copy {path}: {error}"))?;
+                set_mode(&file, if entry.executable { 0o755 } else { 0o644 }, path)?;
+            }
+            _ => return Err(format!("bad_entry: {path}")),
+        }
+    }
+    Ok(())
+}
+
 /// A folder of the copy, 0755 whatever the umask: the guest's tool uid reads it.
-fn make_dir(path: &Path) -> Result<(), String> {
+pub fn make_dir(path: &Path) -> Result<(), String> {
     let what = |error| format!("copy {}: {error}", path.display());
     DirBuilder::new().mode(0o755).create(path).map_err(what)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(what)
@@ -337,6 +385,69 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    fn entry(path: &str, dir: bool, executable: bool, text: Option<&str>) -> sandbox_protocol::SkillSetEntry {
+        sandbox_protocol::SkillSetEntry {
+            path: path.into(),
+            dir,
+            executable,
+            text: text.map(Into::into),
+        }
+    }
+
+    /// A set sent in a request stages to the digest the same files on disk
+    /// stage to, which is the digest GAS's launcher computes for them.
+    #[test]
+    fn a_set_sent_in_a_request_stages_like_the_same_files_on_disk() {
+        let dir = scratch("written");
+        let set = SkillSetSpec {
+            digest: String::new(),
+            entries: vec![
+                entry("lint", true, false, None),
+                entry("lint/SKILL.md", false, false, Some("---\nname: lint\ndescription: Lint it.\n---\n")),
+                entry("lint/scripts", true, false, None),
+                entry("lint/scripts/run.sh", false, true, Some("#!/bin/sh\necho lint\n")),
+            ],
+        };
+        write_set(&set, &dir.join("sent")).unwrap();
+        let sent = stage(&dir.join("sent"), &dir.join("tree-sent")).unwrap();
+        let disk = dir.join("set");
+        put(&disk, "lint/SKILL.md", "---\nname: lint\ndescription: Lint it.\n---\n", 0o644);
+        put(&disk, "lint/scripts/run.sh", "#!/bin/sh\necho lint\n", 0o700);
+        assert_eq!(sent, stage(&disk, &dir.join("tree-disk")).unwrap());
+        assert_eq!(
+            sent,
+            "sha256:4bc5f19f76f933eedcaf64aa852fc0cdd36c76006dacfc9162d996f11b86386a",
+            "the launcher's digest of this set (shared/developer_skills.test.js)"
+        );
+        assert_eq!(mode_of(&dir.join("tree-sent/lint/scripts/run.sh")), 0o755);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_set_sent_in_a_request_stays_in_its_folder() {
+        for (name, entries, want) in [
+            ("dotdot", vec![entry("../x", false, false, Some("x"))], "bad_name"),
+            ("abs", vec![entry("/etc/x", false, false, Some("x"))], "bad_name"),
+            ("dot", vec![entry("a/./b", false, false, Some("x"))], "bad_name"),
+            ("nl", vec![entry("a\nb", false, false, Some("x"))], "bad_name"),
+            ("orphan", vec![entry("a/b", false, false, Some("x"))], "no_parent: a/b"),
+            ("no-text", vec![entry("a", false, false, None)], "bad_entry: a"),
+            ("dir-text", vec![entry("a", true, false, Some("x"))], "bad_entry: a"),
+            (
+                "twice",
+                vec![entry("a", false, false, Some("x")), entry("a", false, false, Some("y"))],
+                "copy a",
+            ),
+        ] {
+            let dir = scratch(name);
+            let set = SkillSetSpec { digest: String::new(), entries };
+            let err = write_set(&set, &dir.join("sent")).unwrap_err();
+            assert!(err.contains(want), "{name}: {err}");
+            assert!(!dir.join("x").exists() && !Path::new("/etc/x").exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

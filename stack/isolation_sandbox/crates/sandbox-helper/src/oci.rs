@@ -89,10 +89,8 @@ pub async fn prepare(
         .map_err(|error| HelperError::Config(format!("oci runtime smoke test: {error}")))?;
     Ok((
         ImageRef {
-            kernel_sha256: None,
             rootfs_sha256: Some(id),
-            skills_digest: None,
-            skills_refused: None,
+            ..ImageRef::default()
         },
         label,
     ))

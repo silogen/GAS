@@ -131,6 +131,28 @@ test("bindInfo names the skill set the sandbox shows, or why it has none", async
   }
 });
 
+test("a developer skill set goes in the create request, and bindInfo names the one the drive holds or why it holds none", async () => {
+  const set = { digest: `sha256:${"d".repeat(64)}`, entries: [{ path: "lint", dir: true }, { path: "lint/SKILL.md", executable: false, text: "x" }] };
+  const handle = { ...HANDLE, image: { ...HANDLE.image, developer_skills_digest: set.digest } };
+  const helper = await fakeHelper(() => ok({ kind: "created", handle }));
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1", developerSkills: set });
+    assert.deepEqual(helper.requests[0].op.spec.developer_skills, set);
+    assert.deepEqual([sandbox.bindInfo().developer_skills_digest, sandbox.bindInfo().developer_skills_refused], [set.digest, null]);
+  } finally {
+    helper.close();
+  }
+  const refused = { ...HANDLE, image: { ...HANDLE.image, developer_skills_refused: "bad_name: \"../x\"" } };
+  const helper2 = await fakeHelper(() => ok({ kind: "created", handle: refused }));
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper2.socketPath, sessionId: "s1" });
+    assert.equal("developer_skills" in helper2.requests[0].op.spec, false, "no set, no field");
+    assert.deepEqual([sandbox.bindInfo().developer_skills_digest, sandbox.bindInfo().developer_skills_refused], [null, "bad_name: \"../x\""]);
+  } finally {
+    helper2.close();
+  }
+});
+
 test("describeHelper asks what every sandbox boots, before any exists", async () => {
   const info = { backend: "firecracker", assurance: "high", image: { kernel_sha256: "k", skills_refused: "symlink: a/b" } };
   const helper = await fakeHelper(({ op }) => (op.operation === "describe" ? ok({ kind: "described", helper: info }) : ok({ kind: "destroyed" })));
