@@ -117,7 +117,8 @@
 # private key, and a catalog whose github egress row names the repository and
 # its repository_id. --publish-repo, --publish-repository-id and --publish-ref
 # pin the catalog's one github row to them (remote origin), so a shipped
-# catalog serves too. The credential proxy then runs as gas-cred: neither the
+# catalog serves too; without --catalog they pin the one the upgrade keeps. The
+# credential proxy then runs as gas-cred: neither the
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
 #
@@ -588,9 +589,20 @@ esac
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
-  publish_src="${CATALOG:-$ETC/catalog.json}"
-  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
-  [ -n "$CATALOG" ] || FROM[CATALOG]=installed
+  # Without --catalog, the catalog the gateway runs: the one installed, or with
+  # none installed its default (production).
+  if [ -n "$CATALOG" ]; then
+    publish_src="$CATALOG"
+  elif [ -s "$ETC/catalog.json" ]; then
+    publish_src="$ETC/catalog.json"
+    FROM[CATALOG]=installed
+  else
+    publish_src="$("$NODE" --input-type=module -e "import { defaultCatalogPath } from '$STACK/shared/catalog.js'; console.log(defaultCatalogPath());")" \
+      || die "--publish-repo: cannot find the gateway's own catalog"
+    CATALOG_SHOWN="catalog/deskside.catalog.json (production)"
+    FROM[CATALOG]="none installed: the gateway's own"
+  fi
+  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin at $publish_src; give --catalog interactive|production|<file>"
   CATALOG_TMP="$(mktemp -d)"
   trap 'rm -rf "$CATALOG_TMP"' EXIT
   "$NODE" --input-type=module -e "

@@ -318,7 +318,8 @@ upgrade keeps the installed catalog, and a desk installed before the
 interactive catalog keeps the production one until `--catalog` says otherwise.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
-(remote `origin`), so no hand-written catalog is needed. The selector's label
+(remote `origin`), so no hand-written catalog is needed; on an upgrade without
+`--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,

@@ -120,6 +120,21 @@ test("in a release the installer checks the packed sandbox-helper and axis-chann
   assert.ok(verifyAt < text.indexOf('say "accounts"'), "before any account or file is written");
 });
 
+test("--publish-repo without --catalog pins the catalog the gateway runs: the installed one, else its own", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const block = text.slice(text.indexOf("# Without --catalog, the catalog the gateway runs"), text.indexOf('CATALOG_TMP="$(mktemp -d)"'));
+  const flag = block.indexOf('publish_src="$CATALOG"');
+  const installed = block.indexOf('publish_src="$ETC/catalog.json"');
+  const own = block.indexOf("defaultCatalogPath()");
+  assert.ok(flag > 0 && installed > flag && own > installed, "--catalog, then the installed catalog, then the gateway's own");
+  assert.ok(block.indexOf('-s "$ETC/catalog.json"') < installed, "an installed catalog only if it is there");
+  assert.equal((block.match(/\bdie\b/g) || []).length, 2, "refused only when the gateway's own cannot be found or is empty");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e",
+    `import { defaultCatalogPath } from ${JSON.stringify(new URL("../../shared/catalog.js", import.meta.url).href)}; console.log(defaultCatalogPath());`], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout.trim(), /catalog[\\/]deskside\.catalog\.json$/, "the production catalog the gateway runs with none installed");
+});
+
 test("a policy rewritten with its pin is the refusal the installer names", (t) => {
   const f = authorityFixture(t, { version: 1 });
   const run = () =>
