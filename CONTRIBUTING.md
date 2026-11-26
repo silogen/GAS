@@ -30,7 +30,7 @@ Many pull requests opened before these rules do not meet them yet. Merge those f
 
 ## Commit messages and titles
 
-Commit subjects and pull request titles follow [Conventional Commits](https://www.conventionalcommits.org/):
+Pull request titles follow [Conventional Commits](https://www.conventionalcommits.org/), and commit subjects should too:
 
 ```
 <type>(<area>): <short summary>
@@ -42,7 +42,7 @@ Commit subjects and pull request titles follow [Conventional Commits](https://ww
 - The area is required: the part of GAS the change is in, as in the history (`gateway`, `approver`, `installer`, `windows`, `threat-model`).
 - Keep the subject under 72 characters, in the imperative mood ("add", not "added" or "adds").
 - The body says why the change is needed and what behavior changes.
-- Every commit in the pull request follows it, not only the title: pull requests land as merge commits, so each commit reaches `main` as written.
+- The title must follow it. Commits should follow it too, since pull requests land as merge commits and each commit reaches `main` as written; a commit like "minor changes" is better squashed into the one it fixes. Nothing checks commit subjects, so this is a request, not a reason to hold a merge.
 
 Examples, from pull requests that used the old `area: summary` titles:
 
