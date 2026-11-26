@@ -7,7 +7,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import { SqliteSink } from "./sqlite_sink.js";
 import { inheritedSessions, workTaint } from "./work_taint.js";
 
 const tainted = (session, extra = {}) => ({ session, taint: { taint_id: `t-${session}`, reasons: ["outside_source"], tools: ["mcp__qa__ask"], cleared: null, ...extra } });
@@ -73,4 +77,58 @@ test("a delegate subagent's inherited_from names its parent, like inherited", ()
 
 test("rows without a session or a taint are skipped", () => {
   assert.deepEqual(holding([{ session: null, taint: { cleared: null } }, { session: "A", taint: null }, tainted("B")]), ["B"]);
+});
+
+// SqliteSink.taintHistory gives each session's newest row only. Every row the
+// gateway writes carries the session's whole taint so far (its `inherited`
+// list and its clear), so the newest one is enough for the fold.
+async function ledger(t) {
+  const dir = await mkdtemp(join(tmpdir(), "work-taint-sink-"));
+  const sink = new SqliteSink({ dbPath: join(dir, "audit.db") });
+  t.after(async () => {
+    sink.close?.();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const row = (session, taint) => ({ event: "axis.taint", time: Date.now() / 1000, campaign_id: "root-1", identity: { session }, taint });
+  const write = (rows) => sink.runInWriteTx(() => rows.forEach((r) => sink.insertEvent(row(r.session, r.taint))));
+  return { sink, write };
+}
+
+test("taintHistory gives each session's newest row, in ledger order, and nothing of another work", async (t) => {
+  const { sink, write } = await ledger(t);
+  write([
+    tainted("A", { generation: 1 }),
+    tainted("B", { generation: 1 }),
+    tainted("A", { generation: 2 }),
+    cleared("A", { generation: 2 }),
+  ]);
+  sink.emit({ event: "axis.taint", time: Date.now() / 1000, campaign_id: "root-2", identity: { session: "X" }, taint: tainted("X").taint });
+  assert.deepEqual(
+    sink.taintHistory("root-1").map((r) => [r.session, r.taint.generation, Boolean(r.taint.cleared)]),
+    [["B", 1, false], ["A", 2, true]],
+  );
+});
+
+test("the examples hold on newest rows only, as the gateway writes them", async (t) => {
+  const { sink, write } = await ledger(t);
+  write([tainted("A"), inherits("C", ["A"])]);
+  assert.deepEqual(holding(sink.taintHistory("root-1")), ["A", "C"]);
+  write([cleared("C", { inherited: [{ session: "A" }] })]);
+  assert.deepEqual(holding(sink.taintHistory("root-1")), [], "example 2: C's clear lifts A");
+  write([tainted("A")]);
+  assert.deepEqual(holding(sink.taintHistory("root-1")), ["A"], "example 3: A's later row taints the work again");
+});
+
+test("taintHistory counts sessions, not rows: a busy session is read, more than 5000 sessions are refused whole", async (t) => {
+  const { sink, write } = await ledger(t);
+  write(Array.from({ length: 6000 }, (_, i) => tainted("busy", { generation: i + 1 })));
+  const busy = sink.taintHistory("root-1");
+  assert.equal(busy.length, 1, "6000 rows of one session are one session");
+  assert.equal(busy[0].taint.generation, 6000, "its newest row");
+
+  write(Array.from({ length: 4999 }, (_, i) => tainted(`s-${i}`)));
+  assert.equal(sink.taintHistory("root-1").length, 5000, "5000 sessions are read whole");
+  write([tainted("one-more")]);
+  const over = sink.taintHistory("root-1");
+  assert.ok(over === null, `5001 sessions: no history, never the first 5000 of it (got ${over?.length} rows)`);
 });

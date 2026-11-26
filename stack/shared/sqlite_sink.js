@@ -76,7 +76,7 @@ import { movedMessage, readTombstone } from "./ledger_tombstone.js";
 
 const DEFAULT_DB = "./audit.db";
 const REGISTRY_HISTORY_ROWS = 2000;
-const TAINT_HISTORY_ROWS = 5000;
+const TAINT_HISTORY_SESSIONS = 5000;
 
 /** A new ledger starts 0600; SQLite gives its -wal and -shm the same mode. */
 function createPrivate(path) {
@@ -1279,18 +1279,24 @@ export class SqliteSink {
   }
 
   /**
-   * Every axis.taint row of one work, sub-agents' included, oldest first, each
-   * { session, taint } (shared/work_taint.js reads them). Null when the
-   * ledger cannot be read, or holds more than TAINT_HISTORY_ROWS of them, so
+   * The newest axis.taint row of each session on one work, sub-agents'
+   * included, oldest first, each { session, taint } (shared/work_taint.js
+   * reads them). Each row carries its session's whole taint so far, so the
+   * newest one is that session's state. Null when the ledger cannot be read,
+   * or the work has more than TAINT_HISTORY_SESSIONS sessions with a row, so
    * a history cut short is never taken as a whole one. Never throws.
    */
   taintHistory(campaign_id) {
     if (!this.#db || !campaign_id) return null;
     try {
       const rows = this.#db
-        .prepare("SELECT data FROM events WHERE campaign_id = ? AND event = 'axis.taint' ORDER BY id LIMIT ?")
-        .all(String(campaign_id), TAINT_HISTORY_ROWS + 1);
-      if (rows.length > TAINT_HISTORY_ROWS) return null;
+        .prepare(
+          `SELECT data FROM events WHERE id IN (
+             SELECT MAX(id) FROM events WHERE campaign_id = ? AND event = 'axis.taint' GROUP BY session
+           ) ORDER BY id LIMIT ?`,
+        )
+        .all(String(campaign_id), TAINT_HISTORY_SESSIONS + 1);
+      if (rows.length > TAINT_HISTORY_SESSIONS) return null;
       return rows.map((row) => {
         const e = JSON.parse(row.data);
         return { session: e.identity?.session ?? null, taint: e.taint ?? null };

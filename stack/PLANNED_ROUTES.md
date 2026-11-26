@@ -132,7 +132,7 @@ source session with its evidence; `gas-approve list` shows it. The session
 writes that taint as one `axis.taint` row once its lease is bound, as it
 does a taint it took before the bind, so every row names the work.
 
-- A ledger that can't give the history (an error, or more than 5000 rows)
+- A ledger that can't give the history (an error, or more than 5000 sessions with a row)
   taints the session with `work_taint_unreadable`: failing closed.
 - A `delegate` sub-agent inherits the parent's taint as before and the
   work's on top. When it ends, only taint it took itself flows back to the

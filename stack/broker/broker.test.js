@@ -234,7 +234,6 @@ test("taint.history: through the broker process, the gateway reads one work's ax
   retireLeaseCone(sink, root);
   assert.equal(sink.taintHistory(root).length, 2, "a revoked work's taint is still read: it still taints the work");
 });
-
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();

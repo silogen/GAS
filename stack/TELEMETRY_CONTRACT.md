@@ -598,7 +598,8 @@ when the row was written. Never the content.
 **Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
 `shared/work_taint.js`). When a session binds its work-root, a new session,
 a resume or a subagent, the gateway reads the work's `axis.taint` rows by
-`campaign_id` (through the broker, `taint.history`). A session counts toward
+`campaign_id` (through the broker, `taint.history`): each session's newest row,
+since every row carries the session's whole taint so far. A session counts toward
 the work's taint while its newest row there has `cleared` `null`, unless it
 was lifted: a later session that named it in its own first row was then
 cleared, and it has written no uncleared row since. If any session counts, the
@@ -609,7 +610,7 @@ and `inherited`: each session it inherited from, with its `session`,
 `evidence` (`tool`, `source_class`, `digest`, `reasons`). `tools`, `rule_ids`
 and `digests` add theirs. An approver's clear of that session lifts each
 session `inherited` names. A history the ledger cannot give (a read error, or
-more than 5,000 rows) taints the session with `reasons`
+more than 5,000 sessions with a row) taints the session with `reasons`
 `["work_taint_unreadable"]` and no `inherited`. A clear never widens a session
 that is still running; it changes what later sessions start with. The stdio
 connector refuses to run on a tainted work (exit 2).
