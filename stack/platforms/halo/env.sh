@@ -48,6 +48,12 @@ export DISABLE_AUTOUPDATER=1
 GAS_PREBUILT=""
 [ -f "$HALO_DIR/../../../prebuilt/SHA256SUMS" ] && GAS_PREBUILT="$(cd "$HALO_DIR/../../../prebuilt" && pwd)"
 export GAS_PREBUILT
+# A script that builds sandbox-helper or axis-channel in a release (the e2e
+# scripts do) builds them outside the tree: over the packed ones, every later
+# prebuilt_verify, and so setup.sh and the installer, would refuse the release.
+if [ -n "$GAS_PREBUILT" ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  export CARGO_TARGET_DIR="$HALO_TOOLS/cargo-target"
+fi
 
 # Optional components, where install.sh puts them.
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"

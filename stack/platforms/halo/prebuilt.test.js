@@ -235,6 +235,27 @@ test("env.sh sets GAS_PREBUILT from the tree it is in, whatever the caller set",
   assert.equal(show(join(halo, "env.sh")), join(dir, "prebuilt"));
 });
 
+test("in a release env.sh sends cargo's builds outside the tree, so they leave the packed binaries alone", { skip }, (t) => {
+  const dir = scratch(t);
+  const halo = join(dir, "stack", "platforms", "halo");
+  mkdirSync(halo, { recursive: true });
+  copyFileSync(join(HALO, "env.sh"), join(halo, "env.sh"));
+  copyFileSync(join(HALO, "versions.env"), join(halo, "versions.env"));
+  const tools = join(dir, "tools");
+  const target = (extra = {}) => {
+    const env = { HOME: dir, NVM_DIR: join(dir, "no-nvm"), HALO_TOOLS: tools, CARGO_TARGET_DIR: "", ...extra };
+    const r = bash('. "$1" >/dev/null 2>&1; printf %s "${CARGO_TARGET_DIR-unset}"', [join(halo, "env.sh")], env);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+
+  assert.equal(target(), "", "a clone builds into its own target/");
+  mkdirSync(join(dir, "prebuilt"));
+  writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
+  assert.equal(target(), join(tools, "cargo-target"));
+  assert.equal(target({ CARGO_TARGET_DIR: "/mine" }), "/mine", "the caller's own target dir");
+});
+
 const BUILD = join(HALO, "build_release.sh");
 const SBX = join(HALO, "..", "..", "isolation_sandbox");
 

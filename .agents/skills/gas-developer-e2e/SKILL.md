@@ -244,7 +244,8 @@ what we expected. Include a per-run table when an engineer asked for specific fi
 - **Restarting the broker on a newer build** may add ledger columns; that's expected.
 - **A release has no cargo.** `stack/scripts/halo_*` and `run_swebench_vm.sh` build the helper with cargo, so
   they test a clone. In a release, `run_vm_gateway.sh` takes the helper it brings, and `e2e-firecracker.sh`
-  takes it with `HELPER_BIN_DIR`.
+  takes it with `HELPER_BIN_DIR`. With cargo added, a release's `env.sh` sends those builds to
+  `$HALO_TOOLS/cargo-target`, so they test that build, and the packed helper still passes `prebuilt_verify`.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
   (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,

@@ -487,6 +487,11 @@ for f in firecracker vmlinux rootfs.ext4; do
 done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
 [ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
+# A release installs its sandbox-helper and axis-channel only as it packed them.
+if [ "$HELPER" = "$STACK/isolation_sandbox/target/release/sandbox-helper" ] && [ -f "$STACK/../prebuilt/SHA256SUMS" ]; then
+  . "$HALO_DIR/prebuilt.sh"
+  prebuilt_verify "$STACK/../prebuilt" || die "the release's sandbox-helper or axis-channel changed since it was packed: unpack the release again, or --helper"
+fi
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
 # On Ubuntu 24.04 bwrap jails no microVM until an AppArmor profile is loaded;
 # the install loads it (bwrap_userns.sh exits 3 for that case).

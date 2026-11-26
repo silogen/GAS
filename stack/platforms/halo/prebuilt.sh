@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: MIT
 
 # A release's prebuilt files (pack_release.sh). Sourced by pack_release.sh,
-# build_release.sh, setup.sh and install_microvm.sh; prebuilt.test.js runs it
-# alone.
+# build_release.sh, setup.sh, install_microvm.sh, run_vm_gateway.sh and
+# install_service_accounts.sh; prebuilt.test.js runs it alone.
 #
 #   . prebuilt.sh && microvm_inputs <axis binary> <stack/isolation_sandbox>
 #   . prebuilt.sh && prebuilt_verify <prebuilt dir>

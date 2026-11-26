@@ -109,6 +109,17 @@ test("the installer checks the new tree against the manifest before it changes a
   assert.match(text, /AXIS_POLICY_DIR="\$HALO_DIR"/);
 });
 
+test("in a release the installer checks the packed sandbox-helper and axis-channel before the plan and any change", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const verifyAt = text.indexOf('prebuilt_verify "$STACK/../prebuilt"');
+  assert.ok(verifyAt > 0, "the installer runs prebuilt_verify");
+  assert.match(text.slice(text.lastIndexOf("\nif ", verifyAt), verifyAt), /-f "\$STACK\/\.\.\/prebuilt\/SHA256SUMS"/, "in a release");
+  assert.match(text.slice(verifyAt, text.indexOf("\n", verifyAt)), /\|\| die /, "a changed file stops the install");
+  assert.ok(verifyAt > text.indexOf('HELPER="${HELPER:-'), "after the helper is chosen");
+  assert.ok(verifyAt < text.lastIndexOf('if [ "$DRY_RUN" = 1 ]'), "before the plan, so --dry-run refuses too");
+  assert.ok(verifyAt < text.indexOf('say "accounts"'), "before any account or file is written");
+});
+
 test("a policy rewritten with its pin is the refusal the installer names", (t) => {
   const f = authorityFixture(t, { version: 1 });
   const run = () =>
