@@ -313,8 +313,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          echo "ARTIFACTS=$RUNNER_TEMP/artifacts" >>"$GITHUB_ENV"
-          echo "KERNEL=$RUNNER_TEMP/kernel" >>"$GITHUB_ENV"
+          echo "BUILD_DIR=$RUNNER_TEMP" >>"$GITHUB_ENV"
+          echo "ARTIFACTS=$RUNNER_TEMP/microvm" >>"$GITHUB_ENV"
 
       - name: KVM for the runner user
         run: |
@@ -335,44 +335,21 @@ jobs:
 
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: AXIS (the nightly release of the pinned commit)
-        run: |
-          . stack/platforms/halo/versions.env
-          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
-          sha256sum -c axis-linux-x86_64.tar.gz.sha256
-          tar -xzf axis-linux-x86_64.tar.gz
-          axis-linux-x86_64/axis --version
-
-      - name: Firecracker
-        run: |
-          . stack/platforms/halo/versions.env
-          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$ARTIFACTS"
-
       - name: Guest kernel cache key
         id: kernel
         run: |
-          key=$({ grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
-                  cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
-                | sha256sum | cut -c1-16)
-          echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
+          key=$(bash stack/platforms/halo/build_release.sh --kernel-key)
+          echo "key=$key" >>"$GITHUB_OUTPUT"
       - uses: actions/cache@v6
-        id: kernel-cache
         with:
           path: ${{ runner.temp }}/kernel
           key: ${{ steps.kernel.outputs.key }}
-      - name: Guest kernel with Landlock (build-kernel.sh)
-        if: steps.kernel-cache.outputs.cache-hit != 'true'
-        run: |
-          . stack/platforms/halo/versions.env
-          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
-            bash stack/isolation_sandbox/guest/build-kernel.sh "$KERNEL"
-      # Over the kernel fetch-firecracker.sh writes, which has no Landlock.
-      - run: cp "$KERNEL"/vmlinux "$KERNEL"/vmlinux.config "$KERNEL"/vmlinux.tag "$ARTIFACTS"/
 
-      - name: Rootfs (build-rootfs.sh)
-        run: AXIS_DIR="$RUNNER_TEMP/axis-linux-x86_64" bash stack/isolation_sandbox/guest/build-rootfs.sh "$ARTIFACTS"
+      # AXIS (the nightly release of the pinned commit) in
+      # $RUNNER_TEMP/axis-linux-x86_64; Firecracker, the guest kernel and the
+      # rootfs in $ARTIFACTS, as a release builds them.
+      - name: AXIS and the microVM (build_release.sh --microvm)
+        run: bash stack/platforms/halo/build_release.sh --microvm
 
       - name: microVM e2e (e2e-firecracker.sh)
         run: N=10 bash stack/isolation_sandbox/scripts/e2e-firecracker.sh

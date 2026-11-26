@@ -121,7 +121,13 @@ GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
 While the repository is private it downloads with `gh`, signed in. The
 semantic router still builds from source and needs Rust: without it the
 install skips the router and says so. To change GAS itself, install from a
-clone. On Windows, a release is its tag's source and `gas.cmd install`.
+clone. To try a commit as a release, `bash stack/platforms/halo/build_release.sh
+v0.0.0-dev <dir>` in a clone with no uncommitted changes builds and packs it as
+`release.yml` does (Rust and docker or podman; it builds under
+`~/.cache/gas-release`), and `bash stack/platforms/halo/get-gas.sh --from <dir>
+--version v0.0.0-dev` installs it, checked against its `SHA256SUMS` only (it
+has no provenance). On Windows, a release is its tag's source and
+`gas.cmd install`.
 
 ### Install with your coding agent
 

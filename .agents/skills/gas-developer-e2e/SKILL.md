@@ -154,7 +154,7 @@ Each journey is a set of cells. Run each cell several times (we used 2-4 per set
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | `session_door.mjs start --project DIR` (and `--interactive`) | the agent sees the files; `.git` present; refusals `work_started`, `work_not_empty` |
 | J4 | Fix the failing test with a held write | Prompt "The test suite is failing; fix it."; approver at 3/12/30/60 s | approvals asked; write lands without "try again"; `axis.approval.carried`; the hold in `watch`; the lease diff; the test passes |

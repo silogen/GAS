@@ -5,8 +5,11 @@
 // A Linux release (pack_release.sh): get-gas.sh unpacks only the archive its
 // release's SHA256SUMS names and, from a release, only one release.yml
 // attested for that tag; prebuilt_verify refuses a prebuilt file that is
-// not the one packed, microvm_inputs is the same on every host, and env.sh
-// takes GAS_PREBUILT from the tree, never from the caller.
+// not the one packed, microvm_inputs is the same on every host, env.sh
+// takes GAS_PREBUILT from the tree, never from the caller, and
+// build_release.sh refuses what pack_release.sh would before it builds,
+// stops on an AXIS that is not its sha256's, and keeps a kernel only while it
+// is the pinned one with Landlock.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -230,4 +233,125 @@ test("env.sh sets GAS_PREBUILT from the tree it is in, whatever the caller set",
   mkdirSync(join(dir, "prebuilt"));
   writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
   assert.equal(show(join(halo, "env.sh")), join(dir, "prebuilt"));
+});
+
+const BUILD = join(HALO, "build_release.sh");
+const SBX = join(HALO, "..", "..", "isolation_sandbox");
+
+// A tree with build_release.sh and what it sources, stand-ins for the guest
+// builds that log to $LOG (nothing runs a container), and a curl that serves
+// $FAKE_AXIS. Returns the tree and a runner for its build_release.sh.
+function buildTree(dir) {
+  const root = join(dir, "tree");
+  const halo = join(root, "stack", "platforms", "halo");
+  const guest = join(root, "stack", "isolation_sandbox", "guest");
+  mkdirSync(halo, { recursive: true });
+  mkdirSync(guest, { recursive: true });
+  for (const f of ["build_release.sh", "versions.env", "prebuilt.sh"]) copyFileSync(join(HALO, f), join(halo, f));
+  copyFileSync(join(SBX, "guest", "kernel-config.fragment"), join(guest, "kernel-config.fragment"));
+  writeFileSync(join(guest, "fetch-firecracker.sh"), 'echo firecracker >> "$LOG"; printf fc > "$1/firecracker"; printf ci > "$1/vmlinux"\n');
+  writeFileSync(join(guest, "build-kernel.sh"), `echo "kernel $KERNEL_TAG" >> "$LOG"; mkdir -p "$1"
+printf built > "$1/vmlinux"; echo CONFIG_SECURITY_LANDLOCK=y > "$1/vmlinux.config"; echo "$KERNEL_TAG" > "$1/vmlinux.tag"
+`);
+  writeFileSync(join(guest, "build-rootfs.sh"), 'echo "rootfs $AXIS_DIR" >> "$LOG"; printf rootfs > "$1/rootfs.ext4"\n');
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "curl"), `#!/usr/bin/env bash
+echo "curl $*" >> "$LOG"
+while [ $# -gt 0 ]; do [ "$1" = -O ] && { cp "$FAKE_AXIS/\${2##*/}" . || exit 22; shift; }; shift; done
+`, { mode: 0o755 });
+  const fake = join(dir, "axis");
+  mkdirSync(join(fake, "axis-linux-x86_64"), { recursive: true });
+  writeFileSync(join(fake, "axis-linux-x86_64", "axis"), "#!/bin/sh\necho axis 0.0.0\n", { mode: 0o755 });
+  const r = bash('cd "$1" && tar -czf axis-linux-x86_64.tar.gz axis-linux-x86_64 && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256', [fake]);
+  assert.equal(r.status, 0, r.stderr);
+  const log = join(dir, "log");
+  const build = join(dir, "build");
+  const run = (args, env = {}) => {
+    rmSync(log, { force: true });
+    const res = spawnSync("/bin/bash", [join(halo, "build_release.sh"), ...args], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_AXIS: fake, BUILD_DIR: build, ...env },
+    });
+    return { ...res, log: existsSync(log) ? readFileSync(log, "utf8") : "" };
+  };
+  return { root, guest, fake, build, run };
+}
+
+test("build_release.sh --kernel-key is the key CI cached the kernel under before it, and changes with what builds the kernel", { skip }, (t) => {
+  const r = spawnSync("/bin/bash", [BUILD, "--kernel-key"], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const before = bash(`cd "$1" && { grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
+    cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } | sha256sum | cut -c1-16`,
+  [join(HALO, "..", "..", "..")]);
+  assert.equal(r.stdout, `guest-kernel-${before.stdout}`);
+
+  const { guest, run } = buildTree(scratch(t));
+  const key = run(["--kernel-key"]).stdout;
+  assert.match(key, /^guest-kernel-[0-9a-f]{16}\n$/);
+  assert.equal(run(["--kernel-key"]).stdout, key, "the same inputs give the same key");
+  writeFileSync(join(guest, "kernel-config.fragment"), "CONFIG_X=y\n", { flag: "a" });
+  const fragment = run(["--kernel-key"]).stdout;
+  assert.notEqual(fragment, key, "a config fragment change");
+  writeFileSync(join(guest, "build-kernel.sh"), "\n", { flag: "a" });
+  assert.notEqual(run(["--kernel-key"]).stdout, fragment, "a build-kernel.sh change");
+  assert.equal(run(["--kernel-key", "x"]).status, 2);
+  assert.equal(run([]).status, 2);
+});
+
+test("build_release.sh refuses a version, an AXIS_REF or a tree pack_release.sh would, before it builds anything", { skip }, (t) => {
+  const { root, build, run } = buildTree(scratch(t));
+  const git = (...args) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  assert.equal(git("init", "-q").status, 0);
+  assert.equal(git("add", "-A").status, 0);
+  assert.equal(git("commit", "-qm", "tree").status, 0);
+  const refused = (args, why, env = {}) => {
+    const r = run(args, env);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, why);
+    assert.equal(r.log, "", "nothing fetched or built");
+    assert.ok(!existsSync(build));
+  };
+
+  refused(["1.0", join(root, "out")], /version 1\.0 is not vX\.Y\.Z/);
+  refused(["v0.1.0", join(root, "out")], /AXIS_REF main is not a commit/, { AXIS_REF: "main" });
+  writeFileSync(join(root, "stack", "platforms", "halo", "versions.env"), "\n", { flag: "a" });
+  refused(["v0.1.0", join(root, "out")], /the tree has uncommitted changes/);
+  assert.equal(git("checkout", "-q", "--", ".").status, 0);
+  mkdirSync(join(root, "stack", "isolation_sandbox", "crates"));
+  writeFileSync(join(root, "stack", "isolation_sandbox", "crates", "new.rs"), "\n");
+  refused(["v0.1.0", join(root, "out")], /untracked files under stack\/isolation_sandbox\/crates or guest/);
+});
+
+test("build_release.sh --microvm puts the kernel over Firecracker's, and keeps it only while it is the pinned one with Landlock", { skip }, (t) => {
+  const { fake, build, run } = buildTree(scratch(t));
+  const tag = bash('. "$1" && printf %s "$GUEST_KERNEL_TAG"', [join(HALO, "versions.env")]).stdout;
+  const kernel = join(build, "kernel");
+  const vm = join(build, "microvm");
+  const built = (why) => {
+    const r = run(["--microvm"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(vm, "vmlinux"), "utf8"), "built", "the kernel with Landlock, not Firecracker's");
+    assert.match(r.log, new RegExp(`^rootfs ${build}/axis-linux-x86_64$`, "m"), "the rootfs with the AXIS it fetched");
+    return r.log.includes(`kernel ${tag}\n`);
+  };
+
+  assert.ok(built(), "a first build");
+  assert.ok(!built(), "kept");
+  writeFileSync(join(kernel, "vmlinux.tag"), "microvm-kernel-other\n");
+  assert.ok(built(), "another tag");
+  writeFileSync(join(kernel, "vmlinux.config"), "# CONFIG_SECURITY_LANDLOCK is not set\n");
+  assert.ok(built(), "no Landlock");
+  writeFileSync(join(kernel, ".key"), "guest-kernel-0000000000000000\n");
+  assert.ok(built(), "built with other inputs");
+  rmSync(join(kernel, ".key"));
+  assert.ok(!built(), "a CI cache saved before .key, which has none");
+
+  writeFileSync(join(fake, "axis-linux-x86_64.tar.gz.sha256"), `${"0".repeat(64)}  axis-linux-x86_64.tar.gz\n`);
+  const r = run(["--microvm"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no AXIS nightly of [0-9a-f]{40} that matches its sha256/);
+  assert.doesNotMatch(r.log, /^(firecracker|kernel|rootfs)/m, "nothing built on it");
+  assert.ok(!existsSync(join(build, "axis-linux-x86_64")), "nothing unpacked");
 });

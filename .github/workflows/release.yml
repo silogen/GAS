@@ -6,7 +6,7 @@ name: Release
 
 # The Linux release, gas-<tag>-linux-x86_64.tar.gz: the commit's sources with
 # AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs
-# and Firecracker built here (stack/platforms/halo/pack_release.sh), so
+# and Firecracker built here (stack/platforms/halo/build_release.sh), so
 # install.sh compiles none of them. A vX.Y.Z tag runs the unit tests on its
 # commit, builds the archive twice and requires the same bytes, writes its SPDX
 # SBOM, installs it with get-gas.sh on a fresh runner, signs build provenance
@@ -27,6 +27,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - install.sh
+      - stack/platforms/halo/build_release.sh
       - stack/platforms/halo/env.sh
       - stack/platforms/halo/get-gas.sh
       - stack/platforms/halo/install_microvm.sh
@@ -78,27 +79,10 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          echo "AXIS_DIR=$RUNNER_TEMP/axis-linux-x86_64" >>"$GITHUB_ENV"
-          echo "VM=$RUNNER_TEMP/microvm" >>"$GITHUB_ENV"
-          echo "KERNEL=$RUNNER_TEMP/kernel" >>"$GITHUB_ENV"
+          echo "BUILD_DIR=$RUNNER_TEMP" >>"$GITHUB_ENV"
           echo "OUT=$RUNNER_TEMP/out" >>"$GITHUB_ENV"
 
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-
-      - name: AXIS (the nightly release of the pinned commit)
-        run: |
-          . stack/platforms/halo/versions.env
-          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
-          sha256sum -c axis-linux-x86_64.tar.gz.sha256
-          tar -xzf axis-linux-x86_64.tar.gz
-          "$AXIS_DIR/axis" --version
-
-      - name: Firecracker
-        run: |
-          . stack/platforms/halo/versions.env
-          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$VM"
 
       # A pull request takes the kernel ci.yml's microvm job cached (the same
       # key); a release builds its own (about 11 minutes), so nothing it ships
@@ -107,37 +91,16 @@ jobs:
         if: github.event_name == 'pull_request'
         id: kernel
         run: |
-          key=$({ grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
-                  cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
-                | sha256sum | cut -c1-16)
-          echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
+          key=$(bash stack/platforms/halo/build_release.sh --kernel-key)
+          echo "key=$key" >>"$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'pull_request'
-        id: kernel-cache
         with:
           path: ${{ runner.temp }}/kernel
           key: ${{ steps.kernel.outputs.key }}
-      - name: Guest kernel with Landlock (build-kernel.sh)
-        if: steps.kernel-cache.outputs.cache-hit != 'true'
-        run: |
-          . stack/platforms/halo/versions.env
-          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
-            bash stack/isolation_sandbox/guest/build-kernel.sh "$KERNEL"
-      # Over the kernel fetch-firecracker.sh writes, which has no Landlock.
-      - run: cp "$KERNEL"/vmlinux "$KERNEL"/vmlinux.config "$KERNEL"/vmlinux.tag "$VM"/
 
-      - name: Rootfs (build-rootfs.sh)
-        run: AXIS_DIR="$AXIS_DIR" bash stack/isolation_sandbox/guest/build-rootfs.sh "$VM"
-
-      - name: sandbox-helper and axis-channel
-        run: cargo build --release --locked --manifest-path stack/isolation_sandbox/Cargo.toml --bin sandbox-helper --bin axis-channel
-
-      - name: Pack (pack_release.sh), twice, to the same bytes
-        run: |
-          bash stack/platforms/halo/pack_release.sh "$VERSION" "$AXIS_DIR" "$VM" "$OUT"
-          bash stack/platforms/halo/pack_release.sh "$VERSION" "$AXIS_DIR" "$VM" "$RUNNER_TEMP/again"
-          cmp "$OUT/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS" \
-            || { echo "::error::two packs of one commit differ"; diff "$OUT/SHA256SUMS" "$RUNNER_TEMP/again/SHA256SUMS"; exit 1; }
+      - name: Build and pack, twice, to the same bytes (build_release.sh)
+        run: bash stack/platforms/halo/build_release.sh "$VERSION" "$OUT"
 
       - name: SBOM (Syft, SPDX)
         run: |

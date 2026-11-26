@@ -475,6 +475,10 @@ AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency
 ```
 
+`../platforms/halo/build_release.sh --microvm` runs the first three as CI
+does, with AXIS's nightly release of the pinned commit (its output says
+where; `ARTIFACTS` is its `microvm/`).
+
 `e2e-firecracker.sh` builds `sandbox-helper` with cargo first; with
 `HELPER_BIN_DIR=<dir>` it runs the one built there instead (a GAS release's
 `target/release`, which `install_microvm.sh` tests that way).

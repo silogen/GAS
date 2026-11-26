@@ -29,13 +29,7 @@ source "$here/versions.env"
 source "$here/prebuilt.sh"
 die(){ echo "pack_release.sh: $*" >&2; exit 2; }
 
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "version $version is not vX.Y.Z"
-[[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] || die "AXIS_REF $AXIS_REF is not a commit: a release pins AXIS by commit"
-# The archive is the commit; the sandbox sources are also what microvm_inputs
-# hashes, so an untracked file there would make every install refuse.
-[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ] || die "the tree has uncommitted changes"
-[ -z "$(git -C "$repo" status --porcelain --untracked-files=all -- stack/isolation_sandbox/crates stack/isolation_sandbox/guest)" ] \
-  || die "untracked files under stack/isolation_sandbox/crates or guest"
+why="$(pack_preflight "$version" "$repo")" || die "$why"
 for f in axis axisd axis-seccomp-launcher axis-netns-helper; do [ -x "$axis/$f" ] || die "missing $axis/$f"; done
 for f in firecracker vmlinux vmlinux.config vmlinux.tag rootfs.ext4 rootfs.ext4.sha256; do [ -s "$vm/$f" ] || die "missing $vm/$f"; done
 for f in sandbox-helper axis-channel libaxis_channel.so; do [ -s "$sbx/target/release/$f" ] || die "missing $sbx/target/release/$f"; done

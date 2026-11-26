@@ -4,10 +4,25 @@
 # SPDX-License-Identifier: MIT
 
 # A release's prebuilt files (pack_release.sh). Sourced by pack_release.sh,
-# setup.sh and install_microvm.sh; prebuilt.test.js runs it alone.
+# build_release.sh, setup.sh and install_microvm.sh; prebuilt.test.js runs it
+# alone.
 #
 #   . prebuilt.sh && microvm_inputs <axis binary> <stack/isolation_sandbox>
 #   . prebuilt.sh && prebuilt_verify <prebuilt dir>
+#   . prebuilt.sh && pack_preflight <version> <repo>
+
+# What pack_release.sh refuses before it packs, so build_release.sh refuses it
+# before it builds. Prints why and returns 2. Reads AXIS_REF (versions.env).
+pack_preflight() {
+  local version="$1" repo="$2"
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "version $version is not vX.Y.Z"; return 2; }
+  [[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "AXIS_REF $AXIS_REF is not a commit: a release pins AXIS by commit"; return 2; }
+  # The archive is the commit; the sandbox sources are also what microvm_inputs
+  # hashes, so an untracked file there would make every install refuse.
+  [ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ] || { echo "the tree has uncommitted changes"; return 2; }
+  [ -z "$(git -C "$repo" status --porcelain --untracked-files=all -- stack/isolation_sandbox/crates stack/isolation_sandbox/guest)" ] \
+    || { echo "untracked files under stack/isolation_sandbox/crates or guest"; return 2; }
+}
 
 # What the session microVM's rootfs, sandbox-helper and axis-channel are built
 # from: the axis binary the rootfs carries, and the sandbox sources.
