@@ -14,6 +14,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `damage_exports` in the config, for live tests of the re-export on a real
+# sandbox. Never in a release build: a build without it refuses that field.
+fault-injection = []
+
 [dependencies]
 getrandom.workspace = true
 nix = { workspace = true, features = ["user"] }
