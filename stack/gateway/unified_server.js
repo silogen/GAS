@@ -1617,8 +1617,9 @@ export function createUnifiedGateway({
 
   // A tainted session that runs a call able to change the work's files carries
   // its taint to later sessions on the work (shared/work_taint.js). Marked
-  // before the call runs, so a call cut short still counts; a clear and a new
-  // taint start over.
+  // before the call runs, so a call cut short still counts, and after a call
+  // whose own result tainted the session (reportRun); a clear and a new taint
+  // start over.
   function markWrote(envelope, leaseId) {
     if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
     identity.taint.wrote = { lease_id: leaseId ?? null, turn: currentTurn, at: Date.now() / 1000 };
@@ -1634,7 +1635,10 @@ export function createUnifiedGateway({
   // (gateway/project_door.js), or null: a session changed them after it read
   // outside content, this one or an earlier one, and no approver cleared that
   // taint. Through the checkout the files reach tools no taint cap holds.
-  const CLEAR_HINT = "an approver clears it with --clear-taint on this session's next held turn";
+  // A tainted session's ExecuteLocal turns run without an approver; one that asks for more is held.
+  const CLEAR_HINT =
+    "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
+    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
   function pullTainted() {
     if (isTainted() && identity.taint.wrote) {
       return `this session changed the work's files after it read outside content (${[...identity.taint.tools].join(", ") || "unknown tool"}); ${CLEAR_HINT}`;
@@ -1904,7 +1908,7 @@ export function createUnifiedGateway({
   // finding withholds the result from the model and taints the session; a
   // chain the call completed taints it. One llm.ingress row (screen post_run).
   // A file tool call is reported as its check presented it (admission).
-  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage }) {
+  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage, envelope }) {
     const report = await dcSession.ran({
       command: admission?.command ?? command,
       tool: admission?.tool ?? null,
@@ -1950,7 +1954,11 @@ export function createUnifiedGateway({
       taint,
     };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
-    if (taint.length) taintSession(identity.session, currentTurn, record);
+    if (taint.length) {
+      taintSession(identity.session, currentTurn, record);
+      // The call that tainted it already ran: on a lease that can change the work's files, it may have.
+      markWrote(envelope, lineage?.lease_id);
+    }
     return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest, consult }) } : out;
   }
 
@@ -2766,6 +2774,7 @@ export function createUnifiedGateway({
             prerun: judged.admissionEngine,
             trace,
             lineage: call.lineage,
+            envelope: sel.envelope,
           });
         }
         return out;

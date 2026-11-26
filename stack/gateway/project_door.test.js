@@ -333,7 +333,7 @@ test("while files changed under an uncleared taint, nothing leaves the work for 
       await bringIn(door, checkout, { env: clientEnv });
       put(turn(stateRoot, ROOT, "L103"), "src/main.c", "int main(){ return 1; }\n");
 
-      why = "session s-a changed the work's files after it read outside content; an approver clears it with --clear-taint on this session's next held turn";
+      why = "session s-a changed the work's files after it read outside content; to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
       await assert.rejects(projectManifest(door), (e) => e.status === 409 && e.code === "work_tainted" && /session s-a changed/.test(e.message));
       await assert.rejects(fetchProjectFiles(door, ["src/main.c"], () => {}, () => {}), (e) => e.status === 409 && e.code === "work_tainted");
       await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "work_tainted" && /--clear-taint/.test(e.message));

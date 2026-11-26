@@ -279,7 +279,11 @@ test("a pull to the checkout is refused while files changed under an uncleared t
     assert.equal(a.gw.pullTainted(), null, "tainted, but nothing ran after it that could change a file");
     await a.post(withNewTurn(conversation(FIX, OUTSIDE), "run the tests"));
     assert.equal((await a.gw.runTool("pytest -q")).event.envelope, "ExecuteLocal");
-    assert.match(a.gw.pullTainted(), /^this session changed the work's files after it read outside content \(mcp__qa__ask\); an approver clears it/);
+    assert.match(
+      a.gw.pullTainted(),
+      /^this session changed the work's files after it read outside content \(mcp__qa__ask\); to clear it, ask this session for a change that needs more than ExecuteLocal .*held for an approver, who reviews it with gas-approve list and clears it with --clear-taint$/,
+      "says how to reach a held turn: a tainted session's ExecuteLocal turns are not held",
+    );
     const root = a.root();
     await a.close();
 
