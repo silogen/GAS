@@ -511,16 +511,20 @@ test("a refused request retried in the same turn is answered the same and record
     await post(Buffer.from('{"model_name":"x"}'), {}, "/api/v1/load");
     await post(Buffer.from('{ "model_name": "x" }'), {}, "/api/v1/load");
     assert.equal(blocks().filter((e) => e === "/api/v1/load").length, 2, "the same value spaced otherwise is other bytes");
+    await send("DELETE", "/api/v1/delete?model_name=a", {});
+    await send("DELETE", "/api/v1/delete?model_name=a", {});
+    await send("DELETE", "/api/v1/delete?model_name=b", {});
+    assert.equal(blocks().length, 9, "another query is another request");
 
     await send("DELETE", "/api/v1/delete", { input: "same", model_name: "a" });
     await send("DELETE", "/api/v1/delete", { input: "same", model_name: "b" });
     await post({ ...codex, model: "gpt-5-mini" }, CLIENT_CREDENTIALS, "/v1/responses");
     await post({ ...codex, tools: [{ type: "function", name: "apply_patch" }] }, CLIENT_CREDENTIALS, "/v1/responses");
-    assert.equal(blocks().length, 11, "bodies that differ only outside the conversation are other requests");
+    assert.equal(blocks().length, 13, "bodies that differ only outside the conversation are other requests");
 
     assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200);
     await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
-    assert.equal(blocks().length, 12, "the same request in a later turn is recorded again");
+    assert.equal(blocks().length, 14, "the same request in a later turn is recorded again");
   });
 });
 
