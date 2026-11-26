@@ -119,7 +119,7 @@ env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u ANTHRO
   HARNESS_ARGV='["/usr/local/bin/axis-channel","messages-probe"]' \
   LEMON_UPSTREAM="http://127.0.0.1:$LEMON_STANDIN" \
   FRONTIER_UPSTREAM="http://127.0.0.1:$FRONTIER_STANDIN" FRONTIER_AUTH_KEY="$KEY" LEMON_FORCE_FRONTIER=1 \
-  GAS_UNGOVERNED_TOOLS=strip \
+  GAS_UNGOVERNED_TOOLS=strip GAS_FORWARD_HEADERS=x-ab-probe \
   node "$ROOTDIR/gateway/unified_server.js" >"$V/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 600); do [ "$(live_sandboxes 2>/dev/null)" -ge 1 ] 2>/dev/null && break; sleep 0.1; done
