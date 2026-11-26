@@ -508,9 +508,15 @@ test("a refused request retried in the same turn is answered the same and record
     await post("other bytes", {}, "/api/v1/pull");
     assert.deepEqual(blocks(), ["/v1/responses", "/v1/responses", "/api/v1/delete", "/api/v1/pull", "/api/v1/pull"]);
 
+    await send("DELETE", "/api/v1/delete", { input: "same", model_name: "a" });
+    await send("DELETE", "/api/v1/delete", { input: "same", model_name: "b" });
+    await post({ ...codex, model: "gpt-5-mini" }, CLIENT_CREDENTIALS, "/v1/responses");
+    await post({ ...codex, tools: [{ type: "function", name: "apply_patch" }] }, CLIENT_CREDENTIALS, "/v1/responses");
+    assert.equal(blocks().length, 9, "bodies that differ only outside the conversation are other requests");
+
     assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200);
     await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
-    assert.equal(blocks().length, 6, "the same request in a later turn is recorded again");
+    assert.equal(blocks().length, 10, "the same request in a later turn is recorded again");
   });
 });
 

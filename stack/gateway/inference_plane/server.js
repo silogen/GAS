@@ -1105,19 +1105,13 @@ export function createInferenceProxy({
     return { raw: JSON.stringify(held.message), calls: held.calls };
   }
 
-  // A harness retries a refused request: the same request again in the same
-  // turn gets the same answer and no second row. Another endpoint, another
-  // body or a new conversation is recorded.
+  // A harness retries a refused request by sending the same bytes again: in
+  // the same turn it gets the same answer and no second row. Another endpoint
+  // or any other body, if only its model or tools differ, is recorded.
   const refusedRecorded = new Set();
   const REFUSED_KEPT = 64;
   function refusalRecorded(turn, method, endpoint, bodyBuf) {
-    let digest = null;
-    try {
-      digest = conversationDigest(JSON.parse(bodyBuf.toString("utf8") || "null"));
-    } catch {
-      /* not JSON: the bytes say which request it is */
-    }
-    digest ??= createHash("sha256").update(bodyBuf).digest("hex");
+    const digest = createHash("sha256").update(bodyBuf).digest("hex");
     const key = `${turn}\0${method}\0${endpoint}\0${digest}`;
     if (refusedRecorded.has(key)) return true;
     refusedRecorded.add(key);
