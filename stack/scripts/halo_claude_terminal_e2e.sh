@@ -97,8 +97,7 @@ export AXIS_TRACE_STATE=$D/trace.json
 export AXIS_SESSION=session-terminal
 export AXIS_USER=test AXIS_TENANT=t
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
-export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
-export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/jev.replay.json
+export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/turn.jev.replay.json
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
 export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-none}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
@@ -270,7 +269,7 @@ if [ -z "${CLAUDE_HARNESS_TREE:-}" ] || [ -z "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; 
   skip "T2: needs CLAUDE_HARNESS_TREE and a frontier (GW_ENV with ANTHROPIC_CUSTOM_HEADERS)"
 else
   _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
-  FRONT_ENV=(LEMON_CLASSIFY=off LEMON_FORCE_FRONTIER=1
+  FRONT_ENV=(LEMON_FORCE_FRONTIER=1
     FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
     FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
     FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')

@@ -65,10 +65,14 @@ microVM none do, and the `axis.sandbox_release` row lists them as refused.
 
 ## Live-A sibling revoke (`halo_claude_sibling_revoke_e2e.sh`)
 
-Two separate `claude -p` processes, one unified session, one microVM.
-Catalog admit mints Investigation (`role_id` 0) and Testing (`role_id` 1).
-Revoke Testing; Investigation continues; Testing's next call is
-`lease_revoked`. This is not one conversation.
+One `claude -p` turn, one unified session, one microVM. The turn is
+classified (`demos/jev_broker_poster/turn.jev.replay.json`): Testing scores
+highest, so the turn's own lease acts for `role_id` 1, and Investigation
+(`role_id` 0) is a catalog child of it. Once Investigation's first call is
+allowed, `scripts/sibling_revoke_watch.mjs` revokes that child inside the
+turn: its next call is `lease_revoked`, and Testing goes on and writes
+`after.txt`. A revoke does not carry into the session's next turn, which is
+classified again.
 
 ```bash
 ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS> \
@@ -77,9 +81,8 @@ ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADER
 
 ## Live-B sibling revoke (`halo_claude_sibling_revoke_liveb.sh`)
 
-One Claude conversation (`--session-id` then `--resume`), a no-revoke
-control, `LIVEB_N` trials. Prints counts, not percentages. Do not cite as
-selective or mid-job revocation.
+Live-A's turn as `LIVEB_N` trials, each on a gateway of its own, with a
+no-revoke control. Prints counts, not percentages.
 
 ```bash
 ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS> \

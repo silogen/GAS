@@ -268,19 +268,22 @@ on that revoked lease's file — not planted L-A; Phase C must not pass on M1
 alone. Three of those look like demo failures; asserting them is what makes
 them design. Session-granularity claim of Testing on the session `http.sock`
 (`authority=1`, forged `lease_id` on the body stripped) is closed by Phase D
-per-lease channels: that ordinal must bind Investigation (L102), not Testing.
+per-lease channels: that ordinal must not bind Testing's child (L103).
 
 **Proven (Phase D, Halo, 2026-10-22).** Session `http.sock` `--authority 1`
 `--claim-lease L103` bound Investigation (`SESSION_STEAL bound L102`).
 `lease.L102.sock` ignored a guest Testing ordinal. Testing leftover writes
 went through `lease.L103.sock`. Phase C four-way still held (`duration_ms=6023`,
 `llm.request` 2→3). Local `npm test` 658/658 (F20 A2 writer ACTIVE; guest
-cannot raise assurance). `standing_fuzz` 2 passed.
+cannot raise assurance). `standing_fuzz` 2 passed. Since every user turn is
+classified, L102 and L103 are minted under the guest's first turn, and
+`halo_claude_harness_vm_e2e.sh` expects that call on the turn's own lease
+(`SESSION_STEAL bound the turn lease`).
 
 **Authority granularity (Phase D).** A no-parse splice still cannot tag
 per-lease, so the host listens `lease.{id}.sock` bound to that minted child.
-`HARNESS_IN_VM` session `http.sock` ignores guest `authority` (fallback
-narrowest ACTIVE minted). `--claim-lease` on the body stays guest-controlled
+`HARNESS_IN_VM` session `http.sock` ignores guest `authority`: the call acts
+on the turn's own lease. `--claim-lease` on the body stays guest-controlled
 and is stripped. Cost of leaving this open was session-granularity authority
 on the harness channel.
 

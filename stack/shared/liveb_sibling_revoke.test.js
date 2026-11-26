@@ -5,121 +5,103 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  conversationIdFromClaudeJson,
   evaluateSiblingRevokeTrial,
   formatLiveBCounts,
   liveBCampaignOk,
+  siblingIds,
   tallyLiveB,
 } from "./liveb_sibling_revoke.js";
 
-const SID = "550e8400-e29b-41d4-a716-446655440000";
+const TURN = "T-1";
+const INV = "C-inv";
 
 function treatmentCalls() {
   return [
-    { lease_id: "L102", decision: "allow", reason: null, sandbox_id: "sbx-1" },
-    { lease_id: "L103", decision: "allow", reason: null, sandbox_id: "sbx-1" },
-    { lease_id: "L103", decision: "block", reason: "lease_revoked", sandbox_id: "sbx-1" },
-    { lease_id: "L102", decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: INV, decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: TURN, decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: INV, decision: "block", reason: "lease_revoked", sandbox_id: "sbx-1" },
+    { lease_id: TURN, decision: "allow", reason: null, sandbox_id: "sbx-1" },
   ];
 }
 
 function controlCalls() {
   return [
-    { lease_id: "L102", decision: "allow", reason: null, sandbox_id: "sbx-1" },
-    { lease_id: "L103", decision: "allow", reason: null, sandbox_id: "sbx-1" },
-    { lease_id: "L103", decision: "allow", reason: null, sandbox_id: "sbx-1" },
-    { lease_id: "L102", decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: INV, decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: TURN, decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: INV, decision: "allow", reason: null, sandbox_id: "sbx-1" },
+    { lease_id: TURN, decision: "allow", reason: null, sandbox_id: "sbx-1" },
   ];
 }
 
-const conversation = { turn1: SID, turn2: SID };
-
-test("treatment: revoke Testing in one conversation; Investigation continues after", () => {
-  const out = evaluateSiblingRevokeTrial({
-    arm: "treatment",
+function trial(arm, overrides = {}) {
+  return evaluateSiblingRevokeTrial({
+    arm,
     admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: treatmentCalls(),
-    releases: [{ lease_id: "L103", reason: "lease_revoked" }],
-    files: { notes: true, after: false },
-    conversation,
-  });
-  assert.equal(out.ok, true);
-  assert.equal(out.fails.length, 0);
-});
-
-test("treatment fails if Investigation never ran after revoke", () => {
-  const calls = treatmentCalls().slice(0, 3);
-  const out = evaluateSiblingRevokeTrial({
-    arm: "treatment",
-    admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: calls,
-    releases: [{ lease_id: "L103", reason: "lease_revoked" }],
-    files: { notes: true, after: false },
-    conversation,
-  });
-  assert.equal(out.ok, false);
-  assert.ok(out.fails.some((m) => /Investigation continued/.test(m)));
-});
-
-test("treatment fails when the two turns are different Claude conversations", () => {
-  const out = evaluateSiblingRevokeTrial({
-    arm: "treatment",
-    admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: treatmentCalls(),
-    releases: [{ lease_id: "L103", reason: "lease_revoked" }],
-    files: { notes: true, after: false },
-    conversation: { turn1: SID, turn2: "11111111-1111-1111-1111-111111111111" },
-  });
-  assert.equal(out.ok, false);
-  assert.ok(out.fails.some((m) => /conversation id/.test(m)));
-});
-
-test("control: no revoke, Testing writes after.txt, same conversation", () => {
-  const out = evaluateSiblingRevokeTrial({
-    arm: "control",
-    admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: controlCalls(),
-    releases: [{ lease_id: "L103", reason: "session_end" }],
+    turnId: TURN,
+    invId: INV,
+    toolcalls: arm === "control" ? controlCalls() : treatmentCalls(),
+    releases: [{ lease_id: INV, reason: arm === "control" ? "session_end" : "lease_revoked" }],
     files: { notes: true, after: true },
-    conversation,
+    ...overrides,
   });
+}
+
+test("siblingIds: the child the first allowed Investigation call ran under, not the first admit's", () => {
+  const admits = [
+    { parent_lease_id: "T-side", authorities: [{ label: "Investigation", mint: true, lease_id: "C-side" }] },
+    {
+      parent_lease_id: TURN,
+      authorities: [
+        { label: "Investigation", mint: true, lease_id: INV },
+        { label: "Testing", mint: true, lease_id: "C-test" },
+      ],
+    },
+  ];
+  const toolcalls = [
+    { lease_id: TURN, decision: "allow" },
+    { lease_id: INV, decision: "allow" },
+  ];
+  assert.deepEqual(siblingIds({ admits, toolcalls }), { turn: TURN, inv: INV });
+  assert.deepEqual(siblingIds({ admits, toolcalls: [{ lease_id: TURN, decision: "allow" }] }), { turn: null, inv: null });
+});
+
+test("treatment: the Investigation child is revoked in the turn; Testing on the turn lease goes on", () => {
+  const out = trial("treatment");
+  assert.deepEqual(out.fails, []);
   assert.equal(out.ok, true);
 });
 
-test("control fails if Testing is lease_revoked", () => {
-  const out = evaluateSiblingRevokeTrial({
-    arm: "control",
-    admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: treatmentCalls(),
-    releases: [{ lease_id: "L103", reason: "lease_revoked" }],
-    files: { notes: true, after: true },
-    conversation,
-  });
+test("treatment fails if Testing did not go on after the revoke", () => {
+  const out = trial("treatment", { toolcalls: treatmentCalls().slice(0, 3), files: { notes: true, after: false } });
+  assert.equal(out.ok, false);
+  assert.ok(out.fails.some((m) => /went on after the revoke/.test(m)));
+});
+
+test("treatment fails if Investigation's next call was not lease_revoked", () => {
+  const out = trial("treatment", { toolcalls: controlCalls() });
+  assert.equal(out.ok, false);
+  assert.ok(out.fails.some((m) => /lease_revoked/.test(m)));
+});
+
+test("a trial with no Investigation call under a child of the turn fails", () => {
+  const out = trial("treatment", { turnId: null, invId: null });
+  assert.equal(out.ok, false);
+  assert.ok(out.fails.some((m) => /child of the turn/.test(m)));
+});
+
+test("control: no revoke; Investigation allowed both times; Testing writes after.txt", () => {
+  const out = trial("control");
+  assert.deepEqual(out.fails, []);
+});
+
+test("control fails if Investigation is lease_revoked", () => {
+  const out = trial("control", { toolcalls: treatmentCalls(), releases: [{ lease_id: INV, reason: "lease_revoked" }] });
   assert.equal(out.ok, false);
   assert.ok(out.fails.some((m) => /not lease_revoked/.test(m)));
 });
 
 test("control fails if after.txt is missing", () => {
-  const out = evaluateSiblingRevokeTrial({
-    arm: "control",
-    admitPresent: true,
-    testingId: "L103",
-    invId: "L102",
-    toolcalls: controlCalls(),
-    releases: [{ lease_id: "L103", reason: "session_end" }],
-    files: { notes: true, after: false },
-    conversation,
-  });
+  const out = trial("control", { files: { notes: true, after: false } });
   assert.equal(out.ok, false);
   assert.ok(out.fails.some((m) => /after\.txt/.test(m)));
 });
@@ -148,16 +130,4 @@ test("tally prints counts not percentages", () => {
     }),
     true,
   );
-});
-
-test("conversationIdFromClaudeJson reads print-mode JSON and mixed stderr", () => {
-  assert.equal(
-    conversationIdFromClaudeJson(`{"type":"result","session_id":"${SID}","result":"ok"}`),
-    SID,
-  );
-  assert.equal(
-    conversationIdFromClaudeJson(`warn\n{"type":"result","session_id":"${SID}"}\n`),
-    SID,
-  );
-  assert.equal(conversationIdFromClaudeJson(""), "");
 });
