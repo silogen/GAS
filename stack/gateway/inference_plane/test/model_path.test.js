@@ -93,7 +93,7 @@ async function withModelPath(env, fn, { frontierReply } = {}) {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const send = (method, path, body, headers = {}) =>
     new Promise((resolve, reject) => {
-      const data = body === undefined ? undefined : JSON.stringify(body);
+      const data = body === undefined ? undefined : Buffer.isBuffer(body) ? body : JSON.stringify(body);
       const req = http.request(
         {
           host: "127.0.0.1",
@@ -503,20 +503,24 @@ test("a refused request retried in the same turn is answered the same and record
     await post({ ...codex, input: "now run pwd" }, CLIENT_CREDENTIALS, "/v1/responses");
     await send("DELETE", "/api/v1/delete", { model_name: "x" });
     await send("DELETE", "/api/v1/delete", { model_name: "x" });
-    await post("not json", {}, "/api/v1/pull");
-    await post("not json", {}, "/api/v1/pull");
-    await post("other bytes", {}, "/api/v1/pull");
+    await post(Buffer.from("{not json"), {}, "/api/v1/pull");
+    await post(Buffer.from("{not json"), {}, "/api/v1/pull");
+    await post(Buffer.from("{other bytes"), {}, "/api/v1/pull");
     assert.deepEqual(blocks(), ["/v1/responses", "/v1/responses", "/api/v1/delete", "/api/v1/pull", "/api/v1/pull"]);
+    await post(Buffer.from('{"model_name":"x"}'), {}, "/api/v1/load");
+    await post(Buffer.from('{"model_name":"x"}'), {}, "/api/v1/load");
+    await post(Buffer.from('{ "model_name": "x" }'), {}, "/api/v1/load");
+    assert.equal(blocks().filter((e) => e === "/api/v1/load").length, 2, "the same value spaced otherwise is other bytes");
 
     await send("DELETE", "/api/v1/delete", { input: "same", model_name: "a" });
     await send("DELETE", "/api/v1/delete", { input: "same", model_name: "b" });
     await post({ ...codex, model: "gpt-5-mini" }, CLIENT_CREDENTIALS, "/v1/responses");
     await post({ ...codex, tools: [{ type: "function", name: "apply_patch" }] }, CLIENT_CREDENTIALS, "/v1/responses");
-    assert.equal(blocks().length, 9, "bodies that differ only outside the conversation are other requests");
+    assert.equal(blocks().length, 11, "bodies that differ only outside the conversation are other requests");
 
     assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200);
     await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
-    assert.equal(blocks().length, 10, "the same request in a later turn is recorded again");
+    assert.equal(blocks().length, 12, "the same request in a later turn is recorded again");
   });
 });
 
