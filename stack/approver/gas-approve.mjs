@@ -87,6 +87,13 @@ function age(sec) {
 // The classifier is evidence, not a verdict on safety: it either flagged the
 // content or did not.
 const CLASSIFIER = { flagged: "classifier flagged it", no_flag: "classifier: no flag", no_answer: "classifier: no answer" };
+// How an earlier session's taint reached this one (shared/work_taint.js).
+const CARRIED = {
+  files: "changed after taint: yes, it ran calls that could change the work's files",
+  conversation: "changed after taint: no; this session continues its conversation",
+  "files+conversation": "changed after taint: yes, and this session continues its conversation",
+  unknown: "changed after taint: not recorded, so taken as yes",
+};
 
 function printRequester(r) {
   if (r) console.log(`    asked by ${r.user ?? "?"} (uid ${r.uid ?? "?"}, ${r.source ?? "unknown"})`);
@@ -110,6 +117,7 @@ function printTaint(t, id, kind = "turn") {
   }
   for (const s of t.inherited ?? []) {
     console.log(`      inherited from session ${shown(s.session)} on this work: ${s.reasons.join(", ") || "?"} from ${s.tools.map(shown).join(", ") || "unknown tool"}`);
+    console.log(`        ${CARRIED[s.carried_by?.join("+")] ?? CARRIED.unknown}`);
     for (const e of s.evidence ?? []) console.log(`        ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}`);
   }
   if (kind === "turn" || kind === "plan") {

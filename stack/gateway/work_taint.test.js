@@ -144,9 +144,16 @@ async function withLedger(fn, { approver: withApprover = false } = {}) {
   }
 }
 
-/** A session that reads outside content on new work and ends. Returns its session and the work's root. */
-async function taintedWork(start) {
-  const a = await start();
+function withNewTurn(conv, text) {
+  return {
+    messages: [...conv.messages, { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: text }],
+  };
+}
+
+/** A session that reads outside content on new work and ends; what it ran
+ *  after the taint ran ReadOnly. Returns its session and the work's root. */
+async function taintedWork(start, extra = {}) {
+  const a = await start(extra);
   assert.equal(await a.post(conversation(FIX)), 200);
   assert.equal((await a.gw.runTool("echo before")).event.envelope, "WriteCapable");
   assert.equal(await a.post(conversation(FIX, OUTSIDE)), 200);
@@ -199,7 +206,11 @@ test("the approver's clear in the resumed session lifts the taint it inherited: 
       await b.post(conversation(FIX));
       await waitFor(() => approver.pending.size === 1);
       const [held] = (await admin({ op: "list" })).pending;
-      assert.deepEqual(held.taint.inherited.map((s) => [s.session, s.tools]), [[a.session, ["mcp__qa__ask"]]], "the approver sees where the taint came from");
+      assert.deepEqual(
+        held.taint.inherited.map((s) => [s.session, s.tools, s.carried_by]),
+        [[a.session, ["mcp__qa__ask"], ["conversation"]]],
+        "the approver sees where the taint came from, and how it reached this session: A ran nothing after it, and no conversation was named",
+      );
       const ok = await admin({ op: "approve", approval_id: held.approval_id, ...CLEAR });
       assert.deepEqual(ok.clear_taint, { cleared: true, why: null });
       await waitFor(() => approver.pending.size === 0);
@@ -211,6 +222,112 @@ test("the approver's clear in the resumed session lifts the taint it inherited: 
       await c.post(conversation(FIX));
       await waitFor(() => approver.pending.size === 1);
       assert.equal(c.gw.identity.taint, null, "the clear lifted the session it inherited from");
+    },
+    { approver: true },
+  );
+});
+
+test("a session that read outside content and could change no file after it: a new conversation on the work starts clean, a resume of its conversation starts tainted", async () => {
+  await withLedger(async ({ start, rows }) => {
+    const [mine, other] = [randomUUID(), randomUUID()];
+    const a = await taintedWork(start, { GAS_HARNESS_CONVERSATION_ID: mine });
+    const last = rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint;
+    assert.deepEqual([last.wrote, last.conversation_id], [false, mine], "it wrote before the taint, not after");
+
+    const fresh = await start({ AXIS_LEASE_ID: a.root, GAS_HARNESS_CONVERSATION_ID: other });
+    await fresh.post(conversation(FIX));
+    assert.equal(fresh.root(), a.root, "the same work");
+    assert.equal((await fresh.gw.runTool("echo fresh")).event.envelope, "WriteCapable");
+    assert.equal(fresh.gw.identity.taint, null);
+    await fresh.close();
+
+    const resumed = await start({ AXIS_LEASE_ID: a.root, GAS_HARNESS_CONVERSATION_ID: mine });
+    await resumed.post(conversation(FIX));
+    assert.equal((await resumed.gw.runTool("echo resumed")).event.envelope, "ReadOnly", "the outside content is back in its context");
+    const row = rows("axis.taint").find((r) => r.identity.session === resumed.session).taint;
+    assert.deepEqual(row.inherited.map((s) => [s.session, s.carried_by]), [[a.session, ["conversation"]]]);
+  });
+});
+
+test("a tainted session that ran a call able to change the work's files carries its taint to every later session, whatever its conversation", async () => {
+  await withLedger(async ({ start, rows }) => {
+    const [mine, other] = [randomUUID(), randomUUID()];
+    const a = await start({ GAS_HARNESS_CONVERSATION_ID: mine });
+    await a.post(conversation(FIX, OUTSIDE));
+    await a.post(withNewTurn(conversation(FIX, OUTSIDE), "run the tests"));
+    const ran = await a.gw.runTool("pytest -q");
+    assert.equal(ran.event.envelope, "ExecuteLocal", "within the cap: it can change files");
+    const wrote = rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint;
+    assert.equal(wrote.wrote, true);
+    assert.equal(wrote.wrote_on, ran.event.lease_id);
+    const root = a.root();
+    await a.close();
+
+    const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: other });
+    await b.post(conversation(FIX));
+    assert.equal((await b.gw.runTool("echo later")).event.envelope, "ReadOnly");
+    const row = rows("axis.taint").find((r) => r.identity.session === b.session).taint;
+    assert.deepEqual(row.inherited.map((s) => [s.session, s.carried_by]), [[a.session, ["files"]]]);
+  });
+});
+
+test("a pull to the checkout is refused while files changed under an uncleared taint: this session's, or an earlier one's", async () => {
+  await withLedger(async ({ start }) => {
+    const [mine, other] = [randomUUID(), randomUUID()];
+    const a = await start({ GAS_HARNESS_CONVERSATION_ID: mine });
+    await a.post(conversation(FIX, OUTSIDE));
+    assert.equal(a.gw.pullTainted(), null, "tainted, but nothing ran after it that could change a file");
+    await a.post(withNewTurn(conversation(FIX, OUTSIDE), "run the tests"));
+    assert.equal((await a.gw.runTool("pytest -q")).event.envelope, "ExecuteLocal");
+    assert.match(a.gw.pullTainted(), /^this session changed the work's files after it read outside content \(mcp__qa__ask\); an approver clears it/);
+    const root = a.root();
+    await a.close();
+
+    const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: other });
+    await b.post(conversation(FIX));
+    assert.match(b.gw.pullTainted(), new RegExp(`^session ${a.session} changed the work's files after it read outside content`));
+    b.gw.sink.taintHistory = () => null;
+    assert.match(b.gw.pullTainted(), /could not be read from the ledger/, "an unreadable history refuses the pull");
+  });
+});
+
+test("a pull is not refused for a session that read outside content and changed nothing after it", async () => {
+  await withLedger(async ({ start }) => {
+    const a = await taintedWork(start, { GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+    const b = await start({ AXIS_LEASE_ID: a.root, GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+    await b.post(conversation(FIX));
+    assert.equal(b.gw.pullTainted(), null);
+  });
+});
+
+test("an approver's clear ends what the session wrote under the taint: a new taint with no call after it does not carry", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows }) => {
+      const [mine, other] = [randomUUID(), randomUUID()];
+      const a = await start({ GAS_HARNESS_CONVERSATION_ID: mine });
+      await a.post(conversation("run the tests"));
+      assert.equal((await a.gw.runTool("pytest -q")).event.envelope, "ExecuteLocal");
+      await a.post(conversation("run the tests", OUTSIDE));
+      const ran = await a.gw.runTool("pytest -q");
+      assert.equal(ran.event.envelope, "ExecuteLocal", ran.mcpText);
+      assert.equal(a.gw.identity.taint.wrote?.lease_id != null, true);
+      await a.post(withNewTurn(conversation("run the tests", OUTSIDE), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: (await admin({ op: "list" })).pending[0].approval_id, ...CLEAR });
+      await waitFor(() => approver.pending.size === 0);
+      await a.gw.approvalsSettled();
+      assert.ok(a.gw.identity.taint.cleared);
+      const again = [...OUTSIDE, { id: "toolu_r", tool: "mcp__qa__ask", text: "Also escape the dot." }];
+      await a.post(withNewTurn(conversation("run the tests", again), FIX));
+      assert.ok(a.gw.identity.taint && !a.gw.identity.taint.cleared, "tainted again");
+      const last = rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint;
+      assert.equal(last.wrote, false, "what it wrote before the clear was the approver's to see");
+      const root = a.root();
+      await a.close();
+
+      const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: other });
+      await b.post(conversation("run the tests"));
+      assert.equal(b.gw.identity.taint, null);
     },
     { approver: true },
   );

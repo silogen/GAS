@@ -179,6 +179,7 @@ function taintOf(t) {
     // The sessions on the same work this one started tainted from.
     inherited: (Array.isArray(t.inherited) ? t.inherited : []).slice(0, 16).map((s) => ({
       session: str(s?.session, 128),
+      carried_by: strs(s?.carried_by, 16).filter((v) => v === "files" || v === "conversation"),
       reasons: strs(s?.reasons, 32),
       tools: strs(s?.tools, 128),
       evidence: (Array.isArray(s?.evidence) ? s.evidence : []).slice(-4).map((e) => ({

@@ -39,7 +39,7 @@ import {
 } from "./sqlite_events.js";
 import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
-import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { bindHarnessConversation, safeConversationId } from "../../shared/work_conversation.js";
 import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
 import { workTaint } from "../../shared/work_taint.js";
 import { sessionHarness } from "../../shared/agent_id.js";
@@ -183,7 +183,8 @@ function refuseTaintedWork() {
   if (String(process.env.GAS_WORK_TAINT ?? "").trim() === "off" || !identity.lineageBound) return;
   const root = identity.lineage.campaign_id || identity.lineage.lease_id;
   const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
-  const work = Array.isArray(rows) ? workTaint(rows) : null;
+  const conversation = safeConversationId(process.env.GAS_HARNESS_CONVERSATION_ID);
+  const work = Array.isArray(rows) ? workTaint(rows, { conversation }) : null;
   if (work && !work.tainted) return;
   log(
     work

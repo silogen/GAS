@@ -77,9 +77,28 @@ counts toward it.
   `inherited` row names is lifted, for as long as that session writes no
   tainting row newer than the `inherited` row. A clear lifts what the
   approver was shown, no more.
-- The work is tainted while any session on it is tainted and not lifted.
+- The work is tainted for a starting session while any session on it is
+  tainted, not lifted, and can reach it (below).
 - A work with no taint history starts untainted. A work whose sessions are
   all cleared or lifted starts untainted too.
+
+**Where a tainted session's content can reach a later one.** Two ways, and a
+taint carries along each one only:
+
+- *The work's files.* The tainted session ran a call that could change them
+  after it was tainted: any call on a lease wider than ReadOnly, the
+  gateway's file tools, and the parent's copy of a sub-agent's inbox
+  included. The gateway marks it (`wrote`) before the call runs. A clear and
+  a new taint start with nothing marked: what was written before the clear
+  was the approver's to see.
+- *The conversation.* A resume continues the harness conversation, whose
+  transcript holds the outside content, and no tool result brings it back
+  for the screen to see. A session on the same conversation as a tainted one
+  inherits it whether or not files changed.
+
+A session that only read outside content, and then a new conversation on the
+work, leaves no taint behind. What cannot be told counts: a row with no
+`wrote`, or a session or row with no conversation named, carries both ways.
 
 **A lift never widens a running session.** It changes what later sessions
 start with. A session that is still running keeps its own taint, capped as
@@ -125,15 +144,22 @@ before, until it is cleared itself.
 `GAS_WORK_TAINT` (on by default). When the unified gateway binds a session
 to its work, it asks the broker for the work's `axis.taint` rows
 (`taint.history`, read from the ledger's `campaign_id`) and folds them as
-above ([`shared/work_taint.js`](./shared/work_taint.js)). A tainted work
-taints the session before its first turn, with reason `inherited`, the
+above ([`shared/work_taint.js`](./shared/work_taint.js)), each session by its
+newest row, which carries its whole taint so far. Every row says `wrote` and
+the session's `conversation_id` (`GAS_HARNESS_CONVERSATION_ID`). A tainted
+work taints the session before its first turn, with reason `inherited`, the
 sources' tools, rule ids and digests, and an `inherited` list naming each
-source session with its evidence; `gas-approve list` shows it. The session
-writes that taint as one `axis.taint` row once its lease is bound, as it
-does a taint it took before the bind, so every row names the work.
+source session with its evidence and `carried_by` (`files`,
+`conversation`); `gas-approve list` shows it. The session writes that taint
+as one `axis.taint` row once its lease is bound, as it does a taint it took
+before the bind, so every row names the work.
 
 - A ledger that can't give the history (an error, or more than 5000 sessions with a row)
   taints the session with `work_taint_unreadable`: failing closed.
+- The project door's pull to the developer's checkout is refused (409,
+  `work_tainted`) while files changed under a taint not cleared, this
+  session's or an earlier one's, or while the history can't be read. Out
+  there no taint cap holds the files.
 - A `delegate` sub-agent inherits the parent's taint as before and the
   work's on top. When it ends, only taint it took itself flows back to the
   parent, not `inherited` or `work_taint_unreadable`.
@@ -143,9 +169,10 @@ does a taint it took before the bind, so every row names the work.
 
 ### Coarse on purpose
 
-This is coarse on purpose: once a piece of work is tainted, every later
-session on it starts tainted until an approver clears it, even a session
-that never touches what the tainted session wrote. In exchange it's simple,
+This is coarse on purpose: once a session wrote under a taint, every later
+session on the work starts tainted until an approver clears it, even a session
+that never touches what the tainted session wrote, and the gateway counts a
+call that could change files, not a change it saw. In exchange it's simple,
 it uses rows the ledger already writes, and moving to a finer model later
 only loosens it, which is the safe direction to change a control in. The
 cost to developers is more approvals, so measurements of how long tasks take

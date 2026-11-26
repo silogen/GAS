@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SqliteSink } from "./sqlite_sink.js";
-import { inheritedSessions, workTaint } from "./work_taint.js";
+import { carriedBy, inheritedSessions, workTaint } from "./work_taint.js";
 
 const tainted = (session, extra = {}) => ({ session, taint: { taint_id: `t-${session}`, reasons: ["outside_source"], tools: ["mcp__qa__ask"], cleared: null, ...extra } });
 const cleared = (session, extra = {}) => ({ session, taint: { taint_id: `t-${session}`, reasons: ["outside_source"], cleared: { by: "bob", reason: "plain documentation" }, ...extra } });
@@ -32,6 +32,7 @@ test("a session whose newest row is not cleared taints the work, and is shown wi
   assert.deepEqual(work.sources, [
     {
       session: "A",
+      carried_by: ["files", "conversation"],
       taint_id: "t-A",
       reasons: ["outside_source"],
       tools: ["mcp__qa__ask"],
@@ -73,6 +74,31 @@ test("a delegate subagent's inherited_from names its parent, like inherited", ()
   assert.deepEqual(inheritedSessions(sub.taint), ["P"]);
   assert.deepEqual(holding([tainted("P"), sub]), ["P", "sub"]);
   assert.deepEqual(holding([tainted("P"), sub, cleared("sub")]), [], "clearing the subagent lifts the parent it inherited from");
+});
+
+test("a taint carries through the files when the session wrote after it, through the conversation when the later session continues it", () => {
+  const c1 = "11111111-1111-4111-8111-111111111111";
+  const c2 = "22222222-2222-4222-8222-222222222222";
+  const searched = tainted("A", { wrote: false, conversation_id: c1 });
+  assert.deepEqual(holding([searched]), ["A"], "a session whose conversation is not known may be continuing A's");
+  assert.deepEqual(workTaint([searched], { conversation: c2 }), { tainted: false, sources: [] }, "a new conversation, no file written after it");
+  assert.deepEqual(workTaint([searched], { conversation: c1 }).sources.map((s) => s.carried_by), [["conversation"]]);
+
+  const wrote = tainted("A", { wrote: true, conversation_id: c1 });
+  assert.deepEqual(workTaint([wrote], { conversation: c2 }).sources.map((s) => s.carried_by), [["files"]]);
+  assert.deepEqual(workTaint([wrote], { conversation: c1 }).sources.map((s) => s.carried_by), [["files", "conversation"]]);
+
+  assert.deepEqual(carriedBy({ cleared: null }, c2), ["files", "conversation"], "a row that does not say carries both ways");
+  assert.deepEqual(carriedBy({ wrote: false, conversation_id: null }, c2), ["conversation"], "no conversation of its own: any session may be continuing it");
+});
+
+test("a source that no longer carries is not lifted either: a resume of its conversation still finds it", () => {
+  const c1 = "11111111-1111-4111-8111-111111111111";
+  const c2 = "22222222-2222-4222-8222-222222222222";
+  const rows = [tainted("A", { wrote: false, conversation_id: c1 }), tainted("B", { wrote: false, conversation_id: c2 })];
+  assert.deepEqual(holding([...rows]), ["A", "B"]);
+  assert.equal(workTaint(rows, { conversation: "33333333-3333-4333-8333-333333333333" }).tainted, false);
+  assert.deepEqual(workTaint(rows, { conversation: c2 }).sources.map((s) => s.session), ["B"]);
 });
 
 test("rows without a session or a taint are skipped", () => {
