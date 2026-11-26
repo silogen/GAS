@@ -342,10 +342,17 @@ test("lease channels bound at session start follow each turn's catalog children"
     assert.equal(first.length, 2);
     assert.equal(await until(() => first.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the turn's children get a channel each");
 
-    await gw.classifyRequest({ messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Now run the tests again" }] });
+    const again = [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Now run the tests again" }];
+    await gw.classifyRequest({ messages: again });
+    assert.deepEqual(children(), first, "a turn asking for the same authority keeps the children");
+    assert.equal(first.every((id) => existsSync(leaseChannelSock(ch, id))), true, "and their channels");
+
+    const inv = gw.identity.catalogAdmit.authorities.find((a) => a.mint && a.label === "Investigation").lease_id;
+    assert.equal(gw.sink.applyLeaseCommand({ command_id: `revoke:${inv}`, op: LEASE_OP.revoke, lease_id: inv }).ok, true);
+    await gw.classifyRequest({ messages: [...again, { role: "assistant", content: "done" }, { role: "user", content: "Once more" }] });
     const second = children();
     assert.equal(second.length, 2);
-    assert.equal(second.some((id) => first.includes(id)), false);
+    assert.equal(second.some((id) => first.includes(id)), false, "a turn that cannot keep them mints new children");
     assert.equal(await until(() => second.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the next turn's children get theirs");
     assert.equal(await until(() => first.every((id) => !existsSync(leaseChannelSock(ch, id)))), true, "the ended turn's channels close");
   } finally {
