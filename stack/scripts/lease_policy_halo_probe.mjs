@@ -17,8 +17,8 @@
 //                  command never runs.
 //   ExecuteLocal   A classified ExecuteLocal turn still writes its workspace,
 //                  so the refusals above are the policy, not a broken AXIS.
-//   WriteCapable   With an approver, a Remediation turn runs under the
-//                  WriteCapable policy, which AXIS loads: it writes its
+//   WriteCapable   With an approver, a Remediation turn runs under
+//                  ExecuteLocal's policy, which AXIS loads: it writes its
 //                  workspace and nothing outside it.
 //   turn egress    A turn classified to a catalog row with a github egress
 //                  claim (a copy of the catalog gives Remediation one) keeps
@@ -29,8 +29,9 @@
 //                  sub-session presents its lease) can open a TCP connection to
 //                  a listener on the host's loopback.
 //   start gate     require_envelope_policies_load passes on this AXIS, and
-//                  refuses a pinned WriteCapable policy that names {deploy}
-//                  again, recording axis_refused on session_start.
+//                  refuses a pinned ExecuteLocal policy that names {deploy}
+//                  again, for WriteCapable too, recording axis_refused on
+//                  session_start.
 //   capabilities   The shipped catalog gives Testing (ExecuteLocal) the rocm
 //                  capability: that turn's lease records it and can list
 //                  /opt/rocm, and a lease from a copy without it cannot. The

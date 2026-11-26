@@ -47,7 +47,7 @@ func TestHarnessDigestMatchesTheClient(t *testing.T) {
 
 func TestPolicyDigestMatchesTheCommittedPins(t *testing.T) {
 	halo := filepath.Join("..", "..", "..", "..", "stack", "platforms", "halo")
-	for _, stem := range []string{"axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable"} {
+	for _, stem := range []string{"axis-policy-readonly", "axis-policy-execlocal"} {
 		policy, err := os.ReadFile(filepath.Join(halo, stem+".yaml"))
 		if err != nil {
 			t.Fatal(err)
