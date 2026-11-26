@@ -92,16 +92,16 @@ require_authority_manifest() {
   node "$here/verify_authority_manifest.mjs"
 }
 
-# Verify every envelope policy (ReadOnly/ExecuteLocal/WriteCapable) against its
-# sibling .digest pin. Each lease runs under one of these at admission time, so
-# all three must match their pins before any job starts — H0 generalised to the
-# N-policy set. A single mismatch aborts.
+# Verify every envelope policy against its sibling .digest pin: ReadOnly's and
+# ExecuteLocal's, which WriteCapable runs under too. Each lease runs under one
+# of these at admission time, so both must match their pins before any job
+# starts — H0 generalised to the N-policy set. A single mismatch aborts.
 require_envelope_policy_digests() {
   local here dir p yaml pin expected
   if [ -n "${GAS_AUTHORITY_MANIFEST:-}" ]; then require_authority_manifest; return; fi
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   dir="${AXIS_POLICY_DIR:-$here/../platforms/halo}"
-  for p in readonly execlocal writecapable; do
+  for p in readonly execlocal; do
     yaml="$dir/axis-policy-$p.yaml"
     pin="$dir/axis-policy-$p.digest"
     if [ ! -f "$yaml" ] || [ ! -f "$pin" ]; then

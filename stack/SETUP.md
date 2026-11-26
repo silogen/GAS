@@ -269,8 +269,9 @@ AXIS_POLICY_DIR=platforms/halo node scripts/sign_authority_manifest.mjs \
   --version 1 --out "$HOME/gas-authority-test/authority.manifest.json"
 ```
 
-That signs the catalog, the three envelope policies, `axis-capabilities.yaml`
-and `lease-limits.yaml` as this tree has them. A later change to any of those
+That signs the catalog, the envelope policies (`envelope/WriteCapable` names
+ExecuteLocal's), `axis-capabilities.yaml` and `lease-limits.yaml` as this tree
+has them. A later change to any of those
 needs a higher `--version` before the broker will start. When the install
 keeps a catalog already on the desk, sign with
 `AXIS_CATALOG=/etc/gas/catalog.json` as well. Production anchors come from

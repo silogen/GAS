@@ -133,7 +133,7 @@ log "repository $REPO_NAME @ ${BASE_COMMIT:0:12}; python $PY_VERSION from $BASE_
 # This run's policy folder: the platform's, plus the environment for every lease.
 POLICY="$OUT/policy"
 rm -rf "$POLICY" && mkdir -p "$POLICY"
-cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal,writecapable}.{yaml,digest} "$POLICY/"
+cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal}.{yaml,digest} "$POLICY/"
 {
   sed -n '/^version:/,$p' "$STACK/platforms/halo/axis-capabilities.yaml"
   printf '  swe-env:\n    description: the SWE task'"'"'s Python environment, read-only (prompt_eval).\n    read_only:\n'

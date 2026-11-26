@@ -87,7 +87,7 @@ PIN="$(cd "$STACK" && node scripts/skills.mjs digest "$SET" | sed -n 's/^GAS_SKI
 # where calls find it: the host folder and /skills.
 POLICY="$D/policy"
 mkdir -p "$POLICY"
-cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal,writecapable}.{yaml,digest} "$POLICY/"
+cp "$STACK"/platforms/halo/axis-policy-{readonly,execlocal}.{yaml,digest} "$POLICY/"
 {
   sed -n '/^version:/,$p' "$STACK/platforms/halo/axis-capabilities.yaml"
   printf '  gas-skills:\n    description: the e2e skill set, read-only.\n    read_only:\n      - %s\n      - /skills\n' "$SET"

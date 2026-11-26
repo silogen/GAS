@@ -5,7 +5,9 @@
 // Resource limits per lease. The platform's pinned lease-limits.yaml, beside
 // the envelope policies, names one set per envelope; each lease gets its own
 // cgroup with its envelope's set (gateway/tool_plane/lease_cgroups.js). Not in
-// the catalog: a role cannot change them.
+// the catalog: a role cannot change them. WriteCapable runs in the sandbox as
+// ExecuteLocal does (shared/envelope_policy.js), so it takes ExecuteLocal's
+// set and the file cannot give it one of its own.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +16,7 @@ import { parse as parseYaml } from "yaml";
 import { authorityDigest } from "./authority_manifest.js";
 import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
-const ENVELOPES = new Set(["ReadOnly", "ExecuteLocal", "WriteCapable"]);
+const ENVELOPES = new Set(["ReadOnly", "ExecuteLocal"]);
 const KEYS = ["cpus", "memory_mb", "tasks"];
 
 export function leaseLimitsPath(dir) {
@@ -28,6 +30,7 @@ export function leaseLimitDefinitions(doc) {
   }
   const limits = new Map();
   for (const [envelope, set] of Object.entries(doc.envelopes)) {
+    if (envelope === "WriteCapable") throw new Error("lease-limits: WriteCapable takes ExecuteLocal's limits; remove its entry");
     if (!ENVELOPES.has(envelope)) throw new Error(`lease-limits: unknown envelope ${envelope}`);
     if (!set || typeof set !== "object" || Object.keys(set).sort().join() !== KEYS.join()) {
       throw new Error(`lease-limits ${envelope}: needs exactly tasks, memory_mb and cpus`);
@@ -39,6 +42,7 @@ export function leaseLimitDefinitions(doc) {
   }
   const missing = [...ENVELOPES].filter((e) => !limits.has(e));
   if (missing.length > 0) throw new Error(`lease-limits: no limits for ${missing.join(", ")}`);
+  limits.set("WriteCapable", limits.get("ExecuteLocal"));
   return limits;
 }
 

@@ -124,7 +124,7 @@ test("every_lease names defined capabilities that grant no devices", () => {
 // A policy folder like the platform's, with the capability file `caps`.
 async function policyFolder(caps) {
   const dir = await mkdtemp(join(tmpdir(), "axis-every-"));
-  for (const stem of ["axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable"]) {
+  for (const stem of ["axis-policy-readonly", "axis-policy-execlocal"]) {
     await copyFile(join(HALO, `${stem}.yaml`), join(dir, `${stem}.yaml`));
     await copyFile(join(HALO, `${stem}.digest`), join(dir, `${stem}.digest`));
   }
