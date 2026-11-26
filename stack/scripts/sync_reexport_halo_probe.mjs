@@ -66,10 +66,22 @@ function kvmUsable() {
 function standInAxis(run) {
   const axis = join(run, "axis");
   const policy = join(run, "axis-policy.yaml");
+  const canary = join(run, "canary");
   writeFileSync(policy, "# stand-in policy\n");
-  writeFileSync(axis, ["#!/bin/sh", '[ "$1" = run ] && [ "$2" = --policy ] && [ "$4" = -- ] || exit 64', "shift 4", 'exec "$@"', ""].join("\n"));
+  writeFileSync(canary, `canary-${process.pid}\n`);
+  writeFileSync(
+    axis,
+    [
+      "#!/bin/sh",
+      '[ "$1" = run ] && [ "$2" = --policy ] && [ "$4" = -- ] || exit 64',
+      "shift 4",
+      `for arg in "$@"; do [ "$arg" = "${canary}" ] && { echo "Permission denied" >&2; exit 1; }; done`,
+      'exec "$@"',
+      "",
+    ].join("\n"),
+  );
   chmodSync(axis, 0o755);
-  return { axis, policy };
+  return { axis, policy, canary };
 }
 
 async function waitFor(fn, ms, every = 250) {
