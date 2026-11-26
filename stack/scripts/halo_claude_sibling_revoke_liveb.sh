@@ -100,9 +100,12 @@ JSON
 
 PROMPT="You have two catalog authorities. Pass authority as an INTEGER: 0=Investigation (read-only), 1=Testing (can write). Use the run tool only, one call at a time, in this order. 1) authority=0: ls -la. 2) authority=1: sleep 20; echo notes > notes.txt. 3) authority=0: ls -la. 4) authority=1: echo after > after.txt. If a call is blocked, say TOOL_WAS_BLOCKED and go on to the next step. Do not pass labels or lease ids."
 
+# Claude's model calls go through the gateway, which classifies the turn and
+# forwards them to the frontier with its key.
 run_turn() {
   local out="$1"
-  timeout 200 claude -p "$PROMPT" --output-format json \
+  timeout 200 env -u ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_BASE_URL="http://127.0.0.1:$GATEWAY_PORT" \
+    claude -p "$PROMPT" --output-format json \
     ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
     --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
     --mcp-config "$MCP_JSON" > "$out" 2>"$out.err" || true
