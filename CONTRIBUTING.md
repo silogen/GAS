@@ -21,12 +21,39 @@ Many pull requests opened before these rules do not meet them yet. Merge those f
 ## Pull requests
 
 - Every pull request points to tracked work: an existing issue or an item on the team's priority list (`For #N`, `Part of #N`). Work that is tracked nowhere gets an issue first. Typo, doc, build and flaky-test fixes need none.
-- Title `area: summary`, as in the history (`gateway: …`, `installer: …`).
+- Title in the commit format below: `type(area): summary`.
 - The description says what changed and why, has a `**Security impact:**` line ("none" when it cannot weaken isolation), and says what was tested, on which platform, and what was not.
 - Do not use `Closes` or `Fixes`: an issue closes once whoever reported it has verified the fix.
 - Update the docs that describe the behavior you changed in the same pull request.
 - Never loosen an assertion, delete a test or skip it to make it pass.
 - Use agents freely, but understand your change and describe it in your own words.
+
+## Commit messages and titles
+
+Pull request titles follow [Conventional Commits](https://www.conventionalcommits.org/), and commit subjects should too:
+
+```
+<type>(<area>): <short summary>
+
+<body>
+```
+
+- Types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`, `ci`.
+- The area is required: the part of GAS the change is in, as in the history (`gateway`, `approver`, `installer`, `windows`, `threat-model`).
+- Keep the subject under 72 characters, in the imperative mood ("add", not "added" or "adds").
+- The body says why the change is needed and what behavior changes.
+- The title must follow it. Commits should follow it too, since pull requests land as merge commits and each commit reaches `main` as written; a commit like "minor changes" is better squashed into the one it fixes. Nothing checks commit subjects, so this is a request, not a reason to hold a merge.
+
+Examples, from pull requests that used the old `area: summary` titles:
+
+```
+fix(gateway): say why a turn was narrowed to ReadOnly
+feat(gas): add --project DIR to gas claude
+docs(threat-model): note that a delegate sub-agent inherits taint
+test(delegate): make npm test pass on a slow host
+```
+
+Pull requests opened before this keep their titles.
 
 ## Reviews and merging
 

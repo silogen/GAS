@@ -31,7 +31,7 @@ GAS governs what AI agents may do on a developer's machine. It is security softw
 
 ## Pull requests
 
-- Title `area: summary`; body with what and why, `**Security impact:**`, what you tested and on which platform, and what you did not test.
+- Title `type(area): summary`, as in CONTRIBUTING.md (`fix(gateway): …`, `feat(installer): …`); the area is required. Write commit subjects the same way. Body with what and why, `**Security impact:**`, what you tested and on which platform, and what you did not test.
 - Link issues with `For #N` or `Part of #N`, never `Closes` or `Fixes`.
 - Update the docs that describe the behavior you changed in the same pull request.
 - Write the description in your own words. Do not paste agent transcripts.
