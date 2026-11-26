@@ -255,7 +255,7 @@ _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
 # match (write, create, edit, change...), which an approver would hold, and
 # a turn that writes names nothing Investigation's match (read, cat, look...),
 # whose ReadOnly lease refuses every write.
-FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
+FRONT_ENV=(LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')

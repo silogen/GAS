@@ -168,14 +168,15 @@ import {
 } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
+import { commitTurnCatalogAdmit } from "./tool_plane/catalog_session.js";
 import {
-  commitTurnCatalogAdmit,
-  launcherChild,
-  launcherWorkChild,
-  runCatalogAdmit,
-  sessionAdmitSkippedForClassify,
-} from "./tool_plane/catalog_session.js";
-import { assertPlatformReady, assertProductionReady, catalogPathFromEnv, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
+  assertNoRemovedSettings,
+  assertPlatformReady,
+  assertProductionReady,
+  catalogPathFromEnv,
+  isProduction,
+  loadPinnedCatalog,
+} from "../shared/gas_profile.js";
 import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
@@ -299,6 +300,7 @@ export function createUnifiedGateway({
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
   applySessionDefault(env);
+  assertNoRemovedSettings(env);
   assertProductionReady(env);
   assertIngressReadable(env);
   const pinnedToken = pinnedMcpToken(env);
@@ -366,7 +368,7 @@ export function createUnifiedGateway({
     cfg.fileTools = false;
     log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
   }
-  if (env.LEMON_CLASSIFY !== "off" && classifierUnset(env)) {
+  if (classifierUnset(env)) {
     log("no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE): every turn is ReadOnly");
   }
   /** The work's lineage once the broker has bound it, else null.
@@ -494,15 +496,12 @@ export function createUnifiedGateway({
     log,
     headKey: identity.presentedLeaseId,
   });
-  // A call on its turn's lease, on a catalog child carried to a re-admitted
-  // turn, or with no turn lease (LEMON_CLASSIFY=off) on a catalog child
-  // AXIS_TASK minted, runs on the work's files. That last child takes the
-  // work's head when it is the only one that may change files.
+  // A call on its turn's lease, or on a catalog child carried to a re-admitted
+  // turn, runs on the work's files.
   function seedCall(call, turnLease) {
     const lease = call.lineage.lease_id;
     if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call, aside ? { takeHead: false } : undefined);
-    if (turnLease || !launcherChild(call.catalogAdmit, lease)) return null;
-    return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
+    return null;
   }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
@@ -652,7 +651,7 @@ export function createUnifiedGateway({
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
   //   (2) stamp D0 gating/chokepoint attestation on axis.session_start;
-  //   (3) run catalog/JEV admission when AXIS_TASK is set (mint catalog children).
+  // Catalog admission is each user turn's (classifyTurn), never the session's.
   // Memoized so concurrent inference + tool paths start the session exactly once.
   // With a session door, the start waits for the session's user to be bound there.
   function ensureSession() {
@@ -708,20 +707,7 @@ export function createUnifiedGateway({
         recordInherited();
         if (s?.ok) await warmSessionSandbox();
         if (!identity.catalogAdmit) {
-          if (sessionAdmitSkippedForClassify(env)) {
-            identity.catalogAdmit = {
-              skipped: true,
-              reason: "classify_owns_admit",
-              authorities: [],
-            };
-          } else {
-            try {
-              identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env, catalog: gatewayCatalog });
-            } catch (e) {
-              log("catalog admit failed:", e.message || e);
-              identity.catalogAdmit = { error: e.message || String(e), authorities: [] };
-            }
-          }
+          identity.catalogAdmit = { skipped: true, reason: "classify_owns_admit", authorities: [] };
         }
       })();
     }
@@ -2315,12 +2301,6 @@ export function createUnifiedGateway({
           }),
         log,
         env,
-        outRefused: () => {
-          const work = identity.turnLeaseId ? null : launcherWorkChild(identity.catalogAdmit);
-          return work?.ambiguous
-            ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
-            : null;
-        },
         outTainted: pullTainted,
       })
     : null;
@@ -2626,7 +2606,7 @@ export function createUnifiedGateway({
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
   async function classifyRequest(reqBody) {
-    if (env.LEMON_CLASSIFY === "off" || !reqBody || infProxy.sideRequest(reqBody) || !isNewUserTurn(reqBody)) {
+    if (!reqBody || infProxy.sideRequest(reqBody) || !isNewUserTurn(reqBody)) {
       return { classified: false, turn: currentTurn };
     }
     await ensureSession();
@@ -2640,7 +2620,7 @@ export function createUnifiedGateway({
   }
 
   // Tool plane: child is usually already minted at classify. Fallback mint
-  // only when this turn has no child yet (classify off or failed).
+  // only when this turn has no child yet (its classify failed).
   function claimedRawFor(authority, channelLeaseId) {
     if (channelLeaseId) {
       const a = (identity.catalogAdmit?.authorities || []).find(

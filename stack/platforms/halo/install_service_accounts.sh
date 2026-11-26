@@ -414,6 +414,7 @@ OWNED=" $(installer_keys | tr '\n' ' ') "
 while IFS= read -r kv; do
   k="${kv%%=*}"
   case " ${UNSET[*]-} " in *" $k "*) DROPPED+=("$k (--unset)"); continue ;; esac
+  if removed_env "$kv"; then DROPPED+=("$k (removed from GAS)"); continue; fi
   if reserved_env "$kv"; then
     case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
     continue
@@ -706,6 +707,7 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     *) chooser="--harness vm|host and --harness-argv" ;;
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
+  removed_env "$kv" && die "--env ${kv%%=*} was removed from GAS: every user turn is classified"
 done
 # The local model the gateway asks Lemonade for (service_env.sh): --env
 # LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.

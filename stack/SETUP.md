@@ -718,10 +718,7 @@ every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
 sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
 reports it, instead of showing the host's older files as the agent's latest.
-With `LEMON_CLASSIFY=off`, where the catalog children `AXIS_TASK` minted run
-the calls, a pull brings the edits of the one child that may change files; when
-more than one may, a pull is refused (`work_ambiguous`), since none of them
-holds all of the work's edits. Resumed work keeps its
+Resumed work keeps its
 own files: `--project` with `--resume` (`gas claude --resume <root>
 --project DIR`) only brings edits out, into the checkout that started the
 work; another checkout is refused. `axis.project_in` and `axis.project_out` record

@@ -122,7 +122,6 @@ async function withSearch(fn, { queries = "allow", limits = null, approver: with
       AXIS_USER: "alice",
       AXIS_CATALOG: catalogPath,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       LEMON_UPSTREAM: model.url,
       LEMON_TRANSLATE_LOCAL: "0",

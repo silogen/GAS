@@ -71,7 +71,6 @@ async function withSetup(fn) {
       GAS_POLICY_ENGINES: "none",
       AXIS_WORKSPACE: dir,
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       LEMON_UPSTREAM: upstream.url,
       DEVICE_SAMPLE_INTERVAL_MS: "0",

@@ -32,7 +32,6 @@
 #                            parent holds them; without it, none of those
 #   AXIS_CAMPAIGN_ID         a claim of the durable root; the broker derives the
 #                            campaign from the lease and records a claim that differs
-#   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
 #   GAS_BROKER_SOCKET        the broker process: it mints the child in its own
 #                            ledger, the sub-session reaches the ledger through it,
 #                            and AUDIT_DB only places the sub-session's state root,
@@ -50,6 +49,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${AUDIT_DB:?set AUDIT_DB (shared ledger)}"
 : "${AXIS_PARENT_LEASE_ID:?set AXIS_PARENT_LEASE_ID (parent turn/root lease)}"
 : "${AXIS_ENVELOPE:?set AXIS_ENVELOPE (ReadOnly|ExecuteLocal|WriteCapable)}"
+if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
+  echo "[subagent] AXIS_SUBAGENT_TASK was removed: the sub-session classifies each of its own turns; unset it" >&2
+  exit 2
+fi
 
 minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
 child="${minted%% *}"
@@ -65,9 +68,6 @@ if [ -n "$parent_session" ]; then
   export AXIS_PARENT_SESSION="$parent_session"
 fi
 export AXIS_LEASE_ID="$child"
-if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
-  export AXIS_TASK="$AXIS_SUBAGENT_TASK"
-fi
 
 # A sub-session of its own has a token of its own: with its parent's, the
 # subagent's harness could drive the parent's model calls, and with them its

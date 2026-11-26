@@ -13,7 +13,6 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { runCatalogAdmit } from "../catalog_session.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import {
   FLASK_5014,
@@ -45,7 +44,6 @@ test("flask-5014 instance_id is the task name, not a lease_id", async () => {
   assertSwebenchOneLeaseEnv(env);
   assert.equal(env.AXIS_WORKSPACE, "/tmp/flask-5014");
   assert.equal("AXIS_LEASE_ID" in env, false);
-  assert.equal("AXIS_TASK" in env, false);
 });
 
 test("two mcp__run on flask-5014 share one broker root; no catalog children", async () => {
@@ -64,10 +62,6 @@ test("two mcp__run on flask-5014 share one broker root; no catalog children", as
     const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
     const id = new SessionIdentity(env);
     assert.equal(id.lineage.lease_id, null);
-
-    const catalog = await runCatalogAdmit({ sink, identity: id, env });
-    assert.equal(catalog.skipped, true);
-    assert.equal(catalog.reason, "no_AXIS_TASK");
 
     const first = await handleRun({
       command: "echo inspect",

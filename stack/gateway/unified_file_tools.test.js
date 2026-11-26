@@ -397,7 +397,7 @@ test("a file call DefenseClaw holds for approval shows the approver its shell fo
 });
 
 test("a ReadOnly turn's file calls run under the ReadOnly policy, which keeps the workspace read-only", async () => {
-  await withGateway({ LEMON_CLASSIFY: "on" }, async ({ gw, env, dir }) => {
+  await withGateway({}, async ({ gw, env, dir }) => {
     const replay = join(dir, "inv.json");
     await writeFile(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Investigation: { noul: 0.98 }, Testing: { noul: 0.1 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } } }));
     env.AXIS_JEV_REPLAY = replay;

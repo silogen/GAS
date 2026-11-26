@@ -260,8 +260,7 @@ export function capMintToLease(decisions, lease) {
 
 /**
  * A turn envelope is a cap: a selected label whose catalog envelope is wider
- * than the turn is not minted. Session-level AXIS_TASK admits (no cap) still
- * mint Investigation+Testing as siblings under the work-root.
+ * than the turn is not minted.
  */
 export function capMintToEnvelope(decisions, maxEnvelope) {
   if (!maxEnvelope || !Array.isArray(decisions)) return decisions || [];

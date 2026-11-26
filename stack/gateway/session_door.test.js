@@ -858,7 +858,6 @@ test("the gateway runs nothing until the session's user is bound, then records t
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-door",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
     GATEWAY_SESSION_DOOR: doorPath(dir),
   };
@@ -944,7 +943,6 @@ test("another desk user cannot call into a live session: no token at the door, a
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-token",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
     GATEWAY_MODEL_AUTH: "off",
     GATEWAY_DESK_USERS_FILE: deskUsers,
@@ -1012,7 +1010,6 @@ test("the guest harness is launched with the session's token, minted when the do
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-guest-token",
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "off",
       GATEWAY_MCP_TOKEN: "tok",
       GATEWAY_MODEL_AUTH: "token",
       GATEWAY_SESSION_DOOR: doorPath(dir),
@@ -1065,7 +1062,6 @@ test("outside MCP servers start once the session's user is bound at the door, as
         AXIS_STATE_ROOT: join(dir, `${session}-state`),
         AXIS_SESSION: session,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "off",
         GATEWAY_MCP_TOKEN: "tok",
         GATEWAY_SESSION_DOOR: join(dir, `${session}.sock`),
         GAS_MCP_SERVERS: JSON.stringify([entry]),
@@ -1132,7 +1128,6 @@ test("beside live work of the user's the start binds none and names it; new work
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   const open = [];
@@ -1214,7 +1209,6 @@ test("the session sandbox (and with it a guest harness) boots when the session g
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   const open = [];
@@ -1261,7 +1255,6 @@ test("a session sandbox that failed to boot after the work was bound boots on th
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   const open = [];
@@ -1314,7 +1307,6 @@ test("session_door.mjs says why the gateway could not start the session: a micro
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   const cli = (...args) =>
@@ -1378,7 +1370,6 @@ test("the person resumes their own work at the door; another account's is refuse
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   const open = [];
@@ -1517,7 +1508,6 @@ test("at the door the person lists their own live work, the last active first; o
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
   // As the approver service, a stop reaches every gateway; each acts on its own session's.

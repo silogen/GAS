@@ -212,7 +212,7 @@ test("no catalog session does not emit a mismatch and does not bind", async () =
   const out = resolveRunAuthority({
     claimedRaw: 1,
     catalog,
-    catalogAdmit: { skipped: true, reason: "no_AXIS_TASK", authorities: [] },
+    catalogAdmit: { skipped: true, reason: "classify_owns_admit", authorities: [] },
     leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
   });
   assert.equal(out.bind, false);

@@ -30,7 +30,7 @@ export AXIS_USER=test AXIS_TENANT=t
 # gaia probe, but the full pipeline is live). Hardened: loopback + bearer token.
 export GATEWAY_MCP_TOKEN="gtok-$(date +%s)-$$"
 HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
-GATEWAY_MCP_TOKEN="$GATEWAY_MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT=13410 LEMON_CLASSIFY=off \
+GATEWAY_MCP_TOKEN="$GATEWAY_MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT=13410 \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 sleep 2

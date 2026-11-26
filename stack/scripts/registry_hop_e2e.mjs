@@ -285,7 +285,6 @@ async function openSession(name, { catalog, approver, repo, launch = null, conve
     AXIS_USER: "registry-e2e",
     AXIS_TENANT: "t",
     AXIS_CATALOG: catalog,
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: approver.socket,
     GAS_POLICY_ENGINES: "amd",

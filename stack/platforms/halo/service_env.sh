@@ -51,6 +51,15 @@ reserved_env(){
   esac
 }
 
+# Settings GAS no longer reads (shared/gas_profile.js): the gateway refuses to
+# start while one is set, so an upgrade drops one an older gateway.env kept.
+removed_env(){
+  case "${1%%=*}" in
+    LEMON_CLASSIFY|AXIS_TASK|AXIS_SELECTOR) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # The signed authority manifest (shared/authority_manifest.js), the same for the
 # broker and the gateway: both trust the catalog and the policies only as it
 # names them.

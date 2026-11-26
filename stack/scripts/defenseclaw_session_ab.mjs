@@ -698,7 +698,6 @@ function gatewayEnv({ mode, dir, session, dcUrl, tokenFile, timeoutMs, upstreamU
     DEFENSECLAW_TIMEOUT_MS: String(timeoutMs),
     GAS_INGRESS: "on",
     GAS_LEASE_LIMITS: "off",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: upstreamUrl,
     FRONTIER_UPSTREAM: upstreamUrl,
