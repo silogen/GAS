@@ -5,8 +5,8 @@
 // A unified diff of two texts, line by line (Myers' O(ND) shortest edit
 // script), for a person to read: what an approver is shown of a work's
 // changed files (gateway/work_changes.js). Texts whose edit script is longer
-// than `maxEdits` lines give null instead; the caller says the file changed
-// without showing how.
+// than `maxEdits` lines give null instead, unless one side is empty; the
+// caller then shows the file as it is now.
 
 /** The lines of `text`, each without its line end; a last line end adds no empty line. */
 export function linesOf(text) {
@@ -83,7 +83,12 @@ function editScript(a, b, maxEdits) {
   while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
   let tail = 0;
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
-  const middle = middleScript(a.slice(head, a.length - tail), b.slice(head, b.length - tail), maxEdits);
+  const [from, to] = [a.slice(head, a.length - tail), b.slice(head, b.length - tail)];
+  // One side empty: every line of the other is the edit, however many.
+  const middle =
+    !from.length || !to.length
+      ? [...from.map((line) => ["-", line]), ...to.map((line) => ["+", line])]
+      : middleScript(from, to, maxEdits);
   if (!middle) return null;
   const same = (lines) => lines.map((line) => [" ", line]);
   return [...same(a.slice(0, head)), ...middle, ...same(a.slice(a.length - tail))];

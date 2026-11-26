@@ -998,8 +998,11 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   `flagged` (how many files it found something in), `read`, `unread` (binary or
   too large), `truncated`, or `null` with no consult; or `error` and `advice`
   when they could not be compared. Never names or content: the two lease
-  directories hold them. The approver is shown the list and a diff, and
-  clears only with `digest`, which `gas-approve show` gives.
+  directories hold them. The approver is shown the list and a diff, each
+  changed file's whole diff page by page with DefenseClaw's verdict on that
+  file (`gas-approve files`), and clears only with `digest`, which
+  `gas-approve show` gives. The pages and the per-file verdicts are not on
+  this row.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),

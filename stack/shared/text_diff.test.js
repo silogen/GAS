@@ -62,6 +62,13 @@ test("an edit script longer than maxEdits gives null, not a slow diff", () => {
   assert.ok(unifiedHunks(before, after, { maxEdits: 1000 }));
 });
 
+test("with one side empty, or all that differs added or removed in one place, any number of lines is diffed", () => {
+  const many = lines(500, (i) => `n${i}`);
+  assert.match(unifiedHunks("", many, { maxEdits: 10 }), /^@@ -0,0 \+1,500 @@\n\+n1\n/);
+  assert.match(unifiedHunks(many, "", { maxEdits: 10 }), /^@@ -1,500 \+0,0 @@\n-n1\n/);
+  assert.equal(addedLines("head\n", `head\n${many}`, { maxEdits: 10 }), many.replace(/\n$/, ""));
+});
+
 test("addedLines is only what the new text adds", () => {
   assert.equal(addedLines("keep\nold\n", "keep\nnew one\nnew two\n"), "new one\nnew two");
   assert.equal(addedLines("same\n", "same\n"), "");

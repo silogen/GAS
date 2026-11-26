@@ -164,10 +164,15 @@ before the bind, so every row names the work.
   ([`gateway/work_changes.js`](./gateway/work_changes.js)): from the lease the
   oldest such taint's first write started from (`wrote_base`, else the
   work-root) to what a pull would bring, as a list and a diff, with
-  DefenseClaw's advice on what the changes add. `gas-approve list` clips the
-  diff; `gas-approve show` gives it with the digest a clear takes, as for a
-  plan, and the gateway checks that digest against the files before it
-  clears. The advice is shown and recorded; it holds nothing and clears
+  DefenseClaw's advice on what the changes add, overall and file by file.
+  `gas-approve list` clips the diff; `gas-approve show` gives it with the
+  digest a clear takes, as for a plan, and the gateway checks that digest
+  against the files before it clears. Every changed file's whole diff
+  follows the request as pages, up to 8 MB a request, which the approver
+  service keeps while it is pending: `gas-approve files` lists each changed
+  file with DefenseClaw's verdict on it, and `gas-approve show <id> <file>
+  [page]` reads one page by page. A file with too many changed lines for a
+  diff is shown as it is now. The advice is shown and recorded; it holds nothing and clears
   nothing. The approval rows keep the digest, the counts, the advice and the
   decision, so a later reader can tell what the approver was shown and what
   DefenseClaw said (`TELEMETRY_CONTRACT.md` §3.12).

@@ -64,7 +64,7 @@ import {
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createProjectDoor } from "./project_door.js";
-import { screenChanges } from "./work_changes.js";
+import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   PLAN_NEEDS,
@@ -1140,19 +1140,22 @@ export function createUnifiedGateway({
       authority_id: authorityOf(cls.category),
       requested_at: Date.now() / 1000,
     };
-    const ask = () => {
+    const ask = (pages) => {
       emitApproval("pending", approval.changes ? { ...approval, changes: ledgerChanges(approval.changes) } : approval);
       log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
-      return approver.request(approval);
+      return approver.request(approval, pages ? { pages } : undefined);
     };
     // A tainted session's approver is shown what changed in the work's files
-    // first, and a clear is checked against what was shown (recheckChanges).
+    // first, each file's whole diff as pages after the request, and a clear
+    // is checked against what was shown (recheckChanges).
     const shown = projectDoor && isTainted() ? approvalChanges() : null;
     holdTurn(turn, cls, "pending", approval.approval_id);
     const asked = shown
-      ? shown.then((changes) => {
-          if (changes) approval.changes = changes;
-          return ask();
+      ? shown.then((c) => {
+          if (!c) return ask();
+          const { pages, ...changes } = c;
+          approval.changes = changes;
+          return ask(pages);
         })
       : ask();
     const settled = asked
@@ -1732,15 +1735,23 @@ export function createUnifiedGateway({
   // nothing and clears nothing.
   const changesConsult = createPromptConsult(env);
   let projectDoor = null;
-  async function approvalChanges({ advise = true } = {}) {
+  async function approvalChanges({ advise = true, paged = advise } = {}) {
     if (!projectDoor || !isTainted() || !identity.lineageBound) return null;
     const taint = filesTaint();
     if (!taint.own && taint.sources?.length === 0) return null;
     try {
       const c = await projectDoor.changes(changesBase(taint));
       if (!c) return { error: "the work's files changed in the directory they are compared from, so there is no earlier copy to compare" };
-      const { added, ...shown } = c;
-      return { ...shown, advice: advise ? await screenChanges(added, { consult: changesConsult, env }) : null };
+      const { added, entries, ...shown } = c;
+      const advice = advise ? await screenChanges(added, { consult: changesConsult, env }) : null;
+      const { files: _perFile, ...overall } = advice ?? {};
+      return {
+        ...shown,
+        files: listedFiles(entries, advice),
+        files_total: entries.length,
+        advice: advice ? overall : null,
+        pages: paged ? changesPages(entries, advice) : [],
+      };
     } catch (e) {
       return { error: `the work's files could not be compared: ${e.message || e}` };
     }

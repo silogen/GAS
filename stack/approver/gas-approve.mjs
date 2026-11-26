@@ -10,6 +10,9 @@
 //   gas-approve list
 //   gas-approve show <approval_id>           the whole plan, with its digest, or question;
 //                                           a held turn with the work's changed files whole
+//   gas-approve files <approval_id>          a held turn's changed files, each with
+//                                           DefenseClaw's verdict on it
+//   gas-approve show <approval_id> <file> [page]   one changed file's whole diff, page by page
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
 //   gas-approve approve <approval_id> [<digest>] --clear-taint <reason>
@@ -42,7 +45,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> | approve <id> [<digest>] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
+    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest>] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
   );
   process.exit(64);
 }
@@ -112,6 +115,20 @@ function adviceLine(a) {
   return `DefenseClaw on these changes: concerns, ${a.class}${rules}${where} (${read})`;
 }
 
+// DefenseClaw on one changed file: what it found there, if anything.
+function fileVerdict(f) {
+  const a = f.advice;
+  if (!a) return f.change === "deleted" ? "nothing added" : "not read by DefenseClaw";
+  if (a.class === "clean") return "DefenseClaw: no concerns";
+  if (a.class === "unread") return "DefenseClaw: not read (binary, too large or past its scan limit)";
+  if (a.class === "unreachable" || a.class === "unavailable") return "DefenseClaw: no answer";
+  return `DefenseClaw: CONCERNS ${a.class}${a.rule_ids?.length ? ` [${a.rule_ids.join(",")}]` : ""}`;
+}
+
+const SHOWN_AS = { whole: ", shown as it is now", listed: ", listed only" };
+const fileLine = (f) =>
+  `${String(f.change).padEnd(8)} ${shown(f.path)} (${f.before ?? "-"} -> ${f.after ?? "-"} bytes${SHOWN_AS[f.shown] ?? ""})  ${fileVerdict(f)}`;
+
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
@@ -125,12 +142,13 @@ function printChanges(c, id, { whole = false } = {}) {
   } else {
     const n = c.counts;
     console.log(`    the work's files changed under the taint, since lease ${c.base_lease_id}: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
-    for (const f of c.files) console.log(`      ${String(f.change).padEnd(8)} ${shown(f.path)} (${f.before ?? "-"} -> ${f.after ?? "-"} bytes)`);
+    for (const f of c.files) console.log(`      ${fileLine(f)}`);
     const total = n.added + n.modified + n.deleted;
-    if (total > c.files.length) console.log(`      (${total - c.files.length} more not listed)`);
+    if (total > c.files.length) console.log(`      (${total - c.files.length} more: gas-approve files ${id})`);
     if (c.diff) console.log(indent(c.diff.replace(/\n$/, ""), Infinity));
-    if (c.clipped) console.log("    (the diff stops here: the rest is too long to send; its files are in the lease directories named)");
+    if (c.clipped) console.log(`    (the diff stops here; every file whole, page by page: gas-approve files ${id})`);
     else if (c.diff_clipped) console.log(`    (more of the diff: gas-approve show ${id})`);
+    console.log(`    every changed file with DefenseClaw's verdict on it: gas-approve files ${id}`);
   }
   console.log(`    ${adviceLine(c.advice)}; advice only`);
   if (c.digest && whole) console.log(`    clear with: gas-approve approve ${id} ${c.digest} --clear-taint "<why these changes are safe>"`);
@@ -178,9 +196,36 @@ function printTurn(p, { whole = false } = {}) {
   if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole });
 }
 
+// One page of one changed file's diff, and where the next one is.
+function printPage(id, r) {
+  console.log(`${fileLine(r)}  page ${r.page} of ${r.pages}`);
+  console.log(indent(String(r.text).replace(/\n$/, ""), Infinity));
+  if (r.page < r.pages) console.log(`    next page: gas-approve show ${id} ${shown(r.path)} ${r.page + 1}`);
+  else console.log(`    end of ${shown(r.path)}; every changed file: gas-approve files ${id}`);
+}
+
+function printFiles(id, files) {
+  if (!files.length) {
+    console.log("no page of any changed file reached the approver service; the list and diff in show are all there is");
+    return;
+  }
+  const flagged = files.filter((f) => f.advice && !["clean", "unread", "unreachable", "unavailable"].includes(f.advice.class));
+  console.log(`${files.length} changed file(s); DefenseClaw found concerns in ${flagged.length}`);
+  for (const f of files) {
+    const missing = f.received < f.pages ? `, ${f.pages - f.received} not received` : "";
+    console.log(`  ${fileLine(f)}  ${f.pages} page(s)${missing}`);
+  }
+  console.log(`  read one: gas-approve show ${id} <file> [page]`);
+}
+
 let msg;
 if (cmd === "list") msg = { op: "list" };
-else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
+else if (cmd === "files" && arg) msg = { op: "files", approval_id: arg };
+else if (cmd === "show" && arg && rest.length) {
+  const page = rest.length > 1 ? Number(rest[1]) : 1;
+  if (!Number.isSafeInteger(page) || page < 1) usage();
+  msg = { op: "page", approval_id: arg, path: rest[0], page };
+} else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
 else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, approver, answer: rest.join(" ").trim() };
 else if (cmd === "approve" && arg) {
   const words = [...rest];
@@ -203,7 +248,9 @@ try {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
   }
-  if (reply.type === "approval") {
+  if (reply.type === "page") printPage(arg, reply);
+  else if (cmd === "files" && reply.type === "list") printFiles(arg, reply.pending);
+  else if (reply.type === "approval") {
     const a = reply.approval;
     if (printProposal(a, { whole: true })) {
       /* shown */

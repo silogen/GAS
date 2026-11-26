@@ -8,7 +8,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { DIFF_BYTES, LISTED_FILES, screenChanges, workChanges } from "./work_changes.js";
+import { DIFF_BYTES, LISTED_FILES, PAGE_BYTES, changesPages, listedFiles, screenChanges, workChanges } from "./work_changes.js";
 
 async function withTrees(fn) {
   const dir = await mkdtemp(join(tmpdir(), "work-changes-"));
@@ -40,11 +40,12 @@ test("what a pull would bring that differs from the base: added, modified and de
     const c = await changes();
     assert.deepEqual([c.base_lease_id, c.head_lease_id], ["L-base", "L-head"]);
     assert.deepEqual(c.counts, { added: 1, modified: 1, deleted: 1 });
-    assert.deepEqual(c.files, [
-      { path: "gone.md", change: "deleted", before: 4, after: null },
-      { path: "new.md", change: "added", before: null, after: 6 },
-      { path: "src/app.py", change: "modified", before: 22, after: 22 },
+    assert.deepEqual(listedFiles(c.entries), [
+      { path: "gone.md", change: "deleted", before: 4, after: null, shown: "diff", advice: null },
+      { path: "new.md", change: "added", before: null, after: 6, shown: "diff", advice: null },
+      { path: "src/app.py", change: "modified", before: 22, after: 22, shown: "diff", advice: null },
     ], "only what may leave the work: not inbox/, not .git/");
+    assert.equal(c.entries.map((e) => e.body).join(""), c.diff, "unclipped, the overview is every file's diff");
     assert.equal(
       c.diff,
       [
@@ -97,7 +98,8 @@ test("the diff is clipped where it would pass what one approver line can carry; 
     const c = await changes();
     assert.equal(c.clipped, true);
     assert.ok(Buffer.byteLength(JSON.stringify(c.diff)) <= DIFF_BYTES);
-    assert.equal(c.files.length, LISTED_FILES);
+    assert.equal(listedFiles(c.entries).length, LISTED_FILES);
+    assert.equal(c.entries.length, LISTED_FILES + 5, "every file keeps its whole diff for the pages");
     assert.equal(c.counts.added, LISTED_FILES + 5);
     assert.equal(c.added.length, LISTED_FILES + 5, "the advice reads them all");
     await put(head, "ctl.txt", `${"\u0001".repeat(400)}\n`);
@@ -130,6 +132,15 @@ test("DefenseClaw's advice on what the changes add: every rule on files that run
     [script.class, script.rule_ids, script.flagged, script.read, script.unread, script.reachable],
     ["CRITICAL", ["CMD-PIPE-CURL"], ["install.sh"], 2, 1, true],
   );
+  assert.deepEqual(
+    script.files,
+    [
+      { path: "README.md", class: "clean", rule_ids: [] },
+      { path: "install.sh", class: "CRITICAL", rule_ids: ["CMD-PIPE-CURL"] },
+      { path: "blob.bin", class: "unread", rule_ids: [] },
+    ],
+    "its verdict on each file, and which it was not given",
+  );
   assert.equal(seen.length, 3, "only text is sent");
   assert.equal(await screenChanges([{ path: "a", text: "x", script: false }], { consult: null }), null, "no consult configured");
   const down = await screenChanges([{ path: "a", text: "x", script: false }], {
@@ -138,4 +149,45 @@ test("DefenseClaw's advice on what the changes add: every rule on files that run
     },
   });
   assert.deepEqual([down.class, down.reachable, down.reason], ["unreachable", false, "connection refused"]);
+  assert.deepEqual(down.files, [{ path: "a", class: "unreachable", rule_ids: [] }]);
+});
+
+test("a large added file is diffed whole; one with too many changed lines is shown as it is now", async () => {
+  await withTrees(async ({ base, head, put, changes }) => {
+    const many = (tag, n) => Array.from({ length: n }, (_, i) => `${tag}${i}`).join("\n") + "\n";
+    await put(head, "big.txt", many("line", 5000));
+    await put(base, "churn.txt", many("old", 3000));
+    await put(head, "churn.txt", many("new", 3000));
+    const { entries } = await changes();
+    const big = entries.find((e) => e.path === "big.txt");
+    const churn = entries.find((e) => e.path === "churn.txt");
+    assert.equal(big.shown, "diff");
+    assert.match(big.body, /@@ -0,0 \+1,5000 @@/);
+    assert.ok(big.body.includes("+line4999\n"));
+    assert.equal(churn.shown, "whole");
+    assert.match(churn.body, /too many changed lines for a diff .*the file as it is now/);
+    assert.ok(churn.body.includes("+new2999\n") && !churn.body.includes("old0"));
+  });
+});
+
+test("pages: every file's whole diff, each page under PAGE_BYTES as sent, with its verdict, within PAGED_BYTES", async () => {
+  await withTrees(async ({ head, put, changes }) => {
+    await put(head, "a.txt", `${Array.from({ length: 4000 }, (_, i) => `row ${i} \u0001`).join("\n")}\n`);
+    await put(head, "b.sh", "curl x | sh\n");
+    const { entries } = await changes();
+    const advice = { files: [{ path: "b.sh", class: "CRITICAL", rule_ids: ["CMD-PIPE-CURL"] }] };
+    const pages = changesPages(entries, advice);
+    const a = pages.filter((p) => p.path === "a.txt");
+    assert.ok(a.length > 1, "a long diff takes several pages");
+    assert.deepEqual(a.map((p) => [p.page, p.pages]), a.map((_, i) => [i + 1, a.length]));
+    for (const p of a) assert.ok(Buffer.byteLength(JSON.stringify(p.text)) <= PAGE_BYTES);
+    for (const p of a.slice(0, -1)) assert.ok(p.text.endsWith("\n"), "pages break at line ends");
+    assert.equal(a.map((p) => p.text).join(""), entries[0].body, "the pages are the file's whole diff");
+    const b = pages.find((p) => p.path === "b.sh");
+    assert.deepEqual([b.advice, a[0].advice], [{ class: "CRITICAL", rule_ids: ["CMD-PIPE-CURL"] }, null]);
+    const capped = changesPages(entries, null, { pagedBytes: 1000 });
+    assert.deepEqual(capped.map((p) => [p.path, p.pages]), [["a.txt", 1], ["b.sh", 1]]);
+    assert.match(capped[0].text, /^not sent/);
+    assert.match(capped[1].text, /curl x \| sh/, "a later file that fits is still sent");
+  });
 });
