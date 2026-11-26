@@ -298,3 +298,14 @@ test("the signing script refuses a version that does not go up; the start gate c
   assert.match(g.problems.join("\n"), /envelope\/ExecuteLocal mismatch/);
   assert.equal(startGate({ AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog }).ok, true);
 });
+
+test("a GAS_PROFILE that is neither production nor dev refuses the manifest and the start gate", (t) => {
+  const f = authorityFixture(t);
+  assert.equal(loadAuthority({ ...f.env, GAS_PROFILE: "dev" }).ok, true);
+  const a = loadAuthority({ ...f.env, GAS_PROFILE: "Production" });
+  assert.equal(a.ok, false);
+  assert.equal(a.reason, "profile_invalid");
+  const g = startGate({ AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog, GAS_PROFILE: "prod" });
+  assert.equal(g.ok, false);
+  assert.match(g.problems.join("\n"), /GAS_PROFILE="prod" is not a profile/);
+});

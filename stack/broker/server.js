@@ -182,6 +182,7 @@ export async function startBroker({
   if (!dbPath) throw new Error("broker: no ledger path");
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
   const production = isProduction(env);
+  log(`profile=${production ? "production" : "dev"}`);
   const guard = brokerProductionGuard(env);
   if (!guard.ok) throw new Error(`broker: GAS_PROFILE=production refused: ${guard.reasons.join("; ")}`);
   const sink = new SqliteSink({ dbPath });

@@ -57,7 +57,7 @@ import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { launcherChild, launcherWorkChild, runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
+import { assertPlatformReady, gasProfile, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { leaseRows } from "../../shared/authority_epoch.js";
@@ -261,6 +261,7 @@ async function ensureSessionStarted() {
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
       const launch = harnessLaunchFromEnv(process.env);
       if (launch) extra.harness_launch = launch;
+      extra.profile = gasProfile(process.env);
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,

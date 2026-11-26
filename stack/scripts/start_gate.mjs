@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { digestFile, digestsMatch } from "../shared/policy_digest.js";
+import { gasProfile } from "../shared/profile_env.js";
 import { verifyAuthorityEnv } from "./verify_authority_manifest.mjs";
 
 // WriteCapable runs under execlocal's (shared/envelope_policy.js).
@@ -31,6 +32,12 @@ function readPin(path) {
 }
 
 export function startGate(env = process.env, stack = resolve(dirname(fileURLToPath(import.meta.url)), "..")) {
+  let production;
+  try {
+    production = gasProfile(env) === "production";
+  } catch (e) {
+    return { ok: false, problems: [e.message], passed: [] };
+  }
   if (String(env.GAS_AUTHORITY_MANIFEST || "").trim()) return verifyAuthorityEnv(env);
   const problems = [];
   const ok = [];
@@ -65,7 +72,7 @@ export function startGate(env = process.env, stack = resolve(dirname(fileURLToPa
   if (!existsSync(catalog)) {
     problems.push(`catalog not found (${catalog})`);
   } else if (!existsSync(pin)) {
-    if (env.GAS_PROFILE === "production") problems.push(`catalog pin missing (${pin})`);
+    if (production) problems.push(`catalog pin missing (${pin})`);
     else ok.push("catalog pin unset, skipped");
   } else {
     const expected = readPin(pin);

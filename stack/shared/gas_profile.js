@@ -16,11 +16,15 @@ import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { gasProfile } from "./profile_env.js";
+
+export { gasProfile };
 
 const require = createRequire(import.meta.url);
 
+/** Throws on a GAS_PROFILE that is neither production nor dev (profile_env.js). */
 export function isProduction(env = process.env) {
-  return String(env.GAS_PROFILE || "").trim() === "production";
+  return gasProfile(env) === "production";
 }
 
 function flag(env, key) {

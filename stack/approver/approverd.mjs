@@ -38,6 +38,7 @@ import { join } from "node:path";
 
 import { brokerApprovalRecorderFromEnv } from "../broker/client.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
+import { gasProfile } from "../shared/profile_env.js";
 import { SELF_APPROVE, startApprover } from "./server.js";
 
 const env = process.env;
@@ -74,7 +75,9 @@ if (!SELF_APPROVE.includes(selfApprove)) {
 
 let recordApproval;
 try {
-  recordApproval = brokerApprovalRecorderFromEnv(env, { production: String(env.GAS_PROFILE || "").trim() === "production" });
+  const profile = gasProfile(env);
+  console.error(`[approver] profile=${profile}`);
+  recordApproval = brokerApprovalRecorderFromEnv(env, { production: profile === "production" });
 } catch (e) {
   console.error(`[approver] FAIL: ${e.message}`);
   process.exit(2);
