@@ -62,11 +62,12 @@ export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
 # The connector's default admission engine; start_defenseclaw.sh writes this token.
 export DEFENSECLAW_TOKEN_FILE="${DEFENSECLAW_TOKEN_FILE:-$DEFENSECLAW_HOME/token}"
 
-# PATH: built axis bin dir first, then Go, then Rust/cargo, then the lemonade
-# venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box
-# because python3-venv/system packages need sudo; the venv provides
-# lemonade-server -> lemonade-server-dev).
-export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
+# PATH: built axis bin dir first, then Go, then Rust/cargo; the Python venvs
+# (lemon-venv's lemonade-server, install_router.sh's hf-venv) go last. Their
+# python3 lives under $HALO_TOOLS, which a sandboxed command cannot see: first
+# on PATH, the gateway's policy probe could not start python3 and refused to
+# start (host_socket_unprobed).
+export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$PATH:$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin"
 
 # A private temp dir, so files with fixed names (the gateway's per-session
 # trace statefile) don't collide with other users of a shared /tmp. Kept

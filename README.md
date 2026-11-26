@@ -228,7 +228,8 @@ Every command below assumes a shell that has sourced
 **Check the gateway end to end.** `smoke.sh` starts the unified gateway once
 per setting, sends a governed `run` through AXIS and an inference call, and
 checks the ledger rows they leave. A setting whose dependency is missing is
-skipped, not failed.
+skipped, not failed; when every setting is skipped, nothing was tested and it
+exits 2.
 
 ```bash
 bash stack/platforms/halo/smoke.sh
