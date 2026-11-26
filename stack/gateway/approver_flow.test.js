@@ -141,26 +141,45 @@ test("an edit request whose cross-check does not confirm it is held for an appro
       answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
     }),
   }));
+  const doorAt =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\gas-test-door-${randomUUID().slice(0, 8)}`
+      : join(tmpdir(), `gas-door-${randomUUID().slice(0, 8)}.sock`);
+  const sessionDoor = {
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null),
+  };
   try {
     const env = {
       LEMON_CLASSIFY_MODE: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       AXIS_CATALOG: shippedCatalogPath("interactive"),
+      GATEWAY_SESSION_DOOR: doorAt,
+      GAS_LAYOUT: "user",
     };
     await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.door.listen();
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
       await gw.classifyRequest(newTurn("in src/parse.js, change the off-by-one in readHeader"));
       assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly", "held, it acts ReadOnly");
       await waitFor(() => approver.pending.size === 1);
       const held = (await admin({ op: "list" })).pending[0];
       assert.equal(held.envelope, "ExecuteLocal");
       assert.deepEqual(held.labels, ["Development"]);
+      const door = (await askSessionDoor(gw.door.path)).body.held;
+      assert.match(
+        holdLine(door),
+        /^turn \d+ asks for ExecuteLocal \(Development\): held for approval since \S+Z, as the cross-check did not confirm Development \(it picked Investigation\)$/,
+        "the developer's terminal says why the turn is held",
+      );
+      assert.match(door.note, /as the cross-check did not confirm Development \(it picked Investigation\)/, "so is the model");
 
       assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
       await waitFor(() => approver.pending.size === 0);
       await gw.approvalsSettled();
       assert.equal((await gw.runTool("echo after")).event.envelope, "ExecuteLocal");
       assert.deepEqual(approvalRows().map((r) => r.event), ["axis.approval.pending", "axis.approval.decided"]);
-    }, { env });
+    }, { env, gwOpts: { sessionDoor } });
   } finally {
     __setLayaLoaderForTests(null);
     await new Promise((r) => selector.close(r));

@@ -80,7 +80,9 @@
 // approver, or was approved and is still the current turn: { turn, envelope,
 // category, state (pending, approved, denied, expired, no_approver, stale,
 // epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
-// waiting (calls waiting for the decision), note (what the model is told) }.
+// waiting (calls waiting for the decision), note (what the model is told), and
+// for a turn held because the classifier's cross-check did not confirm it, why
+// ("cross_check"), other (the cross-check's pick) and failed }.
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
@@ -130,20 +132,26 @@ export function holdLine(held) {
   if (!held) return "no turn is held for approval";
   const what = `${held.envelope}${held.category ? ` (${held.category})` : ""}`;
   const by = `${held.decided_by ? ` by ${held.decided_by}` : ""}${held.decided_at ? ` at ${held.decided_at}` : ""}`;
+  const unconfirmed =
+    held.why === "cross_check"
+      ? held.failed
+        ? `, as the cross-check of ${held.category ?? held.envelope} failed`
+        : `, as the cross-check did not confirm ${held.category ?? held.envelope} (it picked ${held.other ?? "no row"})`
+      : "";
   switch (held.state) {
     case "pending": {
       const n = held.waiting || 0;
       const waiting = n ? `; ${n} call${n === 1 ? "" : "s"} waiting for the decision` : "";
-      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${waiting}`;
+      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${unconfirmed}${waiting}`;
     }
     case "approved":
       return `turn ${held.turn}: ${what} approved${by}`;
     case "denied":
-      return `turn ${held.turn}: ${what} denied${by}: the turn stays ReadOnly`;
+      return `turn ${held.turn}: ${what} denied${by}${unconfirmed}: the turn stays ReadOnly`;
     case "no_approver":
-      return `turn ${held.turn} asks for ${what}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+      return `turn ${held.turn} asks for ${what}${unconfirmed}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
     default:
-      return `turn ${held.turn}: ${what} not approved (${held.state})${by}: the turn stays ReadOnly`;
+      return `turn ${held.turn}: ${what} not approved (${held.state})${by}${unconfirmed}: the turn stays ReadOnly`;
   }
 }
 

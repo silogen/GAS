@@ -1094,6 +1094,7 @@ export function createUnifiedGateway({
       decided_at: iso(h.decided_at),
       waiting: h.state === "pending" ? holdWaiting : 0,
       note: identity.held ? describeHold(identity.held) : null,
+      ...(h.why === "cross_check" ? { why: h.why, other: h.other ?? null, failed: Boolean(h.failed) } : {}),
     };
   }
 

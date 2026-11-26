@@ -46,7 +46,7 @@ function same(a, b) {
 async function decide(prompt) {
   if (mode === "keyword") {
     const turn = await classifyTurn(prompt, { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: process.env.AXIS_CATALOG || "" });
-    return { decisions: turn.decisions, category: turn.category, scores: "" };
+    return { decisions: turn.decisions, category: turn.category, approval: turn.approval, scores: "" };
   }
   let jev;
   if (mode === "laya" || mode === "laya-threshold") {
