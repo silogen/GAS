@@ -41,7 +41,11 @@
 //      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
-//      the model has seen this session (shared/ingress.js).
+//      the model has seen this session (shared/ingress.js). A held turn of a
+//      session whose work's files changed under a taint carries changes:{digest,
+//      counts, files, diff, clipped, advice} (gateway/work_changes.js), or
+//      changes:{error, advice} when they could not be compared. advice is
+//      DefenseClaw's, shown and recorded; it decides nothing.
 //   <- {type:"queued", approval_id, expires_at}
 //   <- {type:"decision", approval_id, decision: approved|denied|expired|answered, approver, approver_uid,
 //       approver_source, reason, decided_at, clear_taint?:{reason}, answer?}
@@ -53,13 +57,14 @@
 //      what the gateway did with a decision's clear_taint: cleared, or not and why.
 // Admin protocol (approver: the client's name, used only without readPeer):
 //   -> {op:"list"}                                   <- {type:"list_item", approval} per held request
-//                                                       (plans clipped, no digest), then {type:"list_end", count}
-//   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan whole, with its digest)
-//   -> {op:"approve", approval_id, approver?, plan_digest?, clear_taint?:{reason}}
+//                                                       (plans and changes' diffs clipped, no digest), then {type:"list_end", count}
+//   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan or changes whole, with the digest)
+//   -> {op:"approve", approval_id, approver?, plan_digest?, changes_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
 //      A plan needs plan_digest, the one show gave: what is approved is the
-//      text shown whole. An approve that clears a taint is answered once the
-//      gateway says whether it cleared it.
+//      text shown whole. A clear on a held turn whose changes list a file
+//      needs changes_digest, the one show gave, the same way. An approve that
+//      clears a taint is answered once the gateway says whether it cleared it.
 //   -> {op:"deny", approval_id, approver?, reason?}
 //   -> {op:"answer", approval_id, approver?, answer} a question only
 //   -> {op:"stop", session, approver?, reason?}
@@ -199,6 +204,52 @@ function taintOf(t) {
         : null,
   };
 }
+
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const ADVICE_CLASSES = new Set(["clean", "unavailable", "confirm", "unreachable", "HIGH", "CRITICAL", "malicious"]);
+const CHANGE_KINDS = new Set(["added", "modified", "deleted"]);
+const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
+// The diff a list shows of a held turn's changes; show gives it whole, with the digest a clear takes.
+export const LISTED_DIFF_LINES = 40;
+const CHANGES_DIFF_CHARS = 32 * 1024;
+
+// What a tainted session's work's files changed by, as the gateway showed it
+// (gateway/work_changes.js), and DefenseClaw's advice on it.
+function changesOf(c) {
+  if (!c || typeof c !== "object") return null;
+  const a = c.advice && typeof c.advice === "object" ? c.advice : null;
+  const advice = a && {
+    class: ADVICE_CLASSES.has(a.class) ? a.class : "unreachable",
+    severity: str(a.severity, 16),
+    rule_ids: strs(a.rule_ids, 64, 16),
+    reachable: a.reachable !== false,
+    flagged: strs(a.flagged, 256, 8),
+    read: count(a.read),
+    unread: count(a.unread),
+    truncated: a.truncated === true,
+    reason: str(a.reason, 200),
+  };
+  if (typeof c.error === "string") return { error: str(c.error, 300), advice };
+  if (!DIGEST_RE.test(c.digest ?? "")) return null;
+  return {
+    base_lease_id: str(c.base_lease_id, 64),
+    head_lease_id: str(c.head_lease_id, 64),
+    digest: c.digest,
+    counts: { added: count(c.counts?.added), modified: count(c.counts?.modified), deleted: count(c.counts?.deleted) },
+    files: (Array.isArray(c.files) ? c.files : []).slice(0, 64).map((f) => ({
+      path: str(f?.path, 256),
+      change: CHANGE_KINDS.has(f?.change) ? f.change : null,
+      before: Number.isSafeInteger(f?.before) ? f.before : null,
+      after: Number.isSafeInteger(f?.after) ? f.after : null,
+    })),
+    diff: str(c.diff, CHANGES_DIFF_CHARS) ?? "",
+    clipped: c.clipped === true,
+    advice,
+  };
+}
+
+/** Changes with at least one file: a clear on them takes their digest. */
+const changed = (c) => Boolean(c?.digest) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 const KIND_NAME = { command: "a held command", web_fetch: "a held fetch" };
 
@@ -384,6 +435,9 @@ export async function startApprover({
       kind: p.approval.kind,
       envelope: p.approval.envelope,
       ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
+      ...(p.approval.changes
+        ? { changes_digest: p.approval.changes.digest ?? null, advice_class: p.approval.changes.advice?.class ?? null }
+        : {}),
     });
     const ok = { type: "ok", approver: msg.approver };
     const sent = send(p.socket, msg);
@@ -506,6 +560,11 @@ export async function startApprover({
    * further than the list does).
    */
   function view(approval, { whole = false } = {}) {
+    if (changed(approval.changes) && !whole) {
+      const lines = approval.changes.diff.split("\n");
+      const diff = lines.length > LISTED_DIFF_LINES ? `${lines.slice(0, LISTED_DIFF_LINES).join("\n")}\n` : approval.changes.diff;
+      return { ...approval, changes: { ...approval.changes, digest: undefined, diff, diff_clipped: diff !== approval.changes.diff } };
+    }
     if (approval.kind !== "plan" || whole) return approval;
     const listed = { ...approval, plan_digest: undefined };
     if (approval.plan.length <= LISTED_PLAN_CHARS) return listed;
@@ -583,6 +642,7 @@ export async function startApprover({
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
+      ...(kind === "turn" && a.changes ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } } : {}),
       ...(kind === "command"
         ? {
             command: a.command,
@@ -647,6 +707,17 @@ export async function startApprover({
       question: undefined,
       header: undefined,
       options: undefined,
+      ...(approval.changes
+        ? {
+            changes: {
+              ...approval.changes,
+              files: undefined,
+              diff: undefined,
+              advice: approval.changes.advice && { ...approval.changes.advice, flagged: approval.changes.advice.flagged.length },
+              ...(approval.changes.diff ? { diff_digest: textDigest(approval.changes.diff) } : {}),
+            },
+          }
+        : {}),
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
@@ -674,6 +745,15 @@ export async function startApprover({
           });
         }
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
+        // A clear answers the changes to the work's files shown whole: like a
+        // plan, it takes the digest only show gives.
+        const changes = plan?.kind === "turn" ? plan.changes : null;
+        if (clearTaint && changed(changes) && str(msg.changes_digest, 80) !== changes.digest) {
+          return send(socket, {
+            type: "error",
+            error: `this taint is cleared on the work's changed files, shown whole with the digest clearing it takes: gas-approve show ${id}`,
+          });
+        }
         if (msg.op === "deny") return send(socket, decide(id, "denied", who, str(msg.reason), null));
         approve(id, who, str(msg.reason), clearTaint, (later) => send(socket, later)).then((out) => {
           if (out) send(socket, out);

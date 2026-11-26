@@ -160,6 +160,17 @@ before the bind, so every row names the work.
   `work_tainted`) while files changed under a taint not cleared, this
   session's or an earlier one's, or while the history can't be read. Out
   there no taint cap holds the files.
+- The approver who decides on that taint sees what changed
+  ([`gateway/work_changes.js`](./gateway/work_changes.js)): from the lease the
+  oldest such taint's first write started from (`wrote_base`, else the
+  work-root) to what a pull would bring, as a list and a diff, with
+  DefenseClaw's advice on what the changes add. `gas-approve list` clips the
+  diff; `gas-approve show` gives it with the digest a clear takes, as for a
+  plan, and the gateway checks that digest against the files before it
+  clears. The advice is shown and recorded; it holds nothing and clears
+  nothing. The approval rows keep the digest, the counts, the advice and the
+  decision, so a later reader can tell what the approver was shown and what
+  DefenseClaw said (`TELEMETRY_CONTRACT.md` §3.12).
 - A `delegate` sub-agent inherits the parent's taint as before and the
   work's on top. When it ends, only taint it took itself flows back to the
   parent, not `inherited` or `work_taint_unreadable`.

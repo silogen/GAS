@@ -43,12 +43,14 @@ export function carriedBy(taint, conversation = null) {
 }
 
 /** What a later session is shown of one tainted session: its taint id, why,
- *  from which tools, how it reaches this session, and its newest digests and
- *  evidence. */
+ *  from which tools, how it reaches this session, the lease its changes to the
+ *  work's files start from (`wrote_base`, null when not recorded), and its
+ *  newest digests and evidence. */
 function source(session, taint, via) {
   return {
     session,
     carried_by: via,
+    wrote_base: typeof taint.wrote_base === "string" && taint.wrote_base ? taint.wrote_base : null,
     taint_id: typeof taint.taint_id === "string" ? taint.taint_id : null,
     reasons: strings(taint.reasons),
     tools: strings(taint.tools),

@@ -253,6 +253,9 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
   const retired = new Set();
   const seeded = new Map();
+  // Lease → the lease its files were copied from, once its seed gave it the
+  // work's files (the work-root when there was nothing to copy).
+  const sources = new Map();
   // Leases whose seed left them without the work's files, the session
   // catalog children excepted: those try again on their next call.
   const unseeded = new Set();
@@ -370,6 +373,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
+    else sources.set(target, head);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -407,6 +411,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       release();
     }
     if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
+    else sources.set(target, source);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -443,6 +448,11 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!source || !target) return Promise.resolve(null);
       if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
       return seeded.get(target);
+    },
+    /** The lease `leaseId`'s files were seeded from, or null before its seed
+     *  gave it the work's files (or when this seeder did not seed it). */
+    sourceOf(leaseId) {
+      return sources.get(safeLeaseId(leaseId)) ?? null;
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {

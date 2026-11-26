@@ -64,6 +64,7 @@ import {
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createProjectDoor } from "./project_door.js";
+import { screenChanges } from "./work_changes.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   PLAN_NEEDS,
@@ -196,7 +197,7 @@ import {
   withheldNotice,
   withholds,
 } from "../shared/ingress.js";
-import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
+import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary, createPromptConsult } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
@@ -1139,11 +1140,23 @@ export function createUnifiedGateway({
       authority_id: authorityOf(cls.category),
       requested_at: Date.now() / 1000,
     };
-    emitApproval("pending", approval);
+    const ask = () => {
+      emitApproval("pending", approval.changes ? { ...approval, changes: ledgerChanges(approval.changes) } : approval);
+      log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
+      return approver.request(approval);
+    };
+    // A tainted session's approver is shown what changed in the work's files
+    // first, and a clear is checked against what was shown (recheckChanges).
+    const shown = projectDoor && isTainted() ? approvalChanges() : null;
     holdTurn(turn, cls, "pending", approval.approval_id);
-    log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
-    const settled = approver
-      .request(approval)
+    const asked = shown
+      ? shown.then((changes) => {
+          if (changes) approval.changes = changes;
+          return ask();
+        })
+      : ask();
+    const settled = asked
+      .then((d) => recheckChanges(approval, d))
       .then((d) => applyApprovalDecision(approval, cls, d))
       .catch((e) => log(`approval ${approval.approval_id}: ${e.message || e}`));
     holdDecision = { approval_id: approval.approval_id, held_lease_id: heldLeaseId, authority_id: approval.authority_id, settled };
@@ -1214,7 +1227,17 @@ export function createUnifiedGateway({
       "the catalog row or the outside tools this request was made under changed before the decision applied (epoch_changed), so nothing was approved or cleared",
     taint_changed:
       "the session read more outside content after this request was made (taint_changed): it is asked again, with that content",
+    changes_changed:
+      "the work's files changed after this request showed them (changes_changed): it is asked again, with the changes as they are now",
   };
+
+  // A clear answers the work's files as its approver was shown them: an
+  // approve that clears is compared with them as they are now first.
+  async function recheckChanges(approval, d) {
+    if (d.decision !== "approved" || !d.clear_taint || !approval.changes?.digest) return d;
+    const now = await approvalChanges({ advise: false });
+    return now?.digest === approval.changes.digest ? d : { ...d, changes_changed: true };
+  }
 
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
@@ -1229,6 +1252,9 @@ export function createUnifiedGateway({
         outcome = "epoch_changed";
       } else if (taintSeen(taintSummary(identity.taint)) !== taintSeen(approval.taint)) {
         outcome = "taint_changed";
+        askAgain = true;
+      } else if (d.changes_changed) {
+        outcome = "changes_changed";
         askAgain = true;
       } else {
         endedHere.add(identity.turnLeaseId);
@@ -1293,6 +1319,15 @@ export function createUnifiedGateway({
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
+      // What the decision answered of the work's files: the changes and
+      // DefenseClaw's advice the approver was shown, and whether it cleared.
+      ...(approval.changes
+        ? {
+            changes_digest: approval.changes.digest ?? null,
+            advice_class: approval.changes.advice?.class ?? null,
+            cleared_taint: cleared?.cleared === true,
+          }
+        : {}),
     });
     if (d.clear_taint) approver.report?.(approval.approval_id, cleared ?? { cleared: false, why: NOT_CLEARED[outcome] ?? outcome });
     if (askAgain) requestTurnApproval(approval.turn, approval.held_lease_id);
@@ -1629,6 +1664,7 @@ export function createUnifiedGateway({
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
       wrote: Boolean(t.wrote),
+      ...(t.wrote ? { wrote_base: t.wrote.base_lease_id ?? null } : {}),
       conversation_id: harnessConversation,
       ...(t.inherited?.length ? { inherited: t.inherited } : {}),
     };
@@ -1638,10 +1674,12 @@ export function createUnifiedGateway({
   // its taint to later sessions on the work (shared/work_taint.js). Marked
   // before the call runs, so a call cut short still counts, and after a call
   // whose own result tainted the session (reportRun); a clear and a new taint
-  // start over.
+  // start over. `base_lease_id` is the lease the call's lease was seeded
+  // from, whose directory no call writes again: what the approver's diff of
+  // the work's files starts from (work_changes.js). Null when not known.
   function markWrote(envelope, leaseId) {
     if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
-    identity.taint.wrote = { lease_id: leaseId ?? null, turn: currentTurn, at: Date.now() / 1000 };
+    identity.taint.wrote = { lease_id: leaseId ?? null, base_lease_id: seeder.sourceOf(leaseId), turn: currentTurn, at: Date.now() / 1000 };
     emitDurable({
       sqliteSink: sink,
       fallbackSink: fallback,
@@ -1658,18 +1696,65 @@ export function createUnifiedGateway({
   const CLEAR_HINT =
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
     "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
-  function pullTainted() {
-    if (isTainted() && identity.taint.wrote) {
-      return `this session changed the work's files after it read outside content (${[...identity.taint.tools].join(", ") || "unknown tool"}); ${CLEAR_HINT}`;
-    }
-    if (workTaintMode === "off" || !identity.lineageBound) return null;
+  // The taints that keep the work's files tainted: this session's own once it
+  // wrote, and earlier sessions' carried by files (null when the work's taint
+  // cannot be read, which counts as all of them).
+  function filesTaint() {
+    const own = isTainted() && identity.taint.wrote ? identity.taint : null;
+    if (workTaintMode === "off" || !identity.lineageBound) return { own, sources: [] };
     const root = identity.lineage.campaign_id || identity.lineage.lease_id;
     const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
-    if (!Array.isArray(rows)) return `the work's taint could not be read from the ledger, so its files are taken as changed under it; ${CLEAR_HINT}`;
-    const by = workTaint(rows, { conversation: harnessConversation }).sources.filter((s) => s.carried_by.includes("files"));
-    if (!by.length) return null;
-    return `session ${by.map((s) => s.session).join(", ")} changed the work's files after it read outside content; ${CLEAR_HINT}`;
+    if (!Array.isArray(rows)) return { own, sources: null };
+    return { own, sources: workTaint(rows, { conversation: harnessConversation }).sources.filter((s) => s.carried_by.includes("files")) };
   }
+  function pullTainted() {
+    const { own, sources } = filesTaint();
+    if (own) return `this session changed the work's files after it read outside content (${[...own.tools].join(", ") || "unknown tool"}); ${CLEAR_HINT}`;
+    if (!sources) return `the work's taint could not be read from the ledger, so its files are taken as changed under it; ${CLEAR_HINT}`;
+    if (!sources.length) return null;
+    return `session ${sources.map((s) => s.session).join(", ")} changed the work's files after it read outside content; ${CLEAR_HINT}`;
+  }
+
+  // Where the approver's diff of the work's files starts: the base of the
+  // oldest taint that keeps them tainted, an earlier session's before this
+  // one's. A taint that did not record one, or a history that cannot be read,
+  // starts it at the work-root: every change since the work's files came in.
+  function changesBase({ own, sources }) {
+    const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+    const bases = [...(sources ?? [null]).map((s) => s?.wrote_base ?? null), ...(own ? [own.wrote.base_lease_id ?? null] : [])];
+    return bases.length && bases[0] ? bases[0] : root;
+  }
+
+  // What an approver deciding on this session's taint is shown of the work's
+  // files: null when no taint keeps them tainted, else what changed since
+  // changesBase (gateway/work_changes.js) with DefenseClaw's advice on what the
+  // changes add, or why they could not be compared. Advice only: it holds
+  // nothing and clears nothing.
+  const changesConsult = createPromptConsult(env);
+  let projectDoor = null;
+  async function approvalChanges({ advise = true } = {}) {
+    if (!projectDoor || !isTainted() || !identity.lineageBound) return null;
+    const taint = filesTaint();
+    if (!taint.own && taint.sources?.length === 0) return null;
+    try {
+      const c = await projectDoor.changes(changesBase(taint));
+      if (!c) return { error: "the work's files changed in the directory they are compared from, so there is no earlier copy to compare" };
+      const { added, ...shown } = c;
+      return { ...shown, advice: advise ? await screenChanges(added, { consult: changesConsult, env }) : null };
+    } catch (e) {
+      return { error: `the work's files could not be compared: ${e.message || e}` };
+    }
+  }
+
+  // The ledger keeps what the approver was shown of the changes by digest and
+  // counts, never names or content: the lease directories it names hold them.
+  const ledgerChanges = (c) =>
+    c && {
+      ...(c.error
+        ? { error: c.error }
+        : { base_lease_id: c.base_lease_id, head_lease_id: c.head_lease_id, digest: c.digest, counts: c.counts, clipped: c.clipped }),
+      advice: c.advice ? { ...c.advice, flagged: c.advice.flagged.length } : null,
+    };
 
   // Taint belongs to the work (PLANNED_ROUTES.md, "Provenance across
   // sessions"): a session that binds to a work another session left tainted
@@ -2147,6 +2232,30 @@ export function createUnifiedGateway({
   // The door can ask before this assignment runs only if a request arrives
   // during construction, which it cannot: listen() is after it.
   let deskApi = async () => ({ status: 503, body: { error: "desk_mcp_not_ready" } });
+  // The developer's checkout in and out of the work (GAS #103), and the
+  // approver's view of what changed in it under a taint (approvalChanges).
+  projectDoor = stateRoot
+    ? createProjectDoor({
+        stateRoot,
+        identity,
+        executor: sandboxing.executor,
+        record: (direction, moved) =>
+          emitDurable({
+            sqliteSink: sink,
+            fallbackSink: fallback,
+            event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
+          }),
+        log,
+        env,
+        outRefused: () => {
+          const work = identity.turnLeaseId ? null : launcherWorkChild(identity.catalogAdmit);
+          return work?.ambiguous
+            ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
+            : null;
+        },
+        outTainted: pullTainted,
+      })
+    : null;
   if (doorConfig) {
     door = createSessionDoor({
       ...sessionDoor,
@@ -2182,29 +2291,7 @@ export function createUnifiedGateway({
             log,
           })
         : null,
-      // The developer's checkout in and out of the work (GAS #103).
-      project: stateRoot
-        ? createProjectDoor({
-            stateRoot,
-            identity,
-            executor: sandboxing.executor,
-            record: (direction, moved) =>
-              emitDurable({
-                sqliteSink: sink,
-                fallbackSink: fallback,
-                event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
-              }),
-            log,
-            env,
-            outRefused: () => {
-              const work = identity.turnLeaseId ? null : launcherWorkChild(identity.catalogAdmit);
-              return work?.ambiguous
-                ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
-                : null;
-            },
-            outTainted: pullTainted,
-          })
-        : null,
+      project: projectDoor,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       hold: holdView,

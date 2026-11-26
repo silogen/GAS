@@ -607,7 +607,10 @@ could change the work's files: a lease wider than ReadOnly; false again after
 a clear and a new taint) and `conversation_id` (the harness conversation the
 launcher named, `GAS_HARNESS_CONVERSATION_ID`, or `null`). The row written
 when `wrote` turns true has `wrote_on`, the lease of that call, and
-`narrowed` `null`.
+`narrowed` `null`. While `wrote` is true, every row has `wrote_base`: the
+lease that call's lease was seeded from, whose directory no call writes
+again, or `null` when the gateway did not seed it. An approver's view of
+the work's changed files starts there (§3.12).
 
 **Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
 `shared/work_taint.js`). When a session binds its work-root, a new session,
@@ -983,19 +986,38 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   carries `classified` (what the user's request was classified as) and
   `held` (whether the turn was held for a person), from which the approver
   decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
+  A held turn of a tainted session whose work's files changed under a taint
+  not cleared (the session's own after `wrote`, or an earlier session's
+  carried by files, §3.5) carries `changes`, what its approver was shown of
+  them (`gateway/work_changes.js`): `base_lease_id` (the oldest such taint's
+  `wrote_base`, else the work-root), `head_lease_id` (what a pull would bring),
+  `digest` (every changed name with its size, sha256 and execute bit on each
+  side), `counts` (`added`, `modified`, `deleted`), `clipped` (the diff the
+  approver read stopped short), and `advice`: DefenseClaw's on what the
+  changes add, `class`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
+  `flagged` (how many files it found something in), `read`, `unread` (binary or
+  too large), `truncated`, or `null` with no consult; or `error` and `advice`
+  when they could not be compared. Never names or content: the two lease
+  directories hold them. The approver is shown the list and a diff, and
+  clears only with `digest`, which `gas-approve show` gives.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
   `outcome` (`stale`, `epoch_changed` when the turn's `authority_id` is no
   longer the one it was asked under, `taint_changed` when the session's taint
   is no longer the `taint` the approver was shown (the turn is then asked
-  again, with the current taint), `mint_failed`, `ran`, or a `block_reason`),
+  again, with the current taint), `changes_changed` when an approve that
+  clears answered `changes` the work's files no longer match (asked again,
+  with the changes as they are), `mint_failed`, `ran`, or a `block_reason`),
   `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
   a question `approver_role` (`requester` for the developer whose session
   asked, on the approver's requester socket; `approver` otherwise), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
-  the approved call's `command.seq`.
+  the approved call's `command.seq`. A turn whose pending row had `changes`
+  adds `changes_digest` and `advice_class`, the changes and DefenseClaw's
+  advice the decision answered, and `cleared_taint`, whether it cleared: who
+  decided what, on which changes, with which advice, in one row.
 - **carried:** a new turn kept the current turn's lease and approval instead
   of ending them: it asked for no wider envelope, no other category and no
   other egress, the session is not tainted, its classifier did not fail, the
