@@ -322,6 +322,38 @@ test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces
   }
 });
 
+test("lease channels bound at session start follow each turn's catalog children", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-lease-follow-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { recursive: true, mode: 0o700 });
+  const gw = createUnifiedGateway({
+    env: turnEnv(dir, "lease-follow", { HARNESS_IN_VM: "1", AXIS_CATALOG_LEASE_MAP: "" }),
+    exec: okExec,
+  });
+  const children = () => (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id).map((a) => a.lease_id);
+  const until = async (ok) => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 20));
+    return ok();
+  };
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const first = children();
+    assert.equal(first.length, 2);
+    assert.equal(await until(() => first.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the turn's children get a channel each");
+
+    await gw.classifyRequest({ messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Now run the tests again" }] });
+    const second = children();
+    assert.equal(second.length, 2);
+    assert.equal(second.some((id) => first.includes(id)), false);
+    assert.equal(await until(() => second.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the next turn's children get theirs");
+    assert.equal(await until(() => first.every((id) => !existsSync(leaseChannelSock(ch, id)))), true, "the ended turn's channels close");
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("an in-flight call finishes after its lease is revoked; the next is lease_revoked (not a stop button)", { timeout: 15_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-inflight-"));
   let releaseExec;

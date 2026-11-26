@@ -564,7 +564,10 @@ export function createUnifiedGateway({
   const exported = new Set();
   // Ended turns' leases a retire kept ACTIVE for an export; the session's end revokes them.
   const keptTurns = new Set();
-  const leaseServers = [];
+  // lease_id → its channel's server (bindLeaseChannels), one per catalog child in force.
+  const leaseServers = new Map();
+  let leaseChannelDir = null;
+  let leaseChannelSync = Promise.resolve();
   // GAS_PLANNING=on serves the planning tools (gateway/planning.js);
   // GAS_PLAN_FIRST=on also starts every turn ReadOnly, so a turn acts only
   // under the execution lease its approved plan mints.
@@ -766,6 +769,7 @@ export function createUnifiedGateway({
         ...identity.catalogAdmit,
         authorities: identity.catalogAdmit.authorities.filter((a) => !gone.has(a?.lease_id)),
       };
+      void syncLeaseChannels();
     }
     return { revoked, kept };
   }
@@ -980,6 +984,7 @@ export function createUnifiedGateway({
     aside = { lease_id: grant.lease_id, turn: lastMintedTurn, lineage, catalogAdmit: identity.catalogAdmit, trace: turnTrace, timer };
     identity.turnLeaseId = null;
     identity.catalogAdmit = null;
+    void syncLeaseChannels();
     turnTrace = null;
     log(`turn ${aside.turn}: approved lease ${aside.lease_id} set aside while a turn that asks for less acts on its own`);
   }
@@ -994,6 +999,7 @@ export function createUnifiedGateway({
     Object.assign(identity.lineage, a.lineage);
     identity.catalogAdmit = a.catalogAdmit;
     identity.turnLeaseId = a.lease_id;
+    void syncLeaseChannels();
   }
 
   // The set-aside lease ends as its turn would have: at the next turn that
@@ -1038,6 +1044,7 @@ export function createUnifiedGateway({
       task_source: cls.task_source || "chat",
       env,
     });
+    void syncLeaseChannels();
   }
 
   function emitApproval(kind, approval) {
@@ -2724,6 +2731,7 @@ export function createUnifiedGateway({
           return a;
         }),
       };
+      void syncLeaseChannels();
     }
     if (r.held) requestTurnApproval(turn, r.lease.lease_id);
     return true;
@@ -2760,6 +2768,7 @@ export function createUnifiedGateway({
       ...identity.catalogAdmit,
       authorities: authorities.map((a) => (gone.has(a?.label) ? (byLabel.get(a.label) ?? { ...a, mint: false, lease_id: null }) : a)),
     };
+    void syncLeaseChannels();
     log(`turn ${turn}: authority changed under ${[...gone.keys()].join(",")}; re-admitted ${[...byLabel.values()].filter((a) => a.mint).length}`);
     return [...byLabel.values()].some((a) => a.mint && a.lease_id);
   }
@@ -3676,23 +3685,48 @@ export function createUnifiedGateway({
 
   const httpServer = createServer(createHttpHandler(null));
 
+  // Once bound, the channels follow the catalog children in force: a turn's
+  // children each get one when they are minted, and lose it when another
+  // turn's replace them. A revoked child keeps its channel, whose calls are
+  // then refused lease_revoked.
   async function bindLeaseChannels(dir) {
     await ensureSession();
-    const minted = (identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id);
-    for (const a of minted) {
-      const sock = leaseChannelSock(dir, a.lease_id);
-      try { unlinkSync(sock); } catch { /* absent */ }
-      const srv = createServer(createHttpHandler(a.lease_id));
-      await new Promise((resolve, reject) => {
-        srv.once("error", reject);
-        srv.listen(sock, () => {
-          try { chmodSync(sock, 0o600); } catch { /* best-effort */ }
-          resolve();
+    leaseChannelDir = dir;
+    await syncLeaseChannels();
+  }
+
+  function syncLeaseChannels() {
+    if (!leaseChannelDir || closing) return leaseChannelSync;
+    const dir = leaseChannelDir;
+    leaseChannelSync = leaseChannelSync.then(async () => {
+      if (closing) return;
+      const want = new Set(
+        (identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id).map((a) => a.lease_id),
+      );
+      for (const [leaseId, srv] of leaseServers) {
+        if (want.has(leaseId)) continue;
+        leaseServers.delete(leaseId);
+        try { srv.close(); } catch { /* best-effort */ }
+        try { unlinkSync(leaseChannelSock(dir, leaseId)); } catch { /* absent */ }
+        log(`lease channel ${leaseId} closed`);
+      }
+      for (const leaseId of want) {
+        if (leaseServers.has(leaseId)) continue;
+        const sock = leaseChannelSock(dir, leaseId);
+        try { unlinkSync(sock); } catch { /* absent */ }
+        const srv = createServer(createHttpHandler(leaseId));
+        await new Promise((resolve, reject) => {
+          srv.once("error", reject);
+          srv.listen(sock, () => {
+            try { chmodSync(sock, 0o600); } catch { /* best-effort */ }
+            resolve();
+          });
         });
-      });
-      leaseServers.push(srv);
-      log(`lease channel ${a.lease_id} ${sock}`);
-    }
+        leaseServers.set(leaseId, srv);
+        log(`lease channel ${leaseId} ${sock}`);
+      }
+    }).catch((e) => log(`lease channels: ${e.message || e}`));
+    return leaseChannelSync;
   }
 
   async function close() {
@@ -3712,10 +3746,12 @@ export function createUnifiedGateway({
     keptTurns.clear();
     exported.clear();
     await door?.close().catch((e) => log("session door close:", e.message || e));
-    for (const srv of leaseServers) {
+    leaseChannelDir = null;
+    await leaseChannelSync;
+    for (const srv of leaseServers.values()) {
       try { srv.close(); } catch { /* best-effort */ }
     }
-    leaseServers.length = 0;
+    leaseServers.clear();
     deviceSampler.stop();
     approver?.close();
     outsideClosed = true;
