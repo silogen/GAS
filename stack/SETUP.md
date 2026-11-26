@@ -305,6 +305,13 @@ hold, and a tainted session still narrows. The interactive catalog's
 Development row is ExecuteLocal: inside the session microVM WriteCapable
 grants nothing more, and nothing leaves the VM, so its edits reach the
 checkout at sync-back without an approver; the push is where a person looks.
+Its Research row, as the production catalog's, reads the Python 3, MDN,
+Node.js API and ROCm documentation (`web_fetch`, from the host), and a page
+from those sites does not taint by where it came from. Neither Research nor
+Development waits for an approver; a turn asked for both gets the leading
+row's envelope and egress, so it either runs code with no `web_fetch`
+(Development leads) or fetches those pages and runs ReadOnly (Research leads),
+not both.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
 pinned); the operator re-runs the installer with another `--catalog`. An
 upgrade keeps the installed catalog, and a desk installed before the
