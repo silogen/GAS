@@ -226,7 +226,7 @@ async function main() {
 
   try {
     console.log("\n== A. SANDBOX_SYNC=each: the checkout in, every edit out");
-    const { gw, env } = gateway("each", { SANDBOX_SYNC: "each", GAS_PROJECT_SYNC_MS: "0" });
+    const { gw, env } = gateway("each", { SANDBOX_SYNC: "each", GAS_PROJECT_SYNC_MS: "0", GAS_TURN_LEASE: "turn" });
     await gw.door.listen();
     const checkout = join(run, "checkout");
     makeCheckout(checkout);
