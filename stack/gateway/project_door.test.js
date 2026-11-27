@@ -36,7 +36,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -58,7 +58,7 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}
   };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused });
+  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -320,6 +320,31 @@ test("while the work's edits have no one head, nothing leaves it, and the client
       assert.deepEqual([r.lease_id, r.written], ["L103", ["src/main.c"]]);
     },
     { outRefused: () => why },
+  );
+});
+
+test("while files changed under an uncleared taint, nothing leaves the work for the checkout, and the client says why", async (t) => {
+  let why = null;
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, recorded, clientEnv }) => {
+      put(checkout, "src/main.c", "int main(){}\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      put(turn(stateRoot, ROOT, "L103"), "src/main.c", "int main(){ return 1; }\n");
+
+      why = "session s-a changed the work's files after it read outside content; to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
+      await assert.rejects(projectManifest(door), (e) => e.status === 409 && e.code === "work_tainted" && /session s-a changed/.test(e.message));
+      await assert.rejects(fetchProjectFiles(door, ["src/main.c"], () => {}, () => {}), (e) => e.status === 409 && e.code === "work_tainted");
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "work_tainted" && /--clear-taint/.test(e.message));
+      assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(){}\n");
+      assert.equal(recorded.filter(([d]) => d === "out").length, 0);
+
+      why = null;
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual([r.lease_id, r.written], ["L103", ["src/main.c"]]);
+    },
+    { outTainted: () => why },
   );
 });
 

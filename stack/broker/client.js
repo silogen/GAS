@@ -386,6 +386,10 @@ export class RemoteLedger {
     return campaign_id ? this.call("registry.history", { campaign_id })?.result ?? null : null;
   }
 
+  taintHistory(campaign_id) {
+    return campaign_id ? this.call("taint.history", { campaign_id })?.result ?? null : null;
+  }
+
   flush() {
     return Promise.resolve();
   }

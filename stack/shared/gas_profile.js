@@ -171,6 +171,7 @@ export function productionGuard(env = process.env) {
   }
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
+  if (String(env.GAS_WORK_TAINT || "").trim() === "off") reasons.push("GAS_WORK_TAINT=off");
   if (String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") reasons.push("GATEWAY_MODEL_AUTH=off");
   if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
 

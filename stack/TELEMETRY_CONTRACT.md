@@ -595,6 +595,37 @@ The next tainting result's row has `retainted_after`, the clear it ended, and
 `cleared` back to `null`. Carries the §10 lineage fields of the lease acting
 when the row was written. Never the content.
 
+Every row also has `wrote` (true once the session, tainted, ran a call that
+could change the work's files: a lease wider than ReadOnly; false again after
+a clear and a new taint) and `conversation_id` (the harness conversation the
+launcher named, `GAS_HARNESS_CONVERSATION_ID`, or `null`). The row written
+when `wrote` turns true has `wrote_on`, the lease of that call, and
+`narrowed` `null`.
+
+**Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
+`shared/work_taint.js`). When a session binds its work-root, a new session,
+a resume or a subagent, the gateway reads the work's `axis.taint` rows by
+`campaign_id` (through the broker, `taint.history`): each session's newest row,
+since every row carries the session's whole taint so far. A session counts toward
+the work's taint while its newest row there has `cleared` `null`, unless it
+was lifted: a later session that named it in its own first row was then
+cleared, and it has written no uncleared row since. It counts for the new
+session only where its content can reach it: through the files when its
+`wrote` is not `false`, through the conversation when its `conversation_id`
+is the new session's, or either is `null`. If any session counts, the
+new session starts tainted, before its first turn lease, and writes a row
+with `reasons` `["inherited"]`, `turn` the current turn, `narrowed` `null`,
+and `inherited`: each session it inherited from, with its `session`,
+`carried_by` (`files`, `conversation`, or both),
+`taint_id`, `reasons`, `tools`, `rule_ids`, newest 4 `digests` and newest 4
+`evidence` (`tool`, `source_class`, `digest`, `reasons`). `tools`, `rule_ids`
+and `digests` add theirs. An approver's clear of that session lifts each
+session `inherited` names. A history the ledger cannot give (a read error, or
+more than 5,000 sessions with a row) taints the session with `reasons`
+`["work_taint_unreadable"]` and no `inherited`. A clear never widens a session
+that is still running; it changes what later sessions start with. The stdio
+connector refuses to run on a tainted work (exit 2).
+
 ```json
 {
   "event": "axis.taint",
@@ -1135,9 +1166,10 @@ off the delegating turn's (CAMPAIGN_JOIN.md). A subagent's lease has
 `subagent_depth` in `leases`; no other lease does. A subagent's own
 subagents' rows are its gateway's: `session` is the subagent's, and
 `root_session` the top-level one. A subagent whose delegating session was
-tainted starts tainted: its first `axis.taint` row has `reasons`
-`["inherited"]` and `inherited_from`, the delegating session. Never the task
-or the answer.
+tainted, or whose work is (§3.5), starts tainted: its first `axis.taint` row
+has `reasons` `["inherited"]`, `inherited_from`, the delegating session when
+that session was tainted, and `inherited`, the sessions that keep the work
+tainted. Never the task or the answer.
 
 ### 3.15 `axis.session_door` (unified gateway, `GATEWAY_SESSION_DOOR`)
 

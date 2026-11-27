@@ -25,7 +25,10 @@
 //                    Both are refused (409, work_ambiguous) while `outRefused()`
 //                    names a reason: with LEMON_CLASSIFY=off, more than one of
 //                    the session's catalog children may change files, so its
-//                    edits have no one head.
+//                    edits have no one head. And refused (409, work_tainted)
+//                    while `outTainted()` names one: a session changed the
+//                    work's files after it read outside content, and no
+//                    approver has cleared that taint (shared/work_taint.js).
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
 //
@@ -76,7 +79,7 @@ export class ProjectRefused extends Error {
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
- *   outRefused?: () => string | null }} opts
+ *   outRefused?: () => string | null, outTainted?: () => string | null }} opts
  */
 export function createProjectDoor({
   stateRoot,
@@ -87,6 +90,7 @@ export function createProjectDoor({
   env = process.env,
   now = Date.now,
   outRefused = () => null,
+  outTainted = () => null,
 }) {
   const root = resolve(stateRoot);
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
@@ -119,6 +123,8 @@ export function createProjectDoor({
     const work = need();
     const why = outRefused();
     if (why) throw new ProjectRefused("work_ambiguous", why);
+    const tainted = outTainted();
+    if (tainted) throw new ProjectRefused("work_tainted", tainted);
     return work;
   }
 

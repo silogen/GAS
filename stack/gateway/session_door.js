@@ -64,7 +64,9 @@
 //                         directory before its first turn (gateway/project_door.js).
 //   GET  /session/project/manifest the work head's files that may leave it;
 //                         409 while the sandbox has files the host lacks
-//                         (head_not_synced, sandbox_lost).
+//                         (head_not_synced, sandbox_lost), or while files a
+//                         session changed after outside content tainted it
+//                         are not cleared (work_tainted).
 //   POST /session/project/files    {"paths": [...]}: those files, as frames.
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger.
@@ -691,7 +693,7 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });

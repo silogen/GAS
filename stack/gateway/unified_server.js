@@ -151,7 +151,7 @@ import {
 } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
-import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { bindHarnessConversation, safeConversationId } from "../shared/work_conversation.js";
 import { harnessLaunchFromEnv, projectMemoryTaint } from "../shared/harness_launch.js";
 import { unrecordedMemory } from "../shared/project_memory.js";
 import { unrecordedSkills } from "../shared/skills.js";
@@ -180,6 +180,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
 import {
   SOURCE_CLASS,
@@ -197,7 +198,7 @@ import {
 import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import { assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
 import { authorityCatalog, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
@@ -336,6 +337,16 @@ export function createUnifiedGateway({
       inherited_from: inheritedTaint.session ?? null,
     };
   }
+  // GAS_WORK_TAINT=off: a session no longer reads the work's taint when it binds.
+  const workTaintMode = String(env.GAS_WORK_TAINT ?? "").trim() || "on";
+  if (workTaintMode !== "on" && workTaintMode !== "off") {
+    throw new Error(`GAS_WORK_TAINT must be on or off, not ${JSON.stringify(workTaintMode)}`);
+  }
+  // A taint the session started with, recorded once its work is bound.
+  let inheritedPending = Boolean(inheritedTaint);
+  // The harness conversation this session continues, as the launcher named it;
+  // null when it did not, so no taint is taken as out of its reach.
+  const harnessConversation = safeConversationId(env.GAS_HARNESS_CONVERSATION_ID);
   // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
   // opens it; AUDIT_DB then only places the state root, wallet and fallback.
   const sink =
@@ -608,6 +619,12 @@ export function createUnifiedGateway({
       identity.rememberWallet({ lease_id: identity.lineage.lease_id });
     }
     if (s?.ok) bindConversation();
+    if (s?.ok) inheritWorkTaint();
+    // A taint whose rows were written before the work was bound names no work-root.
+    if (s?.ok && identity.taint && !identity.taint.rooted) inheritedPending = true;
+    // A start after session_start records it now; the first start records it
+    // after session_start (ensureSession).
+    if (s?.ok && identity.started) recordInherited();
     return s;
   }
 
@@ -676,18 +693,7 @@ export function createUnifiedGateway({
           }
         }
         if (dcSession) await dcSession.start();
-        if (identity.taint?.inherited_from && identity.lineageBound) {
-          emitDurable({
-            sqliteSink: sink,
-            fallbackSink: fallback,
-            event: buildTaintEvent(identity, {
-              ...taintSummary(identity.taint),
-              turn: 0,
-              inherited_from: identity.taint.inherited_from,
-              narrowed: null,
-            }),
-          });
-        }
+        recordInherited();
         if (s?.ok) await warmSessionSandbox();
         if (!identity.catalogAdmit) {
           if (sessionAdmitSkippedForClassify(env)) {
@@ -1612,7 +1618,111 @@ export function createUnifiedGateway({
       digests: t.digests.slice(-16),
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
+      wrote: Boolean(t.wrote),
+      conversation_id: harnessConversation,
+      ...(t.inherited?.length ? { inherited: t.inherited } : {}),
     };
+  }
+
+  // A tainted session that runs a call able to change the work's files carries
+  // its taint to later sessions on the work (shared/work_taint.js). Marked
+  // before the call runs, so a call cut short still counts, and after a call
+  // whose own result tainted the session (reportRun); a clear and a new taint
+  // start over.
+  function markWrote(envelope, leaseId) {
+    if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
+    identity.taint.wrote = { lease_id: leaseId ?? null, turn: currentTurn, at: Date.now() / 1000 };
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTaintEvent(identity, { ...taintSummary(identity.taint), turn: currentTurn, narrowed: null, wrote_on: leaseId ?? null }),
+    });
+    log(`turn ${currentTurn}: a tainted session ran a call that can change the work's files (${leaseId}); its taint carries to the work`);
+  }
+
+  // Why the work head's files may not go out to the developer's checkout
+  // (gateway/project_door.js), or null: a session changed them after it read
+  // outside content, this one or an earlier one, and no approver cleared that
+  // taint. Through the checkout the files reach tools no taint cap holds.
+  // A tainted session's ExecuteLocal turns run without an approver; one that asks for more is held.
+  const CLEAR_HINT =
+    "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
+    "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
+  function pullTainted() {
+    if (isTainted() && identity.taint.wrote) {
+      return `this session changed the work's files after it read outside content (${[...identity.taint.tools].join(", ") || "unknown tool"}); ${CLEAR_HINT}`;
+    }
+    if (workTaintMode === "off" || !identity.lineageBound) return null;
+    const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+    const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
+    if (!Array.isArray(rows)) return `the work's taint could not be read from the ledger, so its files are taken as changed under it; ${CLEAR_HINT}`;
+    const by = workTaint(rows, { conversation: harnessConversation }).sources.filter((s) => s.carried_by.includes("files"));
+    if (!by.length) return null;
+    return `session ${by.map((s) => s.session).join(", ")} changed the work's files after it read outside content; ${CLEAR_HINT}`;
+  }
+
+  // Taint belongs to the work (PLANNED_ROUTES.md, "Provenance across
+  // sessions"): a session that binds to a work another session left tainted
+  // starts tainted, capped like any tainted session, and its first taint row
+  // names each session it inherited from. A history the ledger cannot give
+  // taints it too. Read once, when the work is bound.
+  let workTaintRead = false;
+  function inheritWorkTaint() {
+    if (workTaintMode === "off" || workTaintRead || !identity.lineageBound) return;
+    workTaintRead = true;
+    const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+    const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
+    const work = Array.isArray(rows) ? workTaint(rows, { conversation: harnessConversation }) : null;
+    if (work && !work.tainted) return;
+    const reason = work ? "inherited" : "work_taint_unreadable";
+    const sources = work?.sources ?? [];
+    if (!identity.taint) {
+      identity.taint = {
+        taint_id: randomUUID(),
+        generation: 0,
+        since_turn: currentTurn,
+        reasons: new Set(),
+        tools: new Set(),
+        rule_ids: new Set(),
+        digests: [],
+        evidence: [],
+        cleared: null,
+      };
+    }
+    const t = identity.taint;
+    t.generation = (t.generation ?? 0) + 1;
+    t.reasons.add(reason);
+    for (const s of sources) {
+      for (const tool of s.tools) t.tools.add(tool);
+      for (const id of s.rule_ids) t.rule_ids.add(id);
+      for (const d of s.digests) if (!t.digests.includes(d)) t.digests.push(d);
+    }
+    const named = new Set((t.inherited ?? []).map((s) => s.session));
+    t.inherited = [...(t.inherited ?? []), ...sources.filter((s) => !named.has(s.session))];
+    if (!t.began) t.began = { tool: null, reasons: [reason], at: Date.now() / 1000, ...(sources[0] ? { session: sources[0].session } : {}) };
+    inheritedPending = true;
+    log(
+      work
+        ? `work ${root} is tainted by ${sources.map((s) => s.session).join(", ")}: this session starts tainted`
+        : `work ${root}: its taint could not be read from the ledger, so this session starts tainted`,
+    );
+  }
+
+  function recordInherited() {
+    if (!inheritedPending || !identity.lineageBound || !identity.taint) return;
+    inheritedPending = false;
+    const t = identity.taint;
+    t.rooted = true;
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTaintEvent(identity, {
+        ...taintSummary(t),
+        turn: currentTurn,
+        ...(t.inherited_from ? { inherited_from: t.inherited_from } : {}),
+        narrowed: null,
+      }),
+    });
   }
 
   // Background classifier checks on tool results (inference_plane/ingress_screen.js)
@@ -1659,6 +1769,7 @@ export function createUnifiedGateway({
       fallbackSink: fallback,
       event: buildTaintEvent(identity, { ...taintSummary(identity.taint), turn: approval.turn, narrowed: null }),
     });
+    if (identity.lineageBound) identity.taint.rooted = true;
     log(`turn ${approval.turn}: taint cleared by ${d.approver} (${reason})`);
     return { cleared: true };
   }
@@ -1713,6 +1824,7 @@ export function createUnifiedGateway({
     t.generation = (t.generation ?? 0) + 1;
     const retainted = t.cleared;
     t.cleared = null;
+    if (retainted) t.wrote = null;
     const why = ingress.taint.includes("consult_unreachable") ? (ingress.consult?.reason ?? null) : null;
     if (!t.began || retainted) {
       t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000, ...(why ? { consult_reason: why } : {}) };
@@ -1745,6 +1857,7 @@ export function createUnifiedGateway({
         ...(retainted ? { retainted_after: retainted } : {}),
       }),
     });
+    if (identity.lineageBound) t.rooted = true;
     log(
       `turn ${turn}: tainted by ${ingress.tool || ingress.source_class || "unknown tool"} (${ingress.taint.join(",")})` +
         (narrowed ? `; ${narrowed.from.envelope} lease retired, now ${narrowed.to?.envelope ?? "none"}` : ""),
@@ -1804,7 +1917,7 @@ export function createUnifiedGateway({
   // finding withholds the result from the model and taints the session; a
   // chain the call completed taints it. One llm.ingress row (screen post_run).
   // A file tool call is reported as its check presented it (admission).
-  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage }) {
+  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage, envelope }) {
     const report = await dcSession.ran({
       command: admission?.command ?? command,
       tool: admission?.tool ?? null,
@@ -1850,7 +1963,11 @@ export function createUnifiedGateway({
       taint,
     };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
-    if (taint.length) taintSession(identity.session, currentTurn, record);
+    if (taint.length) {
+      taintSession(identity.session, currentTurn, record);
+      // The call that tainted it already ran: on a lease that can change the work's files, it may have.
+      markWrote(envelope, lineage?.lease_id);
+    }
     return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest, consult }) } : out;
   }
 
@@ -2068,6 +2185,7 @@ export function createUnifiedGateway({
                 ? `catalog leases ${work.ambiguous.join(", ")} of this session may each change files, so no one of them holds its edits`
                 : null;
             },
+            outTainted: pullTainted,
           })
         : null,
       record: (refused) =>
@@ -2642,6 +2760,7 @@ export function createUnifiedGateway({
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
         };
+        markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
           out = await approveHeldCommand(out, runArgs);
@@ -2662,6 +2781,7 @@ export function createUnifiedGateway({
             prerun: judged.admissionEngine,
             trace,
             lineage: call.lineage,
+            envelope: sel.envelope,
           });
         }
         return out;
@@ -2912,7 +3032,9 @@ export function createUnifiedGateway({
       signal?.removeEventListener?.("abort", onCancel);
     }
     const childTaint =
-      sub?.identity?.taint && !sub.identity.taint.cleared ? [...sub.identity.taint.reasons].filter((r) => r !== "inherited") : [];
+      sub?.identity?.taint && !sub.identity.taint.cleared
+        ? [...sub.identity.taint.reasons].filter((r) => r !== "inherited" && r !== "work_taint_unreadable")
+        : [];
     const toolCalls = sub?.identity?.seq ?? 0;
     if (sub) {
       if (sub.httpServer.listening) await new Promise((done) => sub.httpServer.close(() => done()));
@@ -3474,6 +3596,7 @@ export function createUnifiedGateway({
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
+    pullTainted,
     outsideReady: () => outsideStart ?? Promise.resolve(),
     personReady: () => personReady,
     // GAS_NATIVE_FILE_TOOLS=staged: the inference plane's hooks, as it calls them.

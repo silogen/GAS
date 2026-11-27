@@ -214,6 +214,26 @@ test("registry.history: through the broker process, the gateway reads one ACTIVE
   assert.deepEqual(sink.registryHistory(root), [], "a revoked work's history is not read");
 });
 
+test("taint.history: through the broker process, the gateway reads one work's axis.taint rows, oldest first, and no other socket asks", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-taint");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const at = (session, taint) => sink.emit({ event: "axis.taint", time: Date.now() / 1000, lease_id: root, identity: { session }, taint });
+  at("s-a", { taint_id: "t-a", reasons: ["outside_source"], cleared: null });
+  at("s-b", { taint_id: "t-b", reasons: ["inherited"], inherited: [{ session: "s-a" }], cleared: null });
+  sink.emit({ event: "axis.registry_call", time: Date.now() / 1000, lease_id: root, identity: { session: "s-a" }, registry: { stage: "done" } });
+  assert.deepEqual(
+    sink.taintHistory(root).map((r) => [r.session, r.taint.taint_id]),
+    [["s-a", "t-a"], ["s-b", "t-b"]],
+  );
+  assert.deepEqual(sink.taintHistory("no-such-work"), []);
+  assert.equal((await b.helper({ op: "taint.history", campaign_id: root })).error, "op_not_allowed");
+  retireLeaseCone(sink, root);
+  assert.equal(sink.taintHistory(root).length, 2, "a revoked work's taint is still read: it still taints the work");
+});
+
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
