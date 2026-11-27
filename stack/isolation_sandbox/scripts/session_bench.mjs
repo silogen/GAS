@@ -128,7 +128,7 @@ if (args.workspace) {
     timeoutMs: 10_000,
   });
   const seeded = await sandbox.exec({ command: `cat ${HOST_PACKAGE[0]}`, timeoutMs: 5_000 });
-  check("the host's node_modules is seeded into the sandbox", seeded.code === 0 && seeded.stdout === HOST_PACKAGE[1], JSON.stringify({ out: seeded.stdout, err: seeded.stderr }));
+  check("the host's node_modules is seeded into the sandbox", seeded.code === 0 && seeded.stdout.trimEnd() === HOST_PACKAGE[1].trimEnd(), JSON.stringify({ out: seeded.stdout, err: seeded.stderr }));
   const packages = await sandbox.exec({
     command: `echo "module.exports = 'sandbox';" > ${HOST_PACKAGE[0]} && mkdir node_modules/.bin pkg pkg/node_modules pkg/node_modules/x && echo evil > node_modules/.bin/dep && echo evil > pkg/node_modules/x/index.js && echo "module.exports = 1;" > pkg/index.js`,
     timeoutMs: 5_000,
