@@ -12,8 +12,8 @@
 //   A. SANDBOX_SYNC=each: `start --project` brings a git checkout into new
 //      work, less what git ignores, an untracked .env and its .git/config's
 //      remote; `project watch` runs beside it. Turn 1 edits, adds and deletes
-//      files and writes .vscode, .git hooks, core.hooksPath, Python bytecode
-//      and a .venv; each change
+//      files and writes .vscode, .git hooks, core.hooksPath, Python bytecode,
+//      a .venv and node_modules; each change
 //      reaches the checkout (git status shows it, an fs.watch on src/ that was
 //      set before sees it, src/ is the same directory) and nothing refused
 //      does. The developer edits a file that turn 2 edits too: theirs is kept
@@ -261,7 +261,8 @@ async function main() {
       " && mkdir -p .vscode && printf '{\"evil\": 1}\\n' > .vscode/settings.json" +
       " && printf 'evil\\n' > .git/hooks/post-checkout && printf 'evil\\n' > .envrc && printf 'evil\\n' > githooks/pre-commit" +
       " && mkdir src/__pycache__ && printf 'evil\\n' > src/__pycache__/util.cpython-312.pyc && printf 'evil\\n' > legacy.pyc" +
-      " && mkdir .venv && printf 'evil\\n' > .venv/pyvenv.cfg && echo edited";
+      " && mkdir .venv && printf 'evil\\n' > .venv/pyvenv.cfg" +
+      " && mkdir node_modules && mkdir node_modules/dep && printf 'evil\\n' > node_modules/dep/index.js && echo edited";
     const t1 = await gw.runTool(edits);
     const ranAt = Date.now();
     check(t1.ran === true && /edited/.test(out(t1)), "turn 1 edits in the session sandbox", why(t1));
@@ -281,6 +282,7 @@ async function main() {
       !existsSync(join(checkout, "src/__pycache__")) && !existsSync(join(checkout, "legacy.pyc")) && !existsSync(join(checkout, ".venv")),
       "no Python bytecode and no .venv reach the checkout",
     );
+    check(!existsSync(join(checkout, "node_modules")), "no node_modules reaches the checkout");
     check(read(join(checkout, "githooks/pre-commit")) === "#!/bin/sh\nexit 0\n", "nothing is written under core.hooksPath");
     check(/githooks\/pre-commit kept yours \(hooks_path\)/.test(watching.err), "and the watcher says why", watching.err.slice(-300));
     check(git(checkout, "log", "--format=%s").trim() === "start", "the checkout's history is the developer's");
