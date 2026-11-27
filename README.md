@@ -104,15 +104,21 @@ What the box needs first:
 ### Install a release
 
 ```bash
-gh release download -R silogen/GAS -p get-gas.sh -O - | bash    # the latest release; bash -s -- --version vX.Y.Z for another
-cd gas-<version> && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
+v=$(gh release view -R silogen/GAS --json tagName -q .tagName)    # the latest release; or v=vX.Y.Z
+gh release download "$v" -R silogen/GAS -p get-gas.sh
+gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \
+  --source-ref "refs/tags/$v" --deny-self-hosted-runners
+bash get-gas.sh --version "$v"
+cd "gas-$v" && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
 ```
 
 A release (`gas-<version>-linux-x86_64.tar.gz`, built by
 `.github/workflows/release.yml` for Ubuntu 24.04) brings AXIS, the sandbox
 helper and the session microVM's kernel, rootfs and Firecracker built in CI:
 no Rust, no docker or podman, no kernel build, and no unit tests: `release.yml`
-ran them on the release's commit before packing it. `get-gas.sh` checks the
+ran them on the release's commit before packing it. `get-gas.sh` is checked
+first, against the provenance `release.yml` signed for it with that tag: it
+is what checks the rest. It then checks the
 archive against the release's `SHA256SUMS` and its build provenance
 (`gh attestation verify`: signed by `release.yml` for that tag on a
 GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
@@ -138,8 +144,9 @@ itself connected to GAS.
 ```text
 Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
 this machine. Read the "Install" section of its README.md and stack/SETUP.md,
-and follow them. Use its latest release: run get-gas.sh with --no-install and
-work in the gas-<version> directory it unpacks. Install from a clone instead
+and follow them. Use its latest release: download get-gas.sh, check it with
+gh attestation verify as "Install a release" shows, run it with --no-install,
+and work in the gas-<version> directory it unpacks. Install from a clone instead
 only if I want to change GAS or there is no release.
 - First run ./install.sh --check and tell me what is installed and what is missing.
 - Ask me one question at a time, e.g. which optional components I want

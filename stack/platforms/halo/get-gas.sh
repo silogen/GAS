@@ -6,8 +6,14 @@
 # get-gas.sh — download a GAS release for Linux, check it, unpack it and run
 # its install.sh. Attached to every release (release.yml).
 #
-#   gh release download -R silogen/GAS -p get-gas.sh -O - | bash
-#   ... | bash -s -- --version v0.1.0 --dir ~/gas -- --no-router
+#   gh release download v0.1.0 -R silogen/GAS -p get-gas.sh
+#   gh attestation verify get-gas.sh -R silogen/GAS \
+#     --signer-workflow silogen/GAS/.github/workflows/release.yml \
+#     --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners
+#   bash get-gas.sh --version v0.1.0 [--dir ~/gas] [-- --no-router]
+#
+# Check this script's own provenance, as above, before running it: it is what
+# checks the archive, and nothing checks it once it runs.
 #
 #   --version vX.Y.Z   the release (default: the latest one that is not a prerelease)
 #   --dir DIR          where to unpack (default: ./gas-<version>); must not exist
