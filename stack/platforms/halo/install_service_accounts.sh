@@ -70,7 +70,8 @@
 # (so not --no-defenseclaw) and --env AXIS_SELECTOR_MODEL=<the selector model>;
 # a --catalog is pinned when it is installed. --profile dev runs the
 # gateway with the development defaults instead, for a test install; the
-# broker stays production. --env goes to gateway.env, and a setting the broker
+# broker stays production. A fresh install without --profile, at a terminal,
+# asks which. --env goes to gateway.env, and a setting the broker
 # enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
 # LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
 # GAS_PROFILE: only --profile does, or a later line would turn the production
@@ -402,6 +403,25 @@ if [ "$MODE" = upgrade ]; then
   fi
   installed SELF_APPROVE "$(sed -n 's/^Environment=APPROVER_SELF_APPROVE=//p' "$UNITS/gas-approver.service" 2>/dev/null | tail -1)"
 fi
+# A fresh install without --profile asks which one, when someone is at the
+# terminal. With no terminal (a script, CI) it is production, as before.
+choose_profile(){
+  local a
+  printf '%s\n' "" "Which profile should the gateway run? (--profile production|dev skips this question)" \
+    "  1) production  every call judged by DefenseClaw and the AMD rules; needs DefenseClaw and --env AXIS_SELECTOR_MODEL" \
+    "  2) dev         the development defaults, for a test install; the broker stays production" >&2
+  while :; do
+    printf 'profile [1]: ' >&2
+    IFS= read -r a || die "no profile chosen: give --profile production|dev"
+    case "$a" in
+      ""|1|production) PROFILE=production; break ;;
+      2|dev) PROFILE=dev; break ;;
+      *) echo "  1 (production) or 2 (dev)" >&2 ;;
+    esac
+  done
+  FROM[PROFILE]=asked
+}
+[ -n "$PROFILE" ] || [ ! -t 0 ] || [ ! -t 2 ] || choose_profile
 : "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 

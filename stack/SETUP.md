@@ -290,7 +290,10 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install; it still requires the pair, because the
-broker stays production. Before anything changes, the installer also checks
+broker stays production. A fresh install without `--profile`, run at a
+terminal, asks which of the two to install (Enter is production) and asks
+again on any other answer; without a terminal it is production, and an
+upgrade keeps the installed profile. Before anything changes, the installer also checks
 the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
