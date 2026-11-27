@@ -73,6 +73,16 @@ test("a gateway that sets LEMON_CLASSIFY, AXIS_TASK or AXIS_SELECTOR does not st
   });
 });
 
+test("a gateway that sets LEMON_CLASSIFY_MODE does not start, and names GAS_SELECTOR", async () => {
+  await withDir(async (dir) => {
+    const env = {
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_ENGINES: "none", AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: "renamed", AXIS_USER: "test", LEMON_CLASSIFY_MODE: "keyword",
+    };
+    assert.throws(() => createUnifiedGateway({ env, exec: okExec }), /refused to start: LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: set GAS_SELECTOR=keyword instead/);
+  });
+});
+
 test("tool calls carry an OTEL trace_id (correlates with llm.request)", async () => {
   await withDir(async (dir) => {
     const env = {

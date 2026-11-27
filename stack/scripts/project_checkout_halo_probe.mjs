@@ -181,7 +181,7 @@ async function main() {
       AXIS_SESSION: `project-probe-${name}`,
       AXIS_USER: me,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",
       GATEWAY_SESSION_DOOR: join(run, `${name}.door`),

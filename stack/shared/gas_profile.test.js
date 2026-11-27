@@ -55,7 +55,7 @@ test("production refuses replay, keyword, self-approval, no policy check, ingres
   const g = productionGuard({
     GAS_PROFILE: "production",
     GATEWAY_MODEL_AUTH: "off",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
     AXIS_CONSULT_REPLAY: "/tmp/consult.json",
     GATEWAY_APPROVER: "ops",
@@ -78,11 +78,11 @@ test("production refuses replay, keyword, self-approval, no policy check, ingres
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
 });
 
-test("the selector is GAS_SELECTOR, else its old name LEMON_CLASSIFY_MODE", () => {
+test("the selector is GAS_SELECTOR; its old name LEMON_CLASSIFY_MODE is not read", () => {
   assert.equal(selectorSetting({}), "");
-  assert.equal(selectorSetting({ LEMON_CLASSIFY_MODE: " keyword " }), "keyword");
-  assert.equal(selectorSetting({ GAS_SELECTOR: "llm", LEMON_CLASSIFY_MODE: "keyword" }), "llm");
-  assert.equal(selectorSetting({ GAS_SELECTOR: " ", LEMON_CLASSIFY_MODE: "keyword" }), "keyword", "blank is unset");
+  assert.equal(selectorSetting({ GAS_SELECTOR: " keyword " }), "keyword");
+  assert.equal(selectorSetting({ LEMON_CLASSIFY_MODE: "keyword" }), "");
+  assert.equal(selectorSetting({ GAS_SELECTOR: " ", LEMON_CLASSIFY_MODE: "keyword" }), "", "blank is unset");
   assert.equal(productionGuard({ GAS_SELECTOR: "laya" }).selector, "laya");
   assert.ok(productionGuard({ GAS_PROFILE: "production", GAS_SELECTOR: "keyword" }).reasons.includes("keyword selector"));
 });
@@ -142,7 +142,7 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
 test("production allows llm only with a pinned model, a loopback URL, and the LAYA cross-check", () => {
   const base = {
     GAS_PROFILE: "production",
-    LEMON_CLASSIFY_MODE: "llm",
+    GAS_SELECTOR: "llm",
     SANDBOX_SOCKET: "/run/s.sock",
     GAS_BROKER_SOCKET: "/run/gas-broker/gateway.sock",
     ...CONSULT,

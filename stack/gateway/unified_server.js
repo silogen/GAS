@@ -369,7 +369,7 @@ export function createUnifiedGateway({
     log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
   }
   if (classifierUnset(env)) {
-    log("no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE): every turn is ReadOnly");
+    log("no turn classifier is set (GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE): every turn is ReadOnly");
   }
   /** The work's lineage once the broker has bound it, else null.
    *  parent_session is the session that started this one when it is a

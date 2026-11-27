@@ -81,5 +81,20 @@ test("LEMON_CLASSIFY, AXIS_TASK and AXIS_SELECTOR were removed: a start that set
     assert.throws(() => assertNoRemovedSettings({ [key]: value }), new RegExp(`refused to start: ${key} was removed`));
   }
   assert.equal(removedSettingsReasons({ LEMON_CLASSIFY: "on", AXIS_TASK: "x", AXIS_SELECTOR: "llm" }).length, 3);
-  assert.doesNotThrow(() => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: "llm" }));
+  assert.doesNotThrow(() => assertNoRemovedSettings({ GAS_SELECTOR: "llm" }));
+});
+
+test("LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: a start that sets the old name is refused, naming the new", () => {
+  assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: "  " }), [], "an empty value sets nothing");
+  for (const value of ["llm", "keyword", "laya"]) {
+    assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: value }), [
+      `LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: set GAS_SELECTOR=${value} instead; unset it`,
+    ]);
+    assert.throws(() => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: value }), /refused to start: LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR/);
+    assert.throws(
+      () => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: value, GAS_SELECTOR: value }),
+      /LEMON_CLASSIFY_MODE was renamed/,
+      "the old name is refused even beside the new one",
+    );
+  }
 });

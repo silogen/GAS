@@ -2088,7 +2088,7 @@ test("describeClassification: each other way a turn ends up ReadOnly without a r
   assert.equal(says({ why: "failed" }), "turn 5: classification failed, so this turn is ReadOnly");
   assert.equal(
     says({ why: "unset" }),
-    "turn 5: no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
+    "turn 5: no turn classifier is set (GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
   );
   assert.equal(says({ why: "empty" }), "turn 5: the request had no text to classify, so this turn is ReadOnly");
   assert.equal(says({ why: "consult_veto" }), "turn 5: the prompt check vetoed what was asked, so this turn is ReadOnly");

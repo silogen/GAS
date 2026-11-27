@@ -95,20 +95,18 @@ test("isTimeout: a classifier that ran out of time, not one that broke or had no
 
 test("a classifier that breaks is not a timeout: the empty and failed cases stay timed_out false", async () => {
   assert.equal((await classifyTurn("anything", {})).timed_out, false);
-  assert.equal((await classifyTurn("   ", { LEMON_CLASSIFY_MODE: "keyword" })).timed_out, false);
+  assert.equal((await classifyTurn("   ", { GAS_SELECTOR: "keyword" })).timed_out, false);
 });
 
 test("no classifier set: the turn fails closed to ReadOnly and says it was unset, not broken or late", async () => {
   const unset = await classifyTurn("apply the fix and patch the file", {});
   assert.deepEqual([unset.envelope, unset.source, unset.unset, unset.timed_out], ["ReadOnly", "fail_closed", true, false]);
   assert.equal(classifierUnset({}), true);
-  assert.equal(classifierUnset({ LEMON_CLASSIFY_MODE: "  " }), true, "blank is unset");
-  assert.equal(classifierUnset({ JEV_LIVE: "0", AXIS_JEV_REPLAY: " " }), true);
   assert.equal(classifierUnset({ GAS_SELECTOR: "  " }), true, "blank is unset");
+  assert.equal(classifierUnset({ JEV_LIVE: "0", AXIS_JEV_REPLAY: " " }), true);
   for (const env of [
-    { LEMON_CLASSIFY_MODE: "keyword" },
-    { LEMON_CLASSIFY_MODE: "llm" },
     { GAS_SELECTOR: "keyword" },
+    { GAS_SELECTOR: "llm" },
     { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" },
     { JEV_LIVE: "1" },
     { AXIS_JEV_LIVE: "true" },
@@ -123,7 +121,7 @@ test("no classifier set: the turn fails closed to ReadOnly and says it was unset
 });
 
 test("keyword classifier maps prompts to envelopes deterministically", async () => {
-  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  const env = { GAS_SELECTOR: "keyword" };
   const inv = await classifyTurn("investigate the bug: read and inspect the logs", env);
   assert.equal(inv.envelope, "ReadOnly");
   assert.equal(inv.category, "Investigation");
@@ -136,18 +134,19 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   assert.equal(fix.approval, "require_approval");
 });
 
-test("GAS_SELECTOR picks the classifier, and wins over its old name LEMON_CLASSIFY_MODE", async () => {
+test("GAS_SELECTOR picks the classifier; its old name LEMON_CLASSIFY_MODE is not read", async () => {
   const prompt = "run the pytest suite and verify the build";
   const named = await classifyTurn(prompt, { GAS_SELECTOR: "keyword" });
   assert.deepEqual([named.envelope, named.category, named.source], ["ExecuteLocal", "Testing", "keyword"]);
-  const both = await classifyTurn(prompt, { GAS_SELECTOR: "keyword", LEMON_CLASSIFY_MODE: "replay" });
-  assert.equal(both.source, "keyword");
+  const old = await classifyTurn(prompt, { LEMON_CLASSIFY_MODE: "keyword" });
+  assert.deepEqual([old.envelope, old.source, old.unset], ["ReadOnly", "fail_closed", true]);
+  assert.equal(classifierUnset({ LEMON_CLASSIFY_MODE: "keyword" }), true);
 });
 
 test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-cat-"));
   try {
-    const env = { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: join(dir, "missing.catalog.json") };
+    const env = { GAS_SELECTOR: "keyword", AXIS_CATALOG: join(dir, "missing.catalog.json") };
     assert.equal((await classifyTurn("investigate the logs", env)).source, "fail_closed");
     const catalog = loadCatalogFile(defaultCatalogPath());
     const r = await classifyTurn("investigate the logs", env, { catalog });
@@ -160,7 +159,7 @@ test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed",
 });
 
 test("the selector classifies the visible prompt; the consult sees the whole of it", async () => {
-  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  const env = { GAS_SELECTOR: "keyword" };
   let consulted = null;
   const consult = async ({ text }) => {
     consulted = text;
@@ -193,7 +192,7 @@ test("a consult veto collapses to ReadOnly + held", () => {
 });
 
 test("readOnlyWhy: a turn no ReadOnly row was picked for, yet runs ReadOnly, says why; a row's turn says nothing", async () => {
-  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  const env = { GAS_SELECTOR: "keyword" };
   assert.equal(readOnlyWhy(await classifyTurn("investigate the bug: read and inspect the logs", env)), null);
   assert.equal(readOnlyWhy(await classifyTurn("run the pytest suite and verify the build", env)), null);
   assert.equal(readOnlyWhy(await classifyTurn("apply the fix and patch the file", env)), null, "a held turn is told by its hold");
@@ -218,7 +217,7 @@ test("with the llm selector, a pick the cross-check does not confirm is held for
   }));
   try {
     await withSelector(["Testing"], async (url) => {
-      const r = await classifyTurn("run the tests", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      const r = await classifyTurn("run the tests", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
       assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"]);
       assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Investigation", agreed: false, granted: null });
       assert.deepEqual(r.decisions.filter((d) => d.selected).map((d) => [d.label, d.action, d.reason]), [
@@ -230,12 +229,12 @@ test("with the llm selector, a pick the cross-check does not confirm is held for
       throw Object.assign(new Error("laya is not installed"), { code: "ERR_MODULE_NOT_FOUND" });
     });
     await withSelector(["Testing"], async (url) => {
-      const r = await classifyTurn("run the tests", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      const r = await classifyTurn("run the tests", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
       assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"], "a failed cross-check holds too");
       assert.equal(r.cross_check.error, "ERR_MODULE_NOT_FOUND");
     });
     await withSelector(["Investigation"], async (url) => {
-      const r = await classifyTurn("read the logs", { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      const r = await classifyTurn("read the logs", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
       assert.deepEqual([r.envelope, r.category, r.approval, r.cross_check], ["ReadOnly", "Investigation", "allow", null], "a ReadOnly pick is not cross-checked");
     });
   } finally {
@@ -309,7 +308,7 @@ test("with the llm selector, the turn's record names the cross-check and the lab
   }));
   try {
     await withSelector(["Testing"], async (url) => {
-      const env = { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url, AXIS_CATALOG: catalogPath };
+      const env = { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url, AXIS_CATALOG: catalogPath };
       const r = await classifyTurn("fix the failing test", env, { consult: null });
       assert.equal(r.source, "llm");
       assert.equal(r.envelope, "ExecuteLocal");

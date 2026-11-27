@@ -57,7 +57,7 @@ async function withGateway(extraEnv, fn) {
 
 test("unified: a row removed after start grants the next turn nothing of it", async () => {
   await withGateway(
-    { AXIS_SESSION: "uni-cat-pin-turn", LEMON_CLASSIFY_MODE: "keyword" },
+    { AXIS_SESSION: "uni-cat-pin-turn", GAS_SELECTOR: "keyword" },
     async ({ gw, catalogPath }) => {
       await dropInvestigation(catalogPath);
       await gw.classifyRequest(newTurn("investigate the logs"));

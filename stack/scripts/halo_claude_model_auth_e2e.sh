@@ -67,7 +67,7 @@ env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u GAS_BROKER_SO
   -u AXIS_JEV_REPLAY -u AXIS_CONSULT_REPLAY \
   "${UPSTREAM[@]}" AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$D/state" AXIS_SESSION="model-auth" \
   GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_MODEL_AUTH=token GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
-  LEMON_CLASSIFY_MODE=keyword GAS_POLICY_ENGINES=none \
+  GAS_SELECTOR=keyword GAS_POLICY_ENGINES=none \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 50); do grep -q "unified daemon on" "$D/gw.log" 2>/dev/null && break; sleep 0.2; done

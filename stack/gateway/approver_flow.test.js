@@ -68,7 +68,7 @@ async function withApprover(
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `appr-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
     GAS_POLICY_ENGINES: "none",
     ...extraEnv,
@@ -420,7 +420,7 @@ async function publishSetup(dir, { publishApproval = "require_approval", scores 
   const replay = join(dir, "replay.json");
   await writeFile(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
   return {
-    LEMON_CLASSIFY_MODE: "replay",
+    GAS_SELECTOR: "replay",
     AXIS_CATALOG: catalogPath,
     AXIS_JEV_REPLAY: replay,
     GATEWAY_PUBLISH_REPO: "octocat/hello",
@@ -1191,7 +1191,7 @@ test("with no approver service, a held turn's failed call says it needs one and 
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: `noappr-${randomUUID().slice(0, 8)}`,
       AXIS_USER: "alice",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       GAS_POLICY_ENGINES: "none",
     },
     exec: okExec,

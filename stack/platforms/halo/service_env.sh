@@ -60,6 +60,15 @@ removed_env(){
   esac
 }
 
+# A setting GAS reads under another name (shared/gas_profile.js
+# RENAMED_SETTINGS): prints the new name. The gateway refuses the old one.
+renamed_env(){
+  case "${1%%=*}" in
+    LEMON_CLASSIFY_MODE) echo GAS_SELECTOR ;;
+    *) return 1 ;;
+  esac
+}
+
 # The signed authority manifest (shared/authority_manifest.js), the same for the
 # broker and the gateway: both trust the catalog and the policies only as it
 # names them.

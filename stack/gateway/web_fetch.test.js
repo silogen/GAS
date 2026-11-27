@@ -118,7 +118,7 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       AXIS_USER: "alice",
       AXIS_CATALOG: catalogPath,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       LEMON_UPSTREAM: model.url,
       LEMON_TRANSLATE_LOCAL: "0",
       DEVICE_SAMPLE_INTERVAL_MS: "0",

@@ -60,10 +60,10 @@ test("callLayaLocal times out a hung model (fail-closed upstream)", async () => 
   await assert.rejects(() => callLayaLocal({ catalog, state: "x", laya: hung, timeoutMs: 50 }), /timeout/);
 });
 
-test("classifyTurn with LEMON_CLASSIFY_MODE=laya uses LAYA (via the loader) and classifies", async () => {
+test("classifyTurn with GAS_SELECTOR=laya uses LAYA (via the loader) and classifies", async () => {
   __setLayaLoaderForTests(async () => fakeLaya({ Investigation: 0.97 }));
   try {
-    const r = await classifyTurn("investigate and read the logs", { LEMON_CLASSIFY_MODE: "laya" });
+    const r = await classifyTurn("investigate and read the logs", { GAS_SELECTOR: "laya" });
     assert.equal(r.envelope, "ReadOnly");
     assert.equal(r.source, "laya");
   } finally {
@@ -74,7 +74,7 @@ test("classifyTurn with LEMON_CLASSIFY_MODE=laya uses LAYA (via the loader) and 
 test("classifyTurn fails closed to ReadOnly when LAYA cannot load", async () => {
   __setLayaLoaderForTests(async () => { throw new Error("no model"); });
   try {
-    const r = await classifyTurn("apply the production fix", { LEMON_CLASSIFY_MODE: "laya" });
+    const r = await classifyTurn("apply the production fix", { GAS_SELECTOR: "laya" });
     assert.equal(r.envelope, "ReadOnly");
     assert.equal(r.source, "fail_closed");
   } finally {

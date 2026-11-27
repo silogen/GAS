@@ -88,7 +88,7 @@ async function withGateway(fn, { approver: withApprover = false, env: extra = {}
     AXIS_SESSION: `ingress-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     LEMON_UPSTREAM: up.url,
     LEMON_TRANSLATE_LOCAL: "0",
     DEVICE_SAMPLE_INTERVAL_MS: "0",

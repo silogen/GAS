@@ -184,7 +184,7 @@ async function main() {
       AXIS_USER: "probe",
       AXIS_WORKSPACE: run,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       LEMON_UPSTREAM: upstream.url,
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",

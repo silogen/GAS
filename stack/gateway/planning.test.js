@@ -60,7 +60,7 @@ async function withPlanning(fn, { env: extra = {}, approver: on = true, timeoutS
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `plan-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     GAS_POLICY_ENGINES: "none",
     GAS_PLANNING: "on",
     ...(on ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),

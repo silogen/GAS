@@ -109,7 +109,7 @@ Options: `-Model <id>` and `-Upstream <url>` pick the model and its endpoint;
 `-NoDefenseClaw` runs without DefenseClaw (the gateway then judges commands
 with the AMD rules alone). `GAS_HOME` moves everything (default
 `%USERPROFILE%\.gas`); `DEFENSECLAW_PORT` (18970) moves DefenseClaw's port;
-`LEMON_CLASSIFY_MODE` picks the turn classifier. The gateway serves the
+`GAS_SELECTOR` picks the turn classifier. The gateway serves the
 session VM on the pipe `\\.\pipe\gas-gateway-<user>` and opens no TCP port;
 with `HARNESS_IN_VM=0` it listens on `GATEWAY_PORT` (13400) instead.
 
@@ -245,6 +245,6 @@ managed device; enterprise policy may forbid virtualization.
   PR that changes the protocol, the runner, `axis-channel` (the guest's
   proxy to the gateway), the guest or the Go helper must pin a new release
   (CI checks this).
-- **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
+- **The default classifier is the keyword one** (`GAS_SELECTOR=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.

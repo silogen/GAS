@@ -91,7 +91,7 @@ test("the same request under the production catalog waits for an approver", () =
 
 test("the keyword selector puts a fix-and-test request on Development, ExecuteLocal, allowed", async () => {
   const r = await classifyTurn("fix the off-by-one and run the tests", {
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     AXIS_CATALOG: INTERACTIVE,
   });
   assert.equal(r.category, "Development");

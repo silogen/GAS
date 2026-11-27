@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +89,22 @@ function kept(text) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("renamed_env names GAS_SELECTOR for LEMON_CLASSIFY_MODE, and nothing for a current setting", { skip }, () => {
+  assert.equal(sh("renamed_env LEMON_CLASSIFY_MODE=llm").trim(), "GAS_SELECTOR");
+  assert.equal(sh("renamed_env GAS_SELECTOR=llm || echo none").trim(), "none");
+  assert.equal(sh("renamed_env LEMON_CLASSIFY=on || echo none").trim(), "none", "a removed setting is not a renamed one");
+});
+
+test("an upgrade keeps LEMON_CLASSIFY_MODE as GAS_SELECTOR, and --env refuses the old name", () => {
+  const text = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const rename = text.indexOf('if now="$(renamed_env "$kv")"; then');
+  const kept = text.indexOf('KEPT+=("$kv")');
+  assert.ok(rename > 0 && rename < kept, "a kept line is renamed before it is kept");
+  assert.match(text, /kv="\$now=\$\{kv#\*=\}" k="\$now"/);
+  assert.match(text, /DROPPED\+=\("\$k \(renamed \$now, which is set\)"\)/, "the old line goes when the new name is set too");
+  assert.match(text, /now="\$\(renamed_env "\$kv"\)" && die "--env \$\{kv%%=\*\} was renamed \$now: give --env \$now=\$\{kv#\*=\}"/);
+});
 
 test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
   const keys = sh("installer_keys").split("\n").filter(Boolean);
