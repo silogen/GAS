@@ -15,6 +15,8 @@ import { fileURLToPath } from "node:url";
 import {
   NO_MEMORY_DIGEST,
   cleanHarnessLaunch,
+  developerSkillsEvidence,
+  developerSkillsTaint,
   harnessLaunchFromEnv,
   harnessTools,
   launchOpens,
@@ -201,6 +203,50 @@ test("loaded memory taints the session unless it came from GAS_PROJECT_MEMORY_RE
   assert.equal(projectMemoryTaint({ version: 1, tools: ["TodoWrite"] }), null);
   assert.equal(projectMemoryTaint({ version: 1, error: "unreadable" }), null);
   assert.equal(projectMemoryTaint(null), null);
+});
+
+test("the developer's skills: the record keeps each skill's known fields, admissions cite the list, and project skills nobody named taint", () => {
+  const nothing = { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal" };
+  assert.equal(launchOpens({ ...nothing, GAS_DEVELOPER_SKILLS: "on" }), true);
+  assert.throws(() => launchOpens({ ...nothing, GAS_DEVELOPER_SKILLS: "maybe" }), /off or on/);
+  const sha = "a".repeat(64);
+  const digest = `sha256:${"d".repeat(64)}`;
+  const out = cleanHarnessLaunch({
+    version: 1,
+    tools: [],
+    developer_skills: {
+      state: "loaded",
+      root: "/skills/.developer",
+      commit: "c".repeat(40),
+      pinned_by: "work_start",
+      digest,
+      dir: "/var/lib/gas/audit.developer-skills/dddd",
+      files: 3,
+      sha256: sha,
+      bytes: 300,
+      text: "never kept",
+      skills: [
+        { name: "review", source: "project", state: "loaded", digest, files: 2, text: "never kept" },
+        { name: "lint", source: "personal", state: "not_allowed", digest: "nope" },
+        { name: "x".repeat(100), source: "elsewhere", state: "smuggled", flagged: ["x/SKILL.md"], consult: { producer: "defenseclaw", class: "HIGH", rule_ids: ["R1"] } },
+      ],
+    },
+  }).developer_skills;
+  assert.ok(!("text" in out) && !("text" in out.skills[0]));
+  assert.deepEqual(out.skills[0], { name: "review", source: "project", state: "loaded", digest, files: 2 });
+  assert.deepEqual(out.skills[1], { name: "lint", source: "personal", state: "not_allowed" }, "a digest that is not one is dropped");
+  assert.deepEqual([out.skills[2].name.length, out.skills[2].source, out.skills[2].state, out.skills[2].flagged], [64, undefined, "refused", ["x/SKILL.md"]]);
+  assert.equal(cleanHarnessLaunch({ developer_skills: { state: "sideloaded" } }).developer_skills.state, "refused");
+
+  const record = { version: 1, tools: [], developer_skills: out };
+  assert.deepEqual(developerSkillsEvidence(record), { digest: `sha256:${sha}`, reason: null });
+  assert.deepEqual(developerSkillsEvidence({ developer_skills: { state: "refused" } }), { digest: NO_MEMORY_DIGEST, reason: "refused" });
+  assert.equal(developerSkillsEvidence({ version: 1, tools: [] }), null, "off: no citation");
+  assert.deepEqual(developerSkillsTaint(record), { taint: ["project_skills"], tool: null, source_class: "project_skills", digest: `sha256:${sha}`, withheld: false, consult: null });
+  assert.equal(developerSkillsTaint({ developer_skills: { ...out, pinned_by: "env" } }), null, "from the commit GAS_PROJECT_MEMORY_REF named");
+  assert.equal(developerSkillsTaint({ developer_skills: { ...out, skills: out.skills.slice(1) } }), null, "personal skills alone, allowlisted by digest");
+  assert.equal(developerSkillsTaint({ developer_skills: { ...out, state: "refused" } }), null);
+  assert.equal(developerSkillsTaint(null), null);
 });
 
 // tool_gating.env.sh in bash, as the launchers source it. A bash that does not
@@ -661,6 +707,21 @@ test("harness_launch.mjs: the release a launch names is placed against the relea
   assert.equal(skills.status, 2);
   assert.match(skills.stderr, /GAS_SKILLS_DIGEST/);
   assert.equal(skills.stdout, "");
+});
+
+test("harness_launch.mjs: the developer's skills are recorded and refused on a launch whose calls run on the host; a bad setting stops the launch", async () => {
+  const host = await plan([], { GAS_DEVELOPER_SKILLS: "on", HARNESS_IN_VM: "", SANDBOX_SOCKET: "" });
+  assert.equal(host.status, 0, host.stderr);
+  const out = assignments(host.stdout);
+  const expected = process.platform === "win32" ? "unsupported_platform" : "host_run_unsupported";
+  assert.deepEqual(JSON.parse(out.GAS_HARNESS_LAUNCH).developer_skills, { state: "refused", reason: expected, root: "/skills/.developer" });
+  assert.equal(out.GAS_DEVELOPER_SKILLS_STATE, "refused");
+  assert.equal(out.GAS_DEVELOPER_SKILLS_FILE, undefined, "no list");
+  assert.match(host.stderr, new RegExp(`developer_skills=refused \\(${expected}\\)`));
+  const bad = await plan([], { GAS_DEVELOPER_SKILLS: "on", GAS_DEVELOPER_SKILLS_ALLOWLIST: "relative.allow" });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /GAS_DEVELOPER_SKILLS_ALLOWLIST must be an absolute path/);
+  assert.equal(bad.stdout, "");
 });
 
 test("harness_launch.mjs: an HTTP gateway's config is left as it was, and the record is exported for its launcher", async () => {

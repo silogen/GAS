@@ -176,7 +176,32 @@ export function openRepository(dir) {
     return { reason: "missing" };
   }
 
-  return { root, format, commitOf, file };
+  /** The folder at `path` in a commit's tree: { entries } (name to { mode, id }), else { reason }. */
+  function folder(commit, path) {
+    let tree = treeOfCommit(commit);
+    if (!tree) return { reason: "unreadable" };
+    for (const part of path.split("/").filter(Boolean)) {
+      const entries = treeEntries(tree);
+      if (!entries) return { reason: "unreadable" };
+      const e = entries.get(part);
+      if (!e) return { reason: "missing" };
+      if (e.mode !== "40000") return { reason: e.mode === "120000" ? "symlink" : "not_a_directory" };
+      tree = e.id;
+    }
+    const entries = treeEntries(tree);
+    return entries ? { entries } : { reason: "unreadable" };
+  }
+
+  /** A tree or blob by its id, checked against it: its entries or bytes, else null. */
+  function treeById(id) {
+    return treeEntries(id);
+  }
+  function blob(id) {
+    const o = object(id);
+    return o?.type === "blob" ? o.body : null;
+  }
+
+  return { root, format, commitOf, file, folder, treeById, blob };
 }
 
 /** The pinned commit of a work, or null. */

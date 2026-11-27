@@ -206,6 +206,7 @@ impl Helper {
                 workspace_source: workspace_source.as_deref().filter(|_| !spec.empty_workspace),
                 boot_timeout: Duration::from_millis(self.config.boot_timeout_ms),
                 harness_http_unix: self.config.harness_http_unix.as_deref(),
+                developer_skills: spec.developer_skills.as_ref(),
             })
             .await;
         let launched = match launched {
@@ -219,6 +220,19 @@ impl Helper {
             let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
         }
         let terminal_port = launched.terminal;
+        let mut image = self.backend.image();
+        match (spec.developer_skills.is_some(), launched.developer_skills) {
+            (false, _) => {}
+            (true, Some(Ok(digest))) => image.developer_skills_digest = Some(digest),
+            (true, Some(Err(reason))) => {
+                tracing::warn!(sandbox = %sandbox_id, %reason, "developer skill set refused: the drive holds GAS's set alone");
+                image.developer_skills_refused = Some(reason);
+            }
+            (true, None) => {
+                image.developer_skills_refused =
+                    Some("this helper's sandboxes take no developer skill set (backend.developer_skills)".into());
+            }
+        }
         let mut process = launched.process;
         let mut stream = BufReader::new(launched.stream);
         let remaining = Duration::from_millis(self.config.boot_timeout_ms)
@@ -257,7 +271,7 @@ impl Helper {
             owner_uid: caller,
             created_at_ms: unix_ms(),
             boot_ms,
-            image: self.backend.image(),
+            image,
             enforcement: hello.enforcement,
             lease: spec.lease,
             workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),

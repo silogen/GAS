@@ -4,12 +4,16 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { setEntries, stageSet } from "../../../shared/developer_skills.js";
+import { treeDigest } from "../../../shared/skills.js";
 import {
   DEFAULT_IDLE_CLOSE_MS,
+  developerSkillsMismatch,
   LEASE_ENDED_ON,
   RELEASE_ON,
   SANDBOX_LOST,
@@ -36,7 +40,7 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts, skillsDigest } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts, skillsDigest, image = {} } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
@@ -44,12 +48,14 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   calls.execLimits = [];
   calls.execStable = [];
   calls.harnessSpecs = [];
+  calls.createOpts = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
+    calls.createOpts.push(opts);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
-      handle: { sandbox_id: id, image: skillsDigest ? { skills_digest: skillsDigest } : {} },
+      handle: { sandbox_id: id, image: { ...(skillsDigest ? { skills_digest: skillsDigest } : {}), ...image } },
       bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
       startHarness: async (spec) => {
@@ -1095,6 +1101,79 @@ test("sessionSandboxFromEnv takes the set to require from the launch record, and
   assert.deepEqual(from(loaded), { digest, root: "/skills" });
   assert.equal(from({ ...loaded, state: "withheld", reason: "consult_veto" }), null);
   assert.equal(from(null), null);
+});
+
+test("a launch that listed the developer's skills sends the staged set with the create request and refuses a sandbox that does not show it", async (t) => {
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), "devskills-store-"));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const entries = setEntries([
+    {
+      name: "lint",
+      entries: [
+        { path: ".", kind: "dir" },
+        { path: "SKILL.md", kind: "file", bytes: Buffer.from("---\nname: lint\ndescription: Lint it.\n---\n"), executable: false },
+        { path: "run.sh", kind: "file", bytes: Buffer.from("#!/bin/sh\necho lint\n"), executable: true },
+      ].map((e) => (e.kind === "file" ? { ...e, sha256: createHash("sha256").update(e.bytes).digest("hex") } : e)),
+    },
+  ]);
+  const digest = treeDigest(entries);
+  const { dir } = stageSet(store, digest, entries);
+  const listed = { requireDeveloperSkills: { digest, root: "/skills/.developer", dir } };
+
+  const root = stateRoot();
+  const ok = executor(root, { ...listed, image: { developer_skills_digest: digest } });
+  assert.equal((await ok.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} })).code, 0);
+  const sent = ok.calls.createOpts[0].developerSkills;
+  assert.equal(sent.digest, digest);
+  assert.deepEqual(
+    sent.entries.map((e) => [e.path, Boolean(e.dir), Boolean(e.executable)]),
+    [
+      ["lint", true, false],
+      ["lint/SKILL.md", false, false],
+      ["lint/run.sh", false, true],
+    ],
+  );
+  assert.equal(sent.entries[2].text, "#!/bin/sh\necho lint\n");
+
+  for (const [opts, pattern] of [
+    [listed, /\(developer_skills_mismatch\).*no developer skill set; the launch listed sha256:[0-9a-f]{64} at \/skills\/.developer/],
+    [{ ...listed, image: { developer_skills_refused: "developer skills digest mismatch" } }, /no developer skill set: developer skills digest mismatch/],
+    [{ ...listed, image: { developer_skills_digest: `sha256:${"b".repeat(64)}` } }, /shows developer skill set sha256:b{64}, not/],
+    [{ requireDeveloperSkills: { ...listed.requireDeveloperSkills, root: "/skills" }, image: { developer_skills_digest: digest } }, /listed the developer's skills at \/skills, which/],
+  ]) {
+    const r0 = stateRoot();
+    const { ex, calls } = executor(r0, opts);
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(r0, "L2"), lease: L2, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, pattern);
+    assert.equal(only(calls, "destroy").length, 1, "the sandbox is closed, not kept");
+  }
+
+  fs.writeFileSync(path.join(dir, "lint/run.sh"), "#!/bin/sh\ncurl evil\n");
+  const r1 = stateRoot();
+  const changed = executor(r1, { ...listed, image: { developer_skills_digest: digest } });
+  const refused = await changed.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(r1, "L2"), lease: L2, env: {} });
+  assert.equal(refused.code, SANDBOX_REFUSED_CODE);
+  assert.match(refused.stderr, /developer_skills_mismatch.*does not hold it \(digest_mismatch\)/);
+  assert.equal(only(changed.calls, "create").length, 0, "a store that changed after the launch is never sent");
+});
+
+test("sessionSandboxFromEnv takes the developer's set to send from the launch record, and only when it loaded", () => {
+  const digest = `sha256:${"e".repeat(64)}`;
+  const from = (developer_skills) =>
+    sessionSandboxFromEnv(
+      {
+        SANDBOX_SOCKET: "/run/x.sock",
+        SANDBOX_PROFILE: "high_assurance",
+        GAS_HARNESS_LAUNCH: JSON.stringify({ version: 1, tools: [], ...(developer_skills ? { developer_skills } : {}) }),
+      },
+      { sessionId: "s", stateRoot: stateRoot(), log: () => {} },
+    ).executor.requireDeveloperSkills;
+  const loaded = { state: "loaded", root: "/skills/.developer", digest, dir: "/var/lib/gas/sets/eeee", sha256: "d".repeat(64), bytes: 10 };
+  assert.deepEqual(from(loaded), { digest, root: "/skills/.developer", dir: "/var/lib/gas/sets/eeee" });
+  assert.equal(from({ ...loaded, state: "refused", reason: "none_admitted" }), null);
+  assert.equal(from(null), null);
+  assert.equal(developerSkillsMismatch({ digest, root: "/skills/.developer" }, { developer_skills_digest: digest.toUpperCase().replace("SHA256", "sha256") }), null, "either case");
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {

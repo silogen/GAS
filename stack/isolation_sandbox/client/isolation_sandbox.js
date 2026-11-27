@@ -363,6 +363,8 @@ export class SessionSandbox {
       rootfs_sha256: h.image.rootfs_sha256 ?? null,
       skills_digest: h.image.skills_digest ?? null,
       skills_refused: h.image.skills_refused ?? null,
+      developer_skills_digest: h.image.developer_skills_digest ?? null,
+      developer_skills_refused: h.image.developer_skills_refused ?? null,
       axis_sha256: h.enforcement.axis_sha256,
       policy_sha256: h.enforcement.policy_sha256,
       enforcing: Boolean(
@@ -541,7 +543,9 @@ export class SessionSandbox {
 /** Boots a sandbox for `sessionId`. `lease` uses the gateway's lineage fields.
  *  With `emptyWorkspace`, nothing is copied at boot: `workspaceSource` is only
  *  where `importPath` reads and `syncBack` writes. With `treeBin`, that is
- *  done here and the helper is never told the path. */
+ *  done here and the helper is never told the path. `developerSkills`
+ *  ({ digest, entries }, sandbox-protocol SkillSetSpec) goes on the skills
+ *  drive under /skills/.developer; the handle's image says whether it did. */
 export async function createSessionSandbox({
   socketPath,
   sessionId,
@@ -549,6 +553,7 @@ export async function createSessionSandbox({
   workspaceSource,
   emptyWorkspace = false,
   treeBin = null,
+  developerSkills = null,
   timeoutMs = 60_000,
 }) {
   if (treeBin && !(emptyWorkspace && workspaceSource)) {
@@ -558,6 +563,7 @@ export async function createSessionSandbox({
   if (lease) spec.lease = lease;
   if (workspaceSource && !treeBin) spec.workspace_source = workspaceSource;
   if (emptyWorkspace) spec.empty_workspace = true;
+  if (developerSkills) spec.developer_skills = developerSkills;
   const body = await controlRequest(socketPath, { operation: "create", spec }, { timeoutMs });
   return new SessionSandbox(socketPath, body.handle, {
     tree: treeBin ? { bin: treeBin, root: workspaceSource } : null,
@@ -566,7 +572,8 @@ export async function createSessionSandbox({
 
 /** What every sandbox of the helper at `socketPath` boots, before any exists:
  *  { backend, assurance, image }. image.skills_digest names its skill set;
- *  image.skills_refused says why a helper configured with one has none. */
+ *  image.skills_refused says why a helper configured with one has none;
+ *  image.developer_skills is true when its sandboxes take a developer set. */
 export async function describeHelper({ socketPath, timeoutMs = 5_000 }) {
   const body = await controlRequest(socketPath, { operation: "describe" }, { timeoutMs });
   return body.helper;

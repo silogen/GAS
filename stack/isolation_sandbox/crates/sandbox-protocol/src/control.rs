@@ -45,6 +45,36 @@ pub struct CreateSpec {
     /// bring in just the directories it uses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_workspace: bool,
+    /// The developer's skill set for this sandbox, which GAS's launcher
+    /// checked and screened. A helper with `developer_skills` copies it,
+    /// hashes the copy against `digest`, and packs it on the skills drive
+    /// under `/skills/.developer`; the handle's image says whether it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills: Option<SkillSetSpec>,
+}
+
+/// A skill set sent in a request: every folder and file, parents first, as
+/// paths relative to the set's root. `digest` is `sha256:<hex>` over the
+/// tree, as for GAS's set (the isolation sandbox README, "Skill set").
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSetSpec {
+    pub digest: String,
+    pub entries: Vec<SkillSetEntry>,
+}
+
+/// One folder (`dir`) or file of a [`SkillSetSpec`]. A file's bytes are its
+/// UTF-8 `text`; `executable` gives it mode 0755 instead of 0644.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSetEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,6 +279,17 @@ pub struct ImageRef {
     /// set was refused (a link, a limit) or did not hash to its pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_refused: Option<String>,
+    /// The helper's sandboxes take a developer skill set
+    /// ([`CreateSpec::developer_skills`]). `describe` reports it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub developer_skills: bool,
+    /// The developer's set on this sandbox's skills drive, under
+    /// `.developer`: its digest. On a handle only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills_digest: Option<String>,
+    /// Why a developer set the create request carried is not on the drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills_refused: Option<String>,
 }
 
 /// What a helper boots, as `describe` reports it before any sandbox exists.
@@ -561,6 +602,37 @@ mod tests {
             serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn create_carries_the_developer_skill_set_and_the_handle_says_what_the_drive_holds() {
+        let request: ControlRequest = serde_json::from_str(
+            r##"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","dir":true},{"path":"a/SKILL.md","text":"---\nname: a\n---\n"},{"path":"a/run.sh","executable":true,"text":"#!/bin/sh\n"}]}}}}"##,
+        )
+        .unwrap();
+        let ControlOperation::Create { spec } = request.op else {
+            panic!("not a create");
+        };
+        let set = spec.developer_skills.unwrap();
+        assert_eq!(set.digest, "sha256:ab");
+        assert!(set.entries[0].dir && set.entries[0].text.is_none());
+        assert!(!set.entries[1].executable && set.entries[2].executable);
+        assert!(serde_json::from_str::<ControlRequest>(
+            r#"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","mode":511}]}}}}"#
+        )
+        .is_err(), "an entry takes no other field");
+        let encoded = serde_json::to_string(&ImageRef {
+            developer_skills_refused: Some("developer skills digest mismatch".into()),
+            ..ImageRef::default()
+        })
+        .unwrap();
+        assert_eq!(encoded, r#"{"developer_skills_refused":"developer skills digest mismatch"}"#);
+        let described = serde_json::to_string(&ImageRef {
+            developer_skills: true,
+            ..ImageRef::default()
+        })
+        .unwrap();
+        assert_eq!(described, r#"{"developer_skills":true}"#);
     }
 
     #[test]
