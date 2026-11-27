@@ -29,6 +29,10 @@
 # Prints one JSON line per mode; the artifacts of each run stay in OUTDIR/<mode>.
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+# The AXIS here is a stub that runs nothing, with no DefenseClaw beside it and
+# no process for a lease to limit: the AMD rules alone, and no lease limits.
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
+export GAS_LEASE_LIMITS="${GAS_LEASE_LIMITS:-off}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../../../stack" && pwd)"
