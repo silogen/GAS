@@ -37,6 +37,7 @@
 // llm.request events. The unified gateway passes `onTurnClassified` to feed its
 // in-memory per-turn envelope seam.
 
+import { createHash } from "node:crypto";
 import http from "node:http";
 
 import { ProxyIdentity } from "./identity.js";
@@ -505,15 +506,17 @@ export function createInferenceProxy({
         return;
       }
       if (harnessInVm && !isCountTokens(req, url)) {
-        await refuseOffChannel(res, url, "the session channel carries message requests only");
+        await refuseOffChannel(req, res, url, bodyBuf, "the session channel carries message requests only");
         return;
       }
       // In every mode, keep included: what GAS cannot govern is refused and
       // recorded. Only reads and count_tokens pass, unrecorded.
       if (!isRead(req) && !isCountTokens(req, url)) {
         await refuseOffChannel(
+          req,
           res,
           url,
+          bodyBuf,
           `GAS governs model calls on ${wirePaths(wires).join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded` +
             (wireFor(url)?.optIn ? `: set ${wireFor(url).optIn} to an upstream that serves it to govern it` : ""),
         );
@@ -1102,18 +1105,35 @@ export function createInferenceProxy({
     return { raw: JSON.stringify(held.message), calls: held.calls };
   }
 
+  // A harness retries a refused request by sending the same bytes again: in
+  // the same turn it gets the same answer and no second row. Another URL, its
+  // query included, or any other body, if only its model or tools differ, is
+  // recorded.
+  const refusedRecorded = new Set();
+  const REFUSED_KEPT = 64;
+  function refusalRecorded(turn, method, url, bodyBuf) {
+    const digest = createHash("sha256").update(bodyBuf).digest("hex");
+    const key = `${turn}\0${method}\0${url}\0${digest}`;
+    if (refusedRecorded.has(key)) return true;
+    refusedRecorded.add(key);
+    if (refusedRecorded.size > REFUSED_KEPT) refusedRecorded.delete(refusedRecorded.values().next().value);
+    return false;
+  }
+
   // Lemonade's admin API (pull, delete, load, unload, install) would act on the
   // host for the harness, and another API's model call would go up unstripped
   // and unrecorded.
-  async function refuseOffChannel(res, url, message) {
+  async function refuseOffChannel(req, res, url, bodyBuf, message) {
     await ensureStarted();
-    emitLlmRequest({
+    const endpoint = url.split("?")[0];
+    const trace = traceState.ensure();
+    if (!refusalRecorded(trace.turn, req.method, url, bodyBuf)) emitLlmRequest({
       identity, seq: identity.nextSeq(),
-      model: "unknown", endpoint: url.split("?")[0], stream: false,
+      model: "unknown", endpoint, stream: false,
       messages: null, promptChars: null, decision: "block",
       result: { status: 404, durationMs: 0 },
       routing: { enabled: false, reachable: false, tier: "local", upstream: null },
-      trace: traceState.ensure(), gpu: null, lineage: requestLineage(),
+      trace, gpu: null, lineage: requestLineage(),
     });
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({
