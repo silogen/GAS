@@ -1,0 +1,77 @@
+{
+  "source": "selector-eval-fine",
+  "note": "For measuring multi-row selection only (scripts/selector_multi_eval.mjs); never installed. Finer rows than the shipped catalogs, so a request can need several rows that auto-mint more than ReadOnly (Edit, Test, GPU), each of which the LAYA cross-check has to back.",
+  "rows": [
+    {
+      "role_id": 0,
+      "label": "Read",
+      "description": "Read or explain existing code, logs or tickets, without changing or running anything.",
+      "envelope": "ReadOnly",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 1,
+      "label": "Docs",
+      "description": "Look up external documentation or how something is supposed to work.",
+      "envelope": "ReadOnly",
+      "authority_boundary": false,
+      "approval": "allow",
+      "egress": [
+        {
+          "audience": "web",
+          "sites": ["https://docs.python.org/3/", "https://rocm.docs.amd.com/"],
+          "trusted": ["https://docs.python.org/3/", "https://rocm.docs.amd.com/"],
+          "pages": "allow"
+        }
+      ]
+    },
+    {
+      "role_id": 2,
+      "label": "Edit",
+      "description": "Change the project's files: code, tests or docs.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 3,
+      "label": "Test",
+      "description": "Build the project or run its tests locally.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 4,
+      "label": "GPU",
+      "description": "Run, profile or benchmark code on the GPU.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": [],
+      "axis": ["rocm"]
+    },
+    {
+      "role_id": 5,
+      "label": "Publish",
+      "description": "Push commits to a remote git repository or branch.",
+      "envelope": "WriteCapable",
+      "authority_boundary": true,
+      "approval": "require_approval",
+      "egress": [{ "audience": "github", "scopes": ["repo.push"] }]
+    },
+    {
+      "role_id": 6,
+      "label": "Release",
+      "description": "Tag a release or publish a package.",
+      "envelope": "WriteCapable",
+      "authority_boundary": true,
+      "approval": "require_approval",
+      "egress": [{ "audience": "github", "scopes": ["repo.release"] }]
+    }
+  ]
+}
