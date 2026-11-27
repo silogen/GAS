@@ -116,17 +116,23 @@ function classify(e, registry, lockPins) {
 /**
  * The whole set a request by name installs: the packages asked for (parsed
  * requirements) and every dependency, from each wheel's metadata
- * (`metadataOf(file)`), for the sandbox. Returns
+ * (`metadataOf(file)`), for the sandbox. `exact` (key → { version, sha256 })
+ * is a rebuild's: each package is the file the work installed, and the set
+ * is exactly those, or it is refused. Returns
  * [{ name, key, version, kind, file, requiredBy, requiresDist, class, why }].
  */
-export async function resolveNames(requests, { registry, guest, index, metadataOf, lockPins = new Map(), maxPackages = 500 }) {
+export async function resolveNames(requests, { registry, guest, index, metadataOf, lockPins = new Map(), exact = null, maxPackages = 500 }) {
   const chosen = new Map();
   const queue = requests.map((req) => ({ req, by: null, extras: req.extras.map(normalizeName) }));
   while (queue.length) {
     const { req, by, extras } = queue.shift();
     if (!evaluateMarker(req.marker, guest.env, { extras })) continue;
+    const was = exact?.get(req.key);
+    if (exact && !was) {
+      throw refuse("restore_changed", `${req.name}${by ? ` (for ${by})` : ""} is not among what the work installed, so the rebuild installs nothing`);
+    }
     const pin = lockPins.get(req.key);
-    const specs = pin ? [...req.specs, ...parseSpecifiers(`==${pin.version}`)] : req.specs;
+    const specs = [...req.specs, ...(pin ? parseSpecifiers(`==${pin.version}`) : []), ...(was ? parseSpecifiers(`==${was.version}`) : [])];
     const have = chosen.get(req.key);
     if (have) {
       if (!satisfies(have.v, specs, { prereleases: true })) {
@@ -144,8 +150,14 @@ export async function resolveNames(requests, { registry, guest, index, metadataO
       continue;
     }
     if (chosen.size >= maxPackages) throw refuse("too_many_packages", `more than ${maxPackages} packages in one request`);
-    const files = await index.files(req.key);
+    const files = (await index.files(req.key)).filter((f) => !was || f.sha256 === was.sha256);
     const pick = pickFile(files, specs, guest, "wheel") ?? pickFile(files, specs, guest, "sdist");
+    if (!pick && was) {
+      throw refuse(
+        "restore_file_gone",
+        `${registry.index} no longer serves the file of ${req.name}==${was.version} the work installed (sha256 ${was.sha256.slice(0, 12)}…) for this sandbox, so the rebuild installs nothing`,
+      );
+    }
     if (!pick) {
       throw refuse("no_compatible_file", `no file of ${req.name}${specText(specs)} installs on the sandbox's Python ${guest.python} (${guest.machine})`);
     }
@@ -180,6 +192,8 @@ export async function resolveNames(requests, { registry, guest, index, metadataO
       queue.push({ req: dep, by: `${req.name}==${pick.version}`, extras: entry.extras });
     }
   }
+  const left = [...(exact?.keys() ?? [])].filter((k) => !chosen.has(k));
+  if (left.length) throw refuse("restore_changed", `the work installed ${left.join(", ")}, which nothing here requires now, so the rebuild installs nothing`);
   return [...chosen.values()].map((e) => ({
     name: e.name,
     key: e.key,

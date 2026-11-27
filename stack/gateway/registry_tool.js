@@ -50,8 +50,9 @@ export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?
 
 /** What a rebuild asks for to install again what one call's done row
  *  installed: the names the model asked for, each pinned to the version
- *  installed (their dependencies resolve again), or the same lockfile. Null
- *  when nothing was. */
+ *  installed, with `files`, every file the call resolved (each package and
+ *  dependency, by version and sha256), which the rebuild takes and nothing
+ *  else; or the same lockfile. Null when nothing was. */
 export function restoreArgs(rec) {
   if (rec?.decision !== "installed") return null;
   if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment } : null;
@@ -62,7 +63,9 @@ export function restoreArgs(rec) {
     const version = versions.get(r.key);
     if (version) packages.push(`${r.name}${r.extras.length ? `[${r.extras.join(",")}]` : ""}==${version}`);
   }
-  return packages.length ? { packages, environment: rec.environment } : null;
+  if (!packages.length) return null;
+  const files = (Array.isArray(rec.resolved) ? rec.resolved : []).map((p) => ({ name: p?.name, version: p?.version, sha256: p?.sha256 }));
+  return { packages, environment: rec.environment, files };
 }
 
 /** The packages of one approval request, as the approver is shown them. */
@@ -348,7 +351,9 @@ export function createRegistryTool({
     const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...mark };
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
     const { index, quarantine } = toolsFor(registry);
-    const out = await runRegistryHop(args, {
+    const { files, ...request } = args;
+    const out = await runRegistryHop(request, {
+      ...(restore && request.packages ? { exact: files ?? null } : {}),
       registry,
       scope: isLockfileOnly(registry) ? "lockfile" : "full",
       tainted: Boolean(isTainted()),
