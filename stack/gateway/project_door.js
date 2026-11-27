@@ -29,6 +29,9 @@
 //                    while `outTainted()` names one: a session changed the
 //                    work's files after it read outside content, and no
 //                    approver has cleared that taint (shared/work_taint.js).
+//   changes(base)    what a pull would bring that differs from lease `base`:
+//                    the list, a clipped diff and a digest (work_changes.js),
+//                    for the approver deciding on that taint, so not refused for it.
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
 //
@@ -57,6 +60,7 @@ import {
 } from "../shared/project_tree.js";
 import { SANDBOX_LOST, SANDBOX_LOST_TEXT, markedInSandbox } from "./tool_plane/session_sandbox.js";
 import { holdsNoWork, readHead } from "./tool_plane/workspace_seed.js";
+import { workChanges } from "./work_changes.js";
 
 const DEFAULT_MAX_BYTES = 4 * 1024 ** 3;
 const DEFAULT_MAX_FILES = 500_000;
@@ -161,11 +165,13 @@ export function createProjectDoor({
     }
   }
 
-  async function freshHead(work) {
+  // `force` syncs whatever the poll's throttle: an approver's comparison is
+  // of the sandbox's files as they are, never a copy GAS_PROJECT_SYNC_MS kept.
+  async function freshHead(work, { force = false } = {}) {
     const lease = headOf(work);
     const held = () => Boolean(executor?.holds?.(lease));
-    if (held() && syncMs > 0 && executor.syncLease) {
-      if (lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
+    if (held() && (syncMs > 0 || force) && executor.syncLease) {
+      if (force || lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
         const sync = { lease, at: Infinity, failed: null };
         sync.failed = executor
           .syncLease(lease)
@@ -214,6 +220,18 @@ export function createProjectDoor({
     return { root: work, lease_id: lease, files };
   }
 
+  /** What a pull would bring that differs from lease `base`'s files, for the
+   *  approver deciding on a taint (work_changes.js): the head synced back as
+   *  for manifest, but never refused for the taint it is shown to decide.
+   *  Null when the head is `base` itself, which leaves nothing to compare. */
+  async function changes(base) {
+    const work = need();
+    const from = safeLeaseId(base) || work;
+    const lease = await freshHead(work, { force: true });
+    if (lease === from) return null;
+    return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });
+  }
+
   async function send(paths, out) {
     const work = needOut();
     const lease = headOf(work);
@@ -257,5 +275,5 @@ export function createProjectDoor({
     return { ok: true };
   }
 
-  return { receive, manifest, send, landed, workRoot, headOf, outReady: needOut };
+  return { receive, manifest, changes, send, landed, workRoot, headOf, outReady: needOut };
 }

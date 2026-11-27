@@ -171,6 +171,11 @@ per-call control that does.
   continues a conversation is the launcher's word
   (`GAS_HARNESS_CONVERSATION_ID`); a session with none named is taken as
   continuing any. `GAS_WORK_TAINT=off` turns it off, outside production.
+  The approver who clears it is shown what changed, and DefenseClaw's advice
+  on it; the advice reads only what the changes add, up to its scan limit,
+  and not binary files, and the diff the approver reads is clipped where it
+  would not fit one request. The approver clears on the digest of every
+  change, not only what was shown, and the clear is the approver's call.
   The registry hop in [Planned routes](#planned-routes-not-built) checks where a package comes from, not
   what its text says, so it does not change what "Steering the next call"
   says about dependencies.

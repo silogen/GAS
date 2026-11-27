@@ -39,14 +39,18 @@ export class ApprovalClient {
     this.#stopHandlers.push(fn);
   }
 
-  /** Resolves with the approver's decision message, or {decision:"unavailable"}. */
-  request(approval) {
+  /** Resolves with the approver's decision message, or {decision:"unavailable"}.
+   *  `pages`, a turn's changed files page by page (gateway/work_changes.js
+   *  changesPages), follow the request on the same connection. */
+  request(approval, { pages = [] } = {}) {
     return new Promise((resolve) => {
       this.#waiting.set(approval.approval_id, resolve);
       const socket = this.#ensure();
       if (!socket || !send(socket, { op: "request", approval })) {
         this.#settle(approval.approval_id, { decision: "unavailable", reason: "approver unreachable" });
+        return;
       }
+      for (const page of pages) send(socket, { op: "changes_page", approval_id: approval.approval_id, ...page });
     });
   }
 

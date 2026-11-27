@@ -89,6 +89,10 @@ export function planMessage(r) {
       return `DefenseClaw vetoed this turn's request, and a veto cannot be approved. The plan is recorded (${r.plan_digest}); the turn keeps its lease.`;
     case "stale":
       return "The plan was approved after the turn or its lease had changed, or after more content tainted the session; nothing changed. Submit it again if it still stands.";
+    case "changes_changed":
+      return "The plan was approved with a clear of the taint, but the work's files changed after the approver was shown them; nothing changed. Submit it again if it still stands.";
+    case "changes_unread":
+      return "The plan was approved with a clear of the taint, but the work's files could not be compared for the approver; nothing changed. Submit it again if it still stands.";
     case "mint_failed":
       return "The plan was approved, but no execution lease could be minted; the turn keeps its lease.";
     default:

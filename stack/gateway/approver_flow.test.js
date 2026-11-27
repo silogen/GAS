@@ -23,7 +23,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { COMMAND_CHARS, startApprover } from "../approver/server.js";
+import { COMMAND_CHARS, PAGES_BYTES, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 import { hasUnshown, shown } from "../approver/show.js";
 import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
@@ -336,6 +336,51 @@ test("several held commands of control characters are all listed, each whole", a
       env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "bob" },
     });
     assert.equal(stdout.match(/^ {4}\$ "\d (\\u\{[0-9a-f]+\})+"$/gm)?.length, commands.length, stdout.slice(0, 400));
+    socket.destroy();
+  });
+});
+
+test("a held turn's pages are kept only from its own connection, in order, within PAGES_BYTES, and only for changed files", async () => {
+  await withApprover(async ({ sockets, approver, admin, logPath }) => {
+    const open = () =>
+      new Promise((resolve) => {
+        const socket = net.createConnection(sockets.gateway);
+        const heard = [];
+        readLines(socket, (m) => heard.push(m));
+        socket.on("connect", () => resolve({ socket, heard }));
+      });
+    const { socket, heard } = await open();
+    const digest = `sha256:${"a".repeat(64)}`;
+    const changes = { digest, counts: { added: 2, modified: 0, deleted: 0 }, files: [], files_total: 2, diff: "", clipped: false, advice: null };
+    send(socket, { op: "request", approval: { approval_id: "t1", session: "s", kind: "turn", changes } });
+    send(socket, { op: "request", approval: { approval_id: "t0", session: "s", kind: "turn", changes: { ...changes, counts: { added: 0, modified: 0, deleted: 0 } } } });
+    await waitFor(() => heard.filter((m) => m.type === "queued").length === 2);
+    const page = (o) => ({ op: "changes_page", approval_id: "t1", change: "added", before: null, after: 4, shown: "diff", advice: { class: "HIGH", rule_ids: ["R1"] }, ...o });
+    send(socket, page({ path: "a.txt", page: 2, pages: 2, text: "late\n" }));
+    send(socket, page({ path: "a.txt", page: 1, pages: 2, text: "one\n" }));
+    send(socket, page({ path: "a.txt", page: 2, pages: 2, text: "two\n" }));
+    send(socket, { ...page({ path: "z.txt", page: 1, pages: 1, text: "x\n" }), approval_id: "t0" });
+    const other = await open();
+    send(other.socket, page({ path: "b.txt", page: 1, pages: 1, text: "not yours\n" }));
+    const big = "x".repeat(40 * 1024);
+    const n = Math.ceil(PAGES_BYTES / big.length) + 1;
+    for (let i = 1; i <= n; i += 1) send(socket, page({ path: "huge.txt", page: i, pages: n, text: big }));
+    await waitFor(() => approver.pending.get("t1").pagesDropped >= 3, 10000);
+
+    const files = (await admin({ op: "files", approval_id: "t1" })).pending;
+    assert.deepEqual(files.map((f) => [f.path, f.pages, f.received]).slice(0, 1), [["a.txt", 2, 2]]);
+    assert.deepEqual(files[0].advice, { class: "HIGH", rule_ids: ["R1"] }, "DefenseClaw's verdict on the file is kept with it");
+    const huge = files.find((f) => f.path === "huge.txt");
+    assert.ok(huge.received < n, "past PAGES_BYTES the rest is dropped");
+    assert.ok(!files.some((f) => f.path === "b.txt"), "a page from another connection is not kept");
+    assert.deepEqual([(await admin({ op: "page", approval_id: "t1", path: "a.txt", page: 2 })).text], ["two\n"], "out of order is dropped");
+    assert.match((await admin({ op: "page", approval_id: "t1", path: "huge.txt", page: n })).error, /did not reach this service/);
+    assert.match((await admin({ op: "files", approval_id: "t0" })).error, /no changed files/);
+    assert.equal(approver.pending.get("t0").pages.size, 0, "a turn with no changed files keeps no pages");
+    assert.equal(heard.filter((m) => m.type === "error").length, 0, "a dropped page never answers the request");
+    assert.equal(approver.pending.size, 2);
+    assert.equal(readFileSync(logPath, "utf8").split("\n").filter((l) => l.includes('"pages_dropped"')).length, 1, "logged once");
+    other.socket.destroy();
     socket.destroy();
   });
 });
