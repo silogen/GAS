@@ -463,6 +463,24 @@ test("doorNotices: an attached terminal says why a turn runs ReadOnly once a tur
   assert.deepEqual(doorNotices({}, null).notices, []);
 });
 
+test("doorNotices: a turn held because the cross-check did not confirm it says so on the terminal, LAYA's pick or its failure", () => {
+  const held = {
+    turn: 2, envelope: "ExecuteLocal", category: "Development", approval_id: "ap-2", state: "pending",
+    since: "2026-11-26T14:00:00Z", waiting: 1, why: "cross_check", other: "Investigation", failed: false,
+  };
+  assert.deepEqual(doorNotices({ held }, null, { first: true }).notices, [
+    "turn 2 asks for ExecuteLocal (Development): held for approval since 2026-11-26T14:00:00Z, as the cross-check did not confirm Development (it picked Investigation); 1 call waiting for the decision",
+  ]);
+  assert.deepEqual(doorNotices({ held: { ...held, other: null, failed: true } }, null).notices, [
+    "turn 2 asks for ExecuteLocal (Development): held for approval since 2026-11-26T14:00:00Z, as the cross-check of Development failed; 1 call waiting for the decision",
+  ]);
+  assert.equal(
+    holdLine({ ...held, state: "denied", decided_by: "bob", decided_at: "2026-11-26T14:01:00Z" }),
+    "turn 2: ExecuteLocal (Development) denied by bob at 2026-11-26T14:01:00Z, as the cross-check did not confirm Development (it picked Investigation): the turn stays ReadOnly",
+  );
+  assert.equal(holdLine({ ...held, state: "approved", decided_by: "bob" }), "turn 2: ExecuteLocal (Development) approved by bob");
+});
+
 test("keptLine names the developer's files a pull left alone, two at most, and the log", () => {
   const c = (path, reason = "changed_in_checkout") => ({ path, reason });
   assert.equal(

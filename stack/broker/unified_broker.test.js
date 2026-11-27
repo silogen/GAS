@@ -9,6 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -30,6 +31,7 @@ import {
 } from "../gateway/tool_plane/broker.js";
 import { commitTurnCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
 import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 
 const ok = { code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 };
 
@@ -221,6 +223,60 @@ test("through a broker with an approver socket, an approved turn and its approve
       assert.equal(remediation, undefined);
     }
   }
+});
+
+test("through a broker with an approver socket, a pick the cross-check did not confirm is held, and approved mints its row", async (t) => {
+  const broker = await startBrokerProcess(t, {}, { approver: true });
+  const dir = await mkdtemp(join(tmpdir(), "unified-broker-crosscheck-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const selector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels: ["Testing"] }) } }] })));
+  });
+  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => selector.close(r)));
+  __setLayaLoaderForTests(async () => ({
+    systemOne: (state, questions) => ({
+      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
+    }),
+  }));
+  t.after(() => __setLayaLoaderForTests(null));
+  const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
+  const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin") };
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    timeoutS: 30,
+    recordApproval: brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET }),
+  });
+  t.after(() => approver.close());
+  const gw = createUnifiedGateway({
+    env: {
+      GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+      AUDIT_DB: join(dir, "gateway", "audit.db"),
+      GAS_POLICY_ENGINES: "none",
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: "gw-crosscheck",
+      AXIS_USER: "alice",
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "llm",
+      AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
+      APPROVER_GATEWAY_SOCKET: sockets.gateway,
+    },
+    exec: async () => ok,
+  });
+  t.after(() => gw.close());
+
+  await gw.classifyRequest({ messages: [{ role: "user", content: "run the parser tests" }] });
+  assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+  await waitFor(() => approver.pending.size === 1);
+  const [held] = (await requestOnce(sockets.admin, { op: "list" })).pending;
+  assert.deepEqual([held.envelope, held.labels], ["ExecuteLocal", ["Testing"]]);
+  assert.deepEqual(await requestOnce(sockets.admin, { op: "approve", approval_id: held.approval_id, approver: "bob" }), { type: "ok", approver: "bob" });
+  await waitFor(() => approver.pending.size === 0);
+  await gw.approvalsSettled();
+  assert.equal((await gw.runTool("echo after")).event.envelope, "ExecuteLocal");
 });
 
 test("through a broker with an approver socket, a plan-first turn on a row that needs approval is not held for the approver as a turn, and an approved plan mints its execution lease only when the approver recorded the approval there, also one that needs less than its turn's row", async (t) => {

@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
 import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
-import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
+import { decideBroker, classifyTurnEnvelope, holdUnconfirmed } from "../../shared/catalog_admit.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
@@ -161,7 +161,7 @@ export async function classifyTurn(
       jev = await loadScores({ catalog, state, env });
     }
     const verdict = await consulted;
-    const decided = decideBroker({ catalog, jev, consult: verdict });
+    const decided = holdUnconfirmed(decideBroker({ catalog, jev, consult: verdict }), catalog, jev.cross_check);
     const turn = classifyTurnEnvelope(decided);
     return {
       ...turn,
@@ -187,15 +187,15 @@ export function isTimeout(err) {
 /**
  * Why a classified turn runs ReadOnly though no catalog row made it so, or
  * null: "timed_out", "unset", "empty" or "failed" (the classifier failed closed),
- * "consult_veto" (the prompt check vetoed it), "cross_check" (the cross-check
- * did not confirm the pick) or "no_row" (no row was picked). A turn a
- * ReadOnly row was picked for is not narrowed, nor is one that asked for more
- * (a held turn acts ReadOnly, and describeHold says why).
+ * "consult_veto" (the prompt check vetoed it) or "no_row" (no row was
+ * picked). A turn a ReadOnly row was picked for is not narrowed, nor is one
+ * that asked for more (a held turn acts ReadOnly, and describeHold says why;
+ * a pick the cross-check did not confirm is held).
  */
 export function readOnlyWhy(cls) {
   if (!cls || cls.envelope !== "ReadOnly") return null;
   if (cls.source === "fail_closed") return cls.timed_out ? "timed_out" : cls.unset ? "unset" : cls.empty ? "empty" : "failed";
   if (cls.category === "consult_veto") return "consult_veto";
   if (cls.category) return null;
-  return cls.cross_check && !cls.cross_check.granted ? "cross_check" : "no_row";
+  return "no_row";
 }
