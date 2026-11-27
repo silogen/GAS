@@ -47,7 +47,6 @@ import { digestFile } from "../shared/policy_digest.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 
 const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
-const WRITE_CAPABLE = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}));
 const EXEC_LOCAL = digestFile(policyPathForEnvelope(ENVELOPE.ExecuteLocal, {}));
 const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
 const FILES = [{ audience: "file", slot: "publish-files", dest_root: "/var/gas/files", scopes: ["file.write"] }];
@@ -196,6 +195,45 @@ test("after a row is narrowed on disk, the broker grants a new turn the narrowed
   assert.equal(wider.run(0).admission.run, true, "a widening revokes nothing");
 });
 
+test("registry.history: through the broker process, the gateway reads one ACTIVE work's installs and package approvals, and no other socket asks", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-history");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const at = (body) => sink.emit({ time: Date.now() / 1000, lease_id: root, identity: { session: "s-history" }, ...body });
+  at({ event: "axis.registry_call", registry: { stage: "done", decision: "installed", kind: "names", requested: ["requests"] } });
+  at({ event: "axis.approval.pending", approval: { approval_id: "a1", kind: "packages", stage: "names" } });
+  assert.deepEqual(
+    sink.registryHistory(root).map((r) => [r.event, r.session]),
+    [["axis.registry_call", "s-history"], ["axis.approval.pending", "s-history"]],
+  );
+  assert.deepEqual(sink.registryHistory("no-such-work"), []);
+  assert.equal((await b.helper({ op: "registry.history", campaign_id: root })).error, "op_not_allowed");
+  retireLeaseCone(sink, root);
+  assert.deepEqual(sink.registryHistory(root), [], "a revoked work's history is not read");
+});
+
+test("taint.history: through the broker process, the gateway reads one work's axis.taint rows, oldest first, and no other socket asks", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-taint");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const at = (session, taint) => sink.emit({ event: "axis.taint", time: Date.now() / 1000, lease_id: root, identity: { session }, taint });
+  at("s-a", { taint_id: "t-a", reasons: ["outside_source"], cleared: null });
+  at("s-b", { taint_id: "t-b", reasons: ["inherited"], inherited: [{ session: "s-a" }], cleared: null });
+  sink.emit({ event: "axis.registry_call", time: Date.now() / 1000, lease_id: root, identity: { session: "s-a" }, registry: { stage: "done" } });
+  assert.deepEqual(
+    sink.taintHistory(root).map((r) => [r.session, r.taint.taint_id]),
+    [["s-a", "t-a"], ["s-b", "t-b"]],
+  );
+  assert.deepEqual(sink.taintHistory("no-such-work"), []);
+  assert.equal((await b.helper({ op: "taint.history", campaign_id: root })).error, "op_not_allowed");
+  retireLeaseCone(sink, root);
+  assert.equal(sink.taintHistory(root).length, 2, "a revoked work's taint is still read: it still taints the work");
+});
+
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
@@ -328,19 +366,18 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   const r0 = admit(sink, identity, 0).receipt;
   assert.equal((await ask(r0, { session: "s-other" })).error, "wrong_session");
   assert.equal((await ask(r0, { lease_id: "L-other" })).error, "wrong_lease");
-  assert.equal((await ask(r0, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
+  assert.equal((await ask(r0, { policy_sha256: EXEC_LOCAL })).error, "policy_not_entitled");
   assert.equal((await ask(r0, { policy_sha256: "sha256:nope" })).error, "policy_unpinned");
   assert.equal((await ask({ command_id: "run:s-refuse:x:9", lease_id: root })).error, "unknown_receipt");
   // None of the refusals spent it.
   assert.equal((await ask(r0)).ok, true);
 
-  // A turn child may run its envelope's policy, not a wider one.
+  // A turn child may run its envelope's policy, which the ReadOnly root may not.
   const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} });
   assert.equal(child.minted, true);
   identity.bindLease(child.lease);
   const r1 = admit(sink, identity, 1).receipt;
   assert.equal(r1.lease_id, child.lease.lease_id);
-  assert.equal((await ask(r1, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
   assert.equal((await ask(r1, { policy_sha256: EXEC_LOCAL })).ok, true);
 
   // Admitted, then the root is revoked before the exec: the helper is refused.

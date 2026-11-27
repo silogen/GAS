@@ -16,6 +16,7 @@ import {
   applyProductHarnessDefaults,
   envFlagOff,
   envFlagOn,
+  gatewayPipe,
   harnessInVmEnabled,
   leaseChannelSock,
   resolveChannelDir,
@@ -23,6 +24,7 @@ import {
   channelHttpSock,
 } from "./unified_server.js";
 import { stateRootFromAuditDb } from "../shared/state_namespace.js";
+import { harnessStartReasons } from "./tool_plane/session_sandbox.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const unified = join(here, "unified_server.js");
@@ -181,4 +183,21 @@ test("envFlagOn matches wrap/channel flags", () => {
   assert.equal(env.HARNESS_IN_VM, "1");
   assert.equal(env.GATEWAY_CHANNEL, "1");
   assert.equal(env.SANDBOX_PROFILE, "high_assurance");
+});
+
+test("GATEWAY_PIPE serves the harness on Windows instead of the channel", () => {
+  const pipe = "\\\\.\\pipe\\gas-gateway-alice";
+  assert.equal(gatewayPipe({}, "win32"), null);
+  assert.equal(gatewayPipe({ GATEWAY_PIPE: pipe }, "win32"), pipe);
+  assert.throws(() => gatewayPipe({ GATEWAY_PIPE: pipe }, "linux"), /Windows'/);
+  assert.throws(() => gatewayPipe({ GATEWAY_PIPE: "C:\\gas\\gw.sock" }, "win32"), /not \\\\\.\\pipe/);
+  assert.throws(() => gatewayPipe({ GATEWAY_PIPE: "\\\\.\\pipe\\a/b" }, "win32"), /not \\\\\.\\pipe/);
+  assert.throws(() => gatewayPipe({ GATEWAY_PIPE: pipe, GATEWAY_CHANNEL: "1" }, "win32"), /set one/);
+  const env = { GATEWAY_PIPE: pipe };
+  applyProductHarnessDefaults(env);
+  assert.equal(env.HARNESS_IN_VM, "1");
+  assert.equal(env.GATEWAY_CHANNEL, undefined);
+  const base = { HARNESS_IN_VM: "1", SANDBOX_SOCKET: "\\\\.\\pipe\\gas-sandbox-alice", HARNESS_ARGV: '["/harness/bin/claude"]' };
+  assert.deepEqual(harnessStartReasons({ ...base, GATEWAY_CHANNEL: "0", GATEWAY_PIPE: pipe }), []);
+  assert.match(harnessStartReasons({ ...base, GATEWAY_CHANNEL: "0" }).join("; "), /needs GATEWAY_CHANNEL=1 \(GATEWAY_PIPE on Windows\)/);
 });

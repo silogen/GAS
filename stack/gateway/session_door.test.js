@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, holdKey, holdLine, holdTitle, keptLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, doorNotices, holdKey, holdLine, holdTitle, keptLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -47,7 +47,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, listWork = undefined, workEnded = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, classification = undefined, listWork = undefined, workEnded = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -71,6 +71,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     ...(signinRequired ? { signinRequired } : {}),
     ...(deskMcp ? { deskMcp } : {}),
     ...(hold ? { hold } : {}),
+    ...(classification ? { classification } : {}),
     ...(listWork ? { listWork } : {}),
     ...(workEnded ? { workEnded } : {}),
   });
@@ -426,6 +427,58 @@ test("an attached terminal titles a hold only while it waits, and says each deci
   assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, state: "approved" }));
   assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, turn: 4, approval_id: "ap-2", state: "pending" }));
   assert.equal(holdKey(null), null);
+});
+
+test("both answers carry why the turn runs ReadOnly while the gateway has a reason", async () => {
+  let note = null;
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.classification, undefined, "with none, the answer leaves it out");
+      note = "turn 2: no catalog row matched what was asked, so this turn is ReadOnly";
+      assert.equal((await ask(true)).body.classification, note);
+      assert.equal((await ask(false)).body.classification, note);
+    },
+    { classification: () => note },
+  );
+});
+
+test("doorNotices: an attached terminal says why a turn runs ReadOnly once a turn, and each hold decision once", () => {
+  const why = (turn) => `turn ${turn}: no catalog row matched what was asked, so this turn is ReadOnly`;
+  const pending = { turn: 3, envelope: "WriteCapable", category: "Remediation", approval_id: "ap-1", state: "pending" };
+  let said = doorNotices({ classification: why(2) }, null, { first: true });
+  assert.deepEqual(said.notices, [why(2)], "an attach says it for the turn under way");
+  said = doorNotices({ classification: why(2) }, said.seen);
+  assert.deepEqual(said.notices, [], "once a turn");
+  said = doorNotices({ classification: why(4) }, said.seen);
+  assert.deepEqual(said.notices, [why(4)], "the next turn's says it again");
+  said = doorNotices({ held: pending }, said.seen);
+  assert.deepEqual(said.notices, [holdLine(pending)], "a held turn is told by its hold");
+  said = doorNotices({ held: { ...pending, waiting: 2 } }, said.seen);
+  assert.deepEqual(said.notices, []);
+  said = doorNotices({ held: { ...pending, state: "approved", decided_by: "bob" } }, said.seen);
+  assert.deepEqual(said.notices, ["turn 3: WriteCapable (Remediation) approved by bob"]);
+  assert.deepEqual(doorNotices({ held: { ...pending, state: "denied" } }, null, { first: true }).notices, [], "an attach leaves out a hold decided before it");
+  assert.deepEqual(doorNotices({ held: pending }, null, { first: true }).notices, [holdLine(pending)]);
+  assert.deepEqual(doorNotices({}, null).notices, []);
+});
+
+test("doorNotices: a turn held because the cross-check did not confirm it says so on the terminal, LAYA's pick or its failure", () => {
+  const held = {
+    turn: 2, envelope: "ExecuteLocal", category: "Development", approval_id: "ap-2", state: "pending",
+    since: "2026-11-26T14:00:00Z", waiting: 1, why: "cross_check", other: "Investigation", failed: false,
+  };
+  assert.deepEqual(doorNotices({ held }, null, { first: true }).notices, [
+    "turn 2 asks for ExecuteLocal (Development): held for approval since 2026-11-26T14:00:00Z, as the cross-check did not confirm Development (it picked Investigation); 1 call waiting for the decision",
+  ]);
+  assert.deepEqual(doorNotices({ held: { ...held, other: null, failed: true } }, null).notices, [
+    "turn 2 asks for ExecuteLocal (Development): held for approval since 2026-11-26T14:00:00Z, as the cross-check of Development failed; 1 call waiting for the decision",
+  ]);
+  assert.equal(
+    holdLine({ ...held, state: "denied", decided_by: "bob", decided_at: "2026-11-26T14:01:00Z" }),
+    "turn 2: ExecuteLocal (Development) denied by bob at 2026-11-26T14:01:00Z, as the cross-check did not confirm Development (it picked Investigation): the turn stays ReadOnly",
+  );
+  assert.equal(holdLine({ ...held, state: "approved", decided_by: "bob" }), "turn 2: ExecuteLocal (Development) approved by bob");
 });
 
 test("keptLine names the developer's files a pull left alone, two at most, and the log", () => {
@@ -1242,6 +1295,69 @@ test("a session sandbox that failed to boot after the work was bound boots on th
     r = await askSessionDoor(gw.door.path, { start: true });
     assert.ok(r.body.lease_id);
     assert.equal(warms, 2, "a start after a boot that succeeded boots nothing");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("session_door.mjs says why the gateway could not start the session: a microVM rootfs older than the harness's settings, or the gateway's log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-start-failed-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const cli = (...args) =>
+    new Promise((resolve) => {
+      execFile(process.execPath, [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), ...args], { timeout: 30_000 }, (e, stdout, stderr) =>
+        resolve({ code: e ? e.code : 0, stdout, stderr }),
+      );
+    });
+  const open = [];
+  try {
+    for (const [why, said] of [
+      [
+        'invalid_request: environment variable "DISABLE_INSTALLATION_CHECKS" is not allowed',
+        /refused: session_start_failed; the session microVM's rootfs is older than the harness's settings\. An operator rebuilds it with install_microvm\.sh and installs it with install_service_accounts\.sh --upgrade --microvm DIR\n/,
+      ],
+      ["the microVM did not boot", /refused: session_start_failed; the gateway could not start the session \(detail above\) and restarts \(journalctl -u gas-gateway\)\n/],
+    ]) {
+      const kernel = fakeKernel();
+      kernel.set({ uid: 1001, gid: 1001, pid: 960 + open.length });
+      const gw = createUnifiedGateway({
+        env: {
+          ...base,
+          AXIS_SESSION: `gw-start-failed-${open.length}`,
+          GATEWAY_SESSION_DOOR: doorPath(mkdtempSync(join(dir, "door-"))),
+          SANDBOX_SOCKET: join(dir, "helper.sock"),
+          SANDBOX_PREWARM: "1",
+        },
+        exec: okExec,
+        sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+      });
+      open.push(gw);
+      gw.sandbox.warm = async () => {
+        throw new Error(why);
+      };
+      await gw.door.listen();
+      const r = await cli("start", "--new-work", "--interactive", "--quiet", "--door", gw.door.path);
+      assert.equal(r.code, 1, r.stderr);
+      const answer = JSON.parse(r.stdout);
+      assert.equal(answer.error, "session_start_failed");
+      assert.match(answer.detail, new RegExp(why.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "the gateway's own words reach the desk user");
+      assert.match(r.stderr, said);
+      assert.doesNotMatch(r.stderr, /this session's token is in/, "a start that failed hands out no token");
+    }
   } finally {
     for (const g of open) await g.close().catch(() => {});
     try {

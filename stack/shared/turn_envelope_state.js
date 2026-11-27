@@ -35,6 +35,7 @@ export class TurnEnvelopeState {
       task_digest: cls.task_digest ?? null,
       task_source: cls.task_source ?? null,
       consult: cls.consult ?? null,
+      cross_check: cls.cross_check ?? null,
       hidden_chars: cls.hidden_chars ?? 0,
     });
   }

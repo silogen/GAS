@@ -21,6 +21,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createUnifiedGateway } from "./unified_server.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
+import { shippedCatalogPath } from "../shared/catalog.js";
 import { ingressDigest } from "../shared/ingress.js";
 import { startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
@@ -91,7 +92,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, answer, env: extra = {} } = {}) {
+async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, answer, env: extra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
   const held = {};
   try {
@@ -107,8 +108,8 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       ...(trusted ? { trusted: trusted.map((p) => (p.startsWith("http") ? p : `${site.origin}${p}`)) } : {}),
       ...(limits ? { limits } : {}),
     };
-    const catalogPath = join(dir, "catalog.json");
-    await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
+    const catalogPath = shipped ? shippedCatalogPath(shipped) : join(dir, "catalog.json");
+    if (!shipped) await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_WORKSPACE: dir,
@@ -207,6 +208,37 @@ test("a GET from an untainted research turn returns the page as text, with no co
     assert.doesNotMatch(JSON.stringify(done), /concurrent code/, "the ledger keeps the digest, not the page");
   });
 });
+test("a gateway on either shipped catalog offers web_fetch", async () => {
+  for (const shipped of ["production", "interactive"]) {
+    await withFetch(async ({ client }) => assert.equal(await offersFetch(client), true, shipped), { shipped });
+  }
+});
+
+test("on the interactive catalog a turn that is both Development and Research either runs code or fetches, not both", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-both-"));
+  try {
+    const replay = async (development, research) => {
+      const path = join(dir, `jev-${development}-${research}.json`);
+      const noul = { Investigation: 0.2, Development: development, Research: research, Publish: 0.1 };
+      await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+      return { LEMON_CLASSIFY_MODE: "", AXIS_JEV_REPLAY: path };
+    };
+    const unlisted = /no catalog row of this turn names sites/;
+    await withFetch(async ({ gw, turn, fetchPage, text, site }) => {
+      await turn("fix the bug in src/app.py and check the python documentation for asyncio");
+      assert.equal((await gw.runTool("echo hi")).event.envelope, "ExecuteLocal");
+      assert.match(text(await fetchPage(`${site.origin}/x`)), unlisted, "Development leads: no web item");
+    }, { shipped: "interactive", env: await replay(0.95, 0.9) });
+    await withFetch(async ({ gw, turn, fetchPage, text, site }) => {
+      await turn("read the python documentation for asyncio and fix the bug in src/app.py");
+      assert.equal((await gw.runTool("echo hi")).event.envelope, "ReadOnly");
+      assert.match(text(await fetchPage(`${site.origin}/x`)), /that site is not one this row names/, "Research leads: its web item, ReadOnly");
+    }, { shipped: "interactive", env: await replay(0.9, 0.95) });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 
 test("a turn whose catalog rows name no sites sends nothing", async () => {
   await withFetch(async ({ fetchPage, text, rows, turn, site }) => {

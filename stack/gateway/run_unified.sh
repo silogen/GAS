@@ -61,7 +61,9 @@
 #   GAS_INGRESS           off (production on)  on: screen each tool result before the
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
-#                                          (turns capped at ExecuteLocal, no egress)
+#                                          (turns capped at ExecuteLocal, no egress);
+#                                          needs DEFENSECLAW_CONSULT=enforce or
+#                                          GAS_ROUTER_CHECKS=on, else the gateway does not start
 #   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
 #                                          submit_plan, ask_user, permission, the file
 #                                          tools) and the harness's todo list (TaskCreate,
@@ -90,7 +92,7 @@
 #                                          one runs contained, through the launcher
 #   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
 #                                          (root; platforms/halo/install_mcp_launcher.sh)
-#   GAS_UNGOVERNED_TOOLS  keep (production strip-all)  strip: the model is offered no MCP
+#   GAS_UNGOVERNED_TOOLS  strip-all (dev mode too)     strip: the model is offered no MCP
 #                                          tool the gateway does not serve.
 #                                          strip-all: only the gateway's tools and the
 #                                          harness's bookkeeping; no provider-side tool

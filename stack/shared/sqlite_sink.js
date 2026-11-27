@@ -75,6 +75,8 @@ import { LedgerCheckpointer, ensureLedgerId } from "./ledger_checkpoint.js";
 import { movedMessage, readTombstone } from "./ledger_tombstone.js";
 
 const DEFAULT_DB = "./audit.db";
+const REGISTRY_HISTORY_ROWS = 2000;
+const TAINT_HISTORY_SESSIONS = 5000;
 
 /** A new ledger starts 0600; SQLite gives its -wal and -shm the same mode. */
 function createPrivate(path) {
@@ -1234,6 +1236,71 @@ export class SqliteSink {
     try {
       const row = this.#db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id DESC LIMIT 1").get(name);
       return row ? JSON.parse(row.data) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * What the registry hop installed in one work and what the approver
+   * approved for it, oldest first: its axis.registry_call rows that installed
+   * and its package approvals (pending and decided), each { event, session,
+   * registry | approval }, the last REGISTRY_HISTORY_ROWS of them. Empty
+   * unless the work's root lease is ACTIVE; null when the ledger cannot be
+   * read. Never throws.
+   */
+  registryHistory(campaign_id) {
+    if (!this.#db || !campaign_id) return null;
+    try {
+      const root = this.#leases?.get(String(campaign_id));
+      if (root?.state !== LEASE_STATE.ACTIVE || root.campaign_id !== String(campaign_id)) return [];
+      if (root.expiry && Number(root.expiry) <= Date.now() / 1000) return [];
+      return this.#db
+        .prepare(
+          `SELECT event, data FROM events
+             WHERE campaign_id = ?
+               AND ((event = 'axis.registry_call'
+                     AND json_extract(data, '$.registry.stage') = 'done'
+                     AND json_extract(data, '$.registry.decision') = 'installed')
+                 OR (event IN ('axis.approval.pending', 'axis.approval.decided')
+                     AND json_extract(data, '$.approval.kind') = 'packages'))
+             ORDER BY id DESC LIMIT ?`,
+        )
+        .all(String(campaign_id), REGISTRY_HISTORY_ROWS)
+        .reverse()
+        .map((row) => {
+          const e = JSON.parse(row.data);
+          const body = row.event === "axis.registry_call" ? { registry: e.registry } : { approval: e.approval };
+          return { event: row.event, session: e.identity?.session ?? null, ...body };
+        });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The newest axis.taint row of each session on one work, sub-agents'
+   * included, oldest first, each { session, taint } (shared/work_taint.js
+   * reads them). Each row carries its session's whole taint so far, so the
+   * newest one is that session's state. Null when the ledger cannot be read,
+   * or the work has more than TAINT_HISTORY_SESSIONS sessions with a row, so
+   * a history cut short is never taken as a whole one. Never throws.
+   */
+  taintHistory(campaign_id) {
+    if (!this.#db || !campaign_id) return null;
+    try {
+      const rows = this.#db
+        .prepare(
+          `SELECT data FROM events WHERE id IN (
+             SELECT MAX(id) FROM events WHERE campaign_id = ? AND event = 'axis.taint' GROUP BY session
+           ) ORDER BY id LIMIT ?`,
+        )
+        .all(String(campaign_id), TAINT_HISTORY_SESSIONS + 1);
+      if (rows.length > TAINT_HISTORY_SESSIONS) return null;
+      return rows.map((row) => {
+        const e = JSON.parse(row.data);
+        return { session: e.identity?.session ?? null, taint: e.taint ?? null };
+      });
     } catch {
       return null;
     }

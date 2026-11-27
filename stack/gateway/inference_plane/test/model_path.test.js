@@ -9,8 +9,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { createInferenceProxy } from "../server.js";
+import { startFakeDefenseClaw } from "../../../shared/testing/fake_defenseclaw.js";
 
 function recorder(reply) {
   const seen = [];
@@ -38,23 +43,47 @@ function recorder(reply) {
 
 const close = (server) => new Promise((r) => server.close(r));
 
+/** Production screens tool results with the DefenseClaw consult it requires
+ *  (shared/gas_profile.js): a stand-in that allows everything. */
+async function productionConsult() {
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const dir = await mkdtemp(join(tmpdir(), "model-path-dc-"));
+  await writeFile(join(dir, "dc.token"), dc.token);
+  return {
+    env: { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: dc.url, DEFENSECLAW_TOKEN_FILE: join(dir, "dc.token") },
+    close: async () => {
+      await dc.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 async function withModelPath(env, fn, { frontierReply } = {}) {
   const local = await recorder();
   const frontier = await recorder(frontierReply);
+  const consult = env.GAS_PROFILE === "production" ? await productionConsult() : null;
   const events = [];
-  const proxy = createInferenceProxy({
-    env: {
-      LEMON_UPSTREAM: local.url,
-      LEMON_TRANSLATE_LOCAL: "0",
-      FRONTIER_UPSTREAM: frontier.url,
-      FRONTIER_AUTH_HEADER: "x-api-key",
-      FRONTIER_AUTH_KEY: "gateway-frontier-key",
-      FRONTIER_MODEL: "claude-opus-4-8",
-      LLM_SESSION: "model-path",
-      ...env,
-    },
-    sink: { emit: (e) => events.push(e), close: () => {} },
-  });
+  let proxy;
+  try {
+    proxy = createInferenceProxy({
+      env: {
+        LEMON_UPSTREAM: local.url,
+        LEMON_TRANSLATE_LOCAL: "0",
+        FRONTIER_UPSTREAM: frontier.url,
+        FRONTIER_AUTH_HEADER: "x-api-key",
+        FRONTIER_AUTH_KEY: "gateway-frontier-key",
+        FRONTIER_MODEL: "claude-opus-4-8",
+        LLM_SESSION: "model-path",
+        ...consult?.env,
+        ...env,
+      },
+      sink: { emit: (e) => events.push(e), close: () => {} },
+    });
+  } catch (err) {
+    await Promise.all([local.server, frontier.server].map(close));
+    await consult?.close();
+    throw err;
+  }
   const server = http.createServer((req, res) =>
     proxy.handle(req, res).catch((err) => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
@@ -64,7 +93,7 @@ async function withModelPath(env, fn, { frontierReply } = {}) {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const send = (method, path, body, headers = {}) =>
     new Promise((resolve, reject) => {
-      const data = body === undefined ? undefined : JSON.stringify(body);
+      const data = body === undefined ? undefined : Buffer.isBuffer(body) ? body : JSON.stringify(body);
       const req = http.request(
         {
           host: "127.0.0.1",
@@ -88,6 +117,7 @@ async function withModelPath(env, fn, { frontierReply } = {}) {
   } finally {
     proxy.shutdown();
     await Promise.all([server, local.server, frontier.server].map(close));
+    await consult?.close();
   }
 }
 
@@ -118,8 +148,8 @@ const OPEN_HARNESS = {
   },
 };
 
-test("keep (the dev default): the body reaches the frontier as the harness sent it, with the allowed headers and the gateway's credential", async () => {
-  await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+test("keep: the body reaches the frontier as the harness sent it, with the allowed headers and the gateway's credential", async () => {
+  await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "keep" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "mcp__other__fetch", "web_search"]);
@@ -302,6 +332,24 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
 // pinned release (stack/harness/releases.json) is refused before anything else.
 const PINNED_CLAUDE = { "user-agent": "claude-cli/2.1.317 (external, sdk-cli)" };
 
+test("GAS_PROFILE=production: the proxy with nothing to read tool results does not start", async () => {
+  await assert.rejects(
+    withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", DEFENSECLAW_CONSULT: "off" }, async () => assert.fail("started")),
+    /GAS_INGRESS=on, but nothing would read tool results/,
+  );
+});
+
+test("the proxy with nothing to read tool results refuses before it opens its ledger", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "model-path-ingress-"));
+  try {
+    const env = { AXIS_SESSION: "model-path", AUDIT_DB: join(dir, "audit.db"), GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off" };
+    assert.throws(() => createInferenceProxy({ env }), /GAS_INGRESS=on, but nothing would read tool results/);
+    assert.equal(existsSync(env.AUDIT_DB), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
   await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, { ...OPEN_HARNESS.headers, ...PINNED_CLAUDE })).status, 200);
@@ -402,6 +450,14 @@ test("GAS_FORWARD_HEADERS adds a name to the allow-list, and refuses a credentia
   }
 });
 
+test("GAS_SSE_PING_MS takes a whole number of ms, 0 for no ping", () => {
+  for (const value of ["1.5", "-1", "soon"]) {
+    assert.throws(() => createInferenceProxy({ env: { GAS_SSE_PING_MS: value }, sink: { emit() {}, close() {} } }), /GAS_SSE_PING_MS/, value);
+  }
+  assert.equal(createInferenceProxy({ env: {}, sink: { emit() {}, close() {} } }).cfg.ssePingMs, 15_000);
+  assert.equal(createInferenceProxy({ env: { GAS_SSE_PING_MS: "0" }, sink: { emit() {}, close() {} } }).cfg.ssePingMs, 0);
+});
+
 test("in every mode, keep included: a model call the gateway cannot govern, such as the Responses API, is refused and recorded, not passed through", async () => {
   for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
     await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: mode }, async ({ post, send, local, frontier, requests }) => {
@@ -432,6 +488,44 @@ test("in every mode, keep included: a model call the gateway cannot govern, such
       assert.deepEqual(local.seen.map((s) => s.path), ["/v1/messages/count_tokens", "/v1/models"], mode);
     });
   }
+});
+
+test("a refused request retried in the same turn is answered the same and recorded once; another request or a new turn is recorded", async () => {
+  await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, send, requests }) => {
+    const codex = { model: "gpt-5", input: "run ls -la", tools: [{ type: "function", name: "shell" }] };
+    const answers = [];
+    for (let i = 0; i < 5; i++) answers.push(await post(codex, CLIENT_CREDENTIALS, "/v1/responses"));
+    assert.deepEqual(answers.map((a) => a.status), [404, 404, 404, 404, 404]);
+    assert.equal(new Set(answers.map((a) => a.body.error.message)).size, 1);
+    const blocks = () => requests().filter((e) => e.decision === "block").map((e) => e.request.endpoint);
+    assert.deepEqual(blocks(), ["/v1/responses"]);
+
+    await post({ ...codex, input: "now run pwd" }, CLIENT_CREDENTIALS, "/v1/responses");
+    await send("DELETE", "/api/v1/delete", { model_name: "x" });
+    await send("DELETE", "/api/v1/delete", { model_name: "x" });
+    await post(Buffer.from("{not json"), {}, "/api/v1/pull");
+    await post(Buffer.from("{not json"), {}, "/api/v1/pull");
+    await post(Buffer.from("{other bytes"), {}, "/api/v1/pull");
+    assert.deepEqual(blocks(), ["/v1/responses", "/v1/responses", "/api/v1/delete", "/api/v1/pull", "/api/v1/pull"]);
+    await post(Buffer.from('{"model_name":"x"}'), {}, "/api/v1/load");
+    await post(Buffer.from('{"model_name":"x"}'), {}, "/api/v1/load");
+    await post(Buffer.from('{ "model_name": "x" }'), {}, "/api/v1/load");
+    assert.equal(blocks().filter((e) => e === "/api/v1/load").length, 2, "the same value spaced otherwise is other bytes");
+    await send("DELETE", "/api/v1/delete?model_name=a", {});
+    await send("DELETE", "/api/v1/delete?model_name=a", {});
+    await send("DELETE", "/api/v1/delete?model_name=b", {});
+    assert.equal(blocks().length, 9, "another query is another request");
+
+    await send("DELETE", "/api/v1/delete", { input: "same", model_name: "a" });
+    await send("DELETE", "/api/v1/delete", { input: "same", model_name: "b" });
+    await post({ ...codex, model: "gpt-5-mini" }, CLIENT_CREDENTIALS, "/v1/responses");
+    await post({ ...codex, tools: [{ type: "function", name: "apply_patch" }] }, CLIENT_CREDENTIALS, "/v1/responses");
+    assert.equal(blocks().length, 13, "bodies that differ only outside the conversation are other requests");
+
+    assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200);
+    await post(codex, CLIENT_CREDENTIALS, "/v1/responses");
+    assert.equal(blocks().length, 14, "the same request in a later turn is recorded again");
+  });
 });
 
 test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {

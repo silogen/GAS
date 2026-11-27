@@ -86,6 +86,9 @@ pub struct Helper {
     /// Creates between the `max_sessions` check and their insert.
     booting: AtomicUsize,
     started: Instant,
+    /// Exports still to damage (`HelperConfig::damage_exports`).
+    #[cfg(feature = "fault-injection")]
+    damage_left: std::sync::atomic::AtomicU32,
 }
 
 /// Releases a `booting` slot however `create` returns.
@@ -114,13 +117,34 @@ impl Helper {
             Duration::from_millis(config.boot_timeout_ms),
         )
         .await?;
+        #[cfg(feature = "fault-injection")]
+        if config.damage_exports > 0 {
+            tracing::warn!(exports = config.damage_exports, "fault injection: the first exports will arrive damaged");
+        }
         Ok(Self {
+            #[cfg(feature = "fault-injection")]
+            damage_left: std::sync::atomic::AtomicU32::new(config.damage_exports),
             config,
             backend,
             sessions: Mutex::new(HashMap::new()),
             booting: AtomicUsize::new(0),
             started: Instant::now(),
         })
+    }
+
+    /// Changes one byte of `archive` while `damage_exports` has some left.
+    #[cfg(feature = "fault-injection")]
+    fn damage(&self, archive: &mut [u8], sandbox_id: &str) {
+        let Ok(left) = self
+            .damage_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        else {
+            return;
+        };
+        if let Some(byte) = archive.get_mut(archive.len() / 2) {
+            *byte ^= 0xff;
+        }
+        tracing::warn!(sandbox = %sandbox_id, left = left - 1, "fault injection: damaged an export");
     }
 
     #[must_use]
@@ -1026,6 +1050,8 @@ impl Helper {
         }
         drop(channel);
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        #[cfg(feature = "fault-injection")]
+        self.damage(&mut archive, &session.handle.sandbox_id);
         tokio::task::spawn_blocking(move || {
             let received_sha256 = sha256_hex(&archive);
             Fetched {
@@ -1781,16 +1807,25 @@ mod tests {
         })
     }
 
-    async fn helper_with_session(root: &Path, stream: UnixStream) -> (Helper, PathBuf) {
-        let source = root.join("source");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("old.txt"), "before").unwrap();
-        let text = format!(
-            r#"{{"control_socket": "{root}/s", "state_dir": "{root}/state", "export_root": "{root}/export",
+    /// A local_dev config for `root`, with `extra` (`"key": value, `) first.
+    fn config_text(root: &Path, extra: &str) -> String {
+        format!(
+            r#"{{{extra}"control_socket": "{root}/s", "state_dir": "{root}/state", "export_root": "{root}/export",
                 "profile": "standard", "backend": {{"kind": "local_dev", "runner_bin": "/bin/false",
                 "axis": "/bin/false", "policy": "/dev/null", "i_understand_this_is_not_isolated": true}}}}"#,
             root = root.display()
-        );
+        )
+    }
+
+    async fn helper_with_session(root: &Path, stream: UnixStream) -> (Helper, PathBuf) {
+        helper_with_session_config(root, stream, "").await
+    }
+
+    async fn helper_with_session_config(root: &Path, stream: UnixStream, extra: &str) -> (Helper, PathBuf) {
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("old.txt"), "before").unwrap();
+        let text = config_text(root, extra);
         let helper = Helper::new(serde_json::from_str(&text).unwrap()).await.unwrap();
         let process = tokio::process::Command::new("sleep")
             .arg("60")
@@ -1900,6 +1935,61 @@ mod tests {
 
         helper.sessions.lock().await.clear();
         assert_eq!(runner.await.unwrap(), 2);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[test]
+    fn a_helper_built_without_fault_injection_refuses_damage_exports() {
+        let root = Path::new("/tmp/helper-no-fault-injection");
+        assert!(serde_json::from_str::<HelperConfig>(&config_text(root, "")).is_ok());
+        let error = serde_json::from_str::<HelperConfig>(&config_text(root, r#""damage_exports": 1, "#)).unwrap_err();
+        assert!(error.to_string().contains("damage_exports"), "{error}");
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[tokio::test]
+    async fn damage_exports_makes_the_first_exports_arrive_damaged_and_the_re_export_runs() {
+        let root = temp_root("damage-one");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![]);
+        let (helper, source) = helper_with_session_config(&root, ours, r#""damage_exports": 1, "#).await;
+
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        let (archive, big) = big_archive();
+        assert_eq!(fs::read(source.join("big.txt")).unwrap(), big);
+        let [retry] = synced.retries.as_slice() else {
+            panic!("one re-export: {:?}", synced.retries)
+        };
+        assert_eq!(retry.runner_sha256, sha256_hex(&archive));
+        assert_ne!(retry.received_sha256, retry.runner_sha256);
+        assert!(retry.error.contains("arrived as sha256"), "{}", retry.error);
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "only the first export: {:?}", synced.retries);
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), 3);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[tokio::test]
+    async fn damage_exports_as_many_as_the_attempts_gives_up_and_leaves_the_host_tree() {
+        let root = temp_root("damage-all");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![]);
+        let extra = format!(r#""damage_exports": {SYNC_BACK_ATTEMPTS}, "#);
+        let (helper, source) = helper_with_session_config(&root, ours, &extra).await;
+
+        let error = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap_err();
+        assert!(is_corrupt(&error), "{error:?}");
+        assert_eq!(fs::read_to_string(source.join("old.txt")).unwrap(), "before");
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        assert!(!source.join("old.txt").exists());
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), SYNC_BACK_ATTEMPTS as usize + 1);
         fs::remove_dir_all(&root).ok();
     }
 

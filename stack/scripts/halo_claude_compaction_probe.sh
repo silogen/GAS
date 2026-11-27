@@ -40,16 +40,19 @@ INPUT_TOKENS="${INPUT_TOKENS:-195000}"
 FULL_FROM="${FULL_FROM:-5}"
 CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 API_PORT="${API_PORT:-18562}"
+DC_PORT="${DC_PORT:-18563}"
 PORT="${GW_PORT:-13402}"
 TURN_TIMEOUT="${TURN_TIMEOUT:-180}"
 CONVERSATION="$(node -e 'process.stdout.write(require("crypto").randomUUID())')"
 API_PID=
+DC_PID=
 GW_PID=
 
 stop_pid() { [ -n "$1" ] && kill "$1" 2>/dev/null && wait "$1" 2>/dev/null; }
 cleanup() {
   stop_pid "$GW_PID"
   stop_pid "$API_PID"
+  stop_pid "$DC_PID"
   if [ "${KEEP:-}" = 1 ]; then echo "(kept $D)"; else rm -rf "$D"; fi
 }
 trap cleanup EXIT
@@ -64,6 +67,14 @@ API_PID=$!
 for _ in $(seq 1 50); do grep -q listening "$D/api.log" 2>/dev/null && break; sleep 0.1; done
 grep -q listening "$D/api.log" || { echo "[compaction-probe] FATAL: the scripted API did not start: $(cat "$D/api.log")" >&2; exit 2; }
 
+# A stand-in DefenseClaw that reads each tool result, with a marker nothing holds:
+# the gateway does not start ingress with nothing to read the results.
+printf 'tok' > "$D/dc-token"
+node "$ROOTDIR/shared/testing/fake_defenseclaw_marker.js" --port "$DC_PORT" --marker "NEVER-$$-IN-A-RESULT" 2> "$D/dc.log" &
+DC_PID=$!
+for _ in $(seq 1 50); do grep -q listening "$D/dc.log" 2>/dev/null && break; sleep 0.1; done
+grep -q listening "$D/dc.log" || { echo "[compaction-probe] FATAL: the stand-in DefenseClaw did not start: $(cat "$D/dc.log")" >&2; exit 2; }
+
 # Settings a sourced env.sh may leave behind would change what is tested.
 TOKEN="tok-compaction-$$-$(date +%s)"
 env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u AXIS_LEASE_ID -u AXIS_JEV_REPLAY \
@@ -75,7 +86,8 @@ env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u AXIS_LEASE_ID
   AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" \
   GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
   LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
-  GAS_POLICY_ENGINES=amd GAS_INGRESS=on DEFENSECLAW_CONSULT=off \
+  GAS_POLICY_ENGINES=amd GAS_INGRESS=on DEFENSECLAW_CONSULT=enforce \
+  DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc-token" \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.5; done

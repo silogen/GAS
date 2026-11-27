@@ -39,13 +39,15 @@ ExecuteLocal or narrower with no egress, and a turn that needs more is held
 for the approver. `gas-approve approve <id> --clear-taint <reason>` clears
 the taint until the next result that taints.
 
-A resumed conversation is a new session on the same root lease, and nothing
-carries the taint into it. Nothing carries it into a sub-agent started by
-[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh)
-either. So a session that read outside content can write files and end, and
-a later session on the same work reads them as ordinary workspace content.
-The gap exists today for anything a tainted session writes through `run`,
-independent of the routes below.
+A resumed conversation is a new session on the same root lease. Before
+`GAS_WORK_TAINT`, nothing carried the taint into it, or into a sub-agent
+started by
+[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh).
+So a session that read outside content could write files and end, and a
+later session on the same work read them as ordinary workspace content. The
+gap existed for anything a tainted session writes through `run`, independent
+of the routes below. The design below closes it; "The work's taint as built"
+says how.
 
 ### Taint belongs to the work
 
@@ -75,9 +77,28 @@ counts toward it.
   `inherited` row names is lifted, for as long as that session writes no
   tainting row newer than the `inherited` row. A clear lifts what the
   approver was shown, no more.
-- The work is tainted while any session on it is tainted and not lifted.
+- The work is tainted for a starting session while any session on it is
+  tainted, not lifted, and can reach it (below).
 - A work with no taint history starts untainted. A work whose sessions are
   all cleared or lifted starts untainted too.
+
+**Where a tainted session's content can reach a later one.** Two ways, and a
+taint carries along each one only:
+
+- *The work's files.* The tainted session ran a call that could change them
+  after it was tainted: any call on a lease wider than ReadOnly, the
+  gateway's file tools, and the parent's copy of a sub-agent's inbox
+  included. The gateway marks it (`wrote`) before the call runs. A clear and
+  a new taint start with nothing marked: what was written before the clear
+  was the approver's to see.
+- *The conversation.* A resume continues the harness conversation, whose
+  transcript holds the outside content, and no tool result brings it back
+  for the screen to see. A session on the same conversation as a tainted one
+  inherits it whether or not files changed.
+
+A session that only read outside content, and then a new conversation on the
+work, leaves no taint behind. What cannot be told counts: a row with no
+`wrote`, or a session or row with no conversation named, carries both ways.
 
 **A lift never widens a running session.** It changes what later sessions
 start with. A session that is still running keeps its own taint, capped as
@@ -106,7 +127,7 @@ before, until it is cleared itself.
   needs more is held for the approver.
 - A sub-agent starts tainted if its parent is tainted or the work is. A
   sub-agent's own taint that isn't cleared when it ends taints its parent.
-  The `delegate` tool proposed in #69 already does both, and reuses the
+  The `delegate` tool (#69) already does both, and reuses the
   parent's `taint_id`; this design adds the work's taint, and the evidence,
   which #69's copy leaves empty.
 - A session that can't hold taint refuses to start on a tainted work. Only
@@ -118,11 +139,40 @@ before, until it is cleared itself.
 - The approver's clear works as it does today, in the session it was
   approved in. The lift is what is new.
 
+### The work's taint as built
+
+`GAS_WORK_TAINT` (on by default). When the unified gateway binds a session
+to its work, it asks the broker for the work's `axis.taint` rows
+(`taint.history`, read from the ledger's `campaign_id`) and folds them as
+above ([`shared/work_taint.js`](./shared/work_taint.js)), each session by its
+newest row, which carries its whole taint so far. Every row says `wrote` and
+the session's `conversation_id` (`GAS_HARNESS_CONVERSATION_ID`). A tainted
+work taints the session before its first turn, with reason `inherited`, the
+sources' tools, rule ids and digests, and an `inherited` list naming each
+source session with its evidence and `carried_by` (`files`,
+`conversation`); `gas-approve list` shows it. The session writes that taint
+as one `axis.taint` row once its lease is bound, as it does a taint it took
+before the bind, so every row names the work.
+
+- A ledger that can't give the history (an error, or more than 5000 sessions with a row)
+  taints the session with `work_taint_unreadable`: failing closed.
+- The project door's pull to the developer's checkout is refused (409,
+  `work_tainted`) while files changed under a taint not cleared, this
+  session's or an earlier one's, or while the history can't be read. Out
+  there no taint cap holds the files.
+- A `delegate` sub-agent inherits the parent's taint as before and the
+  work's on top. When it ends, only taint it took itself flows back to the
+  parent, not `inherited` or `work_taint_unreadable`.
+- The stdio connector reads the same history once its lease is bound and
+  exits (code 2) on a tainted or unreadable work.
+- `GAS_WORK_TAINT=off` skips the read.
+
 ### Coarse on purpose
 
-This is coarse on purpose: once a piece of work is tainted, every later
-session on it starts tainted until an approver clears it, even a session
-that never touches what the tainted session wrote. In exchange it's simple,
+This is coarse on purpose: once a session wrote under a taint, every later
+session on the work starts tainted until an approver clears it, even a session
+that never touches what the tainted session wrote, and the gateway counts a
+call that could change files, not a change it saw. In exchange it's simple,
 it uses rows the ledger already writes, and moving to a finer model later
 only loosens it, which is the safe direction to change a control in. The
 cost to developers is more approvals, so measurements of how long tasks take
@@ -473,8 +523,8 @@ which the screen and the conditions above limit.
   A cut result names the characters kept, the page's digest, and the next
   `start`. A `start` past the end is GAS's own words. Omitting `start`
   fetches the page again and replaces the kept body.
-- Not yet: saving a fetched page to disk with its outside origin, taint
-  that lasts the work (Part G), or the registry hop and the service envelope.
+- Not yet: saving a fetched page to disk with its outside origin, or the
+  service envelope.
 
 ## WebSearch
 

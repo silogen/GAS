@@ -5,8 +5,9 @@
 
 # Native Windows runs a prebuilt helper and guest image, pinned per commit by
 # stack/platforms/windows/artifacts.json. A change to what they are built
-# from (the sandbox protocol, the runner, the guest, the Go helper) leaves the
-# pinned release speaking the old protocol, so it must come with a new pin.
+# from (the sandbox protocol, the runner, axis-channel's guest-proxy, the
+# guest, the Go helper) leaves the pinned release speaking the old protocol,
+# so it must come with a new pin.
 # sandbox-protocol's control.rs is not one of them: it is the Linux
 # sandbox-helper's control socket, which the guest runner does not use and
 # the Go helper implements on its own. Nor is guest/fetch-firecracker.sh: it
@@ -24,7 +25,7 @@ pin=stack/platforms/windows/artifacts.json
 changed="$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)"
 
 built_from="$(printf '%s\n' "$changed" | grep -E \
-  -e '^stack/isolation_sandbox/crates/sandbox-(protocol|runner)/' \
+  -e '^stack/isolation_sandbox/crates/(sandbox-protocol|sandbox-runner|axis-channel)/' \
   -e '^stack/isolation_sandbox/guest/' \
   -e '^experiments/windows_native/ovmm/.*\.(go|mod|sum)$' \
   | grep -vE -e '_test\.go$' \

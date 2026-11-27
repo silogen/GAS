@@ -593,4 +593,67 @@ mod tests {
             assert_eq!(filter_bytewise(&input), once, "a split changed the output for {input:?}");
         }
     }
+
+    /// The digests the Windows helper's Go port is tested against
+    /// (`guest/termfilter_test.go`) are this filter's: a change here that
+    /// moves them fails until the golden file, and with it the port, follow.
+    /// The noise and the digests are `testdata/term_filter_golden.rs`'s.
+    #[test]
+    fn the_go_ports_golden_digests_are_this_filters() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../experiments/windows_native/ovmm/guest/testdata/term_filter_golden.txt"
+        );
+        let golden = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut got = String::new();
+        let corpora: [(&str, &[u8], u64, usize, usize); 2] = [
+            (
+                "parser",
+                b"\x1b[]P_^X\\?>=<;:0123456789mhlqnctu \x07\x18\x1a\x9b\x9d\xc2\x9b\xe2\x94\x80\nabc",
+                0x2545_f491_4f6c_dd1d,
+                2000,
+                64,
+            ),
+            ("bytes", b"", 0x9e37_79b9_7f4a_7c15, 1000, 128),
+        ];
+        for (name, alphabet, seed0, n, len) in corpora {
+            let mut seed = seed0;
+            let mut h = Sha256::new();
+            for i in 0..n {
+                let mut input = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    input.push(if alphabet.is_empty() {
+                        seed.to_le_bytes()[0]
+                    } else {
+                        alphabet[usize::try_from(seed % u64::try_from(alphabet.len()).unwrap()).unwrap()]
+                    });
+                }
+                let mut f = TermFilter::default();
+                let mut out = Vec::new();
+                f.feed(&input, &mut out);
+                h.update(&out);
+                h.update(b"\n");
+                for (k, v) in f.dropped() {
+                    h.update(format!("{k}={v},").as_bytes());
+                }
+                h.update(b"\n");
+                h.update(f.replay());
+                h.update(b"\n");
+                if (i + 1) % 100 == 0 {
+                    let digest = h.finalize_reset();
+                    write!(got, "{name} {} ", i + 1).unwrap();
+                    for b in digest {
+                        write!(got, "{b:02x}").unwrap();
+                    }
+                    got.push('\n');
+                }
+            }
+        }
+        assert_eq!(got, golden, "term_filter_golden.txt is not this filter's: regenerate it, and port the change to guest/termfilter.go");
+    }
 }

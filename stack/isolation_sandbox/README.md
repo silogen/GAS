@@ -34,6 +34,9 @@ When `harness_http_unix` is set on the helper, guest `axis-channel guest-proxy`
 listens on `127.0.0.1:13400` and dials vsock CID 2 port `HARNESS_VSOCK_PORT`
 (10241). The helper splices those bytes to the gateway unix HTTP socket. No
 NIC. Completions leave only through that vsock. The helper does not parse HTTP.
+A side that closes is closed on the other at once: the gateway drops an idle
+keep-alive connection after 5 s, less than a slow model takes to answer, and
+the harness's next request must not go out on it to a reset.
 Product default is `HARNESS_IN_VM=1` (harness uid 10000 in this VM).
 `HARNESS_IN_VM=0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`).
 
@@ -315,7 +318,14 @@ rootless podman.
   sends the archive's sha256 with its size; an archive that arrives with
   another digest, or does not extract, is exported again, up to three times;
   the result's `retries` (and the lease's `axis.sandbox_release`) names each
-  one asked for again, with both digests. A repeated block of an archive's
+  one asked for again, with both digests. Firecracker before 1.14 damages
+  the stream this way with 6.17 and newer guests (a 32 KiB run sent twice);
+  the pinned 1.17 did not in 200 rounds on Halo. A helper built with
+  `--features fault-injection` takes `damage_exports: N` in its config and
+  changes one byte of each of its first N exports, so the re-export, and a
+  sync-back that gives up, run on a real sandbox
+  (`stack/scripts/sync_reexport_halo_probe.mjs`); any other build refuses the
+  field. A repeated block of an archive's
   zero tail leaves the archive whole and its digest right; the zeros it adds
   before the runner's next reply are skipped. The digest is runner protocol 2:
   the helper refuses a guest image built for protocol 1 before it serves a
@@ -582,7 +592,8 @@ command runs changes.
   too): its files stay in its own directory under the state root, for an
   operator to recover by hand, and `AXIS_NEW_WORK` starts anew.
   `scripts/sync_loss_halo_probe.mjs` runs the lost turn and its recovery
-  with the real helper.
+  with the real helper; `scripts/sync_reexport_halo_probe.mjs` a turn whose
+  sync-back gives up (`source_not_synced`) and the next turn that syncs it.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which

@@ -112,6 +112,35 @@ test("ReadOnly turn caps Testing even when the selector scored it", async () => 
   });
 });
 
+test("a turn that runs ReadOnly though no catalog row made it so says why after a failed call; a ReadOnly row's turn does not", async () => {
+  await withGateway(async ({ gw, env, dir }) => {
+    const failing = async () => ({ code: 1, stdout: "", stderr: "cat: missing.txt: No such file or directory", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+    const note = async () => (await gw.runTool("cat missing.txt", failing)).mcpText.split("\n").at(-1);
+    const low = { Investigation: { noul: 0.1 }, Testing: { noul: 0.1 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } };
+
+    await gw.classifyRequest(newTurn("look at the logs"));
+    assert.match(
+      await note(),
+      /^\[envelope ReadOnly: read-only workspace, no network; turn \d+: no turn classifier is set \(LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE\), so this turn is ReadOnly\]$/,
+      "no classifier to ask",
+    );
+
+    env.AXIS_JEV_REPLAY = join(dir, "missing.json");
+    await gw.classifyRequest(newTurn("look at the logs"));
+    assert.match(await note(), /^\[envelope ReadOnly: read-only workspace, no network; turn \d+: classification failed, so this turn is ReadOnly\]$/, "a replay it cannot read");
+
+    env.AXIS_JEV_REPLAY = await writeReplay(dir, "none.json", low);
+    await gw.classifyRequest(newTurn("what time is it"));
+    assert.match(await note(), /^\[envelope ReadOnly: read-only workspace, no network; turn \d+: no catalog row matched what was asked, so this turn is ReadOnly\]$/);
+    assert.equal(gw.identity.classification.why, "no_row");
+
+    env.AXIS_JEV_REPLAY = await writeReplay(dir, "inv.json", { ...low, Investigation: { noul: 0.98 } });
+    await gw.classifyRequest(newTurn("look at the logs"));
+    assert.equal(await note(), "[envelope ReadOnly: read-only workspace, no network]");
+    assert.equal(gw.identity.classification, null);
+  });
+});
+
 test("tool call with no prior classification stays on the root (legacy fallback)", async () => {
   await withGateway(async ({ gw }) => {
     const r = await gw.runTool("echo hi");

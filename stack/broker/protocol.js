@@ -19,6 +19,8 @@ export const GATEWAY_OPS = new Set([
   "lease.get",
   "grant.get",
   "turn_envelope",
+  "registry.history",
+  "taint.history",
   "commitLineageStart",
   "commitLineageComplete",
   "listResumableWork",

@@ -19,7 +19,7 @@ import { LEASE_OP } from "../shared/lease_authority.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
-import { askSessionDoor } from "./session_door.js";
+import { askSessionDoor, projectManifest } from "./session_door.js";
 import { bringIn, pull } from "./project_client.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -199,6 +199,148 @@ test("unified: with LEMON_CLASSIFY=off, the catalog children work on the checkou
   } finally {
     await gw.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified: a second desk user's checkout comes into work of their own and back to them; the first desk user reaches none of it, then or after a restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-desk-user-"));
+  const deskUsers = join(dir, "desk-users");
+  writeFileSync(deskUsers, "alice\nbob\n");
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    GATEWAY_DESK_USERS_FILE: deskUsers,
+    LEMON_CLASSIFY: "off",
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+  };
+  const doorPath = (name) =>
+    process.platform === "win32" ? `\\\\.\\pipe\\gas-${name}-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, `${name}.sock`);
+  const accounts = { 1001: "alice", 1002: "bob" };
+  let peer = null;
+  const as = (uid) => (peer = { uid, gid: uid, pid: 4000 + uid });
+  const sessionDoor = { readPeer: () => peer, lookupAccount: (uid) => (accounts[uid] ? { name: accounts[uid], uid } : null) };
+  const fileExec = async (command, ctx = {}) => {
+    const [verb, rel, ...text] = command.split(" ");
+    const path = join(ctx.cwd, rel);
+    if (verb === "edit") writeFileSync(path, `${text.join(" ")}\n`);
+    const stdout = existsSync(path) ? readFileSync(path, "utf8") : "";
+    return { code: stdout ? 0 : 1, stdout, stderr: "", stderrRaw: "", stdoutRaw: stdout, timedOut: false, durationMs: 1 };
+  };
+  const checkoutOf = (who, text) => {
+    const checkout = join(dir, `${who}-checkout`);
+    mkdirSync(join(checkout, "src"), { recursive: true });
+    writeFileSync(join(checkout, "src/main.c"), text);
+    return checkout;
+  };
+  const bobCheckout = checkoutOf("bob", "int main(void) { return 0; }\n");
+  const aliceCheckout = checkoutOf("alice", "int alice(void) { return 0; }\n");
+  const bobEnv = { XDG_STATE_HOME: join(dir, "bob-xdg") };
+  const aliceEnv = { XDG_STATE_HOME: join(dir, "alice-xdg") };
+  const open = [];
+  try {
+    // bob, the desk user the installer did not name, starts the session first.
+    const gw = createUnifiedGateway({
+      env: {
+        ...base,
+        AXIS_SESSION: "desk-bob",
+        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+        AXIS_JEV_REPLAY: JEV_REPLAY,
+        AXIS_CATALOG: CATALOG,
+        AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+        GATEWAY_SESSION_DOOR: doorPath("desk-bob"),
+      },
+      exec: fileExec,
+      sessionDoor,
+    });
+    open.push(gw);
+    await gw.door.listen();
+    as(1002);
+    const started = await askSessionDoor(gw.door.path, { start: true });
+    assert.equal(started.status, 200);
+    assert.deepEqual([started.body.user, started.body.uid], ["bob", 1002]);
+    const bobIn = await bringIn(gw.door.path, bobCheckout, { env: bobEnv });
+    const bobRoot = gw.identity.lineage.lease_id;
+    assert.equal(bobIn.root, bobRoot);
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobRoot, "src/main.c"), "utf8"), "int main(void) { return 0; }\n");
+
+    // alice is a desk user too, and AXIS_USER names her, but this session is bob's.
+    as(1001);
+    await assert.rejects(projectManifest(gw.door.path), (e) => e.status === 403 && e.code === "session_belongs_to_another_user");
+    await assert.rejects(bringIn(gw.door.path, aliceCheckout, { env: aliceEnv }), (e) => e.code === "session_belongs_to_another_user");
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobRoot, "src/main.c"), "utf8"), "int main(void) { return 0; }\n");
+
+    as(1002);
+    const edited = await gw.runTool("edit src/main.c int main(void) { return 1; }", undefined, null, 1);
+    assert.equal(edited.event.lease_id, "L103");
+    assert.equal(readHead(base.AXIS_STATE_ROOT, bobRoot), "L103");
+    const pulled = await pull(gw.door.path, bobCheckout, { env: bobEnv });
+    assert.deepEqual([pulled.lease_id, pulled.written, pulled.receipt], ["L103", ["src/main.c"], "recorded"]);
+    assert.equal(readFileSync(join(bobCheckout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
+    assert.equal(readFileSync(join(aliceCheckout, "src/main.c"), "utf8"), "int alice(void) { return 0; }\n");
+    open.splice(open.indexOf(gw), 1);
+    await gw.close();
+
+    // After a restart on the same state and ledger, alice starts first.
+    const gw2 = createUnifiedGateway({ env: { ...base, AXIS_SESSION: "desk-alice", GATEWAY_SESSION_DOOR: doorPath("desk-alice") }, exec: fileExec, sessionDoor });
+    open.push(gw2);
+    await gw2.door.listen();
+    as(1001);
+    const listed = await askSessionDoor(gw2.door.path, { work: true });
+    assert.deepEqual(listed.body.you, { uid: 1001, user: "alice" });
+    assert.ok(!listed.body.work.some((w) => w.lease_id === bobRoot), "bob's work is not offered to alice");
+    const resumed = await askSessionDoor(gw2.door.path, { start: true, resume: bobRoot });
+    assert.deepEqual([resumed.body.user, resumed.body.lease_id, resumed.body.unbound?.code], ["alice", null, "principal_mismatch"]);
+    await assert.rejects(bringIn(gw2.door.path, aliceCheckout, { env: aliceEnv }), (e) => e.status === 409 && e.code === "no_work");
+    const fresh = await askSessionDoor(gw2.door.path, { start: true, newWork: true });
+    const aliceRoot = fresh.body.lease_id;
+    assert.ok(aliceRoot && aliceRoot !== bobRoot, "alice's own new work");
+    const aliceIn = await bringIn(gw2.door.path, aliceCheckout, { env: aliceEnv });
+    assert.equal(aliceIn.root, aliceRoot);
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, aliceRoot, "src/main.c"), "utf8"), "int alice(void) { return 0; }\n");
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobRoot, "src/main.c"), "utf8"), "int main(void) { return 0; }\n", "bob's work-root is untouched");
+    assert.deepEqual(Object.keys((await projectManifest(gw2.door.path)).files), ["src/main.c"]);
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, "L103", "src/main.c"), "utf8"), "int main(void) { return 1; }\n", "nor are bob's edits");
+    open.splice(open.indexOf(gw2), 1);
+    await gw2.close();
+
+    const db = new Database(base.AUDIT_DB, { readonly: true });
+    const owner = (id) => {
+      const r = db.prepare("SELECT principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(id);
+      return [r.principal_user, r.principal_uid, r.principal_source];
+    };
+    assert.deepEqual(owner(bobRoot), ["bob", 1002, "kernel"], "bob's root is his, not AXIS_USER's");
+    assert.deepEqual(owner("L103"), ["bob", 1002, "kernel"]);
+    assert.deepEqual(owner(aliceRoot), ["alice", 1001, "kernel"]);
+    const project = db
+      .prepare("SELECT event, data FROM events WHERE event IN ('axis.project_in', 'axis.project_out', 'axis.project_landed') ORDER BY id")
+      .all()
+      .map((r) => ({ event: r.event, ...JSON.parse(r.data) }));
+    assert.deepEqual(
+      project.map((e) => [e.event, e.lease_id, e.identity.user, e.identity.uid, e.identity.user_source]),
+      [
+        ["axis.project_in", bobRoot, "bob", 1002, "kernel"],
+        ["axis.project_out", "L103", "bob", 1002, "kernel"],
+        ["axis.project_landed", "L103", "bob", 1002, "kernel"],
+        ["axis.project_in", aliceRoot, "alice", 1001, "kernel"],
+      ],
+    );
+    const refused = db
+      .prepare("SELECT data FROM events WHERE event = 'axis.session_door' ORDER BY id")
+      .all()
+      .map((r) => JSON.parse(r.data).refused)
+      .filter((r) => r?.route === "project");
+    assert.deepEqual(
+      refused.map((r) => [r.reason, r.peer_uid, r.peer_user]),
+      [["session_belongs_to_another_user", 1001, "alice"], ["session_belongs_to_another_user", 1001, "alice"]],
+    );
+    db.close();
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 

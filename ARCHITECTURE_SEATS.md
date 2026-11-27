@@ -104,7 +104,7 @@ Freeze Figure 2: gateway owns `session_id` and wallet cache; **never mints linea
 
 - `commitLineageStart` — mint work-root (wallet-remembered); caller does not mint the root. Missing presented id is `unknown_lease`, never upsert.
 - `commitRunAdmit` — admit this `run` (handle + intent event). `expected_epoch` is last granted, not a GET echo. Gateway-chosen `AXIS_HANDLE_ID` is ignored.
-- Per-turn child — envelope (ReadOnly / ExecuteLocal / WriteCapable) → digest-pinned AXIS policy.
+- Per-turn child — envelope (ReadOnly / ExecuteLocal / WriteCapable) → digest-pinned AXIS policy. WriteCapable runs under ExecuteLocal's policy and limits; what it adds is the approval and the effect grants below.
 - Catalog children — labels from catalog/Jev; `commitCatalogChildren` is the only mint of those cones.
 - Effect grants — `publish_grants` rows. Broker stamps `effect_type` / verifiability / reversibility from the **descriptor**, not the caller. Broker does not learn git, SQL, or SMTP.
 

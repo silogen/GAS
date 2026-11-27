@@ -136,8 +136,8 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
   with timestamps (`scripts/door-watch.sh`) so the hold, the waiting call and the approver are on record.
 - **Interactive terminal in the VM:** for `HARNESS_IN_VM=1` journeys, the product default, attach with
   `session_door.mjs start --new-work --project DIR --interactive` inside a tmux session; detach and reattach
-  with tmux to test redraws (`td_resize` to change size). On an installed desk this is what `gas claude`
-  runs (`platforms/halo/gas.sh`: `start --interactive --quiet`).
+  with tmux to test redraws (`td_resize` to change size). On an installed desk this is what
+  `gas claude --new-work --project DIR` runs (`platforms/halo/gas.sh`: `start --interactive --quiet`).
 
 ## Approver
 

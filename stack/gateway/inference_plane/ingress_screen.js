@@ -36,7 +36,8 @@
 // request goes upstream. A cached verdict is screened again once a newer one
 // shows DefenseClaw's policy changed.
 
-import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { consultConfig, consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { isProduction } from "../../shared/gas_profile.js";
 import { toolNaming } from "../../shared/harness_profile.js";
 import {
   MESSAGE_SHAPES,
@@ -47,6 +48,7 @@ import {
   consultMatched,
   consultTimedOut,
   contentConsult,
+  ingressConfig,
   ingressDigest,
   scanChunks,
   smuggledText,
@@ -112,6 +114,21 @@ function screenedText(text, marks = null) {
   const plain = marks ? text.replace(marks, "") : text;
   const smuggled = smuggledText(plain);
   return { smuggled, text: smuggled ? `${plain}\n${smuggled}` : plain };
+}
+
+/**
+ * Throws when GAS_INGRESS is on and nothing would read tool results: no
+ * DefenseClaw consult (createPromptConsult's default) and no router check.
+ * Refused in dev mode too, as production refuses ingress without the consult.
+ * It reads env only, so a gateway calls it before it opens its ledger.
+ */
+export function assertIngressReadable(env) {
+  const cfg = ingressConfig(env, { production: isProduction(env) });
+  if (!cfg.enabled || cfg.routerChecks || consultConfig(env).mode !== "off") return;
+  throw new Error(
+    "GAS_INGRESS=on, but nothing would read tool results: set DEFENSECLAW_CONSULT=enforce (DefenseClaw reads them) " +
+      "or GAS_ROUTER_CHECKS=on (the router's security check does), or set GAS_INGRESS=off",
+  );
 }
 
 /**

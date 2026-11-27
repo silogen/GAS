@@ -7,9 +7,12 @@
 # platforms/windows/gas.cmd is on Windows. install_service_accounts.sh puts it
 # in /opt/gas/bin and links /usr/local/bin/gas to it.
 #
-#   gas claude [--new-work | --resume LEASE]   start your session at the door, or get it
+#   gas claude [--new-work | --resume LEASE] [--project DIR]
+#                                               start your session at the door, or get it
 #                                               again, and put this terminal on Claude Code
-#                                               in the session microVM
+#                                               in the session microVM; --project brings the
+#                                               checkout DIR into new work, and writes the
+#                                               agent's edits into it while you are attached
 #   gas status                                  the services, your session as the door shows it,
 #                                               and your work you can resume
 #   gas work                                    your work you can resume, the last active first:
@@ -18,6 +21,10 @@
 #                                               decide held turns and commands (gas-approvers)
 #
 # Ctrl-] detaches from Claude Code, which goes on; gas claude attaches again.
+# With --resume, --project only brings edits out, into the checkout that
+# started the work; the door refuses any other. Detached, no edits land: gas
+# claude --project DIR again brings them, or, in a terminal of its own and not
+# while attached, session_door.mjs project watch --project DIR (SETUP.md).
 # Where ] needs AltGr (Nordic and German layouts), GAS_DETACH_KEY=ctrl-x, say,
 # names another key.
 # The door reads who you are from the kernel: the session is your account's,
@@ -31,7 +38,7 @@ DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
 die(){ echo "[gas] $*" >&2; exit 2; }
 
 usage(){
-  echo "usage: gas claude [--new-work | --resume LEASE] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
+  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
   exit 2
 }
 
@@ -63,19 +70,42 @@ cmd="${1:-}"
 [ $# -eq 0 ] || shift
 case "$cmd" in
   claude)
-    # Nothing, --new-work, or --resume LEASE: anything else is refused, not passed on.
-    case "${1-}" in
-      --new-work) [ $# -eq 1 ] || die "gas claude: --new-work takes nothing after it ($2)" ;;
-      --resume)
-        if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --resume needs a LEASE"; fi
-        [ $# -eq 2 ] || die "gas claude: --resume takes one LEASE ($3 is extra)"
-        ;;
-      --*) die "gas claude: unknown option $1 (--new-work, or --resume LEASE)" ;;
-      *) [ $# -eq 0 ] || die "gas claude: $1 is not an option (--new-work, or --resume LEASE)" ;;
-    esac
+    # --new-work or --resume LEASE, and --project DIR, each at most once:
+    # anything else is refused, not passed on.
+    opts="(--new-work or --resume LEASE, and --project DIR)"
+    args=(start --interactive --quiet --door "$DOOR") work="" project="" after=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --new-work|--resume)
+          [ -z "$work" ] || die "gas claude: one of --new-work or --resume LEASE ($1 is extra)"
+          work="$1"
+          if [ "$1" = --new-work ]; then
+            args+=(--new-work) after="--new-work takes no argument"
+            shift
+          else
+            if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --resume needs a LEASE"; fi
+            args+=(--resume "$2") after="--resume takes one LEASE"
+            shift 2
+          fi
+          ;;
+        --project)
+          [ -z "$project" ] || die "gas claude: one --project DIR (--project is extra)"
+          if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then die "gas claude: --project needs a DIR"; fi
+          [ -d "$2" ] || die "gas claude: --project $2: not a directory"
+          project="$2"
+          args+=(--project "$2") after="--project takes one DIR"
+          shift 2
+          ;;
+        --*) die "gas claude: unknown option $1 $opts" ;;
+        *)
+          [ -z "$after" ] || die "gas claude: $after ($1 is extra)"
+          die "gas claude: $1 is not an option $opts"
+          ;;
+      esac
+    done
     if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
     door_ready
-    exec "$NODE" "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
+    exec "$NODE" "$STACK/scripts/session_door.mjs" "${args[@]}"
     ;;
   status)
     [ $# -eq 0 ] || usage

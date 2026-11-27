@@ -82,12 +82,17 @@ test("an AWS secret access key is found after its name, however the name and sep
 test("a secret-access-key name followed by a long run of spaces does not stall the scan", () => {
   const spaces = " ".repeat(50_000);
   const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
-  const started = performance.now();
-  const bare = scanFile("notes.txt", `aws_secret_access_key${spaces}\n`);
-  const held = scanFile("notes.txt", `aws_secret_access_key${spaces}${secret}\n`);
-  const elapsed = performance.now() - started;
-  assert.ok(!bare.some((f) => f.rule === "aws_secret_access_key"));
-  assert.ok(held.some((f) => f.rule === "aws_secret_access_key"));
+  // A pattern that backtracks takes seconds here and a linear one a few ms: the
+  // fastest of up to three runs is timed, so a pause of the host's is not.
+  let elapsed = Infinity;
+  for (let run = 0; run < 3 && elapsed >= 100; run++) {
+    const started = performance.now();
+    const bare = scanFile("notes.txt", `aws_secret_access_key${spaces}\n`);
+    const held = scanFile("notes.txt", `aws_secret_access_key${spaces}${secret}\n`);
+    elapsed = Math.min(elapsed, performance.now() - started);
+    assert.ok(!bare.some((f) => f.rule === "aws_secret_access_key"));
+    assert.ok(held.some((f) => f.rule === "aws_secret_access_key"));
+  }
   assert.ok(elapsed < 100, `scan took ${elapsed.toFixed(1)} ms`);
 });
 

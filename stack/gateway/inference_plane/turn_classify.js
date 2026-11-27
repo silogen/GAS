@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
 import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
-import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
+import { decideBroker, classifyTurnEnvelope, holdUnconfirmed } from "../../shared/catalog_admit.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
@@ -89,6 +89,12 @@ function classifyMode(env) {
   return isProduction(env) ? "llm" : "";
 }
 
+/** No classifier is configured: every turn fails closed to ReadOnly. Off a
+ *  production profile with no LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE. */
+export function classifierUnset(env = process.env) {
+  return classifyMode(env) === "" && !flag(env, "JEV_LIVE") && !flag(env, "AXIS_JEV_LIVE") && !String(env.AXIS_JEV_REPLAY || "").trim();
+}
+
 /** Digest of the JEV scores — audits WHAT was classified without storing the prompt. */
 function scoresDigest(jev) {
   try {
@@ -124,8 +130,10 @@ export async function classifyTurn(
     scores_digest: null,
     source: "fail_closed",
     // true when the classifier ran out of time, as opposed to an empty prompt
-    // or a broken replay: the developer is told this turn is ReadOnly for that.
+    // (empty) or a broken replay: readOnlyWhy tells the developer which.
     timed_out: false,
+    // true when no classifier is configured (classifierUnset): told the same way.
+    unset: false,
     cross_check: null,
     decisions: [],
     task_digest: null,
@@ -134,7 +142,7 @@ export async function classifyTurn(
   try {
     const prompt = String(promptText || "").trim();
     const { text: state, hidden } = visiblePrompt(prompt);
-    if (!state) return failClosed;
+    if (!state) return { ...failClosed, empty: true };
     const catalog =
       gatewayCatalog === undefined
         ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
@@ -153,7 +161,7 @@ export async function classifyTurn(
       jev = await loadScores({ catalog, state, env });
     }
     const verdict = await consulted;
-    const decided = decideBroker({ catalog, jev, consult: verdict });
+    const decided = holdUnconfirmed(decideBroker({ catalog, jev, consult: verdict }), catalog, jev.cross_check);
     const turn = classifyTurnEnvelope(decided);
     return {
       ...turn,
@@ -167,11 +175,27 @@ export async function classifyTurn(
       hidden_chars: hidden,
     };
   } catch (err) {
-    return { ...failClosed, timed_out: isTimeout(err) };
+    return { ...failClosed, timed_out: isTimeout(err), unset: classifierUnset(env) };
   }
 }
 
 /** A classifier that did not answer in time: a fetch or LAYA timeout. */
 export function isTimeout(err) {
   return err?.name === "TimeoutError" || err?.name === "AbortError" || /timed? ?out/i.test(String(err?.message ?? ""));
+}
+
+/**
+ * Why a classified turn runs ReadOnly though no catalog row made it so, or
+ * null: "timed_out", "unset", "empty" or "failed" (the classifier failed closed),
+ * "consult_veto" (the prompt check vetoed it) or "no_row" (no row was
+ * picked). A turn a ReadOnly row was picked for is not narrowed, nor is one
+ * that asked for more (a held turn acts ReadOnly, and describeHold says why;
+ * a pick the cross-check did not confirm is held).
+ */
+export function readOnlyWhy(cls) {
+  if (!cls || cls.envelope !== "ReadOnly") return null;
+  if (cls.source === "fail_closed") return cls.timed_out ? "timed_out" : cls.unset ? "unset" : cls.empty ? "empty" : "failed";
+  if (cls.category === "consult_veto") return "consult_veto";
+  if (cls.category) return null;
+  return "no_row";
 }

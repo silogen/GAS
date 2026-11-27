@@ -64,7 +64,9 @@
 //                         directory before its first turn (gateway/project_door.js).
 //   GET  /session/project/manifest the work head's files that may leave it;
 //                         409 while the sandbox has files the host lacks
-//                         (head_not_synced, sandbox_lost).
+//                         (head_not_synced, sandbox_lost), or while files a
+//                         session changed after outside content tainted it
+//                         are not cleared (work_tainted).
 //   POST /session/project/files    {"paths": [...]}: those files, as frames.
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger.
@@ -80,7 +82,9 @@
 // approver, or was approved and is still the current turn: { turn, envelope,
 // category, state (pending, approved, denied, expired, no_approver, stale,
 // epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
-// waiting (calls waiting for the decision), note (what the model is told) }.
+// waiting (calls waiting for the decision), note (what the model is told), and
+// for a turn held because the classifier's cross-check did not confirm it, why
+// ("cross_check"), other (the cross-check's pick) and failed }.
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
@@ -130,20 +134,26 @@ export function holdLine(held) {
   if (!held) return "no turn is held for approval";
   const what = `${held.envelope}${held.category ? ` (${held.category})` : ""}`;
   const by = `${held.decided_by ? ` by ${held.decided_by}` : ""}${held.decided_at ? ` at ${held.decided_at}` : ""}`;
+  const unconfirmed =
+    held.why === "cross_check"
+      ? held.failed
+        ? `, as the cross-check of ${held.category ?? held.envelope} failed`
+        : `, as the cross-check did not confirm ${held.category ?? held.envelope} (it picked ${held.other ?? "no row"})`
+      : "";
   switch (held.state) {
     case "pending": {
       const n = held.waiting || 0;
       const waiting = n ? `; ${n} call${n === 1 ? "" : "s"} waiting for the decision` : "";
-      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${waiting}`;
+      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${unconfirmed}${waiting}`;
     }
     case "approved":
       return `turn ${held.turn}: ${what} approved${by}`;
     case "denied":
-      return `turn ${held.turn}: ${what} denied${by}: the turn stays ReadOnly`;
+      return `turn ${held.turn}: ${what} denied${by}${unconfirmed}: the turn stays ReadOnly`;
     case "no_approver":
-      return `turn ${held.turn} asks for ${what}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+      return `turn ${held.turn} asks for ${what}${unconfirmed}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
     default:
-      return `turn ${held.turn}: ${what} not approved (${held.state})${by}: the turn stays ReadOnly`;
+      return `turn ${held.turn}: ${what} not approved (${held.state})${by}${unconfirmed}: the turn stays ReadOnly`;
   }
 }
 
@@ -186,6 +196,23 @@ export function holdTitle(held) {
 
 /** One hold's decision, once: a new turn, approval or state is a new one. */
 export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""} ${held.state}` : null);
+
+/**
+ * What an attached terminal says of the session's state `body` that it has
+ * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
+ * no catalog row made it so, once a turn, and each new decision on the turn's
+ * hold; on attach (`first`) only a hold still waiting, not one decided before.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null } }}
+ */
+export function doorNotices(body, seen = null, { first = false } = {}) {
+  const classification = body?.classification ?? null;
+  const held = body?.held ?? null;
+  const hold = holdKey(held);
+  const notices = [];
+  if (classification && classification !== seen?.classification) notices.push(classification);
+  if (held && hold !== seen?.hold && (!first || held.state === "pending")) notices.push(holdLine(held));
+  return { notices, seen: { classification, hold } };
+}
 
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
 export function keptLine(conflicts, log) {
@@ -523,7 +550,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   deskMcp?: ((ask: { op: "list"|"add"|"remove", uid: number, user: string, body: object|null }) =>
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
- *   classification?: () => string|null, // a timed-out classification, for `classification`
+ *   classification?: () => string|null, // why the turn runs ReadOnly without a row or a hold, for `classification`
  *   // The session's bearer for /mcp and model calls, in a start's answer only:
  *   // only the account that started the session gets one.
  *   sessionToken?: () => string|null,
@@ -666,7 +693,7 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });

@@ -114,12 +114,32 @@ test("on by default; GAS_FILE_TOOLS=off: /mcp offers run, session_info and the s
   );
 });
 
-test("session_info says when GAS_INGRESS=on runs without the DefenseClaw consult, and nothing when ingress is off", async () => {
-  await withGateway({ GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off" }, async ({ mcp }) => {
+test("session_info says when GAS_INGRESS=on runs without the DefenseClaw consult, a gateway with nothing to read tool results does not start, and nothing when ingress is off", async () => {
+  await withGateway({ GAS_INGRESS: "on", DEFENSECLAW_CONSULT: "off", GAS_ROUTER_CHECKS: "on" }, async ({ mcp }) => {
     const info = JSON.parse(text(await (await mcp()).callTool({ name: "session_info", arguments: {} })));
     assert.equal(info.ingress.consult, false);
-    assert.match(info.ingress.note, /^GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only/);
+    assert.equal(info.ingress.router_checks, true);
+    assert.match(info.ingress.note, /^GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: only the router's security check reads tool results/);
   });
+  const dir = await mkdtemp(join(tmpdir(), "unified-file-tools-"));
+  try {
+    const env = {
+      AUDIT_DB: join(dir, "audit.db"),
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_POLICY,
+      GAS_POLICY_ENGINES: "none",
+      GAS_INGRESS: "on",
+      DEFENSECLAW_CONSULT: "off",
+    };
+    assert.throws(
+      () => createUnifiedGateway({ env, exec: okExec }),
+      /GAS_INGRESS=on, but nothing would read tool results: set DEFENSECLAW_CONSULT=enforce .* or GAS_ROUTER_CHECKS=on .* or set GAS_INGRESS=off/,
+    );
+    assert.equal(existsSync(env.AUDIT_DB), false, "refused before the ledger opens");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
   await withGateway({ GAS_INGRESS: "off" }, async ({ mcp }) => {
     const info = JSON.parse(text(await (await mcp()).callTool({ name: "session_info", arguments: {} })));
     assert.equal(info.ingress, null);

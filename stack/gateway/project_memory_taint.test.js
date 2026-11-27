@@ -146,7 +146,13 @@ test("unreviewed project memory taints the session from its start: a write turn 
       const tests = await gw.runTool("pytest -q");
       assert.equal(tests.event.envelope, "ExecuteLocal");
       assert.deepEqual(memoryCited(tests.event), [{ kind: "memory", digest: `sha256:${MEMORY_SHA}` }]);
-      assert.equal(rows("axis.taint").length, 1);
+      const after = rows("axis.taint");
+      assert.equal(after.filter((r) => !r.taint.wrote_on).length, 1, "the memory is recorded once");
+      assert.deepEqual(
+        after.filter((r) => r.taint.wrote_on).map((r) => [r.taint.wrote, r.taint.wrote_on]),
+        [[true, tests.event.lease_id]],
+        "the tainted session's first call that can change files is marked",
+      );
     },
     { GAS_HARNESS_LAUNCH: launchRecord("work_start") },
   );

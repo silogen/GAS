@@ -33,17 +33,20 @@ test("normalizeEnvelope fails closed to ReadOnly on unknown/missing", () => {
   assert.equal(normalizeEnvelope(null), ENVELOPE.ReadOnly);
 });
 
-test("each real envelope resolves to a distinct policy file that matches its pin", () => {
-  const paths = new Set();
+test("each real envelope resolves to a policy file that matches its pin; WriteCapable to ExecuteLocal's", () => {
   for (const env of [ENVELOPE.ReadOnly, ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]) {
-    const p = policyForEnvelope(env);
-    assert.ok(p, `${env} policy file should exist`);
-    paths.add(p);
+    assert.ok(policyForEnvelope(env), `${env} policy file should exist`);
     const v = verifyEnvelopePolicyDigest(env);
     assert.equal(v.ok, true, `${env} digest should match its pin (${v.reason})`);
     assert.equal(v.envelope, env);
   }
-  assert.equal(paths.size, 3, "the three envelopes map to three distinct files");
+  assert.notEqual(policyForEnvelope(ENVELOPE.ReadOnly), policyForEnvelope(ENVELOPE.ExecuteLocal));
+  assert.equal(policyForEnvelope(ENVELOPE.WriteCapable), policyForEnvelope(ENVELOPE.ExecuteLocal));
+  assert.equal(
+    selectPolicyForLease({ envelope: ENVELOPE.WriteCapable }).policyDigest,
+    selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal }).policyDigest,
+    "nothing in the sandbox tells a WriteCapable lease from an ExecuteLocal one",
+  );
 });
 
 test("every Halo policy uses only the placeholders AXIS expands", async () => {
@@ -174,7 +177,7 @@ test("a lease with AXIS capabilities runs under its envelope policy plus them, c
 test("capabilities that cannot be applied give the lease ReadOnly without them", async () => {
   const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-bad-"));
   try {
-    for (const f of ["readonly", "execlocal", "writecapable"]) {
+    for (const f of ["readonly", "execlocal"]) {
       await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(dir, `axis-policy-${f}.yaml`));
       await copyFile(join(HALO, `axis-policy-${f}.digest`), join(dir, `axis-policy-${f}.digest`));
     }

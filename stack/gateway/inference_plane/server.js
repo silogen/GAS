@@ -10,7 +10,10 @@
 // at this proxy instead of directly at Lemonade. Every request is forwarded
 // byte-for-byte to the upstream, except a tool result the ingress screen
 // withholds (GAS_INGRESS=on), which is replaced by a notice, and what
-// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. On the side
+// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. A streamed
+// response comes back as the upstream sent it, plus a ping between events
+// while the upstream is silent (GAS_SSE_PING_MS): Anthropic's ping event on
+// /v1/messages, an SSE comment on the OpenAI wires. On the side
 // it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
 //   1a. release    — place the harness release by the User-Agent; under
@@ -34,6 +37,7 @@
 // llm.request events. The unified gateway passes `onTurnClassified` to feed its
 // in-memory per-turn envelope seam.
 
+import { createHash } from "node:crypto";
 import http from "node:http";
 
 import { ProxyIdentity } from "./identity.js";
@@ -58,7 +62,7 @@ import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
-import { createIngressScreen } from "./ingress_screen.js";
+import { assertIngressReadable, createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
   ingressConfig,
@@ -110,6 +114,12 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
 
 const USAGE_POLICY_TEXT = /usage[\s-]*policy/i;
 const USAGE_POLICY_LOG_CHARS = 400;
+
+const SSE_PING = 'event: ping\ndata: {"type": "ping"}\n\n';
+// An OpenAI client decodes every event as a chunk of its wire, so it gets an
+// SSE comment instead, which every SSE parser skips.
+const SSE_COMMENT_PING = ": ping\n\n";
+const NO_KEEPALIVE = { sent() {}, stop() {} };
 
 // A usage-policy refusal is a 400 whose provider error message says so.
 // Anthropic and Bedrock put that text on error.message; an AWS body uses a
@@ -201,6 +211,7 @@ export function createInferenceProxy({
   onNativeCalls = null,
 } = {}) {
   assertSessionSeam(env);
+  assertIngressReadable(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
@@ -233,7 +244,11 @@ export function createInferenceProxy({
       model: env.GAS_RESPONSES_MODEL || "",
       namespaces: String(env.GAS_RESPONSES_NAMESPACES || "keep").trim(),
     },
+    ssePingMs: env.GAS_SSE_PING_MS == null || String(env.GAS_SSE_PING_MS).trim() === "" ? 15_000 : Number(env.GAS_SSE_PING_MS),
   };
+  if (!Number.isInteger(cfg.ssePingMs) || cfg.ssePingMs < 0) {
+    throw new Error(`GAS_SSE_PING_MS must be a whole number of ms (0: no ping), got ${env.GAS_SSE_PING_MS}`);
+  }
   if (!["keep", "expand"].includes(cfg.responses.namespaces)) {
     throw new Error(`GAS_RESPONSES_NAMESPACES must be keep|expand, got ${cfg.responses.namespaces}`);
   }
@@ -491,15 +506,17 @@ export function createInferenceProxy({
         return;
       }
       if (harnessInVm && !isCountTokens(req, url)) {
-        await refuseOffChannel(res, url, "the session channel carries message requests only");
+        await refuseOffChannel(req, res, url, bodyBuf, "the session channel carries message requests only");
         return;
       }
       // In every mode, keep included: what GAS cannot govern is refused and
       // recorded. Only reads and count_tokens pass, unrecorded.
       if (!isRead(req) && !isCountTokens(req, url)) {
         await refuseOffChannel(
+          req,
           res,
           url,
+          bodyBuf,
           `GAS governs model calls on ${wirePaths(wires).join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded` +
             (wireFor(url)?.optIn ? `: set ${wireFor(url).optIn} to an upstream that serves it to govern it` : ""),
         );
@@ -943,12 +960,20 @@ export function createInferenceProxy({
     if (providerRefusal) {
       /* the one line is already written */
     } else if (translate && upstream.ok) {
+      // The whole OpenAI stream is read before it is translated, so a stream
+      // starts at once and pings while it is read.
+      let keepalive = NO_KEEPALIVE;
+      if (upstreamIsSSE) {
+        resHeaders["content-type"] = "text/event-stream";
+        res.writeHead(upstream.status, resHeaders);
+        keepalive = sseKeepalive(res);
+      }
       const oaiRaw = await upstream.text().catch(() => "");
+      keepalive.stop();
       let clientBody;
       if (upstreamIsSSE) {
         const meta = {};
         clientBody = openAISSEtoAnthropic(oaiRaw, reqInfo.model, meta);
-        resHeaders["content-type"] = "text/event-stream";
         parsed = parseAnthropicSSE(clientBody);
         if (!parsed.completionText && meta.completionText) parsed.completionText = meta.completionText;
       } else {
@@ -962,8 +987,8 @@ export function createInferenceProxy({
           const src = extractResponseJson(oai);
           if (src.completionText) parsed.completionText = src.completionText;
         }
+        res.writeHead(upstream.status, resHeaders);
       }
-      res.writeHead(upstream.status, resHeaders);
       if (nativeHold) {
         const held = upstreamIsSSE
           ? await nativeHold.relaySse([clientBody], (text) => res.write(text))
@@ -1017,7 +1042,8 @@ export function createInferenceProxy({
       }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
+      const ping = wire.id === "anthropic-messages" ? SSE_PING : SSE_COMMENT_PING;
+      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null, upstreamIsSSE, ping);
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -1079,18 +1105,35 @@ export function createInferenceProxy({
     return { raw: JSON.stringify(held.message), calls: held.calls };
   }
 
+  // A harness retries a refused request by sending the same bytes again: in
+  // the same turn it gets the same answer and no second row. Another URL, its
+  // query included, or any other body, if only its model or tools differ, is
+  // recorded.
+  const refusedRecorded = new Set();
+  const REFUSED_KEPT = 64;
+  function refusalRecorded(turn, method, url, bodyBuf) {
+    const digest = createHash("sha256").update(bodyBuf).digest("hex");
+    const key = `${turn}\0${method}\0${url}\0${digest}`;
+    if (refusedRecorded.has(key)) return true;
+    refusedRecorded.add(key);
+    if (refusedRecorded.size > REFUSED_KEPT) refusedRecorded.delete(refusedRecorded.values().next().value);
+    return false;
+  }
+
   // Lemonade's admin API (pull, delete, load, unload, install) would act on the
   // host for the harness, and another API's model call would go up unstripped
   // and unrecorded.
-  async function refuseOffChannel(res, url, message) {
+  async function refuseOffChannel(req, res, url, bodyBuf, message) {
     await ensureStarted();
-    emitLlmRequest({
+    const endpoint = url.split("?")[0];
+    const trace = traceState.ensure();
+    if (!refusalRecorded(trace.turn, req.method, url, bodyBuf)) emitLlmRequest({
       identity, seq: identity.nextSeq(),
-      model: "unknown", endpoint: url.split("?")[0], stream: false,
+      model: "unknown", endpoint, stream: false,
       messages: null, promptChars: null, decision: "block",
       result: { status: 404, durationMs: 0 },
       routing: { enabled: false, reachable: false, tier: "local", upstream: null },
-      trace: traceState.ensure(), gpu: null, lineage: requestLineage(),
+      trace, gpu: null, lineage: requestLineage(),
     });
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({
@@ -1101,7 +1144,37 @@ export function createInferenceProxy({
 
   // `rewriter` ({ push(text), end() }, responses.js namespaceRestorer) hands
   // back what to write in place of what came.
-  async function streamAndCollect(upstream, res, rewriter = null) {
+  // A local model can think for minutes and send nothing meanwhile (Lemonade
+  // drops Qwen3's thinking from the stream), and the harness gives up on a
+  // silent stream and sends the request again. Pings go only between events
+  // and never into what is recorded.
+  function sseKeepalive(res, ping = SSE_PING) {
+    if (!cfg.ssePingMs) return NO_KEEPALIVE;
+    let between = true;
+    let tail = "";
+    let timer = null;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (between && !res.writableEnded) res.write(ping);
+        arm();
+      }, cfg.ssePingMs);
+    };
+    arm();
+    return {
+      // An event's blank line can end across two reads.
+      sent(buf) {
+        tail = (tail + buf.subarray(-4).toString("latin1")).slice(-4);
+        between = tail.endsWith("\n\n") || tail.endsWith("\r\n\r\n");
+        arm();
+      },
+      stop() {
+        clearTimeout(timer);
+      },
+    };
+  }
+
+  async function streamAndCollect(upstream, res, rewriter = null, sse = false, ping = SSE_PING) {
     const chunks = [];
     if (!upstream.body) {
       let txt = await upstream.text().catch(() => "");
@@ -1112,11 +1185,13 @@ export function createInferenceProxy({
     }
     const reader = upstream.body.getReader();
     const decoder = rewriter ? new TextDecoder() : null;
+    const keepalive = sse ? sseKeepalive(res, ping) : NO_KEEPALIVE;
     const send = (out) => {
       if (!out) return;
       const buf = Buffer.from(out);
       chunks.push(buf);
       res.write(buf);
+      keepalive.sent(buf);
     };
     try {
       for (;;) {
@@ -1129,6 +1204,7 @@ export function createInferenceProxy({
       /* client/upstream hangup: end with what we have */
     }
     if (rewriter) send(rewriter.push(decoder.decode()) + rewriter.end());
+    keepalive.stop();
     res.end();
     return Buffer.concat(chunks).toString("utf8");
   }

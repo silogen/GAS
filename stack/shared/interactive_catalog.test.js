@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { classifyTurn } from "../gateway/inference_plane/turn_classify.js";
+import { catalogNamesWeb } from "../gateway/web_fetch.js";
 import {
   SHIPPED_CATALOGS,
   defaultCatalogPath,
@@ -40,18 +41,36 @@ test("the interactive catalog loads and its pin matches", () => {
   assert.equal(pinnedDigest(INTERACTIVE.replace(/\.json$/, ".digest")), digestFile(INTERACTIVE));
 });
 
-test("only Publish waits for an approver, and only Publish has egress", () => {
+test("only Publish waits for an approver; Publish pushes, Research reads production's documentation sites", () => {
   const catalog = loadCatalogFile(INTERACTIVE);
   const held = catalog.rows.filter((r) => r.approval === "require_approval").map((r) => r.label);
   assert.deepEqual(held, ["Publish"]);
+  const production = loadCatalogFile(shippedCatalogPath("production"));
+  const productionWeb = production.rows.find((r) => r.label === "Research").egress;
+  assert.deepEqual(productionWeb.map((e) => e.audience), ["web"]);
   for (const row of catalog.rows) {
     if (row.label === "Publish") assert.deepEqual(row.egress, [{ audience: "github", scopes: ["repo.push"] }]);
-    else assert.deepEqual(row.egress, [], row.label);
+    else if (row.label === "Research") {
+      assert.deepEqual(row.egress, productionWeb);
+      assert.equal(row.approval, "allow");
+      assert.equal(row.envelope, "ReadOnly");
+      for (const item of row.egress) assert.deepEqual(item.trusted, item.sites, "every site is trusted, so a page does not taint");
+    } else assert.deepEqual(row.egress, [], row.label);
   }
   assert.equal(catalog.rows.some((r) => r.label === "Remediation"), false);
   const dev = catalog.rows.find((r) => r.label === "Development");
   assert.equal(dev.envelope, "ExecuteLocal");
   assert.deepEqual(dev.axis, ["rocm"], "Testing's rocm moves to Development");
+});
+
+test("a fresh install serves web_fetch: a documentation question folds Research, with its web item, into the turn without a hold", () => {
+  const catalog = loadCatalogFile(INTERACTIVE);
+  assert.equal(catalogNamesWeb(catalog), true);
+  const read = decideBroker({ catalog, jev: scored({ Investigation: 0.2, Development: 0.1, Research: 0.95, Publish: 0.1 }) });
+  assert.deepEqual(heldLabels(read), []);
+  const research = read.decisions.find((d) => d.label === "Research");
+  assert.equal(research.action, "fold");
+  assert.deepEqual(research.egress.map((e) => e.audience), ["web"]);
 });
 
 test("a code change mints Development without a hold; a push is held", () => {

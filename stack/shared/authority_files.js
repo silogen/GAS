@@ -15,7 +15,8 @@ import { leaseLimitsPath } from "./lease_limits.js";
 import { digestFile } from "./policy_digest.js";
 import { MANIFEST_KIND, OPTIONAL_FILES, loadAuthority } from "./authority_manifest.js";
 
-/** name -> path, for every file a manifest can name. */
+/** name -> path, for every file a manifest can name. envelope/WriteCapable
+ *  names ExecuteLocal's policy, which WriteCapable leases run under. */
 export function authorityFilePaths(env = process.env) {
   const dir = policyDir(env);
   return new Map([

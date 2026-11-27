@@ -194,6 +194,30 @@ export function decideBroker({ catalog, jev, consult = null }) {
 
 export const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
 
+/** The llm selector's pick that its cross-check did not confirm
+ *  (shared/llm_selector.js, cross_check.granted null) is held for an approver
+ *  as the row it names, not dropped to ReadOnly. A veto, a confirmed or
+ *  narrowed pick, and a pick of a ReadOnly row are returned as they came. */
+export function holdUnconfirmed(decided, catalog, crossCheck) {
+  if (decided?.outcome !== "decide" || !crossCheck?.label || crossCheck.granted) return decided;
+  const row = catalogByLabel(catalog).get(crossCheck.label);
+  if (!row || (ENVELOPE_RANK[row.envelope] ?? 0) <= ENVELOPE_RANK.ReadOnly) return decided;
+  const held = {
+    label: row.label,
+    noul: 1,
+    selected: true,
+    action: "require_approval",
+    mint: false,
+    envelope: row.envelope,
+    egress: normalizeEgress(row.egress),
+    axis: normalizeAxis(row.axis),
+    authority_boundary: row.authority_boundary === true,
+    reason: "cross_check_unconfirmed",
+    role_id: row.role_id,
+  };
+  return { ...decided, decisions: [...decided.decisions.filter((d) => d.label !== row.label), held] };
+}
+
 /** True when `child` is no wider than `parent`. Missing parent = no cap. */
 export function envelopeWithin(parent, child) {
   if (!parent) return true;

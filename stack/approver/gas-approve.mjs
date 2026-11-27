@@ -16,7 +16,8 @@
 //                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
 //   gas-approve answer <approval_id> <answer>
-//   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
+//   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox;
+//                                           exits 1 unless a gateway says it held the session
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
@@ -86,6 +87,13 @@ function age(sec) {
 // The classifier is evidence, not a verdict on safety: it either flagged the
 // content or did not.
 const CLASSIFIER = { flagged: "classifier flagged it", no_flag: "classifier: no flag", no_answer: "classifier: no answer" };
+// How an earlier session's taint reached this one (shared/work_taint.js).
+const CARRIED = {
+  files: "changed after taint: yes, it ran calls that could change the work's files",
+  conversation: "changed after taint: no; this session continues its conversation",
+  "files+conversation": "changed after taint: yes, and this session continues its conversation",
+  unknown: "changed after taint: not recorded, so taken as yes",
+};
 
 function printRequester(r) {
   if (r) console.log(`    asked by ${r.user ?? "?"} (uid ${r.uid ?? "?"}, ${r.source ?? "unknown"})`);
@@ -106,6 +114,11 @@ function printTaint(t, id, kind = "turn") {
   for (const e of t.evidence ?? []) {
     const why = e.consult_reason ? ` (${shown(e.consult_reason)})` : "";
     console.log(`      ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
+  }
+  for (const s of t.inherited ?? []) {
+    console.log(`      inherited from session ${shown(s.session)} on this work: ${s.reasons.join(", ") || "?"} from ${s.tools.map(shown).join(", ") || "unknown tool"}`);
+    console.log(`        ${CARRIED[s.carried_by?.join("+")] ?? CARRIED.unknown}`);
+    for (const e of s.evidence ?? []) console.log(`        ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}`);
   }
   if (kind === "turn" || kind === "plan") {
     console.log(`    clear with: gas-approve approve ${id}${kind === "plan" ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
@@ -129,8 +142,8 @@ else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reas
 else usage();
 
 try {
-  // An approve that clears a taint is answered once the gateway says what it did.
-  const reply = await requestOnce(socketPath, msg, msg.clear_taint ? { timeoutMs: 15000 } : {});
+  // An approve that clears a taint, and a stop, are answered once the gateway says what it did.
+  const reply = await requestOnce(socketPath, msg, msg.clear_taint || msg.op === "stop" ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
@@ -173,7 +186,11 @@ try {
       printTaint(p.taint, p.approval_id);
     }
   } else if (cmd === "stop") {
-    console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
+    if (reply.stopped !== true) {
+      console.error(`gas-approve: the approver did not confirm stopping ${arg}`);
+      process.exit(1);
+    }
+    console.log(`stopped ${arg}: ${reply.revoked} lease(s) revoked`);
   } else if (cmd === "answer") {
     console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {

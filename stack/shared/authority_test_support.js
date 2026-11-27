@@ -16,7 +16,7 @@ import { policyDir } from "./envelope_policy.js";
 import { digestFile } from "./policy_digest.js";
 import { newKey, signFiles } from "../scripts/sign_authority_manifest.mjs";
 
-const POLICY_FILES = ["axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable", "axis-capabilities", "lease-limits"];
+const POLICY_FILES = ["axis-policy-readonly", "axis-policy-execlocal", "axis-capabilities", "lease-limits"];
 export const TEST_KEY_ID = "gas-test-key";
 
 export function authorityFixture(t, { version = 1, minVersion = null } = {}) {

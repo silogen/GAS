@@ -1,6 +1,6 @@
 {
   "source": "interactive-catalog",
-  "note": "The developer desk's catalog (install_service_accounts.sh --catalog interactive, the default of a fresh install). Changing, building and testing code in the workspace is ExecuteLocal with no approval: inside the sandbox WriteCapable grants nothing more, and nothing leaves the VM. Publish keeps its approver. No Remediation row: applying a fix to production is deskside.catalog.json's, the catalog for unattended jobs. Policy-engine holds and taint apply as under any catalog. Publish names no repository; with a GitHub App the installer pins it (--publish-repo, --publish-repository-id, --publish-ref).",
+  "note": "The developer desk's catalog (install_service_accounts.sh --catalog interactive, the default of a fresh install). Changing, building and testing code in the workspace is ExecuteLocal with no approval: inside the sandbox WriteCapable grants nothing more, and nothing leaves the VM. Research reads the same documentation sites as the production catalog's (web_fetch, on the host). Publish keeps its approver. No Remediation row: applying a fix to production is deskside.catalog.json's, the catalog for unattended jobs. Policy-engine holds and taint apply as under any catalog. Publish names no repository; with a GitHub App the installer pins it (--publish-repo, --publish-repository-id, --publish-ref).",
   "rows": [
     {
       "role_id": 0,
@@ -28,7 +28,24 @@
       "envelope": "ReadOnly",
       "authority_boundary": false,
       "approval": "allow",
-      "egress": []
+      "egress": [
+        {
+          "audience": "web",
+          "sites": [
+            "https://docs.python.org/3/",
+            "https://developer.mozilla.org/en-US/docs/",
+            "https://nodejs.org/api/",
+            "https://rocm.docs.amd.com/"
+          ],
+          "trusted": [
+            "https://docs.python.org/3/",
+            "https://developer.mozilla.org/en-US/docs/",
+            "https://nodejs.org/api/",
+            "https://rocm.docs.amd.com/"
+          ],
+          "pages": "allow"
+        }
+      ]
     },
     {
       "role_id": 3,

@@ -181,17 +181,22 @@ test("a policy that fails its pin is not run", async () => {
   await withStateRoot(async (stateRoot) => {
     const dir = await mkdtemp(join(tmpdir(), "policy-probe-pins-"));
     try {
-      for (const f of ["readonly", "writecapable"]) {
-        await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(dir, `axis-policy-${f}.yaml`));
-        await copyFile(join(HALO, `axis-policy-${f}.digest`), join(dir, `axis-policy-${f}.digest`));
-      }
+      await copyFile(join(HALO, "axis-policy-readonly.yaml"), join(dir, "axis-policy-readonly.yaml"));
+      await copyFile(join(HALO, "axis-policy-readonly.digest"), join(dir, "axis-policy-readonly.digest"));
       await copyFile(join(HALO, "axis-policy-execlocal.digest"), join(dir, "axis-policy-execlocal.digest"));
       await writeFile(join(dir, "axis-policy-execlocal.yaml"), "version: 1\nname: swapped\n");
       const axis = fakeAxis();
       const results = await probeEnvelopePolicies({ env: { AXIS_POLICY_DIR: dir }, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1 });
-      assert.deepEqual(results[1].findings, ["pin_mismatch"]);
-      assert.equal(results[1].ok, false);
-      assert.deepEqual(axis.calls.map((c) => basename(c.policyPath)), ["axis-policy-readonly.yaml", "axis-policy-writecapable.yaml"]);
+      assert.deepEqual(
+        results.map((r) => [r.name, r.ok, r.findings]),
+        [
+          ["ReadOnly", true, []],
+          ["ExecuteLocal", false, ["pin_mismatch"]],
+          ["WriteCapable", false, ["pin_mismatch"]],
+        ],
+        "WriteCapable runs under ExecuteLocal's policy, so it fails the same pin",
+      );
+      assert.deepEqual(axis.calls.map((c) => basename(c.policyPath)), ["axis-policy-readonly.yaml"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -36,6 +36,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.export_escape, "export_escape");
   assert.equal(BLOCK_REASON.export_symlink, "export_symlink");
   assert.equal(BLOCK_REASON.export_too_many, "export_too_many");
+  assert.equal(BLOCK_REASON.export_needs_development, "export_needs_development");
   assert.equal(BLOCK_REASON.conflicting_intent, "conflicting_intent");
   assert.equal(BLOCK_REASON.lease_expired, "lease_expired");
   assert.equal(BLOCK_REASON.lease_completed, "lease_completed");
@@ -53,6 +54,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "cross_lease_state",
     "egress_refused",
     "export_escape",
+    "export_needs_development",
     "export_symlink",
     "export_too_many",
     "guard_unavailable",

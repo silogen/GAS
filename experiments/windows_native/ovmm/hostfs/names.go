@@ -16,16 +16,30 @@ package hostfs
 import (
 	"regexp"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // gitData are the entries of a .git directory git only reads as data.
 var gitData = []string{"HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG",
 	"description", "index", "packed-refs", "objects", "refs", "logs"}
 
-// agentConfigDirs configure tools that run commands.
-var agentConfigDirs = []string{".claude", ".cursor", ".codex", ".gemini", ".devcontainer"}
+// toolConfigDirs configure tools that run commands: agents, dev containers,
+// and editors (a .vscode/settings.json can name an interpreter or a terminal
+// profile, .idea/watcherTasks.xml runs a program when a file changes).
+var toolConfigDirs = []string{".claude", ".cursor", ".codex", ".gemini", ".devcontainer", ".vscode", ".idea"}
 
 var refusedFiles = []string{".envrc", ".mcp.json", ".mise.toml"}
+
+// refusedSuffixes are files that carry editor tasks and run configurations of
+// their own, at any depth, and Python bytecode: host Python runs an unchecked
+// hash-based .pyc in place of the source beside it, and a lone mod.pyc where
+// no mod.py is (paths.rs is_bytecode_file).
+var refusedSuffixes = []string{".code-workspace", ".run.xml", ".pyc", ".pyo"}
+
+// refusedDirs hold only what refusedSuffixes refuses, refused whole.
+var refusedDirs = []string{"__pycache__"}
 
 var (
 	shortName = regexp.MustCompile(`~[0-9]`)
@@ -68,37 +82,62 @@ func PortableName(name string) bool {
 	return !shortName.MatchString(name) && !device.MatchString(name)
 }
 
-// Refused mirrors export.rs is_refused_path, comparing names without case.
+// Refused mirrors export.rs is_refused_path: every name is folded, then
+// compared as it is.
 func Refused(parts []string) bool {
-	if len(parts) > 0 && anyFold(refusedFiles, parts[len(parts)-1]) {
-		return true
+	folded := make([]string, len(parts))
+	for i, p := range parts {
+		folded[i] = fold(p)
 	}
-	for i, part := range parts {
-		if anyFold(agentConfigDirs, part) {
+	if len(folded) > 0 {
+		last := folded[len(folded)-1]
+		if anyFold(refusedFiles, last) {
 			return true
 		}
-		if i+1 < len(parts) {
-			next := parts[i+1]
-			if strings.EqualFold(part, ".git") && !anyFold(gitData, next) {
+		for _, s := range refusedSuffixes {
+			if strings.HasSuffix(last, s) {
 				return true
 			}
-			if strings.EqualFold(part, ".vscode") && (strings.EqualFold(next, "tasks.json") || strings.EqualFold(next, "launch.json")) {
-				return true
-			}
+		}
+	}
+	for i, part := range folded {
+		if anyFold(toolConfigDirs, part) || anyFold(refusedDirs, part) || virtualEnv(part) {
+			return true
+		}
+		if i+1 < len(folded) && part == ".git" && !anyFold(gitData, folded[i+1]) {
+			return true
 		}
 	}
 	return false
 }
 
+// virtualEnv mirrors export.rs is_virtual_env: the registry hop installs into
+// .venv or .venv-<name>, and its packages' code stays in the sandbox: on the
+// host, an editor that picks up the environment would run its .pth files.
+func virtualEnv(part string) bool {
+	p := fold(part)
+	return p == ".venv" || strings.HasPrefix(p, ".venv-")
+}
+
+// fold mirrors export.rs fold, Rust's to_uppercase then to_lowercase: the
+// full Unicode mappings, so ß is ss and the ligature ﬆ is st, as well as a
+// Kelvin sign k and a long s s, as a casefolded directory opens them. Go's
+// strings.ToUpper maps one rune to one and leaves ß and ﬆ as they are.
+func fold(name string) string {
+	return cases.Lower(language.Und).String(cases.Upper(language.Und).String(name))
+}
+
 // refusedFile mirrors export.rs is_refused_file: a regular file named .git
 // is a gitdir redirect.
 func refusedFile(parts []string) bool {
-	return len(parts) > 0 && strings.EqualFold(parts[len(parts)-1], ".git")
+	return len(parts) > 0 && fold(parts[len(parts)-1]) == ".git"
 }
 
+// anyFold reports whether name is one of set, both folded.
 func anyFold(set []string, name string) bool {
+	name = fold(name)
 	for _, s := range set {
-		if strings.EqualFold(s, name) {
+		if fold(s) == name {
 			return true
 		}
 	}

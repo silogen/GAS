@@ -1226,7 +1226,7 @@ test("handleRun: Publish lease cannot export; sibling path is not nameable", asy
       exec: noExec,
     });
     assert.equal(fromPub.ran, false);
-    assert.equal(fromPub.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(fromPub.event.block_reason, BLOCK_REASON.export_needs_development);
 
     await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
     await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
@@ -1608,6 +1608,118 @@ test("refusals: a push with nothing exported, or with no credential proxy, says 
   }
 });
 
+test("refusals: an export from a Publish or a read-only lease names the turn it needs, packs nothing, and a Development lease still exports", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-export-turn-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({
+      command_id: "mint:L-RO",
+      op: LEASE_OP.mint,
+      lease_id: "L-RO",
+      parent_lease_id: "L-ROOT",
+      envelope: ENVELOPE.ReadOnly,
+      egress: [],
+    });
+    const stateRoot = join(dir, "state");
+    let synced = 0;
+    const exportFrom = async (lease_id) => {
+      await mkdir(join(stateRoot, lease_id), { recursive: true });
+      await writeFile(join(stateRoot, lease_id, "rings.py"), "fixed\n");
+      return handleRun({
+        command: "export rings.py",
+        identity: childIdentity(`sess-${lease_id}`, lease_id, "L-ROOT"),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        syncLease: async () => {
+          synced += 1;
+          return { ok: true };
+        },
+        exec: noExec,
+      });
+    };
+    const why =
+      "an export runs only in a turn that changes the project's files and cannot push, not in one that pushes or only reads; " +
+      "ask for the export in a turn of its own (the session carries on), then push in a later turn; command was not run";
+
+    for (const [lease_id, envelope] of [["L-PUB", "WriteCapable"], ["L-RO", "ReadOnly"]]) {
+      const out = await exportFrom(lease_id);
+      assert.equal(out.ran, false, lease_id);
+      assert.equal(out.event.decision, "block", lease_id);
+      assert.equal(out.event.outcome, "not_run", lease_id);
+      assert.equal(out.event.block_reason, BLOCK_REASON.export_needs_development, lease_id);
+      assert.equal(out.mcpText, `[blocked] export needs a development turn under ${envelope}: ${why}`);
+      assert.equal(shortOfEnvelope(out), false, "approving the turn would not let it export");
+    }
+    assert.equal(synced, 0, "a refused export packs nothing");
+    assert.equal(sink.campaignPublishExport("L-ROOT", "git://example/dest.git").ok, false, "a refused export freezes nothing");
+
+    const dev = await exportFrom("L-TEST");
+    assert.equal(dev.ran, true);
+    assert.equal(dev.result.stdout, "exported rings.py");
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: an export on a held turn's ReadOnly lease waits for the approver when the approved lease could export, and names the turn it needs when it could not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-export-held-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({
+      command_id: "mint:L-HELD",
+      op: LEASE_OP.mint,
+      lease_id: "L-HELD",
+      parent_lease_id: "L-ROOT",
+      envelope: ENVELOPE.ReadOnly,
+      egress: [],
+    });
+    const stateRoot = join(dir, "state");
+    await mkdir(join(stateRoot, "L-HELD"), { recursive: true });
+    await writeFile(join(stateRoot, "L-HELD", "notes.md"), "notes\n");
+    let synced = 0;
+    const exportHeld = (held) => {
+      const identity = childIdentity("sess-held", "L-HELD", "L-ROOT");
+      identity.held = { turn: 1, since: 1_700_000_000, approval_id: "a1", ...held };
+      return handleRun({
+        command: "export notes.md",
+        identity,
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        syncLease: async () => {
+          synced += 1;
+          return { ok: true };
+        },
+        exec: noExec,
+      });
+    };
+    const wait = "turn 1 asked for WriteCapable (Remediation) and is held for approval since 2023-11-14T22:13:20Z: wait for the approver's decision, then try again";
+
+    const write = await exportHeld({ envelope: "WriteCapable", category: "Remediation", egress: [], state: "pending" });
+    assert.equal(write.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(write.mcpText, `[blocked] egress refused under ReadOnly: this lease cannot export; ${wait}; command was not run`);
+
+    const push = await exportHeld({ envelope: "WriteCapable", category: "Publish", egress: githubDest, state: "pending" });
+    assert.equal(push.event.block_reason, BLOCK_REASON.export_needs_development, "approved, a push turn still cannot export");
+    assert.equal(shortOfEnvelope(push), false);
+
+    const denied = await exportHeld({ envelope: "WriteCapable", category: "Remediation", egress: [], state: "denied" });
+    assert.equal(denied.event.block_reason, BLOCK_REASON.export_needs_development, "no approval is coming");
+    assert.equal(synced, 0, "a refused export packs nothing");
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: an admission refusal names the envelope and the taint in force", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-admission-"));
   try {
@@ -1813,6 +1925,16 @@ test("refusals: in a held turn a failed command names the hold, and says to wait
     assert.match(await last(hold("no_approver")), /which needs an approver's decision, and no approver service is set: the turn stays ReadOnly\]$/);
     assert.match(await last(hold("mint_failed")), /and the approval did not widen it \(mint_failed\): the turn stays ReadOnly\]$/);
     assert.equal(await last(null), "[envelope ReadOnly: read-only workspace, no network]");
+
+    const unconfirmed = (state, extra) => ({ turn: 3, envelope: "ExecuteLocal", category: "Development", state, since, approval_id: "a-2", why: "cross_check", ...extra });
+    assert.equal(
+      await last(unconfirmed("pending", { other: "Investigation", failed: false })),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development) and is held for approval since 2026-11-04T05:08:11Z, as the cross-check did not confirm Development (it picked Investigation): wait for the approver's decision, then try again]",
+    );
+    assert.equal(
+      await last(unconfirmed("no_approver", { other: null, failed: true })),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for ExecuteLocal (Development), as the cross-check of Development failed, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly]",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1859,5 +1981,17 @@ test("refusals: a failed command names the taint it was admitted under, not one 
 
 test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
   assert.equal(describeClassification(null), null);
-  assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+  assert.equal(describeClassification({ turn: 4, why: "timed_out" }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
+});
+
+test("describeClassification: each other way a turn ends up ReadOnly without a row says which", () => {
+  const says = (c) => describeClassification({ turn: 5, ...c });
+  assert.equal(says({ why: "failed" }), "turn 5: classification failed, so this turn is ReadOnly");
+  assert.equal(
+    says({ why: "unset" }),
+    "turn 5: no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
+  );
+  assert.equal(says({ why: "empty" }), "turn 5: the request had no text to classify, so this turn is ReadOnly");
+  assert.equal(says({ why: "consult_veto" }), "turn 5: the prompt check vetoed what was asked, so this turn is ReadOnly");
+  assert.equal(says({ why: "no_row" }), "turn 5: no catalog row matched what was asked, so this turn is ReadOnly");
 });

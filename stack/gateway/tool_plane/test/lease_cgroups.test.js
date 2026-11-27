@@ -33,7 +33,6 @@ const LIMITS = `version: 1
 envelopes:
   ReadOnly: { tasks: 256, memory_mb: 8192, cpus: 4 }
   ExecuteLocal: { tasks: 2048, memory_mb: 32768, cpus: 16 }
-  WriteCapable: { tasks: 2048, memory_mb: 32768, cpus: 16 }
 `;
 
 function withDir(fn) {
@@ -356,10 +355,12 @@ test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets 
   withDir((dir) => {
     assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: dir }, "ReadOnly"), { values: null, refused: null });
     const limited = limitsDir(dir);
-    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: limited }, "ExecuteLocal"), {
-      values: { tasks: 2048, memory_mb: 32768, cpus: 16 },
-      refused: null,
-    });
+    for (const envelope of ["ExecuteLocal", "WriteCapable"]) {
+      assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: limited }, envelope), {
+        values: { tasks: 2048, memory_mb: 32768, cpus: 16 },
+        refused: null,
+      });
+    }
     assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: limited, GAS_LEASE_LIMITS: "off" }, "ReadOnly"), { values: null, refused: null });
 
     const edited = mkdtempSync(join(dir, "edited-"));

@@ -11,7 +11,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -19,6 +19,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { COMPACTION_INSTRUCTION } from "./inference_plane/anthropic.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
+import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { lineageReport } from "../shared/lineage_report.js";
 
 const okExec = async () => ({
@@ -30,6 +31,9 @@ const CLAUDE = { name: "claude-code", version: "2.1.121" };
 async function withGateway(fn, { commands = [] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "unified-lineage-"));
   const api = await startFakeAnthropic({ commands });
+  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const tokenFile = join(dir, "dc.token");
+  await writeFile(tokenFile, dc.token);
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
     AXIS_WORKSPACE: dir,
@@ -43,7 +47,9 @@ async function withGateway(fn, { commands = [] } = {}) {
     LEMON_TRANSLATE_LOCAL: "0",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GAS_INGRESS: "on",
-    DEFENSECLAW_CONSULT: "off",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: tokenFile,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
@@ -69,6 +75,7 @@ async function withGateway(fn, { commands = [] } = {}) {
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
     await api.close();
+    await dc.close();
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -186,7 +193,7 @@ async function compactionOpensNoTurn(trailing) {
       assert.deepEqual([r.trace_id, r.lease_id], [first.trace_id, first.lease_id], `request ${r.request.seq} stays in the user's turn`);
     }
     assert.notEqual(requests[6].trace_id, first.trace_id);
-    assert.notEqual(requests[6].lease_id, first.lease_id);
+    assert.equal(requests[6].lease_id, first.lease_id, "the second prompt asks for the first one's authority, so it keeps the lease");
 
     const screened = rows("llm.ingress").filter((r) => r.ingress.tool === "compaction_summary");
     assert.deepEqual(screened.map((r) => [r.request_seq, r.ingress.source_class]), [[4, "workspace"]]);

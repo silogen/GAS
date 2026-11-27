@@ -120,6 +120,10 @@ const EXPORT_REFUSAL = {
   not_a_file: (path) => `${exportPath(path)} is not a regular file; export the files themselves, not a directory`,
 };
 
+const EXPORT_TURN =
+  "an export runs only in a turn that changes the project's files and cannot push, not in one that pushes or only reads; " +
+  "ask for the export in a turn of its own (the session carries on), then push in a later turn";
+
 // What a command that ran and failed is told it ran under.
 const ENVELOPE_LIMIT = {
   [ENVELOPE.ReadOnly]: "read-only workspace, no network",
@@ -136,23 +140,40 @@ const utc = (at) => (Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISO
 export function describeHold(held) {
   if (!held) return null;
   const asked = `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  const unconfirmed =
+    held.why === "cross_check"
+      ? held.failed
+        ? `, as the cross-check of ${held.category} failed`
+        : `, as the cross-check did not confirm ${held.category} (it picked ${held.other ?? "no row"})`
+      : "";
   if (held.state === "pending") {
     const since = utc(held.since);
-    return `${asked} and is held for approval${since ? ` since ${since}` : ""}: wait for the approver's decision, then try again`;
+    return `${asked} and is held for approval${since ? ` since ${since}` : ""}${unconfirmed}: wait for the approver's decision, then try again`;
   }
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
     denied: "and the approver denied it",
     expired: "and its approval expired with no decision",
   }[held.state];
-  return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
+  return `${asked}${unconfirmed}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
-/** The current turn's classification timed out, so it runs ReadOnly without a
- *  hold (identity.classification). Null when the classifier answered. */
+const READ_ONLY_WHY = {
+  timed_out: "classification did not answer in time",
+  unset: "no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE)",
+  empty: "the request had no text to classify",
+  failed: "classification failed",
+  consult_veto: "the prompt check vetoed what was asked",
+  no_row: "no catalog row matched what was asked",
+};
+
+/** Why the current turn runs ReadOnly without a hold (identity.classification,
+ *  from turn_classify readOnlyWhy). Null when a catalog row made it ReadOnly,
+ *  or wider. */
 export function describeClassification(classification) {
   if (!classification) return null;
-  return `turn ${classification.turn}: classification did not answer in time, so this turn is ReadOnly`;
+  const { turn, why } = classification;
+  return `turn ${turn}: ${READ_ONLY_WHY[why] ?? "classification picked no row"}, so this turn is ReadOnly`;
 }
 
 const DENIED = /permission denied|read-only file system|operation not permitted/i;
@@ -229,6 +250,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] export symlink", { why: EXPORT_REFUSAL[blockReason](extra.exportPath) });
   }
   if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many", { why: EXPORT_REFUSAL[blockReason]() });
+  if (blockReason === BLOCK_REASON.export_needs_development) {
+    return say("[blocked] export needs a development turn", { why: EXPORT_TURN });
+  }
   if (blockReason === BLOCK_REASON.receipt_unbound) {
     return say("[blocked] receipt unbound", { why: "the broker gave no receipt bound to this call's id and command" });
   }
@@ -830,8 +854,17 @@ export async function handleRun({
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
-    if (!lease || !canExportFromLease(lease)) {
+    if (!lease?.lease_id) {
       return refuseEgress("cannot_export");
+    }
+    if (!canExportFromLease(lease)) {
+      // Approved, a pending turn that asked for a lease that may export could
+      // export: it is told to wait for its approver, not to ask in another turn.
+      const held = identity.held;
+      const approvalExports =
+        held?.state === "pending" &&
+        canExportFromLease({ lease_id: held.approval_id ?? "held", envelope: held.envelope, egress: held.egress ?? [] });
+      return approvalExports ? refuseEgress("cannot_export") : refusePack(BLOCK_REASON.export_needs_development);
     }
     if (!cwd || !stateRoot || !receipt?.command_id) {
       return refuseEgress();

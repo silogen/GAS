@@ -200,17 +200,17 @@ const positiveInt = (value, fallback) => {
 
 /**
  * What reads tool results when GAS_INGRESS is on, from the screen's `checks`
- * ({ consult, router }); null when ingress is off. `note` is set when no
- * DefenseClaw consult reads them: production refuses that setup, dev mode
- * allows it.
+ * ({ consult, router }); null when ingress is off. `note` is set when only
+ * the router's check reads them: production refuses that setup, dev mode
+ * allows it. With neither, the gateway does not start
+ * (assertIngressReadable), so there is no note for it.
  */
 export function ingressPosture(checks) {
   if (!checks) return null;
-  const note = checks.consult
-    ? null
-    : checks.router
+  const note =
+    !checks.consult && checks.router
       ? "GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: only the router's security check reads tool results; DefenseClaw does not screen them"
-      : "GAS_INGRESS=on without DEFENSECLAW_CONSULT=enforce: tool results are classed by their source only, and nothing screens their content";
+      : null;
   return { consult: Boolean(checks.consult), router_checks: Boolean(checks.router), ...(note ? { note } : {}) };
 }
 
@@ -226,8 +226,8 @@ export function ingressPosture(checks) {
  * GAS_INGRESS_FALLBACK (off|router: when DefenseClaw gives no answer on a
  * WebFetch page from a trusted prefix, the router's check judges it in
  * DefenseClaw's place, by the same deadline; off unless set),
- * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default in
- * production: strip takes other MCP servers' tools out of the tool list the
+ * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip-all by default, in
+ * dev mode too: strip takes other MCP servers' tools out of the tool list the
  * model is offered; strip-all offers the model only what the gateway serves
  * and keeps provider-side tools, fields, betas and the harness's other headers
  * off the model path; refuse also stops the session's model calls at a call
@@ -246,7 +246,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
   const fallback = String(env.GAS_INGRESS_FALLBACK ?? "").trim() || "off";
   if (!INGRESS_FALLBACK_MODES.includes(fallback)) throw new Error(`GAS_INGRESS_FALLBACK must be off|router, got ${fallback}`);
-  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip-all" : "keep");
+  const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || "strip-all";
   if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
     throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
   }
@@ -579,6 +579,8 @@ const TAINT_CAUSES = [
   ["consult_unreachable", "a tool result could not be checked"],
   ["classifier_unreachable", "a tool result could not be checked in time"],
   ["unscanned", "a tool result was too long to check in full"],
+  ["inherited", "an earlier session on this work was tainted"],
+  ["work_taint_unreadable", "this work's earlier taint could not be read"],
 ];
 
 /** The taint in force as a refusal names it: what started it, why DefenseClaw
@@ -587,11 +589,12 @@ const TAINT_CAUSES = [
 export function describeTaint(taint) {
   if (!taint || taint.cleared) return null;
   if (!taint.began) return "the session is tainted";
-  const { tool, reasons = [], at, consult_reason: why = null } = taint.began;
+  const { tool, session = null, reasons = [], at, consult_reason: why = null } = taint.began;
   const found = TAINT_CAUSES.find(([reason]) => reasons.includes(reason));
   const cause = !found ? "the session is tainted" : found[0] === "consult_unreachable" && why ? `${found[1]}: ${why}` : found[1];
   const when = Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null;
-  return `${cause} (${[tool || "unknown tool", when].filter(Boolean).join(", ")})`;
+  const what = tool || (session ? `session ${session}` : found?.[0] === "work_taint_unreadable" ? "the ledger" : "unknown tool");
+  return `${cause} (${[what, when].filter(Boolean).join(", ")})`;
 }
 
 /** Unicode tag characters spell ASCII nobody sees. Returns what they spell. */

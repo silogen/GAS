@@ -138,6 +138,7 @@ llm.compaction       (when the harness compacts the conversation; §6.9)
 llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file or Bash call held at a response; §6.11)
 llm.native_commit    (GAS_NATIVE_FILE_TOOLS=staged: one per commit at a sync point; §6.12)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
+axis.turn_lease_kept (unified daemon: once per turn that keeps the previous turn's lease, §3.16)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
 ```
@@ -601,6 +602,37 @@ The next tainting result's row has `retainted_after`, the clear it ended, and
 `cleared` back to `null`. Carries the §10 lineage fields of the lease acting
 when the row was written. Never the content.
 
+Every row also has `wrote` (true once the session, tainted, ran a call that
+could change the work's files: a lease wider than ReadOnly; false again after
+a clear and a new taint) and `conversation_id` (the harness conversation the
+launcher named, `GAS_HARNESS_CONVERSATION_ID`, or `null`). The row written
+when `wrote` turns true has `wrote_on`, the lease of that call, and
+`narrowed` `null`.
+
+**Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
+`shared/work_taint.js`). When a session binds its work-root, a new session,
+a resume or a subagent, the gateway reads the work's `axis.taint` rows by
+`campaign_id` (through the broker, `taint.history`): each session's newest row,
+since every row carries the session's whole taint so far. A session counts toward
+the work's taint while its newest row there has `cleared` `null`, unless it
+was lifted: a later session that named it in its own first row was then
+cleared, and it has written no uncleared row since. It counts for the new
+session only where its content can reach it: through the files when its
+`wrote` is not `false`, through the conversation when its `conversation_id`
+is the new session's, or either is `null`. If any session counts, the
+new session starts tainted, before its first turn lease, and writes a row
+with `reasons` `["inherited"]`, `turn` the current turn, `narrowed` `null`,
+and `inherited`: each session it inherited from, with its `session`,
+`carried_by` (`files`, `conversation`, or both),
+`taint_id`, `reasons`, `tools`, `rule_ids`, newest 4 `digests` and newest 4
+`evidence` (`tool`, `source_class`, `digest`, `reasons`). `tools`, `rule_ids`
+and `digests` add theirs. An approver's clear of that session lifts each
+session `inherited` names. A history the ledger cannot give (a read error, or
+more than 5,000 sessions with a row) taints the session with `reasons`
+`["work_taint_unreadable"]` and no `inherited`. A clear never widens a session
+that is still running; it changes what later sessions start with. The stdio
+connector refuses to run on a tainted work (exit 2).
+
 ```json
 {
   "event": "axis.taint",
@@ -969,9 +1001,21 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   other egress, the session is not tainted, its classifier did not fail, the
   lease still fits and the approval's `authority_id` is still the one in
   force, and the approval is pending or was approved within
-  `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
+  `GAS_APPROVAL_CARRY_S`. An approved one carries only to a turn of its own
+  category: a turn with none or another gets a lease of its own and no row.
+  If that turn is ReadOnly the approved lease is set aside, ACTIVE but out of
+  reach of its calls, and a later turn of the approved category within the
+  window carries it again: `from_turn` is then the approved turn, not the one
+  before. `approval_id`, `state` (`pending` \| `approved`),
   `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
-  `lease_id`.
+  `lease_id`. With `kind` `packages`: a registry rebuild (§3.10) took the
+  work's earlier approval of the same request instead of asking:
+  `approval_id` (the approval taken), `from_session` (the session it was
+  given in), `turn`, `registry`, `stage`, `packages` (as the approver was
+  shown them), `lease_id` (the turn lease rebuilt into). The packages are
+  compared by `class`, `why`, `required_by` and name: at the `names` and
+  `consult` stages the project alone, since a rebuild pins the version the
+  approved request installed; at the others with its version.
 - **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
   `revoked` (the lease ids retired), `sandbox_killed`.
 
@@ -1052,7 +1096,9 @@ Written by the broker process itself, in the transaction they record:
   version other than the last one it recorded (§17, policy versions).
   `changed` (`{file, from, to}` for each file that moved: `from` null the
   first time the ledger records it), `versions` (every file's version now).
-  Files: `policy:<Envelope>` (each envelope's AXIS policy), `axis_capabilities`,
+  Files: `policy:<Envelope>` (each envelope's AXIS policy: `policy:ReadOnly`
+  and `policy:ExecuteLocal`; WriteCapable runs under ExecuteLocal's, and a
+  ledger from before that also has `policy:WriteCapable`), `axis_capabilities`,
   `lease_limits`, `admission_rules`. A version is the file's `sha256:`, or
   `unreadable[:code]`. Recorded when the writer first sees the change and at
   its start against the last event; no lease is revoked and `lease_epoch`
@@ -1127,9 +1173,10 @@ off the delegating turn's (CAMPAIGN_JOIN.md). A subagent's lease has
 `subagent_depth` in `leases`; no other lease does. A subagent's own
 subagents' rows are its gateway's: `session` is the subagent's, and
 `root_session` the top-level one. A subagent whose delegating session was
-tainted starts tainted: its first `axis.taint` row has `reasons`
-`["inherited"]` and `inherited_from`, the delegating session. Never the task
-or the answer.
+tainted, or whose work is (§3.5), starts tainted: its first `axis.taint` row
+has `reasons` `["inherited"]`, `inherited_from`, the delegating session when
+that session was tainted, and `inherited`, the sessions that keep the work
+tainted. Never the task or the answer.
 
 ### 3.15 `axis.session_door` (unified gateway, `GATEWAY_SESSION_DOOR`)
 
@@ -1165,15 +1212,21 @@ under it: its catalog children, any subagent's lease minted under it, and
 that subagent's own turns. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
-ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
+ended turn), `lease_id` (its lease), `reason` (`next_turn`, or `carry_expired` below), `next_turn`, and
 `revoked`: every lease id the revoke reached. A lease of the turn that froze
 an export (`export`), and the leases between it and the turn's, stay ACTIVE for
 the push in a later turn, which needs its writer and the writer's ancestors
-ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
+ACTIVE; `kept` names them, and is absent when nothing was kept. An approved lease a
+ReadOnly turn set aside (§3.12 `carried`) stays set aside through further
+ReadOnly turns, and ends with the next turn that neither carries it nor is
+ReadOnly, a failed classification or a tainted session included
+(`next_turn`), or when `GAS_APPROVAL_CARRY_S` runs out (`reason`
+`carry_expired`, `next_turn` null); the session's end revokes it. A subagent's
 lease is never kept, and the session's end revokes what was. A turn re-minted
 within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
 `axis.approval.decided` record those. Nor is a turn that keeps the previous
-turn's pending or approved lease (`axis.approval.carried`, §3.12): its lease
+turn's pending or approved lease (`axis.approval.carried`, §3.12), or one
+that asks for the same authority (`axis.turn_lease_kept`, below): its lease
 ends with the next turn that does not. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 
@@ -1186,10 +1239,42 @@ work and is recorded by `axis.approval.stop`.
 }
 ```
 
+With `GAS_TURN_LEASE=authority` (the default), a lease lasts as long as its
+authority, not one turn. A new turn that asks for exactly what the current
+turn's lease was minted under keeps that lease and its catalog children,
+and with them what the work built in its directory: a virtual environment
+the registry hop installed, which sync-back never brings to the host
+(`axis.registry_call`). The same authority is the same envelope, category, approval and
+egress after the taint and plan-first caps, the same catalog decisions
+(each row's label, action, envelope, egress and AXIS capabilities), and the
+same taint. The lease and every catalog child it keeps must be ACTIVE and
+unexpired, and the lease must still fit what is in force (§17). A lease
+that was held, approved, re-minted within its turn or minted for a plan is
+never kept this way; nor is one after a classifier that failed, nor one
+whose seed was refused (§3.9, `workspace_not_seeded`), so the next turn
+seeds a new lease. Kept turns write no `axis.turn_end` and no sync-back
+between them: the host's copy lags until a pull, an export or a turn with
+other authority, and background processes live on across them. A turn that
+asks for more or for less ends the turn as before. `axis.turn_lease_kept`,
+on the new turn's trace and the kept lease's lineage, records it. `kept`
+carries `turn` (the new turn), `from_turn` (the turn that minted the lease),
+`lease_id`, its `envelope` and `category`, and `catalog`, the catalog
+children kept with it. `GAS_TURN_LEASE=turn` mints a lease for every turn.
+
+```json
+{
+  "event": "axis.turn_lease_kept",
+  "lease_id": "L104",
+  "kept": { "turn": 1, "from_turn": 0, "lease_id": "L104", "envelope": "ExecuteLocal",
+            "category": "Testing", "catalog": ["L105"] }
+}
+```
+
 ### 3.17 `axis.model_auth_denied` (unified gateway, `GATEWAY_MODEL_AUTH=token`)
 
 A model call is what moves a turn: on a new user prompt the gateway classifies
-it, revokes the previous turn's leases and mints the next. With
+it, revokes the previous turn's leases and mints the next, unless the new turn
+asks for the authority the current lease was minted under (§3.16). With
 `GATEWAY_MODEL_AUTH=token` (production, and every subagent's session) a model
 call must carry the session's token (`GATEWAY_MCP_TOKEN`, the one `/mcp`
 requires) as `Authorization: Bearer` or `x-api-key`; the gateway takes both
@@ -1268,6 +1353,7 @@ installed), and:
   `installer`, `environment`.
 - `done`: `registry` (the catalog row's slot), `scope` (`full` \| `lockfile`,
   the claim as a tainted session narrows it), `tainted`, `kind`,
+  `lockfile` (its path in the repository, for a lockfile),
   `environment`, `requested` (the names and versions asked for, or the
   lockfile's pins), `approvals` (per `stage`: how many items, `decision`,
   `approver`), `consult` (`verdict` `admit` \| `hold` \| `refuse`, `engine`,
@@ -1280,7 +1366,25 @@ installed), and:
   `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
-  `no_pin`, `no_registry_lease`, `read_only_turn`) and `message`.
+  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`)
+  and `message`.
+
+A rebuild writes the same rows with `restore: true` on both. Sync-back never
+brings a `.venv` to the host, so when a turn's lease comes into the sandbox
+from the host's copy (a new lease, a sandbox closed idle, the first turn of a
+resumed session), the gateway runs the work's earlier installs again into it
+before that lease's first call, unless `GAS_REGISTRY_RESTORE=off`: this
+session's, and the `done` rows that installed in the work's earlier sessions,
+which the gateway reads once a session from the ledger while the work's root
+is `ACTIVE` (through the broker, `registry.history`). Each asks for the names
+the model asked for, pinned to the versions installed, or the same lockfile,
+under the leases the turn holds now, with every check again. Nobody is asked:
+what needs the approver takes the work's earlier approval of exactly that
+request (an `axis.approval.decided` `approved` for a packages request of the
+same `registry`, `stage` and packages, §3.12), recorded as
+`axis.approval.carried`, and the `done` row's `approvals` name that approver;
+without one it is refused as `restore_needs_approval`. A turn that cannot
+install (no registry claim, or `ReadOnly`) gets no rebuild and no row.
 
 The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
@@ -1357,6 +1461,7 @@ What happened **after** admission.
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
+| `export_needs_development` | An `export <files>` from a lease that may not export: one that can push (GitHub egress, the Publish row) or only reads. Only a lease that writes and cannot push exports, so the request belongs in a Development turn of its own; approving this turn would not let it. A turn held for an approver whose approved lease could export is not refused this way: its held lease's export stays `egress_refused` ("this lease cannot export"), and the refusal tells the model to wait for the decision. Nothing is packed or frozen. AXIS never ran. |
 | `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
@@ -1567,7 +1672,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
 | `request.namespaces_expanded` | string[] \| absent | A Responses API call under `GAS_RESPONSES_NAMESPACES=expand`: the namespaces sent upstream as plain functions (`mcp__axis`), whose calls went back to the harness in their namespace |
 | `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded, `result.status` 400; Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate. API Error: 403" and drops the message, so the refusal is a 400 that carries it. `request.refusal` says why: `ungoverned_tool`, under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, and every later model call in the session is refused too; `harness_release`, under `GAS_HARNESS_QUALIFICATION=enforce` the harness release may not run here, `harness.release` says where it stands; or, with no `request.refusal`, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`; one row per refused request and turn: the same method, URL (its query included) and body, byte for byte, again in the same turn is refused without a row) \| `refused` (not forwarded, `result.status` 400; Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate. API Error: 403" and drops the message, so the refusal is a 400 that carries it. `request.refusal` says why: `ungoverned_tool`, under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, and every later model call in the session is refused too; `harness_release`, under `GAS_HARNESS_QUALIFICATION=enforce` the harness release may not run here, `harness.release` says where it stands; or, with no `request.refusal`, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
 | `request.refusal` | string \| absent | On `decision=refused`, the reason when it has one: `ungoverned_tool` or `harness_release` |
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
@@ -1732,8 +1837,9 @@ with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `hidden_chars`. `cross_check` is null unless the `llm` selector's pick was
 checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
 (the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
-same label), `granted` (the label the turn got, null when it fell to
-ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
+same label), `granted` (the label the turn got, null when it was not
+confirmed: the turn is then held for an approver, `approval`
+`require_approval`) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9). A prompt whose system prompt and messages are those of the
