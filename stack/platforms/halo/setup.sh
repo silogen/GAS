@@ -63,7 +63,7 @@ say "building axis-channel"
 ( cd "$CSI/isolation_sandbox" && cargo build --release -p axis-channel )
 cp "$CSI/isolation_sandbox/target/release/axis-channel" "$HALO_TOOLS/bin/axis-channel"
 if [ ! -f "$CSI/isolation_sandbox/target/release/libaxis_channel.so" ]; then
-  echo "FAIL: libaxis_channel.so was not built (need gcc)" >&2
+  echo "FAIL: libaxis_channel.so is not beside axis-channel in $CSI/isolation_sandbox/target/release" >&2
   exit 1
 fi
 cp "$CSI/isolation_sandbox/target/release/libaxis_channel.so" "$HALO_TOOLS/bin/libaxis_channel.so"

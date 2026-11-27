@@ -14,7 +14,8 @@
 # fetches Firecracker for a Linux host, and its CI kernel is never the image
 # (pack_release.sh packs build-kernel.sh's). Nor is axis-channel's build.rs:
 # it builds libaxis_channel.so for the Linux host's gateway, which the guest
-# image does not carry (it copies only the axis-channel binary).
+# image does not carry (it copies only the axis-channel binary). A build.rs
+# change that does change that binary needs artifacts.json updated by hand.
 #
 #   windows-release-pin.sh <base-ref>     # e.g. origin/main
 #

@@ -188,6 +188,8 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           GAS_REQUIRE_USERNS: "1"
+      # The library setup.sh copies, where axis-channel's build.rs puts it.
+      - run: test -f target/debug/libaxis_channel.so
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # What setup.sh builds in a clone, with rustup's current stable, which is what
