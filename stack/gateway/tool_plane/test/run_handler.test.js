@@ -878,6 +878,105 @@ test("handleRun: existing dest tip is parent; the push keeps the paths it did no
   }
 });
 
+test("handleRun: a push to a branch the row's refs allow lands there, new from the catalog ref's tip, with a fresh fetch ticket", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-branch-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  const fetched = [];
+  let tickets = 0;
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const baseTip = plantDestTip(repo);
+    const out = await handleRun({
+      command: "git push origin agent/fix-1",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir, { GATEWAY_PUBLISH_REF: "" }),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      issueTicket: async (_handle, scope) => {
+        tickets += 1;
+        assert.equal(scope.purpose === "fetch" || scope.purpose === "push", true);
+        return { ok: true, ticket: `tkt_${tickets}` };
+      },
+      destFetch: async (ticket, ctx) => {
+        fetched.push([ticket, ctx.ref]);
+        if (ctx.ref === "main") return destFetchPlanted(repo, baseTip)(ticket, ctx);
+        return destFetchMissing()(ticket, ctx);
+      },
+      egressForward: async (_ticket, ctx) => {
+        forwarded += 1;
+        assert.equal(ctx.ref, "agent/fix-1");
+        assert.equal(ctx.expected_old, ZERO_OID);
+        return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+      },
+    });
+    assert.equal(out.ran, true, out.mcpText);
+    assert.equal(forwarded, 1);
+    assert.deepEqual(
+      fetched.map(([, ref]) => ref),
+      ["agent/fix-1", "main"],
+    );
+    assert.notEqual(fetched[0][0], fetched[1][0], "the base fetch has its own ticket");
+    const grant = sink.publishGrant(out.receipt.command_id);
+    assert.equal(grant.ref, "agent/fix-1");
+    assert.equal(grant.precondition, ZERO_OID);
+    assert.equal(execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], { encoding: "utf8" }).trim(), baseTip);
+    assert.match(execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" }), /old\.txt/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: with refs, a branch outside the pattern, or a refs row under GATEWAY_PUBLISH_REF, is argv_dest and mints nothing", async () => {
+  for (const [command, extra] of [
+    ["git push origin feature/x", { GATEWAY_PUBLISH_REF: "" }],
+    ["git push origin agent", { GATEWAY_PUBLISH_REF: "" }],
+    ["git push origin agent/fix-1", {}],
+  ]) {
+    const dir = await mkdtemp(join(tmpdir(), "egress-branch-no-"));
+    const stateRoot = join(dir, "state");
+    let forwarded = 0;
+    try {
+      const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+      mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+      assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
+      const out = await handleRun({
+        command,
+        identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir, extra),
+        stateRoot,
+        approver: "ops",
+        exec: noExec,
+        egressForward: async () => {
+          forwarded += 1;
+          return { code: 0, stdout: "pushed", stderr: "" };
+        },
+      });
+      assert.equal(out.ran, false, command);
+      assert.equal(forwarded, 0, command);
+      assert.equal(out.event.publish_mismatch, "argv_dest", command);
+      sink.close();
+      const db = new Database(join(dir, "audit.db"));
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM publish_grants").get().n, 0, command);
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 function mintWriter(sink, lease_id) {
   sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,

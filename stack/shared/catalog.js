@@ -115,11 +115,40 @@ export function isPinnedDestRoot(path) {
   return false;
 }
 
+/** The only branches a github item's `refs` pattern may name: under `agent/`,
+ *  so no pattern reaches `main` or a person's branch. */
+export const PUSH_REFS_PREFIX = "agent/";
+const BRANCH_PART = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
+const BRANCH_MAX = 200;
+
+function branchPartsOk(name) {
+  return name.split("/").every((p) => BRANCH_PART.test(p) && !p.includes("..") && !p.endsWith(".lock"));
+}
+
+/** `agent/*`, or a deeper prefix such as `agent/fixes/*`; anything else is not a pattern. */
+export function isPushRefsPattern(value) {
+  const s = typeof value === "string" ? value : "";
+  return s.startsWith(PUSH_REFS_PREFIX) && s.endsWith("/*") && branchPartsOk(s.slice(0, -2));
+}
+
+/** Whether `ref`, a plain branch name, is one more path under `pattern`'s prefix. */
+export function pushRefsAllow(pattern, ref) {
+  if (!isPushRefsPattern(pattern) || typeof ref !== "string" || ref.length > BRANCH_MAX) return false;
+  const prefix = pattern.slice(0, -1);
+  return ref.startsWith(prefix) && ref.length > prefix.length && branchPartsOk(ref);
+}
+
 function githubDestFields(item) {
   const dest = {};
   for (const key of ["repo", "remote", "ref"]) {
     const v = String(item?.[key] || "").trim();
     if (v) dest[key] = v;
+  }
+  if (item?.refs != null && item.refs !== "") {
+    if (!isPushRefsPattern(item.refs)) {
+      throw new Error(`catalog github refs must be ${PUSH_REFS_PREFIX}* or a deeper prefix ending /*`);
+    }
+    dest.refs = item.refs;
   }
   const hasId = item?.repository_id != null && item?.repository_id !== "";
   const repository_id = hasId ? parseRepositoryId(item.repository_id) : null;
@@ -132,7 +161,7 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
-  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.refs || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
   }

@@ -317,8 +317,9 @@ sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_account
 ```
 
 Or give `--catalog <file>` whose Publish row already names the repository with
-its `repository_id`. Details in [`stack/SETUP.md`](./stack/SETUP.md) (GitHub
-App publish).
+its `repository_id`; that row may also give `refs: "agent/*"`, so each task
+pushes its own new branch under `agent/` instead of the one `ref`. Details in
+[`stack/SETUP.md`](./stack/SETUP.md) (GitHub App publish).
 
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.

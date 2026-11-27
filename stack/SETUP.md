@@ -185,7 +185,13 @@ for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 
 **GitHub App publish.** The credential proxy mints an installation token scoped
 with `repository_ids` to the catalog dest. The Publish github egress row needs
-`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`.
+Optional `refs: "agent/*"` (or a deeper prefix such as `agent/fixes/*`) also
+lets a push name a branch under that prefix, one per task, instead of `ref`:
+`git push origin agent/fix-42`. A new branch starts from `ref`'s tip and must
+not exist yet when the push lands; any other branch is refused (`argv_dest`). A
+pattern outside `agent/` is refused at load, so none reaches `main`.
+`GATEWAY_PUBLISH_REF`, if set, pins the one ref and drops `refs`. One
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
