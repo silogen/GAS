@@ -256,6 +256,45 @@ test("in a release env.sh sends cargo's builds outside the tree, so they leave t
   assert.equal(target({ CARGO_TARGET_DIR: "/mine" }), "/mine", "the caller's own target dir");
 });
 
+test("in a release the router still builds its bindings into its own target/, where its link and start_router.sh find them", { skip }, (t) => {
+  const dir = scratch(t);
+  const halo = join(dir, "stack", "platforms", "halo");
+  mkdirSync(halo, { recursive: true });
+  for (const f of ["env.sh", "versions.env", "install_router.sh"]) copyFileSync(join(HALO, f), join(halo, f));
+  mkdirSync(join(dir, "prebuilt"));
+  writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
+
+  const repo = join(dir, "router");
+  const listen = ["src/semantic-router/cmd/runtime_bootstrap.go", "src/semantic-router/pkg/apiserver/server.go", "src/semantic-router/pkg/extproc/server.go"];
+  for (const f of listen) {
+    mkdirSync(join(repo, f, ".."), { recursive: true });
+    writeFileSync(join(repo, f), 'addr := fmt.Sprintf(":%d", port)\n');
+  }
+  const git = (...args) => assert.equal(spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" }).status, 0, args.join(" "));
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "router");
+  git("tag", "v0.3.0");
+
+  // make records what the build was given and stops the install there.
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  for (const tool of ["cargo", "go"]) writeFileSync(join(bin, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const seen = join(dir, "make-saw");
+  writeFileSync(join(bin, "make"), `#!/bin/sh\nprintf '%s' "\${CARGO_TARGET_DIR-unset}" > '${seen}'\nexit 1\n`, { mode: 0o755 });
+
+  const tools = join(dir, "tools");
+  for (const caller of ["", "/mine"]) {
+    rmSync(seen, { force: true });
+    const r = spawnSync("/bin/bash", [join(halo, "install_router.sh")], {
+      encoding: "utf8",
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, NVM_DIR: join(dir, "no-nvm"), HALO_TOOLS: tools, ROUTER_REPO_DIR: repo, ROUTER_REF: "v0.3.0", CARGO_TARGET_DIR: caller },
+    });
+    assert.ok(existsSync(seen), `make build ran (caller ${JSON.stringify(caller)}): ${r.stderr}`);
+    assert.equal(readFileSync(seen, "utf8"), "unset", `caller ${JSON.stringify(caller)}`);
+  }
+});
+
 const BUILD = join(HALO, "build_release.sh");
 const SBX = join(HALO, "..", "..", "isolation_sandbox");
 
