@@ -83,7 +83,7 @@ async function withLedger(fn, { approver: withApprover = false } = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     LEMON_UPSTREAM: up.url,
     LEMON_TRANSLATE_LOCAL: "0",
     DEVICE_SAMPLE_INTERVAL_MS: "0",

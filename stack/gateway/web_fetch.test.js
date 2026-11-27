@@ -220,7 +220,7 @@ test("on the interactive catalog a turn that is both Development and Research ei
       const path = join(dir, `jev-${development}-${research}.json`);
       const noul = { Investigation: 0.2, Development: development, Research: research, Publish: 0.1 };
       await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
-      return { LEMON_CLASSIFY_MODE: "", AXIS_JEV_REPLAY: path };
+      return { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path };
     };
     const unlisted = /no catalog row of this turn names sites/;
     await withFetch(async ({ gw, turn, fetchPage, text, site }) => {

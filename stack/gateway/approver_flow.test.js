@@ -150,7 +150,7 @@ test("an edit request whose cross-check does not confirm it is held for an appro
   };
   try {
     const env = {
-      LEMON_CLASSIFY_MODE: "llm",
+      GAS_SELECTOR: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       AXIS_CATALOG: shippedCatalogPath("interactive"),
       GATEWAY_SESSION_DOOR: doorAt,
