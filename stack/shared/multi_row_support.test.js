@@ -92,9 +92,21 @@ test("a row LAYA does not back goes to the approver, not to the turn", () => {
   assert.equal(unchecked.lead, "Edit");
 });
 
+test("anchored grants only the row today's selector granted, whatever LAYA scores the rest", () => {
+  const picked = ["Read", "Edit", "Test", "GPU"];
+  const high = scores({ Read: 0.3, Edit: 0.9, Test: 0.9, GPU: 0.9 });
+  const o = multiRowOutcome({ catalog: fine, picked, scores: high, rule: "anchored", anchor: ["Edit"] });
+  assert.deepEqual(o.granted, ["Read", "Edit"]);
+  assert.deepEqual(o.held, ["Test", "GPU"]);
+  assert.equal(o.lead, "Edit");
+  const none = multiRowOutcome({ catalog: fine, picked, scores: high, rule: "anchored", anchor: [] });
+  assert.deepEqual(none.granted, ["Read"]);
+  assert.deepEqual(none.held, ["Edit", "Test", "GPU"]);
+});
+
 test("rows needing approval go to the approver whatever LAYA says", () => {
   for (const rule of SUPPORT_RULES) {
-    const o = multiRowOutcome({ catalog: interactive, picked: ["Development", "Publish"], scores: scores({ Development: 0.9, Publish: 0.9 }), rule });
+    const o = multiRowOutcome({ catalog: interactive, picked: ["Development", "Publish"], scores: scores({ Development: 0.9, Publish: 0.9 }), rule, anchor: ["Development"] });
     assert.deepEqual(o.granted, ["Development"], rule);
     assert.deepEqual(o.approval, ["Publish"], rule);
     assert.equal(o.lead, "Development", rule);

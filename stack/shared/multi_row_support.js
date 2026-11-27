@@ -15,7 +15,7 @@
 import { catalogByLabel } from "./catalog.js";
 import { DEFAULT_TOP_FLOOR, ENVELOPE_RANK } from "./catalog_admit.js";
 
-export const SUPPORT_RULES = ["none", "rank", "floor", "relative"];
+export const SUPPORT_RULES = ["none", "rank", "floor", "relative", "anchored"];
 export const DEFAULT_RELATIVE = 0.5;
 
 function rankOf(row) {
@@ -42,11 +42,15 @@ function layaOrder(rows, scores) {
  * rank: the row is in LAYA's top n, n the number of rows picked.
  * floor: its score is at least `floor`.
  * relative: its score is at least `relative` times LAYA's top score.
- * Every rule but none also needs the row to score above "other". No scores
- * (LAYA failed) backs nothing.
+ * anchored: it is the row today's single-row selector granted (`anchor`, the
+ * labels that selector's cross-checked pick gave the turn), whatever LAYA's
+ * scores; the model's list adds no row wider than ReadOnly by itself.
+ * Every rule but none and anchored also needs the row to score above "other".
+ * No scores (LAYA failed) backs nothing.
  */
-export function layaBacks({ rule, label, picked, rows, scores, floor = DEFAULT_TOP_FLOOR, relative = DEFAULT_RELATIVE }) {
+export function layaBacks({ rule, label, picked, rows, scores, anchor = [], floor = DEFAULT_TOP_FLOOR, relative = DEFAULT_RELATIVE }) {
   if (rule === "none") return true;
+  if (rule === "anchored") return anchor.includes(label);
   if (!scores) return false;
   const s = noul(scores, label);
   if (s <= noul(scores, "other")) return false;
@@ -89,7 +93,7 @@ export function leadRow(rows, granted) {
  * cross-check sent), the row leading the turn, and `reached`, the rows the
  * turn can use or asks for. A folding row is reached only when it leads.
  */
-export function multiRowOutcome({ catalog, picked, scores, rule, floor, relative }) {
+export function multiRowOutcome({ catalog, picked, scores, rule, anchor, floor, relative }) {
   const rows = catalogByLabel(catalog);
   const set = [...new Set((picked || []).filter((l) => rows.has(l) && l !== "other"))];
   const granted = [];
@@ -98,7 +102,7 @@ export function multiRowOutcome({ catalog, picked, scores, rule, floor, relative
   for (const label of set) {
     const row = rows.get(label);
     if (row.approval !== "allow") approval.push(label);
-    else if (needsSupport(row) && !layaBacks({ rule, label, picked: set, rows, scores, floor, relative })) held.push(label);
+    else if (needsSupport(row) && !layaBacks({ rule, label, picked: set, rows, scores, anchor, floor, relative })) held.push(label);
     else granted.push(label);
   }
   const lead = leadRow(rows, granted);
