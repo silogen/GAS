@@ -44,7 +44,7 @@ notes a scripted run leaves for a person.
   GAS pins (`CLAUDE_CODE_VERSION` in `platforms/halo/versions.env`, the same release as `harness/releases.json`).
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
 - Model route: a local LiteLLM on `127.0.0.1:4000` in front of the frontier model (we used Bedrock Sonnet 5.5),
-  plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+  plus Lemonade for the local selector when testing `GAS_SELECTOR=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.
