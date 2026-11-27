@@ -277,6 +277,9 @@ function changesOf(c) {
 /** Changes with at least one file: a clear on them takes their digest. */
 const changed = (c) => Boolean(c?.digest) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
+// What may clear a taint, and so is shown the work's changed files under it.
+const CLEARS_ON_CHANGES = new Set(["turn", "plan"]);
+
 const KIND_NAME = { command: "a held command", web_fetch: "a held fetch" };
 
 function requesterOf(r) {
@@ -586,13 +589,15 @@ export async function startApprover({
    * further than the list does).
    */
   function view(approval, { whole = false } = {}) {
-    if (changed(approval.changes) && !whole) {
+    if (whole) return approval;
+    let listed = approval;
+    if (changed(approval.changes)) {
       const lines = approval.changes.diff.split("\n");
       const diff = lines.length > LISTED_DIFF_LINES ? `${lines.slice(0, LISTED_DIFF_LINES).join("\n")}\n` : approval.changes.diff;
-      return { ...approval, changes: { ...approval.changes, digest: undefined, diff, diff_clipped: diff !== approval.changes.diff } };
+      listed = { ...listed, changes: { ...approval.changes, digest: undefined, diff, diff_clipped: diff !== approval.changes.diff } };
     }
-    if (approval.kind !== "plan" || whole) return approval;
-    const listed = { ...approval, plan_digest: undefined };
+    if (approval.kind !== "plan") return listed;
+    listed = { ...listed, plan_digest: undefined };
     if (approval.plan.length <= LISTED_PLAN_CHARS) return listed;
     return { ...listed, plan: approval.plan.slice(0, LISTED_PLAN_CHARS), plan_clipped: true };
   }
@@ -709,7 +714,9 @@ export async function startApprover({
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
-      ...(kind === "turn" && a.changes ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } } : {}),
+      ...(CLEARS_ON_CHANGES.has(kind) && a.changes
+        ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
+        : {}),
       ...(kind === "command"
         ? {
             command: a.command,
@@ -831,11 +838,18 @@ export async function startApprover({
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
         // A clear answers the changes to the work's files shown whole: like a
         // plan, it takes the digest only show gives.
-        const changes = plan?.kind === "turn" ? plan.changes : null;
-        if (clearTaint && changed(changes) && str(msg.changes_digest, 80) !== changes.digest) {
+        const changes = CLEARS_ON_CHANGES.has(plan?.kind) ? plan.changes : null;
+        if (clearTaint && changes?.error) {
           return send(socket, {
             type: "error",
-            error: `this taint is cleared on the work's changed files, shown whole with the digest clearing it takes: gas-approve show ${id}`,
+            error: `the work's files were not compared for this request (${changes.error}), so it cannot clear the taint: approve or deny it without --clear-taint`,
+          });
+        }
+        if (clearTaint && changed(changes) && str(msg.changes_digest, 80) !== changes.digest) {
+          const digests = plan.kind === "plan" ? "the plan's digest and then the changes' digest" : "the digest clearing it takes";
+          return send(socket, {
+            type: "error",
+            error: `this taint is cleared on the work's changed files, shown whole with ${digests}: gas-approve show ${id}`,
           });
         }
         if (msg.op === "deny") return send(socket, decide(id, "denied", who, str(msg.reason), null));

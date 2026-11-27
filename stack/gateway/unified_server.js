@@ -1232,14 +1232,26 @@ export function createUnifiedGateway({
       "the session read more outside content after this request was made (taint_changed): it is asked again, with that content",
     changes_changed:
       "the work's files changed after this request showed them (changes_changed): it is asked again, with the changes as they are now",
+    changes_unread:
+      "the work's files were not compared for this request (changes_unread), so nothing was approved or cleared: it is asked again, with a fresh comparison",
+  };
+
+  // A plan is not asked again: the agent is told, and submits it again.
+  const PLAN_NOT_CLEARED = {
+    changes_changed:
+      "the work's files changed after this plan's request showed them (changes_changed), so nothing was approved or cleared: the agent is told to submit it again",
+    changes_unread:
+      "the work's files were not compared for this plan's request (changes_unread), so nothing was approved or cleared: the agent is told to submit it again",
   };
 
   // A clear answers the work's files as its approver was shown them: an
-  // approve that clears is compared with them as they are now first.
+  // approve that clears is compared with them as they are now first. One on
+  // files that were never compared clears nothing.
   async function recheckChanges(approval, d) {
-    if (d.decision !== "approved" || !d.clear_taint || !approval.changes?.digest) return d;
+    if (d.decision !== "approved" || !d.clear_taint || !approval.changes) return d;
+    if (!approval.changes.digest) return { ...d, changes_unread: true };
     const now = await approvalChanges({ advise: false });
-    return now?.digest === approval.changes.digest ? d : { ...d, changes_changed: true };
+    return now?.digest && now.digest === approval.changes.digest ? d : { ...d, changes_changed: true };
   }
 
   function applyApprovalDecision(approval, cls, d) {
@@ -1256,8 +1268,8 @@ export function createUnifiedGateway({
       } else if (taintSeen(taintSummary(identity.taint)) !== taintSeen(approval.taint)) {
         outcome = "taint_changed";
         askAgain = true;
-      } else if (d.changes_changed) {
-        outcome = "changes_changed";
+      } else if (d.changes_unread || d.changes_changed) {
+        outcome = d.changes_unread ? "changes_unread" : "changes_changed";
         askAgain = true;
       } else {
         endedHere.add(identity.turnLeaseId);
@@ -1432,9 +1444,14 @@ export function createUnifiedGateway({
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
-    emitApproval("pending", approval);
+    // A plan may clear the taint too, so it is shown the work's changed files
+    // as a held turn is, and a clear on them is checked again (recheckChanges).
+    const shown = projectDoor && isTainted() ? await approvalChanges() : null;
+    const { pages, ...changes } = shown ?? {};
+    if (shown) approval.changes = changes;
+    emitApproval("pending", approval.changes ? { ...approval, changes: ledgerChanges(approval.changes) } : approval);
     log(`turn ${turn}: plan ${stored.digest} submitted for ${p.needs} (${via})`);
-    const d = await approver.request({ ...approval, plan: p.text });
+    const d = await recheckChanges(approval, await approver.request({ ...approval, plan: p.text }, pages ? { pages } : undefined));
     const r = { ...applyPlanDecision(approval, d), plan_digest: stored.digest, approver: d.approver ?? null, reason: d.reason ?? null };
     emitApproval("decided", {
       approval_id: approval.approval_id,
@@ -1450,19 +1467,28 @@ export function createUnifiedGateway({
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: r.lease_id ?? null,
       envelope: r.envelope ?? null,
+      ...(approval.changes
+        ? {
+            changes_digest: approval.changes.digest ?? null,
+            advice_class: approval.changes.advice?.class ?? null,
+            cleared_taint: r.cleared_taint === true,
+          }
+        : {}),
     });
-    return r;
+    const { cleared_taint: _cleared, ...told } = r;
+    return told;
   }
 
   function applyPlanDecision(approval, d) {
     const finish = (outcome, extra = {}, cleared = null) => {
       if (d.clear_taint) {
-        approver.report?.(approval.approval_id, cleared ?? { cleared: false, why: NOT_CLEARED[outcome] ?? outcome });
+        approver.report?.(approval.approval_id, cleared ?? { cleared: false, why: PLAN_NOT_CLEARED[outcome] ?? NOT_CLEARED[outcome] ?? outcome });
       }
       return { outcome, ...extra };
     };
     if (d.decision !== "approved") return finish(PLAN_DECISIONS.has(d.decision) ? d.decision : "denied");
     if (staleDecision(approval)) return finish("stale");
+    if (d.changes_unread || d.changes_changed) return finish(d.changes_unread ? "changes_unread" : "changes_changed");
     if (identity.turnLeaseId) {
       retire(identity.turnLeaseId);
       seeder.retired(identity.turnLeaseId);
@@ -1503,7 +1529,7 @@ export function createUnifiedGateway({
     approvedPlan = { turn: approval.turn, lease_id: r.lease.lease_id };
     if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
     log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}; minted ${r.envelope} child ${r.lease.lease_id}`);
-    return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope }, cleared);
+    return finish("approved", { lease_id: r.lease.lease_id, envelope: r.envelope, cleared_taint: cleared?.cleared === true }, cleared);
   }
 
   // A question for the user, through the approver; the answer is the user's
@@ -1667,7 +1693,7 @@ export function createUnifiedGateway({
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
       wrote: Boolean(t.wrote),
-      ...(t.wrote ? { wrote_base: t.wrote.base_lease_id ?? null } : {}),
+      ...(t.wrote ? { wrote_base: t.wrote.base_lease_id ?? null, wrote_at: t.wrote.at ?? null } : {}),
       conversation_id: harnessConversation,
       ...(t.inherited?.length ? { inherited: t.inherited } : {}),
     };
@@ -1719,13 +1745,21 @@ export function createUnifiedGateway({
   }
 
   // Where the approver's diff of the work's files starts: the base of the
-  // oldest taint that keeps them tainted, an earlier session's before this
-  // one's. A taint that did not record one, or a history that cannot be read,
-  // starts it at the work-root: every change since the work's files came in.
+  // taint whose writes began first (`wrote_at`), not the order the ledger
+  // lists sessions in, which is by their newest row. A taint that did not
+  // record its base, writes whose order is not recorded, or a history that
+  // cannot be read, start it at the work-root: every change since the work's
+  // files came in.
   function changesBase({ own, sources }) {
     const root = identity.lineage.campaign_id || identity.lineage.lease_id;
-    const bases = [...(sources ?? [null]).map((s) => s?.wrote_base ?? null), ...(own ? [own.wrote.base_lease_id ?? null] : [])];
-    return bases.length && bases[0] ? bases[0] : root;
+    const writes = [
+      ...(sources ?? [null]).map((s) => s && { base: s.wrote_base, at: s.wrote_at }),
+      ...(own ? [{ base: own.wrote.base_lease_id ?? null, at: own.wrote.at ?? null }] : []),
+    ];
+    if (!writes.length || writes.some((w) => !w?.base)) return root;
+    if (writes.length === 1) return writes[0].base;
+    if (writes.some((w) => !Number.isFinite(w.at))) return root;
+    return writes.reduce((a, b) => (b.at < a.at ? b : a)).base;
   }
 
   // What an approver deciding on this session's taint is shown of the work's
@@ -3711,7 +3745,7 @@ export function createUnifiedGateway({
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
-    pullTainted,
+    pullTainted, projectDoor,
     outsideReady: () => outsideStart ?? Promise.resolve(),
     personReady: () => personReady,
     // GAS_NATIVE_FILE_TOOLS=staged: the inference plane's hooks, as it calls them.

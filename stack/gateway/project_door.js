@@ -165,11 +165,13 @@ export function createProjectDoor({
     }
   }
 
-  async function freshHead(work) {
+  // `force` syncs whatever the poll's throttle: an approver's comparison is
+  // of the sandbox's files as they are, never a copy GAS_PROJECT_SYNC_MS kept.
+  async function freshHead(work, { force = false } = {}) {
     const lease = headOf(work);
     const held = () => Boolean(executor?.holds?.(lease));
-    if (held() && syncMs > 0 && executor.syncLease) {
-      if (lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
+    if (held() && (syncMs > 0 || force) && executor.syncLease) {
+      if (force || lastSync.lease !== lease || now() - lastSync.at >= syncMs) {
         const sync = { lease, at: Infinity, failed: null };
         sync.failed = executor
           .syncLease(lease)
@@ -225,7 +227,7 @@ export function createProjectDoor({
   async function changes(base) {
     const work = need();
     const from = safeLeaseId(base) || work;
-    const lease = await freshHead(work);
+    const lease = await freshHead(work, { force: true });
     if (lease === from) return null;
     return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });
   }

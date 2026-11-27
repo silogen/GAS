@@ -15,11 +15,12 @@
 //   gas-approve show <approval_id> <file> [page]   one changed file's whole diff, page by page
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
-//   gas-approve approve <approval_id> [<digest>] --clear-taint <reason>
+//   gas-approve approve <approval_id> [<digest>] [<changes digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints; on a held
 //                                           turn with changed files, the changes'
-//                                           digest show printed
+//                                           digest show printed; on a plan, the
+//                                           plan's digest and then the changes'
 //   gas-approve deny <approval_id> [reason]
 //   gas-approve answer <approval_id> <answer>
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox;
@@ -45,7 +46,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest>] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
+    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
   );
   process.exit(64);
 }
@@ -64,6 +65,7 @@ function printProposal(p, { whole = false } = {}) {
     console.log(indent(p.plan, whole ? Infinity : 12));
     if (whole) console.log(`    approve this plan with: gas-approve approve ${p.approval_id} ${p.plan_digest}`);
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
+    if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole, planDigest: p.plan_digest });
     return true;
   }
   if (p.kind === "packages") {
@@ -132,10 +134,11 @@ const fileLine = (f) =>
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
-function printChanges(c, id, { whole = false } = {}) {
+function printChanges(c, id, { whole = false, planDigest = null } = {}) {
   if (!c) return;
   if (c.error) {
     console.log(`    the work's files changed under the taint, and were not compared: ${shown(c.error)}`);
+    console.log("    so this request cannot clear the taint: approve or deny it without --clear-taint");
   } else if (!filesChanged(c)) {
     console.log(`    the work's files could change under the taint; none differs from lease ${c.base_lease_id}`);
     return;
@@ -151,7 +154,8 @@ function printChanges(c, id, { whole = false } = {}) {
     console.log(`    every changed file with DefenseClaw's verdict on it: gas-approve files ${id}`);
   }
   console.log(`    ${adviceLine(c.advice)}; advice only`);
-  if (c.digest && whole) console.log(`    clear with: gas-approve approve ${id} ${c.digest} --clear-taint "<why these changes are safe>"`);
+  const digests = planDigest ? `${planDigest} ${c.digest}` : c.digest;
+  if (c.digest && whole) console.log(`    clear with: gas-approve approve ${id} ${digests} --clear-taint "<why these changes are safe>"`);
   else if (!c.error) console.log(`    read the changes whole, with the digest clearing takes: gas-approve show ${id}`);
 }
 
@@ -180,7 +184,7 @@ function printTaint(t, id, kind = "turn", changes = null) {
     console.log(`        ${CARRIED[s.carried_by?.join("+")] ?? CARRIED.unknown}`);
     for (const e of s.evidence ?? []) console.log(`        ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}`);
   }
-  if (filesChanged(changes)) return;
+  if (filesChanged(changes) || changes?.error) return;
   if (kind === "turn" || kind === "plan") {
     console.log(`    clear with: gas-approve approve ${id}${kind === "plan" ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
   }
@@ -229,9 +233,12 @@ else if (cmd === "show" && arg && rest.length) {
 else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, approver, answer: rest.join(" ").trim() };
 else if (cmd === "approve" && arg) {
   const words = [...rest];
-  // A plan's digest, or a held turn's changes' digest: show prints whichever it takes.
-  const digest = /^sha256:[0-9a-f]{64}$/.test(words[0] ?? "") ? words.shift() : undefined;
-  const digests = { plan_digest: digest, changes_digest: digest };
+  // A plan's digest, or a held turn's changes' digest: show prints whichever
+  // it takes. A plan that clears on changed files takes both, the plan's first.
+  const isDigest = (w) => /^sha256:[0-9a-f]{64}$/.test(w ?? "");
+  const digest = isDigest(words[0]) ? words.shift() : undefined;
+  const second = digest && isDigest(words[0]) ? words.shift() : undefined;
+  const digests = { plan_digest: digest, changes_digest: second ?? digest };
   if (words[0] === "--clear-taint") {
     const reason = words.slice(1).join(" ").trim();
     if (!reason) usage();
@@ -260,7 +267,7 @@ try {
     if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
       if (printProposal(p)) {
-        printTaint(p.taint, p.approval_id, p.kind);
+        printTaint(p.taint, p.approval_id, p.kind, p.taint?.cleared ? null : p.changes);
         continue;
       }
       if (p.kind === "command") {
