@@ -9,8 +9,9 @@
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
 # CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
-# HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS,
-# REGISTRY_HOP and EXTRA_ENV, and its uid_of and gid_of.
+# HARNESS_LAUNCH, LOCAL_MODEL, SELECTOR_UID, AUTHORITY_MANIFEST,
+# AUTHORITY_ANCHORS, APPROVERS, DESK_USERS, REGISTRY_HOP and EXTRA_ENV, and its
+# uid_of, gid_of and NODE.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -310,6 +311,7 @@ gateway_env(){
   # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
   echo "LEMON_TRANSLATE_LOCAL=1"
   if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
+  [ -z "${SELECTOR_UID:-}" ] || echo "AXIS_SELECTOR_UID=$SELECTOR_UID"
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -321,7 +323,7 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model REGISTRY_HOP=off
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model SELECTOR_UID=0 REGISTRY_HOP=off
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
     HARNESS=vm HARNESS_ARGV='["claude"]' HARNESS_LAUNCH='{}' NO_DC=0
@@ -364,6 +366,37 @@ lemonade_loaded_model(){
     | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
     || true
   if model_id_ok "$model"; then printf '%s' "$model"; fi
+}
+
+# The port the gateway's LLM selector asks, as llmSelectorConfig reads it:
+# --env AXIS_SELECTOR_URL, else LEMONADE_BASE_URL, else 127.0.0.1:LEMONADE_PORT.
+selector_port(){
+  local url port
+  url="$(extra_env_value AXIS_SELECTOR_URL)"
+  url="${url:-$(extra_env_value LEMONADE_BASE_URL)}"
+  port="$(extra_env_value LEMONADE_PORT)"
+  url="${url:-http://127.0.0.1:${port:-13305}}"
+  "$NODE" -e 'const u = new URL(process.argv[1]); console.log(u.port || (u.protocol === "https:" ? 443 : 80))' "$url" 2>/dev/null
+}
+
+# The uids listening on TCP port $1, one per line.
+listener_uids(){
+  { ss -ltneH "sport = :$1" 2>/dev/null || true; } | { grep -o 'uid:[0-9]*' || true; } | cut -d: -f2 | sort -u
+}
+
+# Why the gateway must not take the selector's answers from uid $1, or nothing:
+# one of GAS's own accounts or a desk user, whose processes include the
+# agent's and the developer's, or any login account (UID_MIN and up).
+selector_uid_refusal(){
+  local uid="$1" name min u
+  [[ "$uid" =~ ^[0-9]+$ ]] || { echo "AXIS_SELECTOR_UID=$uid, which is not a uid"; return 0; }
+  name="$({ getent passwd "$uid" || true; } | cut -d: -f1)"
+  case "$name" in gas|gas-*) echo "uid $uid ($name), one of GAS's own accounts"; return 0 ;; esac
+  for u in ${DESK_USERS[@]+"${DESK_USERS[@]}"}; do
+    [ "$name" != "$u" ] || { echo "uid $uid ($name), a desk user"; return 0; }
+  done
+  min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
+  [ "$uid" -lt "${min:-1000}" ] || echo "uid $uid${name:+ ($name)}, a login account"
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

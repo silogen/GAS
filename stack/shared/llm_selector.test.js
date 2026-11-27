@@ -240,6 +240,36 @@ test("HTTP errors and unparseable replies throw (callers fail closed)", async ()
   await assert.rejects(() => callLlmSelector({ catalog, state: "x", fetchImpl: fakeFetch("no idea") }), /no JSON/);
 });
 
+test("a selector port held by the wrong account is never asked: the prompt is not sent", async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => (sent.push(init.body), fakeFetch('{"labels":["Testing"]}')(url, init));
+  const env = { AXIS_SELECTOR_UID: "999", AXIS_SELECTOR_URL: "http://127.0.0.1:13305" };
+  const asked = [];
+  const wrong = (e, baseUrl) => (asked.push([e.AXIS_SELECTOR_UID, baseUrl]), "the selector's port 13305 is held by uid 1000, not AXIS_SELECTOR_UID=999");
+  await assert.rejects(
+    () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl, ownerRefusal: wrong }),
+    (e) => e.code === "selector_owner" && /uid 1000/.test(e.message),
+  );
+  assert.deepEqual(asked, [["999", "http://127.0.0.1:13305"]]);
+  const unreadable = () => {
+    throw new Error("cannot read /proc/net/tcp or /proc/net/tcp6 to see who serves the selector");
+  };
+  await assert.rejects(
+    () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl, ownerRefusal: unreadable }),
+    (e) => e.code === "selector_owner",
+  );
+  assert.deepEqual(sent, []);
+  const jev = await callLlmSelector({
+    catalog,
+    state: "run the tests",
+    env: { ...env, AXIS_SELECTOR_CROSSCHECK: "off" },
+    fetchImpl,
+    ownerRefusal: () => null,
+  });
+  assert.equal(jev.questions.Testing.noul, 1);
+  assert.equal(sent.length, 1);
+});
+
 test("config honours AXIS_SELECTOR_URL, LEMONADE_PORT and AXIS_SELECTOR_MODEL", () => {
   assert.equal(llmSelectorConfig({ LEMONADE_PORT: "9000" }).baseUrl, "http://127.0.0.1:9000");
   assert.equal(llmSelectorConfig({ AXIS_SELECTOR_URL: "http://h:1/" }).baseUrl, "http://h:1");

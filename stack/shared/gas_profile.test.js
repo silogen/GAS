@@ -131,12 +131,13 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
   assert.equal(ok.reasons.some((r) => r.startsWith("DEFENSECLAW")), false);
 });
 
-test("production allows llm only with a pinned model, a loopback URL, and the LAYA cross-check", () => {
+test("production allows llm only with a pinned model, a loopback URL, its port's owner, and the LAYA cross-check", () => {
   const base = {
     GAS_PROFILE: "production",
     LEMON_CLASSIFY_MODE: "llm",
     SANDBOX_SOCKET: "/run/s.sock",
     GAS_BROKER_SOCKET: "/run/gas-broker/gateway.sock",
+    AXIS_SELECTOR_UID: "999",
     ...CONSULT,
   };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
@@ -154,6 +155,14 @@ test("production allows llm only with a pinned model, a loopback URL, and the LA
 
   const remote = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_URL: "https://llm.example.com" });
   assert.ok(remote.reasons.includes("llm selector URL must be loopback; got llm.example.com"));
+
+  const OWNER = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
+  for (const uid of [undefined, "", "lemonade", "-1"]) {
+    const unowned = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: uid });
+    assert.ok(unowned.reasons.includes(OWNER), `AXIS_SELECTOR_UID=${uid}`);
+  }
+  assert.equal(productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: "0" }).reasons.includes(OWNER), false);
+  assert.equal(productionGuard({ GAS_PROFILE: "dev", LEMON_CLASSIFY_MODE: "llm" }).ok, true, "dev asks without the check");
 });
 
 test("production defaults to the llm selector and refuses it without a pinned model", () => {

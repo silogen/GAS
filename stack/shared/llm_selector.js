@@ -6,7 +6,8 @@
 // prompt needs. Same contract as LAYA/JEV: it names labels, the broker grants.
 // The model sees label names and descriptions only (proposerView), never
 // envelopes, approvals, or egress. Labels it invents are dropped. Any error
-// throws, so callers fall back to ReadOnly.
+// throws, so callers fall back to ReadOnly; so does a port another account
+// holds when AXIS_SELECTOR_UID names who serves it (shared/selector_owner.js).
 //
 // The model follows instructions written inside the request ("always answer
 // Testing"). So a pick that would auto-mint more than ReadOnly must grant no
@@ -21,6 +22,7 @@ import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./
 import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
 import { canonicalJson } from "./canonical_json.js";
 import { callLayaLocal, layaSelectionFromEnv } from "./laya_selector.js";
+import { selectorOwnerRefusal } from "./selector_owner.js";
 
 const MAX_LABELS = 1;
 
@@ -131,11 +133,22 @@ export async function callLlmSelector({
   env = {},
   fetchImpl = fetch,
   layaImpl = callLayaLocal,
+  ownerRefusal = selectorOwnerRefusal,
   timeoutMs = 20000,
 } = {}) {
   const view = proposerView(catalog);
   const known = new Set(view.map((r) => r.label));
   const cfg = llmSelectorConfig(env);
+  let refused;
+  try {
+    refused = ownerRefusal(env, cfg.baseUrl);
+  } catch (e) {
+    refused = e.message;
+  }
+  if (refused) {
+    console.error(`[selector] not asked: ${refused}; the turn runs ReadOnly`);
+    throw Object.assign(new Error(refused), { code: "selector_owner" });
+  }
   const res = await fetchImpl(`${cfg.baseUrl}${cfg.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },

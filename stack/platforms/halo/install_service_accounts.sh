@@ -67,8 +67,10 @@
 # The gateway runs GAS_PROFILE=production, as the broker does: before anything
 # changes the installer asks the gateway's production check about the settings
 # it would write, and refuses with what it names. Production needs DefenseClaw
-# (so not --no-defenseclaw) and --env AXIS_SELECTOR_MODEL=<the selector model>;
-# a --catalog is pinned when it is installed. --profile dev runs the
+# (so not --no-defenseclaw), --env AXIS_SELECTOR_MODEL=<the selector model>,
+# and the uid serving the selector's port: the one listening there now (start
+# Lemonade first), or --env AXIS_SELECTOR_UID=<uid>; never a GAS account, desk
+# user or login account. A --catalog is pinned when it is installed. --profile dev runs the
 # gateway with the development defaults instead, for a test install; the
 # broker stays production. --env goes to gateway.env, and a setting the broker
 # enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
@@ -777,6 +779,27 @@ elif [ -n "$LOCAL_MODEL" ]; then
 else
   say "no model loaded in Lemonade at $lemonade and no --env AXIS_SELECTOR_MODEL: the gateway will ask it for its default, Qwen3-Coder-30B-A3B-Instruct-GGUF (--env LEMON_MODEL=<id> names another)"
 fi
+# The gateway takes the selector's answers only while its port is held by the
+# account serving it (AXIS_SELECTOR_UID, shared/selector_owner.js), which
+# production requires: --env AXIS_SELECTOR_UID, else the one listening now.
+SELECTOR_PORT="$(selector_port)" || die "the selector's URL is not a URL: give --env AXIS_SELECTOR_URL=http://127.0.0.1:<port>"
+SELECTOR_HELD="$(listener_uids "$SELECTOR_PORT")"
+SELECTOR_UID="$(extra_env_value AXIS_SELECTOR_UID)"
+if [ -n "$SELECTOR_UID" ]; then
+  FROM[SELECTOR_UID]=env
+  [ -z "$SELECTOR_HELD" ] || [ "$SELECTOR_HELD" = "$SELECTOR_UID" ] \
+    || die "the selector's port $SELECTOR_PORT is held by uid $(echo $SELECTOR_HELD), not --env AXIS_SELECTOR_UID=$SELECTOR_UID (kept from an earlier install, it goes with --unset AXIS_SELECTOR_UID)"
+else
+  case "$(printf '%s' "$SELECTOR_HELD" | grep -c . || true)" in
+    1) SELECTOR_UID="$SELECTOR_HELD"; FROM[SELECTOR_UID]=listening ;;
+    0) [ "$PROFILE" = dev ] || die "nothing listens on the selector's port $SELECTOR_PORT, so who serves it is unknown: start Lemonade (systemctl start lemond), or give --env AXIS_SELECTOR_UID=<the uid it runs as>" ;;
+    *) die "the selector's port $SELECTOR_PORT is held by more than one account (uids $(echo $SELECTOR_HELD)): stop the one that is not Lemonade" ;;
+  esac
+fi
+if [ -n "$SELECTOR_UID" ]; then
+  why="$(selector_uid_refusal "$SELECTOR_UID")"
+  [ -z "$why" ] || die "the gateway would take the selector's answers from $why: run Lemonade under its own system account, or give --env AXIS_SELECTOR_UID=<that account's uid>"
+fi
 # The gateway refuses to start without what its harness mode needs: ask it
 # now, whatever --profile, so a refusal changes nothing.
 harness_check="$(mktemp)"
@@ -817,6 +840,11 @@ plan "desk users" "${DESK_USERS[*]} $(src DESK_USER)"
 plan "ledger key" "$LEDGER_KEY $(src LEDGER_KEY), TPM handle $TPM_HANDLE $(src TPM_HANDLE)"
 plan "witness" "$WITNESS_URL $(src WITNESS_URL), key $WITNESS_PUB $(src WITNESS_PUB)"
 plan "profile" "$PROFILE $(src PROFILE)"
+if [ -n "$SELECTOR_UID" ]; then
+  plan "selector" "answers taken from uid $SELECTOR_UID$(n="$({ getent passwd "$SELECTOR_UID" || true; } | cut -d: -f1)"; [ -z "$n" ] || echo " ($n)") on port $SELECTOR_PORT $(src SELECTOR_UID)"
+else
+  plan "selector" "port $SELECTOR_PORT not checked: nothing listens there (dev)"
+fi
 plan "harness" "$HARNESS $(src HARNESS)"
 plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", DefenseClaw $DC_API_PORT-$((DC_API_PORT + 1)) $(src DC_API_PORT)")$([ "$CRED" = 0 ] || echo ", git hop $CRED_PORT")"
 plan "microVM" "$MICROVM $(src MICROVM)"

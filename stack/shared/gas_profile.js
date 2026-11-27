@@ -114,6 +114,10 @@ function llmSelectorReasons(env) {
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
   const host = loopbackHost(llmSelectorConfig(env).baseUrl);
   if (!LOOPBACK_HOSTS.has(host)) reasons.push(`llm selector URL must be loopback; got ${host || "invalid"}`);
+  // Loopback is not who answers: the selector is asked only while its port is this uid's.
+  if (!/^\d+$/.test(String(env.AXIS_SELECTOR_UID ?? "").trim())) {
+    reasons.push("llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port");
+  }
   if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
   else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");
   return reasons;
