@@ -256,7 +256,6 @@ test("through a broker with an approver socket, a pick the cross-check did not c
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-crosscheck",
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       APPROVER_GATEWAY_SOCKET: sockets.gateway,
