@@ -77,6 +77,8 @@ DEFENSECLAW_TOKEN_FILE="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
 STOP_DC=1; grep -q "already running" <<<"$dc" && STOP_DC=0
 
 if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
+  # Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+  CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   UPSTREAM=(LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
     FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
     FRONTIER_AUTH_HEADER="${ANTHROPIC_CUSTOM_HEADERS%%:*}" FRONTIER_AUTH_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"

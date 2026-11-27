@@ -23,6 +23,8 @@
 # Inference as in halo_claude_unified_e2e.sh: the AMD gateway in ANTHROPIC_*
 # (GW_ENV), forced frontier. CLAUDE_MODEL picks the model for both.
 set -uo pipefail
+# Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

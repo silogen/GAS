@@ -250,6 +250,9 @@ LEDGER=(python3 "$D/ledger.py" "$AUDIT_DB" "$AXIS_STATE_ROOT")
 
 echo "=== N2: Claude Code's own Write, Edit and rewind on its view, through the gateway ==="
 _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
+# The guest Claude asks for this model too (MODEL, tool_gating.env.sh): its
+# own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" MODEL="${MODEL:-$CLAUDE_MODEL}"
 # Keyword classification gives "run the build" a Testing turn (ExecuteLocal),
 # whose lease can write; the prompts name nothing Remediation's keywords
 # match (write, create, edit, change...), which an approver would hold, and

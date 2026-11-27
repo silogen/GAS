@@ -9,6 +9,8 @@
 # each turn in memory and mints the per-turn child lease in the same process.
 # Proves the unified architecture end-to-end with the same per-turn claims.
 set -uo pipefail
+# Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

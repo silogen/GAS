@@ -41,6 +41,8 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_C
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,KillBash,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup"
 
 if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
+  # Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+  CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   UPSTREAM=(LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
     FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
     FRONTIER_AUTH_HEADER="${ANTHROPIC_CUSTOM_HEADERS%%:*}" FRONTIER_AUTH_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"

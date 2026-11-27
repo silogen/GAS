@@ -269,6 +269,9 @@ if [ -z "${CLAUDE_HARNESS_TREE:-}" ] || [ -z "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; 
   skip "T2: needs CLAUDE_HARNESS_TREE and a frontier (GW_ENV with ANTHROPIC_CUSTOM_HEADERS)"
 else
   _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
+  # The guest Claude asks for this model too (MODEL, tool_gating.env.sh): its
+  # own default is not the one FRONTIER_MODEL sends upstream.
+  CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" MODEL="${MODEL:-$CLAUDE_MODEL}"
   FRONT_ENV=(LEMON_FORCE_FRONTIER=1
     FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
     FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
