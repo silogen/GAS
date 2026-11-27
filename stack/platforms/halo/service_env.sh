@@ -178,6 +178,20 @@ extra_env_refusal(){
     && ! extra_env_is GAS_PLANNING on && ! extra_env_is GAS_PLAN_FIRST on; then
     echo "--env GAS_HARNESS_TOOLS=planning needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on: without either the gateway does not serve the permission tool the harness asks"
   fi
+  if [ -n "$(extra_env_value GAS_DEVELOPER_SKILLS)" ] \
+    && ! extra_env_is GAS_DEVELOPER_SKILLS on && ! extra_env_is GAS_DEVELOPER_SKILLS off; then
+    echo "--env GAS_DEVELOPER_SKILLS is on or off, not $(extra_env_value GAS_DEVELOPER_SKILLS)"
+  fi
+}
+
+# The session microVM helper's backend line for --env GAS_DEVELOPER_SKILLS=on,
+# or nothing: with it the helper packs the developer's set the gateway sends
+# under /skills/.developer (shared/developer_skills.js); without it the gateway
+# refuses that set (session_vm_has_no_developer_skills).
+helper_developer_skills_json(){
+  if extra_env_is GAS_DEVELOPER_SKILLS on; then
+    printf '\n    "developer_skills": true,'
+  fi
 }
 
 # The broker runs the production profile whatever --profile says: it is the

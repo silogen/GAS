@@ -636,6 +636,31 @@ test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning
   assert.equal(gateway.GAS_PLANNING, "on", "goes with the gateway that serves it");
 });
 
+test("--env GAS_DEVELOPER_SKILLS is on or off; on, and only on, gives the session microVM helper backend.developer_skills", { skip }, () => {
+  const run = (extra, fn) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); ${fn}`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  for (const bad of ["yes", "1", "true", "ON"]) {
+    assert.match(run([`GAS_DEVELOPER_SKILLS=${bad}`], "extra_env_refusal"), /GAS_DEVELOPER_SKILLS is on or off, not /, bad);
+  }
+  assert.match(run(["GAS_DEVELOPER_SKILLS=on", "GAS_DEVELOPER_SKILLS=maybe"], "extra_env_refusal"), /not maybe/, "the last --env wins");
+  for (const ok of [[], ["GAS_DEVELOPER_SKILLS=on"], ["GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS='on'"], ['GAS_DEVELOPER_SKILLS="off"']]) {
+    assert.equal(run(ok, "extra_env_refusal").trim(), "", ok.join(" "));
+  }
+
+  const backend = (extra) => {
+    const line = run(extra, "helper_developer_skills_json");
+    return JSON.parse(`{"backend": {${line} "kind": "firecracker"}}`).backend;
+  };
+  assert.equal(backend(["GAS_DEVELOPER_SKILLS=on"]).developer_skills, true);
+  assert.equal(backend(["GAS_DEVELOPER_SKILLS='on'"]).developer_skills, true, "a kept line in quotes, as systemd reads it");
+  for (const off of [[], ["GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS=on", "GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS=yes"]]) {
+    assert.equal(backend(off).developer_skills, undefined, off.join(" "));
+  }
+});
+
 test("the desk-users file keeps one account per line, and a bad line or a symlink fails", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
   const file = join(dir, "desk-users");
