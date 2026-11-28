@@ -2130,7 +2130,7 @@ Every event belongs to one layer (`shared/trace_layers.js`):
 | Layer | What it holds | Events |
 |---|---|---|
 | `work` | what the agent did | `llm.*`, `axis.session_start`, `axis.session_end`, `axis.toolcall` and its intent, the outside, fetch, search, registry and subagent rows, `axis.plan`, `axis.project_*`, `axis.sandbox_*`, `axis.workspace_seed`, `axis.harness.conversation`, `axis.harness.intent`, `axis.gateway.layout`, `claude_code.pretooluse` |
-| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.terminal.*`, `axis.desk_mcp`; in the graph, every lease (§8.4) and a session with no work rows (a policy probe's) |
+| `authority` | what it was allowed to do, and every change to that | `axis.approval.*`, `axis.authority.*`, `axis.lineage.*`, `axis.policy*`, `axis.turn_end`, `axis.turn_lease_kept`, `axis.taint`, `axis.catalog.admit`, `axis.model_auth_denied`, `axis.session_door`, `axis.publish_grant`, `axis.ticket.checked`, `axis.receipt.redeemed`, `axis.harness.redeemed`, `axis.terminal.*`, `axis.desk_mcp`; in the graph, every lease (§8.4) and a session with no work rows (a policy probe's) |
 | `ledger` | the record's own integrity | `axis.ledger.*`, `broker.*` |
 
 A row of the authority or ledger layer may link to a work row (an approval to

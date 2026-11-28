@@ -32,6 +32,7 @@ const EXACT = new Map([
   ["axis.gateway.layout", "work"],
   ["claude_code.pretooluse", "work"],
   ["axis.turn_end", "authority"],
+  ["axis.turn_lease_kept", "authority"],
   ["axis.taint", "authority"],
   ["axis.catalog.admit", "authority"],
   ["axis.model_auth_denied", "authority"],
