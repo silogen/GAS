@@ -111,7 +111,7 @@ if (appNamed || (!personServers.length && !deskSecrets)) {
     catalogRepo: dest.repo,
   });
   minted = await minter.mint();
-  if (!minted.ok) fail(minted.reason);
+  if (!minted.ok) fail(minted.detail ? `${minted.reason}: GitHub answered ${minted.detail}` : minted.reason);
 }
 
 let person = null;
