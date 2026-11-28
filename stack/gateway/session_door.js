@@ -735,6 +735,11 @@ export function createSessionDoor({
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    try {
+      project.outReady?.();
+    } catch (e) {
+      return refused(e);
+    }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
     await project.send(paths, res);
     res.end();
