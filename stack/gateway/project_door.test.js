@@ -16,6 +16,7 @@ import { join } from "node:path";
 import {
   askSessionDoor,
   createSessionDoor,
+  fetchProjectFiles,
   projectManifest,
   reportProjectLanded,
   sendProject,
