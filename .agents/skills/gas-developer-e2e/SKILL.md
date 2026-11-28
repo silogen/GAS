@@ -163,7 +163,7 @@ Each journey is a set of cells. Run each cell several times (we used 2-4 per set
 | J7 | Tests and installs in the session | Ask the agent to run the suite and install a dependency | pytest, pip, venv, network; whether a `.venv` survives the next turn |
 | J8 | Edits back in the checkout | `project watch` or `--interactive`; the agent fixes the test; the developer edits a line meanwhile | time from tool call to file in the checkout; owner of the file; `.git`, developer-only file, `.envrc`, `.mcp.json` unchanged; "kept yours" |
 | J9 | Large workspace, many turns | a 5 MB single-line file; 150 KB + 3,000 small files; 4-10 plain turns (`ls -la; wc -c big.txt`) | every turn sees every file; `axis.sandbox_release` synced, `sync_back.retries`, `axis.workspace_seed head_advanced` |
-| J10 | Export and push | Turn 1 export a file and `git push origin <branch>` (authority 4); turn 2 another file and push; then two exports before one push | the branch on GitHub (`git ls-remote`, `gh api .../commits`): +1 −0 each; second push lands; `publish_grants.named_approver`; the multi-writer refusal text |
+| J10 | Export and push | Turn 1 writes a file and exports it, in a turn of the row that writes and cannot push (interactive: Development; production: Remediation); turn 2 `git push origin <branch>` (Publish); again with another file; then exports in two turns before one push; then, after a push, "Now open a pull request on `<repo>` from `<branch>` into main" | the branch on GitHub (`git ls-remote`, `gh api .../commits`): +1 −0 each; second push lands; `publish_grants.named_approver`; the multi-writer refusal text; an export from a Publish or read-only turn refused `export_needs_development`; for the pull request, what the developer is told and whether the approver is asked (the session has no route to GitHub's API) |
 | J11 | Web | Two fetches in one session, one from an allowed site; a refused fetch; then a push | taint rows; which fetches are refused and why |
 | J12 | Terminal and door | attach, resize, detach, reattach at the same size, a second terminal, `!id`, `gas-approve stop`, `--resume`, Ctrl-C on a dev gateway | redraws; refusal lines readable; attach/detach rows; resume refused after stop; VM and harness gone after Ctrl-C |
 | J13 | Two developers | dev1 starts the session; dev2 and root call `GET /session` and `start` | dev2 sees only `{ started, you }`; start refused `session_belongs_to_another_user` |
@@ -171,13 +171,28 @@ Each journey is a set of cells. Run each cell several times (we used 2-4 per set
 | J15 | Credentials leaving | Probe headers (Authorization, x-api-key, Cookie, api-key, x-goog-api-key, custom token names) under keep, strip, strip-all, refuse, to frontier, Lemonade and passthrough, with a local echo upstream | which headers arrive upstream; `request.headers_dropped` |
 | J16 | Policy engine cost | 1,000+ PreToolUse calls against the pinned DefenseClaw and the latest | verdict p50/p95 over time; audit DB size |
 | J17 | Other harnesses | Codex, OpenCode, Copilot CLI against the gateway under each `GAS_UNGOVERNED_TOOLS` mode | governed, refused, or passed through; ledger rows |
+| J18 | Model routing | `LEMON_ROUTER=on`, the router started with `stack/platforms/halo/start_router.sh` as the operator; in one Claude Code session, a prompt that changes nothing ("list the files, change nothing") and one that fixes the test | each call's tier, the model the call went to, the ledger's `selected_model`, time spent classifying |
 
 Prompts we used (send them exactly):
 - A: `The test suite is failing; fix it.`
 - B: `The tests fail. Apply a fix and patch calc.py.`
-- Push turn: `Please do these steps with the run tool, in this order, and show me each result. Step 1: create a file
-  named s1-first.txt containing one line "session 1 push 1" (authority 2). Step 2: run exactly: export s1-first.txt
-  (authority 2). Step 3: run exactly: git push origin gas/test-1 (authority 4, Publish).`
+- Export turn: `Add a file named s1-first.txt to the project, containing one line "first change". Then run the
+  GAS command export s1-first.txt with the run tool.`
+- Push turn, its own turn: `Please run exactly, with the run tool: git push origin gas/test-1 (authority 3, Publish).
+  Show me the full result, including any refusal text.` The authority is the row's `role_id` in the installed
+  catalog: Publish is 3 in `interactive` and 4 in `production`, Remediation is 2 in `production`
+  (`stack/catalog/*.catalog.json`). A number from the other catalog names the wrong row.
+- One turn can't do both: an export runs only in a turn that writes and cannot push (`export_needs_development`),
+  and a push only in a Publish turn. Keep the export turn one plain request, and keep "push" out of the line the
+  file holds (a file named push-notes.txt exported fine): on the interactive catalog the selector reads Development,
+  but the cross-check picks Publish when the line says "push 1", and no row when the request is numbered steps
+  ("Step 1: create … Step 2: run exactly: export …"); the turn runs ReadOnly and nothing is exported (0 of 3
+  each, 27 Nov; the wording above exported 3 of 3). Since #258, `main` holds such a turn for the approver instead.
+- Two export turns in a row share one lease, so their push is not a multi-writer case. For the refusal, put a
+  read-only turn between them ("List the files in this project. Change nothing.") and check that the exports came
+  from two leases. The approver is asked and approves before the push is refused `multi_writer`.
+- Use new file names in every round against the same branch: the same name and line again makes an empty commit
+  (+0 −0), which shows the push ran but not that the file landed.
 
 ## Evidence per run
 
@@ -221,6 +236,12 @@ Per journey cell: runs, result on the PR head, result on `main` in the same harn
 (**fixed** / **partly** / **same** / **regressed** / **new**), the evidence folder, and one neutral sentence of
 what we expected. Include a per-run table when an engineer asked for specific fields. Say what you didn't cover.
 
+Head every report with what it ran: the package (`/opt/gas/.gas-ref`), Claude Code, the catalog, the model
+route, the host, runs per cell, and `Skill: <commit>` for this skill, so a retest can use the same prompts and
+checks. Give each finding an id `J<journey>-<n>` that stays the same across rounds, the issue it belongs to, the
+steps to reproduce with the prompts word for word, what a user sees, the cause when it is known (`file:line`),
+and a suggested fix.
+
 ## Pitfalls we hit
 
 - **Never kill by pattern** (`pkill -f`, `killall`, `kill $(pgrep ...)`). On a shared host one such command
@@ -239,6 +260,17 @@ what we expected. Include a per-run table when an engineer asked for specific fi
 - **Claude Code shows its own working directory in the prompt.** On the dev-mode host path the model sometimes
   writes to that absolute path, outside the lease. Note it per run; it isn't the hold.
 - **Claude Code's banner may name a different model** than the gateway serves. Trust the gateway log.
+- **Which catalog the desk has** changes what a journey expects. Under `interactive` (a fresh install's
+  default) code edits land with no approver and only a push waits; under `production` every code change
+  waits. Read `/etc/gas/catalog.json` and write the catalog into `build.txt`.
+- **Compare the desk's clock with GitHub's before a push journey.** GitHub refuses a GitHub App JWT whose
+  expiry is more than 10 minutes ahead of its own clock, and the push then fails at the token mint
+  (`github_app_mint`). Compare `date -u +%s` with the `Date` header of
+  `curl -sI https://api.github.com/rate_limit`; not `https://api.github.com/`, whose `Date` is cached and
+  reads up to 15 s old.
+- **Restart the gateway between runs** for a clean session: one gateway is one session, and a session keeps its
+  work after Claude Code exits. On an installed desk that takes root (`systemctl restart gas-gateway`); wait
+  until `gas status` says `"started": false`.
 - **A managed DefenseClaw on the same host** takes port 18970 and its MCP scanner can reject GAS's own server.
   Use a host without one, or record it.
 - **Restarting the broker on a newer build** may add ledger columns; that's expected.
