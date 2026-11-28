@@ -43,7 +43,8 @@
 //
 // Memory through a stdio connector needs GAS_PROJECT_MEMORY_REF (the
 // connector has no taint cap); without it the plan stops, exit 2. So does a
-// GAS_PROJECT_MEMORY_REF that is not a full commit id, or names no commit.
+// GAS_PROJECT_MEMORY_REF that is not a full commit id, or names no commit, and
+// project skills a stdio connector would refuse for the same reason.
 
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,7 +55,7 @@ import { approvalClientFromEnv } from "../gateway/approval_client.js";
 import { fileToolsOn, fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
 import { developerSkillsConfig, planDeveloperSkills } from "../shared/developer_skills.js";
 import { isProduction } from "../shared/gas_profile.js";
-import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
+import { HARNESS_LAUNCH_VERSION, developerSkillsTaint, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
 import { FILE_TOOLS } from "../shared/ingress.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
 import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
@@ -295,6 +296,16 @@ async function main(argv) {
     ...pins(env, env.AUDIT_DB || "./audit.db"),
     takenNames: skills?.state === "loaded" ? skills.skills : [],
   });
+  // The stdio connector refuses project skills nobody named, as it refuses
+  // such memory (tool_plane/server.js): stop here rather than hand the harness
+  // a connector that will not start. Personal skills alone go through.
+  if (config?.mcpServers?.axis?.command && developerSkillsTaint({ developer_skills: developer })) {
+    console.error(
+      "[harness-launch] GAS_DEVELOPER_SKILLS=on loaded project skills from a commit nobody named, and the stdio connector " +
+        "has no taint cap to take them. Launch through the unified gateway, or name a commit you vouch for by GAS_PROJECT_MEMORY_REF.",
+    );
+    return 2;
+  }
   if (developer) {
     const { text, ...kept } = developer;
     record.developer_skills = kept;
