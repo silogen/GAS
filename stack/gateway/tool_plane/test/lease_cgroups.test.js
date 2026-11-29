@@ -370,6 +370,50 @@ test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets 
     assert.match(mismatch.refused.stderr, /limits_unavailable.*lease_limits_mismatch/);
   }));
 
+test("leaseLimitsFor: a row's limits lower the platform's for its lease, and the rows above it lower them too", () =>
+  withDir((dir) => {
+    const env = { AXIS_POLICY_DIR: limitsDir(dir) };
+    const build = { label: "Build", envelope: "ExecuteLocal", limits: { cpus: 2, memory_mb: 4096 } };
+    assert.deepEqual(leaseLimitsFor(env, "ExecuteLocal", { rows: [build] }), {
+      values: { tasks: 2048, memory_mb: 4096, cpus: 2 },
+      refused: null,
+    });
+    assert.deepEqual(
+      leaseLimitsFor(env, "ReadOnly", { rows: [build] }).values,
+      { tasks: 256, memory_mb: 4096, cpus: 2 },
+      "a ReadOnly fallback is lowered by the row too, and never raised",
+    );
+    const parent = { label: "Work", envelope: "WriteCapable", limits: { tasks: 64, cpus: 8 } };
+    assert.deepEqual(leaseLimitsFor(env, "ExecuteLocal", { rows: [build, parent] }).values, { tasks: 64, memory_mb: 4096, cpus: 2 });
+    const none = { label: "Plain", envelope: "ExecuteLocal" };
+    assert.deepEqual(leaseLimitsFor(env, "ExecuteLocal", { rows: [none] }).values, { tasks: 2048, memory_mb: 32768, cpus: 16 });
+  }));
+
+test("leaseLimitsFor refuses a row that asks more than the platform gives its envelope, or limits on a platform with none", () =>
+  withDir((dir) => {
+    const env = { AXIS_POLICY_DIR: limitsDir(dir) };
+    const over = leaseLimitsFor(env, "ExecuteLocal", { rows: [{ label: "Big", envelope: "ExecuteLocal", limits: { memory_mb: 65536 } }] });
+    assert.equal(over.values, null);
+    assert.match(over.refused.stderr, /limits_unavailable.*catalog Big limits memory_mb 65536 is above this platform's 32768 for ExecuteLocal/);
+    const roAsk = leaseLimitsFor(env, "ReadOnly", { rows: [{ label: "Look", envelope: "ReadOnly", limits: { cpus: 8 } }] });
+    assert.match(roAsk.refused.stderr, /catalog Look limits cpus 8 is above this platform's 4 for ReadOnly/);
+    const parentOver = leaseLimitsFor(env, "ExecuteLocal", {
+      rows: [{ label: "Build", envelope: "ExecuteLocal", limits: { cpus: 2 } }, { label: "Work", envelope: "ExecuteLocal", limits: { tasks: 4096 } }],
+    });
+    assert.match(parentOver.refused.stderr, /catalog Work limits tasks 4096/, "a row above the lease is held to the platform too");
+
+    const bare = mkdtempSync(join(dir, "bare-"));
+    const row = { label: "Build", envelope: "ExecuteLocal", limits: { cpus: 2 } };
+    const unset = leaseLimitsFor({ AXIS_POLICY_DIR: bare }, "ExecuteLocal", { rows: [row] });
+    assert.equal(unset.values, null);
+    assert.match(unset.refused.stderr, /limits_unavailable.*catalog Build sets limits and this platform sets none/);
+    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: bare, GAS_LEASE_LIMITS: "off" }, "ExecuteLocal", { rows: [row] }), { values: null, refused: null });
+    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: env.AXIS_POLICY_DIR, GAS_LEASE_LIMITS: "off" }, "ExecuteLocal", { rows: [row] }), {
+      values: null,
+      refused: null,
+    });
+  }));
+
 test("leaseLimitsDigest: the limits file's digest where leases run under it, else null", () =>
   withDir((dir) => {
     assert.equal(leaseLimitsDigest({ AXIS_POLICY_DIR: dir }), null);

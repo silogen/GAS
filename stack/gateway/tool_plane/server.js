@@ -60,6 +60,7 @@ import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
+import { leaseRows } from "../../shared/authority_epoch.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
@@ -423,8 +424,10 @@ server.tool(
       process.env,
       leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
     );
-    // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
-    const limits = leaseLimitsFor(process.env, sel.envelope);
+    // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's,
+    // lowered by any the rows of the lease and those above it set.
+    const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+    const limits = leaseLimitsFor(process.env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
     call.lineage.limits = limits.values;
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;

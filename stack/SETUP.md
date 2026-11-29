@@ -340,6 +340,17 @@ manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.
 
+A row at `schema_version` 2 may also set `limits`, any of `cpus`,
+`memory_mb` and `tasks`, to run its leases under less than the platform's
+`lease-limits.yaml` gives its envelope: `"limits": { "cpus": 2, "memory_mb":
+4096 }`. Each call takes the lowest of the platform's limits, its lease's
+row and the rows of the leases above it. Limits only lower: a call on a row
+that asks more than the platform gives that row's envelope is refused
+(`limits_unavailable`), and so is one on a platform that sets no limits.
+`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest. A
+row with `authority_boundary: false` gets no lease of its own as one more of
+a turn's labels, so there its limits apply only when it is the turn's row.
+
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
 every value it is not given from the install (the desk user, the ledger key

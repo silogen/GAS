@@ -201,7 +201,7 @@ import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary,
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
-import { authorityCatalog, parseStamp, toolId } from "../shared/authority_epoch.js";
+import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
@@ -2863,8 +2863,10 @@ export function createUnifiedGateway({
           env,
           leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
         );
-        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
-        const limits = leaseLimitsFor(env, sel.envelope);
+        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's,
+        // lowered by any the rows of the lease and those above it set.
+        const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+        const limits = leaseLimitsFor(env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
         call.lineage.limits = limits.values;
         const runExec =
           execImpl ||

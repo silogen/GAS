@@ -38,9 +38,53 @@ function catalogFullName(value) {
 const APPROVALS = new Set(["allow", "require_approval"]);
 
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`
- *  and refuses a row field it does not know. */
+ *  and `limits`, and refuses a row field it does not know. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis"]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis", "limits"]);
+
+/** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
+export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
+
+/** A row's `limits` ({ cpus?, memory_mb?, tasks? }, at least one), checked;
+ *  null when the row has none. Throws on any other shape. They only lower
+ *  the platform's limits for the row's envelope (gateway/tool_plane/lease_cgroups.js). */
+export function normalizeRowLimits(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("limits must be an object of cpus, memory_mb and tasks");
+  const keys = Object.keys(raw);
+  if (keys.length === 0) throw new Error("limits names none of cpus, memory_mb and tasks");
+  const unknown = keys.find((k) => !ROW_LIMIT_KEYS.includes(k));
+  if (unknown) throw new Error(`limits ${unknown} is not one of cpus, memory_mb and tasks`);
+  const out = {};
+  for (const key of ROW_LIMIT_KEYS) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const v = raw[key];
+    // A call's CPU limit goes to the sandbox in thousandths (session_sandbox.js callLimits): less than 0.01 is too near none.
+    const ok = key === "cpus" ? typeof v === "number" && Number.isFinite(v) && v >= 0.01 : Number.isInteger(v) && v > 0;
+    if (!ok) throw new Error(`limits ${key} must be ${key === "cpus" ? "a number of at least 0.01" : "a positive integer"}`);
+    out[key] = v;
+  }
+  return out;
+}
+
+/** A loaded row's limits, or null. */
+export function rowLimits(row) {
+  try {
+    return normalizeRowLimits(row?.limits);
+  } catch {
+    return null;
+  }
+}
+
+function assertRowLimits(row, version) {
+  if (!Object.hasOwn(row, "limits")) return;
+  if (version === 1) throw new Error(`catalog ${row.label} limits needs schema_version 2`);
+  try {
+    row.limits = normalizeRowLimits(row.limits);
+  } catch (e) {
+    throw new Error(`catalog ${row.label}: ${e.message}`);
+  }
+}
 
 /** A row's `approver`: who may approve what the row holds and plans. Absent,
  *  the host's APPROVER_SELF_APPROVE alone decides, as before version 2. */
@@ -716,6 +760,7 @@ export function assertCatalog(catalog) {
     }
     row.egress = normalizeEgress(row.egress);
     assertRowApprover(row, version);
+    assertRowLimits(row, version);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
       if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);

@@ -35,6 +35,7 @@ import {
   authorityCatalog,
   authorityId,
   leaseFits,
+  leaseRows,
   normalizeTools,
   overlapCatalogs,
   parseStamp,
@@ -223,6 +224,45 @@ test("a row's approver is part of what an approval is asked under, and the overl
     assert.equal(row(overlap, "Testing").approver, want, `${row(a, "Testing").approver} with ${row(b, "Testing").approver}`);
     assert.equal(Object.hasOwn(row(overlap, "Testing"), "approver"), want !== undefined, "no rule is no field, not an undefined one");
   }
+});
+
+test("a row's limits are part of its digest, the overlap keeps the lower of each, and an edit of them revokes nothing", () => {
+  const loaded = loadCatalogFile(defaultCatalogPath());
+  const limited = (limits) => ({ ...loaded, schema_version: 2, rows: loaded.rows.map((r) => (r.label === "Testing" ? { ...r, limits } : r)) });
+  assert.notEqual(rowDigest(limited({ cpus: 2 }), "Testing"), rowDigest(loaded, "Testing"));
+  assert.notEqual(authorityId(limited({ cpus: 2 }), { label: "Testing" }), authorityId(limited({ cpus: 4 }), { label: "Testing" }));
+  assert.equal(rowDigest(limited({ cpus: 2 }), "Investigation"), rowDigest(loaded, "Investigation"), "another row's digest holds");
+
+  const row = (cat, label) => cat.rows.find((x) => x.label === label);
+  assert.deepEqual(row(overlapCatalogs(limited({ cpus: 2, tasks: 64 }), limited({ cpus: 4, memory_mb: 1024 })), "Testing").limits, {
+    cpus: 2,
+    tasks: 64,
+    memory_mb: 1024,
+  });
+  assert.deepEqual(row(overlapCatalogs(loaded, limited({ cpus: 2 })), "Testing").limits, { cpus: 2 }, "a lowering on disk is in force at once");
+  assert.deepEqual(row(overlapCatalogs(limited({ cpus: 2 }), loaded), "Testing").limits, { cpus: 2 }, "dropping them waits for a writer to load it");
+  assert.equal(Object.hasOwn(row(overlapCatalogs(loaded, loaded), "Testing"), "limits"), false);
+
+  const lease = { envelope: "ExecuteLocal", egress: [], axis: ["rocm"] };
+  assert.equal(leaseFits(lease, { kind: STAMP_KIND.child, label: "Testing", approved: false }, limited({ cpus: 1 })).ok, true);
+});
+
+test("leaseRows: the rows of a lease and each lease above it, nearest first, as their stamps name them", () => {
+  withWriter((w) => {
+    const sink = w.sink();
+    const { turnLease, children } = turn(sink, w);
+    const labels = (id, catalog = w.loaded) => leaseRows(sink.leases(), catalog, id).map((r) => r.label);
+    assert.deepEqual(labels(children.Investigation), ["Investigation", "Testing"]);
+    assert.deepEqual(labels(turnLease), ["Testing"]);
+    const root = sink.leases().get(turnLease).parent_lease_id;
+    assert.ok(root);
+    assert.deepEqual(labels(root), [], "the work-root has no row");
+    const without = { ...w.loaded, rows: w.loaded.rows.filter((r) => r.label !== "Testing") };
+    assert.deepEqual(labels(children.Investigation, without), ["Investigation"], "a row the catalog lacks adds none");
+    assert.deepEqual(labels(children.Investigation, null), []);
+    assert.deepEqual(labels("no-such-lease"), []);
+    assert.deepEqual(labels(null), []);
+  });
 });
 
 test("the writer stamps every lease it mints with its own row", () => {
