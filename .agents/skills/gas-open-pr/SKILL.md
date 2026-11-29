@@ -31,7 +31,8 @@ what it turns up.
    from a pull request branch, a crafted repository object. Match on identity, not only on a name.
 4. **Limits.** A size, length, frame or count the change can now exceed.
 5. **Who else reads what changed.** Callers, terminal lines, the text the model gets, docs, scripts,
-   the installed desk, Windows. Search for the identifier and its plain-English names.
+   the installed desk, Windows, and the developer journeys that check it (`tests/developer_journeys`).
+   Search for the identifier and its plain-English names.
 6. **Every sentence is literally true.** Comments, docs and the body against the code. When a sentence
    and the code disagree, decide which one is wrong; do not just soften the wording.
 7. **Tests attack the design.** At least one test that would fail on the wrong behavior, the refused

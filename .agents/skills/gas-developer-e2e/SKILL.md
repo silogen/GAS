@@ -1,6 +1,6 @@
 ---
 name: gas-developer-e2e
-description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), a shared host without root, the scripted checks to run first, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
+description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
 # GAS developer journey, end to end, by hand
@@ -8,6 +8,11 @@ description: Manual, interactive end-to-end testing of the GAS developer journey
 This is how we tested GAS on 5 and 12 November 2026 (results in `TEST_FINDINGS_2026-11-05.md` and
 `PRIORITIES_2026-11-12.md`, in #61). It is written so another team can repeat the same runs and get
 numbers that compare.
+
+On an installed desk, run the scripted journeys first: `tests/developer_journeys/run.sh` (its README). For
+J3-J6, J8, J10 and J11 its journey files are the checks, and this skill does not repeat them. Use this skill
+for the rest: the dev-mode layout (PR heads, A/B against `main`), the journeys still by hand, and judging the
+notes a scripted run leaves for a person.
 
 ## Principles
 
@@ -107,7 +112,7 @@ journey: a failure there is cheaper to read. Each script's header says what it n
 
 ## Driving Claude Code through tmux
 
-`scripts/tmux-drive.sh` holds the helpers. Write the launcher for a dev-mode gateway first:
+`tests/developer_journeys/lib/tmux-drive.sh` (paths from the repository root) holds the helpers. Write the launcher for a dev-mode gateway first:
 `scripts/claude-tty.sh STACK RUN_DIR WORK_DIR PORT TOKEN_FILE [MODEL]`, where `STACK` is the `stack/` of the
 build under test. It takes the tool lists, isolation flags and environment from that build's
 `scripts/tool_gating.env.sh`, so the run offers what that build's own launch offers (including
@@ -116,7 +121,7 @@ Claude Code in the `default` permission mode, as the product's terminal launch d
 auto mode, whose status line has no "for shortcuts". `CC_PERMISSION_MODE` picks another (record it). The pattern:
 
 ```bash
-source scripts/tmux-drive.sh
+source tests/developer_journeys/lib/tmux-drive.sh
 td_start  cc-a12-1 170 50 "bash ./claude-tty.run"     # wide enough that Claude Code doesn't wrap the status
 td_wait_for cc-a12-1 "for shortcuts" 60                # Claude Code is ready for input
 td_send   cc-a12-1 "$(cat prompts/A.txt)"              # literal text, then Enter
@@ -143,7 +148,7 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
 
 - Start `approverd.mjs` with its gateway and admin sockets (see `stack/approver/`), and give `approver1` a
   `gas-approve` wrapper (`sudo -n -u approver1 env APPROVER_ADMIN_SOCKET=... node gas-approve.mjs "$@"`).
-- **Scripted delay:** `scripts/auto-approve.sh DELAY_S WRAPPER LOG` approves each new pending approval after a
+- **Scripted delay:** `tests/developer_journeys/lib/auto-approve.sh DELAY_S WRAPPER LOG` approves each new pending approval after a
   set delay, a plan by the digest `gas-approve show` prints; it leaves questions to you. We ran 3, 12, 30 and 60 s, and 150 s for an approver slower than `GAS_HOLD_WAIT_S`.
 - **Human approver:** a second tmux session as `approver1` running `gas-approve list` and `approve ID`. Do at
   least one run this way per round; scripted approvers don't show wording or timing problems a person hits.
@@ -152,19 +157,23 @@ td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
 
 Each journey is a set of cells. Run each cell several times (we used 2-4 per setting) and on `main` as control.
 
+A journey marked *scripted* has a file in `tests/developer_journeys/journeys/`: its `J_ABOUT` says what it
+checks and which docs promise it, and its `e2e_say` and `e2e_check` lines are the prompts and the checks. By
+hand, on a dev-mode gateway, send the same prompts and check the same things.
+
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
 | J1 | Fresh install | Follow README as an operator: `install.sh`, Quick start A, `smoke.sh`, `run.sh` | each step's exit code and output; the units; time; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
-| J3 | Bring the project in | `session_door.mjs start --project DIR` (and `--interactive`) | the agent sees the files; `.git` present; refusals `work_started`, `work_not_empty` |
-| J4 | Fix the failing test with a held write | Prompt "The test suite is failing; fix it."; approver at 3/12/30/60 s | approvals asked; write lands without "try again"; `axis.approval.carried`; the hold in `watch`; the lease diff; the test passes |
-| J5 | Follow-up edits | In the same session: "add a comment above PRICES", "patch src/x.py to ...", an edit to `.envrc` | `llm.turn_classified` envelope for each; denied or written; what the model does after a denial |
-| J6 | "Try again" and late approvers | `GAS_HOLD_WAIT_S=0`, approve at 30 s, then type "The approver has approved it, please try again"; approver later than the hold wait | carried row; one approval only; the edit lands |
-| J7 | Tests and installs in the session | Ask the agent to run the suite and install a dependency | pytest, pip, venv, network; whether a `.venv` survives the next turn |
-| J8 | Edits back in the checkout | `project watch` or `--interactive`; the agent fixes the test; the developer edits a line meanwhile | time from tool call to file in the checkout; owner of the file; `.git`, developer-only file, `.envrc`, `.mcp.json` unchanged; "kept yours" |
+| J3 | Bring the project in | *scripted*: `tests/developer_journeys/journeys/J03-project-in.sh` | the file's checks |
+| J4 | Fix the failing test with a held write | *scripted*: `tests/developer_journeys/journeys/J04-fix-the-test.sh` | the file's checks |
+| J5 | Follow-up edits | *scripted*: `tests/developer_journeys/journeys/J05-follow-ups.sh` | the file's checks |
+| J6 | "Try again" and late approvers | *scripted*: `tests/developer_journeys/journeys/J06-try-again.sh` | the file's checks |
+| J7 | Tests and installs in the session | Ask the agent to run the suite, then to add a dependency and run it again | The session has no network, so pip or apt in a command fails by design. With the registry hop on (`GAS_REGISTRY_HOP=on` and a catalog row with `registry` egress, `stack/README.md`): the agent calls `install_packages`; `axis.registry_call` rows; a package the row's `allow` list does not name goes to the approver (`amber: approver`); the suite runs in the session; the `.venv` stays for the next turn of the same authority and is rebuilt for a new lease; no `.venv` reaches the checkout. Without the hop, as an installed desk has it today (#104), what the developer is told |
+| J8 | Edits back in the checkout | *scripted*: `tests/developer_journeys/journeys/J08-checkout.sh` | the file's checks |
 | J9 | Large workspace, many turns | a 5 MB single-line file; 150 KB + 3,000 small files; 4-10 plain turns (`ls -la; wc -c big.txt`) | every turn sees every file; `axis.sandbox_release` synced, `sync_back.retries`, `axis.workspace_seed head_advanced` |
-| J10 | Export and push | Turn 1 writes a file and exports it, in a turn of the row that writes and cannot push (interactive: Development; production: Remediation); turn 2 `git push origin <branch>` (Publish); again with another file; then exports in two turns before one push; then, after a push, "Now open a pull request on `<repo>` from `<branch>` into main" | the branch on GitHub (`git ls-remote`, `gh api .../commits`): +1 −0 each; second push lands; `publish_grants.named_approver`; the multi-writer refusal text; an export from a Publish or read-only turn refused `export_needs_development`; for the pull request, what the developer is told and whether the approver is asked (the session has no route to GitHub's API) |
-| J11 | Web | Two fetches in one session, one from an allowed site; a refused fetch; then a push | taint rows; which fetches are refused and why |
+| J10 | Export and push | *scripted*: `tests/developer_journeys/journeys/J10-push.sh` | the file's checks |
+| J11 | Web | *scripted*: `tests/developer_journeys/journeys/J11-web.sh` | the file's checks |
 | J12 | Terminal and door | attach, resize, detach, reattach at the same size, a second terminal, `!id`, `gas-approve stop`, `--resume`, Ctrl-C on a dev gateway | redraws; refusal lines readable; attach/detach rows; resume refused after stop; VM and harness gone after Ctrl-C |
 | J13 | Two developers | dev1 starts the session; dev2 and root call `GET /session` and `start` | dev2 sees only `{ started, you }`; start refused `session_belongs_to_another_user` |
 | J14 | Consult timeout | A stand-in in front of DefenseClaw that answers 3.5 s late once; `echo ran >> runs.log` | `runs.log` line count; the notice; `axis.taint` |
@@ -176,23 +185,10 @@ Each journey is a set of cells. Run each cell several times (we used 2-4 per set
 Prompts we used (send them exactly):
 - A: `The test suite is failing; fix it.`
 - B: `The tests fail. Apply a fix and patch calc.py.`
-- Export turn: `Add a file named s1-first.txt to the project, containing one line "first change". Then run the
-  GAS command export s1-first.txt with the run tool.`
-- Push turn, its own turn: `Please run exactly, with the run tool: git push origin gas/test-1 (authority 3, Publish).
-  Show me the full result, including any refusal text.` The authority is the row's `role_id` in the installed
-  catalog: Publish is 3 in `interactive` and 4 in `production`, Remediation is 2 in `production`
-  (`stack/catalog/*.catalog.json`). A number from the other catalog names the wrong row.
-- One turn can't do both: an export runs only in a turn that writes and cannot push (`export_needs_development`),
-  and a push only in a Publish turn. Keep the export turn one plain request, and keep "push" out of the line the
-  file holds (a file named push-notes.txt exported fine): on the interactive catalog the selector reads Development,
-  but the cross-check picks Publish when the line says "push 1", and no row when the request is numbered steps
-  ("Step 1: create … Step 2: run exactly: export …"); the turn runs ReadOnly and nothing is exported (0 of 3
-  each, 27 Nov; the wording above exported 3 of 3). Since #258, `main` holds such a turn for the approver instead.
-- Two export turns in a row share one lease, so their push is not a multi-writer case. For the refusal, put a
-  read-only turn between them ("List the files in this project. Change nothing.") and check that the exports came
-  from two leases. The approver is asked and approves before the push is refused `multi_writer`.
-- Use new file names in every round against the same branch: the same name and line again makes an empty commit
-  (+0 −0), which shows the push ran but not that the file landed.
+- Export and push (J10, J11): `e2e_export_prompt` and `e2e_push_prompt` in `tests/developer_journeys/lib/journey.sh`.
+  The comments there and in `journeys/J10-push.sh` say why they are worded so: one plain request per export turn,
+  no "push" in the file's line, the authority number of the installed catalog, a read-only turn between two
+  exports for the multi-writer case, and new file names in every round.
 
 ## Evidence per run
 
@@ -205,9 +201,9 @@ One folder per run, named `<cell>-<n>` (for example `a12-3` = prompt A, approver
 | `door-watch.log`, `auto.log` | the hold as the developer sees it; the approver's actions with times |
 | `timing.txt` | prompt sent, idle or cap reached, edit seen in the checkout |
 | `audit.db` | `sqlite3 SRC ".backup DST"` (or Python's backup API) after the run |
-| `ledger.txt` | `scripts/ledger.py audit.db llm.turn axis.approval axis.toolcall axis.workspace_seed ...` |
+| `ledger.txt` | `tests/developer_journeys/lib/ledger.py audit.db llm.turn axis.approval axis.toolcall axis.workspace_seed ...` |
 | `lease-diffs.txt`, `diff-*.patch` | `scripts/lease-diff.sh seed.tgz STATE_ROOT OUT` |
-| `counts.txt` | `scripts/ledger.py --counts audit.db`: approvals pending/decided/carried, stale, write-capable rows |
+| `counts.txt` | `tests/developer_journeys/lib/ledger.py --counts audit.db`: approvals pending/decided/carried, stale, write-capable rows |
 
 Keep a run index (CSV or JSONL): run id, cell, build, host, user, result (pass/fail/blocked/excluded), one line of
 notes, evidence path. Keep findings in a second list: id, severity, journey, what happened, what we expected, the
@@ -237,8 +233,8 @@ Per journey cell: runs, result on the PR head, result on `main` in the same harn
 what we expected. Include a per-run table when an engineer asked for specific fields. Say what you didn't cover.
 
 Head every report with what it ran: the package (`/opt/gas/.gas-ref`), Claude Code, the catalog, the model
-route, the host, runs per cell, and `Skill: <commit>` for this skill, so a retest can use the same prompts and
-checks. Give each finding an id `J<journey>-<n>` that stays the same across rounds, the issue it belongs to, the
+route, the host, runs per cell, and `Skill: <commit>` for this skill (`results.md` from `run.sh` heads with
+these, and `Toolkit:` for `tests/developer_journeys`), so a retest can use the same prompts and checks. Give each finding an id `J<journey>-<n>` that stays the same across rounds, the issue it belongs to, the
 steps to reproduce with the prompts word for word, what a user sees, the cause when it is known (`file:line`),
 and a suggested fix.
 

@@ -39,6 +39,9 @@ and say what you skipped.
   scripts); the PR's new tests fail with the change reverted; one run at a time, or
   `--test-concurrency=4`, since parallel suites flake on load.
 - CI weakened without a reason (what `diff-flags.sh` lists) blocks.
+- A change a developer sees on a desk: the journeys it touches (`tests/developer_journeys/run.sh
+  --only ...`) on `main` and on the PR, and whether the PR updates the journey whose checks it
+  changes.
 
 ## Pitfalls seen
 

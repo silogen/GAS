@@ -27,8 +27,9 @@ lands once and its reporter can verify it.
 
 ## 2. Reproduce it on main
 
-- Follow the issue's steps on `main` before changing anything. For a developer-journey finding, the
-  setup and the journey are in gas-developer-e2e.
+- Follow the issue's steps on `main` before changing anything. For a developer-journey finding, run
+  its journey on a desk installed from `main`: `tests/developer_journeys/run.sh --only J<n>` when it is
+  scripted, otherwise by hand as gas-developer-e2e says.
 - If it does not reproduce, write "not reproduced" on the issue with the commit and the setup, and
   stop there.
 
@@ -41,6 +42,7 @@ lands once and its reporter can verify it.
   | One module's behavior (gateway, session door, approver, sandbox) | its `*.test.js` under `stack/`, or the crate's tests |
   | An install or upgrade step | `stack/platforms/halo/*.test.js` (for example `installed_desk.test.js`) |
   | Which catalog row a wording gets | a case in `stack/catalog/selector_eval_*.json` |
+  | What the developer sees on a desk, across the gateway, the session and the approver | the journey's file in `tests/developer_journeys/journeys/`, besides a unit test where one can show it |
   | A doc that says something the code does not do | no test; fix the doc |
 
 - Test the refused case too, not only the allowed one.
@@ -61,8 +63,10 @@ lands once and its reporter can verify it.
 - Run the checks the change needs (gas-local-checks).
 - Show the test catches the problem: it passes with the fix and fails with the fix reverted
   (`.agents/skills/gas-review-pr/scripts/fail-without.sh origin/main -- <test command>`).
-- For anything a user sees, repeat the user's steps on a desk (gas-developer-e2e): the steps that
-  showed the problem on `main` now show it fixed, and the rest of the journey still works.
+- For anything a user sees, repeat the user's steps on a desk (`tests/developer_journeys/run.sh --only
+  J<n>`, or gas-developer-e2e by hand): the steps that showed the problem on `main` now show it fixed,
+  and the rest of the journey still works. If the fix changes what a journey checks, change the journey
+  in the same pull request.
 - Write down every way your run differed from the normal user steps: an extra environment variable, a
   different `PATH`, a skipped step, a retry. A run that passes only with one of them is not a pass.
 
