@@ -15,7 +15,9 @@ and say what you skipped.
   head), unresolved threads, last comments, and each failing check with **the step that failed**.
 - `scripts/pr-worktree.sh N` (from any GAS clone) - `../rv-N` reset to the PR head and merged onto
   `origin/main`; lists conflicts and leaves the merge in progress. Copies `stack/node_modules`
-  from a worktree with the same lock file and Node ABI.
+  from a worktree with the same lock file and Node ABI. Resets only a worktree it made for N.
+  A PR that changes `stack/package.json` or its lock file needs `REVIEW_ALLOW_DEPS=1`, after
+  reading that diff, since `npm ci` runs the install scripts it adds.
 - `scripts/fail-without.sh origin/main -- <test command>` (in the worktree) - reverts the PR's
   non-test files, runs the command, restores. Read the reverted list; use `--only` when a data
   file the tests read was reverted too.
