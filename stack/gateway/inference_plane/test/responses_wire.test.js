@@ -237,6 +237,17 @@ test("a turn opens on the user's message, not on a handed-back output", async ()
   });
 });
 
+test("LEMON_CLASSIFY unset classifies each new turn; only off skips it", async () => {
+  await withResponses({ LEMON_CLASSIFY_MODE: "keyword" }, async ({ post, events }) => {
+    await post({ model: "gpt-5", input: prompt("run the unit tests") });
+    assert.equal(events.filter((e) => e.event === "llm.turn_classified").length, 1);
+  });
+  await withResponses({ LEMON_CLASSIFY: "off", LEMON_CLASSIFY_MODE: "keyword" }, async ({ post, events }) => {
+    await post({ model: "gpt-5", input: prompt("run the unit tests") });
+    assert.equal(events.filter((e) => e.event === "llm.turn_classified").length, 0);
+  });
+});
+
 test("GAS_RESPONSES_MODEL and GAS_RESPONSES_AUTH_HEADER: the upstream's model name and credential header", async () => {
   await withResponses({ GAS_RESPONSES_MODEL: "gpt-5.1-codex", GAS_RESPONSES_AUTH_HEADER: "api-key" }, async ({ post, up, requests }) => {
     await post({ model: "gpt-5", input: prompt() }, { "api-key": "codex-copy" });

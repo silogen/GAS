@@ -221,7 +221,7 @@ export function createInferenceProxy({
     forceFrontier: env.LEMON_FORCE_FRONTIER === "1",
     routerClassifyInput: env.LEMON_ROUTER_CLASSIFY_INPUT === "last_user" ? "last_user" : "full",
     routerClassifyTimeoutMs: Number(env.ROUTER_CLASSIFY_TIMEOUT_MS || 0) || undefined,
-    classifyEnabled: env.LEMON_CLASSIFY === "on",
+    classifyEnabled: env.LEMON_CLASSIFY !== "off",
     translateLocal: env.LEMON_TRANSLATE_LOCAL === "1",
     lemonadeOpenAIPath: env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions",
     localModel: env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF",
