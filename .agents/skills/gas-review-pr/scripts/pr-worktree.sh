@@ -3,8 +3,9 @@
 # current origin/main, for testing what would land. Run from any clone of the
 # repository. Reuses DIR (default $REVIEW_ROOT/rv-N, REVIEW_ROOT defaulting to
 # the clone's parent) and resets it to the PR's head first, so local edits
-# there are lost. stack/node_modules comes from a worktree whose
-# stack/package-lock.json is identical (hard-linked copy), else npm ci.
+# there are lost. stack/node_modules is copied from a worktree whose
+# stack/package-lock.json and Node ABI are the same (a reflink where the
+# filesystem has them, else a full copy; never shared), else npm ci.
 # Prints the head, the main it merged, and any conflicted files; on a conflict
 # it leaves the merge in progress so the files can be resolved for a local run.
 set -euo pipefail
@@ -35,7 +36,8 @@ fi
 
 lock="stack/package-lock.json"
 if [ -f "$lock" ]; then
-  want="$(sha256sum "$lock" | cut -d' ' -f1)"
+  abi="$(node -p '`${process.versions.modules}-${process.platform}-${process.arch}`' 2>/dev/null || echo none)"
+  want="$(sha256sum "$lock" | cut -d' ' -f1) node-abi-$abi"
   stamp="stack/node_modules/.review-lock-sha256"
   if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$want" ]; then
     rm -rf stack/node_modules
@@ -44,7 +46,7 @@ if [ -f "$lock" ]; then
       [ "$d" != "$dir/stack" ] && [ -f "$d/node_modules/.review-lock-sha256" ] \
         && [ "$(cat "$d/node_modules/.review-lock-sha256")" = "$want" ] && { donor="$d"; break; }
     done
-    if [ -n "$donor" ]; then cp -al "$donor/node_modules" stack/node_modules
+    if [ -n "$donor" ]; then cp -a --reflink=auto "$donor/node_modules" stack/node_modules
     else (cd stack && npm ci --silent --no-audit --no-fund); fi
     printf '%s' "$want" > "$stamp"
   fi

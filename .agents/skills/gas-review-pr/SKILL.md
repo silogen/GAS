@@ -14,8 +14,8 @@ and say what you skipped.
 - `scripts/pr-snapshot.sh N` - state, commits, reviews (warns when your last review is not on the
   head), unresolved threads, last comments, and each failing check with **the step that failed**.
 - `scripts/pr-worktree.sh N` (from any GAS clone) - `../rv-N` reset to the PR head and merged onto
-  `origin/main`; lists conflicts and leaves the merge in progress. Reuses `stack/node_modules`
-  from a worktree with the same lock file.
+  `origin/main`; lists conflicts and leaves the merge in progress. Copies `stack/node_modules`
+  from a worktree with the same lock file and Node ABI.
 - `scripts/fail-without.sh origin/main -- <test command>` (in the worktree) - reverts the PR's
   non-test files, runs the command, restores. Read the reverted list; use `--only` when a data
   file the tests read was reverted too.

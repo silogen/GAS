@@ -3,10 +3,11 @@
 # Puts every non-test file the PR modified (BASE..HEAD, e.g. origin/main on a
 # review worktree) back to BASE, keeps the PR's tests, runs COMMAND, then
 # restores the files and checks the tree is as it was. Run from the worktree
-# root. Tests and their data (vectors, fixtures, testdata, snapshots) stay, as
-# do files the PR added (removing them would fail on imports, not on
-# behavior). Read the list it prints: a data file it did not recognize, if
-# reverted, hides the failure; --only PATH... names the files to revert.
+# root. Tests and their data (vectors, fixtures, testdata, snapshots, selector
+# eval cases) stay, as do files the PR added (removing them would fail on
+# imports, not on behavior). Read the list it prints: a data file it did not
+# recognize, if reverted, hides the failure; --only PATH... names the files to
+# revert.
 #   fail-without.sh origin/main -- bash -c 'cd stack && node --test shared/x.test.js'
 set -euo pipefail
 base="${1:?usage: fail-without.sh BASE [--only PATH...] -- COMMAND...}"; shift
@@ -23,7 +24,8 @@ shift
 if [ "${#files[@]}" -eq 0 ]; then
   while IFS= read -r f; do
     case "$f" in
-      *.test.*|*_test.*|*/test/*|*/tests/*|*.md|*vectors*|*/fixtures/*|*/testdata/*|*.snap) ;;
+      *.test.*|*_test.*|test_*|*/test_*|conftest.py|*/conftest.py|test/*|*/test/*|tests/*|*/tests/*) ;;
+      *.md|*vectors*|*/fixtures/*|*/testdata/*|*.snap|*selector_eval_*) ;;
       *) files+=("$f") ;;
     esac
   done < <(git diff --name-only --diff-filter=M "$base"...HEAD)

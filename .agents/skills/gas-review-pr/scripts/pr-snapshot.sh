@@ -27,26 +27,41 @@ mine="$(gh api "repos/$repo/pulls/$n/reviews" --paginate --jq '[.[] | select(.us
 
 echo; echo "## unresolved threads"
 owner="${repo%/*}" name="${repo#*/}"
-gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved isOutdated path line comments(first:20){nodes{author{login} createdAt body}}}}}}}' \
+gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{isResolved isOutdated path line comments(last:20){totalCount nodes{author{login} createdAt body}}}}}}}' \
   -F o="$owner" -F r="$name" -F n="$n" \
-  --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved|not)
-        | "- \(.path):\(.line // "?")\(if .isOutdated then " (outdated)" else "" end)\n"
-          + ([.comments.nodes[] | "    [\(.author.login) \(.createdAt[0:16])] \(.body|gsub("\n";" ")|.[0:220])"] | join("\n"))' | or_none
+  --jq '.data.repository.pullRequest.reviewThreads as $t
+        | ($t.nodes[] | select(.isResolved|not)
+          | "- \(.path):\(.line // "?")\(if .isOutdated then " (outdated)" else "" end)\n"
+            + (if .comments.totalCount > 20 then "    (\(.comments.totalCount - 20) earlier comments not shown)\n" else "" end)
+            + ([.comments.nodes[] | "    [\(.author.login) \(.createdAt[0:16])] \(.body|gsub("\n";" ")|.[0:220])"] | join("\n"))),
+          (if $t.pageInfo.hasNextPage then "!! only 100 of \($t.totalCount) threads were read; the rest are unchecked: read them on the PR" else empty end)' | or_none
 
 echo; echo "## last comments"
 gh api "repos/$repo/issues/$n/comments" --paginate --jq '.[] | "\(.created_at[0:16]) \(.user.login): \(.body|gsub("\n";" ")|.[0:200])"' | tail -5 | or_none
 
 echo; echo "## checks that did not pass"
-{ gh pr checks "$n" -R "$repo" --json name,state,link \
-    --jq '.[] | select(.state != "SUCCESS" and .state != "SKIPPED") | "\(.state)\t\(.name)\t\(.link)"' 2>/dev/null || true; } |
-while IFS=$'\t' read -r state check link; do
-  job="$(sed -nE 's#.*/job/([0-9]+).*#\1#p' <<<"$link")"
-  step=""
-  if [ -n "$job" ] && [ "$state" = FAILURE ]; then
-    step="$(gh api "repos/$repo/actions/jobs/$job" --jq '[.steps[] | select(.conclusion == "failure") | .name] | first // ""' 2>/dev/null || true)"
-    case "$step" in
-      "Set up job"|"Run actions/checkout"*|*checkout*|"") step="$step  <- runner or checkout, likely infra: re-run" ;;
-    esac
-  fi
-  echo "$state  $check${step:+  (failed step: $step)}"
-done | or_none
+err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+set +e
+checks="$(gh pr checks "$n" -R "$repo" --json name,state,link \
+  --jq '.[] | select(.state != "SUCCESS" and .state != "SKIPPED") | "\(.state)\t\(.name)\t\(.link)"' 2>"$err")"
+rc=$?
+set -e
+# gh exits 1 when a check failed and 8 while one is pending; anything else, or
+# an error message, means the checks were not read.
+if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 8 ]; } || { [ -s "$err" ] && ! grep -q 'no checks reported' "$err"; }; then
+  echo "!! checks could not be read (gh exit $rc): $(tr '\n' ' ' <"$err" | cut -c1-300)"
+else
+  while IFS=$'\t' read -r state check link; do
+    [ -n "$state" ] || continue
+    job="$(sed -nE 's#.*/job/([0-9]+).*#\1#p' <<<"$link")"
+    step=""
+    if [ "$state" = FAILURE ]; then
+      step="$( [ -n "$job" ] && gh api "repos/$repo/actions/jobs/$job" --jq '[.steps[] | select(.conclusion == "failure") | .name] | first // ""' 2>/dev/null || true)"
+      case "$step" in
+        "") step="unknown (the job's steps were not read): open the log" ;;
+        "Set up job"|"Run actions/checkout"*|*checkout*) step="$step  <- runner or checkout, likely infra: re-run" ;;
+      esac
+    fi
+    echo "$state  $check${step:+  (failed step: $step)}"
+  done <<<"$checks" | or_none
+fi
