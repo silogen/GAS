@@ -1,6 +1,6 @@
 # 27 Nov e2e round: release package b315cda19f07 on a fresh Ubuntu 24.04 desk
 
-The details behind the tracking issue TODO(issue): what was tested, how to
+The details behind the tracking issue [#273](https://github.com/silogen/GAS/issues/273): what was tested, how to
 reproduce each finding, the code behind it, a suggested fix and test, and the
 results against the 12 Nov retest on #120. What to fix, and its status, is
 in the issue; this file does not change after the round.
@@ -9,7 +9,7 @@ in the issue; this file does not change after the round.
 `main` `51cd0bd8`), installed on a fresh Ubuntu 24.04 VM as `README.md` and
 `stack/SETUP.md` say, then driven as a developer and an approver would.
 **Skill:** `.agents/skills/gas-developer-e2e` at `60a0366f`, with the prompt
-changes in TODO(skills PR). J3, J4, J5, J6, J8, J10 and J11 were driven by
+changes in [#274](https://github.com/silogen/GAS/pull/274). J3, J4, J5, J6, J8, J10 and J11 were driven by
 local scripts that follow the skill's steps; the rest by hand.
 
 **`main` has moved since.** 21 commits, among them #258 (an edit the
@@ -163,7 +163,7 @@ far in the future". `:312-313` returns `reason: "github_app_mint"` for any
 non-2xx answer and drops GitHub's status and message, and
 `stack/scripts/credential_proxy_server.mjs:114` logs only that.
 
-**Fix** (TODO PR, branch `fix/app-jwt-clock-margin`). `exp = now + 540`,
+**Fix** ([#275](https://github.com/silogen/GAS/pull/275), branch `fix/app-jwt-clock-margin`). `exp = now + 540`,
 which leaves a minute for a fast clock. When GitHub refuses a mint,
 `gas-cred`'s own log carries GitHub's status and message, at start and on a
 remint:

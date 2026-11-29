@@ -4,7 +4,7 @@ This branch holds the write-ups and evidence of the end-to-end rounds on
 release packages, and an optional toolkit that scripts some of the journeys.
 It is never merged into `main`.
 
-What to fix, and its status, is in one results issue, TODO(issue). Its table
+What to fix, and its status, is in one results issue, [#273](https://github.com/silogen/GAS/issues/273). Its table
 links to the report each finding was written up in. Each round adds a
 comment to it and updates the table.
 

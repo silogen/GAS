@@ -16,26 +16,26 @@
 - check: J4/catalog-holds
   cells: [fix-a12]
   finding: J4-1
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 
 # "Please try again" after a late approval is classified Publish, not as the
 # held turn's category, so the approval does not carry and the edit is lost.
 - check: J6/lands
   finding: J6-1
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 - check: J6/tests-pass
   finding: J6-1
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 - check: J6/carried
   finding: J6-1
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 - check: J6/one-approval
   finding: J6-1
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 
 # Under the interactive catalog, a request to write a file and export it gets
@@ -45,9 +45,9 @@
 # which holds such a turn for an approver instead.
 - check: J10/numbered-steps
   finding: J10-2
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
 - check: J10/push-word
   finding: J10-2
-  issue: ""  # TODO(issue)
+  issue: https://github.com/silogen/GAS/issues/273
   environments: [all]
