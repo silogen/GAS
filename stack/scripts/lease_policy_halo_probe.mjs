@@ -43,7 +43,10 @@
 //                  with its envelope's limits from lease-limits.yaml:
 //                  forking, busy loops and an allocation past ReadOnly's
 //                  limits hit pids.max, cpu.max and memory.max, and an
-//                  ExecuteLocal lease gets ExecuteLocal's. Closing the gateway
+//                  ExecuteLocal lease gets ExecuteLocal's. A catalog row's
+//                  `limits` lower its lease's (forking past them hits
+//                  pids.max), and a row that asks more than the platform's is
+//                  refused and never runs. Closing the gateway
 //                  kills and removes the cgroup. Without lease cgroups a call
 //                  is refused, and the gateway process makes its own on start,
 //                  or refuses to start when it cannot.
@@ -520,6 +523,44 @@ await withGateway("limits-execlocal", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MOD
     `an ExecuteLocal lease's cgroup has ExecuteLocal's limits (${r.event.envelope}: ${limitsOf(dir)})`,
   );
 });
+
+// A copy of the catalog at schema_version 2 whose Testing row sets `limits`.
+function catalogWithTestingLimits(limits) {
+  const dir = mkdtempSync(join(tmpdir(), "lease-policy-rowlimits-"));
+  const raw = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  raw.schema_version = 2;
+  raw.rows = raw.rows.map((r) => (r.label === "Testing" ? { ...r, limits } : r));
+  const path = join(dir, "catalog.json");
+  writeFileSync(path, JSON.stringify(raw, null, 2));
+  return { dir, path };
+}
+const rowSet = { tasks: 32, memory_mb: 512, cpus: 1 };
+const lowered = catalogWithTestingLimits(rowSet);
+await withGateway("limits-row", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: lowered.path }, async ({ gw }) => {
+  await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+  const r = await gw.runTool("true");
+  const dir = join(cgroups.root, `lease-${r.event.lease_id}`);
+  check(
+    r.event.envelope === ENVELOPE.ExecuteLocal && hasLimits(dir, rowSet) && JSON.stringify(r.event.limits) === JSON.stringify(rowSet),
+    `a row's limits lower its lease's cgroup below ExecuteLocal's (${limitsOf(dir)}; ledger ${JSON.stringify(r.event.limits)})`,
+  );
+  await gw.runTool(`for i in $(seq 1 ${rowSet.tasks + 32}); do sleep 3 & done; wait; echo forked`);
+  const refusedForks = counter(dir, "pids.events", "max");
+  check(refusedForks > 0, `forking past the row's ${rowSet.tasks} tasks hits pids.max (${refusedForks} forks refused)`);
+});
+rmSync(lowered.dir, { recursive: true, force: true });
+
+const raised = catalogWithTestingLimits({ memory_mb: limitSets.get(ENVELOPE.ExecuteLocal).memory_mb + 1 });
+await withGateway("limits-row-over", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: raised.path }, async ({ gw }) => {
+  await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+  const r = await gw.runTool("echo ran");
+  const said = r.result?.stderr || JSON.stringify(r);
+  check(
+    !/^ran$/m.test(stdoutOf(r)) && r.event.outcome === "sandbox_error" && /limits_unavailable/.test(said) && /catalog Testing limits memory_mb/.test(said),
+    `a row that asks more memory than ExecuteLocal's is refused and never runs (outcome ${r.event.outcome}: ${said.trim().split("\n")[0]})`,
+  );
+});
+rmSync(raised.dir, { recursive: true, force: true });
 
 await withGateway(
   "limits-none",
