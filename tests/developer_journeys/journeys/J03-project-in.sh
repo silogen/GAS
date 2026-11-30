@@ -15,9 +15,7 @@ j_cells() { echo "project 12"; }
 
 second_work_refused() {
   local s="$E2E_SESSION-2"
-  sudo -n -iu "$GAS_E2E_DESK_USER" tmux -L "$E2E_TMUX" new-session -d -s "$s" -x 170 -y 50 \
-    "cd '$E2E_PROJECT' && gas claude --new-work --project '$E2E_PROJECT'; echo EXITED rc=\$?; sleep 600"
-  e2e_on_cleanup "stop the terminal session $s" td_stop "$s"
+  e2e_work_terminal "$s" 600
   td_wait_for "$s" "EXITED rc=" 120 || return 1
   td_capture "$s" "$E2E_RUN_DIR/tty-second-work.txt"
   ! grep -q "EXITED rc=0" "$E2E_RUN_DIR/tty-second-work.txt"

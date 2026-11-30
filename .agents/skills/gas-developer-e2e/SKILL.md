@@ -1,22 +1,31 @@
 ---
 name: gas-developer-e2e
-description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
+description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask the interactive harness (Claude Code today) for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on any desk, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), several people on several machines, a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys and their desk drivers, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
 # GAS developer journey, end to end, by hand
 
-This is how we tested GAS on 5 and 12 November 2026 (results in `TEST_FINDINGS_2026-11-05.md` and
-`PRIORITIES_2026-11-12.md`, in #61). It is written so another team can repeat the same runs and get
-numbers that compare.
+This is how to test GAS the way its developers use it, written so another team can repeat the same runs on
+their own machine and get numbers that compare. It grew from the rounds of 5 and 12 November 2026
+(`TEST_FINDINGS_2026-11-05.md` and `PRIORITIES_2026-11-12.md`, in #61), which ran Claude Code on Ubuntu with a
+frontier model; the method does not depend on those. Three things are kept apart:
 
-On an installed desk, run the scripted journeys first: `tests/developer_journeys/run.sh` (its README). For
-J3-J6, J8, J10 and J11 its journey files are the checks, and this skill does not repeat them. Use this skill
-for the rest: the dev-mode layout (PR heads, A/B against `main`), the journeys still by hand, and judging the
-notes a scripted run leaves for a person.
+- **The method** (the principles, the journeys and their checks, the evidence, the reporting) is the same on
+  every desk.
+- **The desk**: what differs between machines (accounts, catalog, model route, paths) goes in the run's
+  `desk.env`, and how a kind of desk is driven (Linux services and sudo, a Windows install) in a desk driver,
+  `tests/developer_journeys/lib/desk/`.
+- **The harness**: what it shows on its terminal (ready, busy) is in `tests/developer_journeys/lib/harness/`.
+
+On a desk the toolkit has a driver for, run the scripted journeys first: `tests/developer_journeys/run.sh` (its
+README, "Desk drivers and harnesses"). For J3-J6, J8, J10 and J11 its journey files are the checks, and this
+skill does not repeat them. Use this skill for the rest: the dev-mode layout (PR heads, A/B against `main`),
+the journeys still by hand, a desk with no driver yet (Windows), and judging the notes a scripted run leaves
+for a person.
 
 ## Principles
 
-1. **Drive it like a developer.** Interactive Claude Code in a terminal, a real model, the developer's own words.
+1. **Drive it like a developer.** The interactive harness in a terminal, a real model, the developer's own words.
    `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the
    interactive journey shows it. Several of our findings (reminder blocks reaching the classifier, the background
    request opening a turn, the model giving up after a refusal) never appear in `-p` mode.
@@ -32,7 +41,19 @@ notes a scripted run leaves for a person.
    never drop them silently).
 7. **Fair reporting.** What works is recorded as carefully as what fails.
 
-## Host
+## Several people, several machines
+
+- Each person writes their own `desk.env` (from `tests/developer_journeys/desk.env.example`) for the machine
+  they run on; it stays out of the repository. Only a new kind of desk needs a new driver.
+- Name the setup `<os>-<where>-<route>` (`GAS_E2E_ENVIRONMENT`, such as `ubuntu24-halo-frontier`), and reuse the
+  name others already use for the same setup: `results.md` heads with it and `known-failures.yaml` matches on it.
+- `run.sh --check` refuses a desk that does not match its `desk.env` or lacks what the driver needs, and says
+  what to fix; it never adapts. On a shared machine, `run.sh` holds the desk's lock for the whole suite, so a
+  second suite there is refused. By hand on a shared desk, agree on one owner of the installed services first.
+- No machine to spare: `tests/developer_journeys/env/` makes a VM with a desk on any Linux host with `/dev/kvm`,
+  without root, so everyone can run the same setup.
+
+## Host (Linux)
 
 - Ubuntu 24.04 on hardware with KVM, 8+ vCPU and 32 GB+. On EC2 we used m7i.4xlarge for host-AXIS runs and
   m8i.2xlarge with nested virtualization for the session microVM (`aws ec2 modify-instance-cpu-options
@@ -43,8 +64,9 @@ notes a scripted run leaves for a person.
 - Toolchain: `stack/platforms/halo` and `tool_gating.env.sh` as the README says; Node 22; the Claude Code version
   GAS pins (`CLAUDE_CODE_VERSION` in `platforms/halo/versions.env`, the same release as `harness/releases.json`).
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
-- Model route: a local LiteLLM on `127.0.0.1:4000` in front of the frontier model (we used Bedrock Sonnet 5.5),
-  plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+- Model route: whatever the desk's `gateway.env` sets; say which in the report. We used a local LiteLLM on
+  `127.0.0.1:4000` in front of Bedrock Sonnet 5.5, and a frontier model behind an Anthropic-compatible gateway
+  with the router on, plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.
@@ -113,9 +135,11 @@ journey: a failure there is cheaper to read. Each script's header says what it n
 | Installed gateway, each switch | `platforms/halo/smoke.sh` |
 | The sandbox itself, and the live red team | `isolation_sandbox/scripts/e2e-firecracker.sh`, `redteam/run_halo.sh` |
 
-## Driving Claude Code through tmux
+## Driving the harness through tmux
 
-`tests/developer_journeys/lib/tmux-drive.sh` (paths from the repository root) holds the helpers. Write the launcher for a dev-mode gateway first:
+`tests/developer_journeys/lib/tmux-drive.sh` (paths from the repository root) holds the helpers. What the
+harness shows when it is ready and while it is busy is in its file in `tests/developer_journeys/lib/harness/`
+(`HARNESS_READY`, `HARNESS_BUSY`); the rest of this section is Claude Code's. Write the launcher for a dev-mode gateway first:
 `scripts/claude-tty.sh STACK RUN_DIR WORK_DIR PORT TOKEN_FILE [MODEL]`, where `STACK` is the `stack/` of the
 build under test. It takes the tool lists, isolation flags and environment from that build's
 `scripts/tool_gating.env.sh`, so the run offers what that build's own launch offers (including
@@ -199,7 +223,7 @@ One folder per run, named `<cell>-<n>` (for example `a12-3` = prompt A, approver
 
 | File | What |
 |---|---|
-| `build.txt` | worktree SHA, Claude Code version, model, env that differs from the defaults |
+| `build.txt` | worktree SHA, the desk (driver and host), the harness and its version, model, env that differs from the defaults |
 | `tty-0-start.txt`, `tty-1-after-prompt.txt`, `tty-2-after-followup.txt` | screen captures |
 | `door-watch.log`, `auto.log` | the hold as the developer sees it; the approver's actions with times |
 | `timing.txt` | prompt sent, idle or cap reached, edit seen in the checkout |
@@ -235,8 +259,8 @@ Per journey cell: runs, result on the PR head, result on `main` in the same harn
 (**fixed** / **partly** / **same** / **regressed** / **new**), the evidence folder, and one neutral sentence of
 what we expected. Include a per-run table when an engineer asked for specific fields. Say what you didn't cover.
 
-Head every report with what it ran: the package (`/opt/gas/.gas-ref`), Claude Code, the catalog, the model
-route, the host, runs per cell, and `Skill: <commit>` for this skill (`results.md` from `run.sh` heads with
+Head every report with what it ran: the package (`/opt/gas/.gas-ref`), the environment's name, the desk
+driver, the harness and its version, the catalog, the model route, the host, runs per cell, and `Skill: <commit>` for this skill (`results.md` from `run.sh` heads with
 these, and `Toolkit:` for `tests/developer_journeys`), so a retest can use the same prompts and checks. Give each finding an id `J<journey>-<n>` that stays the same across rounds, the issue it belongs to, the
 steps to reproduce with the prompts word for word, what a user sees, the cause when it is known (`file:line`),
 and a suggested fix.
