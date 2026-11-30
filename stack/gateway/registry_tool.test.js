@@ -51,7 +51,7 @@ const historyOf = (ledger) => (root) =>
 
 async function world(
   fn,
-  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger) } = {},
+  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "registry-tool-"));
   try {
@@ -89,7 +89,7 @@ async function world(
     const approvals = [];
     const stateRoot = join(dir, "state");
     const env = { GAS_REGISTRY_HOP: "on", GAS_CONVERSATIONS_DIR: join(dir, "conversations"), GAS_REGISTRY_CACHE: join(dir, "cache"), ...extraEnv };
-    const idx = fakeIndex(PROJECTS);
+    const idx = fakeIndex(projects);
     // As the gateway runs a call: the rebuild first, then the call brings the turn's lease into the sandbox.
     const inSandbox = new Set();
     const gateway = async () => {
@@ -347,6 +347,57 @@ test("a later session of the work gets its earlier sessions' installs from the l
   );
 });
 
+test("a later session's rebuild takes exactly the files the work installed: not a newer dependency, and nothing when a file is gone or unnamed", async () => {
+  const ledger = [];
+  await world(async ({ tool }) => assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed/), { ledger });
+  const [first] = ledger.filter((e) => e.event === "axis.registry_call" && e.registry.stage === "done").map((e) => e.registry);
+  const files = (rec) => rec.installed.map((i) => `${i.name}==${i.version} ${i.sha256}`).sort();
+
+  const newer = { ...PROJECTS, idna: [...PROJECTS.idna, wheel("idna", "3.21")] };
+  await world(
+    async ({ rows, call }) => {
+      await call("python -c 'import requests'");
+      const done = rows().pop();
+      assert.deepEqual([done.restore, done.decision], [true, "installed"]);
+      assert.deepEqual(files(done), files(first), "idna 3.20 as installed, though the index now offers 3.21");
+    },
+    { ledger, session: "s2", projects: newer },
+  );
+
+  const rebuilt = { ...PROJECTS, certifi: [wheel("certifi", "2026.10.23", [], { files: [["certifi/changed.py", ""]] })] };
+  await world(
+    async ({ rows, runs, call }) => {
+      await call("python -c 'import requests'");
+      const done = rows().pop();
+      assert.deepEqual([done.restore, done.decision, done.reason], [true, "refused", "restore_file_gone"]);
+      assert.match(done.message, /certifi==2026\.10\.23/);
+      assert.ok(!runs.some((r) => r.command.includes("pip install")), "nothing installed");
+    },
+    { ledger, session: "s3", projects: rebuilt },
+  );
+
+  const unnamed = ledger.map((e) =>
+    e.event === "axis.registry_call" && e.registry.stage === "done"
+      ? { ...e, registry: { ...e.registry, resolved: e.registry.resolved.map(({ sha256, ...p }) => p) } }
+      : e,
+  );
+  await world(
+    async ({ rows, runs, call }) => {
+      await call("python -c 'import requests'");
+      assert.deepEqual(rows().filter((r) => r.stage === "done").map((r) => [r.restore, r.decision, r.reason]), [[true, "refused", "restore_unpinned"]]);
+      assert.ok(!runs.some((r) => r.command.includes("pip install")), "nothing installed");
+    },
+    { ledger: unnamed, session: "s4" },
+  );
+});
+
+test("the model's own install passes no files to the hop: a request naming files is an ordinary install", async () => {
+  await world(async ({ tool, rows }) => {
+    assert.match(await tool.installPackages({ packages: ["requests"], files: [{ name: "requests", version: "2.34.2", sha256: "0".repeat(64) }] }), /^installed/);
+    assert.deepEqual(rows().pop().installed.map((i) => i.name).sort(), ["certifi", "idna", "requests"]);
+  });
+});
+
 test("a later session rebuilds nothing of a work whose root is not ACTIVE, or when the ledger cannot be read", async () => {
   const ledger = [];
   await world(async ({ tool }) => assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed/), { ledger });
@@ -399,11 +450,22 @@ test("calls that arrive while a rebuild runs wait for it, and run after its inst
   );
 });
 
-test("restoreArgs: the names asked for, pinned to what was installed, or the same lockfile", () => {
+test("restoreArgs: the names asked for, pinned to what was installed, with every file resolved; or the same lockfile", () => {
   const installed = [{ name: "Requests", version: "2.34.2" }, { name: "idna", version: "3.20" }];
+  const resolved = [
+    { name: "requests", version: "2.34.2", file: "requests-2.34.2-py3-none-any.whl", sha256: "a".repeat(64), class: "green" },
+    { name: "idna", version: "3.20", file: "idna-3.20-py3-none-any.whl", sha256: "b".repeat(64), class: "amber" },
+  ];
   assert.deepEqual(
-    restoreArgs({ decision: "installed", kind: "names", environment: ".venv", requested: ["requests[socks]>=2", "absent"], installed }),
-    { packages: ["requests[socks]==2.34.2"], environment: ".venv" },
+    restoreArgs({ decision: "installed", kind: "names", environment: ".venv", requested: ["requests[socks]>=2", "absent"], installed, resolved }),
+    {
+      packages: ["requests[socks]==2.34.2"],
+      environment: ".venv",
+      files: [
+        { name: "requests", version: "2.34.2", sha256: "a".repeat(64) },
+        { name: "idna", version: "3.20", sha256: "b".repeat(64) },
+      ],
+    },
   );
   assert.deepEqual(
     restoreArgs({ decision: "installed", kind: "lockfile", lockfile: "requirements.txt", environment: ".venv-t" }),

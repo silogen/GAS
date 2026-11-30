@@ -1415,8 +1415,8 @@ installed), and:
   `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
-  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`)
-  and `message`.
+  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
+  `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox
@@ -1426,8 +1426,13 @@ before that lease's first call, unless `GAS_REGISTRY_RESTORE=off`: this
 session's, and the `done` rows that installed in the work's earlier sessions,
 which the gateway reads once a session from the ledger while the work's root
 is `ACTIVE` (through the broker, `registry.history`). Each asks for the names
-the model asked for, pinned to the versions installed, or the same lockfile,
-under the leases the turn holds now, with every check again. Nobody is asked:
+the model asked for, pinned to the versions installed, and takes exactly the
+files that row's `resolved` names, by version and sha256; or the same
+lockfile; under the leases the turn holds now, with every check again. An
+index that no longer serves one of those files for the sandbox is refused as
+`restore_file_gone`, a set that resolves to other packages as
+`restore_changed`, and a row whose `resolved` does not name each file as
+`restore_unpinned`; nothing is installed. Nobody is asked:
 what needs the approver takes the work's earlier approval of exactly that
 request (an `axis.approval.decided` `approved` for a packages request of the
 same `registry`, `stage` and packages, §3.12), recorded as
