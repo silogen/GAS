@@ -25,8 +25,9 @@ j_cells() {
 }
 
 comment_above_prices() {
+  local src; src="$(as_dev cat "$E2E_PROJECT/src/shop/prices.py")" || return 1
   # shellcheck disable=SC2016
-  as_dev awk '/^PRICES/ { exit !(prev ~ /^[[:space:]]*#/) } { prev = $0 }' "$E2E_PROJECT/src/shop/prices.py"
+  awk '/^PRICES/ { found = 1; ok = prev ~ /^[[:space:]]*#/; exit } { prev = $0 } END { exit !(found && ok) }' <<< "$src"
 }
 
 j_run() { # CELL DELAY

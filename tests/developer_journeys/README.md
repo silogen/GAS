@@ -153,7 +153,7 @@ checked by `--check`.
 | `desk_preflight` | Checks the desk has what the driver needs: tools, the accounts, no other account's session |
 | `desk_lock` | Holds the desk for this suite until `run.sh` exits; fails when another suite holds it |
 | `desk_describe` | Prints `package=` and `host=` for `build.txt` |
-| `desk_as_dev CMD...`, `desk_as_approver CMD...` | Runs a command as the desk user or the approver, as their login shell would |
+| `desk_as_dev CMD...`, `desk_as_approver CMD...` | Runs a command as the desk user or the approver, as their login shell would. On `linux` that shell expands a `$` in the arguments: read a file with `cat` and work on it locally rather than passing a `$` |
 | `desk_dev_home` | The desk user's home, where the checkouts go |
 | `desk_tmux ARGS...`, `desk_terminal SESSION CMD` | The desk user's tmux on this suite's socket; a new terminal session running CMD |
 | `desk_harness_command PROJECT` | The desk user's command that starts new work on PROJECT with the harness; fails when the desk cannot start it |
