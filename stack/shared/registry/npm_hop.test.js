@@ -35,6 +35,11 @@ const TARBALLS = {
 };
 const NODE = Buffer.from("node release");
 const NODE_URL = "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.gz";
+// @s/b's binary, as its install script's prebuild-install would download it.
+const BINARY = Buffer.from("prebuilt b");
+const BINARY_FILE = "b-v2.0.0-node-v127-linux-x64.tar.gz";
+const BINARY_URL = `https://releases.test/s/b/releases/download/v2.0.0/${BINARY_FILE}`;
+const PREBUILT = { name: "@s/b", version: "2.0.0", platform: "linux-x64", url: BINARY_URL, sha256: sha256(BINARY) };
 const tgzUrl = (name, version) => `${INDEX}${name}/-/${name.slice(name.lastIndexOf("/") + 1)}-${version}.tgz`;
 const FACTS = { version: [3, 12, 3], machine: "x86_64", glibc: [2, 39] };
 
@@ -53,7 +58,10 @@ const lockfile = (packages = LOCK) => JSON.stringify({ name: "app", lockfileVers
 
 function fakeWorld({ served = {} } = {}) {
   const calls = [];
-  const routes = new Map([[NODE_URL, () => NODE]]);
+  const routes = new Map([
+    [NODE_URL, () => NODE],
+    [BINARY_URL, () => served.binary ?? BINARY],
+  ]);
   for (const [id, bytes] of Object.entries(TARBALLS)) {
     const at = id.lastIndexOf("@");
     routes.set(tgzUrl(id.slice(0, at), id.slice(at + 1)), () => served[id] ?? bytes);
@@ -78,7 +86,7 @@ const sandboxLock = (top, extra = {}) =>
   JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "gas-by-name" }, ...Object.fromEntries(Object.entries(top).map(([n, v]) => [`node_modules/${n}`, { version: v }])), ...extra } });
 const resolvedOut = (text) => `GAS-RESOLVED ${Buffer.from(text).toString("base64")}\n`;
 
-async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve, exact } = {}) {
+async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve, exact, exactPrebuilt } = {}) {
   const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
   const [registry] = normalizeEgress([
     {
@@ -101,6 +109,7 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
   const seen = [];
   const deps = {
     ...(exact !== undefined ? { exact } : {}),
+    ...(exactPrebuilt !== undefined ? { exactPrebuilt } : {}),
     registry,
     fetcher,
     scope,
@@ -187,6 +196,75 @@ test("an install script the row allows runs; one it does not is the approver's t
   assert.equal(declined.out.ok, true, "declining a script does not refuse the install");
   assert.doesNotMatch(declined.commands[0], /npm rebuild/);
   assert.deepEqual(declined.records[0].npm.scripts, { allowed: [], approved: [], off: ["@s/b"] });
+});
+
+const PREBUILT_ROW = { file_hosts: ["nodejs.org", "releases.test"], prebuilt: [PREBUILT] };
+
+test("a prebuilt binary the catalog pins: fetched after the receipt, checked by sha256, and put where prebuild-install looks before it downloads", async () => {
+  let delivered = null;
+  const install = (n, host) => {
+    delivered = readdirSync(join(host, "p")).map((f) => [f, sha256(readFileSync(join(host, "p", f)))]);
+    return { code: 0, stdout: report(2) };
+  };
+  const { out, asked, commands, records, world, order, files } = await hop({ lockfile: "package-lock.json" }, { row: { ...PREBUILT_ROW, allow_scripts: ["@s/b"] }, install });
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(order, [["receipt", 0, "lockfile"]], "nothing fetched before the receipt");
+  assert.ok(world.calls.includes(BINARY_URL));
+  assert.ok(files.includes("p"));
+  assert.deepEqual(delivered, [[BINARY_FILE, sha256(BINARY)]]);
+  assert.match(
+    commands[0],
+    /\(P="\$PWD"\/'inbox\/registry\/r1'\/p && cd '\.' && npm_config_s_b_local_prebuilds="\$P" npm_config_ignore_scripts=false npm_config_script_shell=\/bin\/sh npm rebuild '@s\/b' --loglevel=warn\)/,
+    "the folder is made absolute before the cd; the variable is the one prebuild-install reads for @s/b",
+  );
+  assert.match(out.text, new RegExp(`install scripts run for @s/b \\(with the catalog's prebuilt ${BINARY_FILE.replace(/\./g, "\\.")}\\)`));
+  const [r] = records;
+  assert.deepEqual(r.npm.prebuilt, [{ name: "@s/b", version: "2.0.0", file: BINARY_FILE, sha256: sha256(BINARY) }]);
+  assert.equal(r.delivered.prebuilt, 1);
+});
+
+test("a prebuilt binary is fetched only for its package's version and platform, and only when that package's install script runs", async () => {
+  const off = await hop({ lockfile: "package-lock.json" }, { row: PREBUILT_ROW, decide: () => "denied" });
+  assert.equal(off.out.ok, true, off.out.text);
+  assert.ok(!off.world.calls.includes(BINARY_URL), "the script stays off, so nothing would look for it");
+  assert.ok(!off.files.includes("p"));
+  assert.deepEqual(off.records[0].npm.prebuilt, []);
+
+  const arm = await hop({ lockfile: "package-lock.json" }, {
+    row: { ...PREBUILT_ROW, allow_scripts: ["@s/b"], prebuilt: [{ ...PREBUILT, platform: "linux-arm64", url: BINARY_URL.replace(/x64/g, "arm64") }] },
+  });
+  assert.ok(!arm.world.calls.some((u) => u.includes("releases.test")), "the sandbox is linux-x64");
+  assert.doesNotMatch(arm.commands[0], /local_prebuilds/);
+
+  const other = await hop({ lockfile: "package-lock.json" }, {
+    row: { ...PREBUILT_ROW, allow_scripts: ["@s/b"], prebuilt: [{ ...PREBUILT, version: "2.0.1", url: BINARY_URL.replace(/2\.0\.0/g, "2.0.1") }] },
+  });
+  assert.ok(!other.world.calls.some((u) => u.includes("releases.test")), "the lockfile pins @s/b 2.0.0");
+});
+
+test("a prebuilt binary that is not the file the catalog pins refuses the install, with nothing run", async () => {
+  const { out, commands, records } = await hop({ lockfile: "package-lock.json" }, { row: { ...PREBUILT_ROW, allow_scripts: ["@s/b"] }, served: { binary: Buffer.from("something else") } });
+  assert.equal(out.ok, false);
+  assert.equal(records[0].decision, "refused", JSON.stringify(records[0]));
+  assert.deepEqual(commands, []);
+});
+
+test("a rebuild takes the same prebuilt binaries the work installed, or installs nothing", async () => {
+  const row = { ...PREBUILT_ROW, allow_scripts: ["@s/b"] };
+  const same = await hop({ lockfile: "package-lock.json" }, { row, exactPrebuilt: [{ name: "@s/b", version: "2.0.0", file: BINARY_FILE, sha256: sha256(BINARY) }] });
+  assert.equal(same.out.ok, true, same.out.text);
+
+  const changed = await hop({ lockfile: "package-lock.json" }, { row, exactPrebuilt: [{ name: "@s/b", version: "2.0.0", file: BINARY_FILE, sha256: "e".repeat(64) }] });
+  assert.equal(changed.records[0].reason, "restore_changed");
+  assert.ok(!changed.world.calls.includes(BINARY_URL));
+  assert.deepEqual(changed.commands, []);
+
+  const added = await hop({ lockfile: "package-lock.json" }, { row, exactPrebuilt: [] });
+  assert.equal(added.records[0].reason, "restore_changed", "the work installed @s/b without one");
+
+  const unrecorded = await hop({ lockfile: "package-lock.json" }, { row });
+  assert.equal(unrecorded.out.ok, true, "a record from before prebuilt binaries names none, and is not checked");
 });
 
 test("a tainted session: the lockfile's own pins only, nobody asked, scripts off", async () => {

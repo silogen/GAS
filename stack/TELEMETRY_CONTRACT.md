@@ -1422,10 +1422,12 @@ installed), and:
   installed), `environment` null and `resolved` empty, and in their place
   `npm`: `packages` (tarballs planned), `skipped`, `pinned_by_lockfile`,
   `pinned_by_index` (each `name@version` pinned to the index's sha512),
-  `amber`, `scripts` (`allowed`, `approved`, `off`), `lockfile_sha256`,
+  `amber`, `scripts` (`allowed`, `approved`, `off`), `prebuilt` (each
+  binary of the row's `prebuilt` delivered for an install script: `name`,
+  `version`, `file`, `sha256`), `lockfile_sha256`,
   `pinned_sha256` (the copy `npm ci` read), `pinned_changed`, `metadata`
   (each document URL the host fetched for npm) and `rounds`; `delivered` is
-  `tarballs` and `node`, `installed` is `installed` and `unexpected`, and
+  `tarballs`, `node` and, when any, `prebuilt` (how many), `installed` is `installed` and `unexpected`, and
   `installer` is Node's `name`, `version`, `filename`, `sha256`. Its reasons
   include `lockfile_hash_missing`, `lockfile_credentialed_registry`,
   `lockfile_url_host`, `lockfile_git`, `lockfile_not_enough`,
@@ -1459,8 +1461,9 @@ the model asked for, pinned to the versions installed, and takes exactly the
 files that row's `resolved` names, by version and sha256; or the same
 lockfile; under the leases the turn holds now, with every check again. An
 index that no longer serves one of those files for the sandbox is refused as
-`restore_file_gone`, a set that resolves to other packages as
-`restore_changed`, and a row whose `resolved` does not name each file as
+`restore_file_gone`, a set that resolves to other packages, or an npm
+install whose catalog now gives other prebuilt binaries than its `prebuilt`
+names, as `restore_changed`, and a row whose `resolved` does not name each file as
 `restore_unpinned`; nothing is installed. Nobody is asked:
 what needs the approver takes the work's earlier approval of exactly that
 request (an `axis.approval.decided` `approved` for a packages request of the

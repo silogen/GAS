@@ -113,10 +113,13 @@ function prelude(D, node) {
  * or the approver allows; a scratch project's node_modules merged into the
  * workspace's; and the Node kept in NODE_DIR.
  */
-export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = true, scratch = false }) {
+export function npmInstallCommand({ drop, dir, node, scripts = [], prebuilt = [], tarballs = true, scratch = false }) {
   const D = quoted(drop);
   const L = quoted(posix.join(dir, "package-lock.json"));
   const at = scratch ? WORK : quoted(dir);
+  // prebuild-install takes a delivered binary from here before it would download one.
+  const local = prebuilt.length ? `P="$PWD"/${D}/p && ` : "";
+  const env = [...new Set(prebuilt)].map((name) => `${prebuiltEnv(name)}="$P" `).join("");
   const ci = scratch
     ? [`mkdir -p ${WORK}`, `cp ${D}/package.json ${D}/package-lock.json ${WORK}/`, `(cd ${WORK} && npm ci --loglevel=warn)`]
     : [
@@ -125,7 +128,7 @@ export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = tr
         `{ (cd ${quoted(dir)} && npm ci --loglevel=warn); s=$?; if [ -e ${T}/lock.before ]; then cp ${T}/lock.before ${L}; else rm -f ${L}; fi; test $s -eq 0; }`,
       ];
   const rebuild = scripts.length
-    ? [`(cd ${at} && npm_config_ignore_scripts=false npm_config_script_shell=/bin/sh npm rebuild ${scripts.map(quoted).join(" ")} --loglevel=warn)`]
+    ? [`(${local}cd ${at} && ${env}npm_config_ignore_scripts=false npm_config_script_shell=/bin/sh npm rebuild ${scripts.map(quoted).join(" ")} --loglevel=warn)`]
     : [];
   const target = quoted(posix.join(dir, "node_modules"));
   return [
@@ -141,6 +144,9 @@ export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = tr
     `mv ${T}/node ${quoted(posix.join(dir, NODE_DIR))}`,
   ].join(" && ");
 }
+
+/** The variable prebuild-install reads for a package's folder of local prebuilt binaries. */
+export const prebuiltEnv = (name) => `npm_config_${name.replace(/[^a-zA-Z0-9]/g, "_").replace(/^_/, "")}_local_prebuilds`;
 
 /** An install by name's resolve, in the sandbox with no network: npm writes the scratch project's lockfile from the delivered metadata, and prints it. */
 export function npmResolveCommand({ drop, node }) {
@@ -466,6 +472,18 @@ export async function runNpmHop(args, deps) {
     const askedNames = [...new Set(ask.map((p) => p.name))];
     const approvedScripts = (await scriptsApproved(askedNames.map((name) => ({ name, class: "amber", why: "runs an install script" })))) ? askedNames : [];
     const scripts = [...allowed, ...approvedScripts].sort();
+    // Only for a package of that version whose install script runs: nothing else would look for one.
+    const prebuilt = (registry.prebuilt ?? [])
+      .filter((e) => e.platform === platform.node && scripts.includes(e.name) && files.some((p) => p.name === e.name && p.version === e.version))
+      .map((e) => ({ ...e, file: decodeURIComponent(new URL(e.url).pathname.split("/").pop()) }));
+    if (Array.isArray(deps.exactPrebuilt)) {
+      const key = (e) => `${e?.name}@${e?.version} ${e?.sha256}`;
+      const want = new Set(deps.exactPrebuilt.map(key));
+      const got = new Set(prebuilt.map(key));
+      if (want.size !== got.size || [...want].some((k) => !got.has(k))) {
+        throw refuse("restore_changed", `the catalog's prebuilt binaries for this install are not the ones the work installed (${[...want].join(", ") || "none"}), so the rebuild installs nothing`);
+      }
+    }
 
     rec.npm = {
       packages: files.length,
@@ -475,6 +493,7 @@ export async function runNpmHop(args, deps) {
       pinned_by_index: kind === "lockfile" ? byIndex.map(label) : files.map(label),
       amber: amber.map(label),
       scripts: { allowed, approved: approvedScripts, off: askedNames.filter((n) => !approvedScripts.includes(n)) },
+      prebuilt: prebuilt.map((e) => ({ name: e.name, version: e.version, file: e.file, sha256: e.sha256 })),
       lockfile_sha256: sha256Hex(text),
       pinned_sha256: null,
       metadata: [],
@@ -497,18 +516,37 @@ export async function runNpmHop(args, deps) {
       admitted.set(p.filename, a);
       if (a.findings.length) findings.push({ name: label(p), why: a.findings.join("; ") });
     });
+    const binaries = [];
+    for (const e of prebuilt) {
+      const a = await deps.quarantine.admit(
+        { name: e.name, version: e.version, key: e.name, kind: "prebuilt", file: { filename: e.file, url: e.url, sha256: e.sha256 } },
+        { registry, limits: limits(e.name) },
+      );
+      binaries.push(a);
+      if (a.findings.length) findings.push({ name: `${label(e)} (${e.file})`, why: a.findings.join("; ") });
+    }
     if (!drop) drop = startDrop(deps.dropDir(receipt.id), await admitNode(), nodeFile);
     if (findings.length) await approveOrRefuse("quarantine", findings);
 
     for (const a of admitted.values()) copyFileSync(a.path, join(drop.host, "t", a.file.filename));
+    if (binaries.length) mkdirSync(join(drop.host, "p"), { recursive: true, mode: 0o700 });
+    for (const a of binaries) copyFileSync(a.path, join(drop.host, "p", a.file.filename));
     const pinned = pinnedLockfile(text, files, (p) => p);
     rec.npm.pinned_sha256 = sha256Hex(pinned.text);
     rec.npm.pinned_changed = pinned.changed;
     writeFileSync(join(drop.host, "package-lock.json"), pinned.text, { mode: 0o600 });
     writeFileSync(join(drop.host, "delivered.json"), JSON.stringify([...new Set(files.map((p) => p.sha512))]), { mode: 0o600 });
-    rec.delivered = { tarballs: admitted.size, node: nodeFile };
+    rec.delivered = { tarballs: admitted.size, node: nodeFile, ...(binaries.length ? { prebuilt: binaries.length } : {}) };
 
-    const command = npmInstallCommand({ drop: drop.guest, dir, node: nodeFile, scripts, tarballs: files.length > 0, scratch: kind === "names" });
+    const command = npmInstallCommand({
+      drop: drop.guest,
+      dir,
+      node: nodeFile,
+      scripts,
+      prebuilt: prebuilt.map((e) => e.name),
+      tarballs: files.length > 0,
+      scratch: kind === "names",
+    });
     for (let round = 0; ; round++) {
       rec.npm.rounds = round + 1;
       writeHeld(drop);
@@ -523,7 +561,8 @@ export async function runNpmHop(args, deps) {
           return { ok: false, text: `[failed] npm installed what the hop did not deliver: ${rec.reason}\n`, record: rec };
         }
         rec.decision = "installed";
-        const ran = scripts.length ? `; install scripts run for ${scripts.join(", ")}` : "; no install script run";
+        const binary = prebuilt.length ? ` (with the catalog's prebuilt ${prebuilt.map((e) => e.file).join(", ")})` : "";
+        const ran = scripts.length ? `; install scripts run for ${scripts.join(", ")}${binary}` : "; no install script run";
         const off = rec.npm.scripts.off.length ? ` (left off: ${rec.npm.scripts.off.join(", ")})` : "";
         const bin = posix.join(dir, NODE_DIR, "bin");
         const from = kind === "lockfile" ? `from ${args.lockfile}` : `for ${rec.npm.top.join(", ")}, as npm resolved them`;

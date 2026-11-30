@@ -261,6 +261,7 @@ const REGISTRY_FIELDS = new Set([
   "limits",
   "lock_hashes",
   "allow_scripts",
+  "prebuilt",
 ]);
 // The Node release an npm row pins comes from here, and the row must name it.
 const NODE_HOST = "nodejs.org";
@@ -398,7 +399,7 @@ function normalizeRegistry(item, scopes) {
   const amber = item.amber ?? "approver";
   if (amber !== "approver" && amber !== "refuse") throw new Error(`catalog registry amber is approver or refuse (${slot})`);
   if (item.ecosystem === "npm") return normalizeNpmRegistry(item, scopes, { slot, index, amber });
-  for (const k of ["lock_hashes", "allow_scripts"]) {
+  for (const k of ["lock_hashes", "allow_scripts", "prebuilt"]) {
     if (item[k] != null) throw new Error(`catalog registry ${k} is for an npm row (${slot})`);
   }
   return {
@@ -435,6 +436,58 @@ function npmAllowNames(value, slot) {
   });
 }
 
+// Node's module ABI by major release (node-abi's abi_registry.json): what a
+// prebuilt binary for the node runtime is built against.
+const NODE_ABI = { 18: 108, 20: 115, 22: 127, 24: 137, 25: 141, 26: 147 };
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `prebuilt`: binaries that a package's install script fetches with
+ * prebuild-install, each pinned by its release URL and sha256, for the
+ * platform and the pinned Node's ABI (or a Node-API version) its file name
+ * says. The hop fetches one only for a package of that version whose install
+ * script runs, and puts it where prebuild-install looks before it downloads.
+ */
+function npmPrebuilt(value, slot, { file_hosts, node }) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error(`catalog registry prebuilt must be a list (${slot})`);
+  const abi = NODE_ABI[Number(node.version.split(".")[0])];
+  const seen = new Set();
+  return value.map((e) => {
+    const fields = Object.keys(e && typeof e === "object" && !Array.isArray(e) ? e : {});
+    if (!fields.length || fields.some((k) => !["name", "version", "platform", "url", "sha256"].includes(k))) {
+      throw new Error(`catalog registry prebuilt entries have name, version, platform, url and sha256 only (${slot})`);
+    }
+    const { name, version, platform } = e;
+    const sha256 = String(e.sha256 ?? "").trim().toLowerCase();
+    if (!isNpmName(name)) throw new Error(`catalog registry prebuilt names something that is not a package (${slot})`);
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(version))) throw new Error(`catalog registry prebuilt ${name} needs an exact version (${slot})`);
+    if (!NODE_PLATFORMS.includes(platform)) throw new Error(`catalog registry prebuilt ${name} platform is ${NODE_PLATFORMS.join(" or ")} (${slot})`);
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`catalog registry prebuilt ${name} needs the sha256 of its file (${slot})`);
+    let url;
+    try {
+      url = new URL(String(e.url ?? ""));
+    } catch {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL (${slot})`);
+    }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL, without credentials, query or fragment (${slot})`);
+    }
+    if (!file_hosts.includes(url.host)) throw new Error(`catalog registry prebuilt ${name} comes from ${url.host}, which file_hosts does not name (${slot})`);
+    const file = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+    const arch = platform.slice("linux-".length);
+    const m = new RegExp(`^${escapeRe(name.replace(/^@[^/]+\//, ""))}-v${escapeRe(version)}-(node|napi)-v(\\d+)-linux-${arch}\\.tar\\.gz$`).exec(file);
+    if (!m) throw new Error(`catalog registry prebuilt ${name}: ${file} is not the file prebuild-install looks for, ${name.replace(/^@[^/]+\//, "")}-v${version}-node-v<abi>-linux-${arch}.tar.gz (${slot})`);
+    if (m[1] === "node" && Number(m[2]) !== abi) {
+      throw new Error(`catalog registry prebuilt ${name}: ${file} is for Node ABI ${m[2]}, and node ${node.version} is ${abi ?? "an ABI this catalog does not know"} (${slot})`);
+    }
+    const key = `${name}@${version} ${platform}`;
+    if (seen.has(key)) throw new Error(`catalog registry prebuilt names ${key} twice (${slot})`);
+    seen.add(key);
+    return { name, version, platform, url: url.href, sha256 };
+  });
+}
+
 function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
   if (item.allow_pth != null && !(Array.isArray(item.allow_pth) && item.allow_pth.length === 0)) {
     throw new Error(`catalog registry allow_pth is not taken by an npm row (${slot})`);
@@ -444,6 +497,7 @@ function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
   const file_hosts = [...new Set([new URL(index).host, ...(item.file_hosts ?? []).map((h) => registryHost(h, slot))])];
   if (!file_hosts.includes(NODE_HOST)) throw new Error(`catalog registry file_hosts must name ${NODE_HOST}, where the pinned node comes from (${slot})`);
   const names = { valid: isNpmName, normalize: (n) => n };
+  const installer = nodeInstaller(item.installer, slot);
   return {
     audience: "registry",
     scopes,
@@ -451,12 +505,13 @@ function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
     ecosystem: "npm",
     index,
     file_hosts,
-    installer: nodeInstaller(item.installer, slot),
+    installer,
     allow: registryNames(npmAllowNames(item.allow, slot), slot, "allow", names).map((name) => ({ name, key: name, versions: "" })),
     amber,
     allow_pth: [],
     lock_hashes,
     allow_scripts: registryNames(item.allow_scripts, slot, "allow_scripts", names),
+    prebuilt: npmPrebuilt(item.prebuilt, slot, { file_hosts, node: installer }),
     limits: registryLimits(item.limits, slot, names),
   };
 }

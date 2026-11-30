@@ -520,6 +520,17 @@ test("restoreArgs: the names asked for, pinned to what was installed, with every
     restoreArgs({ decision: "installed", ecosystem: "npm", kind: "lockfile", lockfile: "web/package-lock.json", environment: null }),
     { lockfile: "web/package-lock.json", environment: null },
   );
+  const prebuilt = [{ name: "better-sqlite3", version: "12.11.1", file: "better-sqlite3-v12.11.1-node-v127-linux-x64.tar.gz", sha256: "a".repeat(64) }];
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "lockfile", lockfile: "package-lock.json", environment: null, npm: { prebuilt } }),
+    { lockfile: "package-lock.json", environment: null, prebuilt },
+    "the catalog's prebuilt binaries it used, which the rebuild must find the same",
+  );
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["better-sqlite3@12.11.1"], files: [], prebuilt: [] } }),
+    { ecosystem: "npm", packages: ["better-sqlite3@12.11.1"], files: [], prebuilt: [] },
+    "none used is recorded too: a rebuild must then use none",
+  );
 });
 
 test("packageApprovalKey: the project at the names and consult stages, the version at the others; class, why and what required it always", () => {

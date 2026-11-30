@@ -463,7 +463,19 @@ the host fetches that document from the index and the install runs again,
 three times at most; a tarball npm asks for is a refusal. Install scripts
 run, after the install and with no network, for the packages the row's
 `allow_scripts` names and those the approver allows; the rest stay off, and
-the install goes on. The pinned Node's `bin/` and `lib/` are unpacked by the
+the install goes on. An install script that downloads its package's
+binary with `prebuild-install` fails with no network, and then fails to
+compile it, since the sandbox has no compiler. The row's `prebuilt` pins
+such binaries: each by package, exact version, platform, release URL on
+one of its file hosts, and sha256, and named as prebuild-install names it,
+for the pinned Node's ABI or a Node-API version. The host fetches one
+after the receipt, only for that package and version on the sandbox's
+platform and only when its install script runs, checks it in quarantine,
+and delivers it to a folder `npm_config_<package>_local_prebuilds` names,
+where prebuild-install looks before it downloads. A rebuild must find the
+same binaries in the catalog, or installs nothing (`restore_changed`). A
+package that ships its binaries inside its npm tarball, such as
+`better-sqlite3` 13.2, needs none of this. The pinned Node's `bin/` and `lib/` are unpacked by the
 sandbox's Python (under AXIS, GNU tar fails to create files with EPERM)
 and stay in `node_modules/.gas-node`, which sync-back never brings home, for
 the model's own `npm` and `node`.
