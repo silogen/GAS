@@ -15,6 +15,15 @@
 // the install; and the record. npm ci may stop on a metadata document it reads
 // to check peer ranges: the host fetches it from the index and the install
 // runs again, at most MAX_ROUNDS times. A tarball it stops on is a refusal.
+//
+// Packages by name: the approver for names the catalog does not list, before
+// the index is asked about them; the host fetches the metadata documents the
+// tree most likely needs (npm_resolve.js guessTree); the receipt; the sandbox's
+// npm resolves them offline into a lockfile, asking for more documents for
+// at most MAX_RESOLVE_ROUNDS rounds; the host keeps only its paths and
+// versions and builds the lockfile it installs from the documents it fetched
+// (hostLockfile); then as for a lockfile, installed in a scratch project and
+// moved into the workspace's node_modules.
 
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
@@ -22,15 +31,21 @@ import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { documentUrl, parseNpmLockfile, pinnedLockfile, planNpmLockfile, tarballUrl, wantedFrom } from "./npm_lockfile.js";
+import { guessTree, hostLockfile, MAX_NAMES, parseNpmSpec, requiredBy, ROOT_NAME } from "./npm_resolve.js";
 import { limitsFor } from "./quarantine.js";
 import { RegistryRefusal, refuse } from "./refusal.js";
+import { requestKind } from "./resolve.js";
 
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9._/-]{1,200}$/;
 const SANDBOX_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "npm_sandbox.cjs");
 const UNPACK_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "npm_unpack.py");
 const MAX_ROUNDS = 3;
+// Each round of a resolve finds the documents of one more level of the tree that guessTree missed.
+const MAX_RESOLVE_ROUNDS = 8;
+const MAX_DOCUMENTS = 1000;
 const POOL = 8;
 export const INSTALLED_MARKER = "GAS-INSTALLED ";
+const RESOLVED_MARKER = "GAS-RESOLVED ";
 /** Where the pinned Node stays after the install, for the model's own npm and node: npm leaves dot-folders in node_modules alone, and sync-back never brings node_modules home. */
 export const NODE_DIR = "node_modules/.gas-node";
 const MACHINES = { x86_64: "x64", amd64: "x64", aarch64: "arm64", arm64: "arm64" };
@@ -70,26 +85,12 @@ export function platformFrom(facts) {
   return { os: "linux", cpu, libc: "glibc", node: `linux-${cpu}` };
 }
 
-/**
- * The install, run in the sandbox from the workspace's top with no network:
- * the pinned Node unpacked; the delivered tarballs and metadata documents put
- * in a cache of this call's own; the pinned copy of the lockfile in place of
- * the workspace's for npm ci (offline, no install script, no shell for one),
- * and the workspace's put back whatever npm ci did; the report of what it
- * installed; the install scripts the catalog or the approver allows; and the
- * Node kept in NODE_DIR.
- */
-export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = true }) {
-  const D = quoted(drop);
-  const L = quoted(posix.join(dir, "package-lock.json"));
-  const T = ".axis-tmp/gas-npm";
-  const env =
-    `export PATH="$PWD/${T}/node/bin:$PATH" TMPDIR="$PWD/.axis-tmp" npm_config_cache="$PWD/${T}/cache" ` +
-    `npm_config_userconfig="$PWD/${T}/user.npmrc" npm_config_globalconfig="$PWD/${T}/global.npmrc" npm_config_offline=true npm_config_audit=false ` +
-    "npm_config_fund=false npm_config_update_notifier=false npm_config_ignore_scripts=true npm_config_script_shell=/bin/false";
-  const rebuild = scripts.length
-    ? [`(cd ${quoted(dir)} && npm_config_ignore_scripts=false npm_config_script_shell=/bin/sh npm rebuild ${scripts.map(quoted).join(" ")} --loglevel=warn)`]
-    : [];
+const T = ".axis-tmp/gas-npm";
+/** A scratch project of the call's own, for an install by name: its package.json asks for what the model did. */
+const WORK = `${T}/work`;
+
+/** Every call's start: the pinned Node unpacked, npm offline with no config, no install script and no shell for one, and the delivered metadata in its cache. */
+function prelude(D, node) {
   return [
     "mkdir -p .axis-tmp",
     `rm -rf ${T}`,
@@ -97,18 +98,69 @@ export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = tr
     // npm refuses one file as both its user and its global config.
     `: > ${T}/user.npmrc && : > ${T}/global.npmrc`,
     `python3 ${D}/npm_unpack.py ${D}/${quoted(node)} ${T}/node`,
-    env,
+    `export PATH="$PWD/${T}/node/bin:$PATH" TMPDIR="$PWD/.axis-tmp" npm_config_cache="$PWD/${T}/cache" ` +
+      `npm_config_userconfig="$PWD/${T}/user.npmrc" npm_config_globalconfig="$PWD/${T}/global.npmrc" npm_config_offline=true npm_config_audit=false ` +
+      "npm_config_fund=false npm_config_update_notifier=false npm_config_ignore_scripts=true npm_config_script_shell=/bin/false",
+  ];
+}
+
+/**
+ * The install, run in the sandbox from the workspace's top with no network:
+ * the prelude; the delivered tarballs put in the call's cache; npm ci on the
+ * pinned copy of the lockfile, either in place of the workspace's (put back
+ * whatever npm ci did) or, for an install by name (`scratch`), in a scratch
+ * project; the report of what it installed; the install scripts the catalog
+ * or the approver allows; a scratch project's node_modules merged into the
+ * workspace's; and the Node kept in NODE_DIR.
+ */
+export function npmInstallCommand({ drop, dir, node, scripts = [], tarballs = true, scratch = false }) {
+  const D = quoted(drop);
+  const L = quoted(posix.join(dir, "package-lock.json"));
+  const at = scratch ? WORK : quoted(dir);
+  const ci = scratch
+    ? [`mkdir -p ${WORK}`, `cp ${D}/package.json ${D}/package-lock.json ${WORK}/`, `(cd ${WORK} && npm ci --loglevel=warn)`]
+    : [
+        `{ if [ -e ${L} ]; then cp ${L} ${T}/lock.before; fi; }`,
+        `cp ${D}/package-lock.json ${L}`,
+        `{ (cd ${quoted(dir)} && npm ci --loglevel=warn); s=$?; if [ -e ${T}/lock.before ]; then cp ${T}/lock.before ${L}; else rm -f ${L}; fi; test $s -eq 0; }`,
+      ];
+  const rebuild = scripts.length
+    ? [`(cd ${at} && npm_config_ignore_scripts=false npm_config_script_shell=/bin/sh npm rebuild ${scripts.map(quoted).join(" ")} --loglevel=warn)`]
+    : [];
+  const target = quoted(posix.join(dir, "node_modules"));
+  return [
+    ...prelude(D, node),
     ...(tarballs ? [`npm cache add ${D}/t/*.tgz --loglevel=error >/dev/null`] : []),
     `node ${D}/npm_sandbox.cjs seed ${D}`,
-    `{ if [ -e ${L} ]; then cp ${L} ${T}/lock.before; fi; }`,
-    `cp ${D}/package-lock.json ${L}`,
-    `{ (cd ${quoted(dir)} && npm ci --loglevel=warn); s=$?; if [ -e ${T}/lock.before ]; then cp ${T}/lock.before ${L}; else rm -f ${L}; fi; test $s -eq 0; }`,
-    `node ${D}/npm_sandbox.cjs report ${D} ${quoted(dir)}`,
+    ...ci,
+    `node ${D}/npm_sandbox.cjs report ${D} ${at}`,
     ...rebuild,
-    `mkdir -p ${quoted(posix.join(dir, "node_modules"))}`,
+    `mkdir -p ${target}`,
+    ...(scratch ? [`node ${D}/npm_sandbox.cjs merge ${WORK}/node_modules ${target}`] : []),
     `rm -rf ${quoted(posix.join(dir, NODE_DIR))}`,
     `mv ${T}/node ${quoted(posix.join(dir, NODE_DIR))}`,
   ].join(" && ");
+}
+
+/** An install by name's resolve, in the sandbox with no network: npm writes the scratch project's lockfile from the delivered metadata, and prints it. */
+export function npmResolveCommand({ drop, node }) {
+  const D = quoted(drop);
+  return [
+    ...prelude(D, node),
+    `node ${D}/npm_sandbox.cjs seed ${D}`,
+    `mkdir -p ${WORK}`,
+    `cp ${D}/package.json ${WORK}/`,
+    `(cd ${WORK} && npm install --package-lock-only --loglevel=warn)`,
+    `node ${D}/npm_sandbox.cjs resolved ${WORK}`,
+  ].join(" && ");
+}
+
+function resolvedFrom(stdout) {
+  const line = String(stdout || "")
+    .split("\n")
+    .reverse()
+    .find((l) => l.startsWith(RESOLVED_MARKER));
+  return line ? Buffer.from(line.slice(RESOLVED_MARKER.length).trim(), "base64").toString("utf8") : null;
 }
 
 function installedFrom(stdout) {
@@ -180,37 +232,154 @@ export async function runNpmHop(args, deps) {
     return got.body;
   }
 
+  // Metadata documents for the sandbox's npm cache: fetched before the drop
+  // exists (an install by name's guesses come before the receipt), written
+  // into it before each sandbox call.
+  const held = [];
+  const documents = [];
+  const docs = new Map();
+  /** Both forms of a package's metadata document, held for the sandbox; the abbreviated one parsed, returned. */
+  async function takeDocument(name) {
+    const url = documentUrl(registry.index, name);
+    let parsed = null;
+    for (const f of FORMS) {
+      const body = await fetchDocument(url, name, f.accept);
+      if (f.form === "abbreviated") {
+        try {
+          parsed = JSON.parse(body.toString("utf8"));
+        } catch {
+          throw refuse("index_bad_document", `the catalog's index gave ${name} a metadata document that is not JSON`);
+        }
+      }
+      held.push({ url, accept: f.accept, type: f.type, body });
+    }
+    return parsed;
+  }
+  function writeHeld(drop) {
+    for (const d of held.splice(0)) {
+      const file = `${sha256Hex(`${d.url} ${d.accept}`).slice(0, 32)}.json`;
+      writeFileSync(join(drop.host, "metadata", file), d.body, { mode: 0o600 });
+      documents.push({ url: d.url, accept: d.accept, type: d.type, file });
+    }
+    writeFileSync(join(drop.host, "metadata.json"), JSON.stringify(documents), { mode: 0o600 });
+  }
+  /** The drop: the inbox directories, the pinned Node and the sandbox's scripts. */
+  function startDrop(drop, nodeIn, nodeFile) {
+    mkdirSync(join(drop.host, "t"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(drop.host, "metadata"), { recursive: true, mode: 0o700 });
+    copyFileSync(nodeIn.path, join(drop.host, nodeFile));
+    copyFileSync(SANDBOX_SCRIPT, join(drop.host, "npm_sandbox.cjs"));
+    copyFileSync(UNPACK_SCRIPT, join(drop.host, "npm_unpack.py"));
+    return drop;
+  }
+
   try {
-    if (Array.isArray(args.packages) && args.packages.length) {
-      throw refuse("bad_request", "the catalog's npm row installs a work's package-lock.json, not packages by name: ask for the lockfile");
+    const kind = requestKind({ tainted: narrowed, packages: args.packages, lockfile: args.lockfile });
+    rec.kind = kind;
+    if (args.environment != null) throw refuse("bad_request", "an npm install goes to node_modules; it takes no environment");
+    const listed = new Set((registry.allow ?? []).map((a) => a.name));
+    let dir = ".";
+    let text = null;
+    let parsed = null;
+    let requested = [];
+    const approvedNames = new Set();
+    if (kind === "lockfile") {
+      if (!REPO_PATH.test(args.lockfile) || posix.basename(args.lockfile) !== "package-lock.json") {
+        throw refuse("bad_request", `the lockfile is a package-lock.json in the repository, not ${args.lockfile}`);
+      }
+      dir = posix.dirname(args.lockfile);
+      rec.requested = [args.lockfile];
+      text = await deps.readLockfile(args.lockfile);
+      try {
+        parsed = parseNpmLockfile(text);
+      } catch (e) {
+        throw refuse("bad_lockfile", `${args.lockfile} at the work's pinned commit: ${e.message}`);
+      }
+    } else {
+      if (args.packages.length > MAX_NAMES) throw refuse("bad_request", `at most ${MAX_NAMES} packages in one request`);
+      requested = args.packages.map((s) => {
+        try {
+          return parseNpmSpec(s);
+        } catch (e) {
+          throw refuse("bad_request", e.message);
+        }
+      });
+      if (new Set(requested.map((r) => r.name)).size !== requested.length) throw refuse("bad_request", "each package once in one request");
+      rec.requested = requested.map((r) => `${r.name}@${r.range}`);
+      // Before the index is asked anything.
+      const unknown = requested.filter((r) => !listed.has(r.name));
+      if (unknown.length) {
+        await approveOrRefuse("names", unknown.map((r) => ({ name: r.name, class: "amber", why: "not in the catalog's list" })));
+        for (const r of unknown) approvedNames.add(r.name);
+      }
     }
-    if (typeof args.lockfile !== "string" || !REPO_PATH.test(args.lockfile) || posix.basename(args.lockfile) !== "package-lock.json") {
-      throw refuse("bad_request", `the lockfile is a package-lock.json in the repository, not ${args.lockfile ?? "nothing"}`);
-    }
-    if (args.environment != null) throw refuse("bad_request", "an npm install goes to node_modules beside its package-lock.json; it takes no environment");
-    const dir = posix.dirname(args.lockfile);
     rec.into = posix.join(dir, "node_modules");
-    rec.requested = [args.lockfile];
 
-    const text = await deps.readLockfile(args.lockfile);
-    let parsed;
-    try {
-      parsed = parseNpmLockfile(text);
-    } catch (e) {
-      throw refuse("bad_lockfile", `${args.lockfile} at the work's pinned commit: ${e.message}`);
-    }
-
-    const verdict = await deps.consult(`npm ci --ignore-scripts # ${quoted(args.lockfile)}`);
+    const consultCommand = kind === "lockfile" ? `npm ci --ignore-scripts # ${quoted(args.lockfile)}` : `npm install --ignore-scripts ${rec.requested.map(quoted).join(" ")}`;
+    const verdict = await deps.consult(consultCommand);
     rec.consult = verdict;
     if (verdict.verdict === "refuse") throw refuse("consult_refused", `the policy authority refused it${verdict.reason ? `: ${verdict.reason}` : ""}`);
-    if (verdict.verdict === "hold") await approveOrRefuse("consult", [{ name: args.lockfile, why: verdict.reason || "held by the policy authority" }]);
+    if (verdict.verdict === "hold") await approveOrRefuse("consult", rec.requested.map((name) => ({ name, why: verdict.reason || "held by the policy authority" })));
 
     const platform = platformFrom(await deps.guest());
     if (!platform) throw refuse("guest_unknown", "the sandbox did not say which platform it runs");
     const nodeSha = registry.installer.sha256[platform.node];
     if (!nodeSha) throw refuse("installer_platform", `the catalog pins no node ${registry.installer.version} for ${platform.node}`);
+    const nodeFile = `node-v${registry.installer.version}-${platform.node}.tar.gz`;
+    const node = { name: "node", version: registry.installer.version, filename: nodeFile, sha256: nodeSha };
+    rec.installer = node;
+    const admitNode = async () => {
+      const nodeUrl = `https://nodejs.org/dist/v${node.version}/${nodeFile}`;
+      const got = await deps.quarantine.admit(
+        { name: "node", version: node.version, key: "node", kind: "node", file: { filename: nodeFile, url: nodeUrl, sha256: nodeSha } },
+        { registry, limits: { max_bytes: Math.max(registry.limits.max_bytes, 128 * 1024 * 1024), timeout_ms: Math.max(registry.limits.timeout_ms, 300_000) } },
+      );
+      if (got.findings.length) throw refuse("installer_held", `the catalog's node did not pass the quarantine: ${got.findings.join("; ")}`);
+      return got;
+    };
+
+    // An install by name: npm resolves in the sandbox, so the receipt and Node come first; only metadata before them.
+    let receipt = null;
+    let drop = null;
+    let top = [];
+    let resolveRounds = 0;
+    if (kind === "names") {
+      await guessTree(requested, { docs, fetchDoc: takeDocument, max: MAX_DOCUMENTS, pool });
+      receipt = await deps.receipt({ kind: "names", requested: rec.requested, installer: node, into: rec.into });
+      rec.receipt = receipt.id;
+      drop = startDrop(deps.dropDir(receipt.id), await admitNode(), nodeFile);
+      const root = { name: ROOT_NAME, version: "0.0.0", private: true, dependencies: Object.fromEntries(requested.map((r) => [r.name, r.range])) };
+      writeFileSync(join(drop.host, "package.json"), `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
+      let resolved = null;
+      while (!resolved) {
+        if (++resolveRounds > MAX_RESOLVE_ROUNDS) throw refuse("resolve_failed", `npm did not resolve ${rec.requested.join(", ")} in ${MAX_RESOLVE_ROUNDS} rounds`);
+        writeHeld(drop);
+        const out = await deps.install(npmResolveCommand({ drop: drop.guest, node: nodeFile }));
+        if (out.blocked) throw refuse("install_blocked", out.blocked);
+        resolved = out.code === 0 ? resolvedFrom(out.stdout) : null;
+        if (resolved) break;
+        const output = `${out.stdout ?? ""}\n${out.stderr ?? ""}`;
+        const wanted = wantedFrom(output, registry.index);
+        if (wanted.other.length) throw refuse("resolve_failed", `npm asked for what is not a metadata document on the catalog's index: ${wanted.other.slice(0, 3).join(", ")}`);
+        const fresh = wanted.documents.filter((d) => !docs.has(d.name));
+        if (!fresh.length) throw refuse("resolve_failed", `npm could not resolve ${rec.requested.join(", ")}: ${output.trim().split("\n").slice(-3).join(" ")}`);
+        await guessTree(fresh.map((d) => ({ name: d.name, range: "latest" })), { docs, fetchDoc: takeDocument, max: MAX_DOCUMENTS, pool });
+      }
+      const host = hostLockfile(resolved, { docs, requested, index: registry.index });
+      text = host.text;
+      top = host.top;
+      parsed = parseNpmLockfile(text);
+    }
 
     const plan = planNpmLockfile(parsed, { registry, platform });
+    if (kind === "names") {
+      const by = requiredBy(text);
+      for (const p of plan.packages) {
+        if (listed.has(p.name)) Object.assign(p, { class: "green", why: "in the catalog's list" });
+        else if (approvedNames.has(p.name)) Object.assign(p, { class: "green", why: "approved by name" });
+        else Object.assign(p, { class: "amber", why: "not in the catalog's list", required_by: by.get(p.name) ?? null });
+      }
+    }
     for (const p of plan.packages) {
       if (p.source === "git") throw refuse("lockfile_git", `${label(p)} comes from git (${p.url}); the hop does not take git dependencies yet`);
       if (p.pin === "approval") throw refuse("lockfile_url_unpinned", `${label(p)} is a tarball by URL with no sha512 in the work's lockfile`);
@@ -220,7 +389,7 @@ export async function runNpmHop(args, deps) {
       throw refuse("tainted_index_pin", `this session installs only what the work's lockfile pins, and it pins no sha512 for ${byIndex.slice(0, 5).map(label).join(", ")}${byIndex.length > 5 ? ", ..." : ""}`);
     }
     const amber = plan.packages.filter((p) => p.class !== "green");
-    if (amber.length) await approveOrRefuse("resolved", amber.map((p) => ({ name: label(p), class: p.class, why: p.why })));
+    if (amber.length) await approveOrRefuse("resolved", amber.map((p) => ({ name: label(p), class: p.class, why: p.why, required_by: p.required_by ?? null })));
 
     const published = new Map();
     await pool([...new Set(byIndex.map((p) => p.name))], async (name) => {
@@ -243,14 +412,12 @@ export async function runNpmHop(args, deps) {
     const approvedScripts = (await scriptsApproved(askedNames.map((name) => ({ name, class: "amber", why: "runs an install script" })))) ? askedNames : [];
     const scripts = [...allowed, ...approvedScripts].sort();
 
-    const nodeFile = `node-v${registry.installer.version}-${platform.node}.tar.gz`;
-    const node = { name: "node", version: registry.installer.version, filename: nodeFile, sha256: nodeSha };
-    rec.installer = node;
     rec.npm = {
       packages: files.length,
       skipped: plan.skipped.length,
-      pinned_by_lockfile: files.filter((p) => p.pin === "lockfile").length,
-      pinned_by_index: byIndex.map(label),
+      // An install by name's sha512s are all the index's, checked by the host as it built the lockfile.
+      pinned_by_lockfile: kind === "lockfile" ? files.filter((p) => p.pin === "lockfile").length : 0,
+      pinned_by_index: kind === "lockfile" ? byIndex.map(label) : files.map(label),
       amber: amber.map(label),
       scripts: { allowed, approved: approvedScripts, off: askedNames.filter((n) => !approvedScripts.includes(n)) },
       lockfile_sha256: sha256Hex(text),
@@ -258,9 +425,12 @@ export async function runNpmHop(args, deps) {
       metadata: [],
       rounds: 0,
     };
+    if (kind === "names") Object.assign(rec.npm, { top: top.map(label), documents: docs.size, resolve_rounds: resolveRounds });
 
-    const receipt = await deps.receipt({ kind: "lockfile", lockfile: args.lockfile, npm: rec.npm, installer: node, into: rec.into });
-    rec.receipt = receipt.id;
+    if (kind === "lockfile") {
+      receipt = await deps.receipt({ kind: "lockfile", lockfile: args.lockfile, npm: rec.npm, installer: node, into: rec.into });
+      rec.receipt = receipt.id;
+    }
 
     const admitted = new Map();
     const findings = [];
@@ -272,34 +442,21 @@ export async function runNpmHop(args, deps) {
       admitted.set(p.filename, a);
       if (a.findings.length) findings.push({ name: label(p), why: a.findings.join("; ") });
     });
-    const nodeUrl = `https://nodejs.org/dist/v${node.version}/${nodeFile}`;
-    const nodeIn = await deps.quarantine.admit(
-      { name: "node", version: node.version, key: "node", kind: "node", file: { filename: nodeFile, url: nodeUrl, sha256: nodeSha } },
-      { registry, limits: { max_bytes: Math.max(registry.limits.max_bytes, 128 * 1024 * 1024), timeout_ms: Math.max(registry.limits.timeout_ms, 300_000) } },
-    );
-    if (nodeIn.findings.length) throw refuse("installer_held", `the catalog's node did not pass the quarantine: ${nodeIn.findings.join("; ")}`);
+    if (!drop) drop = startDrop(deps.dropDir(receipt.id), await admitNode(), nodeFile);
     if (findings.length) await approveOrRefuse("quarantine", findings);
 
-    const drop = deps.dropDir(receipt.id);
-    mkdirSync(join(drop.host, "t"), { recursive: true, mode: 0o700 });
-    mkdirSync(join(drop.host, "metadata"), { recursive: true, mode: 0o700 });
     for (const a of admitted.values()) copyFileSync(a.path, join(drop.host, "t", a.file.filename));
-    copyFileSync(nodeIn.path, join(drop.host, nodeFile));
-    copyFileSync(SANDBOX_SCRIPT, join(drop.host, "npm_sandbox.cjs"));
-    copyFileSync(UNPACK_SCRIPT, join(drop.host, "npm_unpack.py"));
     const pinned = pinnedLockfile(text, files, (p) => p);
     rec.npm.pinned_sha256 = sha256Hex(pinned.text);
     rec.npm.pinned_changed = pinned.changed;
     writeFileSync(join(drop.host, "package-lock.json"), pinned.text, { mode: 0o600 });
     writeFileSync(join(drop.host, "delivered.json"), JSON.stringify([...new Set(files.map((p) => p.sha512))]), { mode: 0o600 });
     rec.delivered = { tarballs: admitted.size, node: nodeFile };
-    const documents = [];
-    const writeDocuments = () => writeFileSync(join(drop.host, "metadata.json"), JSON.stringify(documents), { mode: 0o600 });
-    writeDocuments();
 
-    const command = npmInstallCommand({ drop: drop.guest, dir, node: nodeFile, scripts, tarballs: files.length > 0 });
+    const command = npmInstallCommand({ drop: drop.guest, dir, node: nodeFile, scripts, tarballs: files.length > 0, scratch: kind === "names" });
     for (let round = 0; ; round++) {
       rec.npm.rounds = round + 1;
+      writeHeld(drop);
       const out = await deps.install(command);
       if (out.blocked) throw refuse("install_blocked", out.blocked);
       const installed = installedFrom(out.stdout);
@@ -314,10 +471,11 @@ export async function runNpmHop(args, deps) {
         const ran = scripts.length ? `; install scripts run for ${scripts.join(", ")}` : "; no install script run";
         const off = rec.npm.scripts.off.length ? ` (left off: ${rec.npm.scripts.off.join(", ")})` : "";
         const bin = posix.join(dir, NODE_DIR, "bin");
+        const from = kind === "lockfile" ? `from ${args.lockfile}` : `for ${rec.npm.top.join(", ")}, as npm resolved them`;
         return {
           ok: true,
           text:
-            `installed ${installed.installed} packages into ${rec.into} from ${args.lockfile}, with no network${ran}${off} (receipt ${receipt.id}). ` +
+            `installed ${installed.installed} packages into ${rec.into} ${from}, with no network${ran}${off} (receipt ${receipt.id}). ` +
             `node ${node.version} and its npm are in ${bin}: run them as PATH="$PWD/${bin}:$PATH" npm test\n`,
           record: rec,
         };
@@ -325,7 +483,7 @@ export async function runNpmHop(args, deps) {
       const output = `${out.stdout ?? ""}\n${out.stderr ?? ""}`;
       const wanted = wantedFrom(output, registry.index);
       if (wanted.other.length) throw refuse("lockfile_not_enough", `npm asked for what the lockfile does not pin: ${wanted.other.slice(0, 3).join(", ")}`);
-      const fresh = wanted.documents.filter((d) => !rec.npm.metadata.includes(d.url));
+      const fresh = wanted.documents.filter((d) => !rec.npm.metadata.includes(d.url) && !docs.has(d.name));
       if (out.code === 0 || !fresh.length || round + 1 >= MAX_ROUNDS) {
         rec.decision = "install_failed";
         rec.reason = out.code === 0 ? "no report" : `exit ${out.code}`;
@@ -333,15 +491,9 @@ export async function runNpmHop(args, deps) {
         return { ok: false, text: `[failed] the install exited ${out.code}; nothing outside the sandbox changed\n${tail}\n`, record: rec };
       }
       for (const d of fresh) {
-        for (const f of FORMS) {
-          const body = await fetchDocument(d.url, d.name, f.accept);
-          const file = `${sha256Hex(`${d.url} ${f.form}`).slice(0, 32)}.json`;
-          writeFileSync(join(drop.host, "metadata", file), body, { mode: 0o600 });
-          documents.push({ url: d.url, accept: f.accept, type: f.type, file });
-        }
+        docs.set(d.name, await takeDocument(d.name));
         rec.npm.metadata.push(d.url);
       }
-      writeDocuments();
     }
   } catch (e) {
     if (!(e instanceof RegistryRefusal)) {

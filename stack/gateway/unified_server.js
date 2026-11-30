@@ -3381,7 +3381,8 @@ export function createUnifiedGateway({
         "install_packages",
         INSTALL_PACKAGES_DESCRIPTION,
         {
-          packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3".'),
+          ecosystem: z.enum(["pypi", "npm"]).optional().describe("pypi (the default) or npm. A package-lock.json is npm's without it."),
+          packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3"; for npm "is-odd", "is-odd@^3".'),
           lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt, or a package-lock.json."),
           environment: z.string().optional().describe("Python only: the virtual environment to install into, .venv (the default) or .venv-<name>."),
         },

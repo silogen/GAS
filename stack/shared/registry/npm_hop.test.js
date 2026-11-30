@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,6 +23,7 @@ import { createQuarantine } from "./quarantine.js";
 import { refuse } from "./refusal.js";
 
 const UNPACK = join(dirname(fileURLToPath(import.meta.url)), "npm_unpack.py");
+const SANDBOX = join(dirname(fileURLToPath(import.meta.url)), "npm_sandbox.cjs");
 const INDEX = "https://registry.test/";
 const sha512 = (b) => createHash("sha512").update(b).digest("base64");
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -30,6 +31,7 @@ const TARBALLS = {
   "a@1.0.0": Buffer.from("tarball a"),
   "@s/b@2.0.0": Buffer.from("tarball b"),
   "c@3.0.0": Buffer.from("tarball c"),
+  "e@1.0.0": Buffer.from("tarball e"),
 };
 const NODE = Buffer.from("node release");
 const NODE_URL = "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.gz";
@@ -39,6 +41,13 @@ const FACTS = { version: [3, 12, 3], machine: "x86_64", glibc: [2, 39] };
 const LOCK = {
   "node_modules/a": { version: "1.0.0", resolved: tgzUrl("a", "1.0.0"), integrity: `sha512-${sha512(TARBALLS["a@1.0.0"])}` },
   "node_modules/@s/b": { version: "2.0.0", resolved: tgzUrl("@s/b", "2.0.0"), integrity: `sha512-${sha512(TARBALLS["@s/b@2.0.0"])}`, hasInstallScript: true },
+};
+// The index's documents for installs by name: a needs c; d is published with no sha512.
+const manifest = (name, version, extra = {}) => ({ name, version, dist: { integrity: `sha512-${sha512(TARBALLS[`${name}@${version}`])}`, tarball: tgzUrl(name, version) }, ...extra });
+const DOCS = {
+  a: { name: "a", "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": manifest("a", "1.0.0", { dependencies: { c: "^3.0.0" }, bin: { a: "cli.js" } }) } },
+  e: { name: "e", "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": manifest("e", "1.0.0", { hasInstallScript: true }) } },
+  d: { name: "d", "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { name: "d", version: "1.0.0", dist: { tarball: tgzUrl("d", "1.0.0") } } } },
 };
 const lockfile = (packages = LOCK) => JSON.stringify({ name: "app", lockfileVersion: 3, packages: { "": { name: "app" }, ...packages } });
 
@@ -51,6 +60,7 @@ function fakeWorld({ served = {} } = {}) {
   }
   routes.set(`${INDEX}c`, (init) => JSON.stringify({ versions: { "3.0.0": { dist: { integrity: `sha512-${sha512(TARBALLS["c@3.0.0"])}` } } }, form: init?.headers?.accept }));
   routes.set(`${INDEX}eslint`, (init) => JSON.stringify({ name: "eslint", accept: init?.headers?.accept ?? null }));
+  for (const [name, doc] of Object.entries(DOCS)) routes.set(`${INDEX}${name}`, () => JSON.stringify(doc));
   return {
     calls,
     fetch: async (url, init) => {
@@ -63,7 +73,12 @@ function fakeWorld({ served = {} } = {}) {
 
 const report = (installed, unexpected = []) => `${INSTALLED_MARKER}${JSON.stringify({ installed, unexpected, unexpected_count: unexpected.length })}\n`;
 
-async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install } = {}) {
+/** The lockfile the sandbox's npm resolves: top-level path → version. */
+const sandboxLock = (top, extra = {}) =>
+  JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "gas-by-name" }, ...Object.fromEntries(Object.entries(top).map(([n, v]) => [`node_modules/${n}`, { version: v }])), ...extra } });
+const resolvedOut = (text) => `GAS-RESOLVED ${Buffer.from(text).toString("base64")}\n`;
+
+async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve } = {}) {
   const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
   const [registry] = normalizeEgress([
     {
@@ -97,22 +112,23 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
     quarantine: createQuarantine({ root: join(root, "quarantine"), fetcher }),
     consult: async () => ({ verdict: "admit", reason: null }),
     approve: async ({ stage, items }) => {
-      asked.push({ stage, names: items.map((i) => i.name) });
+      asked.push({ stage, names: items.map((i) => i.name), ...(items.some((i) => i.required_by) ? { required_by: items.map((i) => i.required_by ?? null) } : {}) });
       return { decision: decide(stage), approver: "alice" };
     },
-    receipt: async () => {
-      order.push(["receipt", world.calls.length]);
+    receipt: async (r) => {
+      order.push(["receipt", world.calls.length, r.kind]);
       return { id: "r1" };
     },
     dropDir: drops,
     install: async (command) => {
       commands.push(command);
       const host = drops("r1").host;
-      seen.push({
-        metadata: JSON.parse(readFileSync(join(host, "metadata.json"), "utf8")),
-        lock: JSON.parse(readFileSync(join(host, "package-lock.json"), "utf8")),
-      });
-      return install ? install(commands.length, host) : { code: 0, stdout: `added 2 packages\n${report(2)}` };
+      const lock = existsSync(join(host, "package-lock.json")) ? JSON.parse(readFileSync(join(host, "package-lock.json"), "utf8")) : null;
+      const pkg = existsSync(join(host, "package.json")) ? JSON.parse(readFileSync(join(host, "package.json"), "utf8")) : null;
+      seen.push({ metadata: JSON.parse(readFileSync(join(host, "metadata.json"), "utf8")), lock, pkg, calls: world.calls.length });
+      if (install) return install(commands.length, host, command);
+      if (command.includes("--package-lock-only")) return { code: 0, stdout: resolvedOut(resolve ?? sandboxLock({ a: "1.0.0", c: "3.0.0" })) };
+      return { code: 0, stdout: `added 2 packages\n${report(2)}` };
     },
     record: (r) => records.push(r),
   };
@@ -132,7 +148,7 @@ test("a pinned lockfile: fetched after the receipt, checked, delivered with node
   const { out, asked, commands, records, world, order, files, tarballs, seen } = await hop({ lockfile: "web/package-lock.json" }, { row: { amber: "refuse" } });
   assert.equal(out.ok, true, out.text);
   assert.deepEqual(asked, [], "amber: refuse asks nobody; the install script the row does not allow stays off");
-  assert.deepEqual(order, [["receipt", 0]], "nothing fetched before the receipt");
+  assert.deepEqual(order, [["receipt", 0, "lockfile"]], "nothing fetched before the receipt");
   assert.deepEqual(tarballCalls(world).sort(), [tgzUrl("@s/b", "2.0.0"), tgzUrl("a", "1.0.0")].sort());
   assert.ok(world.calls.includes(NODE_URL));
   assert.deepEqual(files, ["delivered.json", "metadata", "metadata.json", "node-v22.23.4-linux-x64.tar.gz", "npm_sandbox.cjs", "npm_unpack.py", "package-lock.json", "t"]);
@@ -232,9 +248,123 @@ test("npm reporting a package the hop did not deliver fails the install", async 
   assert.deepEqual([records[0].decision, records[0].reason], ["installed_unexpected", "node_modules/evil"]);
 });
 
+test("packages by name the catalog lists: metadata before the receipt, resolved by the sandbox's npm, installed from the host's lockfile", async () => {
+  const { out, asked, commands, records, world, order, seen, tarballs } = await hop({ packages: ["a"] }, { row: { allow: ["a", "c"], amber: "refuse" } });
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(order, [["receipt", 4, "names"]], "both forms of a's and c's documents, and nothing else, before the receipt");
+  assert.deepEqual(world.calls.slice(0, 4).sort(), [`${INDEX}a`, `${INDEX}a`, `${INDEX}c`, `${INDEX}c`]);
+  assert.equal(commands.length, 2);
+  assert.match(commands[0], /cp 'inbox\/registry\/r1'\/package\.json \.axis-tmp\/gas-npm\/work\/ && \(cd \.axis-tmp\/gas-npm\/work && npm install --package-lock-only --loglevel=warn\)/);
+  assert.match(commands[0], /npm_config_offline=true/);
+  assert.doesNotMatch(commands[0], /npm ci/);
+  assert.deepEqual(seen[0].pkg.dependencies, { a: "latest" });
+  assert.equal(seen[0].lock, null, "no lockfile before npm resolves");
+  assert.equal(tarballCalls(world).length, 2);
+  assert.equal(world.calls[4], NODE_URL, "node right after the receipt");
+  assert.equal(seen[0].calls, world.calls.length - 2, "the tarballs after the resolve");
+  const lock = seen[1].lock;
+  assert.deepEqual(lock.packages[""].dependencies, { a: "latest" });
+  assert.deepEqual(lock.packages["node_modules/a"], {
+    version: "1.0.0",
+    resolved: tgzUrl("a", "1.0.0"),
+    integrity: DOCS.a.versions["1.0.0"].dist.integrity,
+    dependencies: { c: "^3.0.0" },
+    bin: { a: "cli.js" },
+  }, "the sandbox's choice of version, and the document's everything else");
+  assert.match(commands[1], /\(cd \.axis-tmp\/gas-npm\/work && npm ci --loglevel=warn\)/);
+  assert.match(commands[1], /npm_sandbox\.cjs merge \.axis-tmp\/gas-npm\/work\/node_modules 'node_modules'/);
+  assert.equal(tarballs.length, 2);
+  assert.match(out.text, /installed 2 packages into node_modules for a@1\.0\.0, as npm resolved them, with no network/);
+  const [r] = records;
+  assert.deepEqual([r.decision, r.kind, r.requested, r.into], ["installed", "names", ["a@latest"], "node_modules"]);
+  assert.deepEqual([r.npm.top, r.npm.pinned_by_lockfile, r.npm.pinned_by_index, r.npm.documents, r.npm.resolve_rounds], [["a@1.0.0"], 0, ["a@1.0.0", "c@3.0.0"], 2, 1]);
+});
+
+test("a name the catalog does not list is the approver's before the index is asked; a dependency it does not list, after the resolve", async () => {
+  const denied = await hop({ packages: ["a@^1.0.0"] }, { decide: () => "denied" });
+  assert.deepEqual([denied.records[0].reason, denied.world.calls], ["not_approved", []]);
+  assert.deepEqual(denied.asked, [{ stage: "names", names: ["a"] }]);
+
+  const listedDep = await hop({ packages: ["a@^1.0.0"] }, { row: { allow: ["c"] } });
+  assert.equal(listedDep.out.ok, true, listedDep.out.text);
+  assert.deepEqual(listedDep.asked, [{ stage: "names", names: ["a"] }], "a approved by name, c in the list");
+
+  const amber = await hop({ packages: ["a"] });
+  assert.equal(amber.out.ok, true, amber.out.text);
+  assert.deepEqual(amber.asked, [
+    { stage: "names", names: ["a"] },
+    { stage: "resolved", names: ["c@3.0.0"], required_by: ["a@1.0.0"] },
+  ]);
+
+  const refused = await hop({ packages: ["a"] }, { row: { amber: "refuse" } });
+  assert.deepEqual([refused.records[0].reason, refused.world.calls], ["amber_refused", []]);
+});
+
+test("what the sandbox's npm chose is installed only as the host's documents publish it", async () => {
+  const row = { allow: ["a", "c", "d"] };
+  for (const [resolve, reason] of [
+    [sandboxLock({ a: "1.0.0", c: "3.9.9" }), "resolve_unverified"],
+    [sandboxLock({ a: "1.0.0" }, { "node_modules/c": { version: "3.0.0", resolved: "https://elsewhere.test/c.tgz", link: true } }), "resolve_unverified"],
+    [sandboxLock({ a: "1.0.0" }, { "vendor/c": { version: "3.0.0" } }), "resolve_unverified"],
+    [sandboxLock({ c: "3.0.0" }), "resolve_failed"],
+    ["not json", "resolve_failed"],
+  ]) {
+    const { records, world } = await hop({ packages: ["a"] }, { row, resolve });
+    assert.equal(records[0].reason, reason, resolve);
+    assert.deepEqual(tarballCalls(world), [], "no tarball fetched");
+  }
+  const unhashed = await hop({ packages: ["d"] }, { row, resolve: sandboxLock({ d: "1.0.0" }) });
+  assert.equal(unhashed.records[0].reason, "index_hash_missing");
+});
+
+test("a document the resolve stops on is fetched and npm resolves again; one off the index, or none new, is refused", async () => {
+  const stop = (url) => ({ code: 1, stdout: "", stderr: `npm error request to ${url} failed: cache mode is 'only-if-cached' but no cached response is available.\n` });
+  const row = { allow: ["a", "c", "eslint"] };
+  const again = await hop(
+    { packages: ["a"] },
+    {
+      row,
+      install: (n, _host, command) =>
+        command.includes("--package-lock-only") ? (n === 1 ? stop(`${INDEX}eslint`) : { code: 0, stdout: resolvedOut(sandboxLock({ a: "1.0.0", c: "3.0.0" })) }) : { code: 0, stdout: report(2) },
+    },
+  );
+  assert.equal(again.out.ok, true, again.out.text);
+  assert.ok(again.seen[1].metadata.some((d) => d.url === `${INDEX}eslint`));
+  assert.equal(again.records[0].npm.resolve_rounds, 2);
+
+  const off = await hop({ packages: ["a"] }, { row, install: () => stop("https://elsewhere.test/x") });
+  assert.equal(off.records[0].reason, "resolve_failed");
+  const stuck = await hop({ packages: ["a"] }, { row, install: () => stop(`${INDEX}a`) });
+  assert.deepEqual([stuck.records[0].reason, stuck.commands.length], ["resolve_failed", 1]);
+});
+
+test("an install script by name: the row's list runs it in the scratch project", async () => {
+  const { out, asked, commands } = await hop({ packages: ["e@1.0.0"] }, { row: { allow: ["e"], allow_scripts: ["e"] }, resolve: sandboxLock({ e: "1.0.0" }) });
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(asked, []);
+  assert.match(commands[1], /\(cd \.axis-tmp\/gas-npm\/work && npm_config_ignore_scripts=false npm_config_script_shell=\/bin\/sh npm rebuild 'e' --loglevel=warn\)/);
+});
+
+test("requests by name the hop refuses before anything is fetched", async () => {
+  for (const [args, opts, reason] of [
+    [{ packages: ["a"] }, { tainted: true, scope: "lockfile" }, "tainted_name_request"],
+    [{ packages: ["a@git+https://example.test/a.git"] }, {}, "bad_request"],
+    [{ packages: ["file:../a"] }, {}, "bad_request"],
+    [{ packages: ["a", "a@1.0.0"] }, {}, "bad_request"],
+    [{ packages: Array.from({ length: 21 }, (_, i) => `p${i}`) }, {}, "bad_request"],
+    [{ packages: ["a"], environment: ".venv" }, {}, "bad_request"],
+  ]) {
+    const { records, world, asked } = await hop(args, { row: { allow: ["a"] }, ...opts });
+    assert.equal(records[0].reason, reason, JSON.stringify(args));
+    assert.deepEqual([world.calls, asked], [[], []]);
+  }
+});
+
 test("requests the npm row does not take are refused before anything is read or fetched", async () => {
   for (const [args, reason] of [
-    [{ packages: ["left-pad"] }, "bad_request"],
+    [{ packages: ["left-pad"], lockfile: "package-lock.json" }, "bad_request"],
+    [{}, "bad_request"],
     [{ lockfile: "requirements.txt" }, "bad_request"],
     [{ lockfile: "../package-lock.json" }, "bad_request"],
     [{ lockfile: "package-lock.json", environment: ".venv" }, "bad_request"],
@@ -320,5 +450,43 @@ test("a cached tarball is taken while it matches its sha512, and refused and fet
     assert.equal(world.calls.filter((u) => u === url).length, 2);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("npm_sandbox.cjs: the resolved lockfile as one line, and a scratch install merged into the workspace's node_modules", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "npm-sandbox-"));
+  const run = (...args) => spawnSync(process.execPath, [SANDBOX, ...args], { encoding: "utf8" });
+  const put = (rel, text = rel) => {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  };
+  try {
+    put("work/package-lock.json", '{"lockfileVersion":3}');
+    const resolved = run("resolved", join(dir, "work"));
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assert.equal(Buffer.from(/^GAS-RESOLVED (\S+)$/m.exec(resolved.stdout)[1], "base64").toString(), '{"lockfileVersion":3}');
+    put("big/package-lock.json", "x".repeat(800 * 1024));
+    assert.notEqual(run("resolved", join(dir, "big")).status, 0, "past what the tool's output carries");
+
+    put("work/node_modules/a/index.js", "new a");
+    put("work/node_modules/@s/b/index.js");
+    put("work/node_modules/.bin/a", "bin a");
+    put("work/node_modules/.package-lock.json");
+    put("ws/node_modules/a/old.js");
+    put("ws/node_modules/kept/index.js");
+    put("ws/node_modules/.gas-node/bin/node");
+    const merged = run("merge", join(dir, "work", "node_modules"), join(dir, "ws", "node_modules"));
+    assert.equal(merged.status, 0, merged.stderr);
+    assert.deepEqual(JSON.parse(/^GAS-MERGED (.+)$/m.exec(merged.stdout)[1]), { moved: 3, replaced: ["a"], replaced_count: 1 });
+    const ws = (rel) => join(dir, "ws", "node_modules", rel);
+    assert.equal(readFileSync(ws("a/index.js"), "utf8"), "new a");
+    assert.equal(existsSync(ws("a/old.js")), false, "a package replaced whole");
+    assert.ok(existsSync(ws("@s/b/index.js")));
+    assert.equal(readFileSync(ws(".bin/a"), "utf8"), "bin a");
+    assert.ok(existsSync(ws("kept/index.js")), "what the workspace had stays");
+    assert.ok(existsSync(ws(".gas-node/bin/node")));
+    assert.equal(existsSync(ws(".package-lock.json")), false, "the scratch project's own record stays there");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

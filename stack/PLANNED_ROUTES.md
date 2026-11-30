@@ -436,8 +436,8 @@ There is no larger global limit.
 ### npm
 
 Built ([`shared/registry/npm_hop.js`](./shared/registry/npm_hop.js)), on
-the same design, for a work's `package-lock.json` (versions 2 and 3) only:
-no package by name. A catalog row with `ecosystem: npm` names the index,
+the same design, for a work's `package-lock.json` (versions 2 and 3), and
+for packages by name. A catalog row with `ecosystem: npm` names the index,
 `nodejs.org` among its file hosts, and the Node release (with its npm) by
 exact version and the sha256 of its tarball per platform. The host plans the
 lockfile without running npm
@@ -467,6 +467,31 @@ the install goes on. The pinned Node's `bin/` and `lib/` are unpacked by the
 sandbox's Python (under AXIS, GNU tar fails to create files with EPERM)
 and stay in `node_modules/.gas-node`, which sync-back never brings home, for
 the model's own `npm` and `node`.
+
+By name (`ecosystem: npm`, `packages: ["is-odd@^3"]`): a version, a range
+or a dist-tag of a package on the row's index, never a URL, a path, git or
+an alias; 20 names at most; refused in a tainted session. The host does not
+run npm, so the sandbox's npm resolves the tree
+([`shared/registry/npm_resolve.js`](./shared/registry/npm_resolve.js)):
+
+- a name the row's `allow` does not list goes to the approver before the
+  index is asked about it;
+- the host fetches the metadata documents of the tree it guesses, both
+  forms of each, then records the receipt, so nothing but metadata comes
+  before it;
+- the sandbox's `npm install --package-lock-only` runs offline in a scratch
+  project; when it stops on a document the host did not guess, the host
+  fetches it and npm resolves again, eight times at most, 1000 documents
+  at most;
+- of the lockfile npm wrote, the host keeps only each entry's path and
+  version. Each must be a version a document the host fetched publishes;
+  its tarball URL is the row's, and its sha512, install script, bin,
+  platform and dependencies are the document's. Anything else is refused;
+- a dependency the row does not list is amber, shown to the approver with
+  what required it; then the install goes on as for a lockfile, in the
+  scratch project, and its packages are moved into the workspace's
+  `node_modules`. The workspace's own `package.json` and lockfile are not
+  changed.
 
 ## WebFetch
 

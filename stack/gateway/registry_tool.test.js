@@ -188,12 +188,26 @@ test("no lease with a registry claim: refused, and recorded", async () => {
 
 test("a package-lock.json goes to the turn's npm registry claim, never the PyPI one", async () => {
   assert.deepEqual(
-    [{ lockfile: "web/package-lock.json" }, { lockfile: "package-lock.json" }, { lockfile: "requirements.txt" }, { packages: ["requests"] }].map(ecosystemOf),
-    ["npm", "npm", "pypi", "pypi"],
+    [
+      { lockfile: "web/package-lock.json" },
+      { lockfile: "package-lock.json" },
+      { lockfile: "requirements.txt" },
+      { packages: ["requests"] },
+      { ecosystem: "npm", packages: ["is-odd"] },
+      { ecosystem: "pypi", lockfile: "package-lock.json" },
+      { ecosystem: "cargo", packages: ["serde"] },
+    ].map(ecosystemOf),
+    ["npm", "npm", "pypi", "pypi", "npm", "pypi", "unknown"],
   );
   await world(async ({ tool, rows, idx }) => {
     assert.match(await tool.installPackages({ lockfile: "package-lock.json" }), /no lease this turn carries a registry route for npm/);
-    assert.deepEqual(rows().map((r) => [r.decision, r.reason, r.ecosystem]), [["refused", "no_registry_lease", "npm"]]);
+    assert.match(await tool.installPackages({ ecosystem: "npm", packages: ["is-odd"] }), /no lease this turn carries a registry route for npm/);
+    assert.match(await tool.installPackages({ ecosystem: "cargo", packages: ["serde"] }), /no lease this turn carries a registry route for unknown/);
+    assert.deepEqual(rows().map((r) => [r.decision, r.reason, r.ecosystem]), [
+      ["refused", "no_registry_lease", "npm"],
+      ["refused", "no_registry_lease", "npm"],
+      ["refused", "no_registry_lease", "unknown"],
+    ]);
     assert.deepEqual(idx.calls, []);
   });
 });
@@ -485,6 +499,16 @@ test("restoreArgs: the names asked for, pinned to what was installed, with every
   );
   assert.equal(restoreArgs({ decision: "installed", kind: "lockfile", environment: ".venv" }), null, "a row that does not name its lockfile");
   assert.equal(restoreArgs({ decision: "refused", kind: "names" }), null);
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", requested: ["is-odd@^3", "@types/node@latest"], npm: { top: ["is-odd@3.0.1", "@types/node@22.1.0"] } }),
+    { ecosystem: "npm", packages: ["is-odd@3.0.1", "@types/node@22.1.0"] },
+    "npm: the top packages at the versions installed",
+  );
+  assert.equal(restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["@types/node"] } }), null);
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "lockfile", lockfile: "web/package-lock.json", environment: null }),
+    { lockfile: "web/package-lock.json", environment: null },
+  );
 });
 
 test("packageApprovalKey: the project at the names and consult stages, the version at the others; class, why and what required it always", () => {
