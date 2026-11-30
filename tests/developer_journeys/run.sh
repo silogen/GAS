@@ -189,13 +189,13 @@ github_clock() {
 # A journey's processes do not need the desk's lock: run.sh holds it.
 close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
 # The cells a journey runs on this desk, and in WHY_FILE why any is left out.
-# Fails with 3 when the journey has nothing to check under this catalog
-# (j_applies, README.md, "Adding a journey").
+# Fails with 3 only when the journey has nothing to check under this catalog
+# (j_applies, README.md, "Adding a journey"), and with 1 when j_cells fails.
 journey_cells() { # FILE WHY_FILE
   # shellcheck disable=SC1090,SC1091
   ( close_lock; source "$E2E_LIB/journey.sh"; source "$1"
     if declare -F j_applies > /dev/null && ! j_applies; then exit 3; fi
-    j_cells ) 2> "$2"
+    j_cells || exit 1 ) 2> "$2"
 }
 
 preflight
@@ -210,7 +210,8 @@ if [ -n "$require_all" ]; then
     rc=0; cells="$(journey_cells "$f" "$why_file")" || rc=$?
     [ "$rc" -eq 3 ] && continue
     [ "$rc" -eq 0 ] && [ -n "$cells" ] && [ ! -s "$why_file" ] \
-      || { r="$(tr '\n' ' ' < "$why_file")"; rm -f "$why_file"; die "--require-all: $id would not run in full on this desk: ${r:-it has no cells}"; }
+      || { r="$(tr '\n' ' ' < "$why_file")"; rm -f "$why_file"; [ "$rc" -eq 0 ] || r="j_cells failed ($rc): $r"
+        die "--require-all: $id would not run in full on this desk: ${r:-it has no cells}"; }
   done < <(journey_files)
   rm -f "$why_file"
 fi
