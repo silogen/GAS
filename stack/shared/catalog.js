@@ -417,16 +417,27 @@ function normalizeRegistry(item, scopes) {
 }
 
 /**
- * An npm row takes a work's package-lock.json only, so it has no allow list.
- * `lock_hashes`: strict (every package pinned by the lockfile's sha512) or
- * registry (with none, the sha512 the index publishes). `allow_scripts`: the
- * packages whose install scripts run without asking.
+ * An npm row installs a work's package-lock.json, or packages by name.
+ * `allow`: the names that install without asking, by name or as a
+ * dependency of one (npm names, no versions: npm picks them, and each is
+ * checked against the sha512 the index publishes). `lock_hashes`: strict
+ * (every package pinned by the lockfile's sha512) or registry (with none, the
+ * sha512 the index publishes). `allow_scripts`: the packages whose install
+ * scripts run without asking.
  */
+function npmAllowNames(value, slot) {
+  if (!Array.isArray(value)) return value;
+  return value.map((e) => {
+    if (typeof e === "string") return e;
+    // A normalized row again.
+    if (e && Object.keys(e).every((k) => ["name", "key", "versions"].includes(k)) && !e.versions && (e.key ?? e.name) === e.name) return e.name;
+    throw new Error(`catalog registry allow of an npm row names packages, with no versions (${slot})`);
+  });
+}
+
 function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
-  for (const k of ["allow", "allow_pth"]) {
-    if (item[k] != null && !(Array.isArray(item[k]) && item[k].length === 0)) {
-      throw new Error(`catalog registry ${k} is not taken by an npm row, which installs a lockfile only (${slot})`);
-    }
+  if (item.allow_pth != null && !(Array.isArray(item.allow_pth) && item.allow_pth.length === 0)) {
+    throw new Error(`catalog registry allow_pth is not taken by an npm row (${slot})`);
   }
   const lock_hashes = item.lock_hashes ?? "strict";
   if (lock_hashes !== "strict" && lock_hashes !== "registry") throw new Error(`catalog registry lock_hashes is strict or registry (${slot})`);
@@ -441,7 +452,7 @@ function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
     index,
     file_hosts,
     installer: nodeInstaller(item.installer, slot),
-    allow: [],
+    allow: registryNames(npmAllowNames(item.allow, slot), slot, "allow", names).map((name) => ({ name, key: name, versions: "" })),
     amber,
     allow_pth: [],
     lock_hashes,

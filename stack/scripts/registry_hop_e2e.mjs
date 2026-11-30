@@ -995,6 +995,8 @@ function nodeModulesUnder(root) {
 const NPM_INDEX = "https://registry.npmjs.org/";
 // axios for a plain dependency tree; esbuild for an install script and optional packages for other platforms.
 const NPM_DEPENDENCIES = { axios: "1.7.9", esbuild: "0.24.0" };
+// By name: is-odd, listed by the catalog, and is-number, which it depends on and the catalog does not list.
+const NPM_BY_NAME = { "is-odd": "3.0.1", "is-number": "6.0.0" };
 
 /** The work's package-lock.json, as the host's npm writes it for NPM_DEPENDENCIES, without installing anything. */
 function npmLockfile(dir) {
@@ -1065,6 +1067,55 @@ async function npmSession(approver, catalog, node) {
     const lock = await s.run("sha256sum package-lock.json");
     const want = createHash("sha256").update(files["package-lock.json"]).digest("hex");
     check("npm: the workspace's package-lock.json is the work's own after the install", lock.code === 0 && lock.stdout.startsWith(want), lock.stdout + lock.text);
+
+    // By name: the catalog lists is-odd, not is-number, which is-odd@3 depends on.
+    approver.answer("approved");
+    const byName = await s.install({ ecosystem: "npm", packages: [`is-odd@${NPM_BY_NAME["is-odd"]}`] });
+    const n = byName.done ?? {};
+    check("npm by name: is-odd installs into the workspace's node_modules", n.decision === "installed" && n.kind === "names" && n.into === "node_modules", outcome(byName));
+    check(
+      `npm by name: the sandbox's npm resolved is-odd@${NPM_BY_NAME["is-odd"]}, and every tarball has the index's sha512`,
+      JSON.stringify(n.npm?.top) === JSON.stringify([`is-odd@${NPM_BY_NAME["is-odd"]}`]) && n.npm?.packages >= 2 && n.npm.pinned_by_index?.length === n.npm.packages,
+      JSON.stringify(n.npm),
+    );
+    const askedByName = byName.asked.map((a) => [a.stage, a.packages.map((p) => [p.name, p.required_by])]);
+    check(
+      "npm by name: the approver was asked only about is-number, and told is-odd required it",
+      JSON.stringify(askedByName) === JSON.stringify([["resolved", [[`is-number@${NPM_BY_NAME["is-number"]}`, `is-odd@${NPM_BY_NAME["is-odd"]}`]]]]),
+      JSON.stringify(askedByName),
+    );
+    const before = byName.fetched.filter((f) => !(f.receipts > byName.at.receipts));
+    check(
+      "npm by name: only metadata documents before the receipt, from the catalog's index",
+      before.length > 0 && before.every((f) => f.host === "registry.npmjs.org" && !f.url.endsWith(".tgz")),
+      before.map((f) => f.url).join(" "),
+    );
+    const strayByName = byName.fetched.filter((f) => f.host !== "registry.npmjs.org" && f.host !== "nodejs.org");
+    check("npm by name: nothing fetched from a host the row does not name", strayByName.length === 0, strayByName.map((f) => f.url).join(" "));
+    const both = await s.run(`${nodePath} node -e "require('axios'); console.log('E2E-ISODD', require('is-odd')(3))"`);
+    check("npm by name: is-odd loads beside what the lockfile installed", both.code === 0 && both.stdout.includes("E2E-ISODD true"), both.stdout + both.stderr + both.text);
+    const lockAfter = await s.run("sha256sum package-lock.json");
+    check("npm by name: the workspace's package-lock.json is untouched", lockAfter.code === 0 && lockAfter.stdout.startsWith(want), lockAfter.stdout + lockAfter.text);
+
+    // Another authority: a new lease, rebuilt from the session's installs before its first call.
+    const firstLease = s.leases().turn;
+    await s.turn("fix and patch and edit the code, then run the tests");
+    const rowsBefore = s.registryRows().length;
+    const askedBefore = approver.seen.length;
+    const rebuiltRun = await s.run(`${nodePath} node -e "require('axios'); require('esbuild'); console.log('E2E-ISODD', require('is-odd')(3))"`);
+    const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
+    const rebuiltByName = rebuilt.find((r) => r.kind === "names");
+    check(
+      "npm rebuild: the new lease gets the lockfile and is-odd again, asking nobody, and its node loads all three",
+      s.leases().turn !== firstLease && rebuilt.length === 2 && rebuilt.every((r) => r.decision === "installed") &&
+        approver.seen.length === askedBefore && rebuiltRun.code === 0 && rebuiltRun.stdout.includes("E2E-ISODD true"),
+      `lease ${s.leases().turn} (was ${firstLease}); ${JSON.stringify(rebuilt.map((r) => [r.kind, r.decision, r.reason, r.message]))}; asked ${approver.seen.length - askedBefore}; ${rebuiltRun.stdout}${rebuiltRun.stderr}${rebuiltRun.text}`,
+    );
+    check(
+      "npm rebuild by name: exactly the files the work installed, with no resolve in the sandbox",
+      rebuiltByName?.npm?.resolve_rounds === 0 && JSON.stringify(rebuiltByName.npm.files) === JSON.stringify(n.npm?.files) && JSON.stringify(rebuiltByName.requested) === JSON.stringify(n.npm?.top),
+      JSON.stringify({ requested: rebuiltByName?.requested, rounds: rebuiltByName?.npm?.resolve_rounds, files: rebuiltByName?.npm?.files?.length, first: n.npm?.files?.length }),
+    );
   } catch (e) {
     check("the npm session ran to the end", false, e?.stack || e);
   } finally {
@@ -1127,6 +1178,7 @@ async function main(argv) {
           index: NPM_INDEX,
           file_hosts: ["nodejs.org"],
           installer: { name: "node", version: node.version, sha256: { "linux-x64": node.sha256 } },
+          allow: ["is-odd"],
           amber: "approver",
         };
         await npmSession(approver, writeCatalog(join(OUT, "catalog-npm.json"), npmRow), node);

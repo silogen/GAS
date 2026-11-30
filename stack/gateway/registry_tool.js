@@ -57,6 +57,10 @@ export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?
 export function restoreArgs(rec) {
   if (rec?.decision !== "installed") return null;
   if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment } : null;
+  if (rec.ecosystem === "npm") {
+    const top = Array.isArray(rec.npm?.top) ? rec.npm.top.filter((t) => typeof t === "string" && t.lastIndexOf("@") > 0) : [];
+    return top.length ? { ecosystem: "npm", packages: top, files: Array.isArray(rec.npm.files) ? rec.npm.files : [] } : null;
+  }
   const versions = new Map((rec.installed ?? []).map((i) => [normalizeName(i.name), i.version]));
   const packages = [];
   for (const spec of rec.requested ?? []) {
@@ -101,12 +105,16 @@ export const INSTALL_PACKAGES_DESCRIPTION =
   "Install Python packages into a virtual environment in the workspace, or a package-lock.json's npm packages into node_modules, " +
   "through GAS: GAS resolves and fetches them on the host from the registry the catalog names, checks every file's hash, and " +
   "installs them in the sandbox with no network. For Python, ask for packages by name and version (packages), or for a " +
-  "hash-pinned requirements file in the repository (lockfile); for npm, ask for the package-lock.json (lockfile), which is " +
-  "installed with the Node release the catalog pins, install scripts off unless allowed. Lockfiles are read at the commit the " +
-  "work started at. After reading outside content, only the lockfile is taken.";
+  "hash-pinned requirements file in the repository (lockfile); for npm, ask for the package-lock.json (lockfile), or for " +
+  "packages by name with ecosystem npm (packages: name, name@version or name@range, installed into the workspace's " +
+  "node_modules), installed with the Node release the catalog pins, install scripts off unless allowed. Lockfiles are read " +
+  "at the commit the work started at. After reading outside content, only the lockfile is taken.";
 
-/** Which of the catalog's registries a request is for: a package-lock.json is npm's, anything else PyPI's. */
-export const ecosystemOf = (args) => (typeof args?.lockfile === "string" && /(?:^|\/)package-lock\.json$/.test(args.lockfile) ? "npm" : "pypi");
+/** Which of the catalog's registries a request is for: the one it names, else a package-lock.json is npm's and anything else PyPI's. */
+export const ecosystemOf = (args) => {
+  if (args?.ecosystem != null) return args.ecosystem === "npm" || args.ecosystem === "pypi" ? args.ecosystem : "unknown";
+  return typeof args?.lockfile === "string" && /(?:^|\/)package-lock\.json$/.test(args.lockfile) ? "npm" : "pypi";
+};
 
 /** The registry cache, beside the ledger and outside the state root, so no sandbox sees it. */
 export function registryCacheRoot(auditDb, env = {}) {

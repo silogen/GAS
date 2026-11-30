@@ -9,6 +9,10 @@
 //                          would have stored them, so npm ci reads them offline
 //   report <drop> <dir>    what npm ci installed in <dir>, against the sha512s
 //                          the hop delivered: one GAS-INSTALLED line
+//   resolved <dir>         the package-lock.json npm resolved in <dir>, for an
+//                          install by name: one GAS-RESOLVED line, base64
+//   merge <from> <to>      an install by name's node_modules, made in a scratch
+//                          project, into the workspace's: one GAS-MERGED line
 "use strict";
 
 const fs = require("fs");
@@ -50,10 +54,51 @@ function report() {
   console.log(`GAS-INSTALLED ${JSON.stringify({ installed, unexpected: unexpected.slice(0, 20), unexpected_count: unexpected.length })}`);
 }
 
+// The tool's output is capped at 1 MiB; base64 adds a third.
+const MAX_RESOLVED = 700 * 1024;
+
+function resolved() {
+  const text = fs.readFileSync(path.join(drop, "package-lock.json"));
+  if (text.length > MAX_RESOLVED) throw new Error(`the resolved lockfile is ${text.length} bytes, more than ${MAX_RESOLVED}`);
+  console.log(`GAS-RESOLVED ${text.toString("base64")}`);
+}
+
+function merge() {
+  const [from, to] = [drop, dir];
+  const moved = [];
+  const replaced = [];
+  const move = (rel) => {
+    const dst = path.join(to, rel);
+    let there = true;
+    try {
+      fs.lstatSync(dst);
+    } catch {
+      there = false;
+    }
+    if (there) {
+      fs.rmSync(dst, { recursive: true, force: true });
+      replaced.push(rel);
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.renameSync(path.join(from, rel), dst);
+    moved.push(rel);
+  };
+  for (const name of fs.readdirSync(from)) {
+    if (name.startsWith("@") || name === ".bin") {
+      for (const inner of fs.readdirSync(path.join(from, name))) move(path.join(name, inner));
+    } else if (!name.startsWith(".")) {
+      move(name);
+    }
+  }
+  console.log(`GAS-MERGED ${JSON.stringify({ moved: moved.length, replaced: replaced.slice(0, 20), replaced_count: replaced.length })}`);
+}
+
 (async () => {
   if (mode === "seed") await seed();
   else if (mode === "report") report();
-  else throw new Error(`usage: node npm_sandbox.cjs seed|report <drop> [dir]`);
+  else if (mode === "resolved") resolved();
+  else if (mode === "merge") merge();
+  else throw new Error(`usage: node npm_sandbox.cjs seed|report|resolved|merge <drop|dir> [dir]`);
 })().catch((e) => {
   console.error(`npm_sandbox: ${e.message}`);
   process.exit(1);

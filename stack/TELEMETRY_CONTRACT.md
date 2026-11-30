@@ -1430,7 +1430,22 @@ installed), and:
   include `lockfile_hash_missing`, `lockfile_credentialed_registry`,
   `lockfile_url_host`, `lockfile_git`, `lockfile_not_enough`,
   `tainted_index_pin` and `installer_platform`; its receipt carries `npm`,
-  `installer` and `into`.
+  `installer` and `into`. An npm install by name has `kind` `names`,
+  `requested` (each `name@range` the model asked for), `into`
+  `node_modules`, and in `npm` also `top` (each requested package's
+  `name@version`, as npm resolved it), `documents` (metadata documents
+  fetched), `resolve_rounds` and `files` (each `path` of the lockfile the
+  host built, its `version`, `sha512`, and `inBundle`, `optional`, `dev`,
+  `peer` when set: what a rebuild takes, exactly, with no resolve);
+  `pinned_by_lockfile` is 0 and `pinned_by_index` lists every package. Its
+  reasons also include `resolve_failed`, `resolve_unverified` (npm chose
+  what no document the host fetched publishes, a version outside the range
+  that asks for it, or a package the request does not reach),
+  `resolve_too_large`,
+  `index_hash_missing`, and for a rebuild `restore_unpinned`,
+  `restore_changed` and `restore_file_gone`; its
+  receipt, recorded before any tarball and after the metadata documents
+  only, carries `kind` `names`, `requested`, `installer` and `into`.
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox

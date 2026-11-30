@@ -25,7 +25,8 @@ const PROJECT_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9@._/~-]{1,400}
 // Hosts that serve packages only with a token; the hop carries none.
 const CREDENTIALED_HOSTS = new Set(["npm.pkg.github.com"]);
 
-const isValidName = (name) => NAME_RE.test(String(name ?? "")) && String(name).length <= 214;
+export const isValidName = (name) => NAME_RE.test(String(name ?? "")) && String(name).length <= 214;
+export const isExactVersion = (version) => VERSION_RE.test(String(version ?? ""));
 const shortName = (name) => name.slice(name.lastIndexOf("/") + 1);
 
 /** The package a `packages` key installs: the last name after node_modules/. */
