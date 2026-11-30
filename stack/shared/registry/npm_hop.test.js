@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -298,5 +298,27 @@ test("npm_unpack.py: the release's bin and lib, without its top folder; a member
     assert.equal(existsSync(join(dir, "bad", "escaped")), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a cached tarball is taken while it matches its sha512, and refused and fetched again once it does not", async () => {
+  const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
+  try {
+    const [registry] = normalizeEgress([{ audience: "registry", slot: "npm", ecosystem: "npm", index: INDEX, file_hosts: ["nodejs.org"], installer: { name: "node", version: "22.23.4", sha256: { "linux-x64": sha256(NODE) } } }]);
+    const world = fakeWorld();
+    const quarantine = createQuarantine({ root, fetcher: createRegistryFetcher({ hosts: registry.file_hosts, fetchImpl: world.fetch }) });
+    const url = tgzUrl("a", "1.0.0");
+    const pkg = { name: "a", version: "1.0.0", key: "a", kind: "npm", file: { filename: "a-1.0.0.tgz", url, sha512: sha512(TARBALLS["a@1.0.0"]) } };
+    const first = await quarantine.admit(pkg, { registry });
+    assert.equal((await quarantine.admit(pkg, { registry })).fetched, false, "an unchanged tarball comes from the cache");
+    writeFileSync(first.path, "not the published tarball");
+    await assert.rejects(quarantine.admit(pkg, { registry }), { reason: "cache_mismatch" });
+    assert.equal(existsSync(first.path), false, "the changed file is not left where the next install would take it");
+    const again = await quarantine.admit(pkg, { registry });
+    assert.equal(again.fetched, true, "the next install fetches the published tarball again");
+    assert.deepEqual(readFileSync(again.path), TARBALLS["a@1.0.0"]);
+    assert.equal(world.calls.filter((u) => u === url).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
