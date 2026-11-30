@@ -789,7 +789,8 @@ manifest at 3, which such a reader refuses (above). Without staging,
 `project` is checked and stamped but not enforced.
 
 To let a row's calls use the GPU, list both capabilities: `"axis": ["gpu",
-"rocm"]`. On Halo, `gpu` grants `/dev/kfd` and `/dev/dri`, reading the kfd
+"rocm"]`. On Halo, `gpu` grants `/dev/kfd` and the render node
+`/dev/dri/renderD128` (not the display node), reading the kfd
 topology and the amdgpu module under `/sys`, and AXIS's GPU passthrough
 (`amd.gpu_passthrough`, AXIS 0.4.0 or later), which lets the ROCm runtime set
 its threads' CPU affinity. No shipped row grants it, a ReadOnly row cannot,

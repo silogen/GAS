@@ -41,10 +41,11 @@
 //   gpu            A copy of the catalog grants Testing gpu and rocm: the start
 //                  gate loads and contains ExecuteLocal+gpu+rocm and refuses
 //                  gpu on a ReadOnly row; that turn's lease runs under /dev/kfd,
-//                  /dev/dri and amd.gpu_passthrough, rocminfo finds the GPU and
-//                  a HIP kernel runs (built with hipcc when there is one), and
-//                  the shipped catalog's Testing lease finds no GPU. The GPU
-//                  checks need a user who can open /dev/kfd (sg render).
+//                  the render node and amd.gpu_passthrough, rocminfo finds
+//                  the GPU and a HIP kernel runs (built with hipcc when there
+//                  is one), and the shipped catalog's Testing lease finds no
+//                  GPU. The GPU checks need a user who can open /dev/kfd (sg
+//                  render).
 //   lease limits   Every call above already ran in its lease's own cgroup,
 //                  under the probe's delegated one. A call runs inside it,
 //                  with its envelope's limits from lease-limits.yaml:
@@ -547,8 +548,8 @@ try {
       check(
         sel.policyDigest === r.event.policy_digest &&
           doc?.amd?.gpu_passthrough === true &&
-          ["/dev/kfd", "/dev/dri"].every((p) => doc.filesystem.read_write.includes(p)),
-        "its calls run under the composed policy, with /dev/kfd, /dev/dri and amd.gpu_passthrough",
+          ["/dev/kfd", "/dev/dri/renderD128"].every((p) => doc.filesystem.read_write.includes(p)),
+        "its calls run under the composed policy, with /dev/kfd, /dev/dri/renderD128 and amd.gpu_passthrough",
       );
       const found = gpuAgents(stdoutOf(r));
       check(found >= 1, `rocminfo in the call finds the GPU (${found} GPU agent(s))`);

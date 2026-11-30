@@ -66,7 +66,7 @@ test("the platform's capability file loads against its pin; a changed or unpinne
   assert.deepEqual([...halo.defs.keys()].sort(), ["gpu", "rocm"]);
   assert.deepEqual(halo.defs.get("gpu"), {
     read_only: ["/sys/devices/virtual/kfd/kfd", "/sys/module/amdgpu"],
-    devices: ["/dev/kfd", "/dev/dri"],
+    devices: ["/dev/kfd", "/dev/dri/renderD128"],
     gpu_passthrough: true,
   });
   const dir = await mkdtemp(join(tmpdir(), "axis-caps-"));
@@ -138,7 +138,8 @@ test("on Halo a lease granted gpu runs with the GPU's devices and passthrough, a
     assert.deepEqual(gpu.axis, ["gpu", "rocm"]);
     const doc = parseYaml(await readFile(gpu.policy, "utf8"));
     assert.deepEqual(doc.amd, { gpu_passthrough: true });
-    for (const p of ["/dev/kfd", "/dev/dri"]) assert.ok(doc.filesystem.read_write.includes(p), p);
+    for (const p of ["/dev/kfd", "/dev/dri/renderD128"]) assert.ok(doc.filesystem.read_write.includes(p), p);
+    assert.equal(doc.filesystem.read_write.includes("/dev/dri"), false, "the render node, not the display node beside it");
     for (const p of ["/opt/rocm", "/sys/devices/virtual/kfd/kfd", "/sys/module/amdgpu"]) assert.ok(doc.filesystem.read_only.includes(p), p);
 
     const ro = selectPolicyForLease({ envelope: "ReadOnly", axis: ["gpu"] }, env);

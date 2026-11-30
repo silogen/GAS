@@ -15,15 +15,16 @@ capabilities:
     description: The ROCm runtime and tools under /opt/rocm, read-only.
     read_only:
       - /opt/rocm
-  # The two /sys directories are the ones rocminfo and a HIP kernel need on
-  # Strix Halo; ROCm reads more (the PCI device, CPU topology) and does
-  # without. The user GAS runs as must be in the render group.
+  # What rocminfo and a HIP kernel need on Strix Halo: the render node, not
+  # the display node beside it in /dev/dri, and two /sys directories; ROCm
+  # reads more (the PCI device, CPU topology) and does without. The user GAS
+  # runs as must be in the render group.
   gpu:
-    description: The GPU through ROCm (list rocm too). /dev/kfd and /dev/dri, the kfd topology and the amdgpu module read-only, and AXIS's GPU passthrough.
+    description: The GPU through ROCm (list rocm too). /dev/kfd and the render node, the kfd topology and the amdgpu module read-only, and AXIS's GPU passthrough.
     read_only:
       - /sys/devices/virtual/kfd/kfd
       - /sys/module/amdgpu
     devices:
       - /dev/kfd
-      - /dev/dri
+      - /dev/dri/renderD128
     gpu_passthrough: true
