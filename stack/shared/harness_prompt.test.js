@@ -64,7 +64,8 @@ test("with neither the file tools nor the registry hop, GAS's prompt is version 
 test("with the registry hop, packages come from install_packages, never pip in a command, and only the lockfile after outside content", () => {
   const at = { cwd: "/work/flask", date: "2026-11-02" };
   const text = gasSystemPrompt({ ...at, installTool: INSTALL });
-  assert.match(text, /Install Python packages with mcp__axis__install_packages, never with pip or another installer in a command/);
+  assert.match(text, /Install packages with mcp__axis__install_packages, never with pip install, npm install or another installer in a command/);
+  assert.match(text, /npm packages, by name or from a package-lock\.json, into node_modules/);
   assert.match(text, /After you have read outside content, it takes only the repository's pinned lockfile\./);
   assert.match(text, /Commands have no network\./);
   assert.doesNotMatch(text, /Do not install anything/, "the prompt does not forbid what the launch offers");

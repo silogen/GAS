@@ -56,7 +56,7 @@ export MCP_TOOL_TIMEOUT=86400000
 # delegating gateway), as GAS's system prompt names them.
 tools="Your tools work in your own workspace, a copy of that agent's files: run, which runs a shell command"
 [ "${GAS_FILE_TOOLS:-off}" = on ] && tools="$tools; read, write, edit, glob and grep, for its files"
-[ "${GAS_REGISTRY_HOP:-off}" = on ] && tools="$tools; install_packages, for Python packages"
+[ "${GAS_REGISTRY_HOP:-off}" = on ] && tools="$tools; install_packages, for Python and npm packages"
 if [ "$GAS_DELEGATE" = on ]; then
   tools="$tools; and delegate, which hands a self-contained part of the task to a sub-agent of your own. \
 Delegate only a part you need not do yourself, or when the task asks you to; the files that sub-agent \

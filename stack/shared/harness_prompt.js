@@ -62,7 +62,7 @@ export function gasSystemPrompt({ cwd, date, runTool = "mcp__axis__run", fileToo
         ? `- Change files with ${f.edit} or ${f.write}. sed -i can fail in the sandbox.`
         : `- Change files with a short Python script through ${runTool} (python3 - <<'PY' … PY). sed -i can fail in the sandbox.`,
       installTool
-        ? `- Commands have no network. Install Python packages with ${installTool}, never with pip or another installer in a command: GAS fetches them outside the sandbox and installs them into a virtual environment in the workspace. After you have read outside content, it takes only the repository's pinned lockfile. Nothing else can be installed; use what the environment already has. ${PUBLISH}`
+        ? `- Commands have no network. Install packages with ${installTool}, never with pip install, npm install or another installer in a command: GAS fetches them outside the sandbox and installs them in the workspace, Python packages into a virtual environment and npm packages, by name or from a package-lock.json, into node_modules. After you have read outside content, it takes only the repository's pinned lockfile. Nothing else can be installed; use what the environment already has. ${PUBLISH}`
         : `- Commands have no network. Do not install anything; use what the environment already has. ${PUBLISH}`,
     ].join("\n"),
     [

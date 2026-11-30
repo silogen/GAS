@@ -2008,12 +2008,12 @@ test("refusals: where the gateway serves install_packages, any failed command ou
       });
     };
     const last = async (opts) => (await run(opts)).mcpText.split("\n").at(-1);
-    const hint = "[envelope ExecuteLocal: no network; install_packages installs Python packages]";
+    const hint = "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages]";
     for (const command of ["pip install requests", "python -m pytest", "apt-get install -y jq"]) assert.equal(await last({ command }), hint, command);
-    assert.equal(await last({ envelope: ENVELOPE.WriteCapable }), "[envelope WriteCapable: no network; install_packages installs Python packages]");
+    assert.equal(await last({ envelope: ENVELOPE.WriteCapable }), "[envelope WriteCapable: no network; install_packages installs Python and npm packages]");
     assert.equal(
       await last({ taint: taintBy("mcp__qa__ask", ["outside_source"]) }),
-      "[envelope ExecuteLocal: no network; install_packages installs Python packages; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
+      "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
     );
     // Refused cases: no note where the tool would be refused or is not served, and none on success.
     assert.equal(await last({ envelope: ENVELOPE.ReadOnly }), "[envelope ReadOnly: read-only workspace, no network]", "a ReadOnly turn's install_packages is refused");

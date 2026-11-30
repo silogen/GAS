@@ -283,7 +283,7 @@ function failedRunText(text, result, { envelope, taint, held, classification = n
   if (result?.code === 0) return text;
   // Whatever the command was: its text says nothing reliable about why it
   // failed. A ReadOnly turn's install_packages is refused, so it is not named.
-  const limit = installTool && envelope !== ENVELOPE.ReadOnly ? `${ENVELOPE_LIMIT[envelope]}; ${installTool} installs Python packages` : ENVELOPE_LIMIT[envelope];
+  const limit = installTool && envelope !== ENVELOPE.ReadOnly ? `${ENVELOPE_LIMIT[envelope]}; ${installTool} installs Python and npm packages` : ENVELOPE_LIMIT[envelope];
   const where = outside.length
     ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox${held ? ", and no approval changes that" : ""}: ` +
       "each call runs in this work's workspace, its current directory, and not in the harness's own working directory: " +
@@ -429,7 +429,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   session_sandbox.js sandboxArgvDigest); without such a receipt nothing
  *   runs, and an export or a push is left to the run tool.
  *   installTool is install_packages when the gateway serves it: a command
- *   that fails outside a ReadOnly turn says that it installs Python packages.
+ *   that fails outside a ReadOnly turn says that it installs Python and npm packages.
  */
 export async function handleRun({
   command,

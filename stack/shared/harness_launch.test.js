@@ -767,7 +767,7 @@ test("harness_launch.mjs: GAS's prompt names the gateway's tools the launch offe
 
     const hop = await planned({ GAS_FILE_TOOLS: "off", GAS_REGISTRY_HOP: "on" });
     assert.equal(hop.text, gasSystemPrompt({ ...at, installTool: install }));
-    if (install) assert.match(hop.text, /Install Python packages with mcp__axis__install_packages, never with pip/);
+    if (install) assert.match(hop.text, /Install packages with mcp__axis__install_packages, never with pip install, npm install/);
     else assert.equal(hop.text, neither.text, "the gateway serves no install_packages on Windows");
 
     assert.equal((await planned({ GAS_REGISTRY_HOP: "on" })).text, gasSystemPrompt({ ...at, fileTools: HOST_FILE_TOOLS, installTool: install }));
