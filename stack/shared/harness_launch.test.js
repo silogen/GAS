@@ -29,6 +29,7 @@ import { GAS_PROMPT_VERSION, gasSystemPrompt } from "./harness_prompt.js";
 import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
 import { pinPath, readPin } from "./project_memory.js";
 import { toolSurface } from "../scripts/harness_openings_redteam.mjs";
+import { fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GATING = join(STACK, "scripts", "tool_gating.env.sh");
@@ -37,8 +38,13 @@ const GATING = join(STACK, "scripts", "tool_gating.env.sh");
 // web_fetch and the file tools that tool_gating.env.sh always adds.
 const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 // The gateway's tools GAS's prompt names: the defaults, whatever this process has set.
-const DEFAULT_TOOLS = { GAS_FILE_TOOLS: "", GAS_REGISTRY_HOP: "", GAS_MCP_SERVER_NAME: "" };
+const DEFAULT_TOOLS = { GAS_FILE_TOOLS: "", GAS_REGISTRY_HOP: "", GAS_MCP_SERVER_NAME: "", SANDBOX_SOCKET: "", SANDBOX_PROFILE: "" };
 const FILE_TOOL_NAMES = { read: "mcp__axis__read", write: "mcp__axis__write", edit: "mcp__axis__edit", glob: "mcp__axis__glob", grep: "mcp__axis__grep" };
+// The file tools a default launch here names: the gateway offers them on host
+// AXIS only where python3 is (fileToolsRunnable), and always in the session VM.
+const HOST_FILE_TOOLS = fileToolsRunnable({}) ? FILE_TOOL_NAMES : null;
+const CONNECTOR = join(STACK, "gateway", "tool_plane", "server.js");
+const BRIDGE = join(STACK, "gateway", "mcp_stdio_bridge.js");
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 test("GAS_HARNESS_TOOLS: the todo list by default, none for nothing, planning the gateway's whole list", () => {
   assert.deepEqual(harnessTools({}), { mode: "bookkeeping", tools: [...HARNESS_TODO_TOOLS] });
@@ -378,7 +384,23 @@ test("tool_gating.env.sh: the GAS prompt is the planned file, or for a probe wit
     assert.equal(probe.status, 0, probe.stderr);
     const cwd = spawnSync("bash", ["-c", 'cd "$DIR" && pwd -P'], { encoding: "utf8", env: { PATH: process.env.PATH, DIR: dir.replace(/\\/g, "/") } }).stdout.trim();
     const date = spawnSync("bash", ["-c", "date +%F"], { encoding: "utf8" }).stdout.trim();
-    assert.equal(probe.stdout, gasSystemPrompt({ cwd, date, fileTools: FILE_TOOL_NAMES }));
+    assert.equal(probe.stdout, gasSystemPrompt({ cwd, date, fileTools: HOST_FILE_TOOLS }));
+    // A probe through the stdio connector names its config, and the prompt names run alone.
+    const cfg = join(dir, "connector.json");
+    writeFileSync(cfg, JSON.stringify({ mcpServers: { axis: { command: "node", args: [CONNECTOR] } } }));
+    const connector = spawnSync("bash", ["-c", `cd "$DIR" && source "$GATING" && axis_isolation_flags && printf '%s' "\${AXIS_ISOLATION[6]}"`], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME ?? "",
+        GATING: GATING.replace(/\\/g, "/"),
+        DIR: dir.replace(/\\/g, "/"),
+        GAS_HARNESS_PROMPT: "gas",
+        AXIS_MCP_CONFIG: cfg.replace(/\\/g, "/"),
+      },
+    });
+    assert.equal(connector.status, 0, connector.stderr);
+    assert.equal(connector.stdout, gasSystemPrompt({ cwd, date }), "AXIS_MCP_CONFIG reaches the prompt command");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -699,7 +721,7 @@ test("harness_launch.mjs: GAS's prompt is written mode 600 and cited by digest, 
     assert.equal(r.status, 0, r.stderr);
     const a = assignments(r.stdout);
     const text = readFileSync(a.GAS_SYSTEM_PROMPT_FILE, "utf8");
-    assert.equal(text, gasSystemPrompt({ cwd: work, date: "2026-11-02", fileTools: FILE_TOOL_NAMES }), "the default launch offers the file tools");
+    assert.equal(text, gasSystemPrompt({ cwd: work, date: "2026-11-02", fileTools: HOST_FILE_TOOLS }), "the default launch offers the file tools");
     if (process.platform !== "win32") assert.equal(statSync(a.GAS_SYSTEM_PROMPT_FILE).mode & 0o777, 0o600);
     const record = JSON.parse(a.GAS_HARNESS_LAUNCH);
     assert.deepEqual(record.prompt, {
@@ -748,21 +770,45 @@ test("harness_launch.mjs: GAS's prompt names the gateway's tools the launch offe
     if (install) assert.match(hop.text, /Install Python packages with mcp__axis__install_packages, never with pip/);
     else assert.equal(hop.text, neither.text, "the gateway serves no install_packages on Windows");
 
-    assert.equal((await planned({ GAS_REGISTRY_HOP: "on" })).text, gasSystemPrompt({ ...at, fileTools: FILE_TOOL_NAMES, installTool: install }));
-    assert.equal((await planned({ GAS_REGISTRY_HOP: "off" })).text, gasSystemPrompt({ ...at, fileTools: FILE_TOOL_NAMES }), "only on turns the hop on");
+    assert.equal((await planned({ GAS_REGISTRY_HOP: "on" })).text, gasSystemPrompt({ ...at, fileTools: HOST_FILE_TOOLS, installTool: install }));
+    assert.equal((await planned({ GAS_REGISTRY_HOP: "off" })).text, gasSystemPrompt({ ...at, fileTools: HOST_FILE_TOOLS }), "only on turns the hop on");
+    // In the session VM the gateway offers the file tools whatever the host has.
+    assert.equal(
+      (await planned({ SANDBOX_SOCKET: "/run/gas-test/helper.sock" })).text,
+      gasSystemPrompt({ ...at, fileTools: FILE_TOOL_NAMES }),
+      "with a session VM the file tools are named",
+    );
 
-    const named = await planned({ GAS_MCP_SERVER_NAME: "gas", GAS_REGISTRY_HOP: "on" });
+    const named = await planned({ GAS_MCP_SERVER_NAME: "gas", GAS_REGISTRY_HOP: "on", SANDBOX_SOCKET: "/run/gas-test/helper.sock" });
     assert.ok(named.text.includes("mcp__gas__run") && named.text.includes("mcp__gas__edit") && !named.text.includes("mcp__axis__"));
 
-    // The stdio connector serves run alone, whatever the settings.
+    // The stdio connector serves run alone, whatever the settings, and so does
+    // a probe's server that runs it behind its own (hook_eval's permission_tool.mjs).
     const cfg = join(work, "stdio.json");
-    writeFileSync(cfg, JSON.stringify({ mcpServers: { axis: { command: "node", args: ["server.js"], env: { GAS_REGISTRY_HOP: "on" } } } }));
+    writeFileSync(cfg, JSON.stringify({ mcpServers: { axis: { command: "node", args: [CONNECTOR], env: { GAS_REGISTRY_HOP: "on" } } } }));
     assert.equal((await planned({ GAS_REGISTRY_HOP: "on" }, ["--mcp-config", cfg])).text, gasSystemPrompt(at));
+    const wrapped = join(work, "wrapped.json");
+    writeFileSync(wrapped, JSON.stringify({ mcpServers: { axis: { command: "node", args: ["permission_tool.mjs", "permission.jsonl", CONNECTOR] } } }));
+    assert.equal((await planned({ GAS_REGISTRY_HOP: "on" }, ["--mcp-config", wrapped])).text, gasSystemPrompt(at));
+
+    // The stdio bridge mirrors the unified gateway's tools: they are named as for its HTTP endpoint.
+    const bridge = join(work, "bridge.json");
+    writeFileSync(bridge, JSON.stringify({ mcpServers: { axis: { command: "node", args: [BRIDGE], env: { GATEWAY_MCP_URL: "http://127.0.0.1:1/mcp" } } } }));
+    assert.equal(
+      (await planned({ GAS_REGISTRY_HOP: "on" }, ["--mcp-config", bridge])).text,
+      gasSystemPrompt({ ...at, fileTools: HOST_FILE_TOOLS, installTool: install }),
+      "the bridge is not the run-only connector",
+    );
     const probe = spawnSync(process.execPath, [join(STACK, "scripts", "harness_launch.mjs"), "prompt", "--cwd", work, "--date", "2026-11-02", "--mcp-config", cfg], {
       encoding: "utf8",
       env: { ...process.env, ...DEFAULT_TOOLS, GAS_REGISTRY_HOP: "on" },
     });
     assert.equal(probe.stdout, gasSystemPrompt(at), "the prompt command reads the stdio connector's config as plan does");
+    const viaBridge = spawnSync(process.execPath, [join(STACK, "scripts", "harness_launch.mjs"), "prompt", "--cwd", work, "--date", "2026-11-02", "--mcp-config", bridge], {
+      encoding: "utf8",
+      env: { ...process.env, ...DEFAULT_TOOLS, GAS_REGISTRY_HOP: "on" },
+    });
+    assert.equal(viaBridge.stdout, gasSystemPrompt({ ...at, fileTools: HOST_FILE_TOOLS, installTool: install }), "and the bridge's as plan does");
 
     for (const env of [{ GAS_FILE_TOOLS: "off" }, { GAS_FILE_TOOLS: "off", GAS_REGISTRY_HOP: "on" }, {}]) {
       const printed = spawnSync(process.execPath, [join(STACK, "scripts", "harness_launch.mjs"), "prompt", "--cwd", work, "--date", "2026-11-02"], {

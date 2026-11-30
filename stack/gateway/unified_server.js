@@ -3195,6 +3195,8 @@ export function createUnifiedGateway({
           depth,
           canDelegate: delegation.enabled && depth < delegation.limits.depth,
           model: env.GAS_DELEGATE_MODEL || null,
+          fileTools: Boolean(sub.cfg.fileTools),
+          installPackages: Boolean(sub.installPackages),
         }),
         timeoutMs,
         maxChars: delegation.answerChars,

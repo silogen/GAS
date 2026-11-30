@@ -51,7 +51,7 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
 import { approvalClientFromEnv } from "../gateway/approval_client.js";
-import { fileToolsOn } from "../gateway/tool_plane/file_tools.js";
+import { fileToolsOn, fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
 import { developerSkillsConfig, planDeveloperSkills } from "../shared/developer_skills.js";
 import { isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
@@ -77,16 +77,30 @@ function today() {
 const toolName = (env, tool) => `mcp__${String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis"}__${tool}`;
 
 /**
- * The gateway's tools GAS's prompt names, as tool_gating.env.sh allows them:
- * run; the file tools unless GAS_FILE_TOOLS=off; install_packages with
- * GAS_REGISTRY_HOP=on, which the gateway does not serve on Windows. The stdio
- * connector (--mcp-config with a command) serves run alone. A GAS_FILE_TOOLS
- * the gateway would not start with stops the plan.
+ * Whether the axis server of an MCP config is the stdio connector, which
+ * serves run alone: a command that runs gateway/tool_plane/server.js. Any
+ * other command, such as gateway/mcp_stdio_bridge.js, mirrors the unified
+ * gateway's tools.
  */
-function promptTools(env, { stdio = false } = {}) {
-  const files = fileToolsOn(env);
+function servesRunAlone(config) {
+  const axis = config?.mcpServers?.axis;
+  if (!axis?.command) return false;
+  const argv = [axis.command, ...(Array.isArray(axis.args) ? axis.args : [])];
+  return argv.some((a) => /(^|[\\/])tool_plane[\\/]server\.js$/.test(String(a)));
+}
+
+/**
+ * The gateway's tools GAS's prompt names, as tool_gating.env.sh allows them:
+ * run; the file tools unless GAS_FILE_TOOLS=off, and only where the gateway
+ * would offer them (fileToolsRunnable: host AXIS needs python3); install_packages
+ * with GAS_REGISTRY_HOP=on, which the gateway does not serve on Windows.
+ * Through the stdio connector, run alone. A GAS_FILE_TOOLS the gateway would
+ * not start with stops the plan.
+ */
+function promptTools(env, { runAlone = false } = {}) {
+  const files = fileToolsOn(env) && fileToolsRunnable(env);
   const tools = { runTool: toolName(env, "run"), fileTools: null, installTool: null };
-  if (stdio) return tools;
+  if (runAlone) return tools;
   if (files) tools.fileTools = Object.fromEntries(FILE_TOOLS.map((t) => [t, toolName(env, t)]));
   if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && process.platform !== "win32") {
     tools.installTool = toolName(env, "install_packages");
@@ -145,7 +159,7 @@ async function main(argv) {
     let tools;
     try {
       const config = opt("--mcp-config") ? JSON.parse(readFileSync(opt("--mcp-config"), "utf8")) : null;
-      tools = promptTools(process.env, { stdio: Boolean(config?.mcpServers?.axis?.command) });
+      tools = promptTools(process.env, { runAlone: servesRunAlone(config) });
     } catch (e) {
       console.error(`[harness-launch] ${e.message}`);
       return 2;
@@ -178,7 +192,7 @@ async function main(argv) {
     prompt = planPrompt(env, {
       cwd: promptCwd,
       date: opt("--date") || today(),
-      ...promptTools(env, { stdio: Boolean(config?.mcpServers?.axis?.command) }),
+      ...promptTools(env, { runAlone: servesRunAlone(config) }),
     });
     skillsConfig(env);
     developerSkillsConfig(env);

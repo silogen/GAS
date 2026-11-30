@@ -37,6 +37,8 @@ GAS_DELEGATE="${GAS_SUBAGENT_CAN_DELEGATE:-off}"
 # shellcheck source=./tool_gating.env.sh
 source "$here/tool_gating.env.sh"
 cd "$dir/work" || exit 1
+# shellcheck disable=SC2034  # read by axis_gas_prompt
+AXIS_MCP_CONFIG="$dir/mcp.json"
 axis_isolation_flags
 
 # Only its own gateway, which holds the upstream's credentials; and no
@@ -50,12 +52,17 @@ export CLAUDE_CONFIG_DIR="$dir/config"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1
 export MCP_TOOL_TIMEOUT=86400000
 
-tools="Your only tool is run, which runs a shell command in your own workspace, a copy of that agent's files."
+# The tools its gateway serves (GAS_FILE_TOOLS and GAS_REGISTRY_HOP, from the
+# delegating gateway), as GAS's system prompt names them.
+tools="Your tools work in your own workspace, a copy of that agent's files: run, which runs a shell command"
+[ "${GAS_FILE_TOOLS:-off}" = on ] && tools="$tools; read, write, edit, glob and grep, for its files"
+[ "${GAS_REGISTRY_HOP:-off}" = on ] && tools="$tools; install_packages, for Python packages"
 if [ "$GAS_DELEGATE" = on ]; then
-  tools="Your tools are run, which runs a shell command in your own workspace, a copy of that agent's files, \
-and delegate, which hands a self-contained part of the task to a sub-agent of your own. Delegate only a part \
-you need not do yourself, or when the task asks you to; the files that sub-agent changes come back in your \
-inbox/, for you to take or leave."
+  tools="$tools; and delegate, which hands a self-contained part of the task to a sub-agent of your own. \
+Delegate only a part you need not do yourself, or when the task asks you to; the files that sub-agent \
+changes come back in your inbox/, for you to take or leave."
+else
+  tools="$tools."
 fi
 prompt="You are a sub-agent doing one task for another agent. $tools Do the task, then reply with what you \
 found or did. That reply is all the other agent reads; the files you changed go back to it.
