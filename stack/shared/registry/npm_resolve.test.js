@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { dependenciesOf, guessTree, guessVersion, hostLockfile, parseNpmSpec, requiredBy } from "./npm_resolve.js";
+import { dependenciesOf, guessTree, guessVersion, hostLockfile, parseNpmSpec, requiredBy, satisfies } from "./npm_resolve.js";
 
 const INDEX = "https://registry.test/";
 const SHA = `sha512-${"A".repeat(86)}==`;
@@ -146,4 +146,63 @@ test("hostLockfile refuses what no document the host fetched publishes, and anyt
   }
   assert.throws(() => hostLockfile("not json", { docs, requested, index: INDEX }), (e) => e.reason === "resolve_failed");
   assert.throws(() => hostLockfile("[]", { docs, requested, index: INDEX }), (e) => e.reason === "resolve_failed");
+});
+
+test("satisfies: a range as npm reads it, a dist-tag as the one version it names, and prereleases only of the bound's own x.y.z", () => {
+  const d = { "dist-tags": { latest: "1.2.0", next: "2.0.0-rc.1" } };
+  for (const [version, range, want] of [
+    ["1.2.0", "^1.0.0", true],
+    ["0.1.0", "^1.0.0", false],
+    ["2.0.0", "^1.0.0", false],
+    ["1.2.0", "latest", true],
+    ["1.1.0", "latest", false],
+    ["2.0.0-rc.1", "next", true],
+    ["1.4.0", ">=1.2 <2 || 3.x", true],
+    ["3.1.0", ">=1.2 <2 || 3.x", true],
+    ["2.5.0", ">=1.2 <2 || 3.x", false],
+    ["1.0.0", "*", true],
+    ["1.0.0", "", true],
+    ["2.1.0-beta.2", "^2.1.0-beta.0", true],
+    ["2.2.0-beta.0", "^2.1.0-beta.0", false],
+    ["1.5.0-beta.1", "^1.0.0", false],
+    ["1.0.0", "nonsense", false],
+  ]) {
+    assert.equal(satisfies(d, version, range), want, `${version} for ${range}`);
+  }
+});
+
+test("hostLockfile installs only what the request reaches, each version inside the range that asks for it", () => {
+  const m = (deps = {}) => ({ dist: { integrity: SHA }, ...deps });
+  const docs = new Map([
+    ["a", { "dist-tags": { latest: "1.1.0" }, versions: { "0.1.0": m(), "1.0.0": m({ dependencies: { b: "^1" } }), "1.1.0": m({ dependencies: { b: "^1" } }) } }],
+    ["b", { versions: { "1.0.0": m(), "2.0.0": m() } }],
+    ["p", { versions: { "1.0.0": m({ peerDependencies: { b: "^2" } }) } }],
+    ["o", { versions: { "1.0.0": m({ optionalDependencies: { gone: "^1" } }) } }],
+    ["x", { versions: { "1.0.0": m() } }],
+  ]);
+  const lock = (packages) => JSON.stringify({ packages: { "": {}, ...packages } });
+  const build = (packages, requested) => hostLockfile(lock(packages), { docs, requested, index: INDEX });
+  const a = (range) => [{ name: "a", range }];
+
+  assert.deepEqual(build({ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" } }, a("^1.0.0")).top, [{ name: "a", version: "1.0.0" }]);
+  assert.deepEqual(build({ "node_modules/a": { version: "1.1.0" }, "node_modules/b": { version: "1.0.0" } }, a("latest")).top, [{ name: "a", version: "1.1.0" }]);
+  assert.ok(build({ "node_modules/p": { version: "1.0.0" }, "node_modules/b": { version: "2.0.0" } }, [{ name: "p", range: "1.0.0" }]), "a peer found beside its package");
+  assert.ok(build({ "node_modules/o": { version: "1.0.0" } }, [{ name: "o", range: "^1" }]), "an optional dependency left out");
+  assert.ok(
+    build({ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "2.0.0" }, "node_modules/a/node_modules/b": { version: "1.0.0" } }, [...a("^1"), { name: "b", range: "^2" }]),
+    "a nested copy is what its parent finds first",
+  );
+
+  for (const [packages, requested, why] of [
+    [{ "node_modules/a": { version: "0.1.0" } }, a("^1.0.0"), "the top outside the request's range"],
+    [{ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" } }, a("latest"), "not the version the tag names"],
+    [{ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "2.0.0" } }, a("^1"), "a dependency outside its parent's range"],
+    [{ "node_modules/a": { version: "1.0.0" } }, a("^1"), "a dependency left out"],
+    [{ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" }, "node_modules/x": { version: "1.0.0" } }, a("^1"), "a package nothing asks for"],
+    [{ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" }, "node_modules/a/node_modules/x": { version: "1.0.0" } }, a("^1"), "nested, and still nothing asks for it"],
+    [{ "node_modules/p": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" } }, [{ name: "p", range: "1.0.0" }], "a peer outside its range"],
+    [{ "node_modules/a": { version: "1.0.0" }, "node_modules/b": { version: "1.0.0" }, "node_modules/x/node_modules/y": { version: "1.0.0", inBundle: true } }, a("^1"), "bundled in a package the walk never reached"],
+  ]) {
+    assert.throws(() => build(packages, requested), (e) => e.reason === "resolve_unverified", why);
+  }
 });

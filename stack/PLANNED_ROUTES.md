@@ -486,7 +486,12 @@ run npm, so the sandbox's npm resolves the tree
 - of the lockfile npm wrote, the host keeps only each entry's path and
   version. Each must be a version a document the host fetched publishes;
   its tarball URL is the row's, and its sha512, install script, bin,
-  platform and dependencies are the document's. Anything else is refused;
+  platform and dependencies are the document's. Each must also be reached
+  from the request, as node finds it, at a version inside the range that
+  asks for it (a dist-tag, the version the tag names), so a name on the
+  row's list cannot bring an older version or a package nothing needs past
+  the approver. A bundled package counts only inside a package the walk
+  reached. Anything else is refused;
 - a dependency the row does not list is amber, shown to the approver with
   what required it; then the install goes on as for a lockfile, in the
   scratch project, and its packages are moved into the workspace's

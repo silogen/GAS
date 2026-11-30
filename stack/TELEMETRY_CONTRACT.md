@@ -1439,7 +1439,9 @@ installed), and:
   `peer` when set: what a rebuild takes, exactly, with no resolve);
   `pinned_by_lockfile` is 0 and `pinned_by_index` lists every package. Its
   reasons also include `resolve_failed`, `resolve_unverified` (npm chose
-  what no document the host fetched publishes), `resolve_too_large`,
+  what no document the host fetched publishes, a version outside the range
+  that asks for it, or a package the request does not reach),
+  `resolve_too_large`,
   `index_hash_missing`, and for a rebuild `restore_unpinned`,
   `restore_changed` and `restore_file_gone`; its
   receipt, recorded before any tarball and after the metadata documents

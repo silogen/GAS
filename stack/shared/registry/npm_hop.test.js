@@ -303,9 +303,10 @@ test("a name the catalog does not list is the approver's before the index is ask
 });
 
 test("what the sandbox's npm chose is installed only as the host's documents publish it", async () => {
-  const row = { allow: ["a", "c", "d"] };
+  const row = { allow: ["a", "c", "d", "e"] };
   for (const [resolve, reason] of [
     [sandboxLock({ a: "1.0.0", c: "3.9.9" }), "resolve_unverified"],
+    [sandboxLock({ a: "1.0.0", c: "3.0.0", e: "1.0.0" }), "resolve_unverified"],
     [sandboxLock({ a: "1.0.0" }, { "node_modules/c": { version: "3.0.0", resolved: "https://elsewhere.test/c.tgz", link: true } }), "resolve_unverified"],
     [sandboxLock({ a: "1.0.0" }, { "vendor/c": { version: "3.0.0" } }), "resolve_unverified"],
     [sandboxLock({ c: "3.0.0" }), "resolve_failed"],
@@ -315,6 +316,9 @@ test("what the sandbox's npm chose is installed only as the host's documents pub
     assert.equal(records[0].reason, reason, resolve);
     assert.deepEqual(tarballCalls(world), [], "no tarball fetched");
   }
+  const outside = await hop({ packages: ["a@^2"] }, { row, resolve: sandboxLock({ a: "1.0.0", c: "3.0.0" }) });
+  assert.equal(outside.records[0].reason, "resolve_unverified", "a version the request's range does not take");
+  assert.deepEqual(tarballCalls(outside.world), []);
   const unhashed = await hop({ packages: ["d"] }, { row, resolve: sandboxLock({ d: "1.0.0" }) });
   assert.equal(unhashed.records[0].reason, "index_hash_missing");
 });

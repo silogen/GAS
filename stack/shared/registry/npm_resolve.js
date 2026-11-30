@@ -7,7 +7,9 @@
 // host keeps of the sandbox's answer is its layout and the versions it chose:
 // every entry must be a version of a document the host fetched itself, and
 // its sha512, install script, platform and dependencies are taken from that
-// document. guessTree only spares rounds: a wrong guess means npm asks for
+// document. Every entry must also be reached from the request, each inside
+// the range that asks for it, so the sandbox cannot swap a version or add a
+// package that a name on the row's list would let past the approver. guessTree only spares rounds: a wrong guess means npm asks for
 // another document, never that something unchecked is installed.
 
 import { isExactVersion, isValidName, tarballUrl } from "./npm_lockfile.js";
@@ -115,6 +117,19 @@ const holds = (ver, c) => {
   return c.op === "=" ? d === 0 : c.op === ">=" ? d >= 0 : d < 0;
 };
 
+// As npm: a prerelease satisfies a set only when one of its own bounds is a prerelease of the same x.y.z.
+const samePre = (ver, c) => c.v.pre !== null && !c.v.implied && c.v.n.every((x, i) => x === ver.n[i]);
+const inRange = (ver, sets) => sets.some((set) => (ver.pre === null || set.some((c) => samePre(ver, c))) && set.every((c) => holds(ver, c)));
+
+/** Whether npm takes `version` of a package, whose document is `doc`, for `range`: a dist-tag names exactly one version. */
+export function satisfies(doc, version, range) {
+  const tags = doc?.["dist-tags"] ?? {};
+  if (typeof tags[range] === "string") return tags[range] === version;
+  const ver = parseVersion(version);
+  const sets = parseRange(range);
+  return Boolean(ver && sets && inRange(ver, sets));
+}
+
 /** The version npm most likely picks from a document for a range: the latest tag when it satisfies, else the highest that does. A guess. */
 export function guessVersion(doc, range) {
   const versions = doc?.versions && typeof doc.versions === "object" ? doc.versions : {};
@@ -125,7 +140,7 @@ export function guessVersion(doc, range) {
   if (!sets) return null;
   const ok = (text) => {
     const ver = parseVersion(text);
-    return ver && sets.some((set) => (ver.pre === null || set.some((c) => c.v.pre !== null && !c.v.implied)) && set.every((c) => holds(ver, c)));
+    return ver && inRange(ver, sets);
   };
   if (typeof tags.latest === "string" && versions[tags.latest] && ok(tags.latest)) return tags.latest;
   let best = null;
@@ -174,6 +189,71 @@ export async function guessTree(roots, { docs, fetchDoc, max, pool }) {
   }
 }
 
+/** A package's edges as npm keeps them: name → { range, optional }; an optional dependency's range wins, a peer only when nothing else names it. */
+function edgesOf(entry) {
+  const out = new Map();
+  const peerMeta = entry?.peerDependenciesMeta ?? {};
+  const add = (deps, optional) => {
+    for (const [name, range] of Object.entries(deps ?? {})) {
+      if (isValidName(name) && RANGE_RE.test(String(range))) out.set(name, { range: String(range), optional: optional(name) });
+    }
+  };
+  add(entry?.dependencies, () => false);
+  add(entry?.optionalDependencies, () => true);
+  for (const [name, range] of Object.entries(entry?.peerDependencies ?? {})) {
+    if (!out.has(name)) add({ [name]: range }, () => peerMeta[name]?.optional === true);
+  }
+  return out;
+}
+
+/** Where node finds `name` from the package at `from`: its own node_modules, then each enclosing one. */
+function locate(packages, from, name) {
+  for (let base = from; ; ) {
+    const path = `${base ? `${base}/` : ""}node_modules/${name}`;
+    if (packages[path]) return path;
+    if (!base) return null;
+    const i = base.lastIndexOf("/node_modules/");
+    base = i < 0 ? "" : base.slice(0, i);
+  }
+}
+
+const nameAt = (path) => path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+
+/**
+ * Every entry the host installs must be what something asks for: walked
+ * from the root, each dependency resolves as node would, to a version inside
+ * the range that asks for it. A bundled entry is its parent tarball's
+ * content, so its range is not npm's to choose, and it may stand only inside
+ * a package the walk reached.
+ */
+function checkTree(packages, docs) {
+  const reached = new Set([""]);
+  const queue = [""];
+  while (queue.length) {
+    const from = queue.shift();
+    const label = from ? `${nameAt(from)}@${packages[from].version}` : "the request";
+    for (const [name, { range, optional }] of edgesOf(packages[from])) {
+      const path = locate(packages, from, name);
+      if (!path) {
+        if (optional) continue;
+        throw refuse("resolve_unverified", `${label} needs ${name}@${range}, which the sandbox's lockfile leaves out`);
+      }
+      const e = packages[path];
+      if (!e.inBundle && !satisfies(docs.get(name), e.version, range)) {
+        throw refuse("resolve_unverified", `${label} asks for ${name}@${range}; the sandbox chose ${e.version}`);
+      }
+      if (reached.has(path)) continue;
+      reached.add(path);
+      if (!e.inBundle) queue.push(path);
+    }
+  }
+  for (const [path, e] of Object.entries(packages)) {
+    if (reached.has(path)) continue;
+    const inside = e.inBundle && [...reached].some((p) => p && !packages[p].inBundle && path.startsWith(`${p}/node_modules/`));
+    if (!inside) throw refuse("resolve_unverified", `nothing the request needs asks for ${path} (${e.version})`);
+  }
+}
+
 const sha512Of = (manifest) => SHA512_RE.exec(String(manifest?.dist?.integrity ?? ""))?.[1] ?? null;
 
 /**
@@ -181,7 +261,8 @@ const sha512Of = (manifest) => SHA512_RE.exec(String(manifest?.dist?.integrity ?
  * paths and versions only. Each entry must be a version of a document in
  * `docs`; its tarball URL is the row's, and its integrity, install script,
  * bin, platform and dependencies are the document's. The root asks for
- * `requested` as the model did. Returns { text, top: [{ name, version }] }.
+ * `requested` as the model did, and every entry must be reached from it
+ * (checkTree). Returns { text, top: [{ name, version }] }.
  */
 export function hostLockfile(sandboxText, { docs, requested, index }) {
   let lock;
@@ -223,6 +304,7 @@ export function hostLockfile(sandboxText, { docs, requested, index }) {
     if (!e) throw refuse("resolve_failed", `the sandbox's npm did not install ${r.name} at the top`);
     return { name: r.name, version: e.version };
   });
+  checkTree(packages, docs);
   return { text: `${JSON.stringify({ name: ROOT_NAME, version: "0.0.0", lockfileVersion: 3, requires: true, packages }, null, 2)}\n`, top };
 }
 
