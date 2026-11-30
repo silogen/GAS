@@ -24,9 +24,10 @@ which docs promise what it checks.
   and an approver account (`--approver`). Any machine works: a lab node, an EC2
   instance with nested virtualization, a VM.
 - **A desk no one else is working on.** Each run restarts `gas-gateway`, which
-  ends the session on it. On a shared machine, `run.sh` holds a lock for the
-  whole suite, so a second operator's `run.sh` on the same desk is refused
-  until the first ends.
+  ends the session on it. A VM of your own from `env/` (below) is the
+  simplest. On a desk you have to share, `run.sh` holds a lock for the whole
+  suite, so a second operator's `run.sh` on it is refused until the first
+  ends.
 - **An operator account** with sudo (run `sudo -v` first if it asks for a
   password), `python3`, `tmux` and `git`.
 - **A model route**, set in `/etc/gas/gateway.env` by the installer or the
@@ -115,7 +116,7 @@ run, and holds no secrets.
 
 | Variable | Needed by | Meaning |
 |---|---|---|
-| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case, such as `ubuntu24-ec2-litellm` or `ubuntu24-halo-frontier`. Use the name others already use for the same setup. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
+| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case. It names how the desk was set up, not the host it runs on: a VM from `env/` is `ubuntu24-vm-<route>` on any host; others in use are `ubuntu24-ec2-litellm` and `ubuntu24-halo-frontier`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
 | `GAS_E2E_PLATFORM` | optional | The desk driver, default `linux` (below). |
 | `GAS_E2E_HARNESS` | optional | The harness the desk user starts, default `claude-code` (below). |
 | `GAS_E2E_DESK_USER` | every run | The desk user the journeys act as. |
