@@ -22,7 +22,7 @@ import { FACTS_COMMAND, FACTS_MARKER, INSTALLED_MARKER } from "../shared/registr
 import { fakeIndex, sha256Hex, wheel } from "../shared/registry/test_fixtures.js";
 import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
 import { harnessConfigDir } from "../shared/work_conversation.js";
-import { createRegistryTool, packageApprovalKey, restoreArgs } from "./registry_tool.js";
+import { createRegistryTool, ecosystemOf, packageApprovalKey, restoreArgs } from "./registry_tool.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
 import { SqliteEventSink } from "./tool_plane/sqlite_events.js";
 
@@ -184,6 +184,18 @@ test("no lease with a registry claim: refused, and recorded", async () => {
     },
     { leases: [["L-dep", { lease_id: "L-dep", state: "REVOKED", egress: [] }]] },
   );
+});
+
+test("a package-lock.json goes to the turn's npm registry claim, never the PyPI one", async () => {
+  assert.deepEqual(
+    [{ lockfile: "web/package-lock.json" }, { lockfile: "package-lock.json" }, { lockfile: "requirements.txt" }, { packages: ["requests"] }].map(ecosystemOf),
+    ["npm", "npm", "pypi", "pypi"],
+  );
+  await world(async ({ tool, rows, idx }) => {
+    assert.match(await tool.installPackages({ lockfile: "package-lock.json" }), /no lease this turn carries a registry route for npm/);
+    assert.deepEqual(rows().map((r) => [r.decision, r.reason, r.ecosystem]), [["refused", "no_registry_lease", "npm"]]);
+    assert.deepEqual(idx.calls, []);
+  });
 });
 
 test("a tainted session installs the lockfile at the work's pinned commit, not the workspace's copy", async () => {
