@@ -78,9 +78,16 @@ e2e_note() { # NAME FINDING TEXT EVIDENCE
 }
 
 # A fresh gateway: one gateway is one session, and a session takes one work.
+# A suite runs for hours: someone may have started a session since run.sh checked.
 e2e_restart_gateway() {
+  local i out owner
+  owner="$(as_dev gas status 2> /dev/null | python3 "$E2E_LIB/session_owner.py")" \
+    || e2e_die "'gas status' as $GAS_E2E_DESK_USER shows no session, so whose it is is unknown; the gateway was not restarted"
+  case "$owner" in
+  - | "$GAS_E2E_DESK_USER") ;;
+  *) e2e_die "another account's session is live on this desk; the gateway was not restarted" ;;
+  esac
   sudo -n systemctl restart gas-gateway || e2e_die "systemctl restart gas-gateway failed"
-  local i out
   for i in $(seq 1 90); do
     out="$(as_dev gas status 2>/dev/null)" || true
     [[ "$out" == *'"started": false'* ]] && return 0
@@ -208,15 +215,16 @@ e2e_gateway_env() { # KEY VALUE
   local f=/etc/gas/gateway.env old
   [[ "$1" =~ ^[A-Z][A-Z0-9_]*$ ]] || e2e_die "e2e_gateway_env: not a setting name: $1"
   old="$(sudo -n grep -E "^$1=" "$f" | tail -1)" || true
-  if ! { sudo -n sed -i "/^$1=/d" "$f" && printf '%s=%s\n' "$1" "$2" | sudo -n tee -a "$f" > /dev/null; }; then
-    e2e_die "could not set $1 in $f"
-  fi
   # Cleanup runs last first: the restart is added first so it follows the put-back.
+  # Both are added before the edit, so a failed edit is put back too.
   e2e_on_cleanup "restart the gateway on the restored $f" sudo -n systemctl restart gas-gateway
   if [ -n "$old" ]; then
     e2e_on_cleanup "put back $1 in $f" bash -c "sudo -n sed -i '/^$1=/d' $f && printf '%s\n' \"\$1\" | sudo -n tee -a $f > /dev/null" _ "$old"
   else
     e2e_on_cleanup "remove $1 from $f" sudo -n sed -i "/^$1=/d" "$f"
+  fi
+  if ! { sudo -n sed -i "/^$1=/d" "$f" && printf '%s=%s\n' "$1" "$2" | sudo -n tee -a "$f" > /dev/null; }; then
+    e2e_die "could not set $1 in $f"
   fi
 }
 

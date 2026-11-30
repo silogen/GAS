@@ -110,16 +110,8 @@ preflight() {
   # Output is captured before matching: grep -q under pipefail would fail the pipe.
   status="$(sudo -n -iu "$GAS_E2E_DESK_USER" gas status 2> /dev/null)" \
     || die "'gas status' fails as $GAS_E2E_DESK_USER: is the desk installed with --desk-user $GAS_E2E_DESK_USER?"
-  # Only the session's owner gets its fields; anyone else gets started and you.
-  owner="$(printf '%s\n' "$status" | python3 -c '
-import json, sys
-t = sys.stdin.read()
-try:
-    d = json.loads(t.split("\nsession:\n", 1)[1].split("\nwork:", 1)[0])
-except (IndexError, ValueError):
-    sys.exit("no session in gas status")
-print("-" if d.get("started") is False else d.get("user") if "session" in d else "")
-')" || die "'gas status' as $GAS_E2E_DESK_USER shows no session: is $GAS_E2E_DESK_USER in gas-session?"
+  owner="$(printf '%s\n' "$status" | python3 "$E2E_LIB/session_owner.py")" \
+    || die "'gas status' as $GAS_E2E_DESK_USER shows no session: is $GAS_E2E_DESK_USER in gas-session?"
   case "$owner" in
   - | "$GAS_E2E_DESK_USER") ;;
   *) die "another account's session is live on this desk; the journeys restart the gateway and would end it" ;;

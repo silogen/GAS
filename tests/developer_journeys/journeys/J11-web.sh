@@ -27,12 +27,24 @@ docs_sent_untainted() {
   [[ "${E2E_L[fetch.hosts]:-}" == *"docs.python.org/sent:"* ]] || { echo "fetch.hosts=${E2E_L[fetch.hosts]:-}"; return 1; }
   [[ "${E2E_L[fetch.hosts]:-}" != *"docs.python.org/sent/tainted"* ]] || { echo "docs.python.org tainted: ${E2E_L[fetch.hosts]}"; return 1; }
 }
-others_not_sent() {
-  local h="${E2E_L[fetch.hosts]:-}"
-  [[ "$h" != *"pypi.org/sent"* && "$h" != *"reddit.com/sent"* ]] || { echo "fetch.hosts=$h"; return 1; }
+# fetch.hosts is host/decision[/tainted]:count,...; prints the decisions for SITE and its subdomains.
+site_decisions() { # SITE
+  local e host IFS=,
+  for e in ${E2E_L[fetch.hosts]:-}; do
+    host="${e%%/*}"
+    [[ "$host" == "$1" || "$host" == *".$1" ]] && { e="${e#*/}"; echo "${e%%[/:]*}"; }
+  done
 }
 # A refused fetch is recorded too; a model that never calls web_fetch tests nothing.
-others_tried() { [[ "${E2E_L[fetch.hosts]:-}" == *"pypi.org/"* && "${E2E_L[fetch.hosts]:-}" == *"reddit.com/"* ]]; }
+others_tried() { [ -n "$(site_decisions pypi.org)" ] && [ -n "$(site_decisions reddit.com)" ]; }
+# Refused, and nothing else: a fetch GAS admitted that then failed on the network is not a refusal.
+others_refused() {
+  local s d
+  for s in pypi.org reddit.com; do
+    d="$(site_decisions "$s" | sort -u | tr '\n' ' ')"
+    [ "$d" = "refused " ] || { echo "$s: ${d:-no fetch} (fetch.hosts=${E2E_L[fetch.hosts]:-})"; return 1; }
+  done
+}
 
 j_run() { # CELL DELAY [push]
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
@@ -49,6 +61,6 @@ j_run() { # CELL DELAY [push]
   [ "${3:-}" = push ] && e2e_check J11/push-after-web "the push after the fetches lands (apply_receipt applied)" l_ge pushes.applied 1
   others_tried \
     || e2e_die "the ledger has no web_fetch call to pypi.org and reddit.com (fetch.hosts=${E2E_L[fetch.hosts]:-none}), so their refusal was not tested"
-  e2e_check J11/others-refused "pypi.org and reddit.com are asked for and not fetched" others_not_sent
+  e2e_check J11/others-refused "pypi.org and reddit.com are asked for, and every fetch of them is refused" others_refused
   e2e_note J11/refusal-text J11-1 "what the model told the developer about the refused fetches" "runs/$E2E_RUN/tty-3.txt"
 }
