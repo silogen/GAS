@@ -1126,6 +1126,84 @@ async function npmSession(approver, catalog, node) {
   afterSession(s);
 }
 
+// Native addons by name. better-sqlite3 12.11.1's install script runs
+// `prebuild-install || node-gyp rebuild --release`: with no network and no
+// compiler it fails, unless the row's prebuilt list pins its binary for the
+// pinned Node 22's ABI (127). 13.2.0 ships its binaries in the npm tarball.
+const SQLITE_PREBUILT = {
+  name: "better-sqlite3",
+  version: "12.11.1",
+  platform: "linux-x64",
+  url: "https://github.com/WiseLibs/better-sqlite3/releases/download/v12.11.1/better-sqlite3-v12.11.1-node-v127-linux-x64.tar.gz",
+  sha256: "94ce113ea2d9347fcd1cf8e46445cc271d1dbd02d05a64aa460442222f023b11",
+};
+const SQLITE_LOAD =
+  `node -e "const D = require('better-sqlite3'); const d = new D(':memory:'); ` +
+  `console.log('E2E-SQLITE', require('better-sqlite3/package.json').version, d.prepare('select sqlite_version() v').get().v)"`;
+
+async function nativeSession(approver, catalog) {
+  console.log("== npm native addons by name: better-sqlite3 with the catalog's prebuilt binary, in the session microVM");
+  const repo = makeRepo(join(OUT, "work-native"), { "README.md": "registry hop e2e, native addons\n" });
+  const dir = join(OUT, "native");
+  mkdirSync(dir, { recursive: true });
+  const conversation = randomUUID();
+  const configDir = harnessConfigDir(conversationsDir(join(dir, "audit.db"), {}), conversation);
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  let launch;
+  try {
+    launch = await planLaunch(dir, repo, { AUDIT_DB: join(dir, "audit.db"), GAS_HARNESS_CONVERSATION_ID: conversation, CLAUDE_CONFIG_DIR: configDir });
+  } catch (e) {
+    check("npm native: the launcher pins the work", false, `${e.stderr || e.message}`);
+    return;
+  }
+  const s = await openSession("native", { catalog, approver, repo, launch, conversation });
+  const nodePath = 'PATH="$PWD/node_modules/.gas-node/bin:$PATH"';
+  try {
+    await s.turn("run the tests");
+    const root = s.gw.identity.lineage.campaign_id || s.gw.identity.lineage.lease_id;
+    const rootDir = workspacePath(s.stateRoot, root);
+    mkdirSync(rootDir, { recursive: true });
+    writeFileSync(join(rootDir, "README.md"), "registry hop e2e, native addons\n");
+
+    // 12.11.1's dependencies (prebuild-install's tree) are not in the row's list: one amber approval.
+    approver.answer("approved");
+    const r = await s.install({ ecosystem: "npm", packages: [`better-sqlite3@${SQLITE_PREBUILT.version}`] });
+    const d = r.done ?? {};
+    check(
+      `npm native: better-sqlite3@${SQLITE_PREBUILT.version} installs, its install script run with the catalog's prebuilt binary`,
+      d.decision === "installed" && JSON.stringify(d.npm?.scripts?.allowed) === '["better-sqlite3"]' &&
+        JSON.stringify(d.npm?.prebuilt) === JSON.stringify([{ name: SQLITE_PREBUILT.name, version: SQLITE_PREBUILT.version, file: SQLITE_PREBUILT.url.split("/").pop(), sha256: SQLITE_PREBUILT.sha256 }]),
+      `${outcome(r)} ${JSON.stringify({ scripts: d.npm?.scripts, prebuilt: d.npm?.prebuilt })}`,
+    );
+    const binary = r.fetched.find((f) => f.url === SQLITE_PREBUILT.url);
+    check("npm native: the binary fetched on the host after the receipt", Boolean(binary) && binary.receipts > r.at.receipts, JSON.stringify(binary ?? null));
+    const strays = r.fetched.filter((f) => !["registry.npmjs.org", "nodejs.org", "github.com", "release-assets.githubusercontent.com"].includes(f.host));
+    check("npm native: nothing fetched from a host the row does not name", strays.length === 0, strays.map((f) => f.url).join(" "));
+    const loaded = await s.run(`${nodePath} ${SQLITE_LOAD}`);
+    check(
+      `npm native: the model's own node opens an in-memory database with better-sqlite3 ${SQLITE_PREBUILT.version}`,
+      loaded.code === 0 && loaded.stdout.includes(`E2E-SQLITE ${SQLITE_PREBUILT.version}`),
+      loaded.stdout + loaded.stderr + loaded.text,
+    );
+
+    approver.answer("approved");
+    const bundled = await s.install({ ecosystem: "npm", packages: ["better-sqlite3@13.2.0"] });
+    const b = bundled.done ?? {};
+    const loaded13 = await s.run(`${nodePath} ${SQLITE_LOAD}`);
+    check(
+      "npm native: better-sqlite3 13.2.0, which ships its binaries, installs with no install script and no prebuilt binary, and opens a database",
+      b.decision === "installed" && (b.npm?.scripts?.allowed ?? []).length === 0 && (b.npm?.prebuilt ?? []).length === 0 &&
+        loaded13.code === 0 && loaded13.stdout.includes("E2E-SQLITE 13.2.0"),
+      `${outcome(bundled)} ${loaded13.stdout}${loaded13.stderr}${loaded13.text}`,
+    );
+  } catch (e) {
+    check("the npm native session ran to the end", false, e?.stack || e);
+  } finally {
+    await s.close();
+  }
+  afterSession(s);
+}
+
 /** A real harness's session, after it ended: --verify-run <audit.db> <state root>. */
 function verifyRun(auditDb, stateRoot) {
   console.log("== A real Claude Code session");
@@ -1182,6 +1260,15 @@ async function main(argv) {
           amber: "approver",
         };
         await npmSession(approver, writeCatalog(join(OUT, "catalog-npm.json"), npmRow), node);
+        const nativeRow = {
+          ...npmRow,
+          file_hosts: ["nodejs.org", "github.com", "release-assets.githubusercontent.com"],
+          allow: ["better-sqlite3"],
+          allow_scripts: ["better-sqlite3"],
+          prebuilt: [SQLITE_PREBUILT],
+        };
+        if (node.version.split(".")[0] === "22") await nativeSession(approver, writeCatalog(join(OUT, "catalog-native.json"), nativeRow));
+        else note(`npm native: skipped, its prebuilt binary is for Node 22's ABI, and the e2e pins node ${node.version}`);
       } else {
         note("npm: skipped, E2E_NODE_VERSION and E2E_NODE_SHA256 (the linux-x64 tarball's, from nodejs.org's SHASUMS256.txt) are not set");
       }

@@ -53,13 +53,16 @@ export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?
  *  installed: the names the model asked for, each pinned to the version
  *  installed, with `files`, every file the call resolved (each package and
  *  dependency, by version and sha256), which the rebuild takes and nothing
- *  else; or the same lockfile. Null when nothing was. */
+ *  else; or the same lockfile. An npm install also carries the catalog's
+ *  prebuilt binaries it used, which the rebuild must find the same. Null
+ *  when nothing was. */
 export function restoreArgs(rec) {
   if (rec?.decision !== "installed") return null;
-  if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment } : null;
+  const binaries = rec.ecosystem === "npm" && Array.isArray(rec.npm?.prebuilt) ? { prebuilt: rec.npm.prebuilt } : {};
+  if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment, ...binaries } : null;
   if (rec.ecosystem === "npm") {
     const top = Array.isArray(rec.npm?.top) ? rec.npm.top.filter((t) => typeof t === "string" && t.lastIndexOf("@") > 0) : [];
-    return top.length ? { ecosystem: "npm", packages: top, files: Array.isArray(rec.npm.files) ? rec.npm.files : [] } : null;
+    return top.length ? { ecosystem: "npm", packages: top, files: Array.isArray(rec.npm.files) ? rec.npm.files : [], ...binaries } : null;
   }
   const versions = new Map((rec.installed ?? []).map((i) => [normalizeName(i.name), i.version]));
   const packages = [];
@@ -370,9 +373,10 @@ export function createRegistryTool({
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
     const { fetcher, index, quarantine } = toolsFor(registry);
     const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
-    const { files, ...request } = args;
+    const { files, prebuilt, ...request } = args;
     const out = await run(request, {
       ...(restore && request.packages ? { exact: files ?? null } : {}),
+      ...(restore && Array.isArray(prebuilt) ? { exactPrebuilt: prebuilt } : {}),
       registry,
       fetcher,
       scope: isLockfileOnly(registry) ? "lockfile" : "full",
