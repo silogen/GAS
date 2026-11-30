@@ -83,10 +83,3 @@ test("LEMON_CLASSIFY, AXIS_TASK and AXIS_SELECTOR were removed: a start that set
   assert.equal(removedSettingsReasons({ LEMON_CLASSIFY: "on", AXIS_TASK: "x", AXIS_SELECTOR: "llm" }).length, 3);
   assert.doesNotThrow(() => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: "llm" }));
 });
-
-test("each turn's classification owns admission unless LEMON_CLASSIFY=off: unset is on, as the launchers set it", () => {
-  assert.equal(sessionAdmitSkippedForClassify({}), true);
-  assert.equal(sessionAdmitSkippedForClassify({ LEMON_CLASSIFY: "on" }), true);
-  assert.equal(sessionAdmitSkippedForClassify({ AXIS_TASK: "fix it" }), true, "AXIS_TASK alone does not turn task mode on");
-  assert.equal(sessionAdmitSkippedForClassify({ LEMON_CLASSIFY: "off", AXIS_TASK: "fix it" }), false);
-});
