@@ -104,9 +104,11 @@ test("no classifier set: the turn fails closed to ReadOnly and says it was unset
   assert.equal(classifierUnset({}), true);
   assert.equal(classifierUnset({ LEMON_CLASSIFY_MODE: "  " }), true, "blank is unset");
   assert.equal(classifierUnset({ JEV_LIVE: "0", AXIS_JEV_REPLAY: " " }), true);
+  assert.equal(classifierUnset({ GAS_SELECTOR: "  " }), true, "blank is unset");
   for (const env of [
     { LEMON_CLASSIFY_MODE: "keyword" },
     { LEMON_CLASSIFY_MODE: "llm" },
+    { GAS_SELECTOR: "keyword" },
     { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" },
     { JEV_LIVE: "1" },
     { AXIS_JEV_LIVE: "true" },
@@ -132,6 +134,14 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   const fix = await classifyTurn("apply the fix and patch the file", env);
   assert.equal(fix.envelope, "WriteCapable");
   assert.equal(fix.approval, "require_approval");
+});
+
+test("GAS_SELECTOR picks the classifier, and wins over its old name LEMON_CLASSIFY_MODE", async () => {
+  const prompt = "run the pytest suite and verify the build";
+  const named = await classifyTurn(prompt, { GAS_SELECTOR: "keyword" });
+  assert.deepEqual([named.envelope, named.category, named.source], ["ExecuteLocal", "Testing", "keyword"]);
+  const both = await classifyTurn(prompt, { GAS_SELECTOR: "keyword", LEMON_CLASSIFY_MODE: "replay" });
+  assert.equal(both.source, "keyword");
 });
 
 test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {

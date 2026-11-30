@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 
 import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { decideBroker, classifyTurnEnvelope, holdUnconfirmed } from "../../shared/catalog_admit.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { isProduction, selectorSetting } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
 import { callLlmSelector } from "../../shared/llm_selector.js";
@@ -84,13 +84,14 @@ function promptDigest(text) {
 }
 
 function classifyMode(env) {
-  const set = String(env.LEMON_CLASSIFY_MODE || "").trim();
+  const set = selectorSetting(env);
   if (set) return set;
   return isProduction(env) ? "llm" : "";
 }
 
 /** No classifier is configured: every turn fails closed to ReadOnly. Off a
- *  production profile with no LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE. */
+ *  production profile with no GAS_SELECTOR (or LEMON_CLASSIFY_MODE),
+ *  AXIS_JEV_REPLAY or JEV_LIVE. */
 export function classifierUnset(env = process.env) {
   return classifyMode(env) === "" && !flag(env, "JEV_LIVE") && !flag(env, "AXIS_JEV_LIVE") && !String(env.AXIS_JEV_REPLAY || "").trim();
 }
