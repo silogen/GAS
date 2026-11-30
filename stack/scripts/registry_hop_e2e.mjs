@@ -1069,6 +1069,7 @@ async function npmSession(approver, catalog, node) {
     check("npm: the workspace's package-lock.json is the work's own after the install", lock.code === 0 && lock.stdout.startsWith(want), lock.stdout + lock.text);
 
     // By name: the catalog lists is-odd, not is-number, which is-odd@3 depends on.
+    approver.answer("approved");
     const byName = await s.install({ ecosystem: "npm", packages: [`is-odd@${NPM_BY_NAME["is-odd"]}`] });
     const n = byName.done ?? {};
     check("npm by name: is-odd installs into the workspace's node_modules", n.decision === "installed" && n.kind === "names" && n.into === "node_modules", outcome(byName));
