@@ -78,7 +78,7 @@ desk_gateway_set() { # KEY VALUE
 # The desk matches what this driver needs, or nothing runs.
 desk_preflight() {
   local c status owner
-  for c in python3 tmux git tar setsid sha256sum; do
+  for c in python3 tmux git tar setsid sha256sum flock; do
     command -v "$c" > /dev/null || die "$c is not installed"
   done
   sudo -n true 2> /dev/null || die "the journeys restart the gateway and read the ledger with sudo: run 'sudo -v' first, or use an operator account with passwordless sudo"
@@ -98,13 +98,14 @@ desk_preflight() {
 }
 
 # One suite at a time on a desk, whoever runs it: a second one would restart
-# the gateway under the first. Held until run.sh exits; the terminals are
-# started through sudo, which does not pass the lock on.
+# the gateway under the first. Held by run.sh until it exits, on the file
+# descriptor in E2E_LOCK_FD, which run.sh closes in each journey's subshell so
+# that a process left behind does not keep the lock.
 desk_lock() {
   command -v flock > /dev/null || { echo "flock is not installed" >&2; return 1; }
   sudo -n sh -c "umask 022; set -C; : > $DESK_LOCK" 2> /dev/null || true
   exec {E2E_LOCK_FD}< "$DESK_LOCK" || { echo "cannot open $DESK_LOCK" >&2; return 1; }
-  flock -n "$E2E_LOCK_FD" || { echo "another run.sh holds $DESK_LOCK on this desk; wait for it to end" >&2; return 1; }
+  flock -n "$E2E_LOCK_FD" || { echo "$DESK_LOCK is held, by another run.sh on this desk or what 'fuser -v $DESK_LOCK' shows; wait for it to end" >&2; return 1; }
 }
 
 # What was tested, for build.txt.
