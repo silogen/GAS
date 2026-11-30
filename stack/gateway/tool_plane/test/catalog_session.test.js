@@ -12,7 +12,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
-import { launcherChild, launcherWorkChild, runCatalogAdmit } from "../catalog_session.js";
+import { launcherChild, launcherWorkChild, runCatalogAdmit, sessionAdmitSkippedForClassify } from "../catalog_session.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 
@@ -239,4 +239,11 @@ test("launcherWorkChild: the one minted AXIS_TASK child whose envelope may chang
   );
   assert.equal(launcherWorkChild(admit([child("L103", "ExecuteLocal")], "chat")), null, "only the session's AXIS_TASK admit");
   assert.equal(launcherWorkChild({ skipped: true }), null);
+});
+
+test("each turn's classification owns admission unless LEMON_CLASSIFY=off: unset is on, as the launchers set it", () => {
+  assert.equal(sessionAdmitSkippedForClassify({}), true);
+  assert.equal(sessionAdmitSkippedForClassify({ LEMON_CLASSIFY: "on" }), true);
+  assert.equal(sessionAdmitSkippedForClassify({ AXIS_TASK: "fix it" }), true, "AXIS_TASK alone does not turn task mode on");
+  assert.equal(sessionAdmitSkippedForClassify({ LEMON_CLASSIFY: "off", AXIS_TASK: "fix it" }), false);
 });
