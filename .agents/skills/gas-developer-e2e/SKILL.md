@@ -79,8 +79,9 @@ Only the dev-mode layout runs there. What that leaves out, and why:
   (`shared/testing/fake_defenseclaw_marker.js --port P --marker M`, with `DEFENSECLAW_URL` and
   `DEFENSECLAW_TOKEN_FILE` pointing at it), or set `GAS_POLICY_ENGINES=amd`, and record which.
 - With one account the developer is also the approver. `APPROVER_SELF_APPROVE` (`off`, `ExecuteLocal`,
-  `WriteCapable`) sets the most a developer may approve for their own plan; say in the report which you used,
-  since a desk with a separate approver behaves differently.
+  `WriteCapable`) sets the most a developer may approve for their own plan, and for a turn whose catalog row
+  says `approver: self`; a row that says `approvers` stays an approver's. Say in the report which setting and
+  which catalog you used, since a desk with a separate approver behaves differently.
 - Keep model keys in files the scripts read on the host (`GW_ENV=<file>` for the scripts that take one); never
   print them.
 

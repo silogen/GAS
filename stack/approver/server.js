@@ -35,6 +35,9 @@
 //      url is the page that will leave, up to the fetch row's url_chars, with
 //      known credential shapes masked. The ledger keeps the redacted form.
 //   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, category, held_lease_id}}
+//      A turn and a plan also carry approver_rule (self | approvers | null, the
+//      catalog rows' approver) and held_by (row, envelope, confirm, other: what
+//      held the turn), which decide whether their requester may approve them.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
@@ -91,14 +94,15 @@
 // This log keeps the digests of plans, questions and answers, never their text.
 //
 //   requester socket (optional, kernel-named callers only) the developer whose
-//                   session asked sees that session's plans and questions,
-//                   answers its questions, denies its plans, and approves a
-//                   plan selfApprovable() allows under the admin's limit
+//                   session asked sees that session's plans and questions, and
+//                   its held turns whose catalog row says approver: self,
+//                   answers its questions, denies its plans and turns, and
+//                   approves what selfApprovable() allows under the admin's limit
 //                   (APPROVER_SELF_APPROVE, off by default). Whose session it
 //                   is comes from the request's kernel-named requester; the
 //                   gateway's own account and root are never a requester here.
-// Requester protocol: list, show, approve (a plan, with plan_digest; never
-// clear_taint), deny, answer, as on the admin socket, and
+// Requester protocol: list, show, approve (a plan, with plan_digest, or a held
+// turn; never clear_taint), deny, answer, as on the admin socket, and
 //   -> {op:"watch"}  <- the list, as list_item lines and a list_end, then as they happen
 //                    <- {type:"pending", approval} (listed form)
 //                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
@@ -108,6 +112,7 @@ import net from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
+import { APPROVER_RULES, egressLeavesHost } from "../shared/catalog.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
@@ -125,29 +130,56 @@ export const SELF_APPROVE = Object.freeze(["off", "ExecuteLocal", "WriteCapable"
 const RANK = Object.freeze({ ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 });
 
 export const SELF_REFUSALS = Object.freeze({
-  not_a_plan: "only a plan is yours to approve; everything else needs an approver",
+  not_a_plan: "only a plan, or a held turn whose catalog row says approver: self, is yours to approve; everything else needs an approver",
   self_approve_off: "this host does not let a developer approve their own plans (APPROVER_SELF_APPROVE=off)",
+  row_approvers: "the catalog row says what it holds and plans is an approver's (approver: approvers)",
   beyond_limit: "the plan needs more than a developer may approve here (APPROVER_SELF_APPROVE)",
   beyond_request: "the plan needs more than your request was classified as",
   held: "your request was held for an approver, so its plan is theirs to decide",
+  floor_hold: "something other than its catalog row held it (such as a DefenseClaw confirm), so it is an approver's",
+  floor_publish: "it is held work that leaves this host (a push, a mail), so someone other than you approves it",
   tainted: "the session has seen untrusted content, so its plan needs an approver",
 });
 
+// What a catalog row holds by itself: its require_approval, or a WriteCapable
+// turn. Any other hold is a policy engine's, and an approver's to decide.
+const ROW_HOLDS = new Set(["row", "envelope"]);
+const heldByRow = (a) => Array.isArray(a.held_by) && a.held_by.length > 0 && a.held_by.every((h) => ROW_HOLDS.has(h));
+
 /**
- * Why the developer whose session asked may not approve this plan, or null.
- * Anything wider than the admin's limit, than the request itself, or than a
- * clean, unheld turn stays an approver's.
+ * Why the developer whose session asked may not approve this plan or held
+ * turn, or null. The admin's limit is the ceiling and the row's approver rule
+ * (approver_rule, from the catalog) narrows it. A held turn is theirs only on
+ * a row that says self; a held plan only there too, and only when the row
+ * itself held it. Work held that leaves the host, and a tainted session,
+ * stay an approver's whatever the row says.
  */
 export function selfApprovable(approval, limit) {
-  if (approval?.kind !== "plan") return "not_a_plan";
+  const kind = approval?.kind;
+  const rule = approval?.approver_rule ?? null;
+  if (kind !== "plan" && !(kind === "turn" && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
-  const needs = Object.hasOwn(RANK, approval.needs) ? RANK[approval.needs] : Infinity;
+  if (rule !== null && rule !== "self") return "row_approvers";
+  const wants = kind === "plan" ? approval.needs : approval.envelope;
+  const needs = Object.hasOwn(RANK, wants) ? RANK[wants] : Infinity;
   if (needs > RANK[limit]) return "beyond_limit";
-  const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
-  if (needs > asked) return "beyond_request";
-  if (approval.held !== false) return "held";
+  if (kind === "plan") {
+    const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
+    if (needs > asked) return "beyond_request";
+  }
+  if (kind === "turn" || approval.held !== false) {
+    if (rule !== "self") return "held";
+    if (!heldByRow(approval)) return "floor_hold";
+    if (egressLeavesHost(approval.egress)) return "floor_publish";
+  }
   if (approval.taint && !approval.taint.cleared) return "tainted";
   return null;
+}
+
+/** The approver rule a request says it is under; one this approver does not know is approvers'. */
+function ruleOf(v) {
+  if (v === undefined || v === null) return null;
+  return APPROVER_RULES.includes(v) ? v : "approvers";
 }
 
 // What the approver reads is what runs, so a held command is kept whole, and
@@ -558,6 +590,7 @@ export async function startApprover({
     try {
       out = await recordApproval({
         approval_id: id,
+        kind: p.approval.kind,
         session: p.approval.session,
         turn: p.approval.turn,
         held_lease_id: p.approval.held_lease_id,
@@ -567,6 +600,8 @@ export async function startApprover({
         approver: who.name,
         approver_uid: who.uid,
         approver_source: who.source,
+        approver_role: who.role ?? "approver",
+        requester_uid: p.approval.requester?.uid ?? null,
         decided_at: now() / 1000,
       });
     } catch (e) {
@@ -717,6 +752,7 @@ export async function startApprover({
       ...(CLEARS_ON_CHANGES.has(kind) && a.changes
         ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
         : {}),
+      ...(kind === "turn" || kind === "plan" ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) } : {}),
       ...(kind === "command"
         ? {
             command: a.command,
@@ -793,6 +829,7 @@ export async function startApprover({
           }
         : {}),
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
+      ...(kind === "turn" || kind === "plan" ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
     tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
@@ -900,14 +937,15 @@ export async function startApprover({
     return { name: lookupAccount(peer.uid)?.name ?? `uid ${peer.uid}`, uid: peer.uid, source: "kernel", role: "requester" };
   }
 
-  // A plan or a question from a session the kernel named as this caller's.
+  // A plan, a question, or a held turn whose row says approver: self, from a
+  // session the kernel named as this caller's.
   const yours = (approval, who) =>
-    (approval.kind === "plan" || approval.kind === "question") &&
+    (approval.kind === "plan" || approval.kind === "question" || (approval.kind === "turn" && approval.approver_rule === "self")) &&
     approval.requester?.source === "kernel" &&
     approval.requester.uid === who.uid;
 
   const withVerdict = (shown, approval) =>
-    approval.kind === "plan" ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
+    approval.kind === "plan" || approval.kind === "turn" ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
 
   function onRequesterRequest(socket, msg, peer) {
     const who = requesterOfPeer(peer);

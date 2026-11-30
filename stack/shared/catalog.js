@@ -37,6 +37,115 @@ function catalogFullName(value) {
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
+ *  and `limits`, and refuses a row field it does not know. */
+export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis", "limits"]);
+
+/** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
+export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
+
+/** A row's `limits` ({ cpus?, memory_mb?, tasks? }, at least one), checked;
+ *  null when the row has none. Throws on any other shape. They only lower
+ *  the platform's limits for the row's envelope (gateway/tool_plane/lease_cgroups.js). */
+export function normalizeRowLimits(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("limits must be an object of cpus, memory_mb and tasks");
+  const keys = Object.keys(raw);
+  if (keys.length === 0) throw new Error("limits names none of cpus, memory_mb and tasks");
+  const unknown = keys.find((k) => !ROW_LIMIT_KEYS.includes(k));
+  if (unknown) throw new Error(`limits ${unknown} is not one of cpus, memory_mb and tasks`);
+  const out = {};
+  for (const key of ROW_LIMIT_KEYS) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const v = raw[key];
+    // A call's CPU limit goes to the sandbox in thousandths (session_sandbox.js callLimits): less than 0.01 is too near none.
+    const ok = key === "cpus" ? typeof v === "number" && Number.isFinite(v) && v >= 0.01 : Number.isInteger(v) && v > 0;
+    if (!ok) throw new Error(`limits ${key} must be ${key === "cpus" ? "a number of at least 0.01" : "a positive integer"}`);
+    out[key] = v;
+  }
+  return out;
+}
+
+/** A loaded row's limits, or null. */
+export function rowLimits(row) {
+  try {
+    return normalizeRowLimits(row?.limits);
+  } catch {
+    return null;
+  }
+}
+
+function assertRowLimits(row, version) {
+  if (!Object.hasOwn(row, "limits")) return;
+  if (version === 1) throw new Error(`catalog ${row.label} limits needs schema_version 2`);
+  try {
+    row.limits = normalizeRowLimits(row.limits);
+  } catch (e) {
+    throw new Error(`catalog ${row.label}: ${e.message}`);
+  }
+}
+
+/** A row's `approver`: who may approve what the row holds and plans. Absent,
+ *  the host's APPROVER_SELF_APPROVE alone decides, as before version 2. */
+export const APPROVER_RULES = Object.freeze(["self", "approvers"]);
+
+/** Egress whose purpose is an effect outside the host. A row that holds such
+ *  work for approval is never its requester's to approve (publishRow). */
+const EFFECT_AUDIENCES = new Set(["github", "mail"]);
+
+export function catalogSchemaVersion(catalog) {
+  return catalog && Object.hasOwn(catalog, "schema_version") ? catalog.schema_version : 1;
+}
+
+/** A row that holds, for a person, work that leaves the host: a push, a mail. */
+export function publishRow(row) {
+  return row?.approval === "require_approval" && normalizeEgress(row.egress).some((e) => EFFECT_AUDIENCES.has(e.audience));
+}
+
+/** Whether `egress` (a request's, as the approver is shown it) makes an effect outside the host. */
+export function egressLeavesHost(egress) {
+  return Array.isArray(egress) && egress.some((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience));
+}
+
+/** A row's approver rule: "self", "approvers", or null when the row has none. */
+export function rowApprover(row) {
+  return APPROVER_RULES.includes(row?.approver) ? row.approver : null;
+}
+
+const RULE_WIDTH = { approvers: 0, null: 1, self: 2 };
+
+/** The narrower of two approver rules: approvers, then none, then self. */
+export function narrowerApprover(a, b) {
+  return RULE_WIDTH[a ?? null] <= RULE_WIDTH[b ?? null] ? (a ?? null) : (b ?? null);
+}
+
+/**
+ * The approver rule for a request that involves `labels` of `catalog`: the
+ * narrowest of their rows'. A label the catalog lacks is approvers'; no label
+ * at all is no rule.
+ */
+export function approverRuleFor(catalog, labels) {
+  const rows = new Map((catalog?.rows ?? []).map((r) => [r.label, r]));
+  const named = [...new Set((labels ?? []).filter(Boolean))];
+  if (named.length === 0) return null;
+  return named.map((l) => (rows.has(l) ? rowApprover(rows.get(l)) : "approvers")).reduce(narrowerApprover);
+}
+
+function assertRowApprover(row, version) {
+  if (version === 1) {
+    if (Object.hasOwn(row, "approver")) throw new Error(`catalog ${row.label} approver needs schema_version 2`);
+    return;
+  }
+  const unknown = Object.keys(row).find((k) => !V2_ROW_FIELDS.has(k));
+  if (unknown) throw new Error(`catalog ${row.label}: ${unknown} is not a row field`);
+  if (!Object.hasOwn(row, "approver")) return;
+  if (!APPROVER_RULES.includes(row.approver)) throw new Error(`catalog ${row.label} approver must be self|approvers`);
+  if (row.approver === "self" && publishRow(row)) {
+    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, so its approver cannot be self`);
+  }
+}
+
 const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
 const SQL_PARAM_TYPES = new Set(["text", "int"]);
 
@@ -50,11 +159,40 @@ export function isPinnedDestRoot(path) {
   return false;
 }
 
+/** The only branches a github item's `refs` pattern may name: under `agent/`,
+ *  so no pattern reaches `main` or a person's branch. */
+export const PUSH_REFS_PREFIX = "agent/";
+const BRANCH_PART = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
+const BRANCH_MAX = 200;
+
+function branchPartsOk(name) {
+  return name.split("/").every((p) => BRANCH_PART.test(p) && !p.includes("..") && !p.endsWith(".lock"));
+}
+
+/** `agent/*`, or a deeper prefix such as `agent/fixes/*`; anything else is not a pattern. */
+export function isPushRefsPattern(value) {
+  const s = typeof value === "string" ? value : "";
+  return s.startsWith(PUSH_REFS_PREFIX) && s.endsWith("/*") && branchPartsOk(s.slice(0, -2));
+}
+
+/** Whether `ref`, a plain branch name, is one more path under `pattern`'s prefix. */
+export function pushRefsAllow(pattern, ref) {
+  if (!isPushRefsPattern(pattern) || typeof ref !== "string" || ref.length > BRANCH_MAX) return false;
+  const prefix = pattern.slice(0, -1);
+  return ref.startsWith(prefix) && ref.length > prefix.length && branchPartsOk(ref);
+}
+
 function githubDestFields(item) {
   const dest = {};
   for (const key of ["repo", "remote", "ref"]) {
     const v = String(item?.[key] || "").trim();
     if (v) dest[key] = v;
+  }
+  if (item?.refs != null && item.refs !== "") {
+    if (!isPushRefsPattern(item.refs)) {
+      throw new Error(`catalog github refs must be ${PUSH_REFS_PREFIX}* or a deeper prefix ending /*`);
+    }
+    dest.refs = item.refs;
   }
   const hasId = item?.repository_id != null && item?.repository_id !== "";
   const repository_id = hasId ? parseRepositoryId(item.repository_id) : null;
@@ -67,7 +205,7 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
-  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.refs || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
   }
@@ -587,6 +725,10 @@ export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
   }
+  const version = catalogSchemaVersion(catalog);
+  if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
+    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.join(" or ")}, not ${JSON.stringify(version)}`);
+  }
   const seen = new Set();
   const seenRole = new Set();
   const fileRoots = [];
@@ -617,6 +759,8 @@ export function assertCatalog(catalog) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
     row.egress = normalizeEgress(row.egress);
+    assertRowApprover(row, version);
+    assertRowLimits(row, version);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
       if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);

@@ -27,7 +27,9 @@
 //
 // Envelope policies, AXIS capability definitions and lease limits are read
 // on every call (envelope_policy.js, lease_cgroups.js), and the admission
-// rules judge every call, so none of them is part of a stamp.
+// rules judge every call, so none of them is part of a stamp. A row's own
+// `limits` are read on every call too, from the catalog in force, so a
+// lease's fit does not depend on them; they are in the row's digest.
 //
 // Three numbers are easy to mix up. `lease_epoch` (leases) is the version of
 // a lease's authority since its work started, and fences its receipts. A
@@ -40,7 +42,7 @@
 
 import { createHash } from "node:crypto";
 
-import { loadCatalogFile, normalizeAxis, normalizeEgress } from "./catalog.js";
+import { loadCatalogFile, narrowerApprover, normalizeAxis, normalizeEgress, rowApprover, rowLimits } from "./catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
@@ -140,15 +142,48 @@ function safeList(normalize, raw) {
   }
 }
 
-/** What a row grants, the fields a lease's fit depends on. */
+/** What a row grants, the fields a lease's fit depends on, and its limits.
+ *  A row without an approver rule or limits digests as it did before rows
+ *  had them. */
 function rowGrant(row) {
+  const approver = rowApprover(row);
+  const limits = rowLimits(row);
   return {
     envelope: Object.hasOwn(ENVELOPE_RANK, row?.envelope ?? "") ? row.envelope : "ReadOnly",
     egress: safeList(normalizeEgress, row?.egress),
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
     authority_boundary: row?.authority_boundary === true,
+    ...(approver ? { approver } : {}),
+    ...(limits ? { limits } : {}),
   };
+}
+
+/** Each limit either sets, at the lower value where both do; null when neither sets any. */
+export function lowerLimits(a, b) {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  const out = { ...a };
+  for (const [key, v] of Object.entries(b)) out[key] = Object.hasOwn(out, key) ? Math.min(out[key], v) : v;
+  return out;
+}
+
+/**
+ * The rows `catalog` has for `lease_id` and each lease above it, as their
+ * stamps name them, nearest first. A lease without a label (a subagent's,
+ * or a turn no row matched) adds none; neither does a label `catalog` no
+ * longer has, which leaseFits refuses on its own.
+ */
+export function leaseRows(store, catalog, lease_id) {
+  const rows = rowsByLabel(catalog);
+  const out = [];
+  let lease = lease_id ? (store?.get?.(lease_id) ?? null) : null;
+  for (let hops = 0; lease && hops < 64; hops += 1) {
+    const label = parseStamp(lease.authority_epoch)?.label;
+    if (label && rows.has(label)) out.push(rows.get(label));
+    lease = lease.parent_lease_id ? (store.get(lease.parent_lease_id) ?? null) : null;
+  }
+  return out;
 }
 
 /** A digest of what the row `label` grants in `catalog`, or null when there is no such row. */
@@ -224,8 +259,13 @@ export function overlapCatalogs(a, b) {
     .map((row) => {
       const mine = rowGrant(row);
       const other = rowGrant(theirs.get(row.label));
+      const { approver: _approver, limits: _limits, ...rest } = row;
+      const approver = narrowerApprover(mine.approver, other.approver);
+      const limits = lowerLimits(mine.limits, other.limits);
       return {
-        ...row,
+        ...rest,
+        ...(approver ? { approver } : {}),
+        ...(limits ? { limits } : {}),
         envelope: narrower(mine.envelope, other.envelope),
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),

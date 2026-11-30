@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { authorityConfigured, authorityDigest, loadAuthority } from "./authority_manifest.js";
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
-import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
+import { catalogSchemaVersion, defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
@@ -83,6 +83,14 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
   const catalogPath = catalogPathFromEnv(env, path);
   try {
     const catalog = loadCatalogFile(catalogPath);
+    const authority = authorityConfigured(env) ? loadAuthority(env) : null;
+    if (authority?.ok && authority.schema_version < catalogSchemaVersion(catalog)) {
+      // A process from before catalog version 2 accepts this manifest, and would drop what it does not know.
+      const msg = `catalog schema_version ${catalogSchemaVersion(catalog)} needs an authority manifest at schema_version ${catalogSchemaVersion(catalog)}, not ${authority.schema_version}`;
+      if (isProduction(env)) throw new Error(msg);
+      log(msg);
+      return null;
+    }
     const pin = verifyCatalogPin(catalogPath, { required: isProduction(env), env });
     if (pin.abort) {
       const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;

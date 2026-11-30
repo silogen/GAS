@@ -967,9 +967,10 @@ session lineage fields.
 The approver (`approver/`). On Linux it takes the approver from the kernel on
 its admin socket, and refuses an approve from the uid whose session asked
 (`self_approval`); on Windows the approver is the name `gas-approve` sends.
-The one approval by the session's own user is a plan on the requester socket,
-within `APPROVER_SELF_APPROVE` (off by default), recorded with
-`approver_role` `requester`. `approval` carries:
+The one approval by the session's own user is a plan, or a turn its catalog
+row holds when that row says `approver: self`, on the requester socket, within
+`APPROVER_SELF_APPROVE` (off by default), recorded with `approver_role`
+`requester`. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
   for a held page; `search` for a held query, §3.9.4; absent for a held turn), `session`, `turn`, for a turn
@@ -984,9 +985,17 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   (what it is asked under: the turn's catalog row as it is in force and the
   outside tools offered, §17; an edit of another row does not change it),
   and `requested_at`. A plan also
-  carries `classified` (what the user's request was classified as) and
-  `held` (whether the turn was held for a person), from which the approver
-  decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
+  carries `classified` (what the user's request was classified as),
+  `held` (whether the turn was held for a person) and `egress`. A turn and a
+  plan carry `approver_rule` (`self` \| `approvers`, the narrowest `approver`
+  of the turn's category and of the rows that held it, a row the catalog lacks
+  counting as `approvers`; null when none says) and `held_by` (what held the
+  turn: `row` for a `require_approval` row, `confirm` for DefenseClaw,
+  `envelope` for `WriteCapable`, `other`), from which the approver decides
+  whether its requester may approve it (`APPROVER_SELF_APPROVE`). The
+  approver's own log records that as `self_approvable`: `true`, or the reason
+  not (`self_approve_off`, `row_approvers`, `beyond_limit`, `beyond_request`,
+  `held`, `floor_hold`, `floor_publish`, `tainted`, `not_a_plan`).
   A held turn or a plan of a tainted session whose work's files changed under
   a taint not cleared (the session's own after `wrote`, or an earlier
   session's carried by files, §3.5) carries `changes`, what its approver was
@@ -1020,9 +1029,10 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   with `error` (asked again in the same way), `mint_failed`, `ran`, or a
   `block_reason`),
   `approver`, `approver_uid` and
-  `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
-  a question `approver_role` (`requester` for the developer whose session
-  asked, on the approver's requester socket; `approver` otherwise), `reason`,
+  `approver_source` (`kernel` \| `claimed`; null when expired), for a turn, a
+  call, a plan or a question `approver_role` (`requester` for the developer
+  whose session asked, on the approver's requester socket; `approver`
+  otherwise; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`. A turn or plan whose pending row had `changes`
   adds `changes_digest` and `advice_class`, the changes and DefenseClaw's
@@ -1064,7 +1074,14 @@ gateway hears of it, in the broker's own rows (§3.14):
 
 - **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
   `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,
-  `approver_source`, `expires_at`; `identity.session`.
+  `approver_source`, `approver_role` (`requester` \| `approver`; an approver
+  that sends none is `approver`), `expires_at`; `identity.session`. The
+  broker checks a `requester` record against the catalog it holds, whatever
+  the approver decided, and refuses one for a publish row
+  (`requester_publish`), for a row that says `approvers`, a held turn whose
+  row says nothing, or a plan a `require_approval` row covers without
+  `approver: self` (`requester_not_allowed`), or with no catalog
+  (`requester_no_catalog`); the approval is then not recorded.
 - **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
   `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
 
@@ -1564,7 +1581,7 @@ set. The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 | `envelope` | string \| omitted | The lease's envelope: `ReadOnly` \| `ExecuteLocal` \| `WriteCapable`. Omitted for a lease without one (root, legacy), which runs under ReadOnly. |
 | `policy_digest` | `sha256:<hex>` \| omitted | The AXIS policy the call was given: its envelope's pinned policy, composed with the lease's AXIS capabilities when it has some. Omitted when no policy verified; the call is then refused (`outcome=sandbox_error`). |
 | `policy_digest_reason` | string \| omitted | Set only when the call did not get the policy it was meant to, and says why: its turn's lease was minted ReadOnly because the policy of the envelope the turn was given did not verify (`envelope` is then `ReadOnly`), or its lease's own policy did not verify at the call. `policy_digest` is then ReadOnly's, or absent when even ReadOnly did not verify. `mismatch` (the policy does not match its pin), `skipped` (no pin), `unavailable`, `policy_missing`, `capabilities_invalid` (a capability the platform does not define, or a malformed capabilities file), `capabilities_<reason>` (the capabilities file fails its pin). |
-| `limits` | object \| omitted | The lease limits the call was given, those of its policy's envelope in the pinned `lease-limits.yaml`: `tasks`, `memory_mb` (no swap), `cpus`. Host AXIS applies them to the lease's cgroup; in the session sandbox the runner applies them to the call. A call they cannot be applied to is refused (`outcome=sandbox_error`) and never runs. Omitted where leases run without limits. |
+| `limits` | object \| omitted | The lease limits the call was given, those of its policy's envelope in the pinned `lease-limits.yaml`, each lowered to any its lease's catalog row or a row above it sets (`limits`): `tasks`, `memory_mb` (no swap), `cpus`. Host AXIS applies them to the lease's cgroup; in the session sandbox the runner applies them to the call. A call they cannot be applied to is refused (`outcome=sandbox_error`) and never runs. Omitted where leases run without limits. |
 
 ### `publish_scan` (export and git push)
 

@@ -249,6 +249,9 @@ function migrateApprovals(db) {
       PRIMARY KEY (approval_id, label)
     );
   `);
+  // Whether the session's own developer approved it (requester), or an approver.
+  const cols = new Set(db.prepare("PRAGMA table_info(approvals)").all().map((c) => c.name));
+  if (!cols.has("approver_role")) db.exec("ALTER TABLE approvals ADD COLUMN approver_role TEXT");
 }
 
 function parseApprovalRow(row) {
@@ -568,11 +571,11 @@ export class SqliteSink {
         this.#db
           .prepare(
             `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
-               approver_uid, approver_source, decided_at, recorded_at, expires_at)
+               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at)
              VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
-               @approver_uid, @approver_source, @decided_at, @recorded_at, @expires_at)`,
+               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at)`,
           )
-          .run({ ...row, labels: JSON.stringify(row.labels ?? []) });
+          .run({ ...row, approver_role: row.approver_role ?? null, labels: JSON.stringify(row.labels ?? []) });
         this.#insertEventInner({
           event: "axis.approval.recorded",
           time: row.recorded_at,
@@ -586,6 +589,7 @@ export class SqliteSink {
           approver: row.approver,
           approver_uid: row.approver_uid,
           approver_source: row.approver_source,
+          approver_role: row.approver_role ?? null,
           expires_at: row.expires_at,
         });
         return { ok: true, reason: null, approval: this.approval(row.approval_id) };

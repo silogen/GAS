@@ -48,6 +48,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
+import { isPushRefsPattern, pushRefsAllow } from "./catalog.js";
 import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress } from "./egress_inject.js";
 import { APPLY_STATUS, EFFECT_TYPE, GITHUB_CREDENTIAL_HANDLE, grantExpired } from "./effect_grant.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "./credential_proxy.js";
@@ -81,7 +82,8 @@ export function githubEgressItem(egress) {
   return egress.find((item) => item && item.audience === "github") || null;
 }
 
-/** Catalog dest. GATEWAY_PUBLISH_REPO, if set, must agree; it is not a dest source. */
+/** Catalog dest. GATEWAY_PUBLISH_REPO, if set, must agree; it is not a dest source.
+ *  The row's `refs` pattern rides along, unless GATEWAY_PUBLISH_REF pins one ref. */
 export function publishDestFrom(lease, env = process.env) {
   const item = githubEgressItem(lease?.egress);
   const catalogRepo = String(item?.repo || "").trim();
@@ -91,14 +93,29 @@ export function publishDestFrom(lease, env = process.env) {
   }
   const repo = catalogRepo;
   const remote = String(env.GATEWAY_PUBLISH_REMOTE || item?.remote || "").trim();
-  const ref = String(env.GATEWAY_PUBLISH_REF || item?.ref || "").trim();
+  const envRef = String(env.GATEWAY_PUBLISH_REF || "").trim();
+  const ref = envRef || String(item?.ref || "").trim();
+  const refs = envRef || item?.refs == null ? "" : item.refs;
   if (!repo || !remote || !ref) {
     return { ok: false, reason: "no_dest", repo: "", remote: "", ref: "" };
   }
   if (!SAFE_DEST.test(remote) || !SAFE_DEST.test(ref) || remote.startsWith("-") || ref.startsWith("-")) {
     return { ok: false, reason: "bad_dest", repo: "", remote: "", ref: "" };
   }
-  return { ok: true, reason: null, repo, remote, ref };
+  if (refs !== "" && !isPushRefsPattern(refs)) {
+    return { ok: false, reason: "bad_dest", repo: "", remote: "", ref: "" };
+  }
+  return { ok: true, reason: null, repo, remote, ref, ...(refs ? { refs } : {}) };
+}
+
+/** Where a `git push` lands: the catalog's ref, or the branch the push names
+ *  when the row's `refs` pattern allows it. Such a branch, if new, starts
+ *  from the catalog's ref (`base`). Anything else is left for
+ *  argvMatchesGrant to refuse. */
+export function pushDestFor(dest, parsed) {
+  if (!dest?.ok || !dest.refs || parsed?.argvRef !== true || parsed.ref === dest.ref) return dest;
+  if (!pushRefsAllow(dest.refs, parsed.ref)) return dest;
+  return { ...dest, ref: parsed.ref, base: dest.ref };
 }
 
 /** Agent `git push` may omit dest. If it names remote/ref they must equal the grant. */
@@ -516,7 +533,9 @@ export function commitManifest(repoDir, { command_id, paths, parent = null, trai
   }
 }
 
-/** Fetch catalog dest, parent that tip, commit freeze tree. No grant, no push. */
+/** Fetch catalog dest, parent that tip, commit freeze tree. No grant, no push.
+ *  A missing dest with a `base` (pushDestFor) is parented on the base's tip,
+ *  which must exist; the precondition stays "dest must not exist". */
 export async function buildPublishCommit({
   repoDir,
   dest,
@@ -540,10 +559,26 @@ export async function buildPublishCommit({
   if (!parented.ok) {
     return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
   }
+  const precondition = expectedOldFromParent(parented.parent);
+  let parent = parented.parent;
+  if (parent === null && dest.base && dest.base !== dest.ref) {
+    const baseTipRef = `${tipRef}-base`;
+    const fetchedBase = await fetchDest({
+      cwd: repoDir,
+      remote: gitRemoteForCatalogRepo(dest.repo),
+      ref: dest.base,
+      tipRef: baseTipRef,
+    });
+    const based = destParentAfterFetch(repoDir, fetchedBase, { tipRef: baseTipRef });
+    if (!based.ok || based.parent === null) {
+      return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
+    }
+    parent = based.parent;
+  }
   const built = commitManifest(repoDir, {
     command_id,
     paths,
-    parent: parented.parent,
+    parent,
     trailers,
   });
   if (!built.ok) {
@@ -551,18 +586,18 @@ export async function buildPublishCommit({
       ok: false,
       reason: built.reason,
       sha: null,
-      parent: parented.parent,
-      expected_old: expectedOldFromParent(parented.parent),
-      precondition: expectedOldFromParent(parented.parent),
+      parent,
+      expected_old: precondition,
+      precondition,
     };
   }
   return {
     ok: true,
     reason: null,
     sha: built.sha,
-    parent: parented.parent,
-    expected_old: expectedOldFromParent(parented.parent),
-    precondition: expectedOldFromParent(parented.parent),
+    parent,
+    expected_old: precondition,
+    precondition,
   };
 }
 

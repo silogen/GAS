@@ -1,0 +1,114 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// A catalog row's approver (catalog.js): who may approve what the row holds
+// and plans. Only at schema_version 2, only self or approvers, never self on
+// a row that holds work leaving the host, and a version 2 row names no field
+// GAS does not know.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  approverRuleFor,
+  assertCatalog,
+  egressLeavesHost,
+  loadCatalogFile,
+  narrowerApprover,
+  publishRow,
+  rowApprover,
+  shippedCatalogPath,
+} from "./catalog.js";
+
+const row = (extra = {}) => ({
+  role_id: 0,
+  label: "Development",
+  description: "d",
+  envelope: "ExecuteLocal",
+  authority_boundary: true,
+  approval: "allow",
+  egress: [],
+  ...extra,
+});
+const publish = (extra = {}) =>
+  row({
+    role_id: 1,
+    label: "Publish",
+    envelope: "WriteCapable",
+    approval: "require_approval",
+    egress: [{ audience: "github", scopes: ["repo.push"] }],
+    ...extra,
+  });
+const v2 = (...rows) => ({ schema_version: 2, rows });
+
+test("approver: self, approvers or absent loads at schema_version 2", () => {
+  for (const approver of ["self", "approvers", undefined]) {
+    const c = assertCatalog(v2(row(approver ? { approver } : {})));
+    assert.equal(rowApprover(c.rows[0]), approver ?? null);
+  }
+  assert.equal(rowApprover(assertCatalog(v2(row(), publish({ approver: "approvers" }))).rows[1]), "approvers");
+});
+
+test("any other approver is refused, and the error names the row", () => {
+  for (const approver of ["Self", "requester", "", null, 1, ["self"], { self: true }]) {
+    assert.throws(() => assertCatalog(v2(row({ approver }))), /catalog Development approver must be self\|approvers/, JSON.stringify(approver));
+  }
+});
+
+test("a row that holds work leaving the host for approval cannot say self", () => {
+  assert.throws(() => assertCatalog(v2(row(), publish({ approver: "self" }))), /catalog Publish holds work that leaves the host/);
+  const mail = publish({ label: "Mail", egress: [{ audience: "mail", slot: "m", from: "a@example.com", to: "b@example.com" }], approver: "self" });
+  assert.throws(() => assertCatalog(v2(row(), mail)), /catalog Mail holds work that leaves the host/);
+  // Held, but nothing leaves: the row may be its requester's.
+  assert.equal(assertCatalog(v2(row({ approval: "require_approval", approver: "self" }))).rows[0].approver, "self");
+  // Leaves, but not held for approval: what holds it is not this row.
+  assert.equal(assertCatalog(v2(publish({ role_id: 0, approval: "allow", approver: "self" }))).rows[0].approver, "self");
+});
+
+test("approver needs schema_version 2; an unknown version, or an unknown field on a version 2 row, refuses the catalog", () => {
+  assert.throws(() => assertCatalog({ rows: [row({ approver: "self" })] }), /catalog Development approver needs schema_version 2/);
+  assert.throws(() => assertCatalog({ schema_version: 1, rows: [row({ approver: "approvers" })] }), /approver needs schema_version 2/);
+  for (const v of [0, 3, "2", null]) assert.throws(() => assertCatalog({ schema_version: v, rows: [row()] }), /catalog schema_version must be 1 or 2/, String(v));
+  assert.throws(() => assertCatalog(v2(row({ approvr: "self" }))), /catalog Development: approvr is not a row field/);
+  // Version 1 stays as it was: a field GAS does not read is ignored.
+  assert.equal(assertCatalog({ rows: [row({ comment: "x" })] }).rows.length, 1);
+});
+
+test("the shipped catalogs: interactive names its rules at version 2, production is unchanged", () => {
+  const interactive = loadCatalogFile(shippedCatalogPath("interactive"));
+  assert.equal(interactive.schema_version, 2);
+  assert.deepEqual(Object.fromEntries(interactive.rows.map((r) => [r.label, r.approver])), {
+    Investigation: "self",
+    Development: "self",
+    Research: "self",
+    Publish: "approvers",
+  });
+  const production = loadCatalogFile(shippedCatalogPath("production"));
+  assert.equal(production.schema_version, undefined);
+  assert.ok(production.rows.every((r) => rowApprover(r) === null));
+});
+
+test("the narrowest rule wins: approvers, then none, then self; a label the catalog lacks is approvers'", () => {
+  assert.equal(narrowerApprover("self", "approvers"), "approvers");
+  assert.equal(narrowerApprover("self", null), null);
+  assert.equal(narrowerApprover(null, "approvers"), "approvers");
+  assert.equal(narrowerApprover("self", "self"), "self");
+  const c = assertCatalog(v2(row({ approver: "self" }), publish({ approver: "approvers" }), row({ role_id: 2, label: "Research" })));
+  assert.equal(approverRuleFor(c, ["Development"]), "self");
+  assert.equal(approverRuleFor(c, ["Development", "Publish"]), "approvers");
+  assert.equal(approverRuleFor(c, ["Development", "Research"]), null);
+  assert.equal(approverRuleFor(c, ["Development", "Nowhere"]), "approvers");
+  assert.equal(approverRuleFor(c, [null, undefined]), null);
+  assert.equal(approverRuleFor(null, ["Development"]), "approvers");
+});
+
+test("publishRow and egressLeavesHost: a push or a mail, not a fetch or a search", () => {
+  assert.equal(publishRow(publish()), true);
+  assert.equal(publishRow(publish({ approval: "allow" })), false);
+  assert.equal(publishRow(row({ approval: "require_approval" })), false);
+  assert.equal(egressLeavesHost([{ audience: "github" }]), true);
+  assert.equal(egressLeavesHost(["mail"]), true);
+  assert.equal(egressLeavesHost([{ audience: "web" }, { audience: "search" }, { audience: "registry" }]), false);
+  assert.equal(egressLeavesHost(null), false);
+});

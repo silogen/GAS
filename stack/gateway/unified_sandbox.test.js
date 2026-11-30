@@ -18,6 +18,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { callLimits } from "./tool_plane/session_sandbox.js";
 import { policyPathForEnvelope, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
@@ -123,6 +124,56 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
     ]);
     assert.equal(started.d, digestFile(join(HALO, "lease-limits.yaml")));
   });
+});
+
+async function catalogWithLimits(dir, label, limits) {
+  const raw = JSON.parse(await readFile(defaultCatalogPath(), "utf8"));
+  raw.schema_version = 2;
+  raw.rows = raw.rows.map((r) => (r.label === label ? { ...r, limits } : r));
+  const path = join(dir, "catalog.json");
+  await writeFile(path, JSON.stringify(raw, null, 2));
+  return path;
+}
+
+test("unified + sandbox: a row's limits lower its lease's, and another row's call keeps the platform's", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-lim-"));
+  try {
+    const catalog = await catalogWithLimits(dir, "Testing", { cpus: 2, memory_mb: 4096 });
+    await withGateway(
+      async ({ gw, helper }) => {
+        await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+        const a = await gw.runTool("ls -la");
+        await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+        const b = await gw.runTool("pytest -q");
+        const lowered = { ...LIMITS.get("ExecuteLocal"), cpus: 2, memory_mb: 4096 };
+        assert.deepEqual([a.event.limits, b.event.limits], [LIMITS.get("ReadOnly"), lowered]);
+        const execs = helper.calls.filter((c) => c.op === "exec");
+        assert.deepEqual(execs.map((c) => c.limits), [callLimits(LIMITS.get("ReadOnly")), callLimits(lowered)]);
+      },
+      { AXIS_CATALOG: catalog },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified + sandbox: a row that asks more than the platform gives is refused and nothing runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-lim-"));
+  try {
+    const catalog = await catalogWithLimits(dir, "Testing", { memory_mb: LIMITS.get("ExecuteLocal").memory_mb + 1 });
+    await withGateway(
+      async ({ gw, helper }) => {
+        await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+        const r = await gw.runTool("pytest -q");
+        assert.equal(r.event.limits, undefined);
+        assert.match(JSON.stringify(r), /limits_unavailable.*catalog Testing limits memory_mb/);
+        assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
+      },
+      { AXIS_CATALOG: catalog },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("unified + sandbox: with classification off, the root lease runs under ReadOnly, not AXIS_POLICY", async () => {

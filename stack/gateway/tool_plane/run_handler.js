@@ -47,6 +47,7 @@ import {
   expectedOldFromParent,
   parseWorkspaceExport,
   publishDestFrom,
+  pushDestFor,
   publishRepoPath,
   pushGrantedSha,
   readExportFiles,
@@ -970,7 +971,7 @@ export async function handleRun({
     return refuseEgress(hop.reason === "parse" ? "parse" : lease?.egress?.length ? "no_push_egress" : "no_egress");
   }
   if (hop.action === "inject") {
-    const dest = publishDestFrom(lease, env);
+    const dest = pushDestFor(publishDestFrom(lease, env), hop.parsed);
     const commandId = receipt?.command_id || `run:${identity.session}:${seq}`;
     const campaign_id = identity.lineage.campaign_id || lease?.lease_id;
     const repoDir = publishRepoPath(stateRoot, env);
@@ -1015,23 +1016,35 @@ export async function handleRun({
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
     const testSeam = Boolean(destFetch || egressForward);
     // Fetch only: the broker checks this run's frozen export and live writer.
-    const fetchIssued = await resolveApplyTicket(handle, env, {
-      issueTicket,
-      testSeam,
-      scope: { purpose: "fetch", command_id: commandId, campaign_id },
-    });
+    const fetchTicket = () =>
+      resolveApplyTicket(handle, env, {
+        issueTicket,
+        testSeam,
+        scope: { purpose: "fetch", command_id: commandId, campaign_id },
+      });
+    const fetchIssued = await fetchTicket();
     if (!fetchIssued.ok) {
       return refuseEgress(fetchIssued.reason === "no_proxy" || fetchIssued.reason === "no_ticket_sock" ? "no_credential" : null);
     }
     const proxyUrl = credentialProxyUrl(env) || undefined;
     const ticketSock = credentialTicketSock(env) || undefined;
+    // A ticket ends with its git call; a new branch's base fetch asks for another.
+    let unusedTicket = fetchIssued.ticket;
     const built = await buildPublishCommit({
       repoDir,
       dest,
       command_id: commandId,
       paths: frozen.manifest,
-      fetchDest: (ctx) =>
-        (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl, ticketSock }),
+      fetchDest: async (ctx) => {
+        let ticket = unusedTicket;
+        unusedTicket = null;
+        if (!ticket) {
+          const again = await fetchTicket();
+          if (!again.ok) return { code: 1, stdout: "", stderr: "no fetch ticket", stdoutRaw: "", stderrRaw: "no fetch ticket" };
+          ticket = again.ticket;
+        }
+        return (destFetch || githubFetchRef)(ticket, { ...ctx, proxyUrl, ticketSock });
+      },
       trailers: {
         "GAS-Command": commandId,
         "GAS-Publish-Lease": lease.lease_id,

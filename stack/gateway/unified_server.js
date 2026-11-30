@@ -180,7 +180,7 @@ import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
-import { catalogRoleHelp } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -201,7 +201,7 @@ import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary,
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
-import { authorityCatalog, parseStamp, toolId } from "../shared/authority_epoch.js";
+import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
@@ -222,6 +222,7 @@ import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
 // Held catalog labels an approver can release. unknown_catalog_row is not one.
 const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm", "cross_check_unconfirmed"]);
+const HELD_BY = Object.freeze({ catalog_require_approval: "row", consult_confirm: "confirm" });
 // How a plan can end other than approved (gateway/planning.js planMessage).
 const PLAN_DECISIONS = new Set(["denied", "expired", "unavailable"]);
 
@@ -1115,6 +1116,23 @@ export function createUnifiedGateway({
     };
   }
 
+  // Who may approve what a turn holds or plans (approver/server.js
+  // selfApprovable): the approver rule of its rows as the catalog is in force,
+  // and what held it. A row's own hold is `row`, or `envelope` for a
+  // WriteCapable turn; anything else, such as a DefenseClaw confirm, a policy
+  // engine's.
+  function approverTerms(cls) {
+    const catalog = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+    const holding = (cls?.decisions ?? []).filter((d) => d.action === "require_approval");
+    const by = new Set(holding.map((d) => HELD_BY[d.reason] ?? "other"));
+    if (by.size === 0 && cls?.approval === "require_approval") by.add("other");
+    if (cls?.envelope === "WriteCapable") by.add("envelope");
+    return {
+      approver_rule: approverRuleFor(catalog, [cls?.category, ...holding.map((d) => d.label)]),
+      held_by: [...by].sort(),
+    };
+  }
+
   function requestTurnApproval(turn, heldLeaseId) {
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.category === "consult_veto") return;
@@ -1138,6 +1156,7 @@ export function createUnifiedGateway({
       requester: requester(),
       taint: taintSummary(identity.taint),
       authority_id: authorityOf(cls.category),
+      ...approverTerms(cls),
       requested_at: Date.now() / 1000,
     };
     const ask = (pages) => {
@@ -1331,6 +1350,7 @@ export function createUnifiedGateway({
       approver: d.approver ?? null,
       approver_uid: d.approver_uid ?? null,
       approver_source: d.approver_source ?? null,
+      approver_role: d.approver_role ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
@@ -1394,6 +1414,7 @@ export function createUnifiedGateway({
       approver: d.approver ?? null,
       approver_uid: d.approver_uid ?? null,
       approver_source: d.approver_source ?? null,
+      approver_role: d.approver_role ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       run_seq: result === held ? null : result.event.command?.seq ?? null,
@@ -1438,6 +1459,8 @@ export function createUnifiedGateway({
       category: cls?.category ?? null,
       classified: classified ?? null,
       held: cls?.approval === "require_approval" || (cls?.decisions ?? []).some((x) => APPROVABLE.has(x.reason)),
+      ...approverTerms(cls),
+      egress: cls?.egress ?? [],
       via,
       held_lease_id: identity.turnLeaseId ?? null,
       requester: requester(),
@@ -2840,8 +2863,10 @@ export function createUnifiedGateway({
           env,
           leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
         );
-        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
-        const limits = leaseLimitsFor(env, sel.envelope);
+        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's,
+        // lowered by any the rows of the lease and those above it set.
+        const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+        const limits = leaseLimitsFor(env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
         call.lineage.limits = limits.values;
         const runExec =
           execImpl ||

@@ -185,7 +185,13 @@ for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 
 **GitHub App publish.** The credential proxy mints an installation token scoped
 with `repository_ids` to the catalog dest. The Publish github egress row needs
-`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`.
+Optional `refs: "agent/*"` (or a deeper prefix such as `agent/fixes/*`) also
+lets a push name a branch under that prefix, one per task, instead of `ref`:
+`git push origin agent/fix-42`. A new branch starts from `ref`'s tip and must
+not exist yet when the push lands; any other branch is refused (`argv_dest`). A
+pattern outside `agent/` is refused at load, so none reaches `main`.
+`GATEWAY_PUBLISH_REF`, if set, pins the one ref and drops `refs`. One
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
@@ -324,9 +330,26 @@ set is the catalog's: measure it on the interactive one with
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
-upgrade keeps it, and the plan shows it. A push's plan stays an approver's
-(Publish holds for approval; `APPROVER_SELF_APPROVE` in
-[README.md](./README.md)).
+upgrade keeps it, and the plan shows it. The interactive catalog's rows say
+who approves them (`approver`, at `schema_version` 2): Investigation,
+Development and Research are `self`, so their plans are the developer's within
+`--self-approve`; Publish is `approvers`, and a push's plan stays an
+approver's whatever `--self-approve` says (`APPROVER_SELF_APPROVE` in
+[README.md](./README.md)). A catalog at `schema_version` 2 needs its authority
+manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
+installer, and the gateway under the production profile, refuse it under a
+manifest at 1, which a GAS from before the field would read without the rule.
+
+A row at `schema_version` 2 may also set `limits`, any of `cpus`,
+`memory_mb` and `tasks`, to run its leases under less than the platform's
+`lease-limits.yaml` gives its envelope: `"limits": { "cpus": 2, "memory_mb":
+4096 }`. Each call takes the lowest of the platform's limits, its lease's
+row and the rows of the leases above it. Limits only lower: a call on a row
+that asks more than the platform gives that row's envelope is refused
+(`limits_unavailable`), and so is one on a platform that sets no limits.
+`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest. A
+row with `authority_boundary: false` gets no lease of its own as one more of
+a turn's labels, so there its limits apply only when it is the turn's row.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes

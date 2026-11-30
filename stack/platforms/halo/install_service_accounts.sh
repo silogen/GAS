@@ -622,6 +622,19 @@ if [ -n "$CATALOG" ]; then
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
     || die "$CATALOG is not a catalog GAS loads"
 fi
+# A catalog at schema_version 2 (a row's approver) is signed into a manifest at
+# 2, which a broker or gateway from before that version refuses.
+kept_catalog="${CATALOG:-$ETC/catalog.json}"
+if [ -s "$kept_catalog" ]; then
+  "$NODE" --input-type=module -e "
+    import { loadAuthority } from '$STACK/shared/authority_manifest.js';
+    import { catalogSchemaVersion, loadCatalogFile } from '$STACK/shared/catalog.js';
+    const v = catalogSchemaVersion(loadCatalogFile(process.argv[1]));
+    const a = loadAuthority({ GAS_AUTHORITY_MANIFEST: process.argv[2], GAS_AUTHORITY_ANCHORS: process.argv[3] });
+    if (a.schema_version < v) { console.error('catalog schema_version ' + v + ', manifest schema_version ' + a.schema_version); process.exit(1); }" \
+    "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
+    || die "$kept_catalog needs an authority manifest at its schema_version: sign it again (scripts/sign_authority_manifest.mjs)"
+fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
   [ -s "$dest_catalog" ] || die "the App needs a catalog whose github egress row has a repository_id: --publish-repo, --publish-repository-id and --publish-ref, or --catalog <file>"
