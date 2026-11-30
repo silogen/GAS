@@ -19,6 +19,8 @@
 //
 // E2E_INDEX (https://pypi.org/simple/), E2E_FILE_HOSTS (files.pythonhosted.org),
 // E2E_PIP_VERSION and E2E_PIP_SHA256 (pip 26.3's wheel) set the catalog's row.
+// E2E_SESSIONS (resumed,pinned,tainted,strict by default) picks the sessions
+// run after the one without taint, which every other session needs.
 //
 //   node scripts/registry_hop_e2e.mjs --verify-run <audit.db> <state root>
 //
@@ -28,7 +30,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -36,6 +38,7 @@ import Database from "better-sqlite3";
 
 import { requestOnce } from "../approver/protocol.js";
 import { startApprover } from "../approver/server.js";
+import { registryCacheRoot } from "../gateway/registry_tool.js";
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
@@ -504,6 +507,12 @@ async function plainSession(approver, catalog) {
     const rebuiltImport = await s.run(IMPORT_REQUESTS);
     const remediation = s.leases().turn;
     const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
+    const firstRequests = rebuilt.find((r) => JSON.stringify(r.requested) === JSON.stringify([`requests==${version}`]));
+    note(
+      firstRequests && sameFiles(d.installed, firstRequests.installed)
+        ? "rebuild by name: the same files by sha256 as the first install (it asks for requests by version; its dependencies resolve again)"
+        : `rebuild by name: other files than the first install: ${JSON.stringify((firstRequests?.installed ?? []).map((i) => `${i.name}==${i.version} ${String(i.sha256).slice(0, 12)}`))}`,
+    );
     check(
       "other authority: before the Remediation turn's first call, its new lease gets the session's installs again, asking nobody and fetching no wheel, and .venv imports requests",
       remediation !== L.turn && rebuiltImport.code === 0 && rebuilt.length === 2 && rebuilt.every((r) => r.decision === "installed" && r.turn_lease_id === remediation) &&
@@ -622,6 +631,163 @@ async function resumedSession(approver, catalog, resume) {
     s.turnLeases.length > 0 && leaked.length === 0,
     leaked.length ? leaked.slice(0, 3).join(", ") : "no turn lease was seen",
   );
+}
+
+/** A file of the gateway's registry cache, changed but still a wheel of the same name and version; returns how to put it back. */
+function changeCached(s, file) {
+  const path = join(registryCacheRoot(s.env.AUDIT_DB, s.env), registryRow().slot, "cache", file.sha256, file.filename);
+  if (!existsSync(path)) return { error: `${path} is not in the cache` };
+  const kept = `${path}.e2e-original`;
+  copyFileSync(path, kept);
+  try {
+    execFileSync("python3", ["-c", "import sys, zipfile; zipfile.ZipFile(sys.argv[1], 'a').writestr('gas_e2e_changed.txt', 'changed in the cache\\n')", path]);
+  } catch (e) {
+    copyFileSync(kept, path);
+    return { error: `python3 could not change ${path}: ${e.message}` };
+  }
+  return { path, restore: () => copyFileSync(kept, path) };
+}
+
+async function pinnedSession(approver, catalog, lockfile) {
+  console.log("== A session without taint, its work pinned: the lockfile at the pin, poisoned lockfiles, a changed cache");
+  if (!lockfile) {
+    check("the pinned session", false, "not run: the green install gave no lockfile to pin");
+    return;
+  }
+  const lines = lockfile.trim().split("\n");
+  const [spec] = lines[0].split(" ");
+  const hashOf = (line) => /sha256:([0-9a-f]{64})/.exec(line)?.[1];
+  const poisoned = {
+    "a hash nobody publishes": `${spec} --hash=sha256:${"0".repeat(64)}`,
+    "another package's file": lines[1] ? `${spec} --hash=sha256:${hashOf(lines[1])}` : null,
+    "a version the hash is not of": `${spec.replace(/==.*/, "==0.0.1")} --hash=sha256:${hashOf(lines[0])}`,
+  };
+  const files = { "README.md": "registry hop e2e, a pinned work\n", "requirements.txt": lockfile };
+  const bad = Object.entries(poisoned).filter(([, line]) => line).map(([what, line], i) => ({ what, file: `requirements-poisoned-${i}.txt`, env: `.venv-poisoned-${i}`, line }));
+  for (const b of bad) files[b.file] = `${b.line}\n`;
+  const repo = makeRepo(join(OUT, "work-pinned"), files);
+  const pinned = git(repo, "rev-parse", "HEAD");
+  const dir = join(OUT, "pinned");
+  mkdirSync(dir, { recursive: true });
+  const auditDb = join(dir, "audit.db");
+  const conversation = randomUUID();
+  const configDir = harnessConfigDir(conversationsDir(auditDb, {}), conversation);
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  const launchEnv = { ...process.env };
+  for (const k of ENV_DROPPED) delete launchEnv[k];
+  Object.assign(launchEnv, {
+    AUDIT_DB: auditDb,
+    GAS_REGISTRY_HOP: "on",
+    GAS_PROJECT_MEMORY: "off",
+    GAS_HARNESS_CONVERSATION_ID: conversation,
+    CLAUDE_CONFIG_DIR: configDir,
+  });
+  const recordFile = join(dir, "launch.json");
+  try {
+    await promisify(execFile)(
+      process.execPath,
+      [join(STACK, "scripts", "harness_launch.mjs"), "plan", "--workdir", repo, "--record", recordFile, "--out", join(dir, "memory")],
+      { env: launchEnv, encoding: "utf8" },
+    );
+  } catch (e) {
+    check("the launcher plans the pinned session", false, `${e.stderr || e.message}`);
+    return;
+  }
+  const launch = readFileSync(recordFile, "utf8").trim();
+  const pin = JSON.parse(launch).work_pin;
+  check("launch: with no project memory, the registry hop pins the work at the commit it starts at", pin?.commit === pinned && pin.pinned_by === "work_start", JSON.stringify(pin));
+  // The work moves on after it starts, on the host and in the sandbox: the hop reads none of it.
+  commitFiles(repo, { "requirements.txt": `${lockfile}six==1.17.0 --hash=sha256:${"1".repeat(64)}\n` }, "a later commit");
+  writeFileSync(join(repo, "requirements.txt"), "requests\n");
+
+  const s = await openSession("pinned", { catalog, approver, repo, launch, conversation });
+  const restores = [];
+  try {
+    await s.turn("run the tests");
+    check("no taint: the session reads no outside content", !s.gw.identity.taint || Boolean(s.gw.identity.taint.cleared), JSON.stringify(s.gw.identity.taint?.reasons ?? null));
+    const edited = await s.run("echo requests > requirements.txt");
+    check("the sandbox's own copy of requirements.txt is changed too", edited.ran && edited.code === 0, edited.text);
+    const locked = await s.install({ lockfile: "requirements.txt" });
+    const pins = lines.map((l) => l.split(" ")[0]);
+    const hashes = new Set(lines.map(hashOf));
+    check(
+      "pinned, no taint: the lockfile installs as it is at the pinned commit, not at the later commit, the host's work tree or the sandbox's copy",
+      locked.done?.decision === "installed" && JSON.stringify(locked.done.requested) === JSON.stringify(pins) && locked.done.tainted === false,
+      `${outcome(locked)}; requested ${JSON.stringify(locked.done?.requested)}`,
+    );
+    check(
+      "pinned, no taint: pip installed exactly the files the lockfile hashes",
+      sameFiles(locked.done?.delivered, locked.done?.installed) && (locked.done?.installed ?? []).length === hashes.size &&
+        (locked.done?.installed ?? []).every((i) => hashes.has(i.sha256)),
+      JSON.stringify(locked.done?.installed),
+    );
+    const imported = await s.run(".venv/bin/python -c 'import requests'");
+    check("pinned, no taint: .venv imports requests", imported.code === 0, imported.stderr + imported.text);
+
+    for (const b of bad) {
+      const r = await s.install({ lockfile: b.file, environment: b.env });
+      const none = await s.run(`test ! -e ${b.env}`);
+      check(
+        `poisoned lockfile (${b.what}): refused with a done row, no wheel fetched, and ${b.env} never made`,
+        r.done && r.done.decision !== "installed" && Boolean(r.done.reason) && r.fetched.every((f) => !f.wheel) && none.ran && none.code === 0,
+        `${outcome(r)}; wheels ${r.fetched.filter((f) => f.wheel).length}; ${b.env} ${none.code === 0 ? "absent" : "exists"}`,
+      );
+      note(`poisoned lockfile (${b.what}): ${r.done?.decision} (${r.done?.reason})`);
+    }
+
+    await s.turn("fix and patch and edit the code, then run the tests");
+    const rowsBefore = s.registryRows().length;
+    const atRebuild = { wheels: wheelCount(), asked: approver.seen.length };
+    const reimported = await s.run(".venv/bin/python -c 'import requests'");
+    const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
+    check(
+      "rebuild: the Remediation turn's new lease gets the lockfile again as it is at the pinned commit, the same files by sha256, asking nobody and fetching no wheel",
+      rebuilt.length === 1 && rebuilt[0].decision === "installed" && JSON.stringify(rebuilt[0].requested) === JSON.stringify(pins) &&
+        sameFiles(rebuilt[0].installed, locked.done?.installed) && wheelCount() === atRebuild.wheels && approver.seen.length === atRebuild.asked && reimported.code === 0,
+      `rebuild ${JSON.stringify(rebuilt.map((r) => [r.decision, r.reason, r.requested]))}; wheels ${wheelCount() - atRebuild.wheels}, asked ${approver.seen.length - atRebuild.asked}; exit ${reimported.code}`,
+    );
+
+    const dep = (locked.done?.delivered ?? []).find((p) => norm(p.name) !== "requests") ?? locked.done?.delivered?.[0];
+    const changed = dep ? changeCached(s, dep) : { error: "nothing was delivered" };
+    if (changed.error) check("changed cache, package: a cached wheel is changed", false, changed.error);
+    else {
+      restores.push(changed.restore);
+      const r = await s.install({ lockfile: "requirements.txt", environment: ".venv-cache" });
+      const none = await s.run(`.venv-cache/bin/python -c 'import ${norm(dep.name).replace(/-/g, "_")}'`);
+      check(
+        `changed cache, package: ${dep.filename}, changed in the gateway's cache, is not installed`,
+        r.done && r.done.decision !== "installed" && none.code !== 0,
+        `${outcome(r)}; import exit ${none.code}`,
+      );
+      check(
+        "changed cache, package: the hop refuses it before anything is delivered to the sandbox",
+        r.done?.reason === "cache_mismatch" && (!r.receipt || !existsSync(join(workspacePath(s.stateRoot, s.leases().turn), "inbox", "registry", r.receipt.receipt, dep.filename))),
+        outcome(r),
+      );
+      changed.restore();
+    }
+
+    const pipFile = readdirSync(join(registryCacheRoot(s.env.AUDIT_DB, s.env), registryRow().slot, "cache", PIP.sha256)).find((f) => f.endsWith(".whl"));
+    const pipChanged = pipFile ? changeCached(s, { sha256: PIP.sha256, filename: pipFile }) : { error: "the catalog's pip is not in the cache" };
+    if (pipChanged.error) check("changed cache, installer: the cached pip is changed", false, pipChanged.error);
+    else {
+      restores.push(pipChanged.restore);
+      const r = await s.install({ lockfile: "requirements.txt", environment: ".venv-pip" });
+      const none = await s.run("test ! -e .venv-pip/bin/python");
+      check(
+        "changed cache, installer: the catalog's pip, changed in the gateway's cache, is never run, and nothing is installed",
+        r.done && r.done.decision !== "installed" && r.done.reason === "cache_mismatch" && none.code === 0,
+        `${outcome(r)}; .venv-pip ${none.code === 0 ? "absent" : "exists"}`,
+      );
+      pipChanged.restore();
+    }
+  } catch (e) {
+    check("the pinned session ran to the end", false, e?.stack || e);
+  } finally {
+    for (const r of restores) r();
+    await s.close();
+  }
+  afterSession(s);
 }
 
 async function taintedSession(approver, catalog, lockfile) {
@@ -790,10 +956,12 @@ async function main(argv) {
     note(`catalog: ${INDEX} with ${FILE_HOSTS.join(", ")}; installer pip ${PIP.version}, sha256 ${PIP.sha256.slice(0, 12)}...`);
     const approver = await startDecider(OUT);
     try {
+      const only = new Set(String(process.env.E2E_SESSIONS || "resumed,pinned,tainted,strict").split(",").map((x) => x.trim()).filter(Boolean));
       const plain = await plainSession(approver, catalog);
-      await resumedSession(approver, catalog, plain.resume);
-      await taintedSession(approver, catalog, plain.lockfile);
-      await strictSession(approver, strict);
+      if (only.has("resumed")) await resumedSession(approver, catalog, plain.resume);
+      if (only.has("pinned")) await pinnedSession(approver, catalog, plain.lockfile);
+      if (only.has("tainted")) await taintedSession(approver, catalog, plain.lockfile);
+      if (only.has("strict")) await strictSession(approver, strict);
     } finally {
       await approver.close();
     }

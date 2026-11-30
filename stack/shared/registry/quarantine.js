@@ -8,12 +8,14 @@
 // one the resolver read), and the screening stage, a pass-through until
 // artifact screening exists. Checked files are kept in a cache keyed by
 // their sha256, and verdicts by sha256 and rules version, so a later session
-// neither fetches nor screens the same file again until the rules change.
+// neither fetches nor screens the same file again until the rules change. A
+// cached file is hashed again each time it is taken: the installer runs from
+// it, before pip's own hash check.
 // Nothing here reaches the sandbox until deliver() copies it into the turn
 // lease's inbox.
 
-import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { compareVersions, parseVersion } from "./pep440.js";
@@ -31,6 +33,12 @@ export function limitsFor(registry, key) {
 }
 
 const sameList = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+
+async function fileSha256(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
 
 export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
   const dirs = { incoming: join(root, "incoming"), cache: join(root, "cache"), verdicts: join(root, "verdicts") };
@@ -70,6 +78,9 @@ export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
       mkdirSync(join(dirs.cache, sha256), { recursive: true, mode: 0o700 });
       renameSync(incoming, cached);
       fetched = true;
+    } else if ((await fileSha256(cached)) !== sha256) {
+      renameSync(cached, join(dirs.incoming, `${sha256}.changed.${randomUUID()}`));
+      throw refuse("cache_mismatch", `${filename} in the cache is not the file its sha256 names, so nothing is delivered; it is set aside, and the next install fetches it again`);
     }
     const findings = [];
     let facts = null;
