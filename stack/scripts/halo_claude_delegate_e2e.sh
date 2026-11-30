@@ -21,7 +21,10 @@
 # ask for run without an authority, since a catalog role's run writes in that
 # role's own lease directory, whose files do not come back.
 # Inference as in halo_claude_unified_e2e.sh: the AMD gateway in ANTHROPIC_*
-# (GW_ENV), forced frontier. CLAUDE_MODEL picks the model for both.
+# (GW_ENV), forced frontier. CLAUDE_MODEL (default claude-sonnet-4.6) is the
+# model Claude Code asks for, the one the gateway sends upstream, and the
+# subagents'. The policy engines default to the AMD rules alone
+# (GAS_POLICY_ENGINES=defenseclaw,amd with DefenseClaw running adds it).
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
@@ -44,6 +47,12 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1
 # A delegate call lasts as long as its subagent works.
 export MCP_TOOL_TIMEOUT="${MCP_TOOL_TIMEOUT:-600000}"
 export GAS_DELEGATE=on
+# Claude Code runs here on the host, as in halo_claude_unified_e2e.sh.
+export HARNESS_IN_VM=0
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
+# Claude Code builds its request for the model it asks for; the gateway only
+# renames it upstream, so the two must be the same model.
+MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 # shellcheck source=./tool_gating.env.sh
 source "$HERE/tool_gating.env.sh"
 
@@ -55,10 +64,10 @@ PORT="${GATEWAY_PORT:-$(node -e 'const s = require("net").createServer(); s.list
 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
 LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
 LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" \
-FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" \
+FRONTIER_MODEL="$MODEL" \
 FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \
 FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
-GAS_DELEGATE_MODEL="${CLAUDE_MODEL:-}" GAS_DELEGATE_TIMEOUT_MS="${GAS_DELEGATE_TIMEOUT_MS:-300000}" \
+GAS_DELEGATE_MODEL="$MODEL" GAS_DELEGATE_TIMEOUT_MS="${GAS_DELEGATE_TIMEOUT_MS:-300000}" \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 50); do
@@ -82,7 +91,7 @@ cat > "$D/.mcp.json" <<JSON
 JSON
 
 run_turn() {  # $1 = transcript file, $2 = prompt
-  (cd "$D" && timeout 600 claude -p "$2" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
+  (cd "$D" && timeout 600 claude -p "$2" --model "$MODEL" \
     --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
     --mcp-config "$D/.mcp.json" --max-turns 8 --output-format stream-json --verbose > "$1" 2>&1)
   node -e '

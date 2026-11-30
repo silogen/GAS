@@ -100,13 +100,19 @@ const ownLeases = (sub) => {
   return out;
 };
 const level1 = starts.filter((s) => s.depth === 1);
-// The parent's turns, in order: the leases its subagents hang off.
-const turns = [...new Set(level1.map((s) => s.parent_lease_id))];
 const inTurn = (turn, ...rel) => join(workspacePath(stateRoot, turn), ...rel);
+const uses = transcripts.map((path) => (existsSync(path) ? toolUses(path) : []));
+// Each of the parent's turns with the subagents its delegate calls started, in
+// order. A turn that asks for the same authority as the one before keeps that
+// turn's lease (GAS_TURN_LEASE), so turns are told apart by their calls, not
+// by the lease their subagents hang off.
+const delegateCalls = uses.map((names) => names.filter((n) => n === "mcp__axis__delegate").length);
+let started = 0;
+const perTurn = delegateCalls.map((n) => level1.slice(started, (started += n)));
+const turns = perTurn.map((subs) => subs[0]?.parent_lease_id ?? null);
 
 console.log("== The parent's transcripts");
-transcripts.forEach((path, i) => {
-  const names = existsSync(path) ? toolUses(path) : [];
+uses.forEach((names, i) => {
   const other = names.filter((n) => !ALLOWED.has(n));
   check(names.includes("mcp__axis__delegate"), `turn ${i + 1}: Claude called delegate`, JSON.stringify(names));
   check(other.length === 0, `turn ${i + 1}: no other tool (Task, Agent, built-ins)`, JSON.stringify(other));
@@ -138,11 +144,17 @@ function checkSubagent(sub, above, indent) {
 }
 
 console.log("\n== The subagents");
-check(turns.length === transcripts.length, `one delegating turn per prompt (${turns.length})`, JSON.stringify(turns));
+check(
+  level1.length === started,
+  `one level-1 subagent per delegate call (${level1.length} for ${started})`,
+  JSON.stringify({ delegateCalls, subagents: level1.map((s) => s.session) }),
+);
 turns.forEach((turn, i) => {
   const parent = lease(turn);
-  const subs = level1.filter((s) => s.parent_lease_id === turn);
-  console.log(`  turn ${i + 1} (${parent?.envelope}):`);
+  const subs = perTurn[i];
+  check(subs.length > 0 && subs.every((s) => s.parent_lease_id === turn), `turn ${i + 1}: its subagents hang off one turn lease`, JSON.stringify(subs));
+  const kept = turns.indexOf(turn);
+  console.log(`  turn ${i + 1} (${parent?.envelope}${kept < i ? `, keeps turn ${kept + 1}'s lease` : ""}):`);
   for (const sub of subs) checkSubagent(sub, parent, "  ");
   const file = files[i];
   if (!file || !subs.length) return;
