@@ -500,9 +500,20 @@ test("restoreArgs: the names asked for, pinned to what was installed, with every
   assert.equal(restoreArgs({ decision: "installed", kind: "lockfile", environment: ".venv" }), null, "a row that does not name its lockfile");
   assert.equal(restoreArgs({ decision: "refused", kind: "names" }), null);
   assert.deepEqual(
-    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", requested: ["is-odd@^3", "@types/node@latest"], npm: { top: ["is-odd@3.0.1", "@types/node@22.1.0"] } }),
-    { ecosystem: "npm", packages: ["is-odd@3.0.1", "@types/node@22.1.0"] },
-    "npm: the top packages at the versions installed",
+    restoreArgs({
+      decision: "installed",
+      ecosystem: "npm",
+      kind: "names",
+      requested: ["is-odd@^3", "@types/node@latest"],
+      npm: { top: ["is-odd@3.0.1", "@types/node@22.1.0"], files: [{ path: "node_modules/is-odd", version: "3.0.1", sha512: "x" }] },
+    }),
+    { ecosystem: "npm", packages: ["is-odd@3.0.1", "@types/node@22.1.0"], files: [{ path: "node_modules/is-odd", version: "3.0.1", sha512: "x" }] },
+    "npm: the top packages at the versions installed, and every file the call installed",
+  );
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["is-odd@3.0.1"] } }),
+    { ecosystem: "npm", packages: ["is-odd@3.0.1"], files: [] },
+    "a record with no files: the rebuild refuses it (restore_unpinned)",
   );
   assert.equal(restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["@types/node"] } }), null);
   assert.deepEqual(

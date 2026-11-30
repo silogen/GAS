@@ -59,7 +59,7 @@ export function restoreArgs(rec) {
   if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment } : null;
   if (rec.ecosystem === "npm") {
     const top = Array.isArray(rec.npm?.top) ? rec.npm.top.filter((t) => typeof t === "string" && t.lastIndexOf("@") > 0) : [];
-    return top.length ? { ecosystem: "npm", packages: top } : null;
+    return top.length ? { ecosystem: "npm", packages: top, files: Array.isArray(rec.npm.files) ? rec.npm.files : [] } : null;
   }
   const versions = new Map((rec.installed ?? []).map((i) => [normalizeName(i.name), i.version]));
   const packages = [];

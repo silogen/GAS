@@ -1096,6 +1096,26 @@ async function npmSession(approver, catalog, node) {
     check("npm by name: is-odd loads beside what the lockfile installed", both.code === 0 && both.stdout.includes("E2E-ISODD true"), both.stdout + both.stderr + both.text);
     const lockAfter = await s.run("sha256sum package-lock.json");
     check("npm by name: the workspace's package-lock.json is untouched", lockAfter.code === 0 && lockAfter.stdout.startsWith(want), lockAfter.stdout + lockAfter.text);
+
+    // Another authority: a new lease, rebuilt from the session's installs before its first call.
+    const firstLease = s.leases().turn;
+    await s.turn("fix and patch and edit the code, then run the tests");
+    const rowsBefore = s.registryRows().length;
+    const askedBefore = approver.seen.length;
+    const rebuiltRun = await s.run(`${nodePath} node -e "require('axios'); require('esbuild'); console.log('E2E-ISODD', require('is-odd')(3))"`);
+    const rebuilt = s.registryRows().slice(rowsBefore).filter((r) => r?.restore && r.stage === "done");
+    const rebuiltByName = rebuilt.find((r) => r.kind === "names");
+    check(
+      "npm rebuild: the new lease gets the lockfile and is-odd again, asking nobody, and its node loads all three",
+      s.leases().turn !== firstLease && rebuilt.length === 2 && rebuilt.every((r) => r.decision === "installed") &&
+        approver.seen.length === askedBefore && rebuiltRun.code === 0 && rebuiltRun.stdout.includes("E2E-ISODD true"),
+      `lease ${s.leases().turn} (was ${firstLease}); ${JSON.stringify(rebuilt.map((r) => [r.kind, r.decision, r.reason, r.message]))}; asked ${approver.seen.length - askedBefore}; ${rebuiltRun.stdout}${rebuiltRun.stderr}${rebuiltRun.text}`,
+    );
+    check(
+      "npm rebuild by name: exactly the files the work installed, with no resolve in the sandbox",
+      rebuiltByName?.npm?.resolve_rounds === 0 && JSON.stringify(rebuiltByName.npm.files) === JSON.stringify(n.npm?.files) && JSON.stringify(rebuiltByName.requested) === JSON.stringify(n.npm?.top),
+      JSON.stringify({ requested: rebuiltByName?.requested, rounds: rebuiltByName?.npm?.resolve_rounds, files: rebuiltByName?.npm?.files?.length, first: n.npm?.files?.length }),
+    );
   } catch (e) {
     check("the npm session ran to the end", false, e?.stack || e);
   } finally {

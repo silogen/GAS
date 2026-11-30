@@ -78,7 +78,7 @@ const sandboxLock = (top, extra = {}) =>
   JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "gas-by-name" }, ...Object.fromEntries(Object.entries(top).map(([n, v]) => [`node_modules/${n}`, { version: v }])), ...extra } });
 const resolvedOut = (text) => `GAS-RESOLVED ${Buffer.from(text).toString("base64")}\n`;
 
-async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve } = {}) {
+async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve, exact } = {}) {
   const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
   const [registry] = normalizeEgress([
     {
@@ -100,6 +100,7 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
   const drops = (id) => ({ host: join(root, "lease", "inbox", "registry", id), guest: `inbox/registry/${id}` });
   const seen = [];
   const deps = {
+    ...(exact !== undefined ? { exact } : {}),
     registry,
     fetcher,
     scope,
@@ -337,6 +338,37 @@ test("a document the resolve stops on is fetched and npm resolves again; one off
   assert.equal(off.records[0].reason, "resolve_failed");
   const stuck = await hop({ packages: ["a"] }, { row, install: () => stop(`${INDEX}a`) });
   assert.deepEqual([stuck.records[0].reason, stuck.commands.length], ["resolve_failed", 1]);
+});
+
+test("a rebuild by name takes exactly the files the work installed, with no resolve; anything else installs nothing", async () => {
+  const row = { allow: ["a", "c"] };
+  const first = await hop({ packages: ["a"] }, { row });
+  const files = first.records[0].npm.files;
+  assert.deepEqual(files, [
+    { path: "node_modules/a", version: "1.0.0", sha512: sha512(TARBALLS["a@1.0.0"]) },
+    { path: "node_modules/c", version: "3.0.0", sha512: sha512(TARBALLS["c@3.0.0"]) },
+  ]);
+
+  const again = await hop({ packages: ["a@1.0.0"] }, { row, exact: files });
+  assert.equal(again.out.ok, true, again.out.text);
+  assert.equal(again.commands.length, 1, "no resolve");
+  assert.doesNotMatch(again.commands[0], /--package-lock-only/);
+  assert.equal(again.seen[0].lock.packages["node_modules/c"].integrity, `sha512-${sha512(TARBALLS["c@3.0.0"])}`);
+
+  for (const [args, exact, opts, reason] of [
+    [{ packages: ["a@1.0.0"] }, null, {}, "restore_unpinned"],
+    [{ packages: ["a@1.0.0"] }, [], {}, "restore_unpinned"],
+    [{ packages: ["a@1.0.0"] }, [{ path: "node_modules/a", version: "1.0.0" }], {}, "restore_unpinned"],
+    [{ packages: ["a@1.0.0"] }, [{ path: "../a", version: "1.0.0", sha512: files[0].sha512 }], {}, "restore_unpinned"],
+    [{ packages: ["a@^1"] }, files, {}, "restore_changed"],
+    [{ packages: ["a@1.0.0"] }, files.slice(1), {}, "restore_changed"],
+    [{ packages: ["a@1.0.0"] }, [files[0], { ...files[1], version: "3.0.1" }], {}, "restore_file_gone"],
+    [{ packages: ["a@1.0.0"] }, [files[0], { ...files[1], sha512: sha512(Buffer.from("another c")) }], {}, "restore_file_gone"],
+  ]) {
+    const { records, world } = await hop(args, { row, exact, ...opts });
+    assert.equal(records[0].reason, reason, JSON.stringify({ args, exact }));
+    assert.deepEqual(tarballCalls(world), [], "no tarball fetched");
+  }
 });
 
 test("an install script by name: the row's list runs it in the scratch project", async () => {

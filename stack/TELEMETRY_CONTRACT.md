@@ -1434,10 +1434,14 @@ installed), and:
   `requested` (each `name@range` the model asked for), `into`
   `node_modules`, and in `npm` also `top` (each requested package's
   `name@version`, as npm resolved it), `documents` (metadata documents
-  fetched) and `resolve_rounds`; `pinned_by_lockfile` is 0 and
-  `pinned_by_index` lists every package. Its reasons also include
-  `resolve_failed`, `resolve_unverified` (npm chose what no document the
-  host fetched publishes), `resolve_too_large` and `index_hash_missing`; its
+  fetched), `resolve_rounds` and `files` (each `path` of the lockfile the
+  host built, its `version`, `sha512`, and `inBundle`, `optional`, `dev`,
+  `peer` when set: what a rebuild takes, exactly, with no resolve);
+  `pinned_by_lockfile` is 0 and `pinned_by_index` lists every package. Its
+  reasons also include `resolve_failed`, `resolve_unverified` (npm chose
+  what no document the host fetched publishes), `resolve_too_large`,
+  `index_hash_missing`, and for a rebuild `restore_unpinned`,
+  `restore_changed` and `restore_file_gone`; its
   receipt, recorded before any tarball and after the metadata documents
   only, carries `kind` `names`, `requested`, `installer` and `into`.
 

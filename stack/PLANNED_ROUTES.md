@@ -491,7 +491,10 @@ run npm, so the sandbox's npm resolves the tree
   what required it; then the install goes on as for a lockfile, in the
   scratch project, and its packages are moved into the workspace's
   `node_modules`. The workspace's own `package.json` and lockfile are not
-  changed.
+  changed;
+- a rebuild takes exactly the paths, versions and sha512s the install
+  recorded, with no resolve: a file the index no longer serves the same, or
+  a record that does not name them, installs nothing.
 
 ## WebFetch
 

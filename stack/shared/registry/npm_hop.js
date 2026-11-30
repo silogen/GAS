@@ -155,6 +155,35 @@ export function npmResolveCommand({ drop, node }) {
   ].join(" && ");
 }
 
+const SHA512_B64 = /^[A-Za-z0-9+/]{86}==$/;
+const unpinned = () => refuse("restore_unpinned", "the work's record of this install does not name each file it installed, so the rebuild installs nothing");
+
+/** A rebuild's files, lockfile path → { version, sha512, entry }: each a path under node_modules with a version and, unless bundled in its parent, a sha512; or refused. */
+function exactNpmFiles(list) {
+  const out = new Map();
+  for (const f of Array.isArray(list) ? list : []) {
+    const bundled = f?.inBundle === true;
+    if (typeof f?.path !== "string" || !f.path.startsWith("node_modules/") || typeof f.version !== "string" || out.has(f.path)) throw unpinned();
+    if (!bundled && !SHA512_B64.test(f.sha512 ?? "")) throw unpinned();
+    const entry = { version: f.version };
+    for (const k of ["inBundle", "optional", "dev", "peer"]) if (f[k] === true) entry[k] = true;
+    out.set(f.path, { version: f.version, sha512: bundled ? null : f.sha512, entry });
+  }
+  if (!out.size) throw unpinned();
+  return out;
+}
+
+/** What a rebuild takes again: each path of the host's lockfile, its version, its sha512 and how npm placed it. */
+function filesOf(text) {
+  return Object.entries(JSON.parse(text).packages)
+    .filter(([path]) => path !== "")
+    .map(([path, e]) => {
+      const f = { path, version: e.version, sha512: /^sha512-(\S+)$/.exec(e.integrity ?? "")?.[1] ?? null };
+      for (const k of ["inBundle", "optional", "dev", "peer"]) if (e[k] === true) f[k] = true;
+      return f;
+    });
+}
+
 function resolvedFrom(stdout) {
   const line = String(stdout || "")
     .split("\n")
@@ -343,14 +372,26 @@ export async function runNpmHop(args, deps) {
     let drop = null;
     let top = [];
     let resolveRounds = 0;
-    if (kind === "names") {
+    const exact = kind === "names" && deps.exact !== undefined ? exactNpmFiles(deps.exact) : null;
+    if (exact) {
+      // A rebuild: the paths and versions the work installed, each to be the same file; npm resolves nothing.
+      for (const r of requested) {
+        const e = exact.get(`node_modules/${r.name}`);
+        if (!e || e.version !== r.range) throw refuse("restore_changed", `${r.name}@${r.range} is not what the work installed, so the rebuild installs nothing`);
+      }
+      const names = [...new Set([...exact.keys()].map((p) => p.slice(p.lastIndexOf("node_modules/") + "node_modules/".length)))];
+      if (names.length > MAX_DOCUMENTS) throw refuse("resolve_too_large", `the work's install names more than ${MAX_DOCUMENTS} packages`);
+      await pool(names, async (name) => docs.set(name, await takeDocument(name)));
+    } else if (kind === "names") {
       await guessTree(requested, { docs, fetchDoc: takeDocument, max: MAX_DOCUMENTS, pool });
+    }
+    if (kind === "names") {
       receipt = await deps.receipt({ kind: "names", requested: rec.requested, installer: node, into: rec.into });
       rec.receipt = receipt.id;
       drop = startDrop(deps.dropDir(receipt.id), await admitNode(), nodeFile);
       const root = { name: ROOT_NAME, version: "0.0.0", private: true, dependencies: Object.fromEntries(requested.map((r) => [r.name, r.range])) };
       writeFileSync(join(drop.host, "package.json"), `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
-      let resolved = null;
+      let resolved = exact ? JSON.stringify({ packages: Object.fromEntries([...exact].map(([path, e]) => [path, e.entry])) }) : null;
       while (!resolved) {
         if (++resolveRounds > MAX_RESOLVE_ROUNDS) throw refuse("resolve_failed", `npm did not resolve ${rec.requested.join(", ")} in ${MAX_RESOLVE_ROUNDS} rounds`);
         writeHeld(drop);
@@ -365,9 +406,23 @@ export async function runNpmHop(args, deps) {
         if (!fresh.length) throw refuse("resolve_failed", `npm could not resolve ${rec.requested.join(", ")}: ${output.trim().split("\n").slice(-3).join(" ")}`);
         await guessTree(fresh.map((d) => ({ name: d.name, range: "latest" })), { docs, fetchDoc: takeDocument, max: MAX_DOCUMENTS, pool });
       }
-      const host = hostLockfile(resolved, { docs, requested, index: registry.index });
+      let host;
+      try {
+        host = hostLockfile(resolved, { docs, requested, index: registry.index });
+      } catch (e) {
+        if (exact && e instanceof RegistryRefusal) throw refuse("restore_file_gone", `${registry.index} no longer publishes what the work installed (${e.message}), so the rebuild installs nothing`);
+        throw e;
+      }
       text = host.text;
       top = host.top;
+      if (exact) {
+        for (const [path, e] of Object.entries(JSON.parse(text).packages)) {
+          const was = exact.get(path);
+          if (path !== "" && was?.sha512 && e.integrity !== `sha512-${was.sha512}`) {
+            throw refuse("restore_file_gone", `${registry.index} no longer serves the file of ${path.slice(path.lastIndexOf("node_modules/") + 13)}@${e.version} the work installed, so the rebuild installs nothing`);
+          }
+        }
+      }
       parsed = parseNpmLockfile(text);
     }
 
@@ -425,7 +480,7 @@ export async function runNpmHop(args, deps) {
       metadata: [],
       rounds: 0,
     };
-    if (kind === "names") Object.assign(rec.npm, { top: top.map(label), documents: docs.size, resolve_rounds: resolveRounds });
+    if (kind === "names") Object.assign(rec.npm, { top: top.map(label), documents: docs.size, resolve_rounds: resolveRounds, files: filesOf(text) });
 
     if (kind === "lockfile") {
       receipt = await deps.receipt({ kind: "lockfile", lockfile: args.lockfile, npm: rec.npm, installer: node, into: rec.into });
