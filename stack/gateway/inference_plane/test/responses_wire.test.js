@@ -238,7 +238,7 @@ test("a turn opens on the user's message, not on a handed-back output", async ()
 });
 
 test("a new turn is classified with nothing set to ask for it", async () => {
-  await withResponses({ LEMON_CLASSIFY_MODE: "keyword" }, async ({ post, events }) => {
+  await withResponses({ GAS_SELECTOR: "keyword" }, async ({ post, events }) => {
     await post({ model: "gpt-5", input: prompt("run the unit tests") });
     assert.equal(events.filter((e) => e.event === "llm.turn_classified").length, 1);
   });

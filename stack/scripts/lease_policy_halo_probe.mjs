@@ -534,7 +534,7 @@ function catalogWithTestingLimits(limits) {
 }
 const rowSet = { tasks: 32, memory_mb: 512, cpus: 1 };
 const lowered = catalogWithTestingLimits(rowSet);
-await withGateway("limits-row", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: lowered.path }, async ({ gw }) => {
+await withGateway("limits-row", { GAS_SELECTOR: "keyword", AXIS_CATALOG: lowered.path }, async ({ gw }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("true");
   const dir = join(cgroups.root, `lease-${r.event.lease_id}`);
@@ -549,7 +549,7 @@ await withGateway("limits-row", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: 
 rmSync(lowered.dir, { recursive: true, force: true });
 
 const raised = catalogWithTestingLimits({ memory_mb: limitSets.get(ENVELOPE.ExecuteLocal).memory_mb + 1 });
-await withGateway("limits-row-over", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: raised.path }, async ({ gw }) => {
+await withGateway("limits-row-over", { GAS_SELECTOR: "keyword", AXIS_CATALOG: raised.path }, async ({ gw }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("echo ran");
   const said = r.result?.stderr || JSON.stringify(r);

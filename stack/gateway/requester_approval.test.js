@@ -501,7 +501,7 @@ test("through the gateway: a turn its row holds, on a row that says self, carrie
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `req-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     GAS_POLICY_ENGINES: "none",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
   };
