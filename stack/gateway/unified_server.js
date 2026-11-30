@@ -3382,8 +3382,8 @@ export function createUnifiedGateway({
         INSTALL_PACKAGES_DESCRIPTION,
         {
           packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3".'),
-          lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt."),
-          environment: z.string().optional().describe("The virtual environment to install into: .venv (the default) or .venv-<name>."),
+          lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt, or a package-lock.json."),
+          environment: z.string().optional().describe("Python only: the virtual environment to install into, .venv (the default) or .venv-<name>."),
         },
         async (args, extra) => {
           await ensureSession();

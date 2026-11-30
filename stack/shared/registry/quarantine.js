@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // Downloads wait here, on the host, until they are checked: the file's
-// sha256, what a wheel holds (no path outside its directory; a .pth file is
+// sha256 (or, for an npm tarball, the sha512 its lockfile records), what a wheel holds (no path outside its directory; a .pth file is
 // amber unless the catalog allows it for that package; its METADATA is the
 // one the resolver read), and the screening stage, a pass-through until
 // artifact screening exists. Checked files are kept in a cache keyed by
@@ -34,10 +34,19 @@ export function limitsFor(registry, key) {
 
 const sameList = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 
-async function fileSha256(path) {
-  const hash = createHash("sha256");
+/** What a file is kept under: its sha256 (hex), or `sha512-<hex>` for a file pinned by sha512 (base64, as npm records it). */
+export function fileKey(file) {
+  if (/^[0-9a-f]{64}$/.test(file?.sha256 ?? "")) return file.sha256;
+  if (typeof file?.sha512 === "string" && /^[A-Za-z0-9+/]{86}==$/.test(file.sha512)) return `sha512-${Buffer.from(file.sha512, "base64").toString("hex")}`;
+  return null;
+}
+
+/** The key a file on disk would be kept under, hashed the way `key` was. */
+async function keyOfFile(path, key) {
+  const sha512 = key.startsWith("sha512-");
+  const hash = createHash(sha512 ? "sha512" : "sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("hex");
+  return sha512 ? `sha512-${hash.digest("hex")}` : hash.digest("hex");
 }
 
 export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
@@ -45,7 +54,7 @@ export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true, mode: 0o700 });
 
   async function verdictFor(pkg, path, facts) {
-    const file = join(dirs.verdicts, `${pkg.file.sha256}.${screening.rules}.json`);
+    const file = join(dirs.verdicts, `${fileKey(pkg.file)}.${screening.rules}.json`);
     if (existsSync(file)) {
       try {
         const kept = JSON.parse(readFileSync(file, "utf8"));
@@ -56,7 +65,7 @@ export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
     }
     const v = await screening.screen({ pkg, path, facts });
     const verdict = VERDICTS.has(v?.verdict) ? v.verdict : "refuse";
-    const record = { sha256: pkg.file.sha256, rules: screening.rules, verdict, reasons: v?.reasons ?? [], at: Date.now() / 1000 };
+    const record = { ...(pkg.file.sha256 ? { sha256: pkg.file.sha256 } : { sha512: pkg.file.sha512 }), rules: screening.rules, verdict, reasons: v?.reasons ?? [], at: Date.now() / 1000 };
     writeFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     return { ...record, cached: false };
   }
@@ -68,19 +77,21 @@ export function createQuarantine({ root, fetcher, screening = PASS_THROUGH }) {
    * Throws a refusal for anything red.
    */
   async function admit(pkg, { registry, limits = limitsFor(registry, pkg.key) }) {
-    const { sha256, filename, url } = pkg.file;
-    if (!/^[0-9a-f]{64}$/.test(sha256) || !SAFE_NAME.test(filename)) throw refuse("bad_file_name", `not a file the hop takes: ${filename}`);
-    const cached = join(dirs.cache, sha256, filename);
+    const { filename, url } = pkg.file;
+    const key = fileKey(pkg.file);
+    if (!key || !SAFE_NAME.test(filename)) throw refuse("bad_file_name", `not a file the hop takes: ${filename}`);
+    const cached = join(dirs.cache, key, filename);
     let fetched = false;
     if (!existsSync(cached)) {
-      const incoming = join(dirs.incoming, `${sha256}.${randomUUID()}`);
-      await fetcher.get(url, { toFile: incoming, sha256, maxBytes: limits.max_bytes, timeoutMs: limits.timeout_ms });
-      mkdirSync(join(dirs.cache, sha256), { recursive: true, mode: 0o700 });
+      const incoming = join(dirs.incoming, `${key}.${randomUUID()}`);
+      const check = pkg.file.sha256 ? { sha256: pkg.file.sha256 } : { sha512: pkg.file.sha512 };
+      await fetcher.get(url, { toFile: incoming, ...check, maxBytes: limits.max_bytes, timeoutMs: limits.timeout_ms });
+      mkdirSync(join(dirs.cache, key), { recursive: true, mode: 0o700 });
       renameSync(incoming, cached);
       fetched = true;
-    } else if ((await fileSha256(cached)) !== sha256) {
-      renameSync(cached, join(dirs.incoming, `${sha256}.changed.${randomUUID()}`));
-      throw refuse("cache_mismatch", `${filename} in the cache is not the file its sha256 names, so nothing is delivered; it is set aside, and the next install fetches it again`);
+    } else if ((await keyOfFile(cached, key)) !== key) {
+      renameSync(cached, join(dirs.incoming, `${key}.changed.${randomUUID()}`));
+      throw refuse("cache_mismatch", `${filename} in the cache is not the file its ${pkg.file.sha256 ? "sha256" : "sha512"} names, so nothing is delivered; it is set aside, and the next install fetches it again`);
     }
     const findings = [];
     let facts = null;

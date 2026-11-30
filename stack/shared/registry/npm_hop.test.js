@@ -1,0 +1,324 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The npm hop with the index, nodejs.org and the sandbox faked: what it
+// fetches and checks, what it delivers, the install it runs, and when it
+// asks, refuses or fetches a metadata document npm stopped on.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { normalizeEgress } from "../catalog.js";
+import { createRegistryFetcher } from "./fetch.js";
+import { INSTALLED_MARKER, NODE_DIR, npmInstallCommand, platformFrom, runNpmHop } from "./npm_hop.js";
+import { createQuarantine } from "./quarantine.js";
+import { refuse } from "./refusal.js";
+
+const UNPACK = join(dirname(fileURLToPath(import.meta.url)), "npm_unpack.py");
+const INDEX = "https://registry.test/";
+const sha512 = (b) => createHash("sha512").update(b).digest("base64");
+const sha256 = (b) => createHash("sha256").update(b).digest("hex");
+const TARBALLS = {
+  "a@1.0.0": Buffer.from("tarball a"),
+  "@s/b@2.0.0": Buffer.from("tarball b"),
+  "c@3.0.0": Buffer.from("tarball c"),
+};
+const NODE = Buffer.from("node release");
+const NODE_URL = "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.gz";
+const tgzUrl = (name, version) => `${INDEX}${name}/-/${name.slice(name.lastIndexOf("/") + 1)}-${version}.tgz`;
+const FACTS = { version: [3, 12, 3], machine: "x86_64", glibc: [2, 39] };
+
+const LOCK = {
+  "node_modules/a": { version: "1.0.0", resolved: tgzUrl("a", "1.0.0"), integrity: `sha512-${sha512(TARBALLS["a@1.0.0"])}` },
+  "node_modules/@s/b": { version: "2.0.0", resolved: tgzUrl("@s/b", "2.0.0"), integrity: `sha512-${sha512(TARBALLS["@s/b@2.0.0"])}`, hasInstallScript: true },
+};
+const lockfile = (packages = LOCK) => JSON.stringify({ name: "app", lockfileVersion: 3, packages: { "": { name: "app" }, ...packages } });
+
+function fakeWorld({ served = {} } = {}) {
+  const calls = [];
+  const routes = new Map([[NODE_URL, () => NODE]]);
+  for (const [id, bytes] of Object.entries(TARBALLS)) {
+    const at = id.lastIndexOf("@");
+    routes.set(tgzUrl(id.slice(0, at), id.slice(at + 1)), () => served[id] ?? bytes);
+  }
+  routes.set(`${INDEX}c`, (init) => JSON.stringify({ versions: { "3.0.0": { dist: { integrity: `sha512-${sha512(TARBALLS["c@3.0.0"])}` } } }, form: init?.headers?.accept }));
+  routes.set(`${INDEX}eslint`, (init) => JSON.stringify({ name: "eslint", accept: init?.headers?.accept ?? null }));
+  return {
+    calls,
+    fetch: async (url, init) => {
+      calls.push(String(url));
+      const route = routes.get(String(url));
+      return route ? new Response(route(init)) : new Response("not found", { status: 404 });
+    },
+  };
+}
+
+const report = (installed, unexpected = []) => `${INSTALLED_MARKER}${JSON.stringify({ installed, unexpected, unexpected_count: unexpected.length })}\n`;
+
+async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
+  const [registry] = normalizeEgress([
+    {
+      audience: "registry",
+      slot: "npm",
+      ecosystem: "npm",
+      index: INDEX,
+      file_hosts: ["nodejs.org"],
+      installer: { name: "node", version: "22.23.4", sha256: { "linux-x64": sha256(NODE) } },
+      ...row,
+    },
+  ]);
+  const world = fakeWorld({ served });
+  const fetcher = createRegistryFetcher({ hosts: registry.file_hosts, fetchImpl: world.fetch });
+  const asked = [];
+  const commands = [];
+  const records = [];
+  const order = [];
+  const drops = (id) => ({ host: join(root, "lease", "inbox", "registry", id), guest: `inbox/registry/${id}` });
+  const seen = [];
+  const deps = {
+    registry,
+    fetcher,
+    scope,
+    tainted,
+    guest: async () => FACTS,
+    readLockfile: async (path) => {
+      if (text === null) throw refuse("lockfile_missing", `${path} is not a file at the work's pinned commit`);
+      return text;
+    },
+    quarantine: createQuarantine({ root: join(root, "quarantine"), fetcher }),
+    consult: async () => ({ verdict: "admit", reason: null }),
+    approve: async ({ stage, items }) => {
+      asked.push({ stage, names: items.map((i) => i.name) });
+      return { decision: decide(stage), approver: "alice" };
+    },
+    receipt: async () => {
+      order.push(["receipt", world.calls.length]);
+      return { id: "r1" };
+    },
+    dropDir: drops,
+    install: async (command) => {
+      commands.push(command);
+      const host = drops("r1").host;
+      seen.push({
+        metadata: JSON.parse(readFileSync(join(host, "metadata.json"), "utf8")),
+        lock: JSON.parse(readFileSync(join(host, "package-lock.json"), "utf8")),
+      });
+      return install ? install(commands.length, host) : { code: 0, stdout: `added 2 packages\n${report(2)}` };
+    },
+    record: (r) => records.push(r),
+  };
+  try {
+    const out = await runNpmHop(args, deps);
+    const host = drops("r1").host;
+    const files = existsSync(host) ? readdirSync(host).sort() : [];
+    const tarballs = existsSync(join(host, "t")) ? readdirSync(join(host, "t")).sort() : [];
+    return { out, asked, commands, records, world, order, files, tarballs, seen };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+const tarballCalls = (world) => world.calls.filter((u) => u.endsWith(".tgz"));
+
+test("a pinned lockfile: fetched after the receipt, checked, delivered with node and the pinned copy, and installed offline with no install script", async () => {
+  const { out, asked, commands, records, world, order, files, tarballs, seen } = await hop({ lockfile: "web/package-lock.json" }, { row: { amber: "refuse" } });
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(asked, [], "amber: refuse asks nobody; the install script the row does not allow stays off");
+  assert.deepEqual(order, [["receipt", 0]], "nothing fetched before the receipt");
+  assert.deepEqual(tarballCalls(world).sort(), [tgzUrl("@s/b", "2.0.0"), tgzUrl("a", "1.0.0")].sort());
+  assert.ok(world.calls.includes(NODE_URL));
+  assert.deepEqual(files, ["delivered.json", "metadata", "metadata.json", "node-v22.23.4-linux-x64.tar.gz", "npm_sandbox.cjs", "npm_unpack.py", "package-lock.json", "t"]);
+  assert.equal(tarballs.length, 2);
+  assert.equal(seen[0].lock.packages["node_modules/a"].resolved, tgzUrl("a", "1.0.0"));
+  const [c] = commands;
+  assert.match(c, /npm_config_offline=true/);
+  assert.match(c, /npm_config_ignore_scripts=true/);
+  assert.match(c, /npm_config_script_shell=\/bin\/false/);
+  assert.match(c, /: > \.axis-tmp\/gas-npm\/user\.npmrc && : > \.axis-tmp\/gas-npm\/global\.npmrc && /);
+  assert.match(c, /npm_config_userconfig="\$PWD\/\.axis-tmp\/gas-npm\/user\.npmrc" npm_config_globalconfig="\$PWD\/\.axis-tmp\/gas-npm\/global\.npmrc"/, "empty configs of the call's own, two files: npm refuses one as both");
+  assert.match(c, /\(cd 'web' && npm ci --loglevel=warn\)/);
+  assert.doesNotMatch(c, /npm rebuild/, "no script allowed, none run");
+  assert.match(c, /mv \.axis-tmp\/gas-npm\/node 'web\/node_modules\/\.gas-node'$/);
+  assert.match(out.text, /installed 2 packages into web\/node_modules from web\/package-lock\.json, with no network; no install script run \(left off: @s\/b\)/);
+  assert.match(out.text, new RegExp(`${NODE_DIR.replace(/\./g, "\\.")}/bin`));
+  const [r] = records;
+  assert.deepEqual([r.decision, r.ecosystem, r.kind, r.into, r.environment], ["installed", "npm", "lockfile", "web/node_modules", null]);
+  assert.deepEqual([r.npm.packages, r.npm.pinned_by_lockfile, r.npm.pinned_by_index, r.npm.scripts.off, r.npm.rounds], [2, 2, [], ["@s/b"], 1]);
+  assert.equal(r.npm.lockfile_sha256, sha256(lockfile()));
+  assert.deepEqual(r.installer, { name: "node", version: "22.23.4", filename: "node-v22.23.4-linux-x64.tar.gz", sha256: sha256(NODE) });
+});
+
+test("an install script the row allows runs; one it does not is the approver's to allow, and stays off if declined", async () => {
+  const allowed = await hop({ lockfile: "package-lock.json" }, { row: { allow_scripts: ["@s/b"] } });
+  assert.deepEqual(allowed.asked, []);
+  assert.match(allowed.commands[0], /\(cd '\.' && npm_config_ignore_scripts=false npm_config_script_shell=\/bin\/sh npm rebuild '@s\/b' --loglevel=warn\)/);
+
+  const approved = await hop({ lockfile: "package-lock.json" });
+  assert.equal(approved.out.ok, true);
+  assert.deepEqual(approved.asked, [{ stage: "scripts", names: ["@s/b"] }]);
+  assert.match(approved.commands[0], /npm rebuild '@s\/b'/);
+
+  const declined = await hop({ lockfile: "package-lock.json" }, { decide: () => "denied" });
+  assert.equal(declined.out.ok, true, "declining a script does not refuse the install");
+  assert.doesNotMatch(declined.commands[0], /npm rebuild/);
+  assert.deepEqual(declined.records[0].npm.scripts, { allowed: [], approved: [], off: ["@s/b"] });
+});
+
+test("a tainted session: the lockfile's own pins only, nobody asked, scripts off", async () => {
+  const ok = await hop({ lockfile: "package-lock.json" }, { tainted: true, scope: "lockfile" });
+  assert.equal(ok.out.ok, true, ok.out.text);
+  assert.deepEqual(ok.asked, []);
+  assert.doesNotMatch(ok.commands[0], /npm rebuild/);
+
+  const text = lockfile({ ...LOCK, "node_modules/c": { version: "3.0.0" } });
+  const refused = await hop({ lockfile: "package-lock.json" }, { tainted: true, row: { lock_hashes: "registry" }, text });
+  assert.equal(refused.records[0].reason, "tainted_index_pin");
+  assert.deepEqual(tarballCalls(refused.world), []);
+});
+
+test("lock_hashes: registry takes the sha512 the index publishes for an entry the lockfile does not pin, and records it", async () => {
+  const text = lockfile({ ...LOCK, "node_modules/c": { version: "3.0.0" } });
+  const strict = await hop({ lockfile: "package-lock.json" }, { text });
+  assert.equal(strict.records[0].reason, "lockfile_hash_missing");
+  const { out, records, seen } = await hop({ lockfile: "package-lock.json" }, { text, row: { lock_hashes: "registry" } });
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(records[0].npm.pinned_by_index, ["c@3.0.0"]);
+  assert.equal(seen[0].lock.packages["node_modules/c"].integrity, `sha512-${sha512(TARBALLS["c@3.0.0"])}`);
+});
+
+test("a tarball that is not what the lockfile pins is refused, and nothing is installed", async () => {
+  const { out, records, commands } = await hop({ lockfile: "package-lock.json" }, { served: { "a@1.0.0": Buffer.from("something else") } });
+  assert.equal(out.ok, false);
+  assert.equal(records[0].reason, "hash_mismatch");
+  assert.deepEqual(commands, []);
+});
+
+test("a metadata document npm stops on is fetched in both forms and the install runs again; a tarball it stops on is refused", async () => {
+  const stop = (url) => `npm error request to ${url} failed: cache mode is 'only-if-cached' but no cached response is available.`;
+  const again = await hop(
+    { lockfile: "package-lock.json" },
+    { install: (n) => (n === 1 ? { code: 1, stdout: "", stderr: `${stop(`${INDEX}eslint`)}\nnpm error code ENOTCACHED\n` } : { code: 0, stdout: report(2) }) },
+  );
+  assert.equal(again.out.ok, true, again.out.text);
+  assert.deepEqual(again.seen[0].metadata, []);
+  assert.deepEqual(
+    again.seen[1].metadata.map((d) => [d.url, d.type]),
+    [
+      [`${INDEX}eslint`, "application/vnd.npm.install-v1+json"],
+      [`${INDEX}eslint`, "application/json"],
+    ],
+  );
+  assert.deepEqual([again.records[0].npm.metadata, again.records[0].npm.rounds], [[`${INDEX}eslint`], 2]);
+
+  const tarball = await hop({ lockfile: "package-lock.json" }, { install: () => ({ code: 1, stdout: stop(tgzUrl("evil", "1.0.0")) }) });
+  assert.equal(tarball.records[0].reason, "lockfile_not_enough");
+
+  const forever = await hop({ lockfile: "package-lock.json" }, { install: () => ({ code: 1, stdout: stop(`${INDEX}eslint`) }) });
+  assert.equal(forever.records[0].decision, "install_failed", "the same document twice is not fetched again");
+  assert.equal(forever.commands.length, 2);
+});
+
+test("npm reporting a package the hop did not deliver fails the install", async () => {
+  const { out, records } = await hop({ lockfile: "package-lock.json" }, { install: () => ({ code: 0, stdout: report(3, ["node_modules/evil"]) }) });
+  assert.equal(out.ok, false);
+  assert.deepEqual([records[0].decision, records[0].reason], ["installed_unexpected", "node_modules/evil"]);
+});
+
+test("requests the npm row does not take are refused before anything is read or fetched", async () => {
+  for (const [args, reason] of [
+    [{ packages: ["left-pad"] }, "bad_request"],
+    [{ lockfile: "requirements.txt" }, "bad_request"],
+    [{ lockfile: "../package-lock.json" }, "bad_request"],
+    [{ lockfile: "package-lock.json", environment: ".venv" }, "bad_request"],
+  ]) {
+    const { records, world } = await hop(args);
+    assert.equal(records[0].reason, reason, JSON.stringify(args));
+    assert.deepEqual(world.calls, []);
+  }
+  const git = await hop(
+    { lockfile: "package-lock.json" },
+    { text: lockfile({ "node_modules/g": { version: "1.0.0", resolved: `git+ssh://git@github.com/o/g.git#${"a".repeat(40)}` } }) },
+  );
+  assert.equal(git.records[0].reason, "lockfile_git");
+  const arm = await hop({ lockfile: "package-lock.json" }, { row: { installer: { name: "node", version: "22.23.4", sha256: { "linux-arm64": sha256(NODE) } } } });
+  assert.equal(arm.records[0].reason, "installer_platform");
+});
+
+test("platformFrom and the install command", () => {
+  assert.deepEqual(platformFrom(FACTS), { os: "linux", cpu: "x64", libc: "glibc", node: "linux-x64" });
+  assert.equal(platformFrom({ machine: "riscv64", glibc: [2, 39] }), null);
+  assert.equal(platformFrom({ machine: "x86_64", glibc: null }), null, "no glibc: not a platform node is pinned for");
+  const c = npmInstallCommand({ drop: "inbox/registry/r1", dir: ".", node: "node-v22.23.4-linux-x64.tar.gz", tarballs: false });
+  assert.match(c, /^mkdir -p \.axis-tmp && rm -rf \.axis-tmp\/gas-npm && mkdir -p \.axis-tmp\/gas-npm\/node && : > [^&]+&& : > [^&]+&& python3 'inbox\/registry\/r1'\/npm_unpack\.py 'inbox\/registry\/r1'\/'node-v22\.23\.4-linux-x64\.tar\.gz' \.axis-tmp\/gas-npm\/node && /);
+  assert.doesNotMatch(c, /(^|&& )tar /, "under AXIS, GNU tar fails to create files");
+  assert.doesNotMatch(c, /npm cache add/, "no tarball, no glob left unexpanded");
+  assert.match(c, /cp \.axis-tmp\/gas-npm\/lock\.before 'package-lock\.json'; else rm -f 'package-lock\.json'; fi; test \$s -eq 0;/, "the workspace's lockfile is put back whatever npm ci did");
+  assert.match(c, /mv \.axis-tmp\/gas-npm\/node 'node_modules\/\.gas-node'$/);
+});
+
+const PYTHON = ["python3", "python"].find((p) => spawnSync(p, ["-c", "import sys; assert sys.version_info >= (3, 12)"]).status === 0);
+
+test("npm_unpack.py: the release's bin and lib, without its top folder; a member that climbs out refuses the whole unpack", { skip: PYTHON ? false : "needs Python 3.12 or later" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "npm-unpack-"));
+  const make = (name, extra) =>
+    spawnSync(PYTHON, ["-c", [
+      "import io, sys, tarfile",
+      "def add(t, name, data=b'', link=None):",
+      "    i = tarfile.TarInfo(name)",
+      "    if link: i.type, i.linkname = tarfile.SYMTYPE, link",
+      "    else: i.size, i.mode = len(data), 0o755",
+      "    t.addfile(i, io.BytesIO(data))",
+      "with tarfile.open(sys.argv[1], 'w:gz') as t:",
+      "    add(t, 'node-v1/bin/node', b'node')",
+      "    add(t, 'node-v1/lib/node_modules/npm/bin/npm-cli.js', b'npm')",
+      "    add(t, 'node-v1/bin/npm', link='../lib/node_modules/npm/bin/npm-cli.js')",
+      "    add(t, 'node-v1/include/node/v8.h', b'header')",
+      extra,
+    ].join("\n"), join(dir, name)]);
+  try {
+    assert.equal(make("ok.tar.gz", "").status, 0);
+    const ok = spawnSync(PYTHON, [UNPACK, join(dir, "ok.tar.gz"), join(dir, "ok")], { encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(readFileSync(join(dir, "ok", "bin", "node"), "utf8"), "node");
+    assert.equal(readFileSync(join(dir, "ok", "bin", "npm"), "utf8"), "npm", "npm's link resolves inside the unpacked release");
+    assert.equal(existsSync(join(dir, "ok", "include")), false, "no headers");
+    assert.equal(existsSync(join(dir, "ok", "node-v1")), false, "the top folder is stripped");
+
+    assert.equal(make("bad.tar.gz", "    add(t, 'node-v1/lib/../../escaped', b'x')").status, 0);
+    const bad = spawnSync(PYTHON, [UNPACK, join(dir, "bad.tar.gz"), join(dir, "bad", "in")], { encoding: "utf8" });
+    assert.notEqual(bad.status, 0);
+    assert.equal(existsSync(join(dir, "bad", "escaped")), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a cached tarball is taken while it matches its sha512, and refused and fetched again once it does not", async () => {
+  const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
+  try {
+    const [registry] = normalizeEgress([{ audience: "registry", slot: "npm", ecosystem: "npm", index: INDEX, file_hosts: ["nodejs.org"], installer: { name: "node", version: "22.23.4", sha256: { "linux-x64": sha256(NODE) } } }]);
+    const world = fakeWorld();
+    const quarantine = createQuarantine({ root, fetcher: createRegistryFetcher({ hosts: registry.file_hosts, fetchImpl: world.fetch }) });
+    const url = tgzUrl("a", "1.0.0");
+    const pkg = { name: "a", version: "1.0.0", key: "a", kind: "npm", file: { filename: "a-1.0.0.tgz", url, sha512: sha512(TARBALLS["a@1.0.0"]) } };
+    const first = await quarantine.admit(pkg, { registry });
+    assert.equal((await quarantine.admit(pkg, { registry })).fetched, false, "an unchanged tarball comes from the cache");
+    writeFileSync(first.path, "not the published tarball");
+    await assert.rejects(quarantine.admit(pkg, { registry }), { reason: "cache_mismatch" });
+    assert.equal(existsSync(first.path), false, "the changed file is not left where the next install would take it");
+    const again = await quarantine.admit(pkg, { registry });
+    assert.equal(again.fetched, true, "the next install fetches the published tarball again");
+    assert.deepEqual(readFileSync(again.path), TARBALLS["a@1.0.0"]);
+    assert.equal(world.calls.filter((u) => u === url).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

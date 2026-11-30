@@ -39,10 +39,11 @@ export function createRegistryFetcher({ hosts, fetchImpl = globalThis.fetch, max
 
   /**
    * GET `url`. With `toFile`, the body streams to `<toFile>.part`, which is
-   * renamed to `toFile` once it is complete and matches `sha256`; without,
-   * the body is returned. Returns { url, bytes, sha256, body }.
+   * renamed to `toFile` once it is complete and matches `sha256` (hex) or
+   * `sha512` (base64, as npm records it); without, the body is returned.
+   * Returns { url, bytes, sha256, sha512, body }.
    */
-  async function get(url, { accept = null, maxBytes, timeoutMs, toFile = null, sha256 = null }) {
+  async function get(url, { accept = null, maxBytes, timeoutMs, toFile = null, sha256 = null, sha512 = null }) {
     const signal = AbortSignal.timeout(timeoutMs);
     let target = check(url);
     let res;
@@ -70,6 +71,7 @@ export function createRegistryFetcher({ hosts, fetchImpl = globalThis.fetch, max
       throw refuse("http_status", `${target.host}${target.pathname} answered ${res.status}`, { status: res.status });
     }
     const hash = createHash("sha256");
+    const hash512 = createHash("sha512");
     const part = toFile ? `${toFile}.part` : null;
     const fd = part ? openSync(part, "w", 0o600) : null;
     const chunks = [];
@@ -79,6 +81,7 @@ export function createRegistryFetcher({ hosts, fetchImpl = globalThis.fetch, max
         bytes += chunk.length;
         if (bytes > maxBytes) throw refuse("too_large", `${baseName(target)} is larger than ${maxBytes} bytes`);
         hash.update(chunk);
+        hash512.update(chunk);
         if (fd === null) chunks.push(chunk);
         else writeSync(fd, chunk);
       }
@@ -91,12 +94,17 @@ export function createRegistryFetcher({ hosts, fetchImpl = globalThis.fetch, max
     }
     if (fd !== null) closeSync(fd);
     const got = hash.digest("hex");
+    const got512 = hash512.digest("base64");
     if (sha256 && got !== sha256) {
       if (part) rmSync(part, { force: true });
       throw refuse("hash_mismatch", `${baseName(target)}: sha256 ${got}, not the ${sha256} it should have`, { got, expected: sha256 });
     }
+    if (sha512 && got512 !== sha512) {
+      if (part) rmSync(part, { force: true });
+      throw refuse("hash_mismatch", `${baseName(target)}: sha512 ${got512}, not the ${sha512} it should have`, { got: got512, expected: sha512 });
+    }
     if (part) renameSync(part, toFile);
-    return { url: target.href, bytes, sha256: got, body: fd === null ? Buffer.concat(chunks) : null };
+    return { url: target.href, bytes, sha256: got, sha512: got512, body: fd === null ? Buffer.concat(chunks) : null };
   }
 
   return { get, check };

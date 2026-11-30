@@ -65,13 +65,55 @@ test("a registry row that would widen where packages come from is refused", () =
     [{ ...ROW, index: "https://[::1]/simple/" }, /DNS names/],
     [{ ...ROW, file_hosts: ["*.pythonhosted.org"] }, /DNS names/],
     [{ ...ROW, extra_index_url: "https://evil.example/simple/" }, /not a registry field/],
-    [{ ...ROW, ecosystem: "npm" }, /ecosystem/],
+    [{ ...ROW, ecosystem: "cargo" }, /ecosystem must be pypi or npm/],
+    [{ ...ROW, lock_hashes: "registry" }, /lock_hashes is for an npm row/],
     [{ ...ROW, allow: [{ name: "requests", versions: "latest" }] }, /allow requests/],
     [{ ...ROW, allow: ["requests", "Requests"] }, /twice/],
     [{ ...ROW, amber: "allow" }, /amber/],
     [{ ...ROW, limits: { max_bytes: 0 } }, /positive integer/],
     [{ ...ROW, limits: { packages: { torch: { size: 1 } } } }, /limits\.packages\.torch/],
     ["registry", /needs slot, index, and installer/],
+  ]) {
+    assert.throws(() => normalizeEgress([item]), why, JSON.stringify(item));
+  }
+});
+
+const NODE = { name: "node", version: "22.23.4", sha256: { "linux-x64": "a".repeat(64), "linux-arm64": "B".repeat(64) } };
+const NPM_ROW = {
+  audience: "registry",
+  slot: "npm",
+  ecosystem: "npm",
+  index: "https://registry.npmjs.org",
+  file_hosts: ["nodejs.org"],
+  installer: NODE,
+};
+
+test("an npm row: a lockfile-only registry, node pinned per platform, strict hashes and no install script by default", () => {
+  const [r] = normalizeEgress([{ ...NPM_ROW, allow_scripts: ["esbuild", "@swc/core"], limits: { packages: { "@swc/core": { max_bytes: 128 * 1024 ** 2 } } } }]);
+  assert.equal(r.index, "https://registry.npmjs.org/");
+  assert.deepEqual(r.file_hosts, ["registry.npmjs.org", "nodejs.org"]);
+  assert.deepEqual(r.installer, { name: "node", version: "22.23.4", sha256: { "linux-arm64": "b".repeat(64), "linux-x64": "a".repeat(64) } });
+  assert.deepEqual([r.ecosystem, r.lock_hashes, r.allow, r.allow_pth], ["npm", "strict", [], []]);
+  assert.deepEqual(r.allow_scripts, ["esbuild", "@swc/core"]);
+  assert.equal(r.limits.packages["@swc/core"].max_bytes, 128 * 1024 ** 2);
+  assert.deepEqual(normalizeEgress([r]), [r], "normalizing twice changes nothing");
+  assert.equal(normalizeEgress([{ ...NPM_ROW, lock_hashes: "registry" }])[0].lock_hashes, "registry");
+});
+
+test("an npm row that would widen what it installs, or leave node unpinned, is refused", () => {
+  for (const [item, why] of [
+    [{ ...NPM_ROW, installer: { name: "pip", version: "26.3", sha256: "a".repeat(64) } }, /installer must pin node/],
+    [{ ...NPM_ROW, installer: { ...NODE, version: "22" } }, /installer must pin node/],
+    [{ ...NPM_ROW, installer: { ...NODE, sha256: "a".repeat(64) } }, /installer must pin node/],
+    [{ ...NPM_ROW, installer: { ...NODE, sha256: {} } }, /installer must pin node/],
+    [{ ...NPM_ROW, installer: { ...NODE, sha256: { "darwin-arm64": "a".repeat(64) } } }, /installer must pin node/],
+    [{ ...NPM_ROW, installer: { ...NODE, url: "https://nodejs.org/dist/" } }, /installer must pin node/],
+    [{ ...NPM_ROW, file_hosts: [] }, /must name nodejs\.org/],
+    [{ ...NPM_ROW, allow: ["left-pad"] }, /allow is not taken by an npm row/],
+    [{ ...NPM_ROW, allow_pth: ["x"] }, /allow_pth is not taken by an npm row/],
+    [{ ...NPM_ROW, lock_hashes: "none" }, /lock_hashes is strict or registry/],
+    [{ ...NPM_ROW, allow_scripts: ["Not A Name"] }, /allow_scripts names something that is not a package/],
+    [{ ...NPM_ROW, limits: { packages: { "../x": { max_bytes: 1 } } } }, /limits name something that is not a package/],
   ]) {
     assert.throws(() => normalizeEgress([item]), why, JSON.stringify(item));
   }

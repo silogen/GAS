@@ -338,7 +338,7 @@ consult and receipt.
 
 ## The registry hop
 
-Python first, through pip. npm follows on the same design.
+Python first, through pip; npm, for a work's lockfile, on the same design ([npm](#npm)).
 
 ### What the model may ask for
 
@@ -435,8 +435,38 @@ There is no larger global limit.
 
 ### npm
 
-npm follows in a later change, on the same design. Every install runs with
-`--ignore-scripts` unless the catalog allows a named package's scripts.
+Built ([`shared/registry/npm_hop.js`](./shared/registry/npm_hop.js)), on
+the same design, for a work's `package-lock.json` (versions 2 and 3) only:
+no package by name. A catalog row with `ecosystem: npm` names the index,
+`nodejs.org` among its file hosts, and the Node release (with its npm) by
+exact version and the sha256 of its tarball per platform. The host plans the
+lockfile without running npm
+([`shared/registry/npm_lockfile.js`](./shared/registry/npm_lockfile.js)):
+
+- a registry package pinned by the lockfile's sha512 is green, whichever
+  registry the lockfile recorded it from: its tarball comes from the row's
+  index and is checked against that sha512;
+- with no sha512, `lock_hashes: strict` (the default) refuses it, and
+  `lock_hashes: registry` takes the sha512 the index publishes and records
+  it; a tainted session refuses it;
+- a tarball by URL on one of the row's hosts, with a sha512, is amber; git
+  dependencies, local paths outside the project's workspaces, plain http
+  and registries that need a credential are refused;
+- optional packages for another platform are left out.
+
+The sandbox's `npm ci` runs offline, with `--ignore-scripts` and no shell
+for one, on a pinned copy of the lockfile that gives every entry the URL
+and sha512 it was fetched and checked by, so npm finds each tarball in its
+cache by that digest; the workspace's lockfile is put back after. npm reads
+a package's metadata document when a peer range in the lockfile is not met:
+the host fetches that document from the index and the install runs again,
+three times at most; a tarball npm asks for is a refusal. Install scripts
+run, after the install and with no network, for the packages the row's
+`allow_scripts` names and those the approver allows; the rest stay off, and
+the install goes on. The pinned Node's `bin/` and `lib/` are unpacked by the
+sandbox's Python (under AXIS, GNU tar fails to create files with EPERM)
+and stay in `node_modules/.gas-node`, which sync-back never brings home, for
+the model's own `npm` and `node`.
 
 ## WebFetch
 

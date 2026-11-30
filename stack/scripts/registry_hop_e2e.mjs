@@ -21,6 +21,8 @@
 // E2E_PIP_VERSION and E2E_PIP_SHA256 (pip 26.3's wheel) set the catalog's row.
 // E2E_SESSIONS (resumed,pinned,tainted,strict by default) picks the sessions
 // run after the one without taint, which every other session needs.
+// E2E_NODE_VERSION and E2E_NODE_SHA256 (its linux-x64 tarball) add an npm
+// session, whose lockfile the host's npm writes from registry.npmjs.org.
 //
 //   node scripts/registry_hop_e2e.mjs --verify-run <audit.db> <state root>
 //
@@ -29,7 +31,7 @@
 // reached the host.
 
 import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -88,6 +90,51 @@ function sameFiles(a, b) {
   const y = fileKeys(b);
   return x.size > 0 && x.size === y.size && [...x].every((k) => y.has(k));
 }
+// Run in the VM when the npm install fails: which file operation AXIS refuses.
+const FILE_OPS_PROBE = `
+import errno, io, os, subprocess, tarfile
+b = os.path.abspath(".axis-tmp/probe")
+subprocess.run(["rm", "-rf", b])
+os.makedirs(b + "/d")
+open(b + "/d/f", "w").close()
+def t(label, fn):
+    try:
+        fn()
+        return label + " ok"
+    except OSError as e:
+        return label + " " + errno.errorcode.get(e.errno, str(e.errno))
+fd = os.open(b + "/d", os.O_RDONLY | os.O_DIRECTORY)
+ff = os.open(b + "/d/f", os.O_RDWR)
+cwd = os.getcwd()
+out = [
+    t("mkdir", lambda: os.mkdir(b + "/d/m")),
+    t("mkdirat", lambda: os.mkdir("ma", dir_fd=fd)),
+    t("openat-creat", lambda: os.close(os.open("oa", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o644, dir_fd=fd))),
+    t("symlink", lambda: os.symlink("f", b + "/d/s")),
+    t("symlinkat", lambda: os.symlink("f", "sa", dir_fd=fd)),
+    t("link", lambda: os.link(b + "/d/f", b + "/d/h")),
+    t("linkat", lambda: os.link("f", "ha", src_dir_fd=fd, dst_dir_fd=fd)),
+    t("chmod", lambda: os.chmod(b + "/d/f", 0o755)),
+    t("fchmod", lambda: os.fchmod(ff, 0o644)),
+    t("fchown", lambda: os.fchown(ff, os.getuid(), os.getgid())),
+    t("utime", lambda: os.utime(b + "/d/f", (1, 1))),
+    t("futimens", lambda: os.utime(ff, (1, 1))),
+    t("fchdir", lambda: os.fchdir(fd)),
+]
+os.chdir(cwd)
+with tarfile.open(b + "/small.tar", "w") as tar:
+    for name, kind in (("x/", tarfile.DIRTYPE), ("x/f", tarfile.REGTYPE), ("x/l", tarfile.SYMTYPE)):
+        i = tarfile.TarInfo(name.rstrip("/"))
+        i.type, i.mode = kind, 0o755
+        if kind == tarfile.SYMTYPE:
+            i.linkname = "f"
+        tar.addfile(i, io.BytesIO(b""))
+os.makedirs(b + "/gnu")
+r = subprocess.run(["tar", "-xf", b + "/small.tar", "-C", b + "/gnu"], capture_output=True, text=True)
+out.append("gnu tar exit %d: %s" % (r.returncode, " | ".join(r.stderr.strip().splitlines()[:3])))
+out.append(subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout.splitlines()[0])
+print("; ".join(out))
+`;
 const outcome = (r) => `${r.done?.decision ?? "no done row"}${r.done?.reason ? ` (${r.done.reason})` : ""}: ${r.text}`;
 
 function ledger(db, event) {
@@ -790,6 +837,20 @@ async function pinnedSession(approver, catalog, lockfile) {
   afterSession(s);
 }
 
+/** The launcher's plan for a work in `repo`, with the hop on, so it pins the work's commit: the launch record, as GAS_HARNESS_LAUNCH takes it. */
+async function planLaunch(dir, repo, over) {
+  const launchEnv = { ...process.env };
+  for (const k of ENV_DROPPED) delete launchEnv[k];
+  Object.assign(launchEnv, { GAS_REGISTRY_HOP: "on", ...over });
+  const recordFile = join(dir, "launch.json");
+  await promisify(execFile)(
+    process.execPath,
+    [join(STACK, "scripts", "harness_launch.mjs"), "plan", "--workdir", repo, "--record", recordFile, "--out", join(dir, "memory")],
+    { env: launchEnv, encoding: "utf8" },
+  );
+  return readFileSync(recordFile, "utf8").trim();
+}
+
 async function taintedSession(approver, catalog, lockfile) {
   console.log("== A session the work's own memory taints: only the whole pinned lockfile");
   if (!lockfile) {
@@ -813,32 +874,23 @@ async function taintedSession(approver, catalog, lockfile) {
   const dc = await startFakeDefenseClaw({ mode: "action" });
   const tokenFile = join(dir, "defenseclaw.token");
   writeFileSync(tokenFile, `${dc.token}\n`, { mode: 0o600 });
-  const launchEnv = { ...process.env };
-  for (const k of ENV_DROPPED) delete launchEnv[k];
-  Object.assign(launchEnv, {
-    AUDIT_DB: auditDb,
-    GAS_REGISTRY_HOP: "on",
-    GAS_PROJECT_MEMORY: "on",
-    GAS_HARNESS_CONVERSATION_ID: conversation,
-    CLAUDE_CONFIG_DIR: configDir,
-    DEFENSECLAW_CONSULT: "enforce",
-    DEFENSECLAW_URL: dc.url,
-    DEFENSECLAW_TOKEN_FILE: tokenFile,
-  });
-  const recordFile = join(dir, "launch.json");
+  let launch;
   try {
-    await promisify(execFile)(
-      process.execPath,
-      [join(STACK, "scripts", "harness_launch.mjs"), "plan", "--workdir", repo, "--record", recordFile, "--out", join(dir, "memory")],
-      { env: launchEnv, encoding: "utf8" },
-    );
+    launch = await planLaunch(dir, repo, {
+      AUDIT_DB: auditDb,
+      GAS_PROJECT_MEMORY: "on",
+      GAS_HARNESS_CONVERSATION_ID: conversation,
+      CLAUDE_CONFIG_DIR: configDir,
+      DEFENSECLAW_CONSULT: "enforce",
+      DEFENSECLAW_URL: dc.url,
+      DEFENSECLAW_TOKEN_FILE: tokenFile,
+    });
   } catch (e) {
     check("the launcher plans the tainted session", false, `${e.stderr || e.message}`);
     return;
   } finally {
     await dc.close();
   }
-  const launch = readFileSync(recordFile, "utf8").trim();
   const memory = JSON.parse(launch).project_memory;
   check(
     "launch: the work's memory (CLAUDE.md) loads from the commit the work starts at, and that commit is the work's pin",
@@ -919,6 +971,110 @@ async function strictSession(approver, catalog) {
   afterSession(s);
 }
 
+/** Directories named node_modules under a host directory. */
+function nodeModulesUnder(root) {
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === ".git") continue;
+      const path = join(dir, e.name);
+      if (e.name === "node_modules") found.push(path);
+      else if (depth < 8) walk(path, depth + 1);
+    }
+  };
+  if (root) walk(root, 0);
+  return found;
+}
+
+const NPM_INDEX = "https://registry.npmjs.org/";
+// axios for a plain dependency tree; esbuild for an install script and optional packages for other platforms.
+const NPM_DEPENDENCIES = { axios: "1.7.9", esbuild: "0.24.0" };
+
+/** The work's package-lock.json, as the host's npm writes it for NPM_DEPENDENCIES, without installing anything. */
+function npmLockfile(dir) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "registry-e2e-npm", version: "1.0.0", private: true, dependencies: NPM_DEPENDENCIES }, null, 2)}\n`);
+  execFileSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", `--registry=${NPM_INDEX}`], { cwd: dir, stdio: "pipe" });
+  return { "package.json": readFileSync(join(dir, "package.json"), "utf8"), "package-lock.json": readFileSync(join(dir, "package-lock.json"), "utf8") };
+}
+
+async function npmSession(approver, catalog, node) {
+  console.log("== npm: the work's package-lock.json, by the Node the catalog pins, in the session microVM");
+  const files = npmLockfile(join(OUT, "npm-lock"));
+  const repo = makeRepo(join(OUT, "work-npm"), { "README.md": "registry hop e2e, npm\n", ...files });
+  const dir = join(OUT, "npm");
+  mkdirSync(dir, { recursive: true });
+  const conversation = randomUUID();
+  const configDir = harnessConfigDir(conversationsDir(join(dir, "audit.db"), {}), conversation);
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  let launch;
+  try {
+    launch = await planLaunch(dir, repo, { AUDIT_DB: join(dir, "audit.db"), GAS_HARNESS_CONVERSATION_ID: conversation, CLAUDE_CONFIG_DIR: configDir });
+  } catch (e) {
+    check("npm: the launcher pins the work", false, `${e.stderr || e.message}`);
+    return;
+  }
+  check("npm: the launcher pins the work's commit", Boolean(JSON.parse(launch).work_pin), launch);
+  const s = await openSession("npm", { catalog, approver, repo, launch, conversation });
+  const nodePath = 'PATH="$PWD/node_modules/.gas-node/bin:$PATH"';
+  try {
+    await s.turn("run the tests");
+    // The work's files, as the project door would put them in the work-root's
+    // directory; the turn's lease is seeded from it before its first call.
+    const root = s.gw.identity.lineage.campaign_id || s.gw.identity.lineage.lease_id;
+    const rootDir = workspacePath(s.stateRoot, root);
+    mkdirSync(rootDir, { recursive: true });
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(rootDir, path), text);
+    approver.answer("approved");
+    const r = await s.install({ lockfile: "package-lock.json" });
+    const d = r.done ?? {};
+    check("npm: the lockfile installs into node_modules", d.decision === "installed" && d.ecosystem === "npm" && d.into === "node_modules", outcome(r));
+    if (d.decision !== "installed") {
+      const probe = await s.run(`echo ${Buffer.from(FILE_OPS_PROBE).toString("base64")} | base64 -d | python3 -`);
+      note(`npm: in the VM, each file operation's errno under AXIS, and GNU tar on a three-entry tarball: ${clip(probe.stdout + probe.stderr, 1200)}`);
+    }
+    check(
+      "npm: the approver was asked only whether esbuild's install script runs, and it ran",
+      JSON.stringify(r.asked.map((a) => a.stage)) === '["scripts"]' && JSON.stringify(d.npm?.scripts?.approved) === '["esbuild"]',
+      JSON.stringify({ asked: r.asked.map((a) => [a.stage, a.packages.map((p) => p.name)]), scripts: d.npm?.scripts }),
+    );
+    check(
+      `npm: every tarball pinned by the lockfile's sha512, and node ${node.version} by its sha256`,
+      d.npm?.packages > 5 && d.npm.pinned_by_lockfile === d.npm.packages && d.installer?.version === node.version && d.installer?.sha256 === node.sha256,
+      JSON.stringify({ npm: d.npm, installer: d.installer }),
+    );
+    const tarballs = r.fetched.filter((f) => f.url.endsWith(".tgz") || f.url.endsWith(".tar.gz"));
+    const early = tarballs.filter((f) => !(f.receipts > r.at.receipts));
+    check(`npm: receipt first: none of the ${tarballs.length} tarballs was fetched before the receipt row`, tarballs.length > 0 && early.length === 0, early.map((f) => f.url).join(" "));
+    const strays = r.fetched.filter((f) => f.host !== "registry.npmjs.org" && f.host !== "nodejs.org");
+    check("npm: nothing fetched from a host the row does not name", strays.length === 0, strays.map((f) => f.url).join(" "));
+    const ran = await s.run(`${nodePath} node -e "require('axios'); console.log('E2E-ESBUILD', require('esbuild').version)"`);
+    check(
+      "npm: the model's own node, from node_modules/.gas-node, loads what was installed (esbuild runs its binary)",
+      ran.code === 0 && ran.stdout.includes(`E2E-ESBUILD ${NPM_DEPENDENCIES.esbuild}`),
+      ran.stdout + ran.stderr + ran.text,
+    );
+    const offline = await s.run(`${nodePath} node -e "fetch('${NPM_INDEX}').then(() => process.exit(0), () => process.exit(3))"`);
+    check("npm: that node has no network", offline.ran && offline.code !== 0, `exit ${offline.code}: ${offline.stderr}${offline.text}`);
+    const lock = await s.run("sha256sum package-lock.json");
+    const want = createHash("sha256").update(files["package-lock.json"]).digest("hex");
+    check("npm: the workspace's package-lock.json is the work's own after the install", lock.code === 0 && lock.stdout.startsWith(want), lock.stdout + lock.text);
+  } catch (e) {
+    check("the npm session ran to the end", false, e?.stack || e);
+  } finally {
+    await s.close();
+  }
+  const leaked = s.turnLeases.flatMap((id) => nodeModulesUnder(workspacePath(s.stateRoot, id)));
+  check(`sync-back: no node_modules reached the host's copy of the npm session's ${s.turnLeases.length} turn lease(s)`, s.turnLeases.length > 0 && leaked.length === 0, leaked.slice(0, 3).join(", "));
+  afterSession(s);
+}
+
 /** A real harness's session, after it ended: --verify-run <audit.db> <state root>. */
 function verifyRun(auditDb, stateRoot) {
   console.log("== A real Claude Code session");
@@ -962,6 +1118,21 @@ async function main(argv) {
       if (only.has("pinned")) await pinnedSession(approver, catalog, plain.lockfile);
       if (only.has("tainted")) await taintedSession(approver, catalog, plain.lockfile);
       if (only.has("strict")) await strictSession(approver, strict);
+      const node = { version: process.env.E2E_NODE_VERSION, sha256: process.env.E2E_NODE_SHA256 };
+      if (node.version && node.sha256) {
+        const npmRow = {
+          audience: "registry",
+          slot: "npm",
+          ecosystem: "npm",
+          index: NPM_INDEX,
+          file_hosts: ["nodejs.org"],
+          installer: { name: "node", version: node.version, sha256: { "linux-x64": node.sha256 } },
+          amber: "approver",
+        };
+        await npmSession(approver, writeCatalog(join(OUT, "catalog-npm.json"), npmRow), node);
+      } else {
+        note("npm: skipped, E2E_NODE_VERSION and E2E_NODE_SHA256 (the linux-x64 tarball's, from nodejs.org's SHASUMS256.txt) are not set");
+      }
     } finally {
       await approver.close();
     }

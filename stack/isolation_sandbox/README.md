@@ -305,6 +305,7 @@ rootless podman.
     any `*.code-workspace` or `*.run.xml` file;
   - virtual environments (`.venv/`, `.venv-*/`), whose `.pth` files run when
     an editor picks one up;
+  - `node_modules/`, whose code host `node`, `npm test` and editors run;
   - Python bytecode: `__pycache__/` and any `*.pyc` or `*.pyo` file. Host
     Python runs an unchecked hash-based `.pyc` instead of the source beside
     it, and a lone `mod.pyc` where no `mod.py` is.

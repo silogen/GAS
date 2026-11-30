@@ -1380,7 +1380,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 |--------|---------|---------|
 | `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
-| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
+| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`, and for npm `scripts`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
 inherited by the turn's catalog children), and every call under it cites it
@@ -1417,6 +1417,20 @@ installed), and:
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
   `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
   `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
+- For an npm row (`shared/registry/npm_hop.js`), the `done` row has
+  `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it
+  installed), `environment` null and `resolved` empty, and in their place
+  `npm`: `packages` (tarballs planned), `skipped`, `pinned_by_lockfile`,
+  `pinned_by_index` (each `name@version` pinned to the index's sha512),
+  `amber`, `scripts` (`allowed`, `approved`, `off`), `lockfile_sha256`,
+  `pinned_sha256` (the copy `npm ci` read), `pinned_changed`, `metadata`
+  (each document URL the host fetched for npm) and `rounds`; `delivered` is
+  `tarballs` and `node`, `installed` is `installed` and `unexpected`, and
+  `installer` is Node's `name`, `version`, `filename`, `sha256`. Its reasons
+  include `lockfile_hash_missing`, `lockfile_credentialed_registry`,
+  `lockfile_url_host`, `lockfile_git`, `lockfile_not_enough`,
+  `tainted_index_pin` and `installer_platform`; its receipt carries `npm`,
+  `installer` and `into`.
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox

@@ -259,7 +259,14 @@ const REGISTRY_FIELDS = new Set([
   "amber",
   "allow_pth",
   "limits",
+  "lock_hashes",
+  "allow_scripts",
 ]);
+// The Node release an npm row pins comes from here, and the row must name it.
+const NODE_HOST = "nodejs.org";
+const NODE_PLATFORMS = ["linux-x64", "linux-arm64"];
+const NPM_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+const isNpmName = (n) => typeof n === "string" && n.length <= 214 && NPM_NAME.test(n);
 const REGISTRY_LIMITS = Object.freeze({ max_bytes: 64 * 1024 * 1024, timeout_ms: 60_000 });
 const REGISTRY_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?$/;
 
@@ -301,13 +308,31 @@ function registryInstaller(value, slot) {
   return { name: "pip", version, sha256 };
 }
 
-function registryNames(value, slot, field) {
+/** An npm row's installer: a Node release (its npm with it) by exact version, and the sha256 of its tarball per sandbox platform. */
+function nodeInstaller(value, slot) {
+  const fields = Object.keys(value && typeof value === "object" ? value : {});
+  const version = String(value?.version || "").trim();
+  const sha = value?.sha256 && typeof value.sha256 === "object" && !Array.isArray(value.sha256) ? value.sha256 : null;
+  const platforms = Object.keys(sha ?? {});
+  if (
+    value?.name !== "node" ||
+    !/^\d+\.\d+\.\d+$/.test(version) ||
+    !platforms.length ||
+    platforms.some((p) => !NODE_PLATFORMS.includes(p) || !/^[0-9a-f]{64}$/.test(String(sha[p]).trim().toLowerCase())) ||
+    fields.some((k) => !["name", "version", "sha256"].includes(k))
+  ) {
+    throw new Error(`catalog registry installer must pin node by exact version and the sha256 of its ${NODE_PLATFORMS.join(" or ")} tarball (${slot})`);
+  }
+  return { name: "node", version, sha256: Object.fromEntries(platforms.sort().map((p) => [p, String(sha[p]).trim().toLowerCase()])) };
+}
+
+function registryNames(value, slot, field, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return [];
   if (!Array.isArray(value)) throw new Error(`catalog registry ${field} must be a list (${slot})`);
   for (const n of value) {
-    if (!isValidName(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
+    if (!valid(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
   }
-  return [...new Set(value.map(normalizeName))];
+  return [...new Set(value.map(normalize))];
 }
 
 function registryAllow(value, slot) {
@@ -340,7 +365,7 @@ function registryLimit(value, fallback, what, slot) {
   return value;
 }
 
-function registryLimits(value, slot) {
+function registryLimits(value, slot, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return { ...REGISTRY_LIMITS, packages: {} };
   const only = (obj, keys, what) => {
     if (!obj || typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).some((k) => !keys.includes(k))) {
@@ -352,9 +377,9 @@ function registryLimits(value, slot) {
   const timeout_ms = registryLimit(value.timeout_ms, REGISTRY_LIMITS.timeout_ms, "limits.timeout_ms", slot);
   const packages = {};
   for (const [name, limit] of Object.entries(value.packages ?? {})) {
-    if (!isValidName(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
+    if (!valid(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
     only(limit, ["max_bytes", "timeout_ms"], `limits.packages.${name}`);
-    packages[normalizeName(name)] = {
+    packages[normalize(name)] = {
       max_bytes: registryLimit(limit.max_bytes, max_bytes, `limits.packages.${name}.max_bytes`, slot),
       timeout_ms: registryLimit(limit.timeout_ms, timeout_ms, `limits.packages.${name}.timeout_ms`, slot),
     };
@@ -367,11 +392,15 @@ function normalizeRegistry(item, scopes) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) throw new Error("catalog registry slot required");
   const unknown = Object.keys(item).find((k) => !REGISTRY_FIELDS.has(k));
   if (unknown) throw new Error(`catalog registry ${unknown} is not a registry field (${slot})`);
-  if (item.ecosystem !== "pypi") throw new Error(`catalog registry ecosystem must be pypi (${slot})`);
+  if (item.ecosystem !== "pypi" && item.ecosystem !== "npm") throw new Error(`catalog registry ecosystem must be pypi or npm (${slot})`);
   const index = registryIndex(item.index, slot);
   if (item.file_hosts != null && !Array.isArray(item.file_hosts)) throw new Error(`catalog registry file_hosts must be a list (${slot})`);
   const amber = item.amber ?? "approver";
   if (amber !== "approver" && amber !== "refuse") throw new Error(`catalog registry amber is approver or refuse (${slot})`);
+  if (item.ecosystem === "npm") return normalizeNpmRegistry(item, scopes, { slot, index, amber });
+  for (const k of ["lock_hashes", "allow_scripts"]) {
+    if (item[k] != null) throw new Error(`catalog registry ${k} is for an npm row (${slot})`);
+  }
   return {
     audience: "registry",
     scopes,
@@ -384,6 +413,40 @@ function normalizeRegistry(item, scopes) {
     amber,
     allow_pth: registryNames(item.allow_pth, slot, "allow_pth"),
     limits: registryLimits(item.limits, slot),
+  };
+}
+
+/**
+ * An npm row takes a work's package-lock.json only, so it has no allow list.
+ * `lock_hashes`: strict (every package pinned by the lockfile's sha512) or
+ * registry (with none, the sha512 the index publishes). `allow_scripts`: the
+ * packages whose install scripts run without asking.
+ */
+function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
+  for (const k of ["allow", "allow_pth"]) {
+    if (item[k] != null && !(Array.isArray(item[k]) && item[k].length === 0)) {
+      throw new Error(`catalog registry ${k} is not taken by an npm row, which installs a lockfile only (${slot})`);
+    }
+  }
+  const lock_hashes = item.lock_hashes ?? "strict";
+  if (lock_hashes !== "strict" && lock_hashes !== "registry") throw new Error(`catalog registry lock_hashes is strict or registry (${slot})`);
+  const file_hosts = [...new Set([new URL(index).host, ...(item.file_hosts ?? []).map((h) => registryHost(h, slot))])];
+  if (!file_hosts.includes(NODE_HOST)) throw new Error(`catalog registry file_hosts must name ${NODE_HOST}, where the pinned node comes from (${slot})`);
+  const names = { valid: isNpmName, normalize: (n) => n };
+  return {
+    audience: "registry",
+    scopes,
+    slot,
+    ecosystem: "npm",
+    index,
+    file_hosts,
+    installer: nodeInstaller(item.installer, slot),
+    allow: [],
+    amber,
+    allow_pth: [],
+    lock_hashes,
+    allow_scripts: registryNames(item.allow_scripts, slot, "allow_scripts", names),
+    limits: registryLimits(item.limits, slot, names),
   };
 }
 

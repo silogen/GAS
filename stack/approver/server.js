@@ -119,7 +119,7 @@ import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages"]);
-const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine"]);
+const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
 const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const PLAN_MAX_CHARS = 16384;

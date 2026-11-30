@@ -172,7 +172,7 @@ func TestSwapInKeepsHostConfigAndInbox(t *testing.T) {
 func TestSyncBackKeepsHostEditorConfigs(t *testing.T) {
 	for _, mode := range []string{"swap", "inplace"} {
 		src := filepath.Join(t.TempDir(), "lease")
-		for p, body := range map[string]string{".vscode/settings.json": "host", "proj.code-workspace": "host", "a.txt": "old"} {
+		for p, body := range map[string]string{".vscode/settings.json": "host", "proj.code-workspace": "host", "node_modules/left-pad/index.js": "host", "a.txt": "old"} {
 			os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755)
 			os.WriteFile(filepath.Join(src, p), []byte(body), 0o644)
 		}
@@ -184,6 +184,8 @@ func TestSyncBackKeepsHostEditorConfigs(t *testing.T) {
 			entry{name: ".idea/watcherTasks.xml", body: "guest"},
 			entry{name: "svc/App.run.xml", body: "guest"},
 			entry{name: ".venv/lib/hook.pth", body: "guest"},
+			entry{name: "node_modules/left-pad/index.js", body: "guest"},
+			entry{name: "node_modules/.bin/jest", body: "guest"},
 		)
 		var err error
 		if mode == "swap" {
@@ -199,10 +201,10 @@ func TestSyncBackKeepsHostEditorConfigs(t *testing.T) {
 			t.Fatalf("%s: %v", mode, err)
 		}
 		read := func(p string) string { b, _ := os.ReadFile(filepath.Join(src, p)); return string(b) }
-		if read("a.txt") != "new" || read(".vscode/settings.json") != "host" || read("proj.code-workspace") != "host" {
-			t.Errorf("%s: a=%q settings=%q workspace=%q", mode, read("a.txt"), read(".vscode/settings.json"), read("proj.code-workspace"))
+		if read("a.txt") != "new" || read(".vscode/settings.json") != "host" || read("proj.code-workspace") != "host" || read("node_modules/left-pad/index.js") != "host" {
+			t.Errorf("%s: a=%q settings=%q workspace=%q left-pad=%q", mode, read("a.txt"), read(".vscode/settings.json"), read("proj.code-workspace"), read("node_modules/left-pad/index.js"))
 		}
-		for _, p := range []string{".vscode/mcp.json", ".idea", "svc/App.run.xml", ".venv"} {
+		for _, p := range []string{".vscode/mcp.json", ".idea", "svc/App.run.xml", ".venv", "node_modules/.bin"} {
 			if _, err := os.Lstat(filepath.Join(src, p)); err == nil {
 				t.Errorf("%s: the sandbox's %s reached the host", mode, p)
 			}
