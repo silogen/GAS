@@ -45,13 +45,14 @@ for a person.
 
 - Each person writes their own `desk.env` (from `tests/developer_journeys/desk.env.example`) for the machine
   they run on; it stays out of the repository. Only a new kind of desk needs a new driver.
-- Name the setup `<os>-<where>-<route>` (`GAS_E2E_ENVIRONMENT`, such as `ubuntu24-halo-frontier`), and reuse the
-  name others already use for the same setup: `results.md` heads with it and `known-failures.yaml` matches on it.
+- Prefer a VM of your own: `tests/developer_journeys/env/` makes one with a desk on any Linux host with
+  `/dev/kvm`, without root, so no one else's run touches it and everyone runs the same setup.
+- Name the setup `<os>-<where>-<route>` (`GAS_E2E_ENVIRONMENT`) after how it was set up, not the host: a VM from
+  `env/` is `ubuntu24-vm-<route>` wherever it runs. `results.md` heads with it and `known-failures.yaml` matches on
+  it, so reuse the name others use for the same setup.
 - `run.sh --check` refuses a desk that does not match its `desk.env` or lacks what the driver needs, and says
-  what to fix; it never adapts. On a shared machine, `run.sh` holds the desk's lock for the whole suite, so a
-  second suite there is refused. By hand on a shared desk, agree on one owner of the installed services first.
-- No machine to spare: `tests/developer_journeys/env/` makes a VM with a desk on any Linux host with `/dev/kvm`,
-  without root, so everyone can run the same setup.
+  what to fix; it never adapts. On a desk you have to share, `run.sh` holds the desk's lock for the whole suite,
+  so a second suite there is refused. By hand on a shared desk, agree on one owner of the installed services first.
 
 ## Host (Linux)
 
