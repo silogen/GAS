@@ -788,6 +788,15 @@ enforces `project`, and it needs a catalog at `schema_version` 3 and a
 manifest at 3, which such a reader refuses (above). Without staging,
 `project` is checked and stamped but not enforced.
 
+To let a row's calls use the GPU, list both capabilities: `"axis": ["gpu",
+"rocm"]`. On Halo, `gpu` grants `/dev/kfd` and `/dev/dri`, reading the kfd
+topology and the amdgpu module under `/sys`, and AXIS's GPU passthrough
+(`amd.gpu_passthrough`, AXIS 0.4.0 or later), which lets the ROCm runtime set
+its threads' CPU affinity. No shipped row grants it, a ReadOnly row cannot,
+and the user the gateway runs as must be in the `render` group (`sudo usermod
+-aG render <user>`, then log in again). The session microVM's guest has no
+GPU: `gpu` is for calls under host AXIS.
+
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
 every value it is not given from the install (the desk user, the ledger key

@@ -5,7 +5,9 @@
 // Named AXIS capabilities. A catalog row may list names ("axis": ["rocm"]);
 // the platform's pinned axis-capabilities.yaml, beside the envelope
 // policies, is the only place a name turns into paths. A capability adds
-// read-only paths and, outside ReadOnly, device nodes; writes, denies,
+// read-only paths and, outside ReadOnly, device nodes and with them AXIS's
+// GPU passthrough (amd.gpu_passthrough: the GPU runtime's syscalls, which the
+// envelope's blocked_syscalls still override); writes, denies, other
 // syscalls, limits and network stay with the envelope. A lease records the
 // names it was granted, and its policy is its envelope's policy plus those.
 // The file may also list capabilities every lease gets (every_lease: GAS's
@@ -19,7 +21,7 @@ import { authorityDigest } from "./authority_manifest.js";
 import { normalizeAxis } from "./catalog.js";
 import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
-const DEFINITION_KEYS = new Set(["description", "read_only", "devices"]);
+const DEFINITION_KEYS = new Set(["description", "read_only", "devices", "gpu_passthrough"]);
 
 export function capabilitiesPath(dir) {
   return join(dir, "axis-capabilities.yaml");
@@ -34,7 +36,7 @@ function plainAbsolute(path) {
   );
 }
 
-/** Validate a parsed axis-capabilities.yaml; name -> { read_only, devices }. Throws. */
+/** Validate a parsed axis-capabilities.yaml; name -> { read_only, devices, gpu_passthrough }. Throws. */
 export function capabilityDefinitions(doc) {
   if (doc?.version !== 1 || !doc.capabilities || typeof doc.capabilities !== "object" || Array.isArray(doc.capabilities)) {
     throw new Error("axis-capabilities: version 1 and a capabilities map are required");
@@ -47,7 +49,7 @@ export function capabilityDefinitions(doc) {
     }
     for (const key of Object.keys(def)) {
       if (!DEFINITION_KEYS.has(key)) {
-        throw new Error(`axis-capabilities ${name}: ${key} is not allowed (only read_only and devices)`);
+        throw new Error(`axis-capabilities ${name}: ${key} is not allowed (only read_only, devices and gpu_passthrough)`);
       }
     }
     const read_only = def.read_only ?? [];
@@ -61,7 +63,14 @@ export function capabilityDefinitions(doc) {
     if (read_only.length + devices.length === 0) {
       throw new Error(`axis-capabilities ${name}: grants nothing`);
     }
-    defs.set(name, { read_only: [...read_only], devices: [...devices] });
+    if (def.gpu_passthrough !== undefined && def.gpu_passthrough !== true) {
+      throw new Error(`axis-capabilities ${name}: gpu_passthrough may only be true`);
+    }
+    // Passthrough rides on the devices: refused where they are (ReadOnly, every_lease).
+    if (def.gpu_passthrough && devices.length === 0) {
+      throw new Error(`axis-capabilities ${name}: gpu_passthrough needs devices`);
+    }
+    defs.set(name, { read_only: [...read_only], devices: [...devices], gpu_passthrough: def.gpu_passthrough === true });
   }
   return defs;
 }
@@ -140,21 +149,27 @@ function addPaths(doc, key, paths) {
 /**
  * The policy of a lease at `envelope` granted `names`: its envelope policy
  * `baseText` with each capability's read-only paths, and outside ReadOnly its
- * devices as read-write. The same inputs give the same text, so the same digest.
+ * devices as read-write and its GPU passthrough. The same inputs give the same
+ * text, so the same digest.
  */
 export function composePolicyText(baseText, names, defs, { envelope, capabilitiesDigest = null }) {
   const doc = parseDocument(baseText);
   const readOnly = [];
   const readWrite = [];
+  let passthrough = false;
   const granted = normalizeAxis(names);
   for (const name of granted) {
     const def = defs.get(name);
     if (!def) throw new Error(`unknown AXIS capability ${name}`);
     readOnly.push(...def.read_only);
-    if (envelope !== "ReadOnly") readWrite.push(...def.devices);
+    if (envelope !== "ReadOnly") {
+      readWrite.push(...def.devices);
+      passthrough ||= def.gpu_passthrough;
+    }
   }
   addPaths(doc, "read_only", readOnly);
   addPaths(doc, "read_write", readWrite);
+  if (passthrough) doc.setIn(["amd", "gpu_passthrough"], true);
   const from = capabilitiesDigest ? ` (axis-capabilities ${capabilitiesDigest})` : "";
   return `# ${envelope} policy with AXIS capabilities ${granted.join(", ")}${from}.\n${doc.toString()}`;
 }

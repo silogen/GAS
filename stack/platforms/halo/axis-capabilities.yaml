@@ -5,13 +5,25 @@
 # Named AXIS capabilities a catalog row may list ("axis": ["rocm"]). This file
 # is the only place a name turns into paths, and it is pinned like the envelope
 # policies (axis-capabilities.digest). A capability may add read-only paths
-# and, outside ReadOnly, device nodes under /dev. It cannot add writable paths,
-# denies, syscalls, limits or network: those belong to the envelope.
-# No gpu yet: the ROCm runtime needs sched_setaffinity, which AXIS's native
-# seccomp allowlist refuses.
+# and, outside ReadOnly, device nodes under /dev and with them AXIS's GPU
+# passthrough (amd.gpu_passthrough, AXIS 0.4.0 and later: the GPU runtime's
+# syscalls, such as sched_setaffinity). It cannot add writable paths, denies,
+# other syscalls, limits or network: those belong to the envelope.
 version: 1
 capabilities:
   rocm:
     description: The ROCm runtime and tools under /opt/rocm, read-only.
     read_only:
       - /opt/rocm
+  # The two /sys directories are the ones rocminfo and a HIP kernel need on
+  # Strix Halo; ROCm reads more (the PCI device, CPU topology) and does
+  # without. The user GAS runs as must be in the render group.
+  gpu:
+    description: The GPU through ROCm (list rocm too). /dev/kfd and /dev/dri, the kfd topology and the amdgpu module read-only, and AXIS's GPU passthrough.
+    read_only:
+      - /sys/devices/virtual/kfd/kfd
+      - /sys/module/amdgpu
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    gpu_passthrough: true
