@@ -14,8 +14,8 @@ E2E_LIB="$E2E_HOME/lib"
 usage() {
   cat <<'EOF'
 Usage:
-  run.sh --desk FILE [--only J4,J5] [--runs N] [--results DIR]
-  run.sh --desk FILE --check
+  run.sh --desk FILE [--only J4,J5] [--runs N] [--results DIR] [--require-all]
+  run.sh --desk FILE --check [--require-all]
   run.sh --list
 
 Options:
@@ -25,6 +25,8 @@ Options:
   --runs N        Runs per cell (default 3)
   --results DIR   Where the evidence goes (default ./gas-e2e-results/<time>)
   --check         Check the desk against the contract, run nothing
+  --require-all   Stop before any journey runs when one, or a cell of one,
+                  would not run on this desk (no approver, no test repository)
   --list          List the journeys and what each checks
 
 Exit status: 0 every check passed or is a known failure, 1 a check failed,
@@ -35,7 +37,7 @@ EOF
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
-desk="" only="" runs=3 results="" check_only="" list_only=""
+desk="" only="" runs=3 results="" check_only="" list_only="" require_all=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --desk) desk="${2:?--desk requires a value}"; shift 2 ;;
@@ -43,6 +45,7 @@ while [ "$#" -gt 0 ]; do
   --runs) runs="${2:?--runs requires a value}"; shift 2 ;;
   --results) results="${2:?--results requires a value}"; shift 2 ;;
   --check) check_only=1; shift ;;
+  --require-all) require_all=1; shift ;;
   --list) list_only=1; shift ;;
   -h | --help) usage; exit 0 ;;
   *) die "unknown argument: $1 (see --help)" ;;
@@ -96,7 +99,6 @@ for k in GAS_E2E_ENVIRONMENT GAS_E2E_DESK_USER GAS_E2E_CATALOG GAS_E2E_MODEL_ROU
 done
 [[ "$GAS_E2E_ENVIRONMENT" =~ ^[a-z0-9]+-[a-z0-9]+-[a-z0-9-]+$ ]] \
   || die "GAS_E2E_ENVIRONMENT must be <os>-<where>-<route>, such as ubuntu24-vm-router (README.md, The environment contract): $GAS_E2E_ENVIRONMENT"
-case "$GAS_E2E_CATALOG" in interactive | production) ;; *) die "GAS_E2E_CATALOG must be interactive or production" ;; esac
 case "$GAS_E2E_MODEL_ROUTE" in local | router | frontier) ;; *) die "GAS_E2E_MODEL_ROUTE must be local, router or frontier" ;; esac
 
 # The desk driver and the harness file the contract names (README.md, "Desk
@@ -124,14 +126,33 @@ for k in HARNESS_ID HARNESS_NAME HARNESS_READY HARNESS_BUSY; do
 done
 export GAS_E2E_LEDGER GAS_E2E_STACK GAS_E2E_PLATFORM GAS_E2E_HARNESS
 
+# The catalog's profile: what its docs promise (README.md, "Catalogs"). Only
+# the profile sets these, so the environment cannot fill one it lacks.
+profile="catalogs/$GAS_E2E_CATALOG.env"
+[[ "$GAS_E2E_CATALOG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ -f "$E2E_HOME/$profile" ] \
+  || die "no profile for GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile)"
+profile_keys=" CATALOG_SHIPPED CATALOG_CODE_CHANGE_WAITS CATALOG_WRITE_ROW CATALOG_WRITE_LABEL CATALOG_PUSH_ROW CATALOG_PUSH_LABEL "
+for k in $profile_keys; do printf -v "$k" '%s' ""; done
+while IFS= read -r line || [ -n "$line" ]; do
+  [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+  [[ "$line" =~ ^(CATALOG_[A-Z_]+)=(.*)$ ]] || die "$profile: not a CATALOG_KEY=VALUE line: $line"
+  k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
+  [[ "$profile_keys" == *" $k "* ]] || die "$profile: unknown key $k"
+  printf -v "$k" '%s' "$v"
+done < "$E2E_HOME/$profile"
+[[ "$CATALOG_SHIPPED" =~ ^[a-z0-9][a-z0-9.-]*\.json$ ]] || die "$profile: CATALOG_SHIPPED must name a file in \$GAS_E2E_STACK/catalog/"
+case "$CATALOG_CODE_CHANGE_WAITS" in yes | no) ;; *) die "$profile: CATALOG_CODE_CHANGE_WAITS must be yes or no" ;; esac
+for k in CATALOG_WRITE_ROW CATALOG_PUSH_ROW; do [[ "${!k}" =~ ^[0-9]+$ ]] || die "$profile: $k must be a row's role_id"; done
+for k in CATALOG_WRITE_LABEL CATALOG_PUSH_LABEL; do [[ "${!k}" =~ ^[A-Za-z][A-Za-z\ ]*$ ]] || die "$profile: $k must be a row's label"; done
+
 # The desk matches the contract, or nothing runs.
 preflight() {
-  local want have
+  local have
   desk_preflight
   desk_harness_command PROJECT > /dev/null || die "GAS_E2E_HARNESS=$GAS_E2E_HARNESS: this desk cannot start it"
-  case "$GAS_E2E_CATALOG" in interactive) want=interactive.catalog.json ;; production) want=deskside.catalog.json ;; esac
-  have="$(desk_catalog | python3 "$E2E_LIB/catalog_check.py" - "$GAS_E2E_STACK/catalog/$want" ${GAS_E2E_PUSH_REPO:+"$GAS_E2E_PUSH_REPO"})" \
-    || die "the installed catalog is not $GAS_E2E_STACK/catalog/$want (GAS_E2E_CATALOG=$GAS_E2E_CATALOG): $have"
+  have="$(desk_catalog | python3 "$E2E_LIB/catalog_check.py" - "$GAS_E2E_STACK/catalog/$CATALOG_SHIPPED" \
+    "$CATALOG_WRITE_ROW:$CATALOG_WRITE_LABEL" "$CATALOG_PUSH_ROW:$CATALOG_PUSH_LABEL" ${GAS_E2E_PUSH_REPO:+"$GAS_E2E_PUSH_REPO"})" \
+    || die "the installed catalog does not fit GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile, $GAS_E2E_STACK/catalog/$CATALOG_SHIPPED): $have"
   case "$GAS_E2E_MODEL_ROUTE" in
   router) [ "$(desk_gateway_value LEMON_ROUTER)" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but the gateway's settings have no LEMON_ROUTER=on" ;;
   frontier) [ "$(desk_gateway_value LEMON_FORCE_FRONTIER)" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but the gateway's settings have no LEMON_FORCE_FRONTIER=1" ;;
@@ -163,10 +184,33 @@ github_clock() {
   [ -n "$least" ] || { echo "unknown (api.github.com did not answer)"; return; }
   printf 'desk %+d s against api.github.com\n' "$least"
 }
+# A journey's processes do not need the desk's lock: run.sh holds it.
+close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
+# The cells a journey runs on this desk, and in WHY_FILE why any is left out.
+# Fails with 3 when the journey has nothing to check under this catalog
+# (j_applies, README.md, "Adding a journey").
+journey_cells() { # FILE WHY_FILE
+  # shellcheck disable=SC1090,SC1091
+  ( close_lock; source "$E2E_LIB/journey.sh"; source "$1"
+    if declare -F j_applies > /dev/null && ! j_applies; then exit 3; fi
+    j_cells ) 2> "$2"
+}
+
 preflight
 if [ -n "${GAS_E2E_PUSH_REPO:-}" ]; then
   clock="$(github_clock)"
   [[ "$clock" =~ ^desk\ \+[1-9] ]] && echo "warning: $clock: J10 and J11's push will fail to mint the App token (J10-1); sync the clock (chrony) first" >&2
+fi
+if [ -n "$require_all" ]; then
+  why_file="$(mktemp)"
+  while read -r f; do
+    IFS=$'\t' read -r id _ _ < <(journey_meta "$f") || exit 2
+    rc=0; cells="$(journey_cells "$f" "$why_file")" || rc=$?
+    [ "$rc" -eq 3 ] && continue
+    [ "$rc" -eq 0 ] && [ -n "$cells" ] && [ ! -s "$why_file" ] \
+      || { r="$(tr '\n' ' ' < "$why_file")"; rm -f "$why_file"; die "--require-all: $id would not run in full on this desk: ${r:-it has no cells}"; }
+  done < <(journey_files)
+  rm -f "$why_file"
 fi
 [ -n "$check_only" ] && exit 0
 
@@ -201,19 +245,22 @@ rev_of() {
   [ -z "${GAS_E2E_PUSH_REPO:-}" ] || echo "github_clock=$(github_clock)"
 } > "$E2E_RESULTS/build.txt"
 
-# A journey's processes do not need the desk's lock: run.sh holds it.
-close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
-
 blocked=0
 while read -r f; do
   IFS=$'\t' read -r id _ _ < <(journey_meta "$f") || exit 2
-  # shellcheck disable=SC1090,SC1091
-  cells="$( ( close_lock; source "$E2E_LIB/journey.sh"; source "$f"; j_cells ) 2> "$E2E_RESULTS/$id.cells.err" )" || true
-  if [ -z "$cells" ]; then
-    printf '%s\t%s\t\t\t%s\tnot-run\t%s\t\t\n' "-" "$id" "$id" "$(tr '\n' ' ' < "$E2E_RESULTS/$id.cells.err")" >> "$E2E_RESULTS/checks.tsv"
-    echo "$id: not run: $(cat "$E2E_RESULTS/$id.cells.err")" >&2
+  rc=0; cells="$(journey_cells "$f" "$E2E_RESULTS/$id.cells.err")" || rc=$?
+  left_out="$(tr '\n' ' ' < "$E2E_RESULTS/$id.cells.err")"
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+    blocked=1
+    printf '%s\t%s\t\t\t%s\tblocked\t%s\t\t\n' "$id" "$id" "$id" "j_cells failed ($rc): $left_out" >> "$E2E_RESULTS/checks.tsv"
+    echo "$id: j_cells failed ($rc): $left_out" >&2
     continue
   fi
+  if [ -z "$cells" ] || [ -n "$left_out" ]; then
+    printf '%s\t%s\t\t\t%s\tnot-run\t%s\t\t\n' "-" "$id" "$id" "${left_out:-it has no cells}" >> "$E2E_RESULTS/checks.tsv"
+    echo "$id: ${cells:+in part }not run: ${left_out:-it has no cells}" >&2
+  fi
+  [ -n "$cells" ] || continue
   while read -r cell args; do
     for n in $(seq 1 "$runs"); do
       if [ -s "$E2E_RESULTS/desk-dirty" ]; then

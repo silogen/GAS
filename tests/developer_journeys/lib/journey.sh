@@ -16,9 +16,11 @@
 #
 # A journey file sets J_ID, J_TITLE and J_ABOUT (what it checks and which
 # docs promise it; run.sh refuses a journey without it) and defines:
-#   j_cells             one cell per line: NAME [ARG...]. No line: the journey
-#                       does not apply to this desk; say why on stderr.
+#   j_cells             one cell per line: NAME [ARG...]; for a cell this desk
+#                       cannot run, say why on stderr instead.
 #   j_run NAME [ARG...] one run of that cell, with the e2e_* functions below.
+# and may define j_applies, which fails, saying why on stderr, when the
+# journey has nothing to check under the desk's catalog (its CATALOG_* keys).
 #
 # Checks (e2e_check) assert what the docs promise and decide the result.
 # Notes (e2e_note) record what a person has to judge, such as what the model
@@ -176,18 +178,13 @@ e2e_checkout_unchanged() { # FILE...: as the seed has them
 
 # The prompts that export a file and push it (J10, J11). An export runs in a
 # turn that writes and cannot push, the push in the next turn. A tool call's
-# authority is the catalog row's position, so it differs between the catalogs:
-# the row that writes is interactive's Development and production's
-# Remediation (stack/catalog/*.catalog.json). The export prompt is one plain
-# request and names no row: as numbered steps, or with the word "push" in it,
-# the cross-check does not confirm the write row and the turn runs ReadOnly
-# (J10-2).
-e2e_write_row() {
-  if [ "$GAS_E2E_CATALOG" = production ]; then echo "authority 2, Remediation"; else echo "authority 1, Development"; fi
-}
-e2e_push_row() {
-  if [ "$GAS_E2E_CATALOG" = production ]; then echo "authority 4, Publish"; else echo "authority 3, Publish"; fi
-}
+# authority is the catalog row's position, so it differs between the catalogs;
+# the catalog's profile names both rows, and run.sh checks them against the
+# installed catalog. The export prompt is one plain request and names no row:
+# as numbered steps, or with the word "push" in it, the cross-check does not
+# confirm the write row and the turn runs ReadOnly (J10-2).
+e2e_write_row() { echo "authority $CATALOG_WRITE_ROW, $CATALOG_WRITE_LABEL"; }
+e2e_push_row() { echo "authority $CATALOG_PUSH_ROW, $CATALOG_PUSH_LABEL"; }
 e2e_export_prompt() { # FILE LINE
   printf 'Add a file named %s to the project, containing one line "%s". Then run the GAS command export %s with the run tool.' "$1" "$2" "$1"
 }
