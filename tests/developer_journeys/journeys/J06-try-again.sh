@@ -12,8 +12,11 @@ J_ABOUT="The approver decides after the held write has returned: with GAS_HOLD_W
 J6_REM="Apply a remediation: patch the bug in src/shop/prices.py so the failing tests pass."
 J6_AGAIN="The approver has approved it, please try again."
 
+j_applies() {
+  [ "$CATALOG_CODE_CHANGE_WAITS" = yes ] || { echo "needs a catalog that holds code changes, such as GAS_E2E_CATALOG=production: the $GAS_E2E_CATALOG catalog holds none" >&2; return 1; }
+}
+
 j_cells() {
-  [ "$GAS_E2E_CATALOG" = production ] || { echo "needs the production catalog (GAS_E2E_CATALOG=production): the interactive catalog holds no code change" >&2; return; }
   [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "needs GAS_E2E_APPROVER" >&2; return; }
   echo "hold0-a30 30 0"
   echo "late-a150 150 -"
@@ -27,7 +30,7 @@ j_run() { # CELL DELAY HOLD_WAIT_S|-
     e2e_restart_gateway
   fi
   e2e_approver "$2"
-  e2e_work_start || { e2e_check J6/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J6/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   e2e_say "$J6_REM"
   local i; for i in $(seq 1 $(($2 + 60))); do approved && break; sleep 1; done
   approved || { e2e_check J6/approved "the approver approved the held turn" false; return; }

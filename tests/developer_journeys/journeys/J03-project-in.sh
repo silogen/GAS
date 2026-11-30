@@ -24,9 +24,9 @@ second_work_refused() {
 j_run() { # CELL DELAY
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
   local head; head="$(as_dev git -C "$E2E_PROJECT" rev-parse --short=7 HEAD)"
-  e2e_work_start || { e2e_check J3/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J3/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   e2e_say "$J3_PROMPT"
-  e2e_check J3/second-work-refused "a second gas claude --new-work is refused with a non-zero exit" second_work_refused
+  e2e_check J3/second-work-refused "a second new work is refused with a non-zero exit" second_work_refused
   e2e_collect
   e2e_check J3/project-in "axis.project_in records the copy" l_ge project_in 1
   e2e_check J3/agent-sees-files "the agent lists the project's files, CLAUDE.md and tests/test_prices.py among them" \
