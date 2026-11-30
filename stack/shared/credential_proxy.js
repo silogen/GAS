@@ -375,7 +375,10 @@ export async function hopWithRemint({
     if (status !== 401 || reminted || !minter || !authorization) return out;
     reminted = true;
     const minted = await minter.mint({ force: true });
-    if (!minted?.ok || !minted.token) return mintRefuse(minted?.reason);
+    if (!minted?.ok || !minted.token) {
+      if (minted?.detail) console.error(`credential proxy: ${minted.reason}: GitHub answered ${minted.detail}`);
+      return mintRefuse(minted?.reason);
+    }
     vault.put(handle, minted.token);
     authorization = swapAuthHeader(authorizationHeader, vault);
     if (!authorization) return mintRefuse("github_app_mint");

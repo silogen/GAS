@@ -26,6 +26,7 @@
 import https from "node:https";
 import { createSign } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import { PRIVATE_KEY_HEADER, PROVIDER_KEY_SHAPES } from "./credential_shapes.js";
 
 export const GITHUB_APP_API_HOST = "api.github.com";
 export const GITHUB_APP_API_VERSION = "2022-11-28";
@@ -161,8 +162,10 @@ export function signAppJwt(appId, privateKey, nowMs = Date.now()) {
   const iss = String(appId || "").trim();
   const pem = String(privateKey || "").trim();
   if (!iss || !pem) return null;
+  // GitHub refuses an exp more than 600 s past its own clock, so a desk clock a
+  // second fast would fail every mint at +600.
   const iat = Math.floor(nowMs / 1000) - 60;
-  const exp = Math.floor(nowMs / 1000) + 600;
+  const exp = Math.floor(nowMs / 1000) + 540;
   const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const payload = b64url(JSON.stringify({ iat, exp, iss }));
   const data = `${header}.${payload}`;
@@ -223,6 +226,20 @@ export async function githubApi({
     req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));
     req.end(payload);
   });
+}
+
+const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.?[A-Za-z0-9_-]*/g;
+
+/** GitHub's status and message, for the operator's log; never sent to a client.
+ *  A token, JWT or key header GitHub echoes back is masked before the cut. */
+export function githubRefusal(answer) {
+  const printable = String(answer?.json?.message || "").replace(/[^\x20-\x7e]+/g, " ");
+  const message = PROVIDER_KEY_SHAPES.reduce((text, shape) => text.replace(shape.re, shape.label), printable)
+    .replace(JWT_SHAPE, "<redacted-jwt>")
+    .replace(PRIVATE_KEY_HEADER, "<redacted-private-key>")
+    .trim()
+    .slice(0, 200);
+  return message ? `${answer?.status} ${message}` : `${answer?.status}`;
 }
 
 export function repositoryIdsRequired(repositoryIds) {
@@ -310,7 +327,14 @@ export async function mintInstallationToken({
     return { ok: false, reason: "github_app_unavailable", token: null, expiresAt: 0, fullName: "" };
   }
   if (posted.status < 200 || posted.status >= 300) {
-    return { ok: false, reason: "github_app_mint", token: null, expiresAt: 0, fullName: "" };
+    return {
+      ok: false,
+      reason: "github_app_mint",
+      detail: githubRefusal(posted),
+      token: null,
+      expiresAt: 0,
+      fullName: "",
+    };
   }
   const pinned = pinMintedInstallation({
     json: posted.json,
@@ -409,7 +433,7 @@ export class GithubAppMinter {
       nowMs,
       fetchImpl: this.#fetchImpl,
     });
-    if (!minted.ok) return { ok: false, reason: minted.reason, token: null };
+    if (!minted.ok) return { ok: false, reason: minted.reason, detail: minted.detail || "", token: null };
     this.#token = minted.token;
     this.#tokenUntil = minted.expiresAt;
     this.#mintGeneration += 1;

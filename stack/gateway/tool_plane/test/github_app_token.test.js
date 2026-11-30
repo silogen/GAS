@@ -356,6 +356,94 @@ test("hopWithRemint refuses the hop when a ticketed remint fails", async () => {
   assert.equal(vault.redeem(issued.ticket).secret, "tok1");
 });
 
+test("the App JWT expires a minute short of GitHub's 600 s limit", () => {
+  const nowMs = Date.UTC(2026, 10, 28, 1, 0, 0);
+  const jwt = signAppJwt("1", PEM, nowMs);
+  const claims = JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString("utf8"));
+  const now = nowMs / 1000;
+  assert.ok(claims.iat <= now, "iat is not in the future");
+  assert.ok(claims.exp - now <= 540, `exp is ${claims.exp - now} s ahead; a desk clock a second fast passes 600`);
+  assert.ok(claims.exp > now + 60, "the token outlives one mint");
+});
+
+test("a mint GitHub refuses carries its status and message for the log, not the reason", async () => {
+  const message = "'Expiration time' claim ('exp') is too far in the future";
+  const minter = new GithubAppMinter({
+    appId: "1",
+    installationId: "2",
+    privateKey: PEM,
+    repositoryId: 99,
+    catalogRepo: "amd/catalog",
+    fetchImpl: scriptedFetch([{ status: 401, json: { message } }]).impl,
+  });
+  const out = await minter.mint();
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "github_app_mint");
+  assert.equal(out.detail, `401 ${message}`);
+
+  const unreadable = await mintInstallationToken({
+    appId: "1",
+    installationId: "2",
+    privateKey: PEM,
+    repositoryIds: [99],
+    catalogRepositoryId: 99,
+    catalogRepo: "amd/catalog",
+    fetchImpl: scriptedFetch([{ status: 403, json: { message: `line one\nline two${"x".repeat(400)}` } }]).impl,
+  });
+  assert.equal(unreadable.reason, "github_app_mint");
+  assert.doesNotMatch(unreadable.detail, /\n/);
+  assert.ok(unreadable.detail.length <= 204, "a long message is cut");
+  assert.match(unreadable.detail, /^403 line one line two/);
+});
+
+test("GitHub's message reaches the log with any token, JWT or key header masked", async () => {
+  const jwt = `eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.${"s".repeat(40)}`;
+  const token = `ghs_${"A".repeat(36)}`;
+  const keyHeader = ["-----BEGIN RSA", "PRIVATE KEY-----"].join(" ");
+  const echoed = await mintInstallationToken({
+    appId: "1",
+    installationId: "2",
+    privateKey: PEM,
+    repositoryIds: [99],
+    catalogRepositoryId: 99,
+    catalogRepo: "amd/catalog",
+    fetchImpl: scriptedFetch([
+      { status: 401, json: { message: `bad ${jwt} and ${token} ${keyHeader} x` } },
+    ]).impl,
+  });
+  assert.equal(echoed.reason, "github_app_mint");
+  assert.doesNotMatch(echoed.detail, /eyJ|ghs_|BEGIN/);
+  assert.equal(echoed.detail, "401 bad <redacted-jwt> and <redacted-github-token> <redacted-private-key> x");
+});
+
+test("a failed remint logs GitHub's answer and still tells the client only the reason", async () => {
+  const vault = new CredentialVault();
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "tok1");
+  const issued = vault.issueTicket(GITHUB_CREDENTIAL_HANDLE);
+  const auth = `Basic ${Buffer.from(`x-access-token:${issued.ticket}`).toString("base64")}`;
+  const logged = [];
+  const error = console.error;
+  console.error = (line) => logged.push(String(line));
+  let out;
+  try {
+    out = await hopWithRemint({
+      vault,
+      handle: GITHUB_CREDENTIAL_HANDLE,
+      minter: {
+        mint: async () => ({ ok: false, reason: "github_app_mint", detail: "401 Bad credentials", token: null }),
+      },
+      requestUpstream: async () => ({ status: 401, headers: {}, body: Buffer.from("expired") }),
+      spec: { hostname: "github.com", path: "/info/refs", headers: {} },
+      body: Buffer.alloc(0),
+      authorizationHeader: auth,
+    });
+  } finally {
+    console.error = error;
+  }
+  assert.equal(out.body.toString("utf8"), "github_app_mint\n");
+  assert.deepEqual(logged, ["credential proxy: github_app_mint: GitHub answered 401 Bad credentials"]);
+});
+
 test("hopWithRemint does not remint on 404", async () => {
   const vault = new CredentialVault();
   vault.put(GITHUB_CREDENTIAL_HANDLE, "tok1");
