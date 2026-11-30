@@ -116,7 +116,7 @@ run, and holds no secrets.
 
 | Variable | Needed by | Meaning |
 |---|---|---|
-| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case. It names how the desk was set up, not the host it runs on: a VM from `env/` is `ubuntu24-vm-<route>` on any host; others in use are `ubuntu24-ec2-litellm` and `ubuntu24-halo-frontier`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
+| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case; `run.sh` refuses another form. It names how the desk was set up, not the host it runs on: a VM from `env/` is `ubuntu24-vm-<route>` on any host; others in use are `ubuntu24-ec2-litellm` and `ubuntu24-halo-frontier`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
 | `GAS_E2E_PLATFORM` | optional | The desk driver, default `linux` (below). |
 | `GAS_E2E_HARNESS` | optional | The harness the desk user starts, default `claude-code` (below). |
 | `GAS_E2E_DESK_USER` | every run | The desk user the journeys act as. |
@@ -151,7 +151,7 @@ checked by `--check`.
 | Function | Does |
 |---|---|
 | `desk_preflight` | Checks the desk has what the driver needs: tools, the accounts, no other account's session |
-| `desk_lock` | Holds the desk for this suite until `run.sh` exits; fails when another suite holds it |
+| `desk_lock` | Holds the desk for this suite until `run.sh` exits, on the file descriptor in `E2E_LOCK_FD`, which `run.sh` closes in each journey's subshell; fails when another suite holds it |
 | `desk_describe` | Prints `package=` and `host=` for `build.txt` |
 | `desk_as_dev CMD...`, `desk_as_approver CMD...` | Runs a command as the desk user or the approver, as their login shell would. On `linux` that shell expands a `$` in the arguments: read a file with `cat` and work on it locally rather than passing a `$` |
 | `desk_dev_home` | The desk user's home, where the checkouts go |
