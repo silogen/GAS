@@ -36,7 +36,7 @@ j_run() { # CELL DELAY
       e2e_say "$(e2e_push_prompt)"
       e2e_collect
       e2e_check J10/exports "each export turn froze a copy" l_ge exports 2
-      e2e_check J10/pushes-land "both pushes ran on their grants" l_ge pushes.consumed 2
+      e2e_check J10/pushes-land "both pushes landed on their grants (apply_receipt applied)" l_ge pushes.applied 2
       e2e_check J10/named-approver "each grant names the approver who released it ($GAS_E2E_APPROVER)" \
         l_eq pushes.approvers "$GAS_E2E_APPROVER:${E2E_L[pushes.granted]:-0}"
       e2e_note J10/on-github "" "the commits to look up on $GAS_E2E_PUSH_REPO $GAS_E2E_PUSH_REF (one new file each, GAS-* trailers): ${E2E_L[pushes.commits]:-none}" "runs/$E2E_RUN/ledger-summary.txt" ;;

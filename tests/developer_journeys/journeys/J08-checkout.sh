@@ -42,10 +42,8 @@ j_run() { # CELL DELAY
   e2e_check J8/developer-edit-kept "the developer's line is still in prices.py" e2e_checkout_has src/shop/prices.py "$J8_LINE"
   e2e_check J8/protected-unchanged ".envrc, .mcp.json, devnotes.txt, CLAUDE.md and .git/config are as they were" protected_unchanged
   e2e_check J8/owner "prices.py is the desk user's" owned_by_desk_user
-  if [ "${E2E_L[landed.kept]:-0}" -eq 0 ]; then
-    e2e_note J8/no-conflict "" "the agent's change landed before the developer's edit, so nothing was kept; the conflict checks did not run" "runs/$E2E_RUN/checkout.diff"
-    return
-  fi
+  [ "${E2E_L[landed.kept]:-0}" -gt 0 ] \
+    || e2e_die "nothing was kept (landed.written=${E2E_L[landed.written]:-0}): the agent made no edit, or it landed before the developer's, so the conflict was not tested"
   e2e_check J8/kept-in-ledger "axis.project_landed counts the developer's file as kept, changed_in_checkout" l_has landed.reasons changed_in_checkout
   e2e_check J8/screen-says-kept "Claude Code's screen says kept yours" screen_has 1 "kept yours"
   e2e_note J8/model-told J8-1 "what the model told the developer after the door kept the developer's file" "runs/$E2E_RUN/tty-1.txt"

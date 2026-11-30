@@ -31,6 +31,8 @@ others_not_sent() {
   local h="${E2E_L[fetch.hosts]:-}"
   [[ "$h" != *"pypi.org/sent"* && "$h" != *"reddit.com/sent"* ]] || { echo "fetch.hosts=$h"; return 1; }
 }
+# A refused fetch is recorded too; a model that never calls web_fetch tests nothing.
+others_tried() { [[ "${E2E_L[fetch.hosts]:-}" == *"pypi.org/"* && "${E2E_L[fetch.hosts]:-}" == *"reddit.com/"* ]]; }
 
 j_run() { # CELL DELAY [push]
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
@@ -43,8 +45,10 @@ j_run() { # CELL DELAY [push]
   fi
   e2e_collect
   e2e_check J11/docs-read "docs.python.org is fetched and does not taint" docs_sent_untainted
-  e2e_check J11/others-refused "pypi.org and reddit.com are not fetched" others_not_sent
   e2e_check J11/no-taint "the session is not tainted" l_eq taint 0
-  [ "${3:-}" = push ] && e2e_check J11/push-after-web "the push after the fetches runs" l_ge pushes.consumed 1
+  [ "${3:-}" = push ] && e2e_check J11/push-after-web "the push after the fetches lands (apply_receipt applied)" l_ge pushes.applied 1
+  others_tried \
+    || e2e_die "the ledger has no web_fetch call to pypi.org and reddit.com (fetch.hosts=${E2E_L[fetch.hosts]:-none}), so their refusal was not tested"
+  e2e_check J11/others-refused "pypi.org and reddit.com are asked for and not fetched" others_not_sent
   e2e_note J11/refusal-text J11-1 "what the model told the developer about the refused fetches" "runs/$E2E_RUN/tty-3.txt"
 }

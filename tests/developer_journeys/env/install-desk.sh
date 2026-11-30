@@ -82,10 +82,29 @@ case "$cmd" in
       sudo systemctl daemon-reload && sudo systemctl enable --now gas-e2e-witness.service
       sudo cp /var/lib/gas-witness/witness-key.pub.pem "$HOME/witness-key.pub.pem"'
     step ledger-key bash -c 'mkdir -p "$HOME/ledger-key" && sudo bash stack/platforms/halo/install_ledger_key.sh "$USER" --dir "$HOME/ledger-key"'
+    # With --publish-*, the installer pins the catalog's publish row and checks
+    # the authority pair against that copy; pin the same copy to sign it.
+    sign_catalog="$PWD/stack/$catalog_file" pub_repo="" pub_id="" pub_ref="" a=("$@")
+    for ((i = 0; i < ${#a[@]}; i++)); do
+      case "${a[i]}" in
+        --publish-repo) pub_repo="${a[i + 1]:-}" ;;
+        --publish-repository-id) pub_id="${a[i + 1]:-}" ;;
+        --publish-ref) pub_ref="${a[i + 1]:-}" ;;
+      esac
+    done
+    if [ -n "$pub_repo$pub_id$pub_ref" ]; then
+      sign_catalog="$L/pinned.catalog.json"
+      step pin-catalog "$N" --input-type=module -e "
+        import { writeFileSync } from 'node:fs';
+        import { loadCatalogFile, pinGithubDest } from '$PWD/stack/shared/catalog.js';
+        const [src, out, repo, repository_id, ref] = process.argv.slice(1);
+        writeFileSync(out, JSON.stringify(pinGithubDest(loadCatalogFile(src), { repo, repository_id, ref }), null, 2) + '\n');" \
+        "$PWD/stack/$catalog_file" "$sign_catalog" "$pub_repo" "$pub_id" "$pub_ref"
+    fi
     # A test pair, signed over the catalog this install keeps: SETUP.md's command
     # signs the production one (J1-5).
     step authority bash -c "cd stack && '$N' scripts/sign_authority_manifest.mjs --new-key '$A' &&
-      AXIS_POLICY_DIR=platforms/halo AXIS_CATALOG=$catalog_file '$N' scripts/sign_authority_manifest.mjs \
+      AXIS_POLICY_DIR=platforms/halo AXIS_CATALOG='$sign_catalog' '$N' scripts/sign_authority_manifest.mjs \
         --key '$A/authority-signing-key.pem' --key-id gas-authority-test --version 1 --out '$A/authority.manifest.json'"
     # PATH names node too: sudo drops ~/.nvm from it, and the installer's harness
     # step needs node (J1-4).

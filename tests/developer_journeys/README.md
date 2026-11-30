@@ -94,7 +94,9 @@ cell takes about an hour on the interactive catalog. Run it in `tmux` or
 `run.sh` exits 0 when every check passed or is a known failure, 1 when a check
 failed, and 2 when a run could not complete because of the desk or the
 contract rather than a check, or could not set up what it tests (J10's
-multi-writer cell when both exports came from one lease). `results.md` lists
+multi-writer cell when both exports came from one lease, J8 when no edit of the
+developer's was kept, J11 when the model never asked for the refused sites).
+`results.md` lists
 those runs, with the reason, under "Could not complete", and any failed check
 as well; 2 wins over 1. When a run's cleanup fails (the gateway setting it
 changed, a terminal session), the desk is not as the next run expects:

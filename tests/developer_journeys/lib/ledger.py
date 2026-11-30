@@ -60,6 +60,14 @@ def counted(c):
     return ",".join(f"{k}:{n}" for k, n in sorted(c.items()))
 
 
+def receipt_status(raw):
+    try:
+        r = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return r.get("status") if isinstance(r, dict) else None
+
+
 def summary(db, since):
     """What the journeys check, from the events of one run."""
     turns, approvals, reasons = [], Counter(), Counter()
@@ -131,15 +139,18 @@ def publish(db, since):
     """Pushes granted and consumed, who released them, and exports, from the publish tables."""
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
-    out = {"pushes.granted": 0, "pushes.consumed": 0, "pushes.approvers": "", "pushes.commits": "",
-           "exports": 0, "exports.leases": 0}
+    out = {"pushes.granted": 0, "pushes.consumed": 0, "pushes.applied": 0, "pushes.approvers": "",
+           "pushes.commits": "", "exports": 0, "exports.leases": 0}
     if "publish_grants" in tables:
-        g = c.execute("select named_approver, consumed_at, commit_sha from publish_grants where created_at >= ? order by created_at",
-                      (since,)).fetchall()
+        g = c.execute("select named_approver, consumed_at, commit_sha, apply_receipt from publish_grants"
+                      " where created_at >= ? order by created_at", (since,)).fetchall()
+        # A stale or rejected push spends its grant too; only an applied one landed.
+        applied = [sha for _, used, sha, r in g if used and receipt_status(r) == "applied"]
         out["pushes.granted"] = len(g)
-        out["pushes.consumed"] = sum(1 for _, used, _ in g if used)
-        out["pushes.approvers"] = counted(Counter(a or "none" for a, _, _ in g))
-        out["pushes.commits"] = ",".join(sha for _, used, sha in g if used and sha)
+        out["pushes.consumed"] = sum(1 for _, used, _, _ in g if used)
+        out["pushes.applied"] = len(applied)
+        out["pushes.approvers"] = counted(Counter(a or "none" for a, _, _, _ in g))
+        out["pushes.commits"] = ",".join(sha for sha in applied if sha)
     if "publish_exports" in tables:
         e = c.execute("select lease_id from publish_exports where created_at >= ?", (since,)).fetchall()
         out["exports"] = len(e)

@@ -211,12 +211,13 @@ e2e_gateway_env() { # KEY VALUE
   if ! { sudo -n sed -i "/^$1=/d" "$f" && printf '%s=%s\n' "$1" "$2" | sudo -n tee -a "$f" > /dev/null; }; then
     e2e_die "could not set $1 in $f"
   fi
+  # Cleanup runs last first: the restart is added first so it follows the put-back.
+  e2e_on_cleanup "restart the gateway on the restored $f" sudo -n systemctl restart gas-gateway
   if [ -n "$old" ]; then
     e2e_on_cleanup "put back $1 in $f" bash -c "sudo -n sed -i '/^$1=/d' $f && printf '%s\n' \"\$1\" | sudo -n tee -a $f > /dev/null" _ "$old"
   else
     e2e_on_cleanup "remove $1 from $f" sudo -n sed -i "/^$1=/d" "$f"
   fi
-  e2e_on_cleanup "restart the gateway on the restored $f" sudo -n systemctl restart gas-gateway
 }
 
 # Every run starts here: its folder, a fresh gateway and checkout, the clock.

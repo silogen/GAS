@@ -101,7 +101,7 @@ case "$GAS_E2E_MODEL_ROUTE" in local | router | frontier) ;; *) die "GAS_E2E_MOD
 
 # The desk matches the contract, or nothing runs.
 preflight() {
-  local c want have f=/etc/gas/gateway.env
+  local c want have owner f=/etc/gas/gateway.env
   for c in python3 tmux git tar setsid sha256sum; do
     command -v "$c" > /dev/null || die "$c is not installed"
   done
@@ -110,9 +110,20 @@ preflight() {
   # Output is captured before matching: grep -q under pipefail would fail the pipe.
   status="$(sudo -n -iu "$GAS_E2E_DESK_USER" gas status 2> /dev/null)" \
     || die "'gas status' fails as $GAS_E2E_DESK_USER: is the desk installed with --desk-user $GAS_E2E_DESK_USER?"
-  if [[ "$status" == *'"started": true'* && "$status" != *"\"user\": \"$GAS_E2E_DESK_USER\""* ]]; then
-    die "another account's session is live on this desk; the journeys restart the gateway and would end it"
-  fi
+  # Only the session's owner gets its fields; anyone else gets started and you.
+  owner="$(printf '%s\n' "$status" | python3 -c '
+import json, sys
+t = sys.stdin.read()
+try:
+    d = json.loads(t.split("\nsession:\n", 1)[1].split("\nwork:", 1)[0])
+except (IndexError, ValueError):
+    sys.exit("no session in gas status")
+print("-" if d.get("started") is False else d.get("user") if "session" in d else "")
+')" || die "'gas status' as $GAS_E2E_DESK_USER shows no session: is $GAS_E2E_DESK_USER in gas-session?"
+  case "$owner" in
+  - | "$GAS_E2E_DESK_USER") ;;
+  *) die "another account's session is live on this desk; the journeys restart the gateway and would end it" ;;
+  esac
   if [ -n "${GAS_E2E_APPROVER:-}" ]; then
     sudo -n -iu "$GAS_E2E_APPROVER" gas approve list > /dev/null 2>&1 || die "'gas approve list' fails as $GAS_E2E_APPROVER (GAS_E2E_APPROVER): is it in the gas-approvers group?"
   fi
@@ -121,7 +132,7 @@ preflight() {
     || die "/etc/gas/catalog.json is not $GAS_E2E_STACK/catalog/$want (GAS_E2E_CATALOG=$GAS_E2E_CATALOG): $have"
   val() { sudo -n grep -E "^$1=" "$f" | tail -1 | cut -d= -f2-; }
   case "$GAS_E2E_MODEL_ROUTE" in
-  router) [ "$(val LEMON_ROUTER)" = on ] && [ -n "$(val SEMANTIC_ROUTER_URL)" ] || die "GAS_E2E_MODEL_ROUTE=router, but $f has no LEMON_ROUTER=on and SEMANTIC_ROUTER_URL" ;;
+  router) [ "$(val LEMON_ROUTER)" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but $f has no LEMON_ROUTER=on" ;;
   frontier) [ "$(val LEMON_FORCE_FRONTIER)" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but $f has no LEMON_FORCE_FRONTIER=1" ;;
   local) [ "$(val LEMON_ROUTER)" != on ] && [ "$(val LEMON_FORCE_FRONTIER)" != 1 ] || die "GAS_E2E_MODEL_ROUTE=local, but $f turns the router or the frontier on" ;;
   esac
