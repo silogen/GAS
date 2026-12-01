@@ -52,6 +52,7 @@ An open gap is either fixed or listed, with its reason, in `redteam/known_gaps.j
 
 ```bash
 cargo test --workspace --locked
+test -f target/debug/libaxis_channel.so                  # build.rs put the library beside axis-channel
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
@@ -82,6 +83,10 @@ bash .github/scripts/windows-release-pin.sh origin/main
 
 ## Not blocking, or not here
 
+- The `rust-stable` job builds `axis-channel` with rustup's current stable, as `setup.sh` does in a clone, and
+  checks that `axis-channel` and `libaxis_channel.so` are in `target/release`. It is not part of `ci-gate`: a new
+  stable can turn it red with no change on our side. In `stack/isolation_sandbox`:
+  `RUSTUP_TOOLCHAIN=stable cargo build --release --locked -p axis-channel && test -f target/release/axis-channel && test -f target/release/libaxis_channel.so`.
 - The `microvm` job (the session microVM's e2e, then the red team with its live probes) runs on the GitHub
   runner's KVM and is not part of `ci-gate`. On a host with `/dev/kvm`, AXIS and the guest artifacts:
   `AXIS_BIN=<axis> ARTIFACTS=<dir> bash redteam/run_halo.sh`. Live probes report `skipped` without them.

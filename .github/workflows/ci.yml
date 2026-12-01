@@ -8,7 +8,8 @@ name: CI
 # Lemonade server, no Splunk and no API keys. The harnesses under
 # tests/agent_harness_integrations/ and tests/lemonade_test/ need real hardware
 # or real inference access, so they are deliberately out of scope. The microvm
-# job uses the runner's KVM and AXIS's nightly build; it does not block a merge.
+# job uses the runner's KVM and AXIS's nightly build; it does not block a merge,
+# nor does rust-stable.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and
@@ -187,7 +188,28 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           GAS_REQUIRE_USERNS: "1"
+      # The library setup.sh copies, where axis-channel's build.rs puts it.
+      - run: test -f target/debug/libaxis_channel.so
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # What setup.sh builds in a clone, with rustup's current stable, which is what
+  # a developer's install gets (GAS pins no Rust): axis-channel, with
+  # libaxis_channel.so beside it, where setup.sh copies it from. A new stable
+  # can turn this red with no change on our side, so it does not block a merge.
+  rust-stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        working-directory: stack/isolation_sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
+      - run: cargo --version && cargo build --release --locked -p axis-channel
+      - run: test -f target/release/axis-channel && test -f target/release/libaxis_channel.so
 
   # The Windows helper, broker port, guest and hostfs build and test on Linux
   # too; their *_windows_test.go files need a Windows runner, which CI has not.
