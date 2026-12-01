@@ -114,8 +114,7 @@ desk_lock() {
     return 1
   fi
   echo "$$" > "$DESK_LOCK/pid"
-  # shellcheck disable=SC2064  # the path is fixed now
-  trap "rm -rf '$DESK_LOCK'" EXIT
+  trap 'rm -rf "$DESK_LOCK"' EXIT
 }
 
 desk_describe() {
