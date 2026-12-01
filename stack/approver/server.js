@@ -112,7 +112,7 @@ import net from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
-import { APPROVER_RULES, egressLeavesHost } from "../shared/catalog.js";
+import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shared/catalog.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
@@ -137,7 +137,8 @@ export const SELF_REFUSALS = Object.freeze({
   beyond_request: "the plan needs more than your request was classified as",
   held: "your request was held for an approver, so its plan is theirs to decide",
   floor_hold: "something other than its catalog row held it (such as a DefenseClaw confirm), so it is an approver's",
-  floor_publish: "it is held work that leaves this host (a push, a mail), so someone other than you approves it",
+  floor_publish:
+    "it is held work that leaves this host (a push, a mail), and not all of it is a push to a repository its catalog row names, so someone other than you approves it",
   tainted: "the session has seen untrusted content, so its plan needs an approver",
 });
 
@@ -151,8 +152,9 @@ const heldByRow = (a) => Array.isArray(a.held_by) && a.held_by.length > 0 && a.h
  * turn, or null. The admin's limit is the ceiling and the row's approver rule
  * (approver_rule, from the catalog) narrows it. A held turn is theirs only on
  * a row that says self; a held plan only there too, and only when the row
- * itself held it. Work held that leaves the host, and a tainted session,
- * stay an approver's whatever the row says.
+ * itself held it. Work held that leaves the host, unless all of it is a push
+ * to a repository the row names and the whole list was shown, and a tainted
+ * session, stay an approver's whatever the row says.
  */
 export function selfApprovable(approval, limit) {
   const kind = approval?.kind;
@@ -170,7 +172,7 @@ export function selfApprovable(approval, limit) {
   if (kind === "turn" || approval.held !== false) {
     if (rule !== "self") return "held";
     if (!heldByRow(approval)) return "floor_hold";
-    if (egressLeavesHost(approval.egress)) return "floor_publish";
+    if (egressLeavesHost(approval.egress) && (approval.egress_clipped || !pushesOnlyToNamedRepo(approval.egress))) return "floor_publish";
   }
   if (approval.taint && !approval.taint.cleared) return "tainted";
   return null;
@@ -747,6 +749,7 @@ export async function startApprover({
       labels: strs(a.labels),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
+      ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
       ...(CLEARS_ON_CHANGES.has(kind) && a.changes

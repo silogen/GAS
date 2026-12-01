@@ -12,7 +12,7 @@
 // approved, and for each approved label's catalog child once, under that turn
 // lease.
 
-import { approverRuleFor, publishRow } from "../shared/catalog.js";
+import { approverRuleFor, normalizeEgress, publishRow, pushesOnlyToNamedRepo, rowApprover } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
 
 /** How long after it is recorded an approval can still mint its turn lease. */
@@ -29,16 +29,19 @@ const APPROVER_ROLES = new Set(["approver", "requester"]);
 /**
  * Why the broker's own catalog does not let the session's developer have
  * approved this, or null. Whatever the approver decided: a row that says
- * approvers, or that holds work leaving the host, is never the requester's; a
- * held turn is theirs only on rows that all say self; a plan on a row without
- * a rule only when the row did not hold it. No catalog, no requester approval.
+ * approvers is never the requester's, nor is one that holds work leaving the
+ * host unless it says self and all of that work is a push to a repository it
+ * names; a held turn is theirs only on rows that all say self; a plan on a row
+ * without a rule only when the row did not hold it. No catalog, no requester
+ * approval.
  */
 export function requesterRefusal(catalog, { kind, category, labels = [] }) {
   if (!catalog) return "requester_no_catalog";
   if (kind !== "turn" && kind !== "plan") return "requester_not_allowed";
   const named = [category, ...labels].filter(Boolean);
   const rows = new Map((catalog.rows ?? []).map((r) => [r.label, r]));
-  if (named.some((l) => publishRow(rows.get(l)))) return "requester_publish";
+  const selfPush = (row) => rowApprover(row) === "self" && pushesOnlyToNamedRepo(normalizeEgress(row.egress));
+  if (named.some((l) => publishRow(rows.get(l)) && !selfPush(rows.get(l)))) return "requester_publish";
   const rule = approverRuleFor(catalog, named);
   if (rule === "approvers") return "requester_not_allowed";
   if (rule === "self") return null;

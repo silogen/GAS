@@ -1077,8 +1077,9 @@ gateway hears of it, in the broker's own rows (§3.14):
   `approver_source`, `approver_role` (`requester` \| `approver`; an approver
   that sends none is `approver`), `expires_at`; `identity.session`. The
   broker checks a `requester` record against the catalog it holds, whatever
-  the approver decided, and refuses one for a publish row
-  (`requester_publish`), for a row that says `approvers`, a held turn whose
+  the approver decided, and refuses one for a publish row unless the row
+  says `self` and all its work leaving the host is a push to a repository
+  it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
   (`requester_no_catalog`); the approval is then not recorded.

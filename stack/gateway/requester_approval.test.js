@@ -71,7 +71,13 @@ test("selfApprovable: a row's approver narrows the admin's limit; a held turn is
   const plan = { kind: "plan", needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, taint: null };
   const turn = { kind: "turn", envelope: "ExecuteLocal", approver_rule: "self", held_by: ["row"], egress: [], taint: null };
   const self = { ...plan, approver_rule: "self" };
+  const named = { audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 };
+  const push = { ...turn, envelope: "WriteCapable", held_by: ["envelope", "row"], egress: [named] };
   for (const [approval, limit] of [
+    [push, "WriteCapable"],
+    [{ ...push, egress: [named, { audience: "web" }] }, "WriteCapable"],
+    [{ ...push, taint: { cleared: true } }, "WriteCapable"],
+    [{ ...self, needs: "WriteCapable", classified: "WriteCapable", held: true, held_by: ["envelope", "row"], egress: [named] }, "WriteCapable"],
     [self, "ExecuteLocal"],
     [{ ...self, held: true, held_by: ["row"] }, "ExecuteLocal"],
     [turn, "ExecuteLocal"],
@@ -102,6 +108,17 @@ test("selfApprovable: a row's approver narrows the admin's limit; a held turn is
     [{ ...plan, held: true, held_by: ["row"] }, "ExecuteLocal", "held"],
     [{ ...self, taint: { cleared: false } }, "ExecuteLocal", "tainted"],
     [{ ...self, needs: "WriteCapable" }, "WriteCapable", "beyond_request"],
+    // A push to a repository the row names: still within the limit, on a row that says self, and past the rest of the floor.
+    [push, "ExecuteLocal", "beyond_limit"],
+    [push, "off", "self_approve_off"],
+    [{ ...push, approver_rule: "approvers" }, "WriteCapable", "not_a_plan"],
+    [{ ...push, approver_rule: null }, "WriteCapable", "not_a_plan"],
+    [{ ...push, held_by: ["confirm", "envelope", "row"] }, "WriteCapable", "floor_hold"],
+    [{ ...push, taint: { cleared: false } }, "WriteCapable", "tainted"],
+    [{ ...push, egress: [named, { audience: "mail" }] }, "WriteCapable", "floor_publish"],
+    [{ ...push, egress: [{ ...named, repository_id: null }] }, "WriteCapable", "floor_publish"],
+    [{ ...push, egress: [{ ...named, repo: "" }] }, "WriteCapable", "floor_publish"],
+    [{ ...push, egress_clipped: true }, "WriteCapable", "floor_publish"],
   ];
   for (const [approval, limit, why] of refused) assert.equal(selfApprovable(approval, limit), why, JSON.stringify({ approval, limit }));
 });
@@ -461,6 +478,27 @@ test("a held turn whose row says self is the developer's to see and approve; one
   });
 });
 
+test("a held push to a repository its row names, on a row that says self, is the developer's; one that also mails, names no repository, or is shown clipped, is not", async () => {
+  await withRequester(
+    async ({ submit, as, decisions }) => {
+      const named = { audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 };
+      const held = { kind: "turn", envelope: "WriteCapable", category: "Publish", approver_rule: "self", held_by: ["envelope", "row"] };
+      await submit({ approval_id: "push", ...held, egress: [named] });
+      await submit({ approval_id: "mail", ...held, egress: [named, { audience: "mail" }] });
+      await submit({ approval_id: "unnamed", ...held, egress: [{ audience: "github", scopes: ["repo.push"] }] });
+      await submit({ approval_id: "long", ...held, egress: [...Array(8).fill(named), { audience: "mail" }] });
+      const dev = as(DEV);
+      const listed = Object.fromEntries((await dev({ op: "list" })).pending.map((p) => [p.approval_id, p.self_approvable]));
+      assert.deepEqual(listed, { push: true, mail: "floor_publish", unnamed: "floor_publish", long: "floor_publish" });
+      for (const id of ["mail", "unnamed", "long"]) assert.match((await dev({ op: "approve", approval_id: id })).error, /\(floor_publish\)/, id);
+      assert.equal((await dev({ op: "approve", approval_id: "push" })).type, "ok");
+      await waitFor(() => decisions.has("push"));
+      assert.deepEqual([decisions.get("push").decision, decisions.get("push").approver_role], ["approved", "requester"]);
+    },
+    { selfApprove: "WriteCapable" },
+  );
+});
+
 test("the developer cannot clear a taint, and on the admin socket still cannot approve their own plan", async () => {
   await withRequester(async ({ plan, as, sockets }) => {
     await plan("p", { taint: { taint_id: "t1", reasons: ["web"], tools: ["web_fetch"] } });
@@ -540,6 +578,101 @@ test("through the gateway: a turn its row holds, on a row that says self, carrie
     await approver.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// The production catalog at version 2 with its Publish row naming where a
+// push lands and saying self, and replay scores that select Publish.
+async function withSelfPublish(selfApprove, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "req-push-"));
+  const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin"), requester: ipc(dir, "req") };
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    requesterSocket: sockets.requester,
+    selfApprove,
+    timeoutS: 30,
+    readPeer: () => ({ uid: DEV }),
+    lookupAccount: (uid) => ({ name: uid === DEV ? "alice" : "carol" }),
+  });
+  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  catalog.schema_version = 2;
+  Object.assign(
+    catalog.rows.find((r) => r.label === "Publish"),
+    {
+      approver: "self",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
+    },
+  );
+  const catalogPath = join(dir, "catalog.json");
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  const replay = join(dir, "replay.json");
+  const questions = Object.fromEntries(catalog.rows.map((r) => [r.label, { noul: r.label === "Publish" ? 0.99 : 0.1 }]));
+  writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_CATALOG: catalogPath,
+    AXIS_JEV_REPLAY: replay,
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: `req-${randomUUID().slice(0, 8)}`,
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "replay",
+    GAS_POLICY_ENGINES: "none",
+    APPROVER_GATEWAY_SOCKET: sockets.gateway,
+    GATEWAY_PUBLISH_REPO: "octocat/hello",
+    GATEWAY_PUBLISH_REMOTE: "origin",
+    GATEWAY_PUBLISH_REF: "main",
+  };
+  const okExec = async () => ({ code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    Object.assign(gw.identity, { userSource: "kernel", uid: DEV, user: "alice" });
+    await fn({ gw, approver, env, dev: (msg) => requestOnce(sockets.requester, msg) });
+  } finally {
+    await gw.close();
+    await approver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("through the gateway: a push to the repository its Publish row names, on a row that says self, is the developer's to approve within the host's limit", async () => {
+  await withSelfPublish("WriteCapable", async ({ gw, approver, env, dev }) => {
+    await gw.classifyRequest({ messages: [{ role: "user", content: "push the change" }] });
+    await waitFor(() => approver.pending.size === 1);
+    const [pending] = approver.pending.values();
+    assert.deepEqual(
+      [pending.approval.kind, pending.approval.category, pending.approval.approver_rule, pending.approval.egress.map((e) => e.repo)],
+      ["turn", "Publish", "self", ["octocat/hello"]],
+    );
+    const [listed] = (await dev({ op: "list" })).pending;
+    assert.deepEqual([listed.approval_id, listed.self_approvable], [pending.approval.approval_id, true]);
+    assert.equal((await dev({ op: "approve", approval_id: listed.approval_id })).type, "ok");
+    await gw.approvalsSettled();
+    // The approval released the push; it stops at the ref check after it, as the push names another branch.
+    const out = await gw.runTool("git push origin other");
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(out.event.block_reason, "publish_mismatch", out.mcpText);
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const decided = db
+      .prepare("SELECT data FROM events WHERE event = 'axis.approval.decided' ORDER BY id")
+      .all()
+      .map((row) => JSON.parse(row.data).approval);
+    db.close();
+    assert.deepEqual(
+      decided.map((a) => [a.outcome, a.approver, a.approver_role]),
+      [["approved", "alice", "requester"]],
+    );
+  });
+  await withSelfPublish("ExecuteLocal", async ({ gw, approver, dev }) => {
+    await gw.classifyRequest({ messages: [{ role: "user", content: "push the change" }] });
+    await waitFor(() => approver.pending.size === 1);
+    const [listed] = (await dev({ op: "list" })).pending;
+    assert.equal(listed.self_approvable, "beyond_limit");
+    assert.match((await dev({ op: "approve", approval_id: listed.approval_id })).error, /\(beyond_limit\)/);
+    assert.equal(approver.pending.size, 1, "the push still waits for an approver");
+  });
 });
 
 test("through the gateway: a plan carries what the request was classified as and whether it was held, and the developer's approval mints its lease", async () => {
