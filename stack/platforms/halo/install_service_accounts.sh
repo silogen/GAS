@@ -586,7 +586,8 @@ if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   publish_src="${CATALOG:-$ETC/catalog.json}"
   [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
   [ -n "$CATALOG" ] || FROM[CATALOG]=installed
-  CATALOG_TMP="$(mktemp -d)"
+  # In /tmp, not a TMPDIR the operator who signs may not reach (keep_pinned).
+  CATALOG_TMP="$(mktemp -d /tmp/gas-catalog.XXXXXX)"
   trap 'rm -rf "$CATALOG_TMP"' EXIT
   "$NODE" --input-type=module -e "
     import { writeFileSync } from 'node:fs';
@@ -627,9 +628,9 @@ fi
 # root's); the same --publish-* options pin the same catalog again.
 pinned=""
 keep_pinned(){ # CATALOG
-  if [ -n "${CATALOG_TMP:-}" ] && [ "$1" = "$CATALOG_TMP/catalog.json" ]; then
+  if [ -n "${CATALOG_TMP:-}" ] && [ "$1" = "$CATALOG_TMP/catalog.json" ] \
+    && chmod 0755 "$CATALOG_TMP" && chmod 0644 "$1"; then
     trap - EXIT
-    chmod 0755 "$CATALOG_TMP"; chmod 0644 "$1"
     pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
   fi
 }

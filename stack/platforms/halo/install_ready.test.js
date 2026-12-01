@@ -113,10 +113,17 @@ test("a refusal asking for a signature over the pinned catalog keeps that catalo
   const text = readFileSync(INSTALL, "utf8");
   const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];
   assert.ok(keep, "keep_pinned is defined");
-  const run = (named) =>
-    spawnSync("/bin/bash", ["-c", `${keep}
+  const run = (named, before = "") =>
+    spawnSync("/bin/bash", ["-c", `set -euo pipefail; ${before}
+pinned=""
+${keep}
 umask 077; CATALOG_TMP="$(mktemp -d)"; : > "$CATALOG_TMP/catalog.json"; trap 'rm -rf "$CATALOG_TMP"' EXIT
 keep_pinned "${named}"; echo "$CATALOG_TMP"; printf '%s\\n' "$pinned"`], { encoding: "utf8" });
+  const failed = run("$CATALOG_TMP/catalog.json", "chmod(){ return 1; }");
+  const [failedDir, failedNote] = failed.stdout.split("\n");
+  assert.equal(failed.status, 0, "a chmod that fails still lets the refusal be printed");
+  assert.equal(failedNote, "", "without saying the catalog is kept");
+  assert.ok(!existsSync(failedDir), "and the run still removes it");
   const kept = run("$CATALOG_TMP/catalog.json");
   const [dir, note] = kept.stdout.split("\n");
   assert.equal(kept.status, 0, kept.stderr);
@@ -129,6 +136,7 @@ keep_pinned "${named}"; echo "$CATALOG_TMP"; printf '%s\\n' "$pinned"`], { encod
   const [otherDir, otherNote] = other.stdout.split("\n");
   assert.ok(!existsSync(otherDir), "a refusal naming another catalog leaves nothing behind");
   assert.equal(otherNote, "");
+  assert.match(text, /CATALOG_TMP="\$\(mktemp -d \/tmp\/gas-catalog\.XXXXXX\)"/, "made in /tmp, not a TMPDIR the operator may not reach");
   assert.match(text, /keep_pinned "\$kept_catalog"; die "[^\n]*\$\(sign_cmd "\$kept_catalog"\)\$pinned"/, "the schema_version refusal");
   assert.match(text, /keep_pinned "\$authority_catalog"\n\s*die "[^\n]*\$\(sign_cmd "\$authority_catalog"\)\$pinned"/, "the manifest refusal");
 });

@@ -133,13 +133,8 @@ fi
 # gas-session holds gas and every desk user, and gas-approver when the
 # approver serves its requester socket to that group (install_approver.sh).
 # An install from before desk-users held gas and the one account running this probe.
-session_gid="$(getent group gas-session | cut -d: -f3)"
-session_also=()
-approver_unit=/etc/systemd/system/gas-approver.service
-[ -z "$session_gid" ] \
-  || ! grep -qx "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock" "$approver_unit" 2>/dev/null \
-  || ! grep -qx "Environment=APPROVER_REQUESTER_GID=$session_gid" "$approver_unit" 2>/dev/null \
-  || session_also=(gas-approver)
+mapfile -t session_also < <(approver_requester_member /etc/systemd/system/gas-approver.service \
+  "$(getent group gas-session | cut -d: -f3)")
 if [ -r /etc/gas/desk-users ]; then
   mapfile -t desks < <(desk_users_in /etc/gas/desk-users)
   if [ "${#desks[@]}" -gt 0 ]; then ok "desk users: ${desks[*]}"; else bad "/etc/gas/desk-users names no desk user"; fi
