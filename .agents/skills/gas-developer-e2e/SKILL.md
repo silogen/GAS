@@ -20,7 +20,7 @@ frontier model; the method does not depend on those. Three things are kept apart
 On a desk the toolkit has a driver for, run the scripted journeys first: `tests/developer_journeys/run.sh` (its
 README, "Desk drivers and harnesses"). For J3-J6, J8, J10 and J11 its journey files are the checks, and this
 skill does not repeat them. Use this skill for the rest: the dev-mode layout (PR heads, A/B against `main`),
-the journeys still by hand, a desk with no driver yet (Windows), and judging the notes a scripted run leaves
+the journeys still by hand, Windows (whose driver checks the desk with `--check` but runs no journey yet), and judging the notes a scripted run leaves
 for a person.
 
 ## Principles

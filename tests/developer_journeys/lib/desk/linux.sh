@@ -55,8 +55,10 @@ desk_ledger() { # ledger.py ARGS, with the ledger path last
   sudo -n python3 "$E2E_LIB/ledger.py" "$@" "$GAS_E2E_LEDGER"
 }
 desk_catalog() { sudo -n cat /etc/gas/catalog.json; }
-desk_gateway_value() { # KEY
-  sudo -n grep -E "^$1=" "$DESK_GATEWAY_ENV" | tail -1 | cut -d= -f2-
+desk_gateway_value() { # KEY: empty when unset; fails when the settings cannot be read
+  local lines
+  lines="$(sudo -n cat "$DESK_GATEWAY_ENV")" || { echo "cannot read $DESK_GATEWAY_ENV" >&2; return 2; }
+  printf '%s\n' "$lines" | grep -E "^$1=" | tail -1 | cut -d= -f2- || true
 }
 
 # Sets KEY=VALUE in gateway.env for this run and puts back what was there at
