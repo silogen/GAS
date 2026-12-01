@@ -135,7 +135,10 @@ fi
 # An install from before desk-users held gas and the one account running this probe.
 session_gid="$(getent group gas-session | cut -d: -f3)"
 session_also=()
-[ -z "$session_gid" ] || ! grep -qx "Environment=APPROVER_REQUESTER_GID=$session_gid" /etc/systemd/system/gas-approver.service 2>/dev/null \
+approver_unit=/etc/systemd/system/gas-approver.service
+[ -z "$session_gid" ] \
+  || ! grep -qx "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock" "$approver_unit" 2>/dev/null \
+  || ! grep -qx "Environment=APPROVER_REQUESTER_GID=$session_gid" "$approver_unit" 2>/dev/null \
   || session_also=(gas-approver)
 if [ -r /etc/gas/desk-users ]; then
   mapfile -t desks < <(desk_users_in /etc/gas/desk-users)

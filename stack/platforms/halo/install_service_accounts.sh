@@ -629,7 +629,7 @@ pinned=""
 keep_pinned(){ # CATALOG
   if [ -n "${CATALOG_TMP:-}" ] && [ "$1" = "$CATALOG_TMP/catalog.json" ]; then
     trap - EXIT
-    chmod 0755 "$CATALOG_TMP"
+    chmod 0755 "$CATALOG_TMP"; chmod 0644 "$1"
     pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
   fi
 }

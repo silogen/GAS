@@ -115,13 +115,14 @@ test("a refusal asking for a signature over the pinned catalog keeps that catalo
   assert.ok(keep, "keep_pinned is defined");
   const run = (named) =>
     spawnSync("/bin/bash", ["-c", `${keep}
-CATALOG_TMP="$(mktemp -d)"; : > "$CATALOG_TMP/catalog.json"; trap 'rm -rf "$CATALOG_TMP"' EXIT
+umask 077; CATALOG_TMP="$(mktemp -d)"; : > "$CATALOG_TMP/catalog.json"; trap 'rm -rf "$CATALOG_TMP"' EXIT
 keep_pinned "${named}"; echo "$CATALOG_TMP"; printf '%s\\n' "$pinned"`], { encoding: "utf8" });
   const kept = run("$CATALOG_TMP/catalog.json");
   const [dir, note] = kept.stdout.split("\n");
   assert.equal(kept.status, 0, kept.stderr);
   assert.ok(existsSync(`${dir}/catalog.json`), "the pinned catalog outlives the run");
-  assert.equal(statSync(dir).mode & 0o777, 0o755, "the operator who signs can read it");
+  assert.equal(statSync(dir).mode & 0o777, 0o755, "the operator who signs can reach it, under umask 077 too");
+  assert.equal(statSync(`${dir}/catalog.json`).mode & 0o777, 0o644, "and read it");
   assert.match(note, new RegExp(`kept at ${dir}/catalog\\.json: sign over it`));
   rmSync(dir, { recursive: true, force: true });
   const other = run("/etc/gas/catalog.json");
