@@ -4,9 +4,9 @@
 
 // A catalog row's approver (catalog.js): who may approve what the row holds
 // and plans. Only at schema_version 2, only self or approvers, never self on
-// a row that holds work leaving the host unless all of it is a push to a
-// repository the row names, and a version 2 row names no field GAS does not
-// know.
+// a row that holds work leaving the host unless all of it is a push (whose
+// approval is the requester's only once the row names the repository), and a
+// version 2 row names no field GAS does not know.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -61,12 +61,16 @@ test("any other approver is refused, and the error names the row", () => {
   }
 });
 
-test("a row that holds work leaving the host for approval cannot say self, unless all of it is a push to a repository it names", () => {
-  assert.throws(() => assertCatalog(v2(row(), publish({ approver: "self" }))), /catalog Publish holds work that leaves the host/);
+test("a row that holds work leaving the host for approval cannot say self, unless all of it is a push", () => {
   const mail = publish({ label: "Mail", egress: [mailItem], approver: "self" });
   assert.throws(() => assertCatalog(v2(row(), mail)), /catalog Mail holds work that leaves the host/);
   const pushAndMail = publish({ egress: [named, mailItem], approver: "self" });
   assert.throws(() => assertCatalog(v2(row(), pushAndMail)), /catalog Publish holds work that leaves the host/);
+  // A push that names no repository yet loads; the approver and the broker
+  // keep it an approver's until it does (pushesOnlyToNamedRepo).
+  const unnamed = assertCatalog(v2(row(), publish({ approver: "self" }))).rows[1];
+  assert.equal(unnamed.approver, "self");
+  assert.equal(pushesOnlyToNamedRepo(unnamed.egress), false);
   // A push to the repository, remote, branch and repository id the row names.
   for (const egress of [[named], [{ ...named, refs: "agent/*" }]]) {
     assert.equal(assertCatalog(v2(row(), publish({ egress, approver: "self" }))).rows[1].approver, "self", JSON.stringify(egress));
@@ -97,8 +101,12 @@ test("the shipped catalogs: interactive names its rules at version 2, production
     Investigation: "self",
     Development: "self",
     Research: "self",
-    Publish: "approvers",
+    Publish: "self",
   });
+  const publishRowOf = (c) => c.rows.find((r) => r.label === "Publish");
+  assert.equal(pushesOnlyToNamedRepo(publishRowOf(interactive).egress), false, "shipped: no repository, so its push is an approver's");
+  const pinned = pinGithubDest(interactive, { repo: "octocat/hello", ref: "main", repository_id: 1 });
+  assert.equal(pushesOnlyToNamedRepo(publishRowOf(pinned).egress), true, "pinned by the installer: the developer's, within --self-approve");
   const production = loadCatalogFile(shippedCatalogPath("production"));
   assert.equal(production.schema_version, undefined);
   assert.ok(production.rows.every((r) => rowApprover(r) === null));

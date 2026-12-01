@@ -302,7 +302,7 @@ profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -336,16 +336,17 @@ With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
 upgrade keeps it, and the plan shows it. The interactive catalog's rows say
-who approves them (`approver`, at `schema_version` 2): Investigation,
-Development and Research are `self`, so their plans are the developer's within
-`--self-approve`; Publish is `approvers`, and a push's plan stays an
-approver's whatever `--self-approve` says (`APPROVER_SELF_APPROVE` in
-[README.md](./README.md)). A catalog of your own may say `self` on its
-Publish row once that row names the repository it pushes to (`repo`,
-`remote`, `ref`, `repository_id`, as `--publish-repo` pins them): the
-developer then approves their own push, to anywhere the row allows, with
-`--self-approve WriteCapable`. A tainted session, a hold from a policy
-engine, and a mail still go to an approver. A catalog at `schema_version` 2 needs its authority
+who approves them (`approver`, at `schema_version` 2): every row is `self`,
+so their plans are the developer's within `--self-approve`
+(`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
+includes the push itself, once the row names the repository it pushes to
+(`repo`, `remote`, `ref`, `repository_id`, as `--publish-repo` pins them) and
+with `--self-approve WriteCapable`: the agent's push then waits for the
+developer (`gas-ask approve`), and lands only where the row allows. Below
+`WriteCapable`, or with the row unpinned, a push stays an approver's. A
+catalog of your own may say `self` only on a Publish row whose work leaving
+the host is all pushes, never a mail. A tainted session and a hold from a
+policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority
 manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.
