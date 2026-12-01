@@ -132,6 +132,44 @@ test("parseAnthropicSSE accumulates text + usage across events", () => {
   assert.equal(r.stopReason, "end_turn");
 });
 
+test("extractResponseJson reads Anthropic prompt-cache usage", () => {
+  const r = extractResponseJson({
+    content: [{ type: "text", text: "ok" }],
+    usage: { input_tokens: 3, output_tokens: 2, cache_read_input_tokens: 9000, cache_creation_input_tokens: 0 },
+  });
+  assert.equal(r.promptTokens, 3);
+  assert.equal(r.cacheReadTokens, 9000);
+  assert.equal(r.cacheCreationTokens, 0);
+});
+
+test("extractResponseJson sets no prompt-cache usage the provider did not report", () => {
+  const r = extractResponseJson({ content: [], usage: { input_tokens: 3, output_tokens: 2 } });
+  assert.equal("cacheReadTokens" in r, false);
+  assert.equal("cacheCreationTokens" in r, false);
+});
+
+test("parseAnthropicSSE takes input and prompt-cache usage from message_start, then the final message_delta", () => {
+  const start = 'data: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":400}}}';
+  const only = parseAnthropicSSE(`${start}\n`);
+  assert.equal(only.promptTokens, 3);
+  assert.equal(only.cacheReadTokens, 0);
+  assert.equal(only.cacheCreationTokens, 400);
+
+  // A server tool (web search) grows the input after message_start.
+  const delta =
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":9000,"cache_creation_input_tokens":400}}';
+  const r = parseAnthropicSSE([start, "", delta, ""].join("\n"));
+  assert.equal(r.promptTokens, 10);
+  assert.equal(r.completionTokens, 5);
+  assert.equal(r.cacheReadTokens, 9000);
+  assert.equal(r.cacheCreationTokens, 400);
+
+  // A delta without the usage fields keeps message_start's.
+  const bare = parseAnthropicSSE([start, "", 'data: {"type":"message_delta","usage":{"output_tokens":5}}', ""].join("\n"));
+  assert.equal(bare.promptTokens, 3);
+  assert.equal(bare.cacheCreationTokens, 400);
+});
+
 test("parseAnthropicSSE skips garbled lines without throwing", () => {
   const raw = ["data: {not json", 'data: {"type":"content_block_delta","delta":{"text":"x"}}', ""].join("\n");
   const r = parseAnthropicSSE(raw);

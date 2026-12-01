@@ -1763,12 +1763,14 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
-| `result.prompt_tokens` | integer \| null | input tokens |
+| `result.prompt_tokens` | integer \| null | input tokens. From an Anthropic upstream these are the uncached ones: the whole input is `prompt_tokens + (cache_read_tokens ?? 0) + (cache_creation_tokens ?? 0)`. A stream's are its last report: `message_delta`'s, else `message_start`'s |
+| `result.cache_read_tokens` | integer \| absent | Anthropic `cache_read_input_tokens`: input read from the prompt cache. Absent when the upstream did not report it, as with every upstream but Anthropic's. Both cache fields are priced apart from `prompt_tokens`, at rates that depend on the model |
+| `result.cache_creation_tokens` | integer \| absent | Anthropic `cache_creation_input_tokens`: input written to the prompt cache, the 5-minute and 1-hour writes together. Absent when the upstream did not report it |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
 | `result.tokens_measured` | boolean | true when the upstream reported `prompt_tokens` and/or `completion_tokens`; false if both are null. This is **not** node coverage. |
-| `result.total_tokens` | integer \| null | `prompt_tokens + completion_tokens` treating a missing side as 0; **null** when neither was reported. |
+| `result.total_tokens` | integer \| null | `prompt_tokens + completion_tokens` treating a missing side as 0; **null** when neither was reported. The prompt-cache fields are not in it. |
 | `result.tool_use_ids` | string[] | The tool calls the response asked for (Anthropic `tool_use` blocks, OpenAI `tool_calls`, streamed or not; on the local translation path, the ids the harness got). Each is the `harness.tool_use_id` of its `axis.toolcall` (§8). Empty when the response asked for none; at most 64. |
 | `result.provider_refusal` | string \| absent | `usage_policy` when the frontier, or the Responses upstream, answered 400 with a usage policy in its error message (`error.message`, or a top-level `message`). The harness gets one line, "The model provider refused this request under its usage policy.", and the tools the gateway had taken out (under `strip` or `strip-all`) when any were. The provider's own text is not forwarded and is not on this row; the gateway log keeps the message, clipped. The call stays `decision=unknown` at status 400 |
 | `harness.client` / `harness.client_version` | string \| null | MCP client name/version once the unified daemon has seen `initialize`. Join key. |
@@ -1785,7 +1787,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `attributes."gen_ai.request.model"` | string | model the client asked for |
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
 | `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` \| `responses` |
-| `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
+| `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens`, so without the prompt-cache fields |
 | `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier`, and for `responses` whether `routing.upstream` is on this machine |
 | `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
@@ -1851,7 +1853,7 @@ One `llm.request` is one measured request record. Where each item lives:
 |------|-------|
 | Local or cloud execution | `routing.tier` / `attributes.execution_location` |
 | Requested / resolved model | `attributes."gen_ai.request.model"` / `request.model` |
-| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum |
+| Input / output / total tokens | `result.prompt_tokens` (plus `result.cache_read_tokens` and `result.cache_creation_tokens` where present) / `result.completion_tokens` / their sum |
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
