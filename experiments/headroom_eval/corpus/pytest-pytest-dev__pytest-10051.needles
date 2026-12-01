@@ -1,0 +1,5 @@
+E\ assert\ \[<LogRecord:\ \.\.\."a_call_log">\]\ ==\ \[\]
+E\ Left\ contains\ one\ more\ item:\ <LogRecord:\ test_fixture,\ 20,\ /work/bench/swe/cache/work/pytest\-dev__pytest\-10051/testing/logging/test_fixture\.py,\ 176,\ "a_call_log">
+E\ Full\ diff:
+E\ \-\ \[\]
+E\ \+\ \[<LogRecord:\ test_fixture,\ 20,\ /work/bench/swe/cache/work/pytest\-dev__pytest\-10051/testing/logging/test_fixture\.py,\ 176,\ "a_call_log">\]

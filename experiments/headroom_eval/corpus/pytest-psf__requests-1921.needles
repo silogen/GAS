@@ -1,0 +1,8 @@
+E\ TypeError:\ 'requests\.post\(url,\ data=\\'\[\{"some":\ "data"\}\]\\',\ files=\{\\'some\\':\ f\}\)'\ object\ \(type:\ <class\ 'str'>\)\ must\ be\ callable
+E\ AssertionError:\ assert\ 'Accept\-Encoding'\ not\ in\ CaseInsensitiveDict\(\{'User\-Agent':\ 'python\-requests/2\.3\.0\ CPython/3\.9\.25\ Linux/6\.17\.0\-1033\-oem',\ 'Accept\-Encoding':\ None,\ 'Accept':\ '\*/\*',\ 'Authorization':\ 'Basic\ <redacted>'\}\)
+E\ \+\ where\ CaseInsensitiveDict\(\{'User\-Agent':\ 'python\-requests/2\.3\.0\ CPython/3\.9\.25\ Linux/6\.17\.0\-1033\-oem',\ 'Accept\-Encoding':\ None,\ 'Accept':\ '\*/\*',\ 'Authorization':\ 'Basic\ <redacted>'\}\)\ =\ <PreparedRequest\ \[GET\]>\.headers
+E\ ssl\.SSLCertVerificationError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+E\ requests\.packages\.urllib3\.exceptions\.SSLError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+E\ requests\.exceptions\.SSLError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+FAILED\ test_requests\.py::RequestsTestCase::test_headers_on_session_with_None_are_not_sent
+FAILED\ test_requests\.py::RequestsTestCase::test_mixed_case_scheme_acceptable

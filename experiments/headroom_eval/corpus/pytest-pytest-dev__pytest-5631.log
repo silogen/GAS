@@ -1,0 +1,121 @@
+============================= test session starts ==============================
+platform linux -- Python 3.9.25, pytest-5.0.2.dev58+gcb828ebe7, py-1.11.0, pluggy-0.13.1 -- /work/bench/headroom/../swe/cache/work/pytest-dev__pytest-5631-venv/bin/python
+hypothesis profile 'default'
+rootdir: /work/bench/swe/cache/work/pytest-dev__pytest-5631, inifile: tox.ini
+plugins: hypothesis-6.141.1
+collecting ... collected 20 items
+
+testing/python/integration.py::test_wrapped_getfslineno PASSED           [  5%]
+testing/python/integration.py::TestMockDecoration::test_wrapped_getfuncargnames PASSED [ 10%]
+testing/python/integration.py::TestMockDecoration::test_getfuncargnames_patching PASSED [ 15%]
+testing/python/integration.py::test_pytestconfig_is_session_scoped PASSED [ 20%]
+testing/python/integration.py::TestOEJSKITSpecials::test_funcarg_non_pycollectobj PASSED [ 25%]
+testing/python/integration.py::TestOEJSKITSpecials::test_autouse_fixture PASSED [ 30%]
+testing/python/integration.py::TestMockDecoration::test_unittest_mock PASSED [ 35%]
+testing/python/integration.py::TestMockDecoration::test_unittest_mock_and_fixture PASSED [ 40%]
+testing/python/integration.py::TestMockDecoration::test_unittest_mock_and_pypi_mock SKIPPED [ 45%]
+testing/python/integration.py::TestMockDecoration::test_mock_sentinel_check_against_numpy_like FAILED [ 50%]
+testing/python/integration.py::TestMockDecoration::test_mock SKIPPED     [ 55%]
+testing/python/integration.py::TestMockDecoration::test_mock_sorting SKIPPED [ 60%]
+testing/python/integration.py::TestMockDecoration::test_mock_double_patch_issue473 SKIPPED [ 65%]
+testing/python/integration.py::TestReRunTests::test_rerun PASSED         [ 70%]
+testing/python/integration.py::TestNoselikeTestAttribute::test_module_with_global_test PASSED [ 75%]
+testing/python/integration.py::TestNoselikeTestAttribute::test_class_and_method PASSED [ 80%]
+testing/python/integration.py::TestNoselikeTestAttribute::test_unittest_class PASSED [ 85%]
+testing/python/integration.py::TestNoselikeTestAttribute::test_class_with_nasty_getattr PASSED [ 90%]
+testing/python/integration.py::TestParameterize::test_idfn_marker PASSED [ 95%]
+testing/python/integration.py::TestParameterize::test_idfn_fixture PASSED [100%]
+
+=================================== FAILURES ===================================
+________ TestMockDecoration.test_mock_sentinel_check_against_numpy_like ________
+
+self = <integration.TestMockDecoration object at 0x7b6dfea1c280>
+testdir = <Testdir local('/home/user/halo-toolchain/tmp/pytest-of-user/pytest-15/test_mock_sentinel_check_against_numpy_like0')>
+
+    def test_mock_sentinel_check_against_numpy_like(self, testdir):
+        """Ensure our function that detects mock arguments compares against sentinels using
+        identity to circumvent objects which can't be compared with equality against others
+        in a truth context, like with numpy arrays (#5606).
+        """
+        testdir.makepyfile(
+            dummy="""
+            class NumpyLike:
+                def __init__(self, value):
+                    self.value = value
+                def __eq__(self, other):
+                    raise ValueError("like numpy, cannot compare against others for truth")
+            FOO = NumpyLike(10)
+        """
+        )
+        testdir.makepyfile(
+            """
+            from unittest.mock import patch
+            import dummy
+            class Test(object):
+                @patch("dummy.FOO", new=dummy.NumpyLike(50))
+                def test_hello(self):
+                    assert dummy.FOO.value == 50
+        """
+        )
+        reprec = testdir.inline_run()
+>       reprec.assertoutcome(passed=1)
+
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/testing/python/integration.py:207: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <_pytest.pytester.HookRecorder object at 0x7b6dfe9eb310>, passed = 1
+skipped = 0, failed = 0
+
+    def assertoutcome(self, passed=0, skipped=0, failed=0):
+        realpassed, realskipped, realfailed = self.listoutcomes()
+>       assert passed == len(realpassed)
+E       assert 1 == 0
+E         -1
+E         +0
+
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/pytester.py:302: AssertionError
+----------------------------- Captured stdout call -----------------------------
+============================= test session starts ==============================
+platform linux -- Python 3.9.25, pytest-5.0.2.dev58+gcb828ebe7, py-1.11.0, pluggy-0.13.1
+rootdir: /home/user/halo-toolchain/tmp/pytest-of-user/pytest-15/test_mock_sentinel_check_against_numpy_like0
+plugins: hypothesis-6.141.1
+collected 0 items / 1 errors
+
+==================================== ERRORS ====================================
+_______ ERROR collecting test_mock_sentinel_check_against_numpy_like.py ________
+/work/bench/swe/cache/work/pytest-dev__pytest-5631-venv/lib/python3.9/site-packages/pluggy/hooks.py:286: in __call__
+    return self._hookexec(self, self.get_hookimpls(), kwargs)
+/work/bench/swe/cache/work/pytest-dev__pytest-5631-venv/lib/python3.9/site-packages/pluggy/manager.py:93: in _hookexec
+    return self._inner_hookexec(hook, methods, kwargs)
+/work/bench/swe/cache/work/pytest-dev__pytest-5631-venv/lib/python3.9/site-packages/pluggy/manager.py:337: in traced_hookexec
+    return outcome.get_result()
+/work/bench/swe/cache/work/pytest-dev__pytest-5631-venv/lib/python3.9/site-packages/pluggy/manager.py:335: in <lambda>
+    outcome = _Result.from_call(lambda: oldcall(hook, hook_impls, kwargs))
+/work/bench/swe/cache/work/pytest-dev__pytest-5631-venv/lib/python3.9/site-packages/pluggy/manager.py:84: in <lambda>
+    self._inner_hookexec = lambda hook, methods, kwargs: hook.multicall(
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/python.py:225: in pytest_pycollect_makeitem
+    res = list(collector._genfunctions(name, obj))
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/python.py:385: in _genfunctions
+    definition = FunctionDefinition(name=name, parent=self, callobj=funcobj)
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/python.py:1415: in __init__
+    fixtureinfo = self.session._fixturemanager.getfixtureinfo(
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/fixtures.py:1146: in getfixtureinfo
+    argnames = getfuncargnames(func, cls=cls)
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/compat.py:125: in getfuncargnames
+    arg_names = arg_names[num_mock_patch_args(function) :]
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/compat.py:71: in num_mock_patch_args
+    [p for p in patchings if not p.attribute_name and p.new in sentinels]
+/work/bench/swe/cache/work/pytest-dev__pytest-5631/src/_pytest/compat.py:71: in <listcomp>
+    [p for p in patchings if not p.attribute_name and p.new in sentinels]
+dummy.py:5: in __eq__
+    raise ValueError("like numpy, cannot compare against others for truth")
+E   ValueError: like numpy, cannot compare against others for truth
+!!!!!!!!!!!!!!!!!!! Interrupted: 1 errors during collection !!!!!!!!!!!!!!!!!!!!
+=========================== 1 error in 0.06 seconds ============================
+=========================== short test summary info ============================
+SKIPPED [1] /work/bench/swe/cache/work/pytest-dev__pytest-5631/testing/python/integration.py:160: could not import 'mock': No module named 'mock'
+SKIPPED [1] /work/bench/swe/cache/work/pytest-dev__pytest-5631/testing/python/integration.py:211: could not import 'mock': No module named 'mock'
+SKIPPED [1] /work/bench/swe/cache/work/pytest-dev__pytest-5631/testing/python/integration.py:244: could not import 'mock': No module named 'mock'
+SKIPPED [1] /work/bench/swe/cache/work/pytest-dev__pytest-5631/testing/python/integration.py:268: could not import 'mock': No module named 'mock'
+FAILED testing/python/integration.py::TestMockDecoration::test_mock_sentinel_check_against_numpy_like
+================ 1 failed, 15 passed, 4 skipped in 0.36 seconds ================

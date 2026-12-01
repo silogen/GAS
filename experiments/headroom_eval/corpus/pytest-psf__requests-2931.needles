@@ -1,0 +1,10 @@
+E\ UnicodeDecodeError:\ 'ascii'\ codec\ can't\ decode\ byte\ 0xc3\ in\ position\ 0:\ ordinal\ not\ in\ range\(128\)
+E\ TypeError:\ 'requests\.post\(url,\ data=\\'\[\{"some":\ "data"\}\]\\',\ files=\{\\'some\\':\ f\}\)'\ object\ \(type:\ <class\ 'str'>\)\ must\ be\ callable
+E\ TypeError:\ getresponse\(\)\ got\ an\ unexpected\ keyword\ argument\ 'buffering'
+E\ http\.client\.RemoteDisconnected:\ Remote\ end\ closed\ connection\ without\ response
+E\ requests\.packages\.urllib3\.exceptions\.ProtocolError:\ \('Connection\ aborted\.',\ RemoteDisconnected\('Remote\ end\ closed\ connection\ without\ response'\)\)
+E\ requests\.exceptions\.ConnectionError:\ \('Connection\ aborted\.',\ RemoteDisconnected\('Remote\ end\ closed\ connection\ without\ response'\)\)
+E\ TypeError:\ getresponse\(\)\ got\ an\ unexpected\ keyword\ argument\ 'buffering'
+E\ socket\.timeout:\ timed\ out
+E\ requests\.packages\.urllib3\.exceptions\.ReadTimeoutError:\ HTTPConnectionPool\(host='10\.255\.255\.1',\ port=80\):\ Read\ timed\ out\.\ \(read\ timeout=0\.1\)
+E\ requests\.exceptions\.ReadTimeout:\ HTTPConnectionPool\(host='10\.255\.255\.1',\ port=80\):\ Read\ timed\ out\.\ \(read\ timeout=0\.1\)

@@ -1,0 +1,2642 @@
+[
+ {
+  "setting": "cache",
+  "log": "build-apt",
+  "command": "docker build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25831,
+  "tokens_after": 25835,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-apt",
+  "command": "podman build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25832,
+  "tokens_after": 25836,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-apt",
+  "command": "make image",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25827,
+  "tokens_after": 25831,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip-conflict",
+  "command": "docker build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 614,
+  "tokens_after": 614,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip-conflict",
+  "command": "podman build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 615,
+  "tokens_after": 615,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip-conflict",
+  "command": "make image",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 610,
+  "tokens_after": 610,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip",
+  "command": "docker build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2076,
+  "tokens_after": 2076,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip",
+  "command": "podman build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2077,
+  "tokens_after": 2077,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "build-pip",
+  "command": "make image",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2072,
+  "tokens_after": 2072,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pallets__flask-5014",
+  "command": "pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1564,
+  "tokens_after": 1564,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pallets__flask-5014",
+  "command": "python -m pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1567,
+  "tokens_after": 1567,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pallets__flask-5014",
+  "command": "make test",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1563,
+  "tokens_after": 1563,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1142",
+  "command": "pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11499,
+  "tokens_after": 11499,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1142",
+  "command": "python -m pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11502,
+  "tokens_after": 11502,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1142",
+  "command": "make test",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11498,
+  "tokens_after": 11498,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1766",
+  "command": "pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7288,
+  "tokens_after": 7288,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1766",
+  "command": "python -m pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7291,
+  "tokens_after": 7291,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1766",
+  "command": "make test",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7287,
+  "tokens_after": 7287,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1921",
+  "command": "pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8501,
+  "tokens_after": 8501,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1921",
+  "command": "python -m pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8504,
+  "tokens_after": 8504,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-1921",
+  "command": "make test",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8500,
+  "tokens_after": 8500,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-2931",
+  "command": "pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13715,
+  "tokens_after": 13714,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-2931",
+  "command": "python -m pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13718,
+  "tokens_after": 13717,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-2931",
+  "command": "make test",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13714,
+  "tokens_after": 13713,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-6028",
+  "command": "pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7769,
+  "tokens_after": 7769,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-6028",
+  "command": "python -m pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7772,
+  "tokens_after": 7772,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-psf__requests-6028",
+  "command": "make test",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7768,
+  "tokens_after": 7768,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 939,
+  "tokens_after": 939,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "python -m pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 942,
+  "tokens_after": 942,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "make test",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 938,
+  "tokens_after": 938,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2365,
+  "tokens_after": 2253,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "python -m pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2368,
+  "tokens_after": 2256,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "cache",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "make test",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2364,
+  "tokens_after": 2252,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-apt",
+  "command": "docker build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25831,
+  "tokens_after": 25835,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-apt",
+  "command": "podman build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25832,
+  "tokens_after": 25836,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-apt",
+  "command": "make image",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25827,
+  "tokens_after": 25831,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip-conflict",
+  "command": "docker build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 614,
+  "tokens_after": 614,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip-conflict",
+  "command": "podman build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 615,
+  "tokens_after": 615,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip-conflict",
+  "command": "make image",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 610,
+  "tokens_after": 610,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip",
+  "command": "docker build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2076,
+  "tokens_after": 2076,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip",
+  "command": "podman build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2077,
+  "tokens_after": 2077,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "build-pip",
+  "command": "make image",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2072,
+  "tokens_after": 2072,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pallets__flask-5014",
+  "command": "pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1564,
+  "tokens_after": 1564,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pallets__flask-5014",
+  "command": "python -m pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1567,
+  "tokens_after": 1567,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pallets__flask-5014",
+  "command": "make test",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1563,
+  "tokens_after": 1563,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1142",
+  "command": "pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11499,
+  "tokens_after": 11499,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1142",
+  "command": "python -m pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11502,
+  "tokens_after": 11502,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1142",
+  "command": "make test",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11498,
+  "tokens_after": 11498,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1766",
+  "command": "pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7288,
+  "tokens_after": 7288,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1766",
+  "command": "python -m pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7291,
+  "tokens_after": 7291,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1766",
+  "command": "make test",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7287,
+  "tokens_after": 7287,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1921",
+  "command": "pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8501,
+  "tokens_after": 8501,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1921",
+  "command": "python -m pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8504,
+  "tokens_after": 8504,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-1921",
+  "command": "make test",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8500,
+  "tokens_after": 8500,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-2931",
+  "command": "pytest -v",
+  "chars_before": 58405,
+  "chars_after": 46823,
+  "tokens_before": 13715,
+  "tokens_after": 12196,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-2931",
+  "command": "python -m pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13718,
+  "tokens_after": 13717,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-2931",
+  "command": "make test",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13714,
+  "tokens_after": 13713,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-6028",
+  "command": "pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7769,
+  "tokens_after": 7769,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-6028",
+  "command": "python -m pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7772,
+  "tokens_after": 7772,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-psf__requests-6028",
+  "command": "make test",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7768,
+  "tokens_after": 7768,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 939,
+  "tokens_after": 939,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "python -m pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 942,
+  "tokens_after": 942,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "make test",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 938,
+  "tokens_after": 938,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2365,
+  "tokens_after": 2253,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "python -m pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2368,
+  "tokens_after": 2256,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "make test",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2364,
+  "tokens_after": 2252,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-apt",
+  "command": "docker build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25831,
+  "tokens_after": 25835,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-apt",
+  "command": "podman build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25832,
+  "tokens_after": 25836,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-apt",
+  "command": "make image",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25827,
+  "tokens_after": 25831,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip-conflict",
+  "command": "docker build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 614,
+  "tokens_after": 614,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip-conflict",
+  "command": "podman build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 615,
+  "tokens_after": 615,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip-conflict",
+  "command": "make image",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 610,
+  "tokens_after": 610,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip",
+  "command": "docker build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2076,
+  "tokens_after": 2076,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip",
+  "command": "podman build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2077,
+  "tokens_after": 2077,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "build-pip",
+  "command": "make image",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2072,
+  "tokens_after": 2072,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pallets__flask-5014",
+  "command": "pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1564,
+  "tokens_after": 1564,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pallets__flask-5014",
+  "command": "python -m pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1567,
+  "tokens_after": 1567,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pallets__flask-5014",
+  "command": "make test",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1563,
+  "tokens_after": 1563,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1142",
+  "command": "pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11499,
+  "tokens_after": 11499,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1142",
+  "command": "python -m pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11502,
+  "tokens_after": 11502,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1142",
+  "command": "make test",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11498,
+  "tokens_after": 11498,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1766",
+  "command": "pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7288,
+  "tokens_after": 7288,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1766",
+  "command": "python -m pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7291,
+  "tokens_after": 7291,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1766",
+  "command": "make test",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7287,
+  "tokens_after": 7287,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1921",
+  "command": "pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8501,
+  "tokens_after": 8501,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1921",
+  "command": "python -m pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8504,
+  "tokens_after": 8504,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-1921",
+  "command": "make test",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8500,
+  "tokens_after": 8500,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-2931",
+  "command": "pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13715,
+  "tokens_after": 13714,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-2931",
+  "command": "python -m pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13718,
+  "tokens_after": 13717,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-2931",
+  "command": "make test",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13714,
+  "tokens_after": 13713,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-6028",
+  "command": "pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7769,
+  "tokens_after": 7769,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-6028",
+  "command": "python -m pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7772,
+  "tokens_after": 7772,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-psf__requests-6028",
+  "command": "make test",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7768,
+  "tokens_after": 7768,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 939,
+  "tokens_after": 939,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "python -m pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 942,
+  "tokens_after": 942,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "make test",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 938,
+  "tokens_after": 938,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2365,
+  "tokens_after": 2253,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "python -m pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2368,
+  "tokens_after": 2256,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-0.4",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "make test",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2364,
+  "tokens_after": 2252,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-apt",
+  "command": "docker build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25831,
+  "tokens_after": 25835,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-apt",
+  "command": "podman build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25832,
+  "tokens_after": 25836,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-apt",
+  "command": "make image",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25827,
+  "tokens_after": 25831,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip-conflict",
+  "command": "docker build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 614,
+  "tokens_after": 614,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip-conflict",
+  "command": "podman build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 615,
+  "tokens_after": 615,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip-conflict",
+  "command": "make image",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 610,
+  "tokens_after": 610,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip",
+  "command": "docker build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2076,
+  "tokens_after": 2076,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip",
+  "command": "podman build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2077,
+  "tokens_after": 2077,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "build-pip",
+  "command": "make image",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2072,
+  "tokens_after": 2072,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pallets__flask-5014",
+  "command": "pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1564,
+  "tokens_after": 1564,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pallets__flask-5014",
+  "command": "python -m pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1567,
+  "tokens_after": 1567,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pallets__flask-5014",
+  "command": "make test",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1563,
+  "tokens_after": 1563,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1142",
+  "command": "pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11499,
+  "tokens_after": 11499,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1142",
+  "command": "python -m pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11502,
+  "tokens_after": 11502,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1142",
+  "command": "make test",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11498,
+  "tokens_after": 11498,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1766",
+  "command": "pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7288,
+  "tokens_after": 7288,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1766",
+  "command": "python -m pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7291,
+  "tokens_after": 7291,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1766",
+  "command": "make test",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7287,
+  "tokens_after": 7287,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1921",
+  "command": "pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8501,
+  "tokens_after": 8501,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1921",
+  "command": "python -m pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8504,
+  "tokens_after": 8504,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-1921",
+  "command": "make test",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8500,
+  "tokens_after": 8500,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-2931",
+  "command": "pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13715,
+  "tokens_after": 13714,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-2931",
+  "command": "python -m pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13718,
+  "tokens_after": 13717,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-2931",
+  "command": "make test",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13714,
+  "tokens_after": 13713,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-6028",
+  "command": "pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7769,
+  "tokens_after": 7769,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-6028",
+  "command": "python -m pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7772,
+  "tokens_after": 7772,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-psf__requests-6028",
+  "command": "make test",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7768,
+  "tokens_after": 7768,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 939,
+  "tokens_after": 939,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "python -m pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 942,
+  "tokens_after": 942,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "make test",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 938,
+  "tokens_after": 938,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2365,
+  "tokens_after": 2253,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "python -m pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2368,
+  "tokens_after": 2256,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "lossless",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "make test",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2364,
+  "tokens_after": 2252,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-apt",
+  "command": "docker build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25831,
+  "tokens_after": 25835,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-apt",
+  "command": "podman build -t app .",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25832,
+  "tokens_after": 25836,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-apt",
+  "command": "make image",
+  "chars_before": 73497,
+  "chars_after": 73495,
+  "tokens_before": 25827,
+  "tokens_after": 25831,
+  "transforms": [
+   "router:tool_result:lossless_log"
+  ],
+  "needles": 2,
+  "needles_kept": 2,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip-conflict",
+  "command": "docker build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 614,
+  "tokens_after": 614,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip-conflict",
+  "command": "podman build -t app .",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 615,
+  "tokens_after": 615,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip-conflict",
+  "command": "make image",
+  "chars_before": 1772,
+  "chars_after": 1772,
+  "tokens_before": 610,
+  "tokens_after": 610,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip",
+  "command": "docker build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2076,
+  "tokens_after": 2076,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip",
+  "command": "podman build -t app .",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2077,
+  "tokens_after": 2077,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "build-pip",
+  "command": "make image",
+  "chars_before": 5233,
+  "chars_after": 5233,
+  "tokens_before": 2072,
+  "tokens_after": 2072,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 3,
+  "needles_kept": 3,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pallets__flask-5014",
+  "command": "pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1564,
+  "tokens_after": 1564,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pallets__flask-5014",
+  "command": "python -m pytest -v",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1567,
+  "tokens_after": 1567,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pallets__flask-5014",
+  "command": "make test",
+  "chars_before": 5997,
+  "chars_after": 5997,
+  "tokens_before": 1563,
+  "tokens_after": 1563,
+  "transforms": [
+   "router:protected:error_output"
+  ],
+  "needles": 1,
+  "needles_kept": 1,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1142",
+  "command": "pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11499,
+  "tokens_after": 11499,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1142",
+  "command": "python -m pytest -v",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11502,
+  "tokens_after": 11502,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1142",
+  "command": "make test",
+  "chars_before": 43853,
+  "chars_after": 43853,
+  "tokens_before": 11498,
+  "tokens_after": 11498,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 31,
+  "needles_kept": 31,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1766",
+  "command": "pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7288,
+  "tokens_after": 7288,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1766",
+  "command": "python -m pytest -v",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7291,
+  "tokens_after": 7291,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1766",
+  "command": "make test",
+  "chars_before": 30657,
+  "chars_after": 30657,
+  "tokens_before": 7287,
+  "tokens_after": 7287,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 7,
+  "needles_kept": 7,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1921",
+  "command": "pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8501,
+  "tokens_after": 8501,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1921",
+  "command": "python -m pytest -v",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8504,
+  "tokens_after": 8504,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-1921",
+  "command": "make test",
+  "chars_before": 35631,
+  "chars_after": 35631,
+  "tokens_before": 8500,
+  "tokens_after": 8500,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 8,
+  "needles_kept": 8,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-2931",
+  "command": "pytest -v",
+  "chars_before": 58405,
+  "chars_after": 46823,
+  "tokens_before": 13715,
+  "tokens_after": 12196,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-2931",
+  "command": "python -m pytest -v",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13718,
+  "tokens_after": 13717,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-2931",
+  "command": "make test",
+  "chars_before": 58405,
+  "chars_after": 58479,
+  "tokens_before": 13714,
+  "tokens_after": 13713,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-6028",
+  "command": "pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7769,
+  "tokens_after": 7769,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-6028",
+  "command": "python -m pytest -v",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7772,
+  "tokens_after": 7772,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-psf__requests-6028",
+  "command": "make test",
+  "chars_before": 25233,
+  "chars_after": 25233,
+  "tokens_before": 7768,
+  "tokens_after": 7768,
+  "transforms": [
+   "router:noop"
+  ],
+  "needles": 10,
+  "needles_kept": 10,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 939,
+  "tokens_after": 939,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "python -m pytest -v",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 942,
+  "tokens_after": 942,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-10051",
+  "command": "make test",
+  "chars_before": 3717,
+  "chars_after": 3717,
+  "tokens_before": 938,
+  "tokens_after": 938,
+  "transforms": [
+   "router:mcp_small_result_verbatim"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2365,
+  "tokens_after": 2253,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "python -m pytest -v",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2368,
+  "tokens_after": 2256,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ },
+ {
+  "setting": "token-ccr",
+  "log": "pytest-pytest-dev__pytest-5631",
+  "command": "make test",
+  "chars_before": 8692,
+  "chars_after": 8344,
+  "tokens_before": 2364,
+  "tokens_after": 2252,
+  "transforms": [
+   "router:tool_result:mixed"
+  ],
+  "needles": 5,
+  "needles_kept": 5,
+  "lost": [],
+  "ccr_markers": 0
+ }
+]

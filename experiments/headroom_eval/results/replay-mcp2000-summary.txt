@@ -1,0 +1,16 @@
+variant  sessions requests  tokens sent      saved saved %
+gas           126     5974    370355946    5963021    1.6%
+
+gas: per message kind (tokens summed over every request that carries the message)
+  kind                         messages compressed  tokens sent      saved saved %
+  mcp__axis__read                   905          0    209050327          0    0.0%
+  mcp__axis__run                   4348        210     64887971    4508715    6.9%
+  mcp__axis__read+mcp__axis__r      252         11     36469056      96322    0.3%
+  assistant                        5974          0     35700078          0    0.0%
+  user                              126        114     10520200    1105864   10.5%
+  mcp__axis__glob+mcp__axis__r       38          0      6246580          0    0.0%
+  Task                               18         12      2859689      98061    3.4%
+  mcp__axis__grep                    70         22       760380      81526   10.7%
+  mcp__axis__glob                    43          0       639017          0    0.0%
+  mcp__axis__grep+mcp__axis__r       21          2       577779        225    0.0%
+  actions: compressed:content_blocks, protected:content_blocks_unchanged

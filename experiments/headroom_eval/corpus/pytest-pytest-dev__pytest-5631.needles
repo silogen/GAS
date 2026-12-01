@@ -1,0 +1,5 @@
+E\ assert\ 1\ ==\ 0
+E\ \-1
+E\ \+0
+E\ ValueError:\ like\ numpy,\ cannot\ compare\ against\ others\ for\ truth
+FAILED\ testing/python/integration\.py::TestMockDecoration::test_mock_sentinel_check_against_numpy_like

@@ -1,0 +1,7 @@
+E\ assert\ '"auth"'\ in\ 'Digest\ username="user",\ realm="me@kennethreitz\.com",\ nonce="abee00e61ebc65d3e67d98f3364416e5",\ uri="/digest\-auth/auth/user/pass",\ response="7cf8420cb503a0dc5cd5cb6862db1e9e",\ opaque="c5b7179b66e390b23a065f544f9211bf",\ algorithm="MD5",\ qop=auth,\ nc=00000001,\ cnonce="c5f4abe6261bcc0c"'
+E\ TypeError:\ 'requests\.post\(url,\ data=\\'\[\{"some":\ "data"\}\]\\',\ files=\{\\'some\\':\ f\}\)'\ object\ \(type:\ <class\ 'str'>\)\ must\ be\ callable
+E\ ssl\.SSLCertVerificationError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+E\ requests\.packages\.urllib3\.exceptions\.SSLError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+E\ requests\.exceptions\.SSLError:\ \[SSL:\ CERTIFICATE_VERIFY_FAILED\]\ certificate\ verify\ failed:\ unable\ to\ get\ local\ issuer\ certificate\ \(_ssl\.c:1147\)
+FAILED\ test_requests\.py::RequestsTestCase::test_DIGESTAUTH_QUOTES_QOP_VALUE
+FAILED\ test_requests\.py::RequestsTestCase::test_mixed_case_scheme_acceptable

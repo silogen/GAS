@@ -1,0 +1,1120 @@
+[2026-11-25 14:08:48,762] WARNING in core: flasgger is not installed; serving the static landing page at / and skipping the Swagger UI and /spec.json.
+============================= test session starts ==============================
+platform linux -- Python 3.9.25, pytest-7.4.4, pluggy-1.6.0 -- /work/bench/headroom/../swe/cache/work/psf__requests-2931-venv/bin/python
+rootdir: /work/bench/swe/cache/work/psf__requests-2931
+plugins: httpbin-2.1.0, mock-3.15.1
+collecting ... collected 168 items
+
+test_requests.py::TestRequests::test_entry_points PASSED                 [  0%]
+test_requests.py::TestRequests::test_invalid_url PASSED                  [  1%]
+test_requests.py::TestRequests::test_basic_building PASSED               [  1%]
+test_requests.py::TestRequests::test_no_content_length PASSED            [  2%]
+test_requests.py::TestRequests::test_override_content_length PASSED      [  2%]
+test_requests.py::TestRequests::test_path_is_not_double_encoded PASSED   [  3%]
+test_requests.py::TestRequests::test_params_are_added_before_fragment PASSED [  4%]
+test_requests.py::TestRequests::test_params_original_order_is_preserved_by_default PASSED [  4%]
+test_requests.py::TestRequests::test_params_bytes_are_encoded PASSED     [  5%]
+test_requests.py::TestRequests::test_binary_put FAILED                   [  5%]
+test_requests.py::TestRequests::test_mixed_case_scheme_acceptable PASSED [  6%]
+test_requests.py::TestRequests::test_HTTP_200_OK_GET_ALTERNATIVE PASSED  [  7%]
+test_requests.py::TestRequests::test_HTTP_302_ALLOW_REDIRECT_GET PASSED  [  7%]
+test_requests.py::TestRequests::test_HTTP_200_OK_GET_WITH_PARAMS PASSED  [  8%]
+test_requests.py::TestRequests::test_HTTP_200_OK_GET_WITH_MIXED_PARAMS PASSED [  8%]
+test_requests.py::TestRequests::test_set_cookie_on_301 PASSED            [  9%]
+test_requests.py::TestRequests::test_cookie_sent_on_redirect PASSED      [ 10%]
+test_requests.py::TestRequests::test_cookie_removed_on_expire PASSED     [ 10%]
+test_requests.py::TestRequests::test_cookie_quote_wrapped PASSED         [ 11%]
+test_requests.py::TestRequests::test_cookie_persists_via_api PASSED      [ 11%]
+test_requests.py::TestRequests::test_request_cookie_overrides_session_cookie PASSED [ 12%]
+test_requests.py::TestRequests::test_request_cookies_not_persisted PASSED [ 13%]
+test_requests.py::TestRequests::test_generic_cookiejar_works PASSED      [ 13%]
+test_requests.py::TestRequests::test_param_cookiejar_works PASSED        [ 14%]
+test_requests.py::TestRequests::test_requests_in_history_are_not_overridden PASSED [ 14%]
+test_requests.py::TestRequests::test_history_is_always_a_list PASSED     [ 15%]
+test_requests.py::TestRequests::test_headers_on_session_with_None_are_not_sent PASSED [ 16%]
+test_requests.py::TestRequests::test_user_agent_transfers PASSED         [ 16%]
+test_requests.py::TestRequests::test_HTTP_200_OK_HEAD PASSED             [ 17%]
+test_requests.py::TestRequests::test_HTTP_200_OK_PUT PASSED              [ 17%]
+test_requests.py::TestRequests::test_BASICAUTH_TUPLE_HTTP_200_OK_GET PASSED [ 18%]
+test_requests.py::TestRequests::test_connection_error_invalid_domain PASSED [ 19%]
+test_requests.py::TestRequests::test_connection_error_invalid_port PASSED [ 19%]
+test_requests.py::TestRequests::test_LocationParseError PASSED           [ 20%]
+test_requests.py::TestRequests::test_basicauth_with_netrc PASSED         [ 20%]
+test_requests.py::TestRequests::test_DIGEST_HTTP_200_OK_GET PASSED       [ 21%]
+test_requests.py::TestRequests::test_DIGEST_AUTH_RETURNS_COOKIE PASSED   [ 22%]
+test_requests.py::TestRequests::test_DIGEST_AUTH_SETS_SESSION_COOKIES PASSED [ 22%]
+test_requests.py::TestRequests::test_DIGEST_STREAM PASSED                [ 23%]
+test_requests.py::TestRequests::test_DIGESTAUTH_WRONG_HTTP_401_GET PASSED [ 23%]
+test_requests.py::TestRequests::test_DIGESTAUTH_QUOTES_QOP_VALUE PASSED  [ 24%]
+test_requests.py::TestRequests::test_POSTBIN_GET_POST_FILES PASSED       [ 25%]
+test_requests.py::TestRequests::test_POSTBIN_GET_POST_FILES_WITH_DATA PASSED [ 25%]
+test_requests.py::TestRequests::test_conflicting_post_params FAILED      [ 26%]
+test_requests.py::TestRequests::test_request_ok_set PASSED               [ 26%]
+test_requests.py::TestRequests::test_status_raising PASSED               [ 27%]
+test_requests.py::TestRequests::test_decompress_gzip PASSED              [ 27%]
+test_requests.py::TestRequests::test_unicode_get PASSED                  [ 28%]
+test_requests.py::TestRequests::test_unicode_header_name PASSED          [ 29%]
+test_requests.py::TestRequests::test_pyopenssl_redirect PASSED           [ 29%]
+test_requests.py::TestRequests::test_urlencoded_get_query_multivalued_param PASSED [ 30%]
+test_requests.py::TestRequests::test_different_encodings_dont_break_post PASSED [ 30%]
+test_requests.py::TestRequests::test_unicode_multipart_post PASSED       [ 31%]
+test_requests.py::TestRequests::test_unicode_multipart_post_fieldnames PASSED [ 32%]
+test_requests.py::TestRequests::test_unicode_method_name PASSED          [ 32%]
+test_requests.py::TestRequests::test_unicode_method_name_with_request_object PASSED [ 33%]
+test_requests.py::TestRequests::test_custom_content_type PASSED          [ 33%]
+test_requests.py::TestRequests::test_hook_receives_request_arguments PASSED [ 34%]
+test_requests.py::TestRequests::test_session_hooks_are_used_with_no_request_hooks PASSED [ 35%]
+test_requests.py::TestRequests::test_session_hooks_are_overridden_by_request_hooks PASSED [ 35%]
+test_requests.py::TestRequests::test_prepared_request_hook PASSED        [ 36%]
+test_requests.py::TestRequests::test_prepared_from_session PASSED        [ 36%]
+test_requests.py::TestRequests::test_prepare_request_with_bytestring_url PASSED [ 37%]
+test_requests.py::TestRequests::test_links PASSED                        [ 38%]
+test_requests.py::TestRequests::test_cookie_parameters PASSED            [ 38%]
+test_requests.py::TestRequests::test_cookie_as_dict_keeps_len PASSED     [ 39%]
+test_requests.py::TestRequests::test_cookie_as_dict_keeps_items PASSED   [ 39%]
+test_requests.py::TestRequests::test_cookie_as_dict_keys PASSED          [ 40%]
+test_requests.py::TestRequests::test_cookie_as_dict_values PASSED        [ 41%]
+test_requests.py::TestRequests::test_cookie_as_dict_items PASSED         [ 41%]
+test_requests.py::TestRequests::test_time_elapsed_blank PASSED           [ 42%]
+test_requests.py::TestRequests::test_response_is_iterable PASSED         [ 42%]
+test_requests.py::TestRequests::test_response_decode_unicode PASSED      [ 43%]
+test_requests.py::TestRequests::test_request_and_response_are_pickleable PASSED [ 44%]
+test_requests.py::TestRequests::test_get_auth_from_url PASSED            [ 44%]
+test_requests.py::TestRequests::test_get_auth_from_url_encoded_spaces PASSED [ 45%]
+test_requests.py::TestRequests::test_get_auth_from_url_not_encoded_spaces PASSED [ 45%]
+test_requests.py::TestRequests::test_get_auth_from_url_percent_chars PASSED [ 46%]
+test_requests.py::TestRequests::test_get_auth_from_url_encoded_hashes PASSED [ 47%]
+test_requests.py::TestRequests::test_cannot_send_unprepared_requests PASSED [ 47%]
+test_requests.py::TestRequests::test_http_error PASSED                   [ 48%]
+test_requests.py::TestRequests::test_session_pickling PASSED             [ 48%]
+test_requests.py::TestRequests::test_fixes_1329 PASSED                   [ 49%]
+test_requests.py::TestRequests::test_uppercase_scheme_redirect PASSED    [ 50%]
+test_requests.py::TestRequests::test_transport_adapter_ordering PASSED   [ 50%]
+test_requests.py::TestRequests::test_header_remove_is_case_insensitive PASSED [ 51%]
+test_requests.py::TestRequests::test_params_are_merged_case_sensitive PASSED [ 51%]
+test_requests.py::TestRequests::test_long_authinfo_in_url PASSED         [ 52%]
+test_requests.py::TestRequests::test_header_keys_are_native PASSED       [ 52%]
+test_requests.py::TestRequests::test_can_send_nonstring_objects_with_files PASSED [ 53%]
+test_requests.py::TestRequests::test_can_send_bytes_bytearray_objects_with_files PASSED [ 54%]
+test_requests.py::TestRequests::test_can_send_file_object_with_non_string_filename PASSED [ 54%]
+test_requests.py::TestRequests::test_autoset_header_values_are_native PASSED [ 55%]
+test_requests.py::TestRequests::test_nonhttp_schemes_dont_check_URLs PASSED [ 55%]
+test_requests.py::TestRequests::test_auth_is_stripped_on_redirect_off_host PASSED [ 56%]
+test_requests.py::TestRequests::test_auth_is_retained_for_redirect_on_host PASSED [ 57%]
+test_requests.py::TestRequests::test_manual_redirect_with_partial_body_read PASSED [ 57%]
+test_requests.py::TestRequests::test_redirect_with_wrong_gzipped_header PASSED [ 58%]
+test_requests.py::TestRequests::test_basic_auth_str_is_always_native PASSED [ 58%]
+test_requests.py::TestRequests::test_requests_history_is_saved PASSED    [ 59%]
+test_requests.py::TestRequests::test_json_param_post_content_type_works PASSED [ 60%]
+test_requests.py::TestRequests::test_json_param_post_should_not_override_data_param PASSED [ 60%]
+test_requests.py::TestRequests::test_response_iter_lines PASSED          [ 61%]
+test_requests.py::TestRequests::test_unconsumed_session_response_closes_connection PASSED [ 61%]
+test_requests.py::TestRequests::test_response_iter_lines_reentrant XFAIL [ 62%]
+test_requests.py::TestContentEncodingDetection::test_html4_pragma PASSED [ 63%]
+test_requests.py::TestContentEncodingDetection::test_html_charset PASSED [ 63%]
+test_requests.py::TestContentEncodingDetection::test_none PASSED         [ 64%]
+test_requests.py::TestContentEncodingDetection::test_precedence PASSED   [ 64%]
+test_requests.py::TestContentEncodingDetection::test_xhtml_pragma PASSED [ 65%]
+test_requests.py::TestContentEncodingDetection::test_xml PASSED          [ 66%]
+test_requests.py::TestCaseInsensitiveDict::test_contains PASSED          [ 66%]
+test_requests.py::TestCaseInsensitiveDict::test_copy PASSED              [ 67%]
+test_requests.py::TestCaseInsensitiveDict::test_delitem PASSED           [ 67%]
+test_requests.py::TestCaseInsensitiveDict::test_docstring_example PASSED [ 68%]
+test_requests.py::TestCaseInsensitiveDict::test_equality PASSED          [ 69%]
+test_requests.py::TestCaseInsensitiveDict::test_fixes_649 PASSED         [ 69%]
+test_requests.py::TestCaseInsensitiveDict::test_get PASSED               [ 70%]
+test_requests.py::TestCaseInsensitiveDict::test_getitem PASSED           [ 70%]
+test_requests.py::TestCaseInsensitiveDict::test_iter PASSED              [ 71%]
+test_requests.py::TestCaseInsensitiveDict::test_iterable_init PASSED     [ 72%]
+test_requests.py::TestCaseInsensitiveDict::test_kwargs_init PASSED       [ 72%]
+test_requests.py::TestCaseInsensitiveDict::test_len PASSED               [ 73%]
+test_requests.py::TestCaseInsensitiveDict::test_lower_items PASSED       [ 73%]
+test_requests.py::TestCaseInsensitiveDict::test_mapping_init PASSED      [ 74%]
+test_requests.py::TestCaseInsensitiveDict::test_preserve_key_case PASSED [ 75%]
+test_requests.py::TestCaseInsensitiveDict::test_preserve_last_key_case PASSED [ 75%]
+test_requests.py::TestCaseInsensitiveDict::test_setdefault PASSED        [ 76%]
+test_requests.py::TestCaseInsensitiveDict::test_update PASSED            [ 76%]
+test_requests.py::TestCaseInsensitiveDict::test_update_retains_unchanged PASSED [ 77%]
+test_requests.py::UtilsTestCase::test_address_in_network PASSED          [ 77%]
+test_requests.py::UtilsTestCase::test_dotted_netmask PASSED              [ 78%]
+test_requests.py::UtilsTestCase::test_get_auth_from_url PASSED           [ 79%]
+test_requests.py::UtilsTestCase::test_get_environ_proxies PASSED         [ 79%]
+test_requests.py::UtilsTestCase::test_get_environ_proxies_ip_ranges PASSED [ 80%]
+test_requests.py::UtilsTestCase::test_guess_filename_when_filename_is_an_int PASSED [ 80%]
+test_requests.py::UtilsTestCase::test_guess_filename_when_int PASSED     [ 81%]
+test_requests.py::UtilsTestCase::test_guess_filename_with_file_like_obj PASSED [ 82%]
+test_requests.py::UtilsTestCase::test_guess_filename_with_unicode_name PASSED [ 82%]
+test_requests.py::UtilsTestCase::test_is_ipv4_address PASSED             [ 83%]
+test_requests.py::UtilsTestCase::test_is_valid_cidr PASSED               [ 83%]
+test_requests.py::UtilsTestCase::test_requote_uri_properly_requotes PASSED [ 84%]
+test_requests.py::UtilsTestCase::test_requote_uri_with_unquoted_percents PASSED [ 85%]
+test_requests.py::UtilsTestCase::test_select_proxies PASSED              [ 85%]
+test_requests.py::UtilsTestCase::test_super_len_correctly_calculates_len_of_partially_read_file PASSED [ 86%]
+test_requests.py::UtilsTestCase::test_super_len_io_streams PASSED        [ 86%]
+test_requests.py::TestMorselToCookieExpires::test_expires_invalid_int PASSED [ 87%]
+test_requests.py::TestMorselToCookieExpires::test_expires_invalid_str PASSED [ 88%]
+test_requests.py::TestMorselToCookieExpires::test_expires_none PASSED    [ 88%]
+test_requests.py::TestMorselToCookieExpires::test_expires_valid_str PASSED [ 89%]
+test_requests.py::TestMorselToCookieMaxAge::test_max_age_invalid_str PASSED [ 89%]
+test_requests.py::TestMorselToCookieMaxAge::test_max_age_valid_int PASSED [ 90%]
+test_requests.py::TestTimeout::test_stream_timeout PASSED                [ 91%]
+test_requests.py::TestTimeout::test_invalid_timeout PASSED               [ 91%]
+test_requests.py::TestTimeout::test_none_timeout PASSED                  [ 92%]
+test_requests.py::TestTimeout::test_read_timeout PASSED                  [ 92%]
+test_requests.py::TestTimeout::test_connect_timeout FAILED               [ 93%]
+test_requests.py::TestTimeout::test_total_timeout_connect FAILED         [ 94%]
+test_requests.py::TestTimeout::test_encoded_methods PASSED               [ 94%]
+test_requests.py::TestRedirects::test_requests_are_updated_each_time PASSED [ 95%]
+test_requests.py::test_data_argument_accepts_tuples PASSED               [ 95%]
+test_requests.py::test_prepared_request_empty_copy PASSED                [ 96%]
+test_requests.py::test_prepared_request_no_cookies_copy PASSED           [ 97%]
+test_requests.py::test_prepared_request_complete_copy PASSED             [ 97%]
+test_requests.py::test_prepare_unicode_url PASSED                        [ 98%]
+test_requests.py::test_urllib3_retries PASSED                            [ 98%]
+test_requests.py::test_urllib3_pool_connection_closed PASSED             [ 99%]
+test_requests.py::test_vendor_aliases PASSED                             [100%]
+
+=================================== FAILURES ===================================
+_________________________ TestRequests.test_binary_put _________________________
+
+self = <test_requests.TestRequests object at 0x7a596cd89760>
+
+    def test_binary_put(self):
+>       request = requests.Request('PUT', 'http://example.com',
+                                   data=u"ööö".encode("utf-8")).prepare()
+
+test_requests.py:161: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/models.py:239: in prepare
+    p.prepare(
+requests/models.py:296: in prepare
+    self.prepare_body(data, files, json)
+requests/models.py:447: in prepare_body
+    body = self._encode_params(data)
+requests/models.py:84: in _encode_params
+    return to_native_string(data)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+string = b'\xc3\xb6\xc3\xb6\xc3\xb6', encoding = 'ascii'
+
+    def to_native_string(string, encoding='ascii'):
+        """
+        Given a string object, regardless of type, returns a representation of that
+        string in the native string type, encoding and decoding where necessary.
+        This assumes ASCII unless told otherwise.
+        """
+        out = None
+    
+        if isinstance(string, builtin_str):
+            out = string
+        else:
+            if is_py2:
+                out = string.encode(encoding)
+            else:
+>               out = string.decode(encoding)
+E               UnicodeDecodeError: 'ascii' codec can't decode byte 0xc3 in position 0: ordinal not in range(128)
+
+requests/utils.py:700: UnicodeDecodeError
+__________________ TestRequests.test_conflicting_post_params ___________________
+
+self = <test_requests.TestRequests object at 0x7a596cd130d0>
+httpbin = <function httpbin.<locals>.inner at 0x7a596c87c160>
+
+    def test_conflicting_post_params(self, httpbin):
+        url = httpbin('post')
+        with open('requirements.txt') as f:
+>           pytest.raises(ValueError, "requests.post(url, data='[{\"some\": \"data\"}]', files={'some': f})")
+E           TypeError: 'requests.post(url, data=\'[{"some": "data"}]\', files={\'some\': f})' object (type: <class 'str'>) must be callable
+
+test_requests.py:496: TypeError
+_______________________ TestTimeout.test_connect_timeout _______________________
+
+self = <requests.packages.urllib3.connectionpool.HTTPConnectionPool object at 0x7a596c3a85e0>
+conn = <requests.packages.urllib3.connection.HTTPConnection object at 0x7a596c3a8fd0>
+method = 'GET', url = '/'
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8280>
+httplib_request_kw = {'body': None, 'headers': {'User-Agent': 'python-requests/2.9.0', 'Accept-Encoding': 'gzip, deflate', 'Accept': '*/*', 'Connection': 'keep-alive'}}
+timeout_obj = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8070>
+read_timeout = None
+
+    def _make_request(self, conn, method, url, timeout=_Default,
+                      **httplib_request_kw):
+        """
+        Perform a request on a given urllib connection object taken from our
+        pool.
+    
+        :param conn:
+            a connection from one of our connection pools
+    
+        :param timeout:
+            Socket timeout in seconds for the request. This can be a
+            float or integer, which will set the same timeout value for
+            the socket connect and the socket read, or an instance of
+            :class:`urllib3.util.Timeout`, which gives you more fine-grained
+            control over your timeouts.
+        """
+        self.num_requests += 1
+    
+        timeout_obj = self._get_timeout(timeout)
+        timeout_obj.start_connect()
+        conn.timeout = timeout_obj.connect_timeout
+    
+        # Trigger any extra validation we need to do.
+        try:
+            self._validate_conn(conn)
+        except (SocketTimeout, BaseSSLError) as e:
+            # Py2 raises this as a BaseSSLError, Py3 raises it as socket timeout.
+            self._raise_timeout(err=e, url=url, timeout_value=conn.timeout)
+            raise
+    
+        # conn.request() calls httplib.*.request, not the method in
+        # urllib3.request. It also calls makefile (recv) on the socket.
+        conn.request(method, url, **httplib_request_kw)
+    
+        # Reset the timeout for the recv() on the socket
+        read_timeout = timeout_obj.read_timeout
+    
+        # App Engine doesn't have a sock attr
+        if getattr(conn, 'sock', None):
+            # In Python 3 socket.py will catch EAGAIN and return None when you
+            # try and read into the file pointer created by http.client, which
+            # instead raises a BadStatusLine exception. Instead of catching
+            # the exception and assuming all BadStatusLine exceptions are read
+            # timeouts, check for a zero timeout before making the request.
+            if read_timeout == 0:
+                raise ReadTimeoutError(
+                    self, url, "Read timed out. (read timeout=%s)" % read_timeout)
+            if read_timeout is Timeout.DEFAULT_TIMEOUT:
+                conn.sock.settimeout(socket.getdefaulttimeout())
+            else:  # None or a value
+                conn.sock.settimeout(read_timeout)
+    
+        # Receive the response from the server
+        try:
+            try:  # Python 2.7, use buffering of HTTP responses
+>               httplib_response = conn.getresponse(buffering=True)
+E               TypeError: getresponse() got an unexpected keyword argument 'buffering'
+
+requests/packages/urllib3/connectionpool.py:376: TypeError
+
+During handling of the above exception, another exception occurred:
+
+self = <requests.packages.urllib3.connectionpool.HTTPConnectionPool object at 0x7a596c3a85e0>
+method = 'GET', url = '/', body = None
+headers = {'User-Agent': 'python-requests/2.9.0', 'Accept-Encoding': 'gzip, deflate', 'Accept': '*/*', 'Connection': 'keep-alive'}
+retries = Retry(total=0, connect=None, read=False, redirect=None)
+redirect = False, assert_same_host = False
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8340>
+pool_timeout = None, release_conn = True
+response_kw = {'decode_content': False, 'preload_content': False}, conn = None
+err = None
+timeout_obj = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8280>
+is_new_proxy_conn = False
+
+    def urlopen(self, method, url, body=None, headers=None, retries=None,
+                redirect=True, assert_same_host=True, timeout=_Default,
+                pool_timeout=None, release_conn=None, **response_kw):
+        """
+        Get a connection from the pool and perform an HTTP request. This is the
+        lowest level call for making a request, so you'll need to specify all
+        the raw details.
+    
+        .. note::
+    
+           More commonly, it's appropriate to use a convenience method provided
+           by :class:`.RequestMethods`, such as :meth:`request`.
+    
+        .. note::
+    
+           `release_conn` will only behave as expected if
+           `preload_content=False` because we want to make
+           `preload_content=False` the default behaviour someday soon without
+           breaking backwards compatibility.
+    
+        :param method:
+            HTTP request method (such as GET, POST, PUT, etc.)
+    
+        :param body:
+            Data to send in the request body (useful for creating
+            POST requests, see HTTPConnectionPool.post_url for
+            more convenience).
+    
+        :param headers:
+            Dictionary of custom headers to send, such as User-Agent,
+            If-None-Match, etc. If None, pool headers are used. If provided,
+            these headers completely replace any pool-specific headers.
+    
+        :param retries:
+            Configure the number of retries to allow before raising a
+            :class:`~urllib3.exceptions.MaxRetryError` exception.
+    
+            Pass ``None`` to retry until you receive a response. Pass a
+            :class:`~urllib3.util.retry.Retry` object for fine-grained control
+            over different types of retries.
+            Pass an integer number to retry connection errors that many times,
+            but no other types of errors. Pass zero to never retry.
+    
+            If ``False``, then retries are disabled and any exception is raised
+            immediately. Also, instead of raising a MaxRetryError on redirects,
+            the redirect response will be returned.
+    
+        :type retries: :class:`~urllib3.util.retry.Retry`, False, or an int.
+    
+        :param redirect:
+            If True, automatically handle redirects (status codes 301, 302,
+            303, 307, 308). Each redirect counts as a retry. Disabling retries
+            will disable redirect, too.
+    
+        :param assert_same_host:
+            If ``True``, will make sure that the host of the pool requests is
+            consistent else will raise HostChangedError. When False, you can
+            use the pool on an HTTP proxy and request foreign hosts.
+    
+        :param timeout:
+            If specified, overrides the default timeout for this one
+            request. It may be a float (in seconds) or an instance of
+            :class:`urllib3.util.Timeout`.
+    
+        :param pool_timeout:
+            If set and the pool is set to block=True, then this method will
+            block for ``pool_timeout`` seconds and raise EmptyPoolError if no
+            connection is available within the time period.
+    
+        :param release_conn:
+            If False, then the urlopen call will not release the connection
+            back into the pool once a response is received (but will release if
+            you read the entire contents of the response such as when
+            `preload_content=True`). This is useful if you're not preloading
+            the response's content immediately. You will need to call
+            ``r.release_conn()`` on the response ``r`` to return the connection
+            back into the pool. If None, it takes the value of
+            ``response_kw.get('preload_content', True)``.
+    
+        :param \**response_kw:
+            Additional parameters are passed to
+            :meth:`urllib3.response.HTTPResponse.from_httplib`
+        """
+        if headers is None:
+            headers = self.headers
+    
+        if not isinstance(retries, Retry):
+            retries = Retry.from_int(retries, redirect=redirect, default=self.retries)
+    
+        if release_conn is None:
+            release_conn = response_kw.get('preload_content', True)
+    
+        # Check host
+        if assert_same_host and not self.is_same_host(url):
+            raise HostChangedError(self, url, retries)
+    
+        conn = None
+    
+        # Merge the proxy headers. Only do this in HTTP. We have to copy the
+        # headers dict so we can safely change it without those changes being
+        # reflected in anyone else's copy.
+        if self.scheme == 'http':
+            headers = headers.copy()
+            headers.update(self.proxy_headers)
+    
+        # Must keep the exception bound to a separate variable or else Python 3
+        # complains about UnboundLocalError.
+        err = None
+    
+        try:
+            # Request a connection from the queue.
+            timeout_obj = self._get_timeout(timeout)
+            conn = self._get_conn(timeout=pool_timeout)
+    
+            conn.timeout = timeout_obj.connect_timeout
+    
+            is_new_proxy_conn = self.proxy is not None and not getattr(conn, 'sock', None)
+            if is_new_proxy_conn:
+                self._prepare_proxy(conn)
+    
+            # Make the request on the httplib connection object.
+>           httplib_response = self._make_request(conn, method, url,
+                                                  timeout=timeout_obj,
+                                                  body=body, headers=headers)
+
+requests/packages/urllib3/connectionpool.py:557: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/packages/urllib3/connectionpool.py:378: in _make_request
+    httplib_response = conn.getresponse()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:1377: in getresponse
+    response.begin()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:320: in begin
+    version, status, reason = self._read_status()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <http.client.HTTPResponse object at 0x7a596c3a80a0>
+
+    def _read_status(self):
+        line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+        if len(line) > _MAXLINE:
+            raise LineTooLong("status line")
+        if self.debuglevel > 0:
+            print("reply:", repr(line))
+        if not line:
+            # Presumably, the server closed the connection before
+            # sending a valid response.
+>           raise RemoteDisconnected("Remote end closed connection without"
+                                     " response")
+E           http.client.RemoteDisconnected: Remote end closed connection without response
+
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:289: RemoteDisconnected
+
+During handling of the above exception, another exception occurred:
+
+self = <requests.adapters.HTTPAdapter object at 0x7a596c3a8970>
+request = <PreparedRequest [GET]>, stream = False
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8340>
+verify = '/etc/ssl/certs/ca-certificates.crt', cert = None
+proxies = OrderedDict([('no', '192.168.0.0/24,127.0.0.1,localhost.localdomain,172.16.1.1')])
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        """Sends PreparedRequest object. Returns Response object.
+    
+        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
+        :param stream: (optional) Whether to stream the request content.
+        :param timeout: (optional) How long to wait for the server to send
+            data before giving up, as a float, or a :ref:`(connect timeout,
+            read timeout) <timeouts>` tuple.
+        :type timeout: float or tuple
+        :param verify: (optional) Whether to verify SSL certificates.
+        :param cert: (optional) Any user-provided SSL certificate to be trusted.
+        :param proxies: (optional) The proxies dictionary to apply to the request.
+        """
+    
+        conn = self.get_connection(request.url, proxies)
+    
+        self.cert_verify(conn, request.url, verify, cert)
+        url = self.request_url(request, proxies)
+        self.add_headers(request)
+    
+        chunked = not (request.body is None or 'Content-Length' in request.headers)
+    
+        if isinstance(timeout, tuple):
+            try:
+                connect, read = timeout
+                timeout = TimeoutSauce(connect=connect, read=read)
+            except ValueError as e:
+                # this may raise a string formatting error.
+                err = ("Invalid timeout {0}. Pass a (connect, read) "
+                       "timeout tuple, or a single float to set "
+                       "both timeouts to the same value".format(timeout))
+                raise ValueError(err)
+        else:
+            timeout = TimeoutSauce(connect=timeout, read=timeout)
+    
+        try:
+            if not chunked:
+>               resp = conn.urlopen(
+                    method=request.method,
+                    url=url,
+                    body=request.body,
+                    headers=request.headers,
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    retries=self.max_retries,
+                    timeout=timeout
+                )
+
+requests/adapters.py:366: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/packages/urllib3/connectionpool.py:608: in urlopen
+    retries = retries.increment(method, url, error=e, _pool=self,
+requests/packages/urllib3/util/retry.py:247: in increment
+    raise six.reraise(type(error), error, _stacktrace)
+requests/packages/urllib3/packages/six.py:309: in reraise
+    raise value.with_traceback(tb)
+requests/packages/urllib3/connectionpool.py:557: in urlopen
+    httplib_response = self._make_request(conn, method, url,
+requests/packages/urllib3/connectionpool.py:378: in _make_request
+    httplib_response = conn.getresponse()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:1377: in getresponse
+    response.begin()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:320: in begin
+    version, status, reason = self._read_status()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <http.client.HTTPResponse object at 0x7a596c3a80a0>
+
+    def _read_status(self):
+        line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+        if len(line) > _MAXLINE:
+            raise LineTooLong("status line")
+        if self.debuglevel > 0:
+            print("reply:", repr(line))
+        if not line:
+            # Presumably, the server closed the connection before
+            # sending a valid response.
+>           raise RemoteDisconnected("Remote end closed connection without"
+                                     " response")
+E           requests.packages.urllib3.exceptions.ProtocolError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:289: ProtocolError
+
+During handling of the above exception, another exception occurred:
+
+self = <test_requests.TestTimeout object at 0x7a596cd06ca0>
+
+    def test_connect_timeout(self):
+        try:
+>           requests.get(TARPIT, timeout=(0.1, None))
+
+test_requests.py:1570: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/api.py:67: in get
+    return request('get', url, params=params, **kwargs)
+requests/api.py:53: in request
+    return session.request(method=method, url=url, **kwargs)
+requests/sessions.py:468: in request
+    resp = self.send(prep, **send_kwargs)
+requests/sessions.py:576: in send
+    r = adapter.send(request, **kwargs)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <requests.adapters.HTTPAdapter object at 0x7a596c3a8970>
+request = <PreparedRequest [GET]>, stream = False
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596c3a8340>
+verify = '/etc/ssl/certs/ca-certificates.crt', cert = None
+proxies = OrderedDict([('no', '192.168.0.0/24,127.0.0.1,localhost.localdomain,172.16.1.1')])
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        """Sends PreparedRequest object. Returns Response object.
+    
+        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
+        :param stream: (optional) Whether to stream the request content.
+        :param timeout: (optional) How long to wait for the server to send
+            data before giving up, as a float, or a :ref:`(connect timeout,
+            read timeout) <timeouts>` tuple.
+        :type timeout: float or tuple
+        :param verify: (optional) Whether to verify SSL certificates.
+        :param cert: (optional) Any user-provided SSL certificate to be trusted.
+        :param proxies: (optional) The proxies dictionary to apply to the request.
+        """
+    
+        conn = self.get_connection(request.url, proxies)
+    
+        self.cert_verify(conn, request.url, verify, cert)
+        url = self.request_url(request, proxies)
+        self.add_headers(request)
+    
+        chunked = not (request.body is None or 'Content-Length' in request.headers)
+    
+        if isinstance(timeout, tuple):
+            try:
+                connect, read = timeout
+                timeout = TimeoutSauce(connect=connect, read=read)
+            except ValueError as e:
+                # this may raise a string formatting error.
+                err = ("Invalid timeout {0}. Pass a (connect, read) "
+                       "timeout tuple, or a single float to set "
+                       "both timeouts to the same value".format(timeout))
+                raise ValueError(err)
+        else:
+            timeout = TimeoutSauce(connect=timeout, read=timeout)
+    
+        try:
+            if not chunked:
+                resp = conn.urlopen(
+                    method=request.method,
+                    url=url,
+                    body=request.body,
+                    headers=request.headers,
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    retries=self.max_retries,
+                    timeout=timeout
+                )
+    
+            # Send the request.
+            else:
+                if hasattr(conn, 'proxy_pool'):
+                    conn = conn.proxy_pool
+    
+                low_conn = conn._get_conn(timeout=DEFAULT_POOL_TIMEOUT)
+    
+                try:
+                    low_conn.putrequest(request.method,
+                                        url,
+                                        skip_accept_encoding=True)
+    
+                    for header, value in request.headers.items():
+                        low_conn.putheader(header, value)
+    
+                    low_conn.endheaders()
+    
+                    for i in request.body:
+                        low_conn.send(hex(len(i))[2:].encode('utf-8'))
+                        low_conn.send(b'\r\n')
+                        low_conn.send(i)
+                        low_conn.send(b'\r\n')
+                    low_conn.send(b'0\r\n\r\n')
+    
+                    # Receive the response from the server
+                    try:
+                        # For Python 2.7+ versions, use buffering of HTTP
+                        # responses
+                        r = low_conn.getresponse(buffering=True)
+                    except TypeError:
+                        # For compatibility with Python 2.6 versions and back
+                        r = low_conn.getresponse()
+    
+                    resp = HTTPResponse.from_httplib(
+                        r,
+                        pool=conn,
+                        connection=low_conn,
+                        preload_content=False,
+                        decode_content=False
+                    )
+                except:
+                    # If we hit any problems here, clean up the connection.
+                    # Then, reraise so that we can handle the actual exception.
+                    low_conn.close()
+                    raise
+    
+        except (ProtocolError, socket.error) as err:
+>           raise ConnectionError(err, request=request)
+E           requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+
+requests/adapters.py:426: ConnectionError
+____________________ TestTimeout.test_total_timeout_connect ____________________
+
+self = <requests.packages.urllib3.connectionpool.HTTPConnectionPool object at 0x7a596b2475b0>
+conn = <requests.packages.urllib3.connection.HTTPConnection object at 0x7a596b2471f0>
+method = 'GET', url = '/'
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b247280>
+httplib_request_kw = {'body': None, 'headers': {'User-Agent': 'python-requests/2.9.0', 'Accept-Encoding': 'gzip, deflate', 'Accept': '*/*', 'Connection': 'keep-alive'}}
+timeout_obj = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b2470d0>
+read_timeout = 0.1
+
+    def _make_request(self, conn, method, url, timeout=_Default,
+                      **httplib_request_kw):
+        """
+        Perform a request on a given urllib connection object taken from our
+        pool.
+    
+        :param conn:
+            a connection from one of our connection pools
+    
+        :param timeout:
+            Socket timeout in seconds for the request. This can be a
+            float or integer, which will set the same timeout value for
+            the socket connect and the socket read, or an instance of
+            :class:`urllib3.util.Timeout`, which gives you more fine-grained
+            control over your timeouts.
+        """
+        self.num_requests += 1
+    
+        timeout_obj = self._get_timeout(timeout)
+        timeout_obj.start_connect()
+        conn.timeout = timeout_obj.connect_timeout
+    
+        # Trigger any extra validation we need to do.
+        try:
+            self._validate_conn(conn)
+        except (SocketTimeout, BaseSSLError) as e:
+            # Py2 raises this as a BaseSSLError, Py3 raises it as socket timeout.
+            self._raise_timeout(err=e, url=url, timeout_value=conn.timeout)
+            raise
+    
+        # conn.request() calls httplib.*.request, not the method in
+        # urllib3.request. It also calls makefile (recv) on the socket.
+        conn.request(method, url, **httplib_request_kw)
+    
+        # Reset the timeout for the recv() on the socket
+        read_timeout = timeout_obj.read_timeout
+    
+        # App Engine doesn't have a sock attr
+        if getattr(conn, 'sock', None):
+            # In Python 3 socket.py will catch EAGAIN and return None when you
+            # try and read into the file pointer created by http.client, which
+            # instead raises a BadStatusLine exception. Instead of catching
+            # the exception and assuming all BadStatusLine exceptions are read
+            # timeouts, check for a zero timeout before making the request.
+            if read_timeout == 0:
+                raise ReadTimeoutError(
+                    self, url, "Read timed out. (read timeout=%s)" % read_timeout)
+            if read_timeout is Timeout.DEFAULT_TIMEOUT:
+                conn.sock.settimeout(socket.getdefaulttimeout())
+            else:  # None or a value
+                conn.sock.settimeout(read_timeout)
+    
+        # Receive the response from the server
+        try:
+            try:  # Python 2.7, use buffering of HTTP responses
+>               httplib_response = conn.getresponse(buffering=True)
+E               TypeError: getresponse() got an unexpected keyword argument 'buffering'
+
+requests/packages/urllib3/connectionpool.py:376: TypeError
+
+During handling of the above exception, another exception occurred:
+
+self = <requests.packages.urllib3.connectionpool.HTTPConnectionPool object at 0x7a596b2475b0>
+conn = <requests.packages.urllib3.connection.HTTPConnection object at 0x7a596b2471f0>
+method = 'GET', url = '/'
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b247280>
+httplib_request_kw = {'body': None, 'headers': {'User-Agent': 'python-requests/2.9.0', 'Accept-Encoding': 'gzip, deflate', 'Accept': '*/*', 'Connection': 'keep-alive'}}
+timeout_obj = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b2470d0>
+read_timeout = 0.1
+
+    def _make_request(self, conn, method, url, timeout=_Default,
+                      **httplib_request_kw):
+        """
+        Perform a request on a given urllib connection object taken from our
+        pool.
+    
+        :param conn:
+            a connection from one of our connection pools
+    
+        :param timeout:
+            Socket timeout in seconds for the request. This can be a
+            float or integer, which will set the same timeout value for
+            the socket connect and the socket read, or an instance of
+            :class:`urllib3.util.Timeout`, which gives you more fine-grained
+            control over your timeouts.
+        """
+        self.num_requests += 1
+    
+        timeout_obj = self._get_timeout(timeout)
+        timeout_obj.start_connect()
+        conn.timeout = timeout_obj.connect_timeout
+    
+        # Trigger any extra validation we need to do.
+        try:
+            self._validate_conn(conn)
+        except (SocketTimeout, BaseSSLError) as e:
+            # Py2 raises this as a BaseSSLError, Py3 raises it as socket timeout.
+            self._raise_timeout(err=e, url=url, timeout_value=conn.timeout)
+            raise
+    
+        # conn.request() calls httplib.*.request, not the method in
+        # urllib3.request. It also calls makefile (recv) on the socket.
+        conn.request(method, url, **httplib_request_kw)
+    
+        # Reset the timeout for the recv() on the socket
+        read_timeout = timeout_obj.read_timeout
+    
+        # App Engine doesn't have a sock attr
+        if getattr(conn, 'sock', None):
+            # In Python 3 socket.py will catch EAGAIN and return None when you
+            # try and read into the file pointer created by http.client, which
+            # instead raises a BadStatusLine exception. Instead of catching
+            # the exception and assuming all BadStatusLine exceptions are read
+            # timeouts, check for a zero timeout before making the request.
+            if read_timeout == 0:
+                raise ReadTimeoutError(
+                    self, url, "Read timed out. (read timeout=%s)" % read_timeout)
+            if read_timeout is Timeout.DEFAULT_TIMEOUT:
+                conn.sock.settimeout(socket.getdefaulttimeout())
+            else:  # None or a value
+                conn.sock.settimeout(read_timeout)
+    
+        # Receive the response from the server
+        try:
+            try:  # Python 2.7, use buffering of HTTP responses
+                httplib_response = conn.getresponse(buffering=True)
+            except TypeError:  # Python 2.6 and older
+>               httplib_response = conn.getresponse()
+
+requests/packages/urllib3/connectionpool.py:378: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:1377: in getresponse
+    response.begin()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:320: in begin
+    version, status, reason = self._read_status()
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/http/client.py:281: in _read_status
+    line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <socket.SocketIO object at 0x7a596b247490>
+b = <memory at 0x7a596c418040>
+
+    def readinto(self, b):
+        """Read up to len(b) bytes into the writable buffer *b* and return
+        the number of bytes read.  If the socket is non-blocking and no bytes
+        are available, None is returned.
+    
+        If *b* is non-empty, a 0 return value indicates that the connection
+        was shutdown at the other end.
+        """
+        self._checkClosed()
+        self._checkReadable()
+        if self._timeout_occurred:
+            raise OSError("cannot read from timed out object")
+        while True:
+            try:
+>               return self._sock.recv_into(b)
+E               socket.timeout: timed out
+
+/home/user/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/lib/python3.9/socket.py:716: timeout
+
+During handling of the above exception, another exception occurred:
+
+self = <requests.adapters.HTTPAdapter object at 0x7a596b247880>
+request = <PreparedRequest [GET]>, stream = False
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b247130>
+verify = '/etc/ssl/certs/ca-certificates.crt', cert = None
+proxies = OrderedDict([('no', '192.168.0.0/24,127.0.0.1,localhost.localdomain,172.16.1.1')])
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        """Sends PreparedRequest object. Returns Response object.
+    
+        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
+        :param stream: (optional) Whether to stream the request content.
+        :param timeout: (optional) How long to wait for the server to send
+            data before giving up, as a float, or a :ref:`(connect timeout,
+            read timeout) <timeouts>` tuple.
+        :type timeout: float or tuple
+        :param verify: (optional) Whether to verify SSL certificates.
+        :param cert: (optional) Any user-provided SSL certificate to be trusted.
+        :param proxies: (optional) The proxies dictionary to apply to the request.
+        """
+    
+        conn = self.get_connection(request.url, proxies)
+    
+        self.cert_verify(conn, request.url, verify, cert)
+        url = self.request_url(request, proxies)
+        self.add_headers(request)
+    
+        chunked = not (request.body is None or 'Content-Length' in request.headers)
+    
+        if isinstance(timeout, tuple):
+            try:
+                connect, read = timeout
+                timeout = TimeoutSauce(connect=connect, read=read)
+            except ValueError as e:
+                # this may raise a string formatting error.
+                err = ("Invalid timeout {0}. Pass a (connect, read) "
+                       "timeout tuple, or a single float to set "
+                       "both timeouts to the same value".format(timeout))
+                raise ValueError(err)
+        else:
+            timeout = TimeoutSauce(connect=timeout, read=timeout)
+    
+        try:
+            if not chunked:
+>               resp = conn.urlopen(
+                    method=request.method,
+                    url=url,
+                    body=request.body,
+                    headers=request.headers,
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    retries=self.max_retries,
+                    timeout=timeout
+                )
+
+requests/adapters.py:366: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/packages/urllib3/connectionpool.py:608: in urlopen
+    retries = retries.increment(method, url, error=e, _pool=self,
+requests/packages/urllib3/util/retry.py:247: in increment
+    raise six.reraise(type(error), error, _stacktrace)
+requests/packages/urllib3/packages/six.py:310: in reraise
+    raise value
+requests/packages/urllib3/connectionpool.py:557: in urlopen
+    httplib_response = self._make_request(conn, method, url,
+requests/packages/urllib3/connectionpool.py:380: in _make_request
+    self._raise_timeout(err=e, url=url, timeout_value=read_timeout)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <requests.packages.urllib3.connectionpool.HTTPConnectionPool object at 0x7a596b2475b0>
+err = timeout('timed out'), url = '/', timeout_value = 0.1
+
+    def _raise_timeout(self, err, url, timeout_value):
+        """Is the error actually a timeout? Will raise a ReadTimeout or pass"""
+    
+        if isinstance(err, SocketTimeout):
+>           raise ReadTimeoutError(self, url, "Read timed out. (read timeout=%s)" % timeout_value)
+E           requests.packages.urllib3.exceptions.ReadTimeoutError: HTTPConnectionPool(host='10.255.255.1', port=80): Read timed out. (read timeout=0.1)
+
+requests/packages/urllib3/connectionpool.py:308: ReadTimeoutError
+
+During handling of the above exception, another exception occurred:
+
+self = <test_requests.TestTimeout object at 0x7a596cd06b20>
+
+    def test_total_timeout_connect(self):
+        try:
+>           requests.get(TARPIT, timeout=(0.1, 0.1))
+
+test_requests.py:1578: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+requests/api.py:67: in get
+    return request('get', url, params=params, **kwargs)
+requests/api.py:53: in request
+    return session.request(method=method, url=url, **kwargs)
+requests/sessions.py:468: in request
+    resp = self.send(prep, **send_kwargs)
+requests/sessions.py:576: in send
+    r = adapter.send(request, **kwargs)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <requests.adapters.HTTPAdapter object at 0x7a596b247880>
+request = <PreparedRequest [GET]>, stream = False
+timeout = <requests.packages.urllib3.util.timeout.Timeout object at 0x7a596b247130>
+verify = '/etc/ssl/certs/ca-certificates.crt', cert = None
+proxies = OrderedDict([('no', '192.168.0.0/24,127.0.0.1,localhost.localdomain,172.16.1.1')])
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        """Sends PreparedRequest object. Returns Response object.
+    
+        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
+        :param stream: (optional) Whether to stream the request content.
+        :param timeout: (optional) How long to wait for the server to send
+            data before giving up, as a float, or a :ref:`(connect timeout,
+            read timeout) <timeouts>` tuple.
+        :type timeout: float or tuple
+        :param verify: (optional) Whether to verify SSL certificates.
+        :param cert: (optional) Any user-provided SSL certificate to be trusted.
+        :param proxies: (optional) The proxies dictionary to apply to the request.
+        """
+    
+        conn = self.get_connection(request.url, proxies)
+    
+        self.cert_verify(conn, request.url, verify, cert)
+        url = self.request_url(request, proxies)
+        self.add_headers(request)
+    
+        chunked = not (request.body is None or 'Content-Length' in request.headers)
+    
+        if isinstance(timeout, tuple):
+            try:
+                connect, read = timeout
+                timeout = TimeoutSauce(connect=connect, read=read)
+            except ValueError as e:
+                # this may raise a string formatting error.
+                err = ("Invalid timeout {0}. Pass a (connect, read) "
+                       "timeout tuple, or a single float to set "
+                       "both timeouts to the same value".format(timeout))
+                raise ValueError(err)
+        else:
+            timeout = TimeoutSauce(connect=timeout, read=timeout)
+    
+        try:
+            if not chunked:
+                resp = conn.urlopen(
+                    method=request.method,
+                    url=url,
+                    body=request.body,
+                    headers=request.headers,
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    retries=self.max_retries,
+                    timeout=timeout
+                )
+    
+            # Send the request.
+            else:
+                if hasattr(conn, 'proxy_pool'):
+                    conn = conn.proxy_pool
+    
+                low_conn = conn._get_conn(timeout=DEFAULT_POOL_TIMEOUT)
+    
+                try:
+                    low_conn.putrequest(request.method,
+                                        url,
+                                        skip_accept_encoding=True)
+    
+                    for header, value in request.headers.items():
+                        low_conn.putheader(header, value)
+    
+                    low_conn.endheaders()
+    
+                    for i in request.body:
+                        low_conn.send(hex(len(i))[2:].encode('utf-8'))
+                        low_conn.send(b'\r\n')
+                        low_conn.send(i)
+                        low_conn.send(b'\r\n')
+                    low_conn.send(b'0\r\n\r\n')
+    
+                    # Receive the response from the server
+                    try:
+                        # For Python 2.7+ versions, use buffering of HTTP
+                        # responses
+                        r = low_conn.getresponse(buffering=True)
+                    except TypeError:
+                        # For compatibility with Python 2.6 versions and back
+                        r = low_conn.getresponse()
+    
+                    resp = HTTPResponse.from_httplib(
+                        r,
+                        pool=conn,
+                        connection=low_conn,
+                        preload_content=False,
+                        decode_content=False
+                    )
+                except:
+                    # If we hit any problems here, clean up the connection.
+                    # Then, reraise so that we can handle the actual exception.
+                    low_conn.close()
+                    raise
+    
+        except (ProtocolError, socket.error) as err:
+            raise ConnectionError(err, request=request)
+    
+        except MaxRetryError as e:
+            if isinstance(e.reason, ConnectTimeoutError):
+                # TODO: Remove this in 3.0.0: see #2811
+                if not isinstance(e.reason, NewConnectionError):
+                    raise ConnectTimeout(e, request=request)
+    
+            if isinstance(e.reason, ResponseError):
+                raise RetryError(e, request=request)
+    
+            raise ConnectionError(e, request=request)
+    
+        except ClosedPoolError as e:
+            raise ConnectionError(e, request=request)
+    
+        except _ProxyError as e:
+            raise ProxyError(e)
+    
+        except (_SSLError, _HTTPError) as e:
+            if isinstance(e, _SSLError):
+                raise SSLError(e, request=request)
+            elif isinstance(e, ReadTimeoutError):
+>               raise ReadTimeout(e, request=request)
+E               requests.exceptions.ReadTimeout: HTTPConnectionPool(host='10.255.255.1', port=80): Read timed out. (read timeout=0.1)
+
+requests/adapters.py:449: ReadTimeout
+=============================== warnings summary ===============================
+requests/packages/urllib3/_collections.py:2
+requests/packages/urllib3/_collections.py:2
+  /work/bench/swe/cache/work/psf__requests-2931/requests/packages/urllib3/_collections.py:2: DeprecationWarning: Using or importing the ABCs from 'collections' instead of from 'collections.abc' is deprecated since Python 3.3, and in 3.10 it will stop working
+    from collections import Mapping, MutableMapping
+
+requests/models.py:783
+  /work/bench/swe/cache/work/psf__requests-2931/requests/models.py:783: DeprecationWarning: invalid escape sequence \*
+    """Returns the json-encoded content of a response, if any.
+
+test_requests.py::TestRequests::test_invalid_url
+  /work/bench/swe/cache/work/psf__requests-2931/requests/models.py:168: DeprecationWarning: Using or importing the ABCs from 'collections' instead of from 'collections.abc' is deprecated since Python 3.3, and in 3.10 it will stop working
+    if isinstance(hook, collections.Callable):
+
+test_requests.py::TestContentEncodingDetection::test_html4_pragma
+test_requests.py::TestContentEncodingDetection::test_html_charset
+test_requests.py::TestContentEncodingDetection::test_none
+test_requests.py::TestContentEncodingDetection::test_precedence
+test_requests.py::TestContentEncodingDetection::test_xhtml_pragma
+test_requests.py::TestContentEncodingDetection::test_xml
+  /work/bench/swe/cache/work/psf__requests-2931/requests/utils.py:315: DeprecationWarning: In requests 3.0, get_encodings_from_content will be removed. For more information, please see the discussion on issue #2266. (This warning should only appear once.)
+    warnings.warn((
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_requests.py::TestRequests::test_binary_put - UnicodeDecodeError: ...
+FAILED test_requests.py::TestRequests::test_conflicting_post_params - TypeErr...
+FAILED test_requests.py::TestTimeout::test_connect_timeout - requests.excepti...
+FAILED test_requests.py::TestTimeout::test_total_timeout_connect - requests.e...
+============ 4 failed, 163 passed, 1 xfailed, 10 warnings in 33.44s ============

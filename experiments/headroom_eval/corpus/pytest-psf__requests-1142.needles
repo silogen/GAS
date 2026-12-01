@@ -1,0 +1,31 @@
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ AssertionError:\ False\ is\ not\ true
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+E\ TypeError:\ __init__\(\)\ got\ an\ unexpected\ keyword\ argument\ 'strict'
+FAILED\ test_requests\.py::RequestsTestCase::test_BASICAUTH_TUPLE_HTTP_200_OK_GET
+FAILED\ test_requests\.py::RequestsTestCase::test_DIGESTAUTH_WRONG_HTTP_401_GET
+FAILED\ test_requests\.py::RequestsTestCase::test_HTTP_200_OK_GET_ALTERNATIVE
+FAILED\ test_requests\.py::RequestsTestCase::test_HTTP_200_OK_GET_WITH_MIXED_PARAMS
+FAILED\ test_requests\.py::RequestsTestCase::test_HTTP_200_OK_GET_WITH_PARAMS
+FAILED\ test_requests\.py::RequestsTestCase::test_HTTP_302_ALLOW_REDIRECT_GET
+FAILED\ test_requests\.py::RequestsTestCase::test_POSTBIN_GET_POST_FILES_WITH_DATA
+FAILED\ test_requests\.py::RequestsTestCase::test_different_encodings_dont_break_post
+FAILED\ test_requests\.py::RequestsTestCase::test_urlencoded_get_query_multivalued_param

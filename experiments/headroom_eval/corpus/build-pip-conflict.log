@@ -1,0 +1,25 @@
+STEP 1/2: FROM docker.io/library/python:3.11-slim
+STEP 2/2: RUN pip install -v --no-cache-dir --cert /usr/local/share/host-ca.crt flask==3.0.0 werkzeug==2.0.0
+Using pip 24.0 from /usr/local/lib/python3.11/site-packages/pip (python 3.11)
+Collecting flask==3.0.0
+  Obtaining dependency information for flask==3.0.0 from https://files.pythonhosted.org/packages/36/42/015c23096649b908c809c69388a805a571a3bea44362fe87e33fc3afa01f/flask-3.0.0-py3-none-any.whl.metadata
+  Downloading flask-3.0.0-py3-none-any.whl.metadata (3.6 kB)
+Collecting werkzeug==2.0.0
+  Obtaining dependency information for werkzeug==2.0.0 from https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl.metadata
+  Downloading Werkzeug-2.0.0-py3-none-any.whl.metadata (4.4 kB)
+INFO: pip is looking at multiple versions of flask to determine which version is compatible with other requirements. This could take a while.
+ERROR: Cannot install flask==3.0.0 and werkzeug==2.0.0 because these package versions have conflicting dependencies.
+
+The conflict is caused by:
+    The user requested werkzeug==2.0.0
+    flask 3.0.0 depends on Werkzeug>=3.0.0
+
+To fix this you could try to:
+1. loosen the range of package versions you've specified
+2. remove package versions to allow pip attempt to solve the dependency conflict
+
+ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/en/latest/topics/dependency-resolution/#dealing-with-dependency-conflicts
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+Error: building at STEP "RUN pip install -v --no-cache-dir --cert /usr/local/share/host-ca.crt flask==3.0.0 werkzeug==2.0.0": while running runtime: exit status 1
