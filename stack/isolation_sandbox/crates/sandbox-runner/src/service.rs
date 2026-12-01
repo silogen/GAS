@@ -116,12 +116,11 @@ impl Services {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Until setpriv takes the service's uid the child is still the runner's,
+    /// and a server that forks away from it keeps only the uid.
     fn alive(&self, running: &mut Running) -> bool {
-        if self.service_user.is_some() {
-            !crate::live_pids_of(running.uid).is_empty()
-        } else {
-            matches!(running.child.try_wait(), Ok(None))
-        }
+        matches!(running.child.try_wait(), Ok(None))
+            || (self.service_user.is_some() && !crate::live_pids_of(running.uid).is_empty())
     }
 
     fn report(&self, id: &str, running: &mut Running) -> ServiceReport {
@@ -254,15 +253,12 @@ impl Services {
     /// Kills a service's processes and removes its directory. Its log stays
     /// readable through the runner's handle.
     fn end(&self, running: &mut Running) {
+        let _ = killpg(Pid::from_raw(running.pid), Signal::SIGKILL);
         if self.service_user.is_some() {
             kill_uid(running.uid);
-        } else {
-            let _ = killpg(Pid::from_raw(running.pid), Signal::SIGKILL);
         }
-        let _ = running.child.try_wait();
-        if self.service_user.is_none() {
-            let _ = running.child.wait();
-        }
+        let _ = running.child.kill();
+        let _ = running.child.wait();
         let _ = fs::remove_dir_all(&running.dir);
     }
 

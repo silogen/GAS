@@ -2864,7 +2864,10 @@ mod tests {
         }
         let mut state = view::ViewState::default();
         let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
-        let Reply::Frame(RunnerResponse::Error { error, .. }) = dispatch(&config, request, &mut None, &mut state, "t").await else {
+        let services = service::Services::new(&config, "t", None);
+        let Reply::Frame(RunnerResponse::Error { error, .. }) =
+            dispatch(&config, request, &mut None, &mut state, "t", &services).await
+        else {
             panic!("a scan without the view drive is refused");
         };
         assert_eq!(error.kind, RunnerErrorKind::Rejected);
