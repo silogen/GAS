@@ -194,7 +194,8 @@ jobs:
 
   # What setup.sh builds in a clone, with rustup's current stable, which is what
   # a developer's install gets (GAS pins no Rust): axis-channel, with
-  # libaxis_channel.so beside it, where setup.sh copies it from. A new stable
+  # libaxis_channel.so beside it, where setup.sh copies it from, and
+  # sandbox-helper, which install_service_accounts.sh installs. A new stable
   # can turn this red with no change on our side, so it does not block a merge.
   rust-stable:
     runs-on: ubuntu-latest
@@ -208,8 +209,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
-      - run: cargo --version && cargo build --release --locked -p axis-channel
-      - run: test -f target/release/axis-channel && test -f target/release/libaxis_channel.so
+      - run: cargo --version && cargo build --release --locked -p axis-channel -p sandbox-helper
+      - run: test -f target/release/axis-channel && test -f target/release/libaxis_channel.so && test -x target/release/sandbox-helper
 
   # The Windows helper, broker port, guest and hostfs build and test on Linux
   # too; their *_windows_test.go files need a Windows runner, which CI has not.

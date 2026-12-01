@@ -92,6 +92,10 @@ default_harness(){ # STACK
   (
     unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS GAS_HARNESS_LAUNCH GAS_REGISTRY_HOP \
       GAS_SKILLS GAS_SKILLS_DIR GAS_SKILLS_DIGEST GAS_SYSTEM_PROMPT_FILE GAS_DEVELOPER_SKILLS
+    # tool_gating.env.sh runs `node`, and sudo's PATH has none or another one;
+    # NODE may also be named otherwise (node22).
+    # shellcheck disable=SC2329 # tool_gating.env.sh calls it
+    [ -z "${NODE:-}" ] || node(){ "$NODE" "$@"; }
     # shellcheck disable=SC2034 # tool_gating.env.sh reads them
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
     # shellcheck disable=SC2034
@@ -374,6 +378,17 @@ cred_env(){
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
     echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   fi
+}
+
+# Prints gas-approver when the approver unit $1 serves its requester socket to
+# the group whose gid is $2, the two lines install_approver.sh writes; then
+# gas-approver belongs in that group. Anything else prints nothing.
+approver_requester_member(){ # UNIT GID
+  [ -n "$2" ] \
+    && grep -qx "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock" "$1" 2>/dev/null \
+    && grep -qx "Environment=APPROVER_REQUESTER_GID=$2" "$1" 2>/dev/null \
+    && echo gas-approver
+  return 0
 }
 
 # Names in a desk-users file: one account per line, # comments and blank lines
