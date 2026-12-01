@@ -83,6 +83,20 @@ export function anthropicToOpenAI(body, servedModel) {
     const role = m.role;
     const content = m.content;
 
+    // Many chat templates (Qwen3.8 among them) reject a system message after the first one,
+    // and Claude Code sends system reminders inside `messages`.
+    if (role === "system") {
+      const text = typeof content === "string" ? content : blocksToText(content);
+      if (!text) continue;
+      if (messages.every((x) => x.role === "system")) {
+        if (messages.length) messages[0].content += `\n\n${text}`;
+        else messages.push({ role: "system", content: text });
+      } else {
+        messages.push({ role: "user", content: text });
+      }
+      continue;
+    }
+
     if (typeof content === "string") {
       messages.push({ role, content });
       continue;

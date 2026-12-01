@@ -29,6 +29,39 @@ test("anthropicToOpenAI: system as block array is flattened", () => {
   assert.match(oai.messages[0].content, /sys A[\s\S]*sys B/);
 });
 
+test("anthropicToOpenAI: system messages inside `messages` leave a single leading system message", () => {
+  const oai = anthropicToOpenAI(
+    {
+      system: "base",
+      messages: [
+        { role: "system", content: [{ type: "text", text: "# Environment" }] },
+        { role: "user", content: "fix it" },
+        { role: "assistant", content: "ok" },
+        { role: "system", content: "reminder" },
+      ],
+    },
+    "m",
+  );
+  assert.deepEqual(oai.messages.map((x) => x.role), ["system", "user", "assistant", "user"]);
+  assert.match(oai.messages[0].content, /base[\s\S]*# Environment/);
+  assert.equal(oai.messages[3].content, "reminder");
+
+  const bare = anthropicToOpenAI(
+    {
+      messages: [
+        { role: "system", content: [{ type: "image" }] },
+        { role: "system", content: "# Environment" },
+        { role: "user", content: "fix it" },
+      ],
+    },
+    "m",
+  );
+  assert.deepEqual(bare.messages, [
+    { role: "system", content: "# Environment" },
+    { role: "user", content: "fix it" },
+  ]);
+});
+
 test("anthropicToOpenAI: tools -> OpenAI function schema", () => {
   const oai = anthropicToOpenAI(
     {
