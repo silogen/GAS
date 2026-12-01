@@ -1487,6 +1487,35 @@ The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
 Names, versions and sha256s; never a file.
 
+### 3.10.1 `axis.service_open`, `axis.service_traffic`, `axis.service_close` (unified gateway, `GAS_SERVICE_PORTS=on`)
+
+One service `open_service` opened (`gateway/service_tool.js`). Each row's
+`service` carries `service_id` and `lease_id` (the turn's lease it runs
+from), and:
+
+- `axis.service_open`, once it listens and its port is open, before the
+  owner is given the link: `lease_epoch`, `command_redacted`, `env_keys`
+  (names only), `service_sha256` (the digest the broker's receipt is for,
+  `axis.service.intent`), `command_id` (that receipt), `approval_id` and
+  `approver` (its `axis.approval.decided`, `kind` `service`),
+  `policy_digest`, `uid` (the service's, in the sandbox), `host_port` and
+  `owner_uid`. A service whose open the ledger does not take is stopped.
+- `axis.service_traffic`, at most once a minute while its counts change,
+  and once more as it closes (`last: true`): `requests` (forwarded),
+  `refused` (no token, another Host, an upgrade, too large), `failed` (the
+  service did not answer, or an answer passed the limit), `bytes_in`,
+  `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
+  opened.
+- `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
+  at the epoch it opened under, `lease_released:<why>`: its lease left the
+  sandbox, as at a turn's end, `tainted`, `idle`, `gateway_closing`),
+  `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
+  counts.
+
+Its approval is `axis.approval.pending` and `axis.approval.decided` with
+`kind` `service`, `service_id`, `lease_id`, `command` (redacted) and
+`env_keys` (§3.12). Never the link, its token, a path, a header or a body.
+
 ---
 
 ## 4. Field reference — `axis.toolcall`

@@ -463,6 +463,17 @@ test("doorNotices: an attached terminal says why a turn runs ReadOnly once a tur
   assert.deepEqual(doorNotices({}, null).notices, []);
 });
 
+test("doorNotices: each service's link once while it is open, and again once it is a new one", () => {
+  const web = { service_id: "web", url: "http://127.0.0.1:41234/?gas_service_token=t1", lease_id: "L1", opened_at: 1 };
+  let said = doorNotices({ services: [web] }, null, { first: true });
+  assert.deepEqual(said.notices, [`service web is open: ${web.url}`], "an attach says a link already open");
+  said = doorNotices({ services: [web] }, said.seen);
+  assert.deepEqual(said.notices, []);
+  said = doorNotices({}, said.seen);
+  const again = { ...web, url: "http://127.0.0.1:41999/?gas_service_token=t2" };
+  assert.deepEqual(doorNotices({ services: [again] }, said.seen).notices, [`service web is open: ${again.url}`]);
+});
+
 test("doorNotices: a turn held because the cross-check did not confirm it says so on the terminal, LAYA's pick or its failure", () => {
   const held = {
     turn: 2, envelope: "ExecuteLocal", category: "Development", approval_id: "ap-2", state: "pending",

@@ -119,11 +119,14 @@ export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 // content that taints it taints the delegating session itself. The registry
 // hop's answer is the gateway's account of what it installed; like run's
 // output, what it quotes from the sandbox (pip's last lines) is still screened.
+// So are a service's: open_service quotes its log's end when it did not start.
 export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "run",
   "delegate",
   "session_info",
   "install_packages",
+  "open_service",
+  "close_service",
   ...PLANNING_TOOLS,
   ...FILE_TOOLS,
 ]);

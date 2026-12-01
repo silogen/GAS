@@ -342,6 +342,8 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__delegate",
       "mcp__axis__session_info",
       "mcp__axis__install_packages",
+      "mcp__axis__open_service",
+      "mcp__axis__close_service",
       "mcp__axis__submit_plan",
       "mcp__axis__ask_user",
       "mcp__axis__permission",

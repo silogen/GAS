@@ -5,7 +5,7 @@
 
 // gas-approve: decide held turns, held commands, held searches and plans, and
 // answer the agent's questions, on the approver's admin socket. A search's
-// approval approves that query only.
+// approval approves that query only; a service's, that command and env once.
 //
 //   gas-approve list
 //   gas-approve show <approval_id>           the whole plan, with its digest, or question;
@@ -277,6 +277,18 @@ try {
         if (hasUnshown(p.command)) console.log("    (quoted: it holds control or invisible characters, shown escaped)");
         printRequester(p.requester);
         printTaint(p.taint, p.approval_id, "command");
+        continue;
+      }
+      if (p.kind === "service") {
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} service ${shown(p.service_id)} from ${shown(p.lease_id)} waiting ${age(p.requested_at)}`);
+        console.log("    opens a page in the session owner's browser, served by code from this work");
+        console.log(`    $ ${shown(p.command)}`);
+        for (const [k, v] of Object.entries(p.env ?? {})) console.log(`    ${shown(k)}=${shown(v)}`);
+        if (hasUnshown(p.command) || Object.values(p.env ?? {}).some(hasUnshown)) {
+          console.log("    (quoted: it holds control or invisible characters, shown escaped)");
+        }
+        printRequester(p.requester);
+        printTaint(p.taint, p.approval_id, "service");
         continue;
       }
       if (p.kind === "web_fetch") {

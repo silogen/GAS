@@ -33,6 +33,8 @@ COPY guest/sandbox-init guest/sandbox-attach /sbin/
 COPY --from=runner-build /src/target/release/sandbox-runner /usr/local/bin/sandbox-runner
 COPY --from=runner-build /src/target/release/axis-channel /usr/local/bin/axis-channel
 # 10001 is GUEST_TOOL_UID; 10000 is GUEST_HARNESS_UID. Keep each pair equal.
+# 10100..10103 are GUEST_SERVICE_UID_BASE plus each of MAX_SERVICES slots, in
+# GUEST_SERVICE_GID; AXIS needs each to have an account.
 # Do not bake Claude into this image: it arrives on the read-only harness drive.
 RUN groupadd --gid 10001 session \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
@@ -40,6 +42,11 @@ RUN groupadd --gid 10001 session \
  && groupadd --gid 10000 harness \
  && useradd --uid 10000 --gid 10000 --no-create-home --home-dir /home/harness \
       --shell /usr/sbin/nologin harness \
+ && groupadd --gid 10100 service \
+ && for slot in 0 1 2 3; do \
+      useradd --uid "$((10100 + slot))" --gid 10100 --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin "service$slot"; \
+    done \
  && chown -R root:root /usr/local/bin /usr/libexec/axis /etc/axis /sbin/sandbox-init \
       /sbin/sandbox-attach \
  && chmod 0755 /usr/local/bin/axis /usr/local/bin/sandbox-runner /usr/local/bin/axis-channel /sbin/sandbox-init \
