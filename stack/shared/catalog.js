@@ -16,7 +16,7 @@ import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 import { SEARCH_AUDIENCE, normalizeSearchEgress } from "./web_search.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
-function parseRepositoryId(value) {
+export function parseRepositoryId(value) {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
     return value;
@@ -109,13 +109,20 @@ export function egressLeavesHost(egress) {
   return Array.isArray(egress) && egress.some((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience));
 }
 
+/** Whether every item of `egress` that leaves the host is a github push, and
+ *  there is at least one. */
+export function pushesOnly(egress) {
+  if (!egressLeavesHost(egress)) return false;
+  return egress.filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience)).every((e) => e?.audience === "github");
+}
+
 /** Whether every item of `egress` that leaves the host is a github push naming
  *  its repo, remote, ref and repository_id, and there is at least one. */
 export function pushesOnlyToNamedRepo(egress) {
-  if (!egressLeavesHost(egress)) return false;
+  if (!pushesOnly(egress)) return false;
   return egress
     .filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience))
-    .every((e) => e?.audience === "github" && Boolean(e.repo && e.remote && e.ref) && e.repository_id != null);
+    .every((e) => Boolean(e.repo && e.remote && e.ref) && e.repository_id != null);
 }
 
 /** A row's approver rule: "self", "approvers", or null when the row has none. */
@@ -151,10 +158,11 @@ function assertRowApprover(row, version) {
   if (unknown) throw new Error(`catalog ${row.label}: ${unknown} is not a row field`);
   if (!Object.hasOwn(row, "approver")) return;
   if (!APPROVER_RULES.includes(row.approver)) throw new Error(`catalog ${row.label} approver must be self|approvers`);
-  if (row.approver === "self" && publishRow(row) && !pushesOnlyToNamedRepo(normalizeEgress(row.egress))) {
-    throw new Error(
-      `catalog ${row.label} holds work that leaves the host for approval, and not all of it is a push to a repository the row names (repo, remote, ref, repository_id), so its approver cannot be self`,
-    );
+  // A push row may say self before it names its repository (the shipped
+  // interactive catalog, which the installer pins); until it does, the
+  // approver and the broker keep its push an approver's (pushesOnlyToNamedRepo).
+  if (row.approver === "self" && publishRow(row) && !pushesOnly(normalizeEgress(row.egress))) {
+    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, and not all of it is a push, so its approver cannot be self`);
   }
 }
 
@@ -217,7 +225,8 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
-  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.refs || dest.repository_id);
+  // `refs` is a pattern, not a dest: a row may carry it before its repo is pinned.
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
   }
@@ -553,6 +562,9 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (scopes.includes("repo.pull_request") && audience !== "github") {
+      throw new Error(`catalog repo.pull_request is a github scope, not ${audience}`);
+    }
     if (audience === "file") {
       const slot = String(item?.slot || "").trim();
       const dest_root = String(item?.dest_root || "").trim();

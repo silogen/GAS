@@ -120,6 +120,7 @@ export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 // hop's answer is the gateway's account of what it installed; like run's
 // output, what it quotes from the sandbox (pip's last lines) is still screened.
 // So are a service's: open_service quotes its log's end when it did not start.
+// open_pull_request answers in GAS's words, with the number and URL GitHub gave.
 export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "run",
   "delegate",
@@ -127,6 +128,7 @@ export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "install_packages",
   "open_service",
   "close_service",
+  "open_pull_request",
   ...PLANNING_TOOLS,
   ...FILE_TOOLS,
 ]);

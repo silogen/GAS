@@ -32,6 +32,12 @@ case ",$AXIS_ALLOWED_TOOLS," in
   *,mcp__axis__web_fetch,*) ;;
   *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
 esac
+# And open_pull_request wherever a catalog row grants repo.pull_request
+# (gateway/pull_request.js); each one waits for the approver.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__open_pull_request,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__open_pull_request" ;;
+esac
 
 # Also the gateway's file tools, each a governed call like run
 # (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified

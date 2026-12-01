@@ -17,6 +17,10 @@
 #                                               and your work you can resume
 #   gas work                                    your work you can resume, the last active first:
 #                                               gas claude --resume takes one of these
+#   gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch]
+#                                               answer your agent's questions and decide what
+#                                               your session may decide itself: its plans, and
+#                                               turns and pull requests on approver: self rows
 #   gas approve [list | approve ID | deny ID | stop SESSION]
 #                                               decide held turns and commands (gas-approvers)
 #
@@ -38,7 +42,7 @@ DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
 die(){ echo "[gas] $*" >&2; exit 2; }
 
 usage(){
-  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
+  echo "usage: gas claude [--new-work | --resume LEASE] [--project DIR] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION] | gas ask [list | show ID | answer ID TEXT | approve ID [DIGEST] | deny ID | watch]" >&2
   exit 2
 }
 
@@ -129,6 +133,20 @@ case "$cmd" in
     in_group gas-approvers || die "$(id -un) is not an approver (group gas-approvers; log in again after the install adds you)"
     export APPROVER_ADMIN_SOCKET
     exec "$NODE" "$STACK/approver/gas-approve.mjs" "${@:-list}"
+    ;;
+  ask)
+    APPROVER_REQUESTER_SOCKET="${APPROVER_REQUESTER_SOCKET:-/run/gas-approver/requester.sock}"
+    [ -S "$APPROVER_REQUESTER_SOCKET" ] || die "no approver for developers at $APPROVER_REQUESTER_SOCKET: the install has no --approver"
+    in_group gas-session || die "$(id -un) is not the desk user (group gas-session): gas ask answers for the desk user's session"
+    # The hints gas-ask prints name this command, as the developer can run it.
+    self="$OPT/bin/gas"
+    if [ "$(readlink -f "$(command -v gas 2>/dev/null || true)" 2>/dev/null || true)" = "$(readlink -f "$self")" ]; then
+      GAS_ASK_COMMAND="gas ask"
+    else
+      GAS_ASK_COMMAND="$self ask"
+    fi
+    export APPROVER_REQUESTER_SOCKET GAS_ASK_COMMAND
+    exec "$NODE" "$STACK/approver/gas-ask.mjs" "${@:-list}"
     ;;
   *) usage ;;
 esac

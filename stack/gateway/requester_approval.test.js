@@ -339,7 +339,9 @@ test("off, the default: the developer answers questions and denies plans, and ap
       await plan("p");
       const { approval } = await dev({ op: "show", approval_id: "p" });
       assert.equal(approval.self_approvable, "self_approve_off");
-      assert.match((await dev({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).error, /\(self_approve_off\)/);
+      const off = (await dev({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).error;
+      assert.match(off, /\(self_approve_off\)/);
+      assert.match(off, /plans, pushes or pull requests/, "off covers more than plans");
       assert.equal(approver.pending.size, 1);
     },
     { selfApprove: "off" },
@@ -464,6 +466,10 @@ test("a held turn whose row says self is the developer's to see and approve; one
     const shownByAsk = (await run(GAS_ASK, ["list"], { APPROVER_REQUESTER_SOCKET: sockets.requester })).stdout;
     assert.match(shownByAsk, /mine {2}turn=1 held for Testing, needs ExecuteLocal/);
     assert.match(shownByAsk, /approve it with: gas-ask approve mine\n/);
+    const viaGas = (await run(GAS_ASK, ["list"], { APPROVER_REQUESTER_SOCKET: sockets.requester, GAS_ASK_COMMAND: "gas ask" })).stdout;
+    assert.match(viaGas, /approve it with: gas ask approve mine\n/, "gas.sh names the command the developer types");
+    const odd = (await run(GAS_ASK, ["list"], { APPROVER_REQUESTER_SOCKET: sockets.requester, GAS_ASK_COMMAND: "gas; rm -rf ~" })).stdout;
+    assert.match(odd, /approve it with: gas-ask approve mine\n/, "a command name that is not a plain path is not printed");
     assert.match(shownByAsk, /confirm {2}turn=1 held for Testing.*\n {4}waits for an approver \(floor_hold\)/);
     assert.match((await run(GAS_ASK, ["approve", "mine"], { APPROVER_REQUESTER_SOCKET: sockets.requester })).stdout, /approved mine as alice/);
     await waitFor(() => decisions.has("mine"));

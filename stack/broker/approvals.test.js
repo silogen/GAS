@@ -47,6 +47,12 @@ const catalog = assertCatalog({
       approval: "require_approval",
       egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
     }),
+    row(8, "Unpinned", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      approver: "self",
+      egress: [{ audience: "github", scopes: ["repo.push"] }],
+    }),
   ],
 });
 
@@ -74,6 +80,9 @@ test("a requester's approval stands only where the broker's catalog lets it", ()
     // Naming the repository is not enough: the row must say self.
     [{ kind: "turn", category: "Hand-off", labels: ["Hand-off"] }, "requester_publish"],
     [{ kind: "plan", category: "Hand-off" }, "requester_publish"],
+    // Saying self is not enough either: the row must name the repository.
+    [{ kind: "turn", category: "Unpinned", labels: ["Unpinned"] }, "requester_publish"],
+    [{ kind: "plan", category: "Unpinned" }, "requester_publish"],
     [{ kind: "turn", category: "Nowhere" }, "requester_not_allowed"],
     [{ kind: "command", category: "Development" }, "requester_not_allowed"],
     [{ kind: undefined, category: "Development" }, "requester_not_allowed"],

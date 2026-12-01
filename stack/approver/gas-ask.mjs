@@ -16,6 +16,7 @@
 //                                              turn as it arrives, with a bell (and
 //                                              notify-send with --notify), and each as it is settled
 //
+// On a Halo install, `gas ask ...` runs this (platforms/halo/gas.sh).
 // APPROVER_REQUESTER_SOCKET (default /run/gas-approver/requester.sock). The
 // approver takes who you are from the kernel and shows only your session's
 // plans and questions, and its held turns whose row says approver: self. A
@@ -31,10 +32,12 @@ import { readLines, requestOnce, send } from "./protocol.js";
 import { shown } from "./show.js";
 
 const socketPath = process.env.APPROVER_REQUESTER_SOCKET || "/run/gas-approver/requester.sock";
+// What the developer types to run this, in the hints it prints: `gas ask` when gas.sh runs it.
+const ASK = /^[\w ./-]{1,200}$/.test(process.env.GAS_ASK_COMMAND ?? "") ? process.env.GAS_ASK_COMMAND : "gas-ask";
 const [cmd, arg, ...rest] = process.argv.slice(2);
 
 function usage() {
-  console.error("usage: gas-ask list | show <id> | answer <id> <answer> | approve <id> [<plan digest>] | deny <id> [reason] | watch [--notify]");
+  console.error(`usage: ${ASK} list | show <id> | answer <id> <answer> | approve <id> [<plan digest>] | deny <id> [reason] | watch [--notify]`);
   process.exit(64);
 }
 
@@ -56,20 +59,31 @@ function print(p, { whole = false } = {}) {
     console.log(`${p.approval_id}  turn=${p.turn} question${p.header ? ` [${shown(p.header)}]` : ""} waiting ${age(p.requested_at)}`);
     console.log(indent(p.question, n));
     if (p.options?.length) console.log(`    options: ${p.options.map(shown).join(" | ")}`);
-    console.log(`    answer with: gas-ask answer ${p.approval_id} "<answer>"`);
+    console.log(`    answer with: ${ASK} answer ${p.approval_id} "<answer>"`);
     return;
   }
   if (p.kind === "turn") {
     console.log(`${p.approval_id}  turn=${p.turn} held for ${shown(p.category ?? "?")}, needs ${shown(p.envelope)} waiting ${age(p.requested_at)}`);
-    if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
-    else console.log(`    its row says approver: self; approve it with: gas-ask approve ${p.approval_id}`);
+    if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: ${ASK} deny ${p.approval_id}`);
+    else console.log(`    its row says approver: self; approve it with: ${ASK} approve ${p.approval_id}`);
+    return;
+  }
+  if (p.kind === "pull_request") {
+    const pr = p.pull_request;
+    console.log(`${p.approval_id}  turn=${p.turn} pull request on ${shown(pr.repo)}, into ${shown(pr.base)} from ${shown(pr.head)} waiting ${age(p.requested_at)}`);
+    console.log(`    commit: ${shown(pr.head_sha ?? "?")}`);
+    console.log(`    title: ${shown(pr.title)}`);
+    console.log(pr.body ? indent(pr.body, n) : "    (no body)");
+    if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: ${ASK} deny ${p.approval_id}`);
+    else if (whole) console.log(`    approve this pull request with: ${ASK} approve ${p.approval_id} ${pr.digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: ${ASK} show ${p.approval_id}`);
     return;
   }
   console.log(`${p.approval_id}  turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
   console.log(indent(p.plan, n));
-  if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
-  else if (whole) console.log(`    approve this plan with: gas-ask approve ${p.approval_id} ${p.plan_digest}`);
-  else console.log(`    read it whole, with the digest approving it takes: gas-ask show ${p.approval_id}`);
+  if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: ${ASK} deny ${p.approval_id}`);
+  else if (whole) console.log(`    approve this plan with: ${ASK} approve ${p.approval_id} ${p.plan_digest}`);
+  else console.log(`    read it whole, with the digest approving it takes: ${ASK} show ${p.approval_id}`);
 }
 
 function watch({ notify }) {
@@ -78,7 +92,14 @@ function watch({ notify }) {
     process.stdout.write("\x07");
     if (!notify) return;
     const start = shown(Array.from(String(p.question ?? "")).slice(0, 120).join(""));
-    const what = p.kind === "question" ? `question: ${start}` : p.kind === "turn" ? `turn held for ${shown(p.category ?? "?")}` : `plan needing ${shown(p.needs)}`;
+    const what =
+      p.kind === "question"
+        ? `question: ${start}`
+        : p.kind === "turn"
+          ? `turn held for ${shown(p.category ?? "?")}`
+          : p.kind === "pull_request"
+            ? `pull request into ${shown(p.pull_request?.base ?? "?")}`
+            : `plan needing ${shown(p.needs)}`;
     spawn("notify-send", ["GAS: your agent is waiting", what], { stdio: "ignore" }).on("error", () => {});
   };
   socket.on("error", (e) => {

@@ -482,12 +482,13 @@ export async function startBroker({
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
+      ...(str(msg.approval_id) ? { approval_id: str(msg.approval_id) } : {}),
       ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
     });
     if (!out.ok) {
-      const what = str(msg.command_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
+      const what = str(msg.command_id) ?? str(msg.approval_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
     }
   };

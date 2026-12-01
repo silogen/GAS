@@ -74,6 +74,18 @@ test("with the registry hop, packages come from install_packages, never pip in a
   assert.equal(text.replace(/- Commands have no network\.[^\n]*/, ""), V2_TEXT.replace(/- Commands have no network\.[^\n]*/, ""), "only the network rule changes");
 });
 
+test("where the catalog grants pull requests, the publish line says how to open one; nothing else changes", () => {
+  const at = { cwd: "/work/flask", date: "2026-11-02" };
+  const text = gasSystemPrompt({ ...at, pullRequestTool: "mcp__axis__open_pull_request" });
+  assert.match(text, /may publish does it with git push, which GAS carries out outside the sandbox\. To open a pull request, push the branch first, then call mcp__axis__open_pull_request with that branch; it opens the commit GAS pushed there, and waits for approval\./);
+  assert.doesNotMatch(text, /rev-parse/, "GAS pushes a commit of its own, not the workspace HEAD");
+  assert.equal(text.replace(/ To open a pull request[^\n]*/, ""), V2_TEXT, "only the publish line grows");
+  const hop = gasSystemPrompt({ ...at, installTool: INSTALL, pullRequestTool: "mcp__axis__open_pull_request" });
+  assert.match(hop, /use what the environment already has\. A turn that may publish[^\n]*open_pull_request/, "with the registry hop too");
+  assert.equal(planPrompt({}, at).text, V2_TEXT, "not offered, not named");
+  assert.notEqual(planPrompt({}, { ...at, pullRequestTool: "mcp__axis__open_pull_request" }).record.sha256, planPrompt({}, at).record.sha256);
+});
+
 test("with the file tools, run is not the only tool, and each file tool is named as the harness shows it", () => {
   const at = { cwd: "/work/flask", date: "2026-11-02" };
   const text = gasSystemPrompt({ ...at, fileTools: FILES });

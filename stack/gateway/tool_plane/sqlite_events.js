@@ -613,6 +613,15 @@ export function buildFetchEvent(identity, phase, record) {
   return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
 }
 
+/** axis.pull_request.intent, written once a pull request is approved and
+ *  before the credential proxy is asked to open it, and axis.pull_request,
+ *  how the call ended, refused ones included (gateway/pull_request.js).
+ *  Repo, base, head, the digest of what it says and the sizes of its title
+ *  and body, never their text; the approval; the number and URL opened. */
+export function buildPullRequestEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.pull_request.intent" : "axis.pull_request", identity, "pull_request", record);
+}
+
 /** axis.search.intent, written before a query leaves, and axis.search, how
  *  the call ended, refused ones included (gateway/web_search.js). The query
  *  redacted as a command is, with its digest; the results' links and the

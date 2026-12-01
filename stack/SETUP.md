@@ -205,6 +205,28 @@ token, so the read leg carries `contents:write` — one mint, one expiry, by
 choice. The mint 201 is the pin: `repositories[]` must be exactly that id and
 name, and returned `permissions` must contain `contents: write`. A GitHub
 outage or rate-limit fails a mint that a standing PAT would have unwrapped.
+A row whose github item has the `repo.pull_request` scope (the interactive
+catalog's Publish) also lets the agent open pull requests (`open_pull_request`)
+from a branch under its `refs` into its `ref`: grant the App Pull requests read
+and write too, and accept the new permission on the installation. The proxy
+checks the installation at start and logs what it lacks (`the GitHub App
+installation lacks pull_requests: write`); it still starts, since pushes do
+not need it, and a pull request then fails naming the missing permission
+(`github_app_permission`). Each pull request names the commit its branch is
+at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
+commit and not the workspace's HEAD. The push result names it, and a call
+without `head_sha` takes the session's last push to that branch that landed
+(`not_pushed` when there is none). It waits for the approver, who sees all of it and approves
+its digest; the approver records that with the broker, and the proxy's
+`/pull-request` (ticket socket) opens it only once the broker says that
+record approved exactly it, unspent, under a live lease whose row grants it.
+The proxy mints a token for that request alone, `pull_requests: write` and
+`contents: read` (GitHub refuses a pull request whose token cannot read both
+branches) and nothing else, and invalidates it after; the push token is not
+used. With it, the proxy opens the pull request only while the branch is at
+the approved commit (`head_moved`), and closes one GitHub opened at another
+commit, pushed between the check and the open (`head_moved_after_open`).
+Without a broker the proxy opens none.
 `GATEWAY_PUBLISH_REPO`, if set, must agree with the catalog `owner/name`
 (https / ssh / `.git` forms are compared after normalization); disagreement
 is a refusal, not a rewrite. Fetch and push use
@@ -302,7 +324,7 @@ profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -336,16 +358,22 @@ With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
 upgrade keeps it, and the plan shows it. The interactive catalog's rows say
-who approves them (`approver`, at `schema_version` 2): Investigation,
-Development and Research are `self`, so their plans are the developer's within
-`--self-approve`; Publish is `approvers`, and a push's plan stays an
-approver's whatever `--self-approve` says (`APPROVER_SELF_APPROVE` in
-[README.md](./README.md)). A catalog of your own may say `self` on its
-Publish row once that row names the repository it pushes to (`repo`,
-`remote`, `ref`, `repository_id`, as `--publish-repo` pins them): the
-developer then approves their own push, to anywhere the row allows, with
-`--self-approve WriteCapable`. A tainted session, a hold from a policy
-engine, and a mail still go to an approver. A catalog at `schema_version` 2 needs its authority
+who approves them (`approver`, at `schema_version` 2): every row is `self`,
+so their plans are the developer's within `--self-approve`
+(`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
+includes the push itself, once the row names the repository it pushes to
+(`repo`, `remote`, `ref`, `repository_id`, as `--publish-repo` pins them) and
+with `--self-approve WriteCapable`: the agent's push then waits for the
+developer (`gas ask approve`; `gas ask watch` is told of each as it
+arrives), and lands only where the row allows. So does a pull request,
+which the agent asks for with `open_pull_request` from a branch it pushed
+under the row's `refs` (`agent/*`) into the pinned ref: each one is shown
+whole, title, body and the commit it is opened at, and approved by its
+digest. Below
+`WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
+catalog of your own may say `self` only on a Publish row whose work leaving
+the host is all pushes, never a mail. A tainted session and a hold from a
+policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority
 manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.
@@ -607,7 +635,10 @@ attach against the work's lease and records it. Ctrl-] detaches and Claude
 Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
 German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
 never reaches Claude Code. `gas status` shows the services and
-the session, and an approver decides held turns with `gas approve`. While
+the session, and an approver decides held turns with `gas approve`. `gas
+ask` is the desk user's side: it answers the agent's questions and decides
+what the session may decide itself (`gas ask list`, `show`, `approve`,
+`deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
 held and what the approver decided (and when the cross-check did not
 confirm the row picked, which holds the turn), and, once a turn, why a turn
