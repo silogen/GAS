@@ -53,10 +53,14 @@ function ask(port, { path = "/", method = "GET", headers = {}, body = null, host
 
 async function withPort(handler, fn, { limits } = {}) {
   const svc = await service(handler);
-  const port = createServicePort({ connect: svc.dial, token: "tok-123", ...(limits ? { limits } : {}) });
+  const logged = [];
+  const port = createServicePort({ connect: svc.dial, token: "tok-123", log: (m) => logged.push(m), ...(limits ? { limits } : {}) });
   const { port: n, url } = await port.listen();
   try {
     await fn({ n, url, port, svc });
+  } catch (e) {
+    e.message += `\nthe port logged: ${JSON.stringify(logged)}; the service saw ${svc.seen.length}`;
+    throw e;
   } finally {
     await port.close();
     await svc.close();

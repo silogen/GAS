@@ -120,17 +120,27 @@ export function createServicePort({ connect, limits = SERVICE_PORT_LIMITS, log =
     return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
   }
 
-  async function readBody(req) {
+  // Not `for await`: it destroys the request when done, and with it the answer.
+  function readBody(req) {
     const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > limits.request_bytes) return null;
-    const parts = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > limits.request_bytes) return null;
-      parts.push(chunk);
-    }
-    return Buffer.concat(parts);
+    if (declared > limits.request_bytes) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const parts = [];
+      let size = 0;
+      let over = false;
+      req.on("data", (chunk) => {
+        if (over) return;
+        size += chunk.length;
+        if (size > limits.request_bytes) {
+          over = true;
+          resolve(null);
+          return;
+        }
+        parts.push(chunk);
+      });
+      req.on("end", () => !over && resolve(Buffer.concat(parts)));
+      req.on("error", () => !over && resolve(null));
+    });
   }
 
   async function forward(req, res) {
@@ -206,7 +216,8 @@ export function createServicePort({ connect, limits = SERVICE_PORT_LIMITS, log =
         finish();
       });
       res.on("close", () => {
-        if (!res.writableFinished) up.destroy();
+        if (res.writableFinished) return;
+        up.destroy();
         finish();
       });
       up.end(body);

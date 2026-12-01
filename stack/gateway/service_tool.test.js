@@ -74,7 +74,7 @@ function world({ egress = SERVICES, tainted = false, owner = true, approve = "ap
     currentTurn: () => 3,
     prepare: async () => ({ call: identity.forCall(), policyPath: "/policies/execute_local.yaml", policyVerified, limits: null }),
     createPort: () => {
-      const port = { closed: false, active: Date.now() };
+      const port = { closed: false, active: now() };
       ports.push(port);
       return {
         listen: async () => ({ port: 41234, url: URL_WITH_TOKEN }),
