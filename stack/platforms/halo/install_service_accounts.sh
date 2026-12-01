@@ -384,6 +384,14 @@ installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
   printf -v "$1" '%s' "$2"; FROM[$1]=installed
 }
+keep_profile(){ # VALUE: the GAS_PROFILE gateway.env has, for an upgrade not given --profile
+  [ -z "$PROFILE" ] || return 0
+  case "$1" in
+    production) installed PROFILE production ;;
+    ""|dev) installed PROFILE dev ;;
+    *) die "$OLD_GW has GAS_PROFILE=$1, which is neither production nor dev: give --profile production|dev" ;;
+  esac
+}
 if [ "$MODE" = upgrade ]; then
   [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
   installed WITNESS_URL "$(env_last "$OLD_BROKER" LEDGER_WITNESS_URL)"
@@ -393,7 +401,7 @@ if [ "$MODE" = upgrade ]; then
   old_dc="$(env_last "$OLD_GW" DEFENSECLAW_URL)"
   [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
   if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
-  if [ "$(env_last "$OLD_GW" GAS_PROFILE)" = production ]; then installed PROFILE production; else installed PROFILE dev; fi
+  keep_profile "$(env_last "$OLD_GW" GAS_PROFILE)"
   if grep -qx 'Environment=CREDENTIAL_DESK_SECRETS=on' "$UNITS/gas-cred.service" 2>/dev/null; then installed DESK_SECRETS on; else installed DESK_SECRETS off; fi
   if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
     for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
@@ -409,7 +417,7 @@ choose_profile(){
   local a
   printf '%s\n' "" "Which profile should the gateway run? (--profile production|dev skips this question)" \
     "  1) production  every call judged by DefenseClaw and the AMD rules; needs DefenseClaw and --env AXIS_SELECTOR_MODEL" \
-    "  2) dev         the development defaults, for a test install; the broker stays production" >&2
+    "  2) dev         for a test install: DefenseClaw is not required, and replay and the keyword selector are allowed; the broker stays production" >&2
   while :; do
     printf 'profile [1]: ' >&2
     IFS= read -r a || die "no profile chosen: give --profile production|dev"
@@ -421,8 +429,11 @@ choose_profile(){
   done
   FROM[PROFILE]=asked
 }
-[ -n "$PROFILE" ] || [ ! -t 0 ] || [ ! -t 2 ] || choose_profile
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
+pick_profile(){ # --profile or the installed one, else the question at a terminal, else production
+  [ -n "$PROFILE" ] || [ ! -t 0 ] || [ ! -t 2 ] || choose_profile
+  : "${PROFILE:=production}"
+}
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
@@ -523,6 +534,7 @@ for f in ledger-key.auth ledger-key.pub.pem; do
 done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
+pick_profile
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 refusal="$(extra_env_refusal)"
 [ -z "$refusal" ] || die "$refusal"
