@@ -204,6 +204,25 @@ rev_of() {
 # A journey's processes do not need the desk's lock: run.sh holds it.
 close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
 
+# A signal to run.sh alone would release the lock while the journey still
+# runs, before it puts the desk's settings back. Pass it on as TERM (a
+# background journey ignores INT), wait for its cleanup and the suite's,
+# and only then exit, which releases the lock.
+journey_pid=""
+stop_suite() { # SIGNAL
+  trap '' TERM INT HUP
+  echo "run.sh: $1: stopping the journey; the desk stays locked until it has cleaned up" >&2
+  if [ -n "$journey_pid" ]; then
+    kill -TERM "$journey_pid" 2> /dev/null
+    while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null; done
+  fi
+  desk_end_suite
+  exit $((128 + $(kill -l "$1")))
+}
+trap 'stop_suite TERM' TERM
+trap 'stop_suite INT' INT
+trap 'stop_suite HUP' HUP
+
 blocked=0
 while read -r f; do
   IFS=$'\t' read -r id _ _ < <(journey_meta "$f") || exit 2
@@ -237,7 +256,10 @@ while read -r f; do
         # shellcheck disable=SC2086
         j_run "$cell" $args
         e2e_end
-      ) < /dev/null || rc=$?
+      ) < /dev/null &
+      journey_pid=$!
+      wait "$journey_pid" || rc=$?
+      journey_pid=""
       if [ "$rc" -eq 2 ]; then
         blocked=1
         why="$(head -1 "$E2E_RESULTS/runs/$id-$cell-$n/blocked.txt" 2> /dev/null | tr '\t' ' ')"

@@ -27,7 +27,8 @@ which docs promise what it checks.
   ends the session on it. A VM of your own from `env/` (below) is the
   simplest. On a desk you have to share, `run.sh` holds a lock for the whole
   suite, so a second operator's `run.sh` on it is refused until the first
-  ends.
+  ends. Stopped with Ctrl-C or `kill`, `run.sh` keeps the lock until the
+  journey it was running has put the desk back.
 - **An operator account** with sudo (run `sudo -v` first if it asks for a
   password), `python3`, `tmux` and `git`.
 - **A model route**, set in `/etc/gas/gateway.env` by the installer or the
@@ -151,7 +152,7 @@ checked by `--check`.
 | Function | Does |
 |---|---|
 | `desk_preflight` | Checks the desk has what the driver needs: tools, the accounts, no other account's session |
-| `desk_lock` | Holds the desk for this suite until `run.sh` exits, on the file descriptor in `E2E_LOCK_FD`, which `run.sh` closes in each journey's subshell; fails when another suite holds it |
+| `desk_lock` | Holds the desk for this suite until `run.sh` exits, on the file descriptor in `E2E_LOCK_FD`, which `run.sh` closes in each journey's subshell (a TERM, INT or HUP to `run.sh` waits for that journey's cleanup before it exits); fails when another suite holds it |
 | `desk_describe` | Prints `package=` and `host=` for `build.txt` |
 | `desk_as_dev CMD...`, `desk_as_approver CMD...` | Runs a command as the desk user or the approver, as their login shell would. On `linux` that shell expands a `$` in the arguments: read a file with `cat` and work on it locally rather than passing a `$` |
 | `desk_dev_home` | The desk user's home, where the checkouts go |
