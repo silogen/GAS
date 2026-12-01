@@ -217,7 +217,7 @@ async fn attach_terminal(
 }
 
 /// After its `ok` line the connection is the service's, both ways, until
-/// either end closes it.
+/// the service's side ends.
 async fn connect_service(
     helper: &Helper,
     caller: u32,
@@ -225,7 +225,7 @@ async fn connect_service(
     service_id: &str,
     mut stream: BufReader<UnixStream>,
 ) -> std::io::Result<()> {
-    let mut service = match helper.connect_service(caller, sandbox_id, service_id).await {
+    let service = match helper.connect_service(caller, sandbox_id, service_id).await {
         Ok(service) => service,
         Err(error) => {
             let response = ControlResponse::error(error.kind(), error.to_string());
@@ -237,8 +237,8 @@ async fn connect_service(
         service_id: service_id.to_owned(),
     };
     write_json_line(&mut stream, &ControlResponse::ok(connected)).await?;
-    let copied = tokio::io::copy_bidirectional(&mut stream, &mut service).await;
-    tracing::debug!(sandbox = %sandbox_id, service = %service_id, uid = caller, ?copied, "service connection closed");
+    sandbox_protocol::splice(stream, service).await;
+    tracing::debug!(sandbox = %sandbox_id, service = %service_id, uid = caller, "service connection closed");
     Ok(())
 }
 

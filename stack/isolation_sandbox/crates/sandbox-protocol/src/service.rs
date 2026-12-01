@@ -19,6 +19,7 @@
 //! service's socket. Nothing in the guest can dial the host for a service.
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// Guest port the runner listens on for the host's connections to a
 /// service. Bound at boot, before any tool runs, so no tool can hold it.
@@ -94,6 +95,28 @@ pub struct ServiceReport {
     pub log_tail: String,
 }
 
+/// Copies `client` and `server` both ways until the server's side ends,
+/// then closes both whole. Firecracker's vsock does not carry a half close,
+/// so waiting for the client's end too would wait for ever.
+pub async fn splice<C, S>(client: C, server: S)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut server_read, mut server_write) = tokio::io::split(server);
+    let to_server = async {
+        let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+        let _ = server_write.shutdown().await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::io::copy(&mut server_read, &mut client_write) => {}
+        () = to_server => {}
+    }
+    let _ = client_write.shutdown().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +146,29 @@ mod tests {
         assert!(!uids.contains(&crate::GUEST_HARNESS_UID));
         assert_ne!(GUEST_SERVICE_GID, crate::GUEST_TOOL_GID);
         assert_ne!(GUEST_SERVICE_GID, crate::GUEST_HARNESS_GID);
+    }
+
+    #[tokio::test]
+    async fn a_splice_ends_when_the_server_does_though_the_client_stays() {
+        use tokio::io::AsyncReadExt as _;
+        let (client, mut far_client) = tokio::io::duplex(1024);
+        let (server, mut far_server) = tokio::io::duplex(1024);
+        let spliced = tokio::spawn(splice(client, server));
+
+        far_client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut request = [0_u8; 18];
+        far_server.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"GET / HTTP/1.0\r\n\r\n");
+        far_server.write_all(b"HTTP/1.0 200 OK\r\n\r\nhi").await.unwrap();
+        drop(far_server);
+
+        // The client never closes its side, and still reads to the end.
+        let mut answer = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), far_client.read_to_end(&mut answer))
+            .await
+            .expect("the client sees the end")
+            .unwrap();
+        assert_eq!(answer, b"HTTP/1.0 200 OK\r\n\r\nhi");
+        spliced.await.unwrap();
     }
 }

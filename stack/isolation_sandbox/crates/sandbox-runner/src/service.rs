@@ -494,7 +494,7 @@ async fn accept_loop(services: Weak<Services>, listener: Listener) {
                 return;
             }
             if let Ok(mut server) = server {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut server).await;
+                sandbox_protocol::splice(stream, server).await;
             }
         });
     }
