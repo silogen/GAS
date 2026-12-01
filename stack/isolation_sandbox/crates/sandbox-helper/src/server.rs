@@ -102,6 +102,9 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
         ControlOperation::AttachTerminal { sandbox_id, size } => {
             return attach_terminal(helper, caller, sandbox_id.as_deref(), size, stream).await;
         }
+        ControlOperation::ConnectService { sandbox_id, service_id } => {
+            return connect_service(helper, caller, &sandbox_id, &service_id, stream).await;
+        }
         ControlOperation::ImportArchive { sandbox_id, dest } => {
             let limit = helper.config().max_export_bytes;
             let result = match read_archive(&mut stream, limit).await {
@@ -213,6 +216,32 @@ async fn attach_terminal(
     Ok(())
 }
 
+/// After its `ok` line the connection is the service's, both ways, until
+/// either end closes it.
+async fn connect_service(
+    helper: &Helper,
+    caller: u32,
+    sandbox_id: &str,
+    service_id: &str,
+    mut stream: BufReader<UnixStream>,
+) -> std::io::Result<()> {
+    let mut service = match helper.connect_service(caller, sandbox_id, service_id).await {
+        Ok(service) => service,
+        Err(error) => {
+            let response = ControlResponse::error(error.kind(), error.to_string());
+            return write_json_line(&mut stream, &response).await;
+        }
+    };
+    let connected = ControlResult::ServiceConnected {
+        sandbox_id: sandbox_id.to_owned(),
+        service_id: service_id.to_owned(),
+    };
+    write_json_line(&mut stream, &ControlResponse::ok(connected)).await?;
+    let copied = tokio::io::copy_bidirectional(&mut stream, &mut service).await;
+    tracing::debug!(sandbox = %sandbox_id, service = %service_id, uid = caller, ?copied, "service connection closed");
+    Ok(())
+}
+
 pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> ControlResponse {
     if let Some(response) = version_error(&request) {
         return response;
@@ -292,9 +321,20 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
         ControlOperation::Describe => Ok(ControlResult::Described {
             helper: helper.describe(),
         }),
-        // It keeps its connection, so `handle_connection` serves it.
+        ControlOperation::StartService { spec } => helper
+            .start_service(caller, spec)
+            .await
+            .map(|service| ControlResult::ServiceStarted { service }),
+        ControlOperation::StopService { sandbox_id, service_id } => helper
+            .stop_service(caller, &sandbox_id, &service_id)
+            .await
+            .map(|service| ControlResult::ServiceStopped { service }),
+        // They keep their connection, so `handle_connection` serves them.
         ControlOperation::AttachTerminal { .. } => Err(HelperError::InvalidRequest(
             "attach_terminal needs its own connection to the control socket".into(),
+        )),
+        ControlOperation::ConnectService { .. } => Err(HelperError::InvalidRequest(
+            "connect_service needs its own connection to the control socket".into(),
         )),
     };
     respond(result)
