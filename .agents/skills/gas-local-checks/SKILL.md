@@ -52,6 +52,7 @@ An open gap is either fixed or listed, with its reason, in `redteam/known_gaps.j
 
 ```bash
 cargo test --workspace --locked
+test -f target/debug/libaxis_channel.so                  # build.rs put the library beside axis-channel
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
