@@ -258,14 +258,15 @@ test("without a cgroup, a host lease's leftover .axis-tmp goes once no call of t
       return new Promise((resolve) => (release = resolve));
     });
     await new Promise((resolve) => setImmediate(resolve));
-    // An overlapping call fails on the running one's tmpdir, which stays.
-    await call(() => ({ code: 125 }));
-    await calls.cleared("L1");
-    assert.equal(existsSync(tmp), true);
+    // An overlapping call waits for the running one, then for its leftover to go.
+    let seen = null;
+    const next = call(() => ((seen = existsSync(tmp)), { code: 0 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(seen, null, "it has not started");
     release({ code: 124 });
     await running;
-    await calls.cleared("L1");
-    assert.equal(existsSync(tmp), false);
+    assert.equal((await next).code, 0);
+    assert.equal(seen, false, "it started once the cut call's leftover was gone");
 
     // A clean stop removes its own; nothing is left to wait for.
     await call(() => ({ code: 0 }));
@@ -331,6 +332,52 @@ test("hostLeaseSettler: a call that waited with the settle on a leftover starts 
     assert.equal((await next).code, 0);
     assert.equal(ran, true);
   }));
+
+test("HostLeaseCalls: calls of one lease run one at a time, in the order they came; other leases do not wait", async () => {
+  const calls = new HostLeaseCalls();
+  const log = [];
+  const releases = {};
+  const call = (leaseId, name) =>
+    calls.run({
+      leaseId,
+      call: () => (log.push(`start ${name}`), new Promise((resolve) => (releases[name] = () => (log.push(`end ${name}`), resolve(name))))),
+      ended: () => "ended",
+    });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const done = [call("L1", "a"), call("L1", "b"), call("L1", "c"), call("L2", "x")];
+  await tick();
+  assert.deepEqual(log, ["start a", "start x"]);
+  releases.a();
+  await tick();
+  releases.b();
+  await tick();
+  releases.c();
+  releases.x();
+  assert.deepEqual(await Promise.all(done), ["a", "b", "c", "x"]);
+  assert.deepEqual(log, ["start a", "start x", "end a", "start b", "end b", "start c", "end c", "end x"]);
+});
+
+test("HostLeaseCalls: a call that fails lets the next one run; a lease that ends while calls wait runs none of them", async () => {
+  const calls = new HostLeaseCalls();
+  let fail;
+  const failing = calls.run({ leaseId: "L1", call: () => new Promise((_, reject) => (fail = reject)), ended: () => "ended" });
+  const next = calls.run({ leaseId: "L1", call: () => "ran", ended: () => "ended" });
+  await new Promise((resolve) => setImmediate(resolve));
+  fail(new Error("axis failed"));
+  await assert.rejects(failing, /axis failed/);
+  assert.equal(await next, "ran");
+
+  let release;
+  const running = calls.run({ leaseId: "L1", call: () => new Promise((resolve) => (release = resolve)), ended: () => "ended" });
+  let started = 0;
+  const waiting = [1, 2].map(() => calls.run({ leaseId: "L1", call: () => (started++, "ran"), ended: () => "ended" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  calls.end("L1");
+  release("first");
+  assert.equal(await running, "first");
+  assert.deepEqual(await Promise.all(waiting), ["ended", "ended"]);
+  assert.equal(started, 0);
+});
 
 test("HostLeaseCalls: a held lease's call waits for every hold to be released", async () => {
   const calls = new HostLeaseCalls();

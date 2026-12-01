@@ -109,10 +109,12 @@ export function clearAxisTmpdir(tmpdir) {
 export const AXIS_ORPHAN_GRACE_MS = 2000;
 
 /**
- * The host AXIS calls this gateway runs, per lease. Calls of one lease may
- * overlap, and each AXIS holds the lease's `.axis-tmp` while it runs. When the
- * last running call of a lease returns and its `.axis-tmp` is still there (a
- * call was cut short), it is removed once the cut call's command is gone:
+ * The host AXIS calls this gateway runs, per lease. Each AXIS creates the
+ * lease's `.axis-tmp` exclusively and holds it while it runs, so calls of one
+ * lease run one at a time, in the order they came: a harness's parallel tool
+ * calls would otherwise fail each other (EEXIST). When a call returns and the
+ * lease's `.axis-tmp` is still there (the call was cut short), it is removed
+ * once the cut call's command is gone:
  * after `graceMs`, and once `idle()` (the lease's cgroup is empty, where it
  * has one) says so within `settleMs`. The lease's next call waits for that,
  * so it neither fails on the leftover nor loses its own. A lease that ended
@@ -121,10 +123,11 @@ export const AXIS_ORPHAN_GRACE_MS = 2000;
  * its files are copied, its next call waits too.
  */
 export class HostLeaseCalls {
-  #running = new Map();
+  #running = new Set();
   #clearing = new Map();
   #holds = new Map();
   #ended = new Set();
+  #queued = new Map(); // leaseId -> settles when the lease's last queued call is done
 
   constructor({ graceMs = AXIS_ORPHAN_GRACE_MS, settleMs = 5000, pollMs = 100 } = {}) {
     this.graceMs = graceMs;
@@ -140,20 +143,29 @@ export class HostLeaseCalls {
   /** Runs `call()` as a call of `leaseId`, whose `.axis-tmp` is `tmpdir`;
    *  `ended()`, without running it, once the lease ended. */
   async run({ leaseId, tmpdir, idle = () => true, call, ended }) {
-    let wait;
-    while ((wait = this.#clearing.get(leaseId) ?? this.#holds.get(leaseId)?.released)) await wait;
-    if (this.#ended.has(leaseId)) return ended();
-    this.#running.set(leaseId, (this.#running.get(leaseId) ?? 0) + 1);
+    const before = this.#queued.get(leaseId) ?? Promise.resolve();
+    let done;
+    const mine = new Promise((resolve) => (done = resolve));
+    const last = before.then(() => mine);
+    this.#queued.set(leaseId, last);
     try {
-      return await call();
-    } finally {
-      const left = this.#running.get(leaseId) - 1;
-      if (left) this.#running.set(leaseId, left);
-      else this.#running.delete(leaseId);
-      if (!left && tmpdir && !this.#clearing.has(leaseId) && present(tmpdir)) {
-        const cleared = this.#clear(leaseId, tmpdir, idle).finally(() => this.#clearing.delete(leaseId));
-        this.#clearing.set(leaseId, cleared);
+      await before;
+      let wait;
+      while ((wait = this.#clearing.get(leaseId) ?? this.#holds.get(leaseId)?.released)) await wait;
+      if (this.#ended.has(leaseId)) return ended();
+      this.#running.add(leaseId);
+      try {
+        return await call();
+      } finally {
+        this.#running.delete(leaseId);
+        if (tmpdir && !this.#clearing.has(leaseId) && present(tmpdir)) {
+          const cleared = this.#clear(leaseId, tmpdir, idle).finally(() => this.#clearing.delete(leaseId));
+          this.#clearing.set(leaseId, cleared);
+        }
       }
+    } finally {
+      done();
+      if (this.#queued.get(leaseId) === last) this.#queued.delete(leaseId);
     }
   }
 
