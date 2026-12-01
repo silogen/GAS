@@ -26,15 +26,21 @@ DESK_LOCK="$DESK_HOME/run/gas-e2e.lock"
 
 desk_unsupported() { echo "the windows driver cannot $1 yet" >&2; return 1; }
 
-# A field of the running session's session.json (gas.ps1 writes it at start).
-desk_session_field() { # KEY [SUBKEY]
+# A field of a JSON file gas.ps1 wrote, as UTF-8 bytes ending in LF: Windows
+# Python's print() writes CRLF in the console's code page, and the shell
+# would keep the CR.
+desk_json_field() { # FILE KEY [SUBKEY]
   python3 -c 'import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8-sig"))
 for k in sys.argv[2:]:
     if not isinstance(d, dict) or k not in d:
-        sys.exit(f"{sys.argv[1]} has no {k}: the gateway was started by an older gas.ps1")
+        sys.exit(f"{sys.argv[1]} has no {k}")
     d = d[k]
-print(d if d is not None else "")' "$DESK_SESSION" "$@"
+sys.stdout.buffer.write(("" if d is None else str(d)).encode() + b"\n")' "$@"
+}
+# A field of the running session's session.json (gas.ps1 writes it at start).
+desk_session_field() { # KEY [SUBKEY]
+  desk_json_field "$DESK_SESSION" "$@" || { echo "the gateway may have been started by an older gas.ps1: gas.cmd stop, then start" >&2; return 1; }
 }
 
 # The desk user and the approver are this account: a Windows desk has no other.
@@ -118,7 +124,7 @@ desk_lock() {
 }
 
 desk_describe() {
-  echo "package=$(git -C "$GAS_E2E_STACK" rev-parse --short HEAD 2> /dev/null || echo unknown), $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["tag"])' "$DESK_HOME/vmm/installed.json" 2> /dev/null || echo "release unknown")"
+  echo "package=$(git -C "$GAS_E2E_STACK" rev-parse --short HEAD 2> /dev/null || echo unknown), $(desk_json_field "$DESK_HOME/vmm/installed.json" tag 2> /dev/null || echo "release unknown")"
   echo "host=$(cmd //c ver | tr -d '\r' | sed '/^$/d'), $(nproc) cpu"
 }
 
