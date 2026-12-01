@@ -832,9 +832,17 @@ Where it stands:
   `axis.service.redeemed`).
 - The sandbox side, a service as its own uid reached through a port only the
   host dials, is in the isolation sandbox's README, "Services".
-- Not yet: the gateway's tool that asks for the receipt, the approval per
-  open, the listener for the owner's browser and its ledger rows, and
-  stopping a service when its lease ends.
+- The gateway's side is `open_service` and `close_service`
+  (`GAS_SERVICE_PORTS=on`, `gateway/service_tool.js`): the approval per open,
+  the receipt, a port on 127.0.0.1 per service that takes only the owner's
+  token, which the session door gives them and the model never sees, and
+  `axis.service_open`, `axis.service_traffic` and `axis.service_close`.
+- As built it differs from the design above in two ways. It runs from the
+  turn's own lease, not a lease of its own, so it lasts as long as that
+  lease: to the turn's end, unless the next turn keeps the lease. And only
+  the owner's browser reaches it, never a turn.
+- Not yet: websockets, TCP servers and a turn's own connection to a service
+  (they need AXIS's loopback mode).
 
 ## Package screening
 

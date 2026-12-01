@@ -41,6 +41,10 @@
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
+//   -> {op:"request", approval:{approval_id, kind:"service", session, turn, service_id, command, env, lease_id}}
+//      a server open_service starts, which opens a page in the session owner's
+//      browser (gateway/service_tool.js). The command and env are shown whole
+//      or refused; this log keeps the env's names, not its values.
 //      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
@@ -118,7 +122,9 @@ import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service"]);
+const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
+const SERVICE_ENV = 16;
 const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
 const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -739,6 +745,22 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: `a packages approval needs its stage and the whole list, at most ${MAX_PACKAGES}` });
       return;
     }
+    // A service is shown whole: its id, command and every env entry, or it is refused.
+    const serviceEnv = kind === "service" && a.env && typeof a.env === "object" && !Array.isArray(a.env) ? Object.entries(a.env) : [];
+    if (
+      kind === "service" &&
+      (typeof a.service_id !== "string" ||
+        !SERVICE_ID_RE.test(a.service_id) ||
+        typeof a.command !== "string" ||
+        !a.command ||
+        a.command.length > COMMAND_CHARS ||
+        (a.env != null && (typeof a.env !== "object" || Array.isArray(a.env))) ||
+        serviceEnv.length > SERVICE_ENV ||
+        serviceEnv.some(([k, v]) => !/^[A-Z_][A-Z0-9_]{0,63}$/.test(k) || typeof v !== "string" || v.length > 1024))
+    ) {
+      send(socket, { type: "error", approval_id: id, error: `a service approval needs its id, its whole command (at most ${COMMAND_CHARS} characters) and its env whole` });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -797,6 +819,14 @@ export async function startApprover({
             lease_id: str(a.lease_id, 64),
           }
         : {}),
+      ...(kind === "service"
+        ? {
+            service_id: a.service_id,
+            command: a.command,
+            env: Object.fromEntries(serviceEnv),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
       ...(kind === "search"
         ? {
             query: str(a.query, 512),
@@ -832,6 +862,7 @@ export async function startApprover({
           }
         : {}),
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
+      ...(kind === "service" ? { env: undefined, env_keys: Object.keys(approval.env).sort() } : {}),
       ...(kind === "turn" || kind === "plan" ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });

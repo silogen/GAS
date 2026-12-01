@@ -88,6 +88,11 @@
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
+// They also carry `services` [{ service_id, url, lease_id, opened_at }]: the
+// services open_service opened (gateway/service_tool.js), each with its link,
+// which carries the service's token. Only the uid that started the session
+// gets it; the model never does. An attached terminal says each link once.
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may open the door; the kernel's uid is who they are; the desk-user list is
 // which of them may start the session.
@@ -201,8 +206,9 @@ export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""}
  * What an attached terminal says of the session's state `body` that it has
  * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
  * no catalog row made it so, once a turn, and each new decision on the turn's
- * hold; on attach (`first`) only a hold still waiting, not one decided before.
- * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null } }}
+ * hold; on attach (`first`) only a hold still waiting, not one decided before;
+ * and each service's link once, while it is open.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[] } }}
  */
 export function doorNotices(body, seen = null, { first = false } = {}) {
   const classification = body?.classification ?? null;
@@ -211,7 +217,11 @@ export function doorNotices(body, seen = null, { first = false } = {}) {
   const notices = [];
   if (classification && classification !== seen?.classification) notices.push(classification);
   if (held && hold !== seen?.hold && (!first || held.state === "pending")) notices.push(holdLine(held));
-  return { notices, seen: { classification, hold } };
+  const open = Array.isArray(body?.services) ? body.services.filter((s) => typeof s?.url === "string") : [];
+  for (const s of open) {
+    if (!seen?.services?.includes(s.url)) notices.push(`service ${s.service_id} is open: ${s.url}`);
+  }
+  return { notices, seen: { classification, hold, services: open.map((s) => s.url) } };
 }
 
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
@@ -577,6 +587,7 @@ export function createSessionDoor({
   signinRequired = () => [],
   deskMcp = null,
   hold = () => null,
+  services = () => [],
   classification = () => null,
   sessionToken = () => null,
   listWork = () => null,
@@ -610,6 +621,7 @@ export function createSessionDoor({
     const signin = signinRequired();
     const held = hold();
     const note = classification();
+    const open = services();
     const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
@@ -623,6 +635,7 @@ export function createSessionDoor({
       ...(signin.length ? { signin_required: signin } : {}),
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
+      ...(open?.length ? { services: open } : {}),
     };
   }
 

@@ -120,6 +120,10 @@ AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 # gateway installs packages; the harness only asks.
 # shellcheck disable=SC2034
 AXIS_REGISTRY_GATEWAY_TOOLS="mcp__axis__install_packages"
+# Services (GAS_SERVICE_PORTS=on, the gateway's setting): the gateway starts
+# and stops them; the harness only asks.
+# shellcheck disable=SC2034
+AXIS_SERVICE_GATEWAY_TOOLS="mcp__axis__open_service,mcp__axis__close_service"
 
 # Whether this launch plans through GAS.
 axis_planning_on() {
@@ -174,6 +178,7 @@ axis_harness_tools() {
   add="$AXIS_HARNESS_TOOLS"
   axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
   [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
+  [ "${GAS_SERVICE_PORTS:-off}" = on ] && add="$add,$AXIS_SERVICE_GATEWAY_TOOLS"
   local t
   for t in ${add//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in

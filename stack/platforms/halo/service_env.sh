@@ -95,6 +95,8 @@ default_harness(){ # STACK
     # shellcheck disable=SC2034 # tool_gating.env.sh reads them
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
     # shellcheck disable=SC2034
+    GAS_SERVICE_PORTS="$(extra_env_value GAS_SERVICE_PORTS)"
+    # shellcheck disable=SC2034
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
     GAS_HARNESS_TOOLS="$(extra_env_value GAS_HARNESS_TOOLS)"
     GAS_HARNESS_PROMPT="$(extra_env_value GAS_HARNESS_PROMPT)"

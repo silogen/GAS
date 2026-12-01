@@ -621,6 +621,17 @@ export function buildSearchEvent(identity, phase, record) {
   return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record);
 }
 
+export const SERVICE_EVENTS = Object.freeze(["open", "traffic", "close"]);
+
+/** axis.service_open, axis.service_traffic and axis.service_close: one
+ *  service (gateway/service_tool.js), as opened, as counted (requests,
+ *  bytes, status classes) and as ended. The command redacted and the env's
+ *  names, never a path, header or body of its traffic. */
+export function buildServiceEvent(identity, kind, record) {
+  if (!SERVICE_EVENTS.includes(kind)) throw new Error(`unknown service event ${kind}`);
+  return outsideEvent(`axis.service_${kind}`, identity, "service", record);
+}
+
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
 
 /** axis.subagent.{start,end,refused}, on the delegating session at its turn's

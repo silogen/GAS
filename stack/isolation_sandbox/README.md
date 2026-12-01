@@ -446,8 +446,10 @@ operations are `start_service`, `stop_service` and `connect_service`
   kill the service's uid. A session with a service running is not reaped as
   idle.
 
-Not here yet: GAS's side (approval per open, a gateway listener for the
-browser, ledger rows) and TCP servers (they need AXIS's loopback mode).
+GAS's side is `open_service` (`GAS_SERVICE_PORTS=on`, `stack/README.md`):
+the approval, the receipt, a port on 127.0.0.1 for the owner's browser, the
+ledger rows, and the stop when its lease ends. Not here yet: TCP servers
+(they need AXIS's loopback mode).
 
 ## Skill set
 

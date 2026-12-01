@@ -98,6 +98,7 @@ import {
 import { checkDeskServer, createDeskStore, deskRequest, dnsLookupAll, parseOrigins, pinnedFetch } from "./desk_mcp.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
+import { CLOSE_SERVICE_DESCRIPTION, OPEN_SERVICE_DESCRIPTION, createServiceTool, servicePortsOn } from "./service_tool.js";
 import { createWebFetch } from "./web_fetch.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
 import { credentialTicketSock, deskHeadersHttp, personTokenHttp } from "../shared/credential_proxy.js";
@@ -469,6 +470,7 @@ export function createUnifiedGateway({
     log,
     onRelease: (released) => {
       registryTool?.released(released.leaseId);
+      serviceTool?.released(released.leaseId, released.reason);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
     },
     onSyncFailed: (failed) =>
@@ -595,6 +597,7 @@ export function createUnifiedGateway({
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  let serviceTool = null; // GAS_SERVICE_PORTS (service_tool.js), set below
   // With a door, the bearer for /mcp and model calls once the session is bound:
   // minted then, and handed only to the account the kernel named at the door.
   // The pinned token stops being one, so another desk user who can read it
@@ -2363,6 +2366,7 @@ export function createUnifiedGateway({
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       hold: holdView,
+      services: () => serviceTool?.view() ?? [],
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
       sessionToken: () => sessionToken,
@@ -2603,6 +2607,46 @@ export function createUnifiedGateway({
         runTool,
         fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
         fetchImpl: registryFetch,
+        log,
+      });
+    }
+  }
+
+  // GAS_SERVICE_PORTS=on serves open_service and close_service (gateway/service_tool.js).
+  if (servicePortsOn(env)) {
+    if (!sandboxing.executor) {
+      log("GAS_SERVICE_PORTS=on needs the session sandbox (SANDBOX_SOCKET): open_service is not offered");
+    } else {
+      serviceTool = createServiceTool({
+        env,
+        sink,
+        fallback,
+        identity,
+        stateRoot,
+        executor: () => sandboxing.executor,
+        approver,
+        emitApproval,
+        requester,
+        taintSummary,
+        isTainted,
+        ownerKnown: () => Boolean(door?.isBound()) && identity.userSource === "kernel",
+        currentTurn: () => currentTurn,
+        // The turn's lease as a run call would have it: the session, the turn's lease, its seeded directory.
+        prepare: async () => {
+          await ensureSession();
+          await awaitChecks();
+          if (!identity.lineageBound) startLineage();
+          mintTurnIfNeeded(currentTurn);
+          const call = identity.forCall();
+          if (!call.turnLeaseId || call.lineage.lease_id !== call.turnLeaseId) return { reason: "no_turn_lease" };
+          const unseeded = unseededReason(await seedCall(call, call.turnLeaseId));
+          if (unseeded) return { reason: unseeded };
+          const sel = selectPolicyForLease(call.lineage, env);
+          call.lineage.policy_digest = sel.policyDigest;
+          const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+          const limits = leaseLimitsFor(env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
+          return { call, policyPath: sel.policy, policyVerified: sel.verified === true, limits: limits.values };
+        },
         log,
       });
     }
@@ -3404,6 +3448,25 @@ export function createUnifiedGateway({
         },
       );
     }
+    if (serviceTool) {
+      mcp.tool(
+        "open_service",
+        OPEN_SERVICE_DESCRIPTION,
+        {
+          service_id: z.string().describe("A name for it: a-z, 0-9 and -, at most 64."),
+          command: z.string().describe("What starts the server, run with bash -c from the workspace; it listens on $GAS_SERVICE_SOCKET."),
+          env: z.record(z.string()).optional().describe("Environment variables for it (names A-Z, 0-9, _; not GAS_)."),
+          ready_s: z.number().int().optional().describe("How long to wait for it to listen, 1 to 120 seconds (30 by default)."),
+        },
+        async (args) => ({ content: [{ type: "text", text: await serviceTool.openService(args) }] }),
+      );
+      mcp.tool(
+        "close_service",
+        CLOSE_SERVICE_DESCRIPTION,
+        { service_id: z.string() },
+        async (args) => ({ content: [{ type: "text", text: await serviceTool.closeService(args) }] }),
+      );
+    }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
         mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
@@ -3734,6 +3797,7 @@ export function createUnifiedGateway({
     for (const leaseId of keptTurns) retire(leaseId);
     keptTurns.clear();
     exported.clear();
+    await serviceTool?.close().catch((e) => log("services close:", e.message || e));
     await door?.close().catch((e) => log("session door close:", e.message || e));
     for (const srv of leaseServers) {
       try { srv.close(); } catch { /* best-effort */ }
