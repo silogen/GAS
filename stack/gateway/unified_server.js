@@ -109,6 +109,7 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
+import { createReadCache, readCacheMode } from "./tool_plane/read_cache.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
 import { createNativeSession } from "./tool_plane/native_session.js";
@@ -2654,15 +2655,30 @@ export function createUnifiedGateway({
     return { claimedRaw: authority, missing: false };
   }
 
+  const readCache = createReadCache({
+    mode: readCacheMode(env),
+    emit: (event, fields) => sink.emit({ event, time: Date.now() / 1000, identity: identity.identityBlock?.() ?? null, ...fields }),
+  });
+
   function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    readCache.mutated();
     return runGoverned({ command }, execImpl, harness, authority, channelLeaseId);
   }
 
   // A file tool call (tool_plane/file_tools.js) goes down run's path.
   // Arguments the tool cannot take are refused before anything is asked or run.
   // A read that stops at a file with other names in the workspace goes down it
-  // once more, with each name judged as a read of its own.
+  // once more, with each name judged as a read of its own. A read goes through
+  // the repeated-read cache (tool_plane/read_cache.js), which is off by default.
   async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    if (name === "read" && !channelLeaseId) {
+      return readCache.read(args, identity.turnLeaseId ?? identity.lineage?.lease_id ?? null, () => runFileToolOnce(name, args, execImpl, harness, authority, channelLeaseId));
+    }
+    if (name === "write" || name === "edit") readCache.mutated();
+    return runFileToolOnce(name, args, execImpl, harness, authority, channelLeaseId);
+  }
+
+  async function runFileToolOnce(name, args, execImpl, harness, authority, channelLeaseId) {
     const call = compileFileCall(name, args);
     if (!call.ok) return { ran: false, mcpText: call.text, event: null };
     const out = await runGoverned(call, execImpl, harness, authority, channelLeaseId);

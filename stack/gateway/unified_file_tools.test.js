@@ -209,6 +209,27 @@ test("through /mcp for real: write, edit, read, glob and grep in the lease's wor
   }, { exec: localExec });
 });
 
+test("through /mcp for real with GAS_READ_CACHE=both: an overlapping read sends only its new lines, a held one does not run", { skip: !CAN_RUN && `needs bash and ${PYTHON}` }, async () => {
+  await withGateway({ GAS_READ_CACHE: "both" }, async ({ mcp, rows }) => {
+    const client = await mcp();
+    const call = async (name, args) => text(await client.callTool({ name, arguments: args }));
+    const src = Array.from({ length: 30 }, (_, i) => `x = ${i + 1}`).join("\n") + "\n";
+    await call("write", { file_path: "a.py", content: src });
+    assert.match(await call("read", { file_path: "a.py", limit: 20 }), /^ *1\tx = 1\n[\s\S]*\n    20\tx = 20\n\[more lines follow: read again with offset=21\]\n\[exit 0\]$/);
+    assert.equal(
+      await call("read", { file_path: "a.py", offset: 11 }),
+      "[lines 11-20 not repeated: unchanged since your read of lines 1-20 of this file]\n" +
+        Array.from({ length: 10 }, (_, i) => `${String(i + 21).padStart(6)}\tx = ${i + 21}\n`).join("") + "[exit 0]",
+    );
+    const reads = () => rows("axis.toolcall").filter((c) => c.attributes["tool.name"] === "read").length;
+    const ran = reads();
+    assert.match(await call("read", { file_path: "a.py", offset: 5, limit: 3 }), /^     5\tx = 5\n     6\tx = 6\n     7\tx = 7\n\[more lines follow: read again with offset=8\]\n\[exit 0\]$/);
+    assert.equal(reads(), ran, "the held range was not run");
+    assert.equal(rows("axis.toolcall.cached").length, 1);
+    assert.equal(rows("axis.read.unchanged").length, 1);
+  }, { exec: localExec });
+});
+
 test("a write's and an edit's diff, as /mcp returns them, are the user's side to the ingress screen, which reads them without the diff's marks", { skip: !CAN_RUN && `needs bash and ${PYTHON}` }, async () => {
   await withGateway({}, async ({ gw, env, mcp }) => {
     const client = await mcp();
