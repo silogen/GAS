@@ -4,8 +4,9 @@
 
 // A catalog row's approver (catalog.js): who may approve what the row holds
 // and plans. Only at schema_version 2, only self or approvers, never self on
-// a row that holds work leaving the host, and a version 2 row names no field
-// GAS does not know.
+// a row that holds work leaving the host unless all of it is a push to a
+// repository the row names, and a version 2 row names no field GAS does not
+// know.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +17,9 @@ import {
   egressLeavesHost,
   loadCatalogFile,
   narrowerApprover,
+  pinGithubDest,
   publishRow,
+  pushesOnlyToNamedRepo,
   rowApprover,
   shippedCatalogPath,
 } from "./catalog.js";
@@ -41,6 +44,8 @@ const publish = (extra = {}) =>
     ...extra,
   });
 const v2 = (...rows) => ({ schema_version: 2, rows });
+const named = { audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 };
+const mailItem = { audience: "mail", slot: "m", from: "a@example.com", to: "b@example.com" };
 
 test("approver: self, approvers or absent loads at schema_version 2", () => {
   for (const approver of ["self", "approvers", undefined]) {
@@ -56,10 +61,20 @@ test("any other approver is refused, and the error names the row", () => {
   }
 });
 
-test("a row that holds work leaving the host for approval cannot say self", () => {
+test("a row that holds work leaving the host for approval cannot say self, unless all of it is a push to a repository it names", () => {
   assert.throws(() => assertCatalog(v2(row(), publish({ approver: "self" }))), /catalog Publish holds work that leaves the host/);
-  const mail = publish({ label: "Mail", egress: [{ audience: "mail", slot: "m", from: "a@example.com", to: "b@example.com" }], approver: "self" });
+  const mail = publish({ label: "Mail", egress: [mailItem], approver: "self" });
   assert.throws(() => assertCatalog(v2(row(), mail)), /catalog Mail holds work that leaves the host/);
+  const pushAndMail = publish({ egress: [named, mailItem], approver: "self" });
+  assert.throws(() => assertCatalog(v2(row(), pushAndMail)), /catalog Publish holds work that leaves the host/);
+  // A push to the repository, remote, branch and repository id the row names.
+  for (const egress of [[named], [{ ...named, refs: "agent/*" }]]) {
+    assert.equal(assertCatalog(v2(row(), publish({ egress, approver: "self" }))).rows[1].approver, "self", JSON.stringify(egress));
+  }
+  // The same row pinned the way the installer pins it.
+  const pinned = pinGithubDest(v2(row(), publish()), { repo: "octocat/hello", ref: "main", repository_id: 1 });
+  pinned.rows[1].approver = "self";
+  assert.equal(assertCatalog(pinned).rows[1].approver, "self");
   // Held, but nothing leaves: the row may be its requester's.
   assert.equal(assertCatalog(v2(row({ approval: "require_approval", approver: "self" }))).rows[0].approver, "self");
   // Leaves, but not held for approval: what holds it is not this row.
@@ -111,4 +126,26 @@ test("publishRow and egressLeavesHost: a push or a mail, not a fetch or a search
   assert.equal(egressLeavesHost(["mail"]), true);
   assert.equal(egressLeavesHost([{ audience: "web" }, { audience: "search" }, { audience: "registry" }]), false);
   assert.equal(egressLeavesHost(null), false);
+});
+
+test("pushesOnlyToNamedRepo: every item that leaves the host is a github push naming repo, remote, ref and repository_id", () => {
+  assert.equal(pushesOnlyToNamedRepo([named]), true);
+  assert.equal(pushesOnlyToNamedRepo([named, { audience: "web" }, { audience: "search" }]), true);
+  for (const egress of [
+    [],
+    [{ audience: "web" }],
+    ["github"],
+    [{ audience: "github", scopes: ["repo.push"] }],
+    [{ ...named, repo: "" }],
+    [{ ...named, remote: undefined }],
+    [{ ...named, ref: "" }],
+    [{ ...named, repository_id: null }],
+    [mailItem],
+    [named, mailItem],
+    [named, "mail"],
+    null,
+    "github",
+  ]) {
+    assert.equal(pushesOnlyToNamedRepo(egress), false, JSON.stringify(egress));
+  }
 });

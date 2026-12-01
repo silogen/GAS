@@ -340,7 +340,12 @@ who approves them (`approver`, at `schema_version` 2): Investigation,
 Development and Research are `self`, so their plans are the developer's within
 `--self-approve`; Publish is `approvers`, and a push's plan stays an
 approver's whatever `--self-approve` says (`APPROVER_SELF_APPROVE` in
-[README.md](./README.md)). A catalog at `schema_version` 2 needs its authority
+[README.md](./README.md)). A catalog of your own may say `self` on its
+Publish row once that row names the repository it pushes to (`repo`,
+`remote`, `ref`, `repository_id`, as `--publish-repo` pins them): the
+developer then approves their own push, to anywhere the row allows, with
+`--self-approve WriteCapable`. A tainted session, a hold from a policy
+engine, and a mail still go to an approver. A catalog at `schema_version` 2 needs its authority
 manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.

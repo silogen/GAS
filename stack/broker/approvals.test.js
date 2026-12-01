@@ -36,6 +36,17 @@ const catalog = assertCatalog({
     row(3, "Testing"),
     row(4, "Remediation", { approval: "require_approval" }),
     row(5, "Publish", { envelope: "WriteCapable", approval: "require_approval", egress: [{ audience: "github", scopes: ["repo.push"] }] }),
+    row(6, "Ship", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      approver: "self",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
+    }),
+    row(7, "Hand-off", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
+    }),
   ],
 });
 
@@ -54,6 +65,15 @@ test("a requester's approval stands only where the broker's catalog lets it", ()
     [{ kind: "plan", category: "Remediation" }, "requester_not_allowed"],
     [{ kind: "plan", category: "Publish" }, "requester_publish"],
     [{ kind: "turn", category: "Development", labels: ["Publish"] }, "requester_publish"],
+    // A push to the repository the row names, on a row that says self.
+    [{ kind: "turn", category: "Ship", labels: ["Ship"] }, null],
+    [{ kind: "plan", category: "Ship" }, null],
+    [{ kind: "turn", category: "Development", labels: ["Ship"] }, null],
+    [{ kind: "turn", category: "Ship", labels: ["Ship", "Publish"] }, "requester_publish"],
+    [{ kind: "turn", category: "Ship", labels: ["Ship", "Release"] }, "requester_not_allowed"],
+    // Naming the repository is not enough: the row must say self.
+    [{ kind: "turn", category: "Hand-off", labels: ["Hand-off"] }, "requester_publish"],
+    [{ kind: "plan", category: "Hand-off" }, "requester_publish"],
     [{ kind: "turn", category: "Nowhere" }, "requester_not_allowed"],
     [{ kind: "command", category: "Development" }, "requester_not_allowed"],
     [{ kind: undefined, category: "Development" }, "requester_not_allowed"],
@@ -77,6 +97,9 @@ test("approval.record: the role is stored, an unknown one is refused, and a requ
     reason: "requester_not_allowed",
   });
   assert.deepEqual(record({ approver_role: "requester", kind: "plan", category: "Publish" }), { ok: false, reason: "requester_publish" });
+  const shipped = record({ approver_role: "requester", kind: "turn", envelope: "WriteCapable", category: "Ship", labels: ["Ship"] });
+  assert.deepEqual([shipped.ok, shipped.row.approver_role, shipped.row.envelope], [true, "requester", "WriteCapable"]);
+  assert.deepEqual(record({ approver_role: "requester", kind: "turn", category: "Hand-off", labels: ["Hand-off"] }), { ok: false, reason: "requester_publish" });
   assert.deepEqual(approvalRecordFromWire(sink, { ...base, approver_role: "requester", kind: "plan", category: "Development" }), {
     ok: false,
     reason: "requester_no_catalog",
