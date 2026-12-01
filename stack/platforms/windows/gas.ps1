@@ -931,6 +931,14 @@ for a in "${AXIS_CLAUDE_ENV[@]}" "${AXIS_HARNESS_ENV[@]}"; do printf 'env=%s\n' 
   $script:HarnessModel = $m
 }
 
+# The gateway's model routing, for session.json: `status` and the end-to-end
+# suite (tests/developer_journeys) read it back. Names only these; never a key.
+function Get-Routing {
+  $r = [ordered]@{}
+  foreach ($k in "LEMON_ROUTER", "LEMON_FORCE_FRONTIER", "FRONTIER_UPSTREAM", "FRONTIER_MODEL") { $r[$k] = "$([Environment]::GetEnvironmentVariable($k))" }
+  return $r
+}
+
 function Start-Gas([string]$data, [string]$session) {
   $ErrorActionPreference = "Continue"
   Assert-InstalledMatchesClone
@@ -984,7 +992,7 @@ function Start-Gas([string]$data, [string]$session) {
       }
       Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
     }
-    @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+    @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm"; catalog = $env:AXIS_CATALOG; routing = (Get-Routing) } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
     Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
     $script:StopOnFail = $false
@@ -993,7 +1001,7 @@ function Start-Gas([string]$data, [string]$session) {
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
-  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host"; catalog = $env:AXIS_CATALOG; routing = (Get-Routing) } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
   Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
   $script:StopOnFail = $false
 }
@@ -1149,6 +1157,7 @@ function Show-Status {
     $s = Get-Content $sf -Raw | ConvertFrom-Json
     Say "session $($s.session), model $($s.model) at $($s.upstream), Claude Code $(if ($s.harness -eq 'vm') { 'in the session VM (gas.ps1 claude attaches)' } else { 'on the host' })"
     Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Get-StateRoot $s.data)"
+    if ($s.catalog) { Say "catalog $($s.catalog)" }
   }
 }
 

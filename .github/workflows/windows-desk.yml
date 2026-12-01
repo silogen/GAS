@@ -1,0 +1,46 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: Windows desk
+
+# Installs a native Windows desk (stack/platforms/windows) on a GitHub-hosted
+# runner, starts it with each shipped catalog, and checks it with the
+# developer journeys' run.sh --check (tests/developer_journeys/env/windows-runner.ps1).
+# No model is reachable from here, so no journey runs.
+#
+# The session microVM needs nested virtualization, which GitHub says is
+# possible on its runners but not supported; windows-2025 has it today.
+# This is not a required check, so its paths filter cannot leave a merge
+# waiting (ci.yml says why it has none).
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-desk.yml"
+      - "stack/platforms/windows/**"
+      - "stack/catalog/**"
+      - "tests/developer_journeys/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install, start and check the desk
+        shell: powershell
+        env:
+          # gas.cmd install downloads the pinned release of this private repo.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\developer_journeys\env\windows-runner.ps1
+          exit $LASTEXITCODE
