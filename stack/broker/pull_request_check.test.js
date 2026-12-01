@@ -41,9 +41,10 @@ const catalog = assertCatalog({
     row(3, "Development", { envelope: "ExecuteLocal", approval: "allow", approver: "self", egress: [] }),
   ],
 });
-const PR = { repo: "octocat/hello", base: "main", head: "agent/fix-42", title: "fix: it", body: "body" };
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const PR = { repo: "octocat/hello", base: "main", head: "agent/fix-42", head_sha: SHA, title: "fix: it", body: "body" };
 const DIGEST = pullRequestDigest(PR);
-const WIRE_PR = { repo: PR.repo, base: PR.base, head: PR.head, digest: DIGEST };
+const WIRE_PR = { repo: PR.repo, base: PR.base, head: PR.head, head_sha: SHA, digest: DIGEST };
 
 test("the developer's own pull request approval stands only on a self row that names its repository", () => {
   const ask = (category) => requesterRefusal(catalog, { kind: "pull_request", category });
@@ -54,12 +55,12 @@ test("the developer's own pull request approval stands only on a self row that n
   assert.equal(ask(null), "requester_publish");
 });
 
-test("approval.record of a pull request keeps repo, base, head and digest, and refuses one without them", () => {
+test("approval.record of a pull request keeps repo, base, head, head commit and digest, and refuses one without them", () => {
   const sink = { leases: () => new Map([["held-1", { lease_id: "held-1" }]]) };
   const base = { approval_id: "pr1", kind: "pull_request", session: "s1", turn: 1, held_lease_id: "held-1", envelope: "WriteCapable", category: "Ship", approver: "alice" };
   const record = (msg) => approvalRecordFromWire(sink, { ...base, ...msg }, { catalog });
   assert.deepEqual(record({ pull_request: { ...WIRE_PR, title: "never kept" } }).row.pull_request, WIRE_PR);
-  for (const pr of [undefined, { ...WIRE_PR, digest: "sha256:abc" }, { ...WIRE_PR, head: "" }, { ...WIRE_PR, base: "main branch" }]) {
+  for (const pr of [undefined, { ...WIRE_PR, digest: "sha256:abc" }, { ...WIRE_PR, head: "" }, { ...WIRE_PR, base: "main branch" }, { ...WIRE_PR, head_sha: undefined }, { ...WIRE_PR, head_sha: "HEAD" }]) {
     assert.deepEqual(record({ pull_request: pr }), { ok: false, reason: "invalid_pull_request" }, JSON.stringify(pr));
   }
   assert.deepEqual(record({ pull_request: WIRE_PR, category: null }), { ok: false, reason: "invalid_pull_request" });
@@ -137,13 +138,15 @@ test("checkPullRequest: exactly what was approved, unexpired, once, under a live
     put("pr1");
     assert.equal(checkPullRequest(sink, { ...ask, digest: pullRequestDigest({ ...PR, body: "other" }) }).reason, "not_what_was_approved");
     assert.equal(checkPullRequest(sink, { ...ask, head: "agent/other" }).reason, "not_what_was_approved");
+    assert.equal(checkPullRequest(sink, { ...ask, head_sha: "fedcba9876543210fedcba9876543210fedcba98" }).reason, "not_what_was_approved", "another commit on the same branch");
+    assert.equal(checkPullRequest(sink, { ...ask, head_sha: undefined }).reason, "not_what_was_approved");
     assert.equal(checkPullRequest(sink, { ...ask, approval_id: "nope" }).reason, "unknown_pull_request_approval");
     assert.equal(checkPullRequest(sink, { ...ask, approval_id: undefined }).reason, "invalid_scope");
     const ok = checkTicket(sink, { purpose: "pull_request", ...ask });
     assert.deepEqual(ok, {
       ok: true,
       reason: null,
-      scope: { purpose: "pull_request", approval_id: "pr1", repo: "octocat/hello", repository_id: 1, base: "main", head: "agent/fix-42", digest: DIGEST },
+      scope: { purpose: "pull_request", approval_id: "pr1", repo: "octocat/hello", repository_id: 1, base: "main", head: "agent/fix-42", head_sha: SHA, digest: DIGEST },
     });
     assert.equal(checkPullRequest(sink, ask).reason, "approval_used", "spent by the first yes");
 
@@ -163,7 +166,7 @@ test("checkPullRequest: exactly what was approved, unexpired, once, under a live
     leases.set("held-1", held);
     assert.equal(checkPullRequest(sink, { ...ask, approval_id: "pr3" }).ok, true, "refusals spend nothing");
 
-    const outside = { repo: PR.repo, base: "main", head: "feature/x", digest: pullRequestDigest({ ...PR, head: "feature/x" }) };
+    const outside = { repo: PR.repo, base: "main", head: "feature/x", head_sha: SHA, digest: pullRequestDigest({ ...PR, head: "feature/x" }) };
     put("pr4", { pull_request: outside });
     assert.equal(checkPullRequest(sink, { approval_id: "pr4", ...outside }).reason, "outside_the_grant");
   });

@@ -377,12 +377,12 @@ export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
 
 /**
  * The credential proxy's question before it opens a pull request: approval
- * `approval_id` approved exactly this one (repo, base, head and the digest
+ * `approval_id` approved exactly this one (repo, base, head, head commit and the digest
  * of what it says), is unexpired and unspent, and the lease it was asked
  * under is ACTIVE and holds a github item that grants pull requests into
  * that base from that head. A yes spends the approval.
  */
-export function checkPullRequest(sink, { approval_id, repo, base, head, digest } = {}, { now = Date.now() / 1000 } = {}) {
+export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha, digest } = {}, { now = Date.now() / 1000 } = {}) {
   const id = typeof approval_id === "string" ? approval_id : "";
   if (!id) return refuse("invalid_scope");
   const rec = sink.approval(id);
@@ -390,7 +390,9 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, digest }
   if (rec.used_at) return refuse("approval_used");
   if (now > rec.expires_at) return refuse("approval_expired");
   const pr = rec.pull_request;
-  if (pr.repo !== repo || pr.base !== base || pr.head !== head || pr.digest !== digest) return refuse("not_what_was_approved");
+  if (pr.repo !== repo || pr.base !== base || pr.head !== head || pr.head_sha !== head_sha || pr.digest !== digest) {
+    return refuse("not_what_was_approved");
+  }
   const held = liveLease(sink, rec.held_lease_id);
   if (!held.ok) return refuse(held.reason);
   const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
@@ -402,7 +404,7 @@ export function checkPullRequest(sink, { approval_id, repo, base, head, digest }
   return {
     ok: true,
     reason: null,
-    scope: { purpose: "pull_request", approval_id: id, repo: dest.repo, repository_id: dest.repository_id, base, head, digest },
+    scope: { purpose: "pull_request", approval_id: id, repo: dest.repo, repository_id: dest.repository_id, base, head, head_sha, digest },
   };
 }
 

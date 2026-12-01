@@ -4,9 +4,10 @@
 
 // One pull request, opened on the catalog's github dest by the credential
 // proxy once an approver approved exactly it. Base is the row's `ref`; head
-// is a branch under the row's `refs` pattern, where a push may land. The
-// digest binds repo, base, head, title and body: the approver approves it,
-// the broker spends it once, and the proxy opens only the request it names.
+// is a branch under the row's `refs` pattern, where a push may land, at the
+// commit `head_sha`. The digest binds repo, base, head, head_sha, title and
+// body: the approver approves it, the broker spends it once, and the proxy
+// opens only the request it names, and only while the branch is at that commit.
 
 import { createHash } from "node:crypto";
 import { isPushRefsPattern, parseRepositoryId, pushRefsAllow } from "./catalog.js";
@@ -18,6 +19,12 @@ export const PULL_REQUEST_LIMITS = Object.freeze({ title_chars: 256, body_chars:
 
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const TITLE_CONTROL = /[\u0000-\u001f\u007f]/;
+const HEAD_SHA = /^[0-9a-f]{40}$/;
+
+/** A full commit id as GitHub names one: 40 lowercase hex. */
+export function isHeadSha(value) {
+  return typeof value === "string" && HEAD_SHA.test(value);
+}
 
 /** True when `item`, a github egress item, grants opening pull requests. */
 export function grantsPullRequests(item) {
@@ -41,11 +48,12 @@ export function pullRequestDest(item) {
   return { ok: true, reason: null, repo, base, refs: item.refs, repository_id };
 }
 
-/** Why `ask` ({head, base, title, body}) does not fit `dest`, or null. */
+/** Why `ask` ({head, head_sha, base, title, body}) does not fit `dest`, or null. */
 export function pullRequestRefusal(dest, ask) {
   if (!dest?.ok) return dest?.reason || "no_pull_request_scope";
   if (ask.base !== dest.base) return "base_not_allowed";
   if (ask.head === dest.base || !pushRefsAllow(dest.refs, ask.head)) return "head_not_allowed";
+  if (!isHeadSha(ask.head_sha)) return "bad_head_sha";
   return pullRequestTextRefusal(ask);
 }
 
@@ -58,8 +66,8 @@ export function pullRequestTextRefusal({ title, body }) {
 }
 
 /** `sha256:` of the canonical JSON of what the pull request will say. */
-export function pullRequestDigest({ repo, base, head, title, body }) {
-  const canonical = JSON.stringify([String(repo), String(base), String(head), String(title), String(body ?? "")]);
+export function pullRequestDigest({ repo, base, head, head_sha, title, body }) {
+  const canonical = JSON.stringify([String(repo), String(base), String(head), String(head_sha), String(title), String(body ?? "")]);
   return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
 }
 

@@ -3657,18 +3657,20 @@ export function createUnifiedGateway({
         OPEN_PULL_REQUEST_TOOL,
         "Open a pull request on the repository this work's catalog names, from a branch you pushed under its " +
           "branch pattern (such as agent/fix-42) into the branch it names. Push the branch first. Each pull request " +
-          "waits for the developer or an approver, who sees its title and body whole; GAS opens it only once approved.",
+          "waits for the developer or an approver, who sees its title, body and commit whole; GAS opens it only once " +
+          "approved, and only while the branch is still at that commit.",
         {
           head: z.string().describe("The branch you pushed, under the row's pattern, such as agent/fix-42."),
+          head_sha: z.string().describe("The full commit id the pushed branch points at (git rev-parse HEAD), 40 lowercase hex."),
           title: z.string().describe("One line, at most 256 characters."),
           body: z.string().optional().describe("The description, in Markdown."),
           base: z.string().optional().describe("The branch to merge into. Omit it: only the branch the row names is allowed."),
         },
-        async ({ head, title, body, base }, extra) => {
+        async ({ head, head_sha, title, body, base }, extra) => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return pullRequests.call({ head, title, body: body ?? "", base }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
+          return pullRequests.call({ head, head_sha, title, body: body ?? "", base }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
         },
       );
     }

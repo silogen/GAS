@@ -71,7 +71,7 @@ function printProposal(p, { whole = false } = {}) {
   if (p.kind === "pull_request") {
     const pr = p.pull_request;
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} pull request on ${shown(pr.repo)} waiting ${age(p.requested_at)}`);
-    console.log(`    into ${shown(pr.base)} from ${shown(pr.head)}`);
+    console.log(`    into ${shown(pr.base)} from ${shown(pr.head)} at ${shown(pr.head_sha ?? "?")}`);
     console.log(`    title: ${shown(pr.title)}`);
     console.log(pr.body ? indent(pr.body, whole ? Infinity : 12) : "    (no body)");
     if (pr.body_clipped) console.log("    (body clipped in this list)");

@@ -49,7 +49,7 @@ import { join } from "node:path";
 
 import { GITHUB_CREDENTIAL_HANDLE } from "./effect_grant.js";
 import { PULL_REQUESTS_WRITE, githubRefusal } from "./github_app_token.js";
-import { pullRequestDigest, pullRequestTextRefusal } from "./pull_request.js";
+import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "./pull_request.js";
 
 export const TEST_TICKET = "tkt_test";
 const TICKET_TTL_MS = 60 * 1000;
@@ -483,7 +483,7 @@ const SAFE_NWO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 async function handlePullRequest(req, res, minter, broker) {
   if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method" });
   if (!broker) return sendJson(res, 403, { ok: false, reason: "pull_request_needs_broker" });
-  if (typeof minter?.callOnce !== "function") return sendJson(res, 404, { ok: false, reason: "not_found" });
+  if (typeof minter?.withToken !== "function") return sendJson(res, 404, { ok: false, reason: "not_found" });
   const chunks = [];
   let size = 0;
   for await (const c of req) {
@@ -497,12 +497,13 @@ async function handlePullRequest(req, res, minter, broker) {
   } catch {
     return sendJson(res, 400, { ok: false, reason: "invalid_request" });
   }
-  const fields = ["approval_id", "repo", "base", "head", "title"];
+  const fields = ["approval_id", "repo", "base", "head", "head_sha", "title"];
   if (!ask || fields.some((k) => typeof ask[k] !== "string" || !ask[k])) return sendJson(res, 400, { ok: false, reason: "invalid_request" });
+  if (!isHeadSha(ask.head_sha)) return sendJson(res, 400, { ok: false, reason: "bad_head_sha" });
   const body = typeof ask.body === "string" ? ask.body : "";
   const textRefusal = pullRequestTextRefusal({ title: ask.title, body });
   if (textRefusal) return sendJson(res, 400, { ok: false, reason: textRefusal });
-  const pr = { repo: ask.repo, base: ask.base, head: ask.head, title: ask.title, body };
+  const pr = { repo: ask.repo, base: ask.base, head: ask.head, head_sha: ask.head_sha, title: ask.title, body };
   const checked = await broker({
     op: "ticket.check",
     purpose: "pull_request",
@@ -510,23 +511,45 @@ async function handlePullRequest(req, res, minter, broker) {
     repo: pr.repo,
     base: pr.base,
     head: pr.head,
+    head_sha: pr.head_sha,
     digest: pullRequestDigest(pr),
   });
   const scope = checked?.scope;
-  if (!checked?.ok || scope?.purpose !== "pull_request" || !SAFE_NWO.test(String(scope.repo || ""))) {
+  if (!checked?.ok || scope?.purpose !== "pull_request" || !SAFE_NWO.test(String(scope.repo || "")) || !isHeadSha(scope.head_sha)) {
     return sendJson(res, 403, { ok: false, reason: checked?.error || "broker_refused" });
   }
-  const out = await minter.callOnce(PULL_REQUESTS_WRITE, {
-    method: "POST",
-    path: `/repos/${scope.repo}/pulls`,
-    body: { title: pr.title, body: pr.body, head: scope.head, base: scope.base },
-    repo: scope.repo,
+  // The approval names a commit; the branch is a name that can move. GitHub
+  // takes `head` only as a branch, so check it before, and the opened pull
+  // request after: a push between the two still cannot get a different commit opened.
+  const refPath = scope.head.split("/").map(encodeURIComponent).join("/");
+  const out = await minter.withToken(PULL_REQUESTS_WRITE, scope.repo, async (call) => {
+    const ref = await call({ method: "GET", path: `/repos/${scope.repo}/git/ref/heads/${refPath}` });
+    const at = ref?.status === 200 ? String(ref.json?.object?.sha || "") : "";
+    if (at !== scope.head_sha) {
+      return { refused: "head_moved", detail: at ? `${scope.head} is at ${at.slice(0, 12)}` : `GitHub has no branch ${scope.head} (${ref?.status ?? 0})` };
+    }
+    const created = await call({
+      method: "POST",
+      path: `/repos/${scope.repo}/pulls`,
+      body: { title: pr.title, body: pr.body, head: scope.head, base: scope.base },
+    });
+    const number = created?.json?.number;
+    if (created?.status === 201 && Number.isInteger(number) && created.json?.head?.sha !== scope.head_sha) {
+      const closed = await call({ method: "PATCH", path: `/repos/${scope.repo}/pulls/${number}`, body: { state: "closed" } });
+      const how = closed?.status === 200 ? "closed" : `left open, GitHub answered ${closed?.status ?? 0} to closing it`;
+      return { refused: "head_moved_after_open", detail: `#${number} ${how}` };
+    }
+    return { created };
   });
   if (!out.ok) {
     if (out.detail) console.error(`[credential-proxy] pull request ${ask.approval_id}: ${out.reason} ${out.detail}`);
-    return sendJson(res, 502, { ok: false, reason: out.reason });
+    return sendJson(res, 502, { ok: false, reason: out.reason, ...(out.reason === "github_app_permission" && out.detail ? { detail: out.detail } : {}) });
   }
-  const answer = out.answer;
+  if (out.value.refused) {
+    console.error(`[credential-proxy] pull request ${ask.approval_id}: ${out.value.refused} ${out.value.detail}`);
+    return sendJson(res, 409, { ok: false, reason: out.value.refused, detail: out.value.detail });
+  }
+  const answer = out.value.created;
   if (answer?.status !== 201 || !Number.isInteger(answer.json?.number)) {
     console.error(`[credential-proxy] pull request ${ask.approval_id}: GitHub ${githubRefusal(answer)}`);
     return sendJson(res, 502, { ok: false, reason: "github_refused", status: answer?.status ?? 0, detail: githubRefusal(answer) });

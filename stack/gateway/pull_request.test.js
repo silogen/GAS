@@ -25,7 +25,8 @@ import { pullRequestDigest } from "../shared/pull_request.js";
 const ITEM = { audience: "github", scopes: ["repo.push", "repo.pull_request"], repo: "octocat/hello", remote: "origin", ref: "main", refs: "agent/*", repository_id: 1 };
 const CATALOG = { rows: [{ label: "Publish", egress: [ITEM] }] };
 const GRANT = { lease_id: "L1", item: ITEM, envelope: "WriteCapable", egress: [ITEM], label: "Publish", approver_rule: "self" };
-const ASK = { head: "agent/fix-42", title: "fix(x): one thing", body: "Fixes it." };
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const ASK = { head: "agent/fix-42", head_sha: SHA, title: "fix(x): one thing", body: "Fixes it." };
 const PR = { repo: "octocat/hello", base: "main", ...ASK };
 
 function tool({ grant = GRANT, decision = "approved", opened = { ok: true, number: 7, html_url: "https://github.com/octocat/hello/pull/7" }, grantAfter } = {}) {
@@ -75,7 +76,7 @@ test("an approved pull request is opened exactly as approved; the ledger and the
   );
   assert.deepEqual(opens, [{ approval_id: a.approval_id, ...PR }]);
   assert.deepEqual(approvals.map((e) => [e.phase, e.kind]), [["pending", "pull_request"], ["decided", "pull_request"]]);
-  assert.deepEqual(approvals[0].pull_request, { repo: PR.repo, base: PR.base, head: PR.head, digest });
+  assert.deepEqual(approvals[0].pull_request, { repo: PR.repo, base: PR.base, head: PR.head, head_sha: SHA, digest });
   assert.deepEqual(rows.map((r) => [r.phase, r.decision]), [["intent", "approved"], ["result", "opened"]]);
   assert.deepEqual([rows[1].number, rows[1].url, rows[1].digest, rows[1].tool_use_id, rows[1].approval.approver_role], [7, "https://github.com/octocat/hello/pull/7", digest, "tu1", "requester"]);
   const kept = JSON.stringify([rows, approvals]);
@@ -91,6 +92,8 @@ test("refused before anyone is asked: no grant, not WriteCapable, outside the ro
     [{}, { ...ASK, head: "main" }, /only from a branch under the row's refs/],
     [{}, { ...ASK, head: "feature/x" }, /only from a branch under the row's refs/],
     [{}, { ...ASK, base: "release" }, /only into the branch the row names/],
+    [{}, { ...ASK, head_sha: undefined }, /head_sha must be the full commit id/],
+    [{}, { ...ASK, head_sha: SHA.slice(0, 7) }, /head_sha must be the full commit id/],
     [{}, { ...ASK, title: "a\nb" }, /title must be one line/],
   ]) {
     const { t, asked, opens, rows } = tool(opts);
@@ -116,6 +119,13 @@ test("denied, or the lease changed while it waited: nothing is opened; a proxy f
   assert.equal(out.isError, true);
   assert.match(out.content[0].text, /github_refused, GitHub answered 422/);
   assert.deepEqual([failed.rows.at(-1).decision, failed.rows.at(-1).status], ["failed", 422]);
+
+  const movedOn = tool({ opened: { ok: false, reason: "head_moved", detail: "agent/fix-42 is at fedcba987654" } });
+  assert.match((await movedOn.t.call(ASK)).content[0].text, /not at the approved commit .*\(agent\/fix-42 is at fedcba987654\)/);
+  const raced = tool({ opened: { ok: false, reason: "head_moved_after_open", detail: "#8 closed" } });
+  assert.match((await raced.t.call(ASK)).content[0].text, /moved while GitHub opened it, so GAS closed it again \(#8 closed\)/);
+  const unpermitted = tool({ opened: { ok: false, reason: "github_app_permission", detail: "the GitHub App installation must grant pull_requests: write, contents: read" } });
+  assert.match((await unpermitted.t.call(ASK)).content[0].text, /missing a permission \(the GitHub App installation must grant pull_requests: write/);
 });
 
 test("selfApprovable: the developer's own pull request on a self row that names its repository, within WriteCapable, untainted", () => {
@@ -197,7 +207,9 @@ test("the approver: shown whole, approved by its digest, recorded with the broke
   try {
     submit("bad", { pull_request: { ...PR, digest: pullRequestDigest({ ...PR, body: "other" }) } });
     await waitFor(() => errors.has("bad"));
-    assert.match(errors.get("bad"), /needs its repo, base, head, title, body and their digest/);
+    assert.match(errors.get("bad"), /needs its repo, base, head, head commit, title, body and their digest/);
+    submit("nosha", { pull_request: { ...PR, head_sha: undefined, digest: pullRequestDigest({ ...PR, head_sha: undefined }) } });
+    await waitFor(() => errors.has("nosha"));
 
     submit("pr1");
     await waitFor(() => approver.pending.has("pr1"));
@@ -212,7 +224,7 @@ test("the approver: shown whole, approved by its digest, recorded with the broke
     assert.equal(recorded.length, 1);
     assert.deepEqual(
       [recorded[0].kind, recorded[0].envelope, recorded[0].category, recorded[0].held_lease_id, recorded[0].approver_role, recorded[0].pull_request],
-      ["pull_request", "WriteCapable", "Publish", "L1", "requester", { repo: PR.repo, base: PR.base, head: PR.head, digest }],
+      ["pull_request", "WriteCapable", "Publish", "L1", "requester", { repo: PR.repo, base: PR.base, head: PR.head, head_sha: SHA, digest }],
     );
     const log = readFileSync(logPath, "utf8");
     assert.ok(!log.includes(PR.title) && !log.includes(PR.body), "the log keeps the digest, not the text");

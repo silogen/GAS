@@ -14,7 +14,7 @@
 
 import { approverRuleFor, normalizeEgress, publishRow, pushesOnlyToNamedRepo, rowApprover } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
-import { isPullRequestDigest } from "../shared/pull_request.js";
+import { isHeadSha, isPullRequestDigest } from "../shared/pull_request.js";
 
 /** How long after it is recorded an approval can still mint its turn lease. */
 export const APPROVAL_USE_TTL_S = 300;
@@ -104,14 +104,14 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
 
 const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
 
-/** The pull request an approval approved: repo, base, head and the digest of
- *  what it says. The title and body stay with the approver and the proxy. */
+/** The pull request an approval approved: repo, base, head, head commit and
+ *  the digest of what it says. The title and body stay with the approver and the proxy. */
 function pullRequestFromWire(pr) {
   const repo = text(pr?.repo, 200);
   const base = text(pr?.base, 200);
   const head = text(pr?.head, 200);
-  if (!repo || !base || !head || !BRANCH.test(base) || !BRANCH.test(head) || !isPullRequestDigest(pr?.digest)) return null;
-  return { repo, base, head, digest: pr.digest };
+  if (!repo || !base || !head || !BRANCH.test(base) || !BRANCH.test(head) || !isHeadSha(pr?.head_sha) || !isPullRequestDigest(pr?.digest)) return null;
+  return { repo, base, head, head_sha: pr.head_sha, digest: pr.digest };
 }
 
 /**

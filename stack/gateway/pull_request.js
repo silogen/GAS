@@ -4,10 +4,11 @@
 
 // open_pull_request: the agent asks for one pull request on the catalog's
 // github dest, from a branch it pushed under the row's `refs` into the row's
-// `ref`. Every one is held for the approver, shown whole: repo, base, head,
-// title and body under their digest. Once approved and recorded with the
-// broker, the credential proxy opens it (shared/credential_proxy.js,
-// /pull-request), after the broker says that record approved exactly it.
+// `ref`, at the commit it names. Every one is held for the approver, shown
+// whole: repo, base, head, head commit, title and body under their digest.
+// Once approved and recorded with the broker, the credential proxy opens it
+// (shared/credential_proxy.js, /pull-request), after the broker says that
+// record approved exactly it and while the branch is still at that commit.
 // The gateway never holds a GitHub token.
 
 import { randomUUID } from "node:crypto";
@@ -24,12 +25,19 @@ const REFUSALS = {
   no_head_pattern: "the row names no branches a pull request may come from (refs: agent/*)",
   base_not_allowed: "a pull request goes only into the branch the row names",
   head_not_allowed: "a pull request comes only from a branch under the row's refs pattern, such as agent/fix-42",
+  bad_head_sha: "head_sha must be the full commit id the pushed branch points at (40 lowercase hex, git rev-parse HEAD)",
   bad_title: "the title must be one line, at most 256 characters",
   bad_body: "the body is too long or holds control characters",
   no_approver: "a pull request needs the approver, and there is none",
   not_approved: "the approver did not approve the pull request",
   lease_changed: "the lease it was asked under ended or changed while it waited",
   no_proxy: "the credential proxy is not configured, so nothing can open it",
+};
+
+const FAILURES = {
+  head_moved: "the branch on GitHub is not at the approved commit (push it first, or ask again with its new commit)",
+  head_moved_after_open: "the branch moved while GitHub opened it, so GAS closed it again",
+  github_app_permission: "the GitHub App installation is missing a permission",
 };
 
 function sameGrant(asked, now) {
@@ -77,8 +85,8 @@ export function createPullRequestTool({
       held_by: ["row"],
       requested_at: Date.now() / 1000,
     };
-    onApproval("pending", { ...approval, pull_request: { repo: pr.repo, base: pr.base, head: pr.head, digest: pr.digest } });
-    log(`open_pull_request: approval ${approval.approval_id} requested (${pr.head} -> ${pr.base})`);
+    onApproval("pending", { ...approval, pull_request: { repo: pr.repo, base: pr.base, head: pr.head, head_sha: pr.head_sha, digest: pr.digest } });
+    log(`open_pull_request: approval ${approval.approval_id} requested (${pr.head}@${pr.head_sha.slice(0, 12)} -> ${pr.base})`);
     const d = await approver.request({ ...approval, pull_request: pr });
     onApproval("decided", {
       approval_id: approval.approval_id,
@@ -93,40 +101,43 @@ export function createPullRequestTool({
     return approval.approval_id;
   }
 
-  async function call({ head, base, title, body = "" }, { toolUseId = null } = {}) {
+  async function call({ head, head_sha, base, title, body = "" }, { toolUseId = null } = {}) {
     const started = Date.now();
     const grant = grantOf();
     const record = {
       tool_use_id: toolUseId,
       lease_id: grant?.lease_id ?? null,
       head: typeof head === "string" ? head.slice(0, 200) : null,
+      head_sha: typeof head_sha === "string" ? head_sha.slice(0, 64) : null,
       title_chars: typeof title === "string" ? title.length : 0,
       body_chars: typeof body === "string" ? body.length : 0,
     };
     if (!grant) return refuse(record, "no_grant");
     if (grant.envelope !== "WriteCapable") return refuse(record, "not_write_capable");
     const dest = pullRequestDest(grant.item);
-    const ask = { head, base: base ?? dest.base, title, body: body ?? "" };
+    const ask = { head, head_sha, base: base ?? dest.base, title, body: body ?? "" };
     const why = pullRequestRefusal(dest, ask);
     Object.assign(record, { repo: dest.repo ?? null, base: typeof ask.base === "string" ? ask.base.slice(0, 200) : null });
     if (why) return refuse(record, why);
     if (!approver) return refuse(record, "no_approver");
     if (!open) return refuse(record, "no_proxy");
-    const pr = { repo: dest.repo, base: ask.base, head: ask.head, title: ask.title, body: ask.body };
+    const pr = { repo: dest.repo, base: ask.base, head: ask.head, head_sha: ask.head_sha, title: ask.title, body: ask.body };
     pr.digest = pullRequestDigest(pr);
     record.digest = pr.digest;
     const approval_id = await askApprover(record, grant, pr);
     if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
     emit({ ...record, decision: "approved" }, "intent");
-    const out = await open({ approval_id, repo: pr.repo, base: pr.base, head: pr.head, title: pr.title, body: pr.body });
+    const out = await open({ approval_id, repo: pr.repo, base: pr.base, head: pr.head, head_sha: pr.head_sha, title: pr.title, body: pr.body });
     const latency_ms = Date.now() - started;
     if (!out?.ok) {
-      emit({ ...record, decision: "failed", reason: out?.reason ?? "proxy_refused", status: out?.status ?? null, detail: out?.detail ?? null, latency_ms });
+      const reason = out?.reason ?? "proxy_refused";
+      emit({ ...record, decision: "failed", reason, status: out?.status ?? null, detail: out?.detail ?? null, latency_ms });
       const status = Number.isInteger(out?.status) && out.status ? `, GitHub answered ${out.status}` : "";
+      const detail = FAILURES[reason] && typeof out?.detail === "string" && out.detail ? ` (${out.detail.slice(0, 200)})` : "";
       return {
         isError: true,
-        content: [{ type: "text", text: `[GAS did not open the pull request: ${out?.reason ?? "proxy_refused"}${status}. A retry is a new request, approved on its own.]` }],
+        content: [{ type: "text", text: `[GAS did not open the pull request: ${FAILURES[reason] ?? reason}${detail}${status}. A retry is a new request, approved on its own.]` }],
       };
     }
     emit({ ...record, decision: "opened", number: out.number, url: out.html_url, latency_ms });

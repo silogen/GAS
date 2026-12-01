@@ -338,6 +338,17 @@ export async function mintInstallationToken({
   if (posted.status === 0) {
     return { ok: false, reason: "github_app_unavailable", token: null, expiresAt: 0, fullName: "" };
   }
+  if (posted.status === 422) {
+    // GitHub's answer when the installation was not granted what the token asks for.
+    return {
+      ok: false,
+      reason: "github_app_permission",
+      detail: `the GitHub App installation must grant ${describePermissions(permissions)}: ${githubRefusal(posted)}`,
+      token: null,
+      expiresAt: 0,
+      fullName: "",
+    };
+  }
   if (posted.status < 200 || posted.status >= 300) {
     return {
       ok: false,
@@ -361,6 +372,30 @@ export async function mintInstallationToken({
     return { ok: false, reason: pinned.reason, token: null, expiresAt: 0, fullName: pinned.fullName || "" };
   }
   return { ok: true, reason: null, token: pinned.token, expiresAt: pinned.expiresAt, fullName: pinned.fullName };
+}
+
+const LEVEL = { read: 1, write: 2, admin: 3 };
+
+/** "pull_requests: write, contents: read" */
+export function describePermissions(permissions) {
+  return Object.entries(permissions || {})
+    .map(([name, level]) => `${name}: ${level}`)
+    .join(", ");
+}
+
+/** Which of `permissions` the installation was not granted, read from
+ *  GitHub (GET /app/installations/{id}); write covers read. */
+export async function installationPermissionsMissing({ appId, installationId, privateKey, permissions, nowMs = Date.now(), fetchImpl = null } = {}) {
+  const jwt = signAppJwt(appId, privateKey, nowMs);
+  if (!jwt) return { ok: false, reason: "github_app_config", missing: [] };
+  const got = await githubApi({ method: "GET", path: `/app/installations/${installationId}`, auth: `Bearer ${jwt}`, fetchImpl });
+  if (got.status === 0) return { ok: false, reason: "github_app_unavailable", missing: [] };
+  if (got.status !== 200 || !got.json || typeof got.json !== "object") return { ok: false, reason: "github_app_installation", detail: githubRefusal(got), missing: [] };
+  const granted = got.json.permissions && typeof got.json.permissions === "object" ? got.json.permissions : {};
+  const missing = Object.entries(permissions || {})
+    .filter(([name, level]) => (LEVEL[granted[name]] ?? 0) < (LEVEL[level] ?? Infinity))
+    .map(([name, level]) => `${name}: ${level}`);
+  return { ok: true, reason: null, missing };
 }
 
 export async function invalidateInstallationToken(token, { fetchImpl = null } = {}) {
@@ -456,6 +491,18 @@ export class GithubAppMinter {
     return { ok: true, reason: null, token: minted.token };
   }
 
+  /** installationPermissionsMissing for this minter's installation. */
+  async missingPermissions(permissions) {
+    return installationPermissionsMissing({
+      appId: this.#appId,
+      installationId: this.#installationId,
+      privateKey: this.#privateKey,
+      permissions,
+      nowMs: this.#now(),
+      fetchImpl: this.#fetchImpl,
+    });
+  }
+
   async invalidate() {
     const token = this.#token;
     if (!token) return { ok: false, reason: "unknown_token" };
@@ -466,6 +513,13 @@ export class GithubAppMinter {
    *  `permissions` on the catalog repo and invalidated after; the push
    *  token is not used. */
   async callOnce(permissions, { method, path, body = null, repo }) {
+    const out = await this.withToken(permissions, repo, (call) => call({ method, path, body }));
+    return out.ok ? { ok: true, reason: null, answer: out.value, repo: out.repo } : out;
+  }
+
+  /** `fn(call)` with a token of its own, as callOnce, for a few calls that
+   *  must use one token; `call({method, path, body})` answers as githubApi. */
+  async withToken(permissions, repo, fn) {
     if (this.#repositoryId == null) return { ok: false, reason: "repository_ids_required" };
     const minted = await mintInstallationToken({
       appId: this.#appId,
@@ -481,8 +535,8 @@ export class GithubAppMinter {
     if (!minted.ok) return { ok: false, reason: minted.reason, detail: minted.detail || "" };
     try {
       if (!namesMatch(minted.fullName, catalogFullName(repo))) return { ok: false, reason: "repository_id_name_mismatch" };
-      const answer = await githubApi({ method, path, auth: `Bearer ${minted.token}`, body, fetchImpl: this.#fetchImpl });
-      return { ok: true, reason: null, answer, repo: minted.fullName };
+      const call = ({ method, path, body = null }) => githubApi({ method, path, auth: `Bearer ${minted.token}`, body, fetchImpl: this.#fetchImpl });
+      return { ok: true, reason: null, value: await fn(call), repo: minted.fullName };
     } finally {
       await invalidateInstallationToken(minted.token, { fetchImpl: this.#fetchImpl });
     }

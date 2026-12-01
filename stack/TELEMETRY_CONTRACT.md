@@ -950,19 +950,24 @@ reported before. Lineage fields of the session. Never names or content.
 
 `open_pull_request` (`gateway/pull_request.js`). Each pull request is held
 for the approver (`axis.approval.pending` and `decided`, kind
-`pull_request`, with `pull_request` `repo`, `base`, `head`, `digest`; the
-approver is shown the title and body whole, and approves by `digest`).
+`pull_request`, with `pull_request` `repo`, `base`, `head`, `head_sha`,
+`digest`; the approver is shown the title, body and commit whole, and
+approves by `digest`, which binds the commit too).
 `axis.pull_request.intent` is written once it is approved, before the
 credential proxy is asked to open it; `axis.pull_request`, how the call
 ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
-the github item), `repo`, `base`, `head`, `digest`, `title_chars`,
+the github item), `repo`, `base`, `head`, `head_sha`, `digest`, `title_chars`,
 `body_chars`, `approval` (`approval_id`, `decision`, `approver`,
 `approver_role`), `decision` (`approved` on the intent; `opened` \|
 `refused` \| `failed`), and `reason` (a refusal: `no_grant`,
 `not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
-`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_title`,
-`bad_body`, `no_approver`, `not_approved`, `lease_changed`, `no_proxy`; a
-failure: the proxy's or the broker's reason), with `status` and `detail`
+`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`,
+`bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
+`no_proxy`; a failure: the proxy's or the broker's reason, among them
+`head_moved` (the branch was not at `head_sha`, so nothing was opened),
+`head_moved_after_open` (GitHub opened it at another commit and the proxy
+closed it) and `github_app_permission` (the installation lacks
+`pull_requests: write`)), with `status` and `detail`
 (GitHub's status and message, credential shapes masked) on `failed`, and
 `number` and `url` on `opened`; `latency_ms`. Never the title or body.
 

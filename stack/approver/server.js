@@ -118,7 +118,7 @@ import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "no
 
 import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shared/catalog.js";
 import { accountForUid } from "../shared/identity_utils.js";
-import { pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
+import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
@@ -139,7 +139,8 @@ const RANK = Object.freeze({ ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 });
 export const SELF_REFUSALS = Object.freeze({
   not_a_plan:
     "only a plan, or a held turn or pull request whose catalog row says approver: self, is yours to approve; everything else needs an approver",
-  self_approve_off: "this host does not let a developer approve their own plans (APPROVER_SELF_APPROVE=off)",
+  self_approve_off:
+    "this host does not let a developer approve their own plans, pushes or pull requests (APPROVER_SELF_APPROVE=off); an approver decides them",
   row_approvers: "the catalog row says what it holds and plans is an approver's (approver: approvers)",
   beyond_limit: "the plan needs more than a developer may approve here (APPROVER_SELF_APPROVE)",
   beyond_request: "the plan needs more than your request was classified as",
@@ -330,8 +331,8 @@ const SELF_KINDS = new Set(["turn", "plan", "pull_request"]);
 /** A pull request as the gateway sent it, with the digest checked here, or null. */
 function pullRequestOf(pr) {
   if (!pr || typeof pr !== "object") return null;
-  const fields = { repo: str(pr.repo, 200), base: str(pr.base, 200), head: str(pr.head, 200), title: pr.title, body: pr.body ?? "" };
-  if (!fields.repo || !fields.base || !fields.head || pullRequestTextRefusal(fields)) return null;
+  const fields = { repo: str(pr.repo, 200), base: str(pr.base, 200), head: str(pr.head, 200), head_sha: pr.head_sha, title: pr.title, body: pr.body ?? "" };
+  if (!fields.repo || !fields.base || !fields.head || !isHeadSha(fields.head_sha) || pullRequestTextRefusal(fields)) return null;
   if (fields.repo !== pr.repo || fields.base !== pr.base || fields.head !== pr.head) return null;
   if (pr.digest !== pullRequestDigest(fields)) return null;
   return { ...fields, digest: pr.digest };
@@ -626,7 +627,15 @@ export async function startApprover({
         category: p.approval.category,
         labels: p.approval.labels,
         ...(p.approval.kind === "pull_request"
-          ? { pull_request: { repo: p.approval.pull_request.repo, base: p.approval.pull_request.base, head: p.approval.pull_request.head, digest: p.approval.pull_request.digest } }
+          ? {
+              pull_request: {
+                repo: p.approval.pull_request.repo,
+                base: p.approval.pull_request.base,
+                head: p.approval.pull_request.head,
+                head_sha: p.approval.pull_request.head_sha,
+                digest: p.approval.pull_request.digest,
+              },
+            }
           : {}),
         approver: who.name,
         approver_uid: who.uid,
@@ -760,7 +769,7 @@ export async function startApprover({
     // A pull request is shown whole too: repo, base, head, title and body,
     // under the digest pullRequestDigest gives them, computed here.
     if (kind === "pull_request" && !pullRequestOf(a.pull_request)) {
-      send(socket, { type: "error", approval_id: id, error: "a pull request approval needs its repo, base, head, title, body and their digest" });
+      send(socket, { type: "error", approval_id: id, error: "a pull request approval needs its repo, base, head, head commit, title, body and their digest" });
       return;
     }
     if (kind === "question" && !str(a.question, 2000)) {
