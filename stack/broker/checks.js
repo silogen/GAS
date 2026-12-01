@@ -26,6 +26,10 @@ export const DEFAULT_RECEIPT_TTL_S = 900;
 
 /** Command ids of harness receipts (commitHarnessStart). A run receipt never has this prefix. */
 export const HARNESS_RECEIPT_PREFIX = "harness:";
+/** Command ids of service receipts (commitServiceStart). Neither a run nor a harness receipt has it. */
+export const SERVICE_RECEIPT_PREFIX = "service:";
+/** The catalog egress a lease needs to run a service in its sandbox. */
+export const SERVICES_AUDIENCE = "services";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const MAX_LINEAGE_DEPTH = 32;
@@ -99,7 +103,9 @@ export function redeemReceipt(
   const lid = safeLeaseId(lease_id);
   const digest = String(policy_sha256 || "").toLowerCase();
   const argv = String(argv_sha256 || "").toLowerCase();
-  if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX)) return refuse("invalid_receipt");
+  if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX) || cid.startsWith(SERVICE_RECEIPT_PREFIX)) {
+    return refuse("invalid_receipt");
+  }
   if (!DIGEST.test(digest)) return refuse("policy_unpinned");
   const out = sink.runInWriteTx(() => {
     const handle = sink.receiptHandle(cid);
@@ -173,6 +179,60 @@ export function redeemHarness(
       harness_sha256: digest,
     });
     return { ok: true, reason: null, lease_id: handle.lease_id };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
+/**
+ * The helper's redeem, right before start_service. A service receipt
+ * (commitServiceStart) must exist, be unspent and fresh, belong to the
+ * sandbox's session, name the lease the service serves, and carry the digest
+ * of what the helper is about to start (broker.rs `service_digest`). That
+ * lease's chain must still be ACTIVE at the epoch the receipt was issued at,
+ * it must still hold the catalog's `services` egress, and the policy the
+ * service runs under must be one it is entitled to. Spending it and the
+ * axis.service.redeemed event are one write.
+ */
+export function redeemService(
+  sink,
+  { command_id, session, lease_id, policy_sha256, service_sha256 } = {},
+  { env = process.env, ttlS = DEFAULT_RECEIPT_TTL_S, now = Date.now() / 1000 } = {},
+) {
+  const cid = typeof command_id === "string" ? command_id : "";
+  const sid = typeof session === "string" ? session : "";
+  const lid = safeLeaseId(lease_id);
+  const policy = String(policy_sha256 || "").toLowerCase();
+  const digest = String(service_sha256 || "").toLowerCase();
+  if (!cid.startsWith(SERVICE_RECEIPT_PREFIX) || !sid || !lid || !DIGEST.test(digest)) return refuse("invalid_receipt");
+  if (!DIGEST.test(policy)) return refuse("policy_unpinned");
+  const out = sink.runInWriteTx(() => {
+    const handle = sink.receiptHandle(cid);
+    if (!handle) return refuse("unknown_receipt");
+    if (handle.session !== sid) return refuse("wrong_session");
+    if (handle.redeemed_at != null) return refuse("receipt_spent");
+    if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
+    if (handle.lease_id !== lid) return refuse("wrong_lease");
+    if (handle.fingerprint !== digest) return refuse("service_mismatch");
+    const live = liveLease(sink, lid);
+    if (!live.ok) return refuse(live.reason);
+    if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
+    if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refuse("no_services_egress");
+    if (!entitledPolicyDigests(live.row, env).has(policy)) return refuse("policy_not_entitled");
+    if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: policy, at: now })) {
+      return refuse("receipt_spent");
+    }
+    sink.insertEvent({
+      event: "axis.service.redeemed",
+      time: now,
+      identity: { session: sid },
+      command_id: cid,
+      handle_id: handle.handle_id,
+      lease_id: lid,
+      lease_epoch: handle.lease_epoch,
+      policy_digest: policy,
+      service_sha256: digest,
+    });
+    return { ok: true, reason: null, lease_id: lid, policy_digest: policy };
   });
   return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
 }

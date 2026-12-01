@@ -609,6 +609,14 @@ export function normalizeEgress(raw) {
       out.push({ audience, scopes, ...normalizeSearchEgress(item) });
       continue;
     }
+    // Services: servers the turn leaves running in its sandbox, which only
+    // the session's owner reaches. Nothing leaves the sandbox through them.
+    if (audience === "services") {
+      const unknown = Object.keys(item).find((k) => k !== "audience" && k !== "scopes");
+      if (unknown) throw new Error(`catalog services egress takes no ${unknown}`);
+      out.push({ audience, scopes });
+      continue;
+    }
     const dest = audience === "github" ? githubDestFields(item) : {};
     if (audience !== "github") {
       for (const key of ["repo", "remote", "ref"]) {

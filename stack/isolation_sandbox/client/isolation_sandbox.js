@@ -66,6 +66,23 @@ export function execDigest(argv) {
   return `sha256:${hash.digest("hex")}`;
 }
 
+/** `sha256:<hex>` of what a start_service starts: its id, argv and env, each
+ *  field length-prefixed. The helper computes the same (broker.rs
+ *  `service_digest`) when it redeems the service receipt. */
+export function serviceDigest({ serviceId, argv, env = {} } = {}) {
+  const fields = ["service-v1", String(serviceId), String(argv.length), ...argv.map(String)];
+  const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  fields.push(String(keys.length));
+  for (const key of keys) fields.push(key, String(env[key]));
+  const hash = createHash("sha256");
+  for (const field of fields) {
+    const bytes = Buffer.from(field, "utf8");
+    hash.update(`${bytes.length}:`);
+    hash.update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
 /** The argv `exec` sends for `command`. */
 export const execArgv = (command) => ["bash", "-c", command];
 

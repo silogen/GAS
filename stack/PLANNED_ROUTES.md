@@ -818,6 +818,24 @@ threat model's persistence row: it is visible and separately owned, with a
 receipt when it starts, its own lease and uid, a place in status and rows in
 the ledger, and later calls reach it only through that one connection.
 
+Where it stands:
+
+- The catalog item is `"services"` (or `{"audience": "services",
+  "scopes"}`), with no other field. A row without it has no services, and a
+  tainted session holds none, as with every egress but web, search and a
+  narrowed registry claim.
+- The broker issues a service receipt (`commitServiceStart`) only under a
+  live lease that holds the item, for the digest of the service's id, argv
+  and env, and the helper redeems it once (`service.redeem`), with the lease
+  still live, still holding the item, and the policy the service runs under
+  one the lease is entitled to (`axis.service.intent`,
+  `axis.service.redeemed`).
+- The sandbox side, a service as its own uid reached through a port only the
+  host dials, is in the isolation sandbox's README, "Services".
+- Not yet: the gateway's tool that asks for the receipt, the approval per
+  open, the listener for the owner's browser and its ledger rows, and
+  stopping a service when its lease ends.
+
 ## Package screening
 
 Screening a package's name and screening its contents differ enough to shape

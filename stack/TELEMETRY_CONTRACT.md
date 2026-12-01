@@ -1159,6 +1159,16 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.harness.redeemed`:** the helper redeemed that receipt, once, right
   before starting the harness. `identity.session`, `command_id`, `handle_id`,
   `lease_id`, `lease_epoch`, `harness_sha256`.
+- **`axis.service.intent`:** the broker issued a receipt to start one service
+  in the session's sandbox, from the lease the session is bound to, which
+  holds the catalog's `services` egress. `identity`, `command_id`,
+  `handle_id`, `lease_id`, `campaign_id`, `lease_epoch`, `service_sha256`
+  (the digest of the service's id, argv and env).
+- **`axis.service.redeemed`:** the helper redeemed that receipt, once, right
+  before starting the service, with the lease still live and still holding
+  `services`. `identity.session`, `command_id`, `handle_id`, `lease_id`,
+  `lease_epoch`, `policy_digest` (the policy the service runs under, one the
+  lease is entitled to), `service_sha256`.
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
