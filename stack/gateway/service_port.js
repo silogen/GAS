@@ -173,7 +173,8 @@ export function createServicePort({ connect, limits = SERVICE_PORT_LIMITS, log =
       };
       const up = httpRequest(
         // The helper's connection comes paused; the server says nothing before the request.
-        { createConnection: () => socket.resume(), method: req.method, path: req.url, headers, agent: false, timeout: limits.timeout_ms },
+        // No `agent`, not even false: an agent dials its own connection and ignores createConnection.
+        { createConnection: () => socket.resume(), method: req.method, path: req.url, headers, timeout: limits.timeout_ms },
         (answer) => {
           const out = endToEnd(answer.headers);
           const cookies = [].concat(out["set-cookie"] ?? []).filter((c) => !String(c).trim().startsWith(SERVICE_COOKIE_PREFIX));
