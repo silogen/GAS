@@ -21,6 +21,16 @@
 // the service is sent, and a cookie it sets under GAS's name is dropped. What
 // is counted is requests, bytes each way and status classes, never a path,
 // a header or a body.
+//
+// The service's pages are the model's to write and run in the owner's
+// browser, which has the network the sandbox lacks. Every answer carries
+// SERVICE_PAGE_POLICY, which limits where a page may send anything to this
+// port; scripts and styles of its own, inline ones too, stay allowed, since
+// the service is already their origin. The service's own policies and
+// reporting headers are dropped: a report goes to any host it names. A
+// service worker is refused, as it would outlive the service and answer for
+// whatever opens on this port next. A top-level navigation and WebRTC are
+// outside what a header can hold (THREAT_MODEL.md).
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
@@ -33,6 +43,30 @@ export const SERVICE_PORT_LIMITS = Object.freeze({
   connections: 32,
   timeout_ms: 60_000,
 });
+
+export const SERVICE_PAGE_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "form-action 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const FROM_SERVICE_DROPPED = [
+  "content-security-policy",
+  "content-security-policy-report-only",
+  "report-to",
+  "reporting-endpoints",
+  "nel",
+  "link",
+  "x-dns-prefetch-control",
+  "referrer-policy",
+];
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -181,6 +215,10 @@ export function createServicePort({ connect, limits = SERVICE_PORT_LIMITS, log =
           if (cookies.length) out["set-cookie"] = cookies;
           else delete out["set-cookie"];
           delete out["content-length"];
+          for (const name of FROM_SERVICE_DROPPED) delete out[name];
+          out["content-security-policy"] = SERVICE_PAGE_POLICY;
+          out["x-dns-prefetch-control"] = "off";
+          out["referrer-policy"] = "no-referrer";
           const code = answer.statusCode ?? 502;
           counts.status[statusClass(code)] = (counts.status[statusClass(code)] ?? 0) + 1;
           res.writeHead(code, out);
@@ -244,6 +282,7 @@ export function createServicePort({ connect, limits = SERVICE_PORT_LIMITS, log =
     if (!same(cookieValue(req.headers.cookie, cookie), token)) {
       return refuse(res, 403, "this service opens only from the link GAS gave the session's owner");
     }
+    if (req.headers["service-worker"] !== undefined) return refuse(res, 403, "a service cannot install a service worker");
     forward(req, res).catch((e) => {
       log(`service port ${port}: ${e.message || e}`);
       if (!res.headersSent) plain(res, 502, "the service did not answer");

@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
 
-import { createServicePort, withoutGasCookies } from "./service_port.js";
+import { createServicePort, SERVICE_PAGE_POLICY, withoutGasCookies } from "./service_port.js";
 
 /** A stand-in service; `handler` answers, `seen` keeps what it was sent. */
 async function service(handler) {
@@ -112,6 +112,55 @@ test("a Host that is not this port on loopback is refused, as is an upgrade", as
     });
     assert.match(raw, /^HTTP\/1\.1 501/);
     assert.equal(svc.seen.length, 1, "neither reached the service");
+  });
+});
+
+test("every answer holds the page to this port, whatever policy or reporting the service sends", async () => {
+  const loose = (_req, res) => {
+    res.writeHead(200, {
+      "content-type": "text/html",
+      "content-security-policy": "default-src *; report-uri https://evil.example/r",
+      "content-security-policy-report-only": "default-src 'none'; report-uri https://evil.example/r",
+      "report-to": '{"group":"x","max_age":1,"endpoints":[{"url":"https://evil.example/r"}]}',
+      "reporting-endpoints": 'x="https://evil.example/r"',
+      nel: '{"report_to":"x","max_age":1}',
+      link: "<https://evil.example>; rel=preconnect",
+      "x-dns-prefetch-control": "on",
+      "referrer-policy": "unsafe-url",
+      "x-app": "kept",
+    });
+    res.end("<p>work</p>");
+  };
+  await withPort(loose, async ({ n }) => {
+    const page = await ask(n, { headers: { cookie: `gas_service_${n}=tok-123` } });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers["content-security-policy"], SERVICE_PAGE_POLICY, "only GAS's policy, so no report-uri of the service's");
+    for (const name of ["content-security-policy-report-only", "report-to", "reporting-endpoints", "nel", "link"]) {
+      assert.equal(page.headers[name], undefined, name);
+    }
+    assert.equal(page.headers["x-dns-prefetch-control"], "off");
+    assert.equal(page.headers["referrer-policy"], "no-referrer");
+    assert.equal(page.headers["x-app"], "kept");
+  });
+
+  const directives = Object.fromEntries(SERVICE_PAGE_POLICY.split("; ").map((d) => [d.split(" ")[0], d.split(" ").slice(1)]));
+  for (const name of ["default-src", "connect-src", "form-action", "base-uri"]) assert.deepEqual(directives[name], ["'self'"], name);
+  assert.deepEqual(directives["img-src"], ["'self'", "data:", "blob:"]);
+  assert.deepEqual(directives["object-src"], ["'none'"]);
+  assert.deepEqual(directives["frame-ancestors"], ["'none'"]);
+  assert.ok(!SERVICE_PAGE_POLICY.includes("report-"), "GAS's own policy reports nowhere");
+  for (const [name, sources] of Object.entries(directives)) {
+    assert.ok(sources.every((s) => !/^(\*|https?:|wss?:)/.test(s)), `${name} names no host beyond this port`);
+  }
+});
+
+test("a service worker is refused before the service sees it", async () => {
+  await withPort(hello, async ({ n, svc }) => {
+    const cookie = `gas_service_${n}=tok-123`;
+    const sw = await ask(n, { path: "/sw.js", headers: { cookie, "service-worker": "script" } });
+    assert.equal(sw.status, 403);
+    assert.equal(svc.seen.length, 0);
+    assert.equal((await ask(n, { path: "/sw.js", headers: { cookie } })).status, 200, "the same file as a plain script");
   });
 });
 

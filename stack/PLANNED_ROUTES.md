@@ -835,7 +835,9 @@ Where it stands:
 - The gateway's side is `open_service` and `close_service`
   (`GAS_SERVICE_PORTS=on`, `gateway/service_tool.js`): the approval per open,
   the receipt, a port on 127.0.0.1 per service that takes only the owner's
-  token, which the session door gives them and the model never sees, and
+  token, which the session door gives them and the model never sees, a
+  `Content-Security-Policy` on every answer that keeps what its pages send
+  to that port (`THREAT_MODEL.md` says what it leaves open), and
   `axis.service_open`, `axis.service_traffic` and `axis.service_close`.
 - As built it differs from the design above in two ways. It runs from the
   turn's own lease, not a lease of its own, so it lasts as long as that
