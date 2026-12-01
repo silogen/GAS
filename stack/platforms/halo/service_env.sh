@@ -92,6 +92,8 @@ default_harness(){ # STACK
   (
     unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS GAS_HARNESS_LAUNCH GAS_REGISTRY_HOP \
       GAS_SKILLS GAS_SKILLS_DIR GAS_SKILLS_DIGEST GAS_SYSTEM_PROMPT_FILE GAS_DEVELOPER_SKILLS
+    # tool_gating.env.sh runs `node`, and sudo's PATH has none or another one.
+    [ -z "${NODE:-}" ] || PATH="$(cd "$(dirname "$NODE")" && pwd -P):$PATH"
     # shellcheck disable=SC2034 # tool_gating.env.sh reads them
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
     # shellcheck disable=SC2034

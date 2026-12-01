@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -107,6 +107,29 @@ test("the installer checks the new tree against the manifest before it changes a
   assert.ok(profileAt > verifyAt, "the check is not only the production gateway guard");
   assert.ok(accountsAt > verifyAt, "the check is before any account or file is written");
   assert.match(text, /AXIS_POLICY_DIR="\$HALO_DIR"/);
+});
+
+test("a refusal asking for a signature over the pinned catalog keeps that catalog past the run", { skip }, () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];
+  assert.ok(keep, "keep_pinned is defined");
+  const run = (named) =>
+    spawnSync("/bin/bash", ["-c", `${keep}
+CATALOG_TMP="$(mktemp -d)"; : > "$CATALOG_TMP/catalog.json"; trap 'rm -rf "$CATALOG_TMP"' EXIT
+keep_pinned "${named}"; echo "$CATALOG_TMP"; printf '%s\\n' "$pinned"`], { encoding: "utf8" });
+  const kept = run("$CATALOG_TMP/catalog.json");
+  const [dir, note] = kept.stdout.split("\n");
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.ok(existsSync(`${dir}/catalog.json`), "the pinned catalog outlives the run");
+  assert.equal(statSync(dir).mode & 0o777, 0o755, "the operator who signs can read it");
+  assert.match(note, new RegExp(`kept at ${dir}/catalog\\.json: sign over it`));
+  rmSync(dir, { recursive: true, force: true });
+  const other = run("/etc/gas/catalog.json");
+  const [otherDir, otherNote] = other.stdout.split("\n");
+  assert.ok(!existsSync(otherDir), "a refusal naming another catalog leaves nothing behind");
+  assert.equal(otherNote, "");
+  assert.match(text, /keep_pinned "\$kept_catalog"; die "[^\n]*\$\(sign_cmd "\$kept_catalog"\)\$pinned"/, "the schema_version refusal");
+  assert.match(text, /keep_pinned "\$authority_catalog"\n\s*die "[^\n]*\$\(sign_cmd "\$authority_catalog"\)\$pinned"/, "the manifest refusal");
 });
 
 test("a policy rewritten with its pin is the refusal the installer names", (t) => {

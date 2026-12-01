@@ -486,7 +486,7 @@ for f in firecracker vmlinux rootfs.ext4; do
   [ -s "$MICROVM/$f" ] || die "no $MICROVM/$f (bash stack/platforms/halo/install_microvm.sh, or --microvm)"
 done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
-[ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
+[ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (./install.sh --toolchain builds it, or --helper)"
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
 # On Ubuntu 24.04 bwrap jails no microVM until an AppArmor profile is loaded;
 # the install loads it (bwrap_userns.sh exits 3 for that case).
@@ -519,7 +519,7 @@ case "$HARNESS" in
   vm)
     given_argv="$HARNESS_ARGV"
     choose_harness_argv "$STACK" "$ETC/gateway.env" \
-      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3); give --harness-argv '<JSON array>', or --harness host"
+      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3, and NODE); give --harness-argv '<JSON array>', or --harness host"
     if [ -n "$given_argv" ]; then
       say "the session microVM starts the harness --harness-argv names"
     elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
@@ -531,7 +531,7 @@ case "$HARNESS" in
     [ -z "$refusal" ] || die "$refusal"
     CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
     for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
-      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (cargo build --release --bin axis-channel in stack/isolation_sandbox)"
+      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (./install.sh --toolchain builds both beside the default helper)"
     done
     HARNESS_TREE="$MICROVM/claude-harness"
     for f in claude node; do
@@ -622,6 +622,20 @@ if [ -n "$CATALOG" ]; then
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
     || die "$CATALOG is not a catalog GAS loads"
 fi
+# A pinned catalog is the file to sign, so a refusal naming it keeps it past
+# this run, readable by the operator who signs (it holds no secret, and stays
+# root's); the same --publish-* options pin the same catalog again.
+pinned=""
+keep_pinned(){ # CATALOG
+  if [ -n "${CATALOG_TMP:-}" ] && [ "$1" = "$CATALOG_TMP/catalog.json" ]; then
+    trap - EXIT
+    chmod 0755 "$CATALOG_TMP"
+    pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
+  fi
+}
+sign_cmd(){ # CATALOG
+  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+}
 # A catalog at schema_version 2 (a row's approver) is signed into a manifest at
 # 2, which a broker or gateway from before that version refuses.
 kept_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -633,7 +647,7 @@ if [ -s "$kept_catalog" ]; then
     const a = loadAuthority({ GAS_AUTHORITY_MANIFEST: process.argv[2], GAS_AUTHORITY_ANCHORS: process.argv[3] });
     if (a.schema_version < v) { console.error('catalog schema_version ' + v + ', manifest schema_version ' + a.schema_version); process.exit(1); }" \
     "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
-    || die "$kept_catalog needs an authority manifest at its schema_version: sign it again (scripts/sign_authority_manifest.mjs)"
+    || { keep_pinned "$kept_catalog"; die "$kept_catalog needs an authority manifest at its schema_version: sign a higher version over it and pass that pair: $(sign_cmd "$kept_catalog")$pinned"; }
 fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -806,14 +820,8 @@ authority_report="$(
 )" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
-  # A pinned catalog is the file to sign, so it outlives this run; the same
-  # --publish-* options pin the same catalog again.
-  pinned=""
-  if [ -n "${CATALOG_TMP:-}" ] && [ "$authority_catalog" = "$CATALOG_TMP/catalog.json" ]; then
-    trap - EXIT
-    pinned=". The pinned catalog is kept at $authority_catalog: sign over it, then re-run with the same --publish-* options and the new pair"
-  fi
-  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>$pinned"
+  keep_pinned "$authority_catalog"
+  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: $(sign_cmd "$authority_catalog")$pinned"
 }
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes

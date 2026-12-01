@@ -524,6 +524,22 @@ function defaultLaunchText(extra = [], env = {}) {
 }
 const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
 
+test("the default harness is made with the installer's NODE, whatever node sudo's PATH finds", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-path-node-"));
+  writeFileSync(join(dir, "node"), "#!/bin/sh\necho 'not the installer node' >&2\nexit 1\n", { mode: 0o755 });
+  try {
+    const env = { PATH: `${dir}:${process.env.PATH}` };
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); default_harness_argv ${q(STACK)}`], {
+      encoding: "utf8",
+      env: { ...process.env, ...env, NODE: "" },
+    });
+    assert.notEqual(r.status, 0, "without NODE, the node on PATH makes it, and this one fails");
+    assert.deepEqual(defaultArgv([], { ...env, NODE: process.execPath }), defaultArgv(), "with NODE, the same argv as with Node on PATH");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("without --harness-argv, --harness vm starts Claude Code's own interface from the harness drive, on a terminal, with GAS's tool lists", { skip }, () => {
   const argv = defaultArgv();
   assert.equal(argv[0], "/harness/bin/claude");
