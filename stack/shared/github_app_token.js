@@ -233,7 +233,11 @@ const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.?[A-Za-z0-9_-]*/g;
 /** GitHub's status and message, for the operator's log; never sent to a client.
  *  A token, JWT or key header GitHub echoes back is masked before the cut. */
 export function githubRefusal(answer) {
-  const printable = String(answer?.json?.message || "").replace(/[^\x20-\x7e]+/g, " ");
+  const errors = Array.isArray(answer?.json?.errors)
+    ? answer.json.errors.slice(0, 3).map((e) => (typeof e === "string" ? e : [e?.field, e?.code, e?.message].filter(Boolean).join(" ")))
+    : [];
+  const said = [answer?.json?.message, ...errors].filter(Boolean).join("; ");
+  const printable = String(said).replace(/[^\x20-\x7e]+/g, " ");
   const message = PROVIDER_KEY_SHAPES.reduce((text, shape) => text.replace(shape.re, shape.label), printable)
     .replace(JWT_SHAPE, "<redacted-jwt>")
     .replace(PRIVATE_KEY_HEADER, "<redacted-private-key>")
@@ -265,7 +269,7 @@ export function repositoryIdsOnCatalog(ids, catalogRepositoryId) {
 }
 
 /** 201 body is the pin. Token is returned on failure so the caller can DELETE it. */
-export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo } = {}) {
+export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo, permissions = CONTENTS_WRITE } = {}) {
   const token = String(json?.token || "").trim();
   const expiresAt = Date.parse(String(json?.expires_at || "")) || 0;
   if (!token || !expiresAt) {
@@ -285,12 +289,19 @@ export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo }
   if (wantId == null || !wantName || gotId !== wantId || !namesMatch(gotName, wantName)) {
     return { ok: false, reason: "repository_id_name_mismatch", token, expiresAt, fullName: gotName };
   }
-  const contents = String(json?.permissions?.contents || "").trim().toLowerCase();
-  if (contents !== "write") {
-    return { ok: false, reason: "contents_write_required", token, expiresAt, fullName: gotName };
+  for (const [name, level] of Object.entries(permissions)) {
+    if (String(json?.permissions?.[name] || "").trim().toLowerCase() !== level) {
+      return { ok: false, reason: `${name}_${level}_required`, token, expiresAt, fullName: gotName };
+    }
   }
   return { ok: true, reason: null, token, expiresAt, fullName: gotName };
 }
+
+const CONTENTS_WRITE = Object.freeze({ contents: "write" });
+/** A pull request token: it opens pull requests and cannot push. GitHub
+ *  refuses a pull request whose token cannot read both refs ("not all refs
+ *  are readable"), hence contents:read. */
+export const PULL_REQUESTS_WRITE = Object.freeze({ pull_requests: "write", contents: "read" });
 
 export async function mintInstallationToken({
   appId,
@@ -299,6 +310,7 @@ export async function mintInstallationToken({
   repositoryIds,
   catalogRepositoryId,
   catalogRepo,
+  permissions = CONTENTS_WRITE,
   nowMs = Date.now(),
   fetchImpl = null,
 } = {}) {
@@ -320,7 +332,7 @@ export async function mintInstallationToken({
     method: "POST",
     path: `/app/installations/${installationId}/access_tokens`,
     auth: `Bearer ${jwt}`,
-    body: { repository_ids: parsed.ids, permissions: { contents: "write" } },
+    body: { repository_ids: parsed.ids, permissions: { ...permissions } },
     fetchImpl,
   });
   if (posted.status === 0) {
@@ -340,6 +352,7 @@ export async function mintInstallationToken({
     json: posted.json,
     catalogRepositoryId,
     catalogRepo: wantName,
+    permissions,
   });
   if (!pinned.ok) {
     if (pinned.token) {
@@ -447,5 +460,31 @@ export class GithubAppMinter {
     const token = this.#token;
     if (!token) return { ok: false, reason: "unknown_token" };
     return invalidateInstallationToken(token, { fetchImpl: this.#fetchImpl });
+  }
+
+  /** One call to api.github.com with a token of its own, minted with only
+   *  `permissions` on the catalog repo and invalidated after; the push
+   *  token is not used. */
+  async callOnce(permissions, { method, path, body = null, repo }) {
+    if (this.#repositoryId == null) return { ok: false, reason: "repository_ids_required" };
+    const minted = await mintInstallationToken({
+      appId: this.#appId,
+      installationId: this.#installationId,
+      privateKey: this.#privateKey,
+      repositoryIds: [this.#repositoryId],
+      catalogRepositoryId: this.#repositoryId,
+      catalogRepo: this.#catalogRepo,
+      permissions,
+      nowMs: this.#now(),
+      fetchImpl: this.#fetchImpl,
+    });
+    if (!minted.ok) return { ok: false, reason: minted.reason, detail: minted.detail || "" };
+    try {
+      if (!namesMatch(minted.fullName, catalogFullName(repo))) return { ok: false, reason: "repository_id_name_mismatch" };
+      const answer = await githubApi({ method, path, auth: `Bearer ${minted.token}`, body, fetchImpl: this.#fetchImpl });
+      return { ok: true, reason: null, answer, repo: minted.fullName };
+    } finally {
+      await invalidateInstallationToken(minted.token, { fetchImpl: this.#fetchImpl });
+    }
   }
 }

@@ -48,6 +48,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { GITHUB_CREDENTIAL_HANDLE } from "./effect_grant.js";
+import { PULL_REQUESTS_WRITE, githubRefusal } from "./github_app_token.js";
+import { pullRequestDigest, pullRequestTextRefusal } from "./pull_request.js";
 
 export const TEST_TICKET = "tkt_test";
 const TICKET_TTL_MS = 60 * 1000;
@@ -467,6 +469,71 @@ async function handleTicket(req, res, vault, broker = null) {
   sendJson(res, 200, { ok: true, ticket: issued.ticket, handle: issued.handle });
 }
 
+export const PULL_REQUEST_PATH = "/pull-request";
+const MAX_PULL_REQUEST_BODY = 64 * 1024;
+const SAFE_NWO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+/**
+ * POST /pull-request {approval_id, repo, base, head, title, body}: opens that
+ * one pull request once the broker says an approval approved exactly it
+ * (checkPullRequest), with a token minted for it alone, pull_requests:write
+ * and contents:read, nothing else. Without a broker nothing vouches for the approval, so it
+ * is refused. Answers {ok, number, html_url} or {ok: false, reason}.
+ */
+async function handlePullRequest(req, res, minter, broker) {
+  if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method" });
+  if (!broker) return sendJson(res, 403, { ok: false, reason: "pull_request_needs_broker" });
+  if (typeof minter?.callOnce !== "function") return sendJson(res, 404, { ok: false, reason: "not_found" });
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > MAX_PULL_REQUEST_BODY) return sendJson(res, 413, { ok: false, reason: "too_large" });
+    chunks.push(c);
+  }
+  let ask;
+  try {
+    ask = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch {
+    return sendJson(res, 400, { ok: false, reason: "invalid_request" });
+  }
+  const fields = ["approval_id", "repo", "base", "head", "title"];
+  if (!ask || fields.some((k) => typeof ask[k] !== "string" || !ask[k])) return sendJson(res, 400, { ok: false, reason: "invalid_request" });
+  const body = typeof ask.body === "string" ? ask.body : "";
+  const textRefusal = pullRequestTextRefusal({ title: ask.title, body });
+  if (textRefusal) return sendJson(res, 400, { ok: false, reason: textRefusal });
+  const pr = { repo: ask.repo, base: ask.base, head: ask.head, title: ask.title, body };
+  const checked = await broker({
+    op: "ticket.check",
+    purpose: "pull_request",
+    approval_id: ask.approval_id,
+    repo: pr.repo,
+    base: pr.base,
+    head: pr.head,
+    digest: pullRequestDigest(pr),
+  });
+  const scope = checked?.scope;
+  if (!checked?.ok || scope?.purpose !== "pull_request" || !SAFE_NWO.test(String(scope.repo || ""))) {
+    return sendJson(res, 403, { ok: false, reason: checked?.error || "broker_refused" });
+  }
+  const out = await minter.callOnce(PULL_REQUESTS_WRITE, {
+    method: "POST",
+    path: `/repos/${scope.repo}/pulls`,
+    body: { title: pr.title, body: pr.body, head: scope.head, base: scope.base },
+    repo: scope.repo,
+  });
+  if (!out.ok) {
+    if (out.detail) console.error(`[credential-proxy] pull request ${ask.approval_id}: ${out.reason} ${out.detail}`);
+    return sendJson(res, 502, { ok: false, reason: out.reason });
+  }
+  const answer = out.answer;
+  if (answer?.status !== 201 || !Number.isInteger(answer.json?.number)) {
+    console.error(`[credential-proxy] pull request ${ask.approval_id}: GitHub ${githubRefusal(answer)}`);
+    return sendJson(res, 502, { ok: false, reason: "github_refused", status: answer?.status ?? 0, detail: githubRefusal(answer) });
+  }
+  return sendJson(res, 200, { ok: true, number: answer.json.number, html_url: String(answer.json.html_url || "") });
+}
+
 async function handleRevoke(req, res, vault) {
   if (req.method !== "POST") {
     sendJson(res, 405, { ok: false, reason: "method" });
@@ -742,6 +809,12 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
         .catch(() => {
           if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
         });
+      return;
+    }
+    if (url === PULL_REQUEST_PATH) {
+      handlePullRequest(req, res, minter, broker).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+      });
       return;
     }
     const route = url === "/revoke" || url.startsWith("/revoke?") ? handleRevoke : handleTicket;
@@ -1080,6 +1153,62 @@ export function deskHeadersHttp(ticketSock, ask, { timeoutMs = DESK_HEADERS_TIME
           }
           const ok = res.statusCode === 200 && json.ok === true && json.headers && typeof json.headers === "object";
           resolve(ok ? { ok: true, headers: json.headers } : { ok: false, reason: typeof json.reason === "string" ? json.reason : "proxy_refused" });
+        });
+      },
+    );
+    req.on("error", () => resolve({ ok: false, reason: "no_proxy" }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, reason: "no_proxy" });
+    });
+    req.end(body);
+  });
+}
+
+const PULL_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * The gateway's ask to open one approved pull request (/pull-request):
+ * {approval_id, repo, base, head, title, body}. Resolves {ok, number,
+ * html_url} or {ok: false, reason, status?, detail?}; never rejects.
+ */
+export function openPullRequestHttp(ticketSock, ask, { timeoutMs = PULL_REQUEST_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const sock = String(ticketSock || "").trim();
+    if (!sock) {
+      resolve({ ok: false, reason: "no_proxy" });
+      return;
+    }
+    const body = JSON.stringify(ask);
+    const req = http.request(
+      {
+        socketPath: sock,
+        path: PULL_REQUEST_PATH,
+        method: "POST",
+        agent: false,
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let json = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          } catch {
+            /* not JSON */
+          }
+          if (res.statusCode === 200 && json.ok === true && Number.isInteger(json.number)) {
+            resolve({ ok: true, number: json.number, html_url: String(json.html_url || "") });
+            return;
+          }
+          resolve({
+            ok: false,
+            reason: typeof json.reason === "string" ? json.reason : "proxy_refused",
+            ...(Number.isInteger(json.status) ? { status: json.status } : {}),
+            ...(typeof json.detail === "string" ? { detail: json.detail.slice(0, 300) } : {}),
+          });
         });
       },
     );

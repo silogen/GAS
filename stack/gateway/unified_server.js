@@ -53,6 +53,7 @@ import {
   buildOutsideEgressEvent,
   buildDeskMcpEvent,
   buildFetchEvent,
+  buildPullRequestEvent,
   buildSessionDoorRefused,
   buildSearchEvent,
   buildSubagentEvent,
@@ -100,8 +101,10 @@ import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
 import { CLOSE_SERVICE_DESCRIPTION, OPEN_SERVICE_DESCRIPTION, createServiceTool, servicePortsOn } from "./service_tool.js";
 import { createWebFetch } from "./web_fetch.js";
+import { OPEN_PULL_REQUEST_TOOL, createPullRequestTool } from "./pull_request.js";
+import { grantsPullRequests } from "../shared/pull_request.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
-import { credentialTicketSock, deskHeadersHttp, personTokenHttp } from "../shared/credential_proxy.js";
+import { credentialTicketSock, deskHeadersHttp, openPullRequestHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
@@ -181,7 +184,7 @@ import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
-import { approverRuleFor, catalogRoleHelp } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
 import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -1676,6 +1679,25 @@ export function createUnifiedGateway({
     return null;
   }
 
+  // The github item granting pull requests that this turn holds
+  // (gateway/pull_request.js), with its lease's catalog row: a catalog
+  // child's label, else the one row that grants pull requests.
+  function pullRequestGrant() {
+    const leases = sink.leases?.();
+    const held = [{ lease_id: identity.turnLeaseId, label: null }, ...(identity.catalogAdmit?.authorities ?? [])];
+    const granting = (gatewayCatalog?.rows ?? []).filter((r) => (r.egress ?? []).some(grantsPullRequests));
+    for (const a of held) {
+      const lease = a?.lease_id ? leases?.get?.(a.lease_id) : null;
+      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
+      const item = (lease.egress ?? []).find(grantsPullRequests);
+      if (!item) continue;
+      const row = a.label ? granting.find((r) => r.label === a.label) : granting.length === 1 ? granting[0] : null;
+      if (!row) continue;
+      return { lease_id: a.lease_id, item, envelope: lease.envelope, egress: lease.egress ?? [], label: row.label, approver_rule: rowApprover(row) };
+    }
+    return null;
+  }
+
   // The search item this turn holds (gateway/web_search.js): on its lease, or
   // on one of its catalog children, while that lease is active.
   function searchGrant() {
@@ -2521,6 +2543,23 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
     onApproval: emitApproval,
     onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
+    log,
+  });
+  // open_pull_request (gateway/pull_request.js): offered when a catalog row grants pull requests.
+  const pullRequests = createPullRequestTool({
+    catalog: gatewayCatalog,
+    approver,
+    grantOf: pullRequestGrant,
+    approvalContext: () => ({
+      session: identity.session,
+      turn: currentTurn,
+      requester: requester(),
+      taint: taintSummary(identity.taint),
+    }),
+    emit: (record, phase = "result") =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildPullRequestEvent(identity, phase, record) }),
+    onApproval: emitApproval,
+    open: credentialTicketSock(sessionEnv) ? (ask) => openPullRequestHttp(credentialTicketSock(sessionEnv), ask) : null,
     log,
   });
   const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
@@ -3610,6 +3649,26 @@ export function createUnifiedGateway({
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });
+        },
+      );
+    }
+    if (pullRequests.offered) {
+      mcp.tool(
+        OPEN_PULL_REQUEST_TOOL,
+        "Open a pull request on the repository this work's catalog names, from a branch you pushed under its " +
+          "branch pattern (such as agent/fix-42) into the branch it names. Push the branch first. Each pull request " +
+          "waits for the developer or an approver, who sees its title and body whole; GAS opens it only once approved.",
+        {
+          head: z.string().describe("The branch you pushed, under the row's pattern, such as agent/fix-42."),
+          title: z.string().describe("One line, at most 256 characters."),
+          body: z.string().optional().describe("The description, in Markdown."),
+          base: z.string().optional().describe("The branch to merge into. Omit it: only the branch the row names is allowed."),
+        },
+        async ({ head, title, body, base }, extra) => {
+          await ensureSession();
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return pullRequests.call({ head, title, body: body ?? "", base }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
         },
       );
     }

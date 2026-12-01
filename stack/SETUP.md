@@ -205,6 +205,18 @@ token, so the read leg carries `contents:write` — one mint, one expiry, by
 choice. The mint 201 is the pin: `repositories[]` must be exactly that id and
 name, and returned `permissions` must contain `contents: write`. A GitHub
 outage or rate-limit fails a mint that a standing PAT would have unwrapped.
+A row whose github item has the `repo.pull_request` scope (the interactive
+catalog's Publish) also lets the agent open pull requests (`open_pull_request`)
+from a branch under its `refs` into its `ref`: grant the App Pull requests read
+and write too. Each pull request waits for the approver, who sees all of it
+and approves its digest; the approver records that with the broker, and the
+proxy's `/pull-request` (ticket socket) opens it only once the broker says
+that record approved exactly it, unspent, under a live lease whose row grants
+it. The proxy mints a token for that call alone, `pull_requests: write` and
+`contents: read` (GitHub refuses a pull request whose token cannot read both
+branches) and nothing else, and invalidates it after; the push token is not
+used. Without a
+broker the proxy opens none.
 `GATEWAY_PUBLISH_REPO`, if set, must agree with the catalog `owner/name`
 (https / ssh / `.git` forms are compared after normalization); disagreement
 is a refusal, not a rewrite. Fetch and push use
@@ -302,7 +314,7 @@ profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push (the developer's own, with `--self-approve WriteCapable`) |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -342,8 +354,11 @@ so their plans are the developer's within `--self-approve`
 includes the push itself, once the row names the repository it pushes to
 (`repo`, `remote`, `ref`, `repository_id`, as `--publish-repo` pins them) and
 with `--self-approve WriteCapable`: the agent's push then waits for the
-developer (`gas-ask approve`), and lands only where the row allows. Below
-`WriteCapable`, or with the row unpinned, a push stays an approver's. A
+developer (`gas-ask approve`), and lands only where the row allows. So does
+a pull request, which the agent asks for with `open_pull_request` from a
+branch it pushed under the row's `refs` (`agent/*`) into the pinned ref: each
+one is shown whole, title and body, and approved by its digest. Below
+`WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
 catalog of your own may say `self` only on a Publish row whose work leaving
 the host is all pushes, never a mail. A tainted session and a hold from a
 policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority

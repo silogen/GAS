@@ -65,6 +65,16 @@ function print(p, { whole = false } = {}) {
     else console.log(`    its row says approver: self; approve it with: gas-ask approve ${p.approval_id}`);
     return;
   }
+  if (p.kind === "pull_request") {
+    const pr = p.pull_request;
+    console.log(`${p.approval_id}  turn=${p.turn} pull request on ${shown(pr.repo)}, into ${shown(pr.base)} from ${shown(pr.head)} waiting ${age(p.requested_at)}`);
+    console.log(`    title: ${shown(pr.title)}`);
+    console.log(pr.body ? indent(pr.body, n) : "    (no body)");
+    if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
+    else if (whole) console.log(`    approve this pull request with: gas-ask approve ${p.approval_id} ${pr.digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-ask show ${p.approval_id}`);
+    return;
+  }
   console.log(`${p.approval_id}  turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
   console.log(indent(p.plan, n));
   if (p.self_approvable !== true) console.log(`    waits for an approver (${p.self_approvable}); you may deny it: gas-ask deny ${p.approval_id}`);
@@ -78,7 +88,14 @@ function watch({ notify }) {
     process.stdout.write("\x07");
     if (!notify) return;
     const start = shown(Array.from(String(p.question ?? "")).slice(0, 120).join(""));
-    const what = p.kind === "question" ? `question: ${start}` : p.kind === "turn" ? `turn held for ${shown(p.category ?? "?")}` : `plan needing ${shown(p.needs)}`;
+    const what =
+      p.kind === "question"
+        ? `question: ${start}`
+        : p.kind === "turn"
+          ? `turn held for ${shown(p.category ?? "?")}`
+          : p.kind === "pull_request"
+            ? `pull request into ${shown(p.pull_request?.base ?? "?")}`
+            : `plan needing ${shown(p.needs)}`;
     spawn("notify-send", ["GAS: your agent is waiting", what], { stdio: "ignore" }).on("error", () => {});
   };
   socket.on("error", (e) => {

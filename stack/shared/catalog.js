@@ -16,7 +16,7 @@ import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 import { SEARCH_AUDIENCE, normalizeSearchEgress } from "./web_search.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
-function parseRepositoryId(value) {
+export function parseRepositoryId(value) {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
     return value;
@@ -225,7 +225,8 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
-  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.refs || dest.repository_id);
+  // `refs` is a pattern, not a dest: a row may carry it before its repo is pinned.
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
   }
@@ -561,6 +562,9 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (scopes.includes("repo.pull_request") && audience !== "github") {
+      throw new Error(`catalog repo.pull_request is a github scope, not ${audience}`);
+    }
     if (audience === "file") {
       const slot = String(item?.slot || "").trim();
       const dest_root = String(item?.dest_root || "").trim();

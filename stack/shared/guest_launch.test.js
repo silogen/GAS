@@ -27,7 +27,7 @@ const GATING = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "t
 
 // What every launch allows from the gateway besides its openings: run, and
 // web_fetch and the file tools that tool_gating.env.sh always adds.
-const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__open_pull_request,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 // A bash that does not see this process's environment (WSL's, on Windows) cannot run these.
 const bash = spawnSync("bash", ["-c", 'echo "$GAS_BASH_PROBE"'], { encoding: "utf8", env: { ...process.env, GAS_BASH_PROBE: "ok" } });
 const haveBash = bash.status === 0 && bash.stdout.trim() === "ok";

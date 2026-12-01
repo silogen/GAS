@@ -68,6 +68,18 @@ function printProposal(p, { whole = false } = {}) {
     if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole, planDigest: p.plan_digest });
     return true;
   }
+  if (p.kind === "pull_request") {
+    const pr = p.pull_request;
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} pull request on ${shown(pr.repo)} waiting ${age(p.requested_at)}`);
+    console.log(`    into ${shown(pr.base)} from ${shown(pr.head)}`);
+    console.log(`    title: ${shown(pr.title)}`);
+    console.log(pr.body ? indent(pr.body, whole ? Infinity : 12) : "    (no body)");
+    if (pr.body_clipped) console.log("    (body clipped in this list)");
+    printRequester(p.requester);
+    if (whole) console.log(`    approve this pull request with: gas-approve approve ${p.approval_id} ${pr.digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
+    return true;
+  }
   if (p.kind === "packages") {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${shown(p.registry)} (${p.stage}) waiting ${age(p.requested_at)}`);
     const listed = whole ? p.packages : p.packages.slice(0, 20);

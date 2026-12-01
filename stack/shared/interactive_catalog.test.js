@@ -49,7 +49,9 @@ test("only Publish waits for an approver; Publish pushes, Research reads product
   const productionWeb = production.rows.find((r) => r.label === "Research").egress;
   assert.deepEqual(productionWeb.map((e) => e.audience), ["web"]);
   for (const row of catalog.rows) {
-    if (row.label === "Publish") assert.deepEqual(row.egress, [{ audience: "github", scopes: ["repo.push"] }]);
+    if (row.label === "Publish") {
+      assert.deepEqual(row.egress, [{ audience: "github", scopes: ["repo.push", "repo.pull_request"], refs: "agent/*" }]);
+    }
     else if (row.label === "Research") {
       assert.deepEqual(row.egress, productionWeb);
       assert.equal(row.approval, "allow");

@@ -946,6 +946,26 @@ names, with each written file's hash and each conflict's reason; null for an
 empty list). Sent for each pull that wrote, removed, or found a conflict not
 reported before. Lineage fields of the session. Never names or content.
 
+### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
+
+`open_pull_request` (`gateway/pull_request.js`). Each pull request is held
+for the approver (`axis.approval.pending` and `decided`, kind
+`pull_request`, with `pull_request` `repo`, `base`, `head`, `digest`; the
+approver is shown the title and body whole, and approves by `digest`).
+`axis.pull_request.intent` is written once it is approved, before the
+credential proxy is asked to open it; `axis.pull_request`, how the call
+ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
+the github item), `repo`, `base`, `head`, `digest`, `title_chars`,
+`body_chars`, `approval` (`approval_id`, `decision`, `approver`,
+`approver_role`), `decision` (`approved` on the intent; `opened` \|
+`refused` \| `failed`), and `reason` (a refusal: `no_grant`,
+`not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
+`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_title`,
+`bad_body`, `no_approver`, `not_approved`, `lease_changed`, `no_proxy`; a
+failure: the proxy's or the broker's reason), with `status` and `detail`
+(GitHub's status and message, credential shapes masked) on `failed`, and
+`number` and `url` on `opened`; `latency_ms`. Never the title or body.
+
 ### 3.10 `axis.catalog.admit`
 
 Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):
@@ -1082,9 +1102,14 @@ gateway hears of it, in the broker's own rows (§3.14):
   it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
-  (`requester_no_catalog`); the approval is then not recorded.
-- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
-  `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
+  (`requester_no_catalog`); the approval is then not recorded. A pull
+  request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
+  `digest`); one without them is `invalid_pull_request`, and a `requester`
+  one stands only on a row that says `self` and names its repository
+  (`requester_publish`). It never mints a turn (`approval_other_kind`).
+- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
+  or for a pull request the lease it was asked under), `use` (`turn` \|
+  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
@@ -1106,7 +1131,9 @@ sandbox was kept with the lease's work in it. `lease_id`, `sandbox`
 Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
-  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`. Kind
+  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`.
+  Purpose `pull_request` carries `approval_id` (`broker/checks.js`
+  checkPullRequest; a yes spends it). Kind
   `person` is the credential proxy asking before it hands a session a
   person's token for one request (`broker/checks.js` checkPersonLease):
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the

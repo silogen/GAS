@@ -9,7 +9,8 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write.
 
-import { egressHasAudience } from "../shared/catalog.js";
+import { egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
+import { pullRequestDest } from "../shared/pull_request.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
   ENVELOPE,
@@ -325,8 +326,11 @@ export function detachTerminal(sink, { session, lease_id, uid, sandbox_id, bytes
  *   push: the grant for command_id exists, is unspent and unexpired, and its
  *     publish and writer leases are ACTIVE. The scope returned is what the
  *     push must be: repo, ref, old tip and new commit.
+ *   pull_request: checkPullRequest.
  */
-export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { now = Date.now() / 1000 } = {}) {
+export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
+  const { purpose, command_id, campaign_id } = msg;
+  if (purpose === "pull_request") return checkPullRequest(sink, msg, { now });
   const cid = typeof command_id === "string" ? command_id : "";
   if (!cid) return refuse("invalid_scope");
   if (purpose === "fetch") {
@@ -369,6 +373,41 @@ export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { n
     };
   }
   return refuse("invalid_scope");
+}
+
+/**
+ * The credential proxy's question before it opens a pull request: approval
+ * `approval_id` approved exactly this one (repo, base, head and the digest
+ * of what it says), is unexpired and unspent, and the lease it was asked
+ * under is ACTIVE and holds a github item that grants pull requests into
+ * that base from that head. A yes spends the approval.
+ */
+export function checkPullRequest(sink, { approval_id, repo, base, head, digest } = {}, { now = Date.now() / 1000 } = {}) {
+  const id = typeof approval_id === "string" ? approval_id : "";
+  if (!id) return refuse("invalid_scope");
+  const rec = sink.approval(id);
+  if (!rec?.pull_request) return refuse("unknown_pull_request_approval");
+  if (rec.used_at) return refuse("approval_used");
+  if (now > rec.expires_at) return refuse("approval_expired");
+  const pr = rec.pull_request;
+  if (pr.repo !== repo || pr.base !== base || pr.head !== head || pr.digest !== digest) return refuse("not_what_was_approved");
+  const held = liveLease(sink, rec.held_lease_id);
+  if (!held.ok) return refuse(held.reason);
+  const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
+  if (!dest.ok) return refuse(dest.reason);
+  if (!namesMatch(dest.repo, repo) || dest.base !== base || !pushRefsAllow(dest.refs, head) || head === base) {
+    return refuse("outside_the_grant");
+  }
+  if (typeof sink.spendApprovalOnPullRequest !== "function" || !sink.spendApprovalOnPullRequest(id, now)) return refuse("approval_used");
+  return {
+    ok: true,
+    reason: null,
+    scope: { purpose: "pull_request", approval_id: id, repo: dest.repo, repository_id: dest.repository_id, base, head, digest },
+  };
+}
+
+function namesMatch(a, b) {
+  return String(a).toLowerCase() === String(b).toLowerCase();
 }
 
 /**

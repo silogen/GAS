@@ -36,7 +36,7 @@ const GATING = join(STACK, "scripts", "tool_gating.env.sh");
 
 // What every launch allows from the gateway besides its openings: run, and
 // web_fetch and the file tools that tool_gating.env.sh always adds.
-const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__open_pull_request,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 // The gateway's tools GAS's prompt names: the defaults, whatever this process has set.
 const DEFAULT_TOOLS = { GAS_FILE_TOOLS: "", GAS_REGISTRY_HOP: "", GAS_MCP_SERVER_NAME: "", SANDBOX_SOCKET: "", SANDBOX_PROFILE: "" };
 const FILE_TOOL_NAMES = { read: "mcp__axis__read", write: "mcp__axis__write", edit: "mcp__axis__edit", glob: "mcp__axis__glob", grep: "mcp__axis__grep" };
