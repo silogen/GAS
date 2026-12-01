@@ -213,7 +213,8 @@ function sse(event, data) {
 /** Translate a full OpenAI SSE stream (as a string) into the Anthropic SSE event
  *  sequence Claude Code expects. Accumulates text + tool_call argument deltas and
  *  replays them as Anthropic content_block events. Returns the Anthropic SSE
- *  string. (Buffered translation: the proxy already tees the whole upstream body
+ *  string; a stream that carried an error event becomes message_start and an
+ *  Anthropic error event, with `meta.failed` set. (Buffered translation: the proxy already tees the whole upstream body
  *  for telemetry, so we translate after collection rather than mid-flight — simpler
  *  and correct for the A/B; latency is unaffected because Lemonade is the bottleneck.) */
 export function openAISSEtoAnthropic(raw, requestedModel, meta) {
@@ -224,6 +225,8 @@ export function openAISSEtoAnthropic(raw, requestedModel, meta) {
   let completionTokens = 0;
   let finish = "stop";
   let msgId = id("msg_");
+  let failed = false;
+  let error = null;
 
   for (const line of String(raw).split("\n")) {
     const t = line.trim();
@@ -235,6 +238,13 @@ export function openAISSEtoAnthropic(raw, requestedModel, meta) {
       evt = JSON.parse(payload);
     } catch {
       continue;
+    }
+    // llama.cpp reports some failures after its 200 (a chat template that
+    // refuses the messages) as an error event in the stream.
+    if (evt.error != null && evt.error !== false) {
+      failed = true;
+      error = evt.error;
+      break;
     }
     if (evt.id) msgId = evt.id;
     if (evt.usage) {
@@ -272,6 +282,15 @@ export function openAISSEtoAnthropic(raw, requestedModel, meta) {
       usage: { input_tokens: promptTokens, output_tokens: 0 },
     },
   });
+
+  if (failed) {
+    const given = typeof error === "string" ? error : error?.message;
+    const message = typeof given === "string" && given ? given : "the local model server reported an error";
+    if (meta && typeof meta === "object") {
+      Object.assign(meta, { completionText: "", promptTokens, completionTokens, stopReason: null, failed: true, error: message });
+    }
+    return out + sse("error", { type: "error", error: { type: "api_error", message } });
+  }
 
   let blockIndex = 0;
   if (text) {

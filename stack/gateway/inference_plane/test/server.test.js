@@ -360,6 +360,31 @@ test("a translated stream starts at once and pings while the OpenAI stream is re
   }
 });
 
+test("a translated 200 stream that carries an error reaches the harness as an error and the ledger as decision=unknown", async () => {
+  for (const [error, message] of [
+    ['{"code":500,"message":"System message must be at the beginning.","type":"server_error"}', "System message must be at the beginning\\."],
+    ['{"message":""}', "the local model server reported an error"],
+  ]) {
+    await withProxy({
+      upstreamHandler: (req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: {"error":${error}}\n\n`);
+      },
+      extraEnv: { LEMON_TRANSLATE_LOCAL: "1", GAS_SSE_PING_MS: "0" },
+      run: async ({ port, readEvents }) => {
+        const resp = await postJson(port, "/v1/messages", { model: "claude-opus-4-8", stream: true, messages: [{ role: "user", content: "say ok" }] });
+        assert.equal(resp.status, 200);
+        assert.match(resp.body, new RegExp(`event: error\\ndata: \\{"type":"error","error":\\{"type":"api_error","message":"${message}"\\}\\}`));
+        assert.doesNotMatch(resp.body, /message_stop/);
+        await new Promise((r) => setTimeout(r, 200));
+        const call = (await readEvents()).find((e) => e.event === "llm.request");
+        assert.equal(call.decision, "unknown", error);
+        assert.equal(call.result.status, 200);
+      },
+    });
+  }
+});
+
 test("non-message path is forwarded without emitting an event", async () => {
   await withProxy({
     upstreamHandler: (req, res) => {
