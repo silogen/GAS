@@ -48,7 +48,7 @@ import { checkAuthorityFiles } from "../shared/authority_files.js";
 import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
 import { authorityCatalog } from "../shared/authority_epoch.js";
 import { policyTracker } from "../shared/policy_versions.js";
-import { brokerProductionGuard, catalogPathFromEnv, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
+import { brokerProductionGuard, catalogPathFromEnv, gasProfile, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
@@ -181,8 +181,9 @@ export async function startBroker({
 } = {}) {
   if (!dbPath) throw new Error("broker: no ledger path");
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
-  const production = isProduction(env);
-  log(`profile=${production ? "production" : "dev"}`);
+  const profile = gasProfile(env);
+  const production = profile === "production";
+  log(`profile=${profile}`);
   const guard = brokerProductionGuard(env);
   if (!guard.ok) throw new Error(`broker: GAS_PROFILE=production refused: ${guard.reasons.join("; ")}`);
   const sink = new SqliteSink({ dbPath });

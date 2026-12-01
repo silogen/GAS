@@ -149,12 +149,19 @@ require_envelope_policies_load() {
 # Catalog is the authority alphabet. Pin it the same way as AXIS yaml (H10).
 require_catalog_digest() {
   local here catalog pin expected required
+  case "${GAS_PROFILE:-}" in
+    production) required=1 ;;
+    ""|dev) required=0 ;;
+    *)
+      echo "[policy-digest] FATAL: GAS_PROFILE=\"${GAS_PROFILE}\" is not a profile: set production or dev, or leave it unset for dev" >&2
+      return 1
+      ;;
+  esac
+  echo "[policy-digest] profile=${GAS_PROFILE:-dev}" >&2
   if [ -n "${GAS_AUTHORITY_MANIFEST:-}" ]; then require_authority_manifest; return; fi
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   catalog="${AXIS_CATALOG:-$here/../catalog/deskside.catalog.json}"
   pin="${AXIS_CATALOG_DIGEST:-${catalog%.json}.digest}"
-  required=0
-  if [ "${GAS_PROFILE:-}" = "production" ]; then required=1; fi
   if [ ! -f "$catalog" ]; then
     echo "[policy-digest] FATAL: catalog not found ($catalog)" >&2
     return 1

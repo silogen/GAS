@@ -12,7 +12,7 @@ export const PROFILES = Object.freeze(["dev", "production"]);
 /** "dev" or "production"; throws on any other GAS_PROFILE. */
 export function gasProfile(env = process.env) {
   const value = String(env?.GAS_PROFILE ?? "").trim();
-  if (value === "" || value === "dev") return "dev";
-  if (value === "production") return "production";
+  if (value === "") return "dev";
+  if (PROFILES.includes(value)) return value;
   throw new Error(`GAS_PROFILE=${JSON.stringify(value)} is not a profile: set production or dev, or leave it unset for dev`);
 }

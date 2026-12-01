@@ -32,13 +32,14 @@ function readPin(path) {
 }
 
 export function startGate(env = process.env, stack = resolve(dirname(fileURLToPath(import.meta.url)), "..")) {
-  let production;
+  let profile;
   try {
-    production = gasProfile(env) === "production";
+    profile = gasProfile(env);
   } catch (e) {
     return { ok: false, problems: [e.message], passed: [] };
   }
-  if (String(env.GAS_AUTHORITY_MANIFEST || "").trim()) return verifyAuthorityEnv(env);
+  const production = profile === "production";
+  if (String(env.GAS_AUTHORITY_MANIFEST || "").trim()) return { ...verifyAuthorityEnv(env), profile };
   const problems = [];
   const ok = [];
   const dir = env.AXIS_POLICY_DIR || join(stack, "platforms", "halo");
@@ -79,11 +80,12 @@ export function startGate(env = process.env, stack = resolve(dirname(fileURLToPa
     if (!expected || !digestsMatch(digestFile(catalog), expected)) problems.push("catalog digest mismatch");
     else ok.push(`catalog ${expected}`);
   }
-  return { ok: problems.length === 0, problems, passed: ok };
+  return { ok: problems.length === 0, problems, passed: ok, profile };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const g = startGate();
+  if (g.profile) console.error(`[policy-digest] profile=${g.profile}`);
   for (const l of g.passed) console.error(`[policy-digest] OK ${l}`);
   for (const l of g.problems) console.error(`[policy-digest] FATAL: ${l}`);
   if (!g.ok) {

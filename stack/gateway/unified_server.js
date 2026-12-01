@@ -3898,6 +3898,12 @@ function findChannelPreload(env, bin) {
 
 if (invokedAsMain()) {
   try {
+    gasProfile(process.env);
+  } catch (e) {
+    console.error(`[gateway] FAIL: ${e.message}`);
+    process.exit(2);
+  }
+  try {
     assertPlatformReady(process.env);
   } catch (e) {
     console.error("[gateway]", e.message);

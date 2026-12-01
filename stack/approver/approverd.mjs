@@ -49,6 +49,15 @@ if (gatewayUid && typeof process.getuid === "function" && process.getuid() === N
   process.exit(2);
 }
 
+let profile;
+try {
+  profile = gasProfile(env);
+} catch (e) {
+  console.error(`[approver] FAIL: ${e.message}`);
+  process.exit(2);
+}
+console.error(`[approver] profile=${profile}`);
+
 let readPeer = null;
 if (process.platform === "linux") {
   let bin;
@@ -75,8 +84,6 @@ if (!SELF_APPROVE.includes(selfApprove)) {
 
 let recordApproval;
 try {
-  const profile = gasProfile(env);
-  console.error(`[approver] profile=${profile}`);
   recordApproval = brokerApprovalRecorderFromEnv(env, { production: profile === "production" });
 } catch (e) {
   console.error(`[approver] FAIL: ${e.message}`);
