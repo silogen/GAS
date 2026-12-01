@@ -49,6 +49,7 @@ use crate::{Channel, RunnerConfig, RunnerError, ToolCommandSpec, ToolUser, Trans
 
 /// Run under AXIS by `sh -c`: enter the lease (`$0`), then become the server.
 const ENTER_LEASE_SCRIPT: &str = r#"cd -- "$0" && exec "$@""#;
+const ENV_PATH: &str = "/usr/bin/env";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HELLO: usize = 1024;
 /// Connections whose hello is still awaited; more are dropped at once.
@@ -195,7 +196,13 @@ impl Services {
             .open(dir.join(SERVICE_LOG_NAME))
             .map_err(|error| RunnerError::SpawnFailed(format!("service log: {error}")))?;
 
-        let mut inner = vec![SH_PATH.to_owned(), "-c".into(), ENTER_LEASE_SCRIPT.into(), lease_text];
+        // `axis run` passes on only the variables it knows, so the service's
+        // own are set inside the sandbox.
+        let mut inner = vec![ENV_PATH.to_owned()];
+        inner.push(format!("GAS_SERVICE_DIR={}", dir.display()));
+        inner.push(format!("GAS_SERVICE_SOCKET={}", socket.display()));
+        inner.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
+        inner.extend([SH_PATH.to_owned(), "-c".into(), ENTER_LEASE_SCRIPT.into(), lease_text]);
         inner.extend(argv);
         let mut spec = service_command(config, user, &policy_path, dir.clone(), inner);
         spec.env = env;
