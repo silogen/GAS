@@ -188,6 +188,13 @@ check expects. `--check` checks the rows it names against the installed
 catalog. It is read as `KEY=VALUE` lines, not run, and the environment cannot
 set its keys.
 
+CI checks each profile against the shipped catalog it names, with no desk
+(`test_catalog_profiles.py`, `lib/catalog_check.py --profile`): its rows
+exist under their labels, and `CATALOG_CODE_CHANGE_WAITS`,
+`CATALOG_PULL_REQUESTS` and the push row's approval agree with the catalog.
+A catalog change that breaks one fails in its own pull request; fix the
+change, or the profile with the docs it follows.
+
 | Key | Meaning |
 |---|---|
 | `CATALOG_SHIPPED` | The file in `$GAS_E2E_STACK/catalog/` the installed catalog matches, row by row (label, envelope, approval, approver, and egress apart from the repository `--publish-repo` pins) |

@@ -11,6 +11,14 @@ WRITE and PUSH are ROW:LABEL, the rows the catalog's profile has the prompts
 name (catalogs/*.env); each must be the installed catalog's row of that
 role_id. With PUSH_REPO, the PUSH row's github egress must name that
 repository. INSTALLED may be - for stdin (the installed catalog is root's).
+
+catalog_check.py --profile PROFILE CATALOG_DIR: does a profile (catalogs/*.env)
+fit the shipped catalog it names, with no desk? Its rows exist under their
+labels; CATALOG_CODE_CHANGE_WAITS says whether its write row waits for an
+approver; its push row waits for one; CATALOG_PULL_REQUESTS says whether that
+row's github egress opens pull requests from branches under a refs pattern.
+A catalog change that breaks what a profile says fails here, in its own pull
+request, and the change or the profile (and the docs it follows) is fixed.
 """
 import json
 import sys
@@ -67,7 +75,61 @@ def main(installed, shipped, write, push, push_repo=None):
     return 0
 
 
+def read_profile(path):
+    """KEY=VALUE lines, as run.sh reads them: comments and blank lines skipped."""
+    out = {}
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise ValueError(f"{path}: not a KEY=VALUE line: {line}")
+        out[key] = value
+    return out
+
+
+def profile_problems(profile, catalog_dir):
+    """What in a profile does not fit the shipped catalog it names, or []."""
+    p = read_profile(profile)
+    path = f"{catalog_dir}/{p.get('CATALOG_SHIPPED', '')}"
+    try:
+        have = rows(path)
+    except (OSError, ValueError, KeyError) as e:
+        return [f"CATALOG_SHIPPED: cannot read {path}: {e}"]
+    problems = []
+    found = {}
+    for key in ("WRITE", "PUSH"):
+        spec = f"{p.get(f'CATALOG_{key}_ROW', '')}:{p.get(f'CATALOG_{key}_LABEL', '')}"
+        row, _, label = spec.partition(":")
+        match = [r for r in have if str(r.get("role_id")) == row]
+        if len(match) != 1 or match[0].get("label") != label:
+            problems.append(f"CATALOG_{key}_ROW and _LABEL name row {spec}, which {path} does not have")
+        else:
+            found[key] = match[0]
+    if "WRITE" in found:
+        waits = "yes" if found["WRITE"].get("approval") == "require_approval" else "no"
+        if p.get("CATALOG_CODE_CHANGE_WAITS") != waits:
+            problems.append(f"CATALOG_CODE_CHANGE_WAITS={p.get('CATALOG_CODE_CHANGE_WAITS')}, but the "
+                            f"{found['WRITE'].get('label')} row's approval is {found['WRITE'].get('approval')}")
+    if "PUSH" in found:
+        push = found["PUSH"]
+        if push.get("approval") != "require_approval":
+            problems.append(f"the {push.get('label')} row's approval is {push.get('approval')}: a push waits for an approver")
+        github = [e for e in push.get("egress") or [] if isinstance(e, dict) and e.get("audience") == "github"]
+        opens = "yes" if any("repo.pull_request" in (e.get("scopes") or []) and e.get("refs") for e in github) else "no"
+        if p.get("CATALOG_PULL_REQUESTS") != opens:
+            problems.append(f"CATALOG_PULL_REQUESTS={p.get('CATALOG_PULL_REQUESTS')}, but the {push.get('label')} "
+                            f"row's github egress {'opens' if opens == 'yes' else 'opens no'} pull requests")
+    return problems
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--profile"] and len(sys.argv) == 4:
+        found = profile_problems(sys.argv[2], sys.argv[3])
+        for problem in found:
+            print(f"{sys.argv[2]}: {problem}")
+        sys.exit(1 if found else 0)
     if len(sys.argv) not in (5, 6):
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))

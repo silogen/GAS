@@ -1,0 +1,80 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+"""Each catalog profile (catalogs/*.env) fits the shipped catalog it names."""
+import json
+import pathlib
+import shutil
+import sys
+
+import pytest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import catalog_check  # noqa: E402
+
+CATALOGS = HERE.parent.parent / "stack" / "catalog"
+PROFILES = sorted((HERE / "catalogs").glob("*.env"))
+
+
+@pytest.mark.parametrize("profile", PROFILES, ids=lambda p: p.name)
+def test_profile_fits_its_shipped_catalog(profile):
+    assert catalog_check.profile_problems(profile, CATALOGS) == []
+
+
+def changed(tmp_path, profile_name, edit):
+    """The profile and a copy of its catalog with EDIT applied to its rows."""
+    profile = HERE / "catalogs" / profile_name
+    shipped = catalog_check.read_profile(profile)["CATALOG_SHIPPED"]
+    d = json.loads((CATALOGS / shipped).read_text())
+    rows = {r["label"]: r for r in d["rows"]}
+    edit(rows)
+    (tmp_path / shipped).write_text(json.dumps(d))
+    return catalog_check.profile_problems(profile, tmp_path)
+
+
+def test_a_write_row_that_starts_to_wait_fails(tmp_path):
+    def edit(rows):
+        rows["Development"]["approval"] = "require_approval"
+    assert any("CATALOG_CODE_CHANGE_WAITS" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_a_write_row_that_stops_waiting_fails(tmp_path):
+    def edit(rows):
+        rows["Remediation"]["approval"] = "allow"
+    assert any("CATALOG_CODE_CHANGE_WAITS" in p for p in changed(tmp_path, "production.env", edit))
+
+
+def test_a_push_that_stops_waiting_fails(tmp_path):
+    def edit(rows):
+        rows["Publish"]["approval"] = "allow"
+    assert any("a push waits" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_a_push_row_without_pull_requests_fails(tmp_path):
+    def edit(rows):
+        rows["Publish"]["egress"][0]["scopes"] = ["repo.push"]
+    assert any("CATALOG_PULL_REQUESTS" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_pull_requests_with_no_refs_pattern_fail(tmp_path):
+    def edit(rows):
+        rows["Publish"]["egress"][0].pop("refs")
+    assert any("CATALOG_PULL_REQUESTS" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_a_push_row_that_starts_pull_requests_fails(tmp_path):
+    def edit(rows):
+        rows["Publish"]["egress"][0].update(scopes=["repo.push", "repo.pull_request"], refs="agent/*")
+    assert any("CATALOG_PULL_REQUESTS" in p for p in changed(tmp_path, "production.env", edit))
+
+
+def test_a_renamed_row_fails(tmp_path):
+    def edit(rows):
+        rows["Publish"]["label"] = "Release"
+    assert any("CATALOG_PUSH_ROW" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_a_missing_catalog_fails(tmp_path):
+    shutil.copy(HERE / "catalogs" / "interactive.env", tmp_path / "p.env")
+    assert any("cannot read" in p for p in catalog_check.profile_problems(tmp_path / "p.env", tmp_path))
