@@ -66,6 +66,11 @@ cat > "$OUT/axis" <<'EOF'
 echo "stub-axis: not executed"
 EOF
 chmod +x "$OUT/record.sh" "$OUT/rogue_mcp.sh" "$OUT/axis"
+# Every mode's axis server is the stdio connector (run_mode), so GAS's prompt
+# names run alone; axis_isolation_flags runs before a mode writes its own config.
+printf '{"mcpServers":{"axis":{"command":"node","args":["%s"]}}}' "$STACK/gateway/tool_plane/server.js" > "$OUT/connector.mcp.json"
+# shellcheck disable=SC2034  # read by axis_gas_prompt
+AXIS_MCP_CONFIG="$OUT/connector.mcp.json"
 
 # hooks_block MATCHER OUTFILE [async]: the "hooks" value recording to OUTFILE.
 hooks_block() {

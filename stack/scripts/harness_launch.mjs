@@ -15,7 +15,8 @@
 // and, when the memory passed the screen, GAS_PROJECT_MEMORY_FILE (mode 600).
 // GAS_HARNESS_PROMPT=gas sets GAS_SYSTEM_PROMPT_FILE, GAS's prompt, which names
 // --prompt-cwd DIR (the directory the harness runs in: a guest's own, for the
-// harness in the session VM), else --workdir; GAS_SKILLS=on
+// harness in the session VM), else --workdir, and the gateway's tools the
+// launch offers (GAS_FILE_TOOLS, GAS_REGISTRY_HOP; promptTools); GAS_SKILLS=on
 // sets GAS_SKILLS_STATE and, when the set passed every check, GAS_SKILLS_FILE,
 // its list; GAS_DEVELOPER_SKILLS=on sets GAS_DEVELOPER_SKILLS_STATE and, when
 // at least one of the developer's skills passed, GAS_DEVELOPER_SKILLS_FILE.
@@ -28,9 +29,10 @@
 // in the record and says where it stands (shared/harness_release.js); the
 // gateway is what refuses one.
 //
-//   node stack/scripts/harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD]
+//   node stack/scripts/harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD] [--mcp-config FILE]
 //
-// prints GAS's prompt for a launch in DIR, for a probe that launches the same way.
+// prints GAS's prompt for a launch in DIR, for a probe that launches the same way
+// (through the server FILE names, as plan reads it).
 //
 // A work's memory commit is pinned in the Claude Code config directory of its
 // conversation: CLAUDE_CONFIG_DIR as work_conversation.mjs planned it, or, for
@@ -49,9 +51,11 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
 import { approvalClientFromEnv } from "../gateway/approval_client.js";
+import { fileToolsOn, fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
 import { developerSkillsConfig, planDeveloperSkills } from "../shared/developer_skills.js";
 import { isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
+import { FILE_TOOLS } from "../shared/ingress.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
 import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
 import { isCommitId, pinPath, pinWork, planProjectMemory } from "../shared/project_memory.js";
@@ -69,8 +73,40 @@ function today() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/** The run tool's name as an MCP harness shows it. */
-const runTool = (env) => `mcp__${String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis"}__run`;
+/** A gateway tool's name as an MCP harness shows it. */
+const toolName = (env, tool) => `mcp__${String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis"}__${tool}`;
+
+/**
+ * Whether the axis server of an MCP config is the stdio connector, which
+ * serves run alone: a command that runs gateway/tool_plane/server.js. Any
+ * other command, such as gateway/mcp_stdio_bridge.js, mirrors the unified
+ * gateway's tools.
+ */
+function servesRunAlone(config) {
+  const axis = config?.mcpServers?.axis;
+  if (!axis?.command) return false;
+  const argv = [axis.command, ...(Array.isArray(axis.args) ? axis.args : [])];
+  return argv.some((a) => /(^|[\\/])tool_plane[\\/]server\.js$/.test(String(a)));
+}
+
+/**
+ * The gateway's tools GAS's prompt names, as tool_gating.env.sh allows them:
+ * run; the file tools unless GAS_FILE_TOOLS=off, and only where the gateway
+ * would offer them (fileToolsRunnable: host AXIS needs python3); install_packages
+ * with GAS_REGISTRY_HOP=on, which the gateway does not serve on Windows.
+ * Through the stdio connector, run alone. A GAS_FILE_TOOLS the gateway would
+ * not start with stops the plan.
+ */
+function promptTools(env, { runAlone = false } = {}) {
+  const files = fileToolsOn(env) && fileToolsRunnable(env);
+  const tools = { runTool: toolName(env, "run"), fileTools: null, installTool: null };
+  if (runAlone) return tools;
+  if (files) tools.fileTools = Object.fromEntries(FILE_TOOLS.map((t) => [t, toolName(env, t)]));
+  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && process.platform !== "win32") {
+    tools.installTool = toolName(env, "install_packages");
+  }
+  return tools;
+}
 
 /** The work-root of a presented lease, read-only; the lease itself when the ledger cannot say. */
 function workRoot(auditDb, leaseId) {
@@ -120,7 +156,15 @@ async function main(argv) {
     return at >= 0 ? rest[at + 1] : undefined;
   };
   if (command === "prompt") {
-    process.stdout.write(gasSystemPrompt({ cwd: resolve(opt("--cwd") || process.cwd()), date: opt("--date") || today(), runTool: runTool(process.env) }));
+    let tools;
+    try {
+      const config = opt("--mcp-config") ? JSON.parse(readFileSync(opt("--mcp-config"), "utf8")) : null;
+      tools = promptTools(process.env, { runAlone: servesRunAlone(config) });
+    } catch (e) {
+      console.error(`[harness-launch] ${e.message}`);
+      return 2;
+    }
+    process.stdout.write(gasSystemPrompt({ cwd: resolve(opt("--cwd") || process.cwd()), date: opt("--date") || today(), ...tools }));
     return 0;
   }
   const mcpConfig = opt("--mcp-config");
@@ -129,7 +173,7 @@ async function main(argv) {
   if (command !== "plan" || (rest.includes("--mcp-config") && !mcpConfig) || (rest.includes("--prompt-cwd") && !opt("--prompt-cwd")?.startsWith("/"))) {
     console.error(
       "usage: harness_launch.mjs plan [--workdir DIR] [--prompt-cwd /DIR] [--mcp-config FILE] [--out DIR] [--record FILE] [--harness NAME --harness-version TEXT]\n" +
-        "       harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD]",
+        "       harness_launch.mjs prompt [--cwd DIR] [--date YYYY-MM-DD] [--mcp-config FILE]",
     );
     return 2;
   }
@@ -145,7 +189,11 @@ async function main(argv) {
   try {
     ({ mode: toolMode, tools } = harnessTools(env));
     memoryMode = projectMemoryMode(env);
-    prompt = planPrompt(env, { cwd: promptCwd, date: opt("--date") || today(), runTool: runTool(env) });
+    prompt = planPrompt(env, {
+      cwd: promptCwd,
+      date: opt("--date") || today(),
+      ...promptTools(env, { runAlone: servesRunAlone(config) }),
+    });
     skillsConfig(env);
     developerSkillsConfig(env);
   } catch (e) {

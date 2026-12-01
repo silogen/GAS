@@ -1987,6 +1987,47 @@ test("refusals: a command that ran and failed ends with its envelope; one that s
   }
 });
 
+test("refusals: where the gateway serves install_packages, any failed command outside a ReadOnly turn names it, whatever the command", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-install-tool-"));
+  try {
+    const run = ({ code = 1, command = "pip install requests", envelope = ENVELOPE.ExecuteLocal, taint = null, held = null, installTool = "install_packages" } = {}) => {
+      const id = identity("sess-install-tool");
+      id.lineage.envelope = envelope;
+      if (taint) id.taint = taint;
+      if (held) id.held = held;
+      const stderr = code ? "Could not resolve host" : "";
+      return handleRun({
+        command,
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        installTool,
+        exec: async () => ({ code, stdout: "out", stderr, stdoutRaw: "out", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    const last = async (opts) => (await run(opts)).mcpText.split("\n").at(-1);
+    const hint = "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages]";
+    for (const command of ["pip install requests", "python -m pytest", "apt-get install -y jq"]) assert.equal(await last({ command }), hint, command);
+    assert.equal(await last({ envelope: ENVELOPE.WriteCapable }), "[envelope WriteCapable: no network; install_packages installs Python and npm packages]");
+    assert.equal(
+      await last({ taint: taintBy("mcp__qa__ask", ["outside_source"]) }),
+      "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
+    );
+    // Refused cases: no note where the tool would be refused or is not served, and none on success.
+    assert.equal(await last({ envelope: ENVELOPE.ReadOnly }), "[envelope ReadOnly: read-only workspace, no network]", "a ReadOnly turn's install_packages is refused");
+    assert.equal(
+      await last({ envelope: ENVELOPE.ReadOnly, held: { turn: 3, envelope: "WriteCapable", category: null, state: "denied", since: 1793768891.5 } }),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+    );
+    assert.equal(await last({ installTool: null }), "[envelope ExecuteLocal: no network]", "without the registry hop nothing is named");
+    assert.equal((await run({ code: 0 })).mcpText, "out\n[exit 0]");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: in a held turn a failed command names the hold, and says to wait only while it is pending", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-held-turn-"));
   try {

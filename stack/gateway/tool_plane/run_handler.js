@@ -279,8 +279,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint, held, classification = null }, outside = []) {
+function failedRunText(text, result, { envelope, taint, held, classification = null, installTool = null }, outside = []) {
   if (result?.code === 0) return text;
+  // Whatever the command was: its text says nothing reliable about why it
+  // failed. A ReadOnly turn's install_packages is refused, so it is not named.
+  const limit = installTool && envelope !== ENVELOPE.ReadOnly ? `${ENVELOPE_LIMIT[envelope]}; ${installTool} installs Python and npm packages` : ENVELOPE_LIMIT[envelope];
   const where = outside.length
     ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox${held ? ", and no approval changes that" : ""}: ` +
       "each call runs in this work's workspace, its current directory, and not in the harness's own working directory: " +
@@ -289,7 +292,7 @@ function failedRunText(text, result, { envelope, taint, held, classification = n
   // Waiting on the hold would not help a call that named such a path.
   if (outside.length) held = null;
   if (!envelope) return `${text}${where}`;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
+  return `${text}\n[envelope ${envelope}: ${limit}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
 }
 
 // The same inside the sandbox as outside it, so naming one is no host path.
@@ -405,6 +408,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   rulesDigest?: string | null,
  *   native?: { tool: string, toolUseId: string, argvSha256: string } | null,
  *   timeoutMs?: number | null,
+ *   installTool?: string | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
@@ -424,6 +428,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   the exact command and the argv the helper will run (argvSha256,
  *   session_sandbox.js sandboxArgvDigest); without such a receipt nothing
  *   runs, and an export or a push is left to the run tool.
+ *   installTool is install_packages when the gateway serves it: a command
+ *   that fails outside a ReadOnly turn says that it installs Python and npm packages.
  */
 export async function handleRun({
   command,
@@ -456,6 +462,7 @@ export async function handleRun({
   rulesDigest = null,
   native = null,
   timeoutMs = null,
+  installTool = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const launch = harnessLaunchFromEnv(env);
@@ -1225,6 +1232,6 @@ export async function handleRun({
     durable,
     receipt,
     outside,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder, outside),
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, { ...ranUnder, installTool }, outside),
   };
 }

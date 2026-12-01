@@ -197,12 +197,14 @@ axis_harness_prompt() {
 }
 
 # GAS's prompt for a launch here: the planned file (GAS_SYSTEM_PROMPT_FILE), or
-# the same text from harness_launch.mjs for a probe that has no plan.
+# the same text from harness_launch.mjs for a probe that has no plan. A launch
+# through an MCP config sets AXIS_MCP_CONFIG to it, so the prompt names the
+# tools that server serves (the stdio connector: run alone).
 axis_gas_prompt() {
   if [ -n "${GAS_SYSTEM_PROMPT_FILE:-}" ]; then
     cat "$GAS_SYSTEM_PROMPT_FILE"
   else
-    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)"
+    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)" ${AXIS_MCP_CONFIG:+--mcp-config "$AXIS_MCP_CONFIG"}
   fi
 }
 

@@ -2933,6 +2933,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
+          installTool: registryTool && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -3194,6 +3195,8 @@ export function createUnifiedGateway({
           depth,
           canDelegate: delegation.enabled && depth < delegation.limits.depth,
           model: env.GAS_DELEGATE_MODEL || null,
+          fileTools: Boolean(sub.cfg.fileTools),
+          installPackages: Boolean(sub.installPackages),
         }),
         timeoutMs,
         maxChars: delegation.answerChars,
