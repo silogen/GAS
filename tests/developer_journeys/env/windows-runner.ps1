@@ -45,7 +45,10 @@ if (-not $Inner) {
   $log = Join-Path $work "inner.log"
   if (Test-Path $log) { Get-Content $log }
   $results = Join-Path $work "results.txt"
-  $failed = -not (Test-Path (Join-Path $work "done")) -or -not (Test-Path $results) -or
+  # Only a run that reached its last step says complete; one that stopped
+  # early has fewer results, all of which may be ok.
+  $state = if (Test-Path (Join-Path $work "done")) { (Get-Content (Join-Path $work "done") -Raw).Trim() } else { "" }
+  $failed = $state -ne "complete" -or -not (Test-Path $results) -or
     @(Get-Content $results | Where-Object { $_ -notmatch ' ok$' }).Count -gt 0
   if ($failed) {
     $logs = Join-Path $env:USERPROFILE ".gas\logs"
@@ -55,7 +58,8 @@ if (-not $Inner) {
     }
   }
   "=== results"
-  if (Test-Path $results) { Get-Content $results } else { "none: the inner run did not finish in 40 minutes" }
+  if (Test-Path $results) { Get-Content $results }
+  if (-not $state) { "the inner run did not finish in 40 minutes" } elseif ($state -ne "complete") { "the inner run $state" }
   if ($failed) { exit 1 }
   exit 0
 }
@@ -94,6 +98,7 @@ function RunSh([string]$desk, [string]$more) {
   & $Bash -lc "cd '$(Unix $Repo)' && tests/developer_journeys/run.sh --desk '$desk' $more"
 }
 
+$complete = $false
 try {
   $env:GITHUB_TOKEN = Get-Content (Join-Path $Inner "token") -Raw
   Set-Location $Repo
@@ -108,6 +113,9 @@ try {
     Step "run.sh, $c desk" 2 "runs no journey yet" { RunSh $mine "" }
     Step "gas.cmd stop" 0 "" { & $Gas stop }
   }
+  $complete = $true
+} catch {
+  Add-Content $log "stopped: $_"
 } finally {
-  Set-Content -Path (Join-Path $Inner "done") -Value "done"
+  Set-Content -Path (Join-Path $Inner "done") -Value $(if ($complete) { "complete" } else { "stopped before its last step (inner.log)" })
 }
