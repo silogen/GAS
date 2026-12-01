@@ -11,7 +11,8 @@
 //                   receipt, turn and catalog children, retire, publish
 //                   export, grant and consume).
 //   helper socket   the sandbox helper redeems a run receipt before each exec,
-//                   and a harness receipt before it starts the harness.
+//                   a harness receipt before it starts the harness, and a
+//                   service receipt before it starts a service.
 //   proxy socket    the credential proxy and the file hop check a ticket, an
 //                   apply or the root lease a person's token is asked under,
 //                   against live STATE.
@@ -64,6 +65,7 @@ import {
   liveLease,
   redeemHarness,
   redeemReceipt,
+  redeemService,
 } from "./checks.js";
 import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
@@ -293,6 +295,13 @@ export async function startBroker({
         harness_sha256: str(harness_sha256),
       }),
     }),
+    commitServiceStart: ({ identity: wire, service_sha256 }) => ({
+      ok: true,
+      result: writers.commitServiceStart(sink, {
+        identity: identityFromWire(wire),
+        service_sha256: str(service_sha256),
+      }),
+    }),
     "terminal.attach": (msg) => {
       const out = attachTerminal(sink, msg);
       if (!out.ok) log(`terminal attach to ${str(msg.sandbox_id) ?? "?"} by uid ${msg.uid ?? "?"} refused: ${out.reason}`);
@@ -456,6 +465,12 @@ export async function startBroker({
       const out = redeemHarness(sink, msg, { ttlS: receiptTtlS });
       if (!out.ok) log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
       return out.ok ? { ok: true, lease_id: out.lease_id } : { ok: false, error: out.reason };
+    },
+    "service.redeem": (msg) => {
+      writers.sweepAuthority(sink, env);
+      const out = redeemService(sink, msg, { env, ttlS: receiptTtlS });
+      if (!out.ok) log(`service receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      return out.ok ? { ok: true, lease_id: out.lease_id, policy_digest: out.policy_digest } : { ok: false, error: out.reason };
     },
   };
 

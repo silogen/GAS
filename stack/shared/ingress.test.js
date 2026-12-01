@@ -322,6 +322,13 @@ test("a tainted session keeps its web items beside the narrowed registry claim, 
   assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, { audience: "github", repo: "o/r" }] }), null);
 });
 
+test("a tainted session holds no services: the row's services item is over the cap and dropped", () => {
+  const services = { audience: "services", scopes: [] };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [services] }), true);
+  assert.deepEqual(egressForTaint([services]), []);
+  assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [services] }), null);
+});
+
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {
   assert.equal(ingressConfig({}).enabled, false);
   assert.equal(ingressConfig({}, { production: true }).enabled, true);

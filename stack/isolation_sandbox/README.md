@@ -534,8 +534,13 @@ command runs changes.
   harness receipt (`commitHarnessStart`, under the session's live lease) and
   the helper redeems it (`harness.redeem`) against the sha256 of the argv,
   env, cwd and MCP config it is about to start, and of whether it starts on
-  a terminal, not the terminal's size (`harness_digest`). Without
-  `broker`, execs and harness starts need no receipt
+  a terminal, not the terminal's size (`harness_digest`). A service start
+  is held the same way: a service receipt (`commitServiceStart`, under a
+  live lease with the catalog's `services` egress) that the helper redeems
+  (`service.redeem`) against the sha256 of the service's id, argv and env
+  (`service_digest`; the client's `serviceDigest`) and of the policy it runs
+  under, which the lease must be entitled to. Without
+  `broker`, execs, harness and service starts need no receipt
   (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted
   `run` with an empty workspace (`empty_workspace`). Its workspace source is

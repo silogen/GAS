@@ -32,6 +32,8 @@ import {
 } from "../../shared/lease_authority.js";
 import {
   HARNESS_RECEIPT_PREFIX,
+  SERVICE_RECEIPT_PREFIX,
+  SERVICES_AUDIENCE,
   attachTerminal as attachTerminalChecked,
   checkTerminal as checkTerminalChecked,
   detachTerminal as detachTerminalChecked,
@@ -45,7 +47,7 @@ import {
   grantsWithin,
   turnGrantFromCatalog,
 } from "../../shared/catalog_admit.js";
-import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
+import { egressHasAudience, normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
@@ -790,6 +792,54 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
       lease_epoch,
       identity: identity.identityBlock(),
       harness_sha256: digest,
+    });
+    return { ok: true, reason: null, command_id };
+  });
+}
+
+/**
+ * A receipt to start one service in the session's sandbox, from the lease
+ * the session is bound to. That lease must be ACTIVE with its whole chain, at
+ * the epoch the gateway holds, and hold the catalog's `services` egress. The
+ * receipt names that lease and the digest of exactly what will start (client
+ * serviceDigest); the helper redeems it, once, right before start_service,
+ * with the policy the service runs under.
+ *
+ * @returns {{ok:boolean, reason:string|null, command_id:string|null}}
+ */
+export function commitServiceStart(sink, { identity, service_sha256 } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitServiceStart({ identity, service_sha256 });
+  const refused = (reason) => ({ ok: false, reason, command_id: null });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return refused(LEASE_CODE.store_unavailable);
+  const lease_id = identity?.lineage?.lease_id;
+  const digest = String(service_sha256 || "").toLowerCase();
+  if (!identity?.session || !lease_id || !HARNESS_DIGEST.test(digest)) return refused(LEASE_CODE.invalid_op);
+  return sink.runInWriteTx(() => {
+    const live = liveLease(sink, lease_id);
+    if (!live.ok) return refused(live.reason);
+    const lease_epoch = Number(live.row.lease_epoch);
+    if (Number(identity.lineage.lease_epoch) !== lease_epoch) return refused("stale_epoch");
+    if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refused("no_services_egress");
+    const command_id = `${SERVICE_RECEIPT_PREFIX}${identity.session}:${randomUUID()}`;
+    const handle_id = sink.insertHandleNested({
+      handle_id: randomUUID(),
+      lease_id,
+      tenant: identity.tenant,
+      fingerprint: digest,
+      command_id,
+      lease_epoch,
+      session: identity.session,
+    });
+    sink.insertEvent({
+      event: "axis.service.intent",
+      time: Date.now() / 1000,
+      command_id,
+      handle_id,
+      lease_id,
+      campaign_id: identity.lineage.campaign_id,
+      lease_epoch,
+      identity: identity.identityBlock(),
+      service_sha256: digest,
     });
     return { ok: true, reason: null, command_id };
   });
