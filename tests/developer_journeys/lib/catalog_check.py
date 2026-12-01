@@ -4,8 +4,9 @@
 # SPDX-License-Identifier: MIT
 """catalog_check.py INSTALLED SHIPPED WRITE PUSH [PUSH_REPO]: is the installed catalog the shipped one?
 
-Compares the rows' label, envelope and approval, so a catalog the installer
-pinned to a repository (--publish-repo) still matches the one it came from.
+Compares the rows' label, envelope, approval, approver and egress, leaving out
+the fields the installer adds when it pins a repository (--publish-repo), so a
+pinned catalog still matches the one it came from.
 WRITE and PUSH are ROW:LABEL, the rows the catalog's profile has the prompts
 name (catalogs/*.env); each must be the installed catalog's row of that
 role_id. With PUSH_REPO, the PUSH row's github egress must name that
@@ -30,13 +31,27 @@ def named(have, spec):
     return found[0]
 
 
+# What --publish-repo, --publish-repository-id and --publish-ref write into the github item.
+PINNED = {"repo", "remote", "ref", "repository_id"}
+
+
+def shape(r):
+    # The installer writes the catalog as GAS loads it, which adds empty lists ("scopes": []).
+    egress = [{k: v for k, v in e.items() if k not in PINNED and v != []} if isinstance(e, dict) else e
+              for e in r.get("egress") or []]
+    return {"label": r.get("label"), "envelope": r.get("envelope"), "approval": r.get("approval"),
+            "approver": r.get("approver"), "egress": egress}
+
+
 def main(installed, shipped, write, push, push_repo=None):
     have, want = rows(installed), rows(shipped)
-
-    def shape(rs):
-        return [(r.get("label"), r.get("envelope"), r.get("approval")) for r in rs]
-    if shape(have) != shape(want):
-        print(f"rows differ: installed {shape(have)}, {shipped} {shape(want)}")
+    if len(have) != len(want):
+        print(f"the installed catalog has {len(have)} rows, {shipped} {len(want)}")
+        return 1
+    differ = [(h, w) for h, w in zip(map(shape, have), map(shape, want)) if h != w]
+    for h, w in differ:
+        print(f"row {w['label']} differs: installed {json.dumps(h)}, {shipped} {json.dumps(w)}")
+    if differ:
         return 1
     if named(have, write) is None:
         return 1

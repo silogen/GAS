@@ -131,7 +131,7 @@ export GAS_E2E_LEDGER GAS_E2E_STACK GAS_E2E_PLATFORM GAS_E2E_HARNESS
 profile="catalogs/$GAS_E2E_CATALOG.env"
 [[ "$GAS_E2E_CATALOG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ -f "$E2E_HOME/$profile" ] \
   || die "no profile for GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile)"
-profile_keys=" CATALOG_SHIPPED CATALOG_CODE_CHANGE_WAITS CATALOG_WRITE_ROW CATALOG_WRITE_LABEL CATALOG_PUSH_ROW CATALOG_PUSH_LABEL "
+profile_keys=" CATALOG_SHIPPED CATALOG_CODE_CHANGE_WAITS CATALOG_WRITE_ROW CATALOG_WRITE_LABEL CATALOG_PUSH_ROW CATALOG_PUSH_LABEL CATALOG_PULL_REQUESTS "
 for k in $profile_keys; do printf -v "$k" '%s' ""; done
 while IFS= read -r line || [ -n "$line" ]; do
   [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
@@ -141,7 +141,9 @@ while IFS= read -r line || [ -n "$line" ]; do
   printf -v "$k" '%s' "$v"
 done < "$E2E_HOME/$profile"
 [[ "$CATALOG_SHIPPED" =~ ^[a-z0-9][a-z0-9.-]*\.json$ ]] || die "$profile: CATALOG_SHIPPED must name a file in \$GAS_E2E_STACK/catalog/"
-case "$CATALOG_CODE_CHANGE_WAITS" in yes | no) ;; *) die "$profile: CATALOG_CODE_CHANGE_WAITS must be yes or no" ;; esac
+for k in CATALOG_CODE_CHANGE_WAITS CATALOG_PULL_REQUESTS; do
+  case "${!k}" in yes | no) ;; *) die "$profile: $k must be yes or no" ;; esac
+done
 for k in CATALOG_WRITE_ROW CATALOG_PUSH_ROW; do [[ "${!k}" =~ ^[0-9]+$ ]] || die "$profile: $k must be a row's role_id"; done
 for k in CATALOG_WRITE_LABEL CATALOG_PUSH_LABEL; do [[ "${!k}" =~ ^[A-Za-z][A-Za-z\ ]*$ ]] || die "$profile: $k must be a row's label"; done
 

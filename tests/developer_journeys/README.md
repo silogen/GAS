@@ -37,7 +37,7 @@ which docs promise what it checks.
   (`LEMON_ROUTER=on`), Bedrock through a local LiteLLM
   (`FRONTIER_UPSTREAM=http://127.0.0.1:4000`), or Lemonade only.
 - For J10 and J11's push: a throwaway repository and a GitHub App installed on
-  it alone, given to the installer (`--github-app-*`, `--publish-repo`,
+  it alone, with Contents and Pull requests read and write, given to the installer (`--github-app-*`, `--publish-repo`,
   `--publish-ref`), and a desk clock that is not ahead of GitHub's. A desk
   even a second ahead cannot get the App's token, and nothing pushes (J10-1);
   `run.sh` warns when it is, and `results.md` gives the offset. Keep the
@@ -190,10 +190,11 @@ set its keys.
 
 | Key | Meaning |
 |---|---|
-| `CATALOG_SHIPPED` | The file in `$GAS_E2E_STACK/catalog/` the installed catalog matches, row by row (label, envelope, approval) |
+| `CATALOG_SHIPPED` | The file in `$GAS_E2E_STACK/catalog/` the installed catalog matches, row by row (label, envelope, approval, approver, and egress apart from the repository `--publish-repo` pins) |
 | `CATALOG_CODE_CHANGE_WAITS` | `yes` when every code change waits for an approver: J4, J5 and J8 then run with one, and J6 runs |
 | `CATALOG_WRITE_ROW`, `CATALOG_WRITE_LABEL` | The `role_id` and label of the row a prompt names for writing a file to export (J10) |
 | `CATALOG_PUSH_ROW`, `CATALOG_PUSH_LABEL` | The same for the push (J10, J11); with `GAS_E2E_PUSH_REPO`, its `github` egress names that repository |
+| `CATALOG_PULL_REQUESTS` | `yes` when the push row lets the agent open a pull request from a branch under `agent/` into the pinned ref: J10's pull-request cell runs |
 
 Another catalog is a profile here and its file in `stack/catalog/`. A journey
 reads the profile and does not branch on the catalog's name.

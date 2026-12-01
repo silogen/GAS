@@ -73,6 +73,7 @@ def summary(db, since):
     turns, approvals, reasons = [], Counter(), Counter()
     tiers, models, decisions, fetch = Counter(), Counter(), Counter(), Counter()
     blocks, mismatches, fetch_hosts = Counter(), Counter(), Counter()
+    prs, pr_approvers, pr_urls, pr_commits = Counter(), Counter(), [], []
     n = Counter()
     for _, _, ev, d in rows(db, [], since):
         if ev == "llm.turn_classified":
@@ -112,6 +113,13 @@ def summary(db, since):
             fetch[decision] += 1
             host = urlsplit(str(get(d, "fetch.url_redacted") or "")).hostname or "unknown"
             fetch_hosts[f"{host}/{decision}{'/tainted' if get(d, 'fetch.tainted') else ''}"] += 1
+        elif ev == "axis.pull_request":
+            decision = get(d, "pull_request.decision") or "unknown"
+            prs[f"{decision}/{get(d, 'pull_request.reason')}" if decision != "opened" else decision] += 1
+            if decision == "opened":
+                pr_approvers[get(d, "pull_request.approval.approver") or "none"] += 1
+                pr_urls.append(str(get(d, "pull_request.url") or ""))
+                pr_commits.append(str(get(d, "pull_request.head_sha") or ""))
         elif ev == "axis.taint":
             n["taint"] += 1
     out = {"turns": len(turns)}
@@ -130,6 +138,11 @@ def summary(db, since):
     out["fetch.hosts"] = counted(fetch_hosts)
     out["block_reasons"] = counted(blocks)
     out["publish_mismatch"] = counted(mismatches)
+    out["pull_requests"] = counted(prs)
+    out["pull_requests.opened"] = prs.get("opened", 0)
+    out["pull_requests.approvers"] = counted(pr_approvers)
+    out["pull_requests.urls"] = ",".join(u for u in pr_urls if u)
+    out["pull_requests.commits"] = ",".join(c for c in pr_commits if c)
     out.update(publish(db, since))
     for k, v in out.items():
         print(f"{k}={v}")
