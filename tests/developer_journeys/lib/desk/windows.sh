@@ -98,17 +98,20 @@ desk_preflight() {
 }
 
 # One suite at a time on this account's desk. Git Bash has no flock: the lock
-# is a directory made at once, with the pid of the run.sh that holds it, and
-# one whose run.sh is gone is taken over. Removed when run.sh exits.
+# is a directory made at once, with the pid of the run.sh that holds it.
+# Removed when run.sh exits; one left by a run.sh that was killed is removed
+# by hand, since no check here can tell it from one whose pid is not written yet.
 desk_lock() {
   local pid
   mkdir -p "$DESK_HOME/run"
   if ! mkdir "$DESK_LOCK" 2> /dev/null; then
     pid="$(cat "$DESK_LOCK/pid" 2> /dev/null)" || true
-    if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
-      echo "$DESK_LOCK is held by run.sh pid $pid; wait for it to end" >&2; return 1
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null; then
+      echo "$DESK_LOCK is left by run.sh pid $pid, which is gone: remove it if no suite runs on this desk" >&2
+    else
+      echo "$DESK_LOCK is held by run.sh pid ${pid:-unknown}; wait for it to end" >&2
     fi
-    rm -rf "$DESK_LOCK" && mkdir "$DESK_LOCK" 2> /dev/null || { echo "cannot take $DESK_LOCK" >&2; return 1; }
+    return 1
   fi
   echo "$$" > "$DESK_LOCK/pid"
   # shellcheck disable=SC2064  # the path is fixed now
