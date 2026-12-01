@@ -25,7 +25,8 @@ const REFUSALS = {
   no_head_pattern: "the row names no branches a pull request may come from (refs: agent/*)",
   base_not_allowed: "a pull request goes only into the branch the row names",
   head_not_allowed: "a pull request comes only from a branch under the row's refs pattern, such as agent/fix-42",
-  bad_head_sha: "head_sha must be the full commit id the pushed branch points at (40 lowercase hex, git rev-parse HEAD)",
+  bad_head_sha: "head_sha, when given, must be the full commit id GAS pushed, as its push result names it (40 lowercase hex); omit it to take the last push",
+  not_pushed: "GAS has not pushed that branch in this session, or its last push there did not land; push it first",
   bad_title: "the title must be one line, at most 256 characters",
   bad_body: "the body is too long or holds control characters",
   no_approver: "a pull request needs the approver, and there is none",
@@ -49,10 +50,13 @@ function sameGrant(asked, now) {
  *   grantOf?: () => ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null }|null),
  *   approvalContext?: () => object, emit?: (record: object, phase?: "intent"|"result") => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
- *   open?: ((ask: object) => Promise<object>)|null, log?: Function }} args
+ *   open?: ((ask: object) => Promise<object>)|null,
+ *   lastPush?: (where: { repo: string, ref: string }) => string|null, log?: Function }} args
  *   grantOf returns the github item that grants pull requests on a lease
  *   this turn holds, with that lease's catalog row; open asks the
- *   credential proxy to open an approved pull request.
+ *   credential proxy to open an approved pull request; lastPush names the
+ *   commit this session's last push that landed on that branch put there,
+ *   which a call without head_sha takes.
  */
 export function createPullRequestTool({
   catalog = null,
@@ -62,6 +66,7 @@ export function createPullRequestTool({
   emit = () => {},
   onApproval = () => {},
   open = null,
+  lastPush = () => null,
   log = () => {},
 } = {}) {
   const offered = catalogGrantsPullRequests(catalog);
@@ -116,9 +121,15 @@ export function createPullRequestTool({
     if (grant.envelope !== "WriteCapable") return refuse(record, "not_write_capable");
     const dest = pullRequestDest(grant.item);
     const ask = { head, head_sha, base: base ?? dest.base, title, body: body ?? "" };
-    const why = pullRequestRefusal(dest, ask);
     Object.assign(record, { repo: dest.repo ?? null, base: typeof ask.base === "string" ? ask.base.slice(0, 200) : null });
-    if (why) return refuse(record, why);
+    const given = !(head_sha === undefined || head_sha === null || head_sha === "");
+    if (!given) {
+      ask.head_sha = (typeof head === "string" && dest.ok && lastPush({ repo: dest.repo, ref: head })) || null;
+      record.head_sha = ask.head_sha;
+    }
+    record.head_sha_from = given ? "call" : "last_push";
+    const why = pullRequestRefusal(dest, ask);
+    if (why) return refuse(record, !given && why === "bad_head_sha" ? "not_pushed" : why);
     if (!approver) return refuse(record, "no_approver");
     if (!open) return refuse(record, "no_proxy");
     const pr = { repo: dest.repo, base: ask.base, head: ask.head, head_sha: ask.head_sha, title: ask.title, body: ask.body };

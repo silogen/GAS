@@ -1165,7 +1165,10 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result, { bodies: resultBodies }),
+      // The commit GAS built and pushed, not the workspace's HEAD: open_pull_request takes this one.
+      mcpText:
+        formatToolResult(result, { bodies: resultBodies }) +
+        (result.code === 0 ? `\n[GAS pushed commit ${grant.commit_sha} to ${grant.ref} on ${grant.repo}.]` : ""),
     };
   }
 

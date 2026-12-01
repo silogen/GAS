@@ -2560,6 +2560,10 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildPullRequestEvent(identity, phase, record) }),
     onApproval: emitApproval,
     open: credentialTicketSock(sessionEnv) ? (ask) => openPullRequestHttp(credentialTicketSock(sessionEnv), ask) : null,
+    lastPush: ({ repo, ref }) =>
+      identity.lineageBound && typeof sink?.lastAppliedPush === "function"
+        ? sink.lastAppliedPush({ campaign_id: identity.lineage.campaign_id, repo, ref })
+        : null,
     log,
   });
   const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
@@ -3661,7 +3665,12 @@ export function createUnifiedGateway({
           "approved, and only while the branch is still at that commit.",
         {
           head: z.string().describe("The branch you pushed, under the row's pattern, such as agent/fix-42."),
-          head_sha: z.string().describe("The full commit id the pushed branch points at (git rev-parse HEAD), 40 lowercase hex."),
+          head_sha: z
+            .string()
+            .optional()
+            .describe(
+              "Omit it: GAS takes the commit its last push to that branch in this session put there. Given, the commit GAS's push result names (not git rev-parse HEAD: GAS pushes a commit of its own).",
+            ),
           title: z.string().describe("One line, at most 256 characters."),
           body: z.string().optional().describe("The description, in Markdown."),
           base: z.string().optional().describe("The branch to merge into. Omit it: only the branch the row names is allowed."),

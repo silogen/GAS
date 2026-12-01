@@ -77,7 +77,8 @@ test("with the registry hop, packages come from install_packages, never pip in a
 test("where the catalog grants pull requests, the publish line says how to open one; nothing else changes", () => {
   const at = { cwd: "/work/flask", date: "2026-11-02" };
   const text = gasSystemPrompt({ ...at, pullRequestTool: "mcp__axis__open_pull_request" });
-  assert.match(text, /may publish does it with git push, which GAS carries out outside the sandbox\. To open a pull request, push the branch first, then call mcp__axis__open_pull_request with that branch and the commit it points at \(git rev-parse HEAD\); it waits for approval\./);
+  assert.match(text, /may publish does it with git push, which GAS carries out outside the sandbox\. To open a pull request, push the branch first, then call mcp__axis__open_pull_request with that branch; it opens the commit GAS pushed there, and waits for approval\./);
+  assert.doesNotMatch(text, /rev-parse/, "GAS pushes a commit of its own, not the workspace HEAD");
   assert.equal(text.replace(/ To open a pull request[^\n]*/, ""), V2_TEXT, "only the publish line grows");
   const hop = gasSystemPrompt({ ...at, installTool: INSTALL, pullRequestTool: "mcp__axis__open_pull_request" });
   assert.match(hop, /use what the environment already has\. A turn that may publish[^\n]*open_pull_request/, "with the registry hop too");

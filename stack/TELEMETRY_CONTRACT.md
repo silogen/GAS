@@ -956,12 +956,12 @@ approves by `digest`, which binds the commit too).
 `axis.pull_request.intent` is written once it is approved, before the
 credential proxy is asked to open it; `axis.pull_request`, how the call
 ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
-the github item), `repo`, `base`, `head`, `head_sha`, `digest`, `title_chars`,
+the github item), `repo`, `base`, `head`, `head_sha`, `head_sha_from` (`call`, or `last_push`: the session's last push to that branch that landed), `digest`, `title_chars`,
 `body_chars`, `approval` (`approval_id`, `decision`, `approver`,
 `approver_role`), `decision` (`approved` on the intent; `opened` \|
 `refused` \| `failed`), and `reason` (a refusal: `no_grant`,
 `not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
-`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`,
+`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`, `not_pushed`,
 `bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
 `no_proxy`; a failure: the proxy's or the broker's reason, among them
 `head_moved` (the branch was not at `head_sha`, so nothing was opened),

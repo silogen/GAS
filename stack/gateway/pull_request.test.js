@@ -29,11 +29,12 @@ const SHA = "0123456789abcdef0123456789abcdef01234567";
 const ASK = { head: "agent/fix-42", head_sha: SHA, title: "fix(x): one thing", body: "Fixes it." };
 const PR = { repo: "octocat/hello", base: "main", ...ASK };
 
-function tool({ grant = GRANT, decision = "approved", opened = { ok: true, number: 7, html_url: "https://github.com/octocat/hello/pull/7" }, grantAfter } = {}) {
+function tool({ grant = GRANT, decision = "approved", opened = { ok: true, number: 7, html_url: "https://github.com/octocat/hello/pull/7" }, grantAfter, pushed = null } = {}) {
   const asked = [];
   const opens = [];
   const rows = [];
   const approvals = [];
+  const lookups = [];
   let calls = 0;
   const t = createPullRequestTool({
     catalog: CATALOG,
@@ -47,12 +48,16 @@ function tool({ grant = GRANT, decision = "approved", opened = { ok: true, numbe
     approvalContext: () => ({ session: "s1", turn: 3, requester: { uid: 4242, user: "alice", source: "kernel" }, taint: null }),
     emit: (record, phase = "result") => rows.push({ phase, ...record }),
     onApproval: (phase, a) => approvals.push({ ...a, phase }),
+    lastPush: (where) => {
+      lookups.push(where);
+      return pushed;
+    },
     open: async (ask) => {
       opens.push(ask);
       return opened;
     },
   });
-  return { t, asked, opens, rows, approvals };
+  return { t, asked, opens, rows, approvals, lookups };
 }
 
 test("open_pull_request is offered only where a catalog row grants it", () => {
@@ -83,6 +88,24 @@ test("an approved pull request is opened exactly as approved; the ledger and the
   assert.ok(!kept.includes(ASK.title) && !kept.includes(ASK.body), "digests and sizes only");
 });
 
+test("without head_sha, the commit is the one GAS last pushed to that branch in this session, and the approver sees it", async () => {
+  const pushedSha = "a46196c0a46196c0a46196c0a46196c0a46196c0";
+  const { t, asked, opens, lookups, rows } = tool({ pushed: pushedSha });
+  const { head_sha: _omitted, ...withoutSha } = ASK;
+  const out = await t.call(withoutSha);
+  assert.equal(out.isError, undefined, out.content[0].text);
+  assert.deepEqual(lookups, [{ repo: "octocat/hello", ref: "agent/fix-42" }]);
+  assert.equal(asked[0].pull_request.head_sha, pushedSha);
+  assert.equal(asked[0].pull_request.digest, pullRequestDigest({ ...PR, head_sha: pushedSha }));
+  assert.equal(opens[0].head_sha, pushedSha);
+  assert.deepEqual([rows.at(-1).head_sha, rows.at(-1).head_sha_from], [pushedSha, "last_push"]);
+
+  const named = tool({ pushed: pushedSha });
+  await named.t.call(ASK);
+  assert.deepEqual(named.lookups, [], "a head_sha the call names is not looked up");
+  assert.equal(named.asked[0].pull_request.head_sha, SHA);
+});
+
 test("refused before anyone is asked: no grant, not WriteCapable, outside the row's branches, a bad title", async () => {
   for (const [opts, ask, why] of [
     [{ grant: null }, ASK, /holds no catalog row that may open pull requests/],
@@ -92,8 +115,9 @@ test("refused before anyone is asked: no grant, not WriteCapable, outside the ro
     [{}, { ...ASK, head: "main" }, /only from a branch under the row's refs/],
     [{}, { ...ASK, head: "feature/x" }, /only from a branch under the row's refs/],
     [{}, { ...ASK, base: "release" }, /only into the branch the row names/],
-    [{}, { ...ASK, head_sha: undefined }, /head_sha must be the full commit id/],
-    [{}, { ...ASK, head_sha: SHA.slice(0, 7) }, /head_sha must be the full commit id/],
+    [{}, { ...ASK, head_sha: undefined }, /has not pushed that branch in this session/],
+    [{}, { ...ASK, head_sha: SHA.slice(0, 7) }, /head_sha, when given, must be the full commit id GAS pushed/],
+    [{ pushed: SHA }, { ...ASK, head: "feature/x", head_sha: undefined }, /only from a branch under the row's refs/],
     [{}, { ...ASK, title: "a\nb" }, /title must be one line/],
   ]) {
     const { t, asked, opens, rows } = tool(opts);

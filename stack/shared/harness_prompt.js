@@ -40,7 +40,7 @@ export function environmentLines({ cwd, date }) {
 const PUBLISH = "A turn that may publish does it with git push, which GAS carries out outside the sandbox.";
 const publish = (pullRequestTool) =>
   pullRequestTool
-    ? `${PUBLISH} To open a pull request, push the branch first, then call ${pullRequestTool} with that branch and the commit it points at (git rev-parse HEAD); it waits for approval.`
+    ? `${PUBLISH} To open a pull request, push the branch first, then call ${pullRequestTool} with that branch; it opens the commit GAS pushed there, and waits for approval.`
     : PUBLISH;
 
 /**

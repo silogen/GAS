@@ -1019,6 +1019,26 @@ export class SqliteSink {
     }
   }
 
+  /** The commit the campaign's last push to `ref` on `repo` put there, or
+   *  null when that push did not land: GAS pushes a commit of its own, not
+   *  the workspace's HEAD. */
+  lastAppliedPush({ campaign_id, repo, ref } = {}) {
+    if (!this.#db || !campaign_id || !repo || !ref) return null;
+    try {
+      const row = this.#db
+        .prepare(
+          `SELECT commit_sha, apply_receipt FROM publish_grants
+           WHERE campaign_id = ? AND repo = ? AND ref = ? AND effect_type = ? AND consumed_at IS NOT NULL
+           ORDER BY consumed_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(String(campaign_id), String(repo), String(ref), EFFECT_TYPE.gitPush);
+      if (!row || parseApplyReceipt(row.apply_receipt)?.status !== APPLY_STATUS.applied) return null;
+      return typeof row.commit_sha === "string" && /^[0-9a-f]{40}$/.test(row.commit_sha) ? row.commit_sha : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Spend the grant slot (CAS) and stamp apply outcome. A retry of a spent
    *  grant with a recorded receipt is replay of that outcome, not a failure. */
   consumePublishGrant(command_id, receipt) {

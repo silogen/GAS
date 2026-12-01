@@ -213,7 +213,10 @@ checks the installation at start and logs what it lacks (`the GitHub App
 installation lacks pull_requests: write`); it still starts, since pushes do
 not need it, and a pull request then fails naming the missing permission
 (`github_app_permission`). Each pull request names the commit its branch is
-at (`head_sha`) and waits for the approver, who sees all of it and approves
+at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
+commit and not the workspace's HEAD. The push result names it, and a call
+without `head_sha` takes the session's last push to that branch that landed
+(`not_pushed` when there is none). It waits for the approver, who sees all of it and approves
 its digest; the approver records that with the broker, and the proxy's
 `/pull-request` (ticket socket) opens it only once the broker says that
 record approved exactly it, unspent, under a live lease whose row grants it.
