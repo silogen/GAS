@@ -493,7 +493,7 @@ async fn accept_loop(services: Weak<Services>, listener: Listener) {
             if write_json_line(&mut stream, &accept).await.is_err() {
                 return;
             }
-            if let Ok(mut server) = server {
+            if let Ok(server) = server {
                 sandbox_protocol::splice(stream, server).await;
             }
         });
