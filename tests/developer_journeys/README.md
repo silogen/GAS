@@ -183,7 +183,9 @@ desk user and the approver (`gas.cmd approve`) are that account, so
 an elevated shell, as `gas.cmd` does. It reads the catalog and the model
 routing the running gateway was started with from `session.json` in GAS
 home's `run` folder, which `gas.cmd start` writes, and the ledger from the
-data folder it names. It runs no journey yet: `gas.cmd start` starts its
+data folder it names. A catalog file changed since `gas.cmd start` (its
+SHA-256 no longer the one recorded) is refused: the gateway then grants
+only what both that file and the catalog it started with allow. It runs no journey yet: `gas.cmd start` starts its
 work in GAS home rather than on a project, and the toolkit cannot type into
 the session VM's terminal (`gas.cmd claude`). From Git Bash in the clone,
 with the desk started:

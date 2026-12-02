@@ -7,8 +7,11 @@
 # starts the desk, then expects:
 #   - run.sh --check with that catalog's contract to pass;
 #   - run.sh --check with the other catalog's contract to stop on the catalog;
+#   - run.sh --check to stop once the catalog file changes after start;
 #   - run.sh, which would run the journeys, to refuse: the windows driver
 #     runs none yet (tests/developer_journeys/README.md, "Desk drivers").
+# Then, as the runner's administrator with the Server service stopped, it
+# expects run.sh --check to refuse the elevated shell.
 # No model call is made: the runner reaches no model.
 #
 # The runner's account is an administrator, which gas.cmd refuses. So this
@@ -45,6 +48,18 @@ if (-not $Inner) {
   $log = Join-Path $work "inner.log"
   if (Test-Path $log) { Get-Content $log }
   $results = Join-Path $work "results.txt"
+  # This account is an administrator. With the Server service stopped, a
+  # check that asks it (net session) cannot tell; the token still says so.
+  $ErrorActionPreference = "Continue"
+  Stop-Service LanmanServer -Force -ErrorAction SilentlyContinue
+  $desk = Join-Path $work "desk-admin.env"
+  @("GAS_E2E_ENVIRONMENT=windows2025-github-local", "GAS_E2E_PLATFORM=windows", "GAS_E2E_DESK_USER=$env:USERNAME",
+    "GAS_E2E_CATALOG=interactive", "GAS_E2E_MODEL_ROUTE=local") | Set-Content -Path $desk -Encoding ascii
+  $out = & $Bash -lc "cd '$(Unix $Repo)' && tests/developer_journeys/run.sh --desk '$(Unix $desk)' --check" 2>&1 | ForEach-Object { "$_" }
+  $rc = $LASTEXITCODE
+  $out
+  $ok = $rc -eq 2 -and ($out -join "`n") -match "runs as administrator"
+  Add-Content $results ("run.sh --check as administrator, Server service stopped: exit {0}, want 2 and /runs as administrator/ {1}" -f $rc, $(if ($ok) { "ok" } else { "FAIL" }))
   # Only a run that reached its last step says complete; one that stopped
   # early has fewer results, all of which may be ok.
   $state = if (Test-Path (Join-Path $work "done")) { (Get-Content (Join-Path $work "done") -Raw).Trim() } else { "" }
@@ -110,6 +125,13 @@ try {
     Step "gas.cmd start -Catalog $c" 0 "" { & $Gas start -Model no-model-call -NewWork -Catalog $c }
     Step "run.sh --check, $c desk" 0 "desk ok: .*$c catalog" { RunSh $mine "--check" }
     Step "run.sh --check, $c desk, $other contract" 2 "does not fit GAS_E2E_CATALOG=$other" { RunSh $theirs "--check" }
+    # The catalog file changed after start, as it would be by an update.
+    $cat = (Get-Content (Join-Path $env:USERPROFILE ".gas\run\session.json") -Raw | ConvertFrom-Json).catalog
+    $bytes = [IO.File]::ReadAllBytes($cat)
+    try {
+      [IO.File]::AppendAllText($cat, "`n")
+      Step "run.sh --check, $c desk, catalog changed after start" 2 "changed after gas.cmd start" { RunSh $mine "--check" }
+    } finally { [IO.File]::WriteAllBytes($cat, $bytes) }
     Step "run.sh, $c desk" 2 "runs no journey yet" { RunSh $mine "" }
     Step "gas.cmd stop" 0 "" { & $Gas stop }
   }

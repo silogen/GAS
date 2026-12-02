@@ -957,6 +957,9 @@ function Start-Gas([string]$data, [string]$session) {
     & $n scripts\start_gate.mjs
     if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
   } finally { Pop-Location }
+  # Taken before the gateway loads the catalog, so a later change to the file
+  # never matches it (session.json; the e2e toolkit's check refuses then).
+  $catalogSha = (Get-FileHash -Algorithm SHA256 $env:AXIS_CATALOG).Hash.ToLower()
   $script:StopOnFail = $true
   if (-not $NoDefenseClaw) { Start-DefenseClaw }
   Start-Broker $data
@@ -992,7 +995,7 @@ function Start-Gas([string]$data, [string]$session) {
       }
       Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
     }
-    $rec = @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm"; catalog = $env:AXIS_CATALOG; routing = (Get-Routing) } | ConvertTo-Json
+    $rec = @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm"; catalog = $env:AXIS_CATALOG; catalog_sha256 = $catalogSha; routing = (Get-Routing) } | ConvertTo-Json
     [IO.File]::WriteAllText((Join-Path $Run "session.json"), $rec, [Text.UTF8Encoding]::new($false))
     Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
@@ -1002,7 +1005,7 @@ function Start-Gas([string]$data, [string]$session) {
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
-  $rec = @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host"; catalog = $env:AXIS_CATALOG; routing = (Get-Routing) } | ConvertTo-Json
+  $rec = @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host"; catalog = $env:AXIS_CATALOG; catalog_sha256 = $catalogSha; routing = (Get-Routing) } | ConvertTo-Json
   [IO.File]::WriteAllText((Join-Path $Run "session.json"), $rec, [Text.UTF8Encoding]::new($false))
   Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
   $script:StopOnFail = $false

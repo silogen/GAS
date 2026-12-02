@@ -67,10 +67,17 @@ desk_session_idle() { desk_unsupported "tell a session that has not started"; }
 desk_ledger() { # ledger.py ARGS, with the ledger path last
   python3 "$E2E_LIB/ledger.py" "$@" "$GAS_E2E_LEDGER"
 }
+# The catalog the gateway loaded at start: a file changed since then is not
+# what it enforces (it grants only what both allow), so that is refused.
 desk_catalog() {
-  local f
+  local f want
   f="$(desk_session_field catalog)" && [ -n "$f" ] || { echo "session.json names no catalog" >&2; return 1; }
-  cat "$(cygpath -u "$f")"
+  want="$(desk_session_field catalog_sha256)" || return 1
+  python3 -c 'import hashlib, sys
+data = open(sys.argv[1], "rb").read()
+if hashlib.sha256(data).hexdigest() != sys.argv[2]:
+    sys.exit(f"{sys.argv[1]} changed after gas.cmd start, so the gateway does not enforce it: gas.cmd stop, then start")
+sys.stdout.buffer.write(data)' "$f" "$want"
 }
 # The routing gas.ps1 recorded at start; any other key is not recorded.
 desk_gateway_value() { # KEY
@@ -79,12 +86,20 @@ desk_gateway_value() { # KEY
 desk_gateway_set() { desk_unsupported "change a gateway setting"; }
 
 desk_preflight() {
-  local c status data
-  for c in python3 git tar sha256sum; do
+  local c status data admin
+  for c in python3 git tar sha256sum powershell.exe; do
     command -v "$c" > /dev/null || die "$c is not on Git Bash's PATH"
   done
   [ -f "$DESK_GAS" ] || die "no $DESK_GAS: set GAS_E2E_STACK to the stack of the clone gas.cmd was installed from"
-  net session > /dev/null 2>&1 && die "this shell runs as administrator: gas.cmd refuses that, so run run.sh from one that does not"
+  # The token's groups, as gas.ps1's Test-Elevated reads them.
+  admin="$(powershell.exe -NoProfile -NonInteractive -Command \
+    '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' \
+    2> /dev/null | tr -d '\r')" || admin=""
+  case "$admin" in
+  False) ;;
+  True) die "this shell runs as administrator: gas.cmd refuses that, so run run.sh from one that does not" ;;
+  *) die "cannot tell whether this shell runs as administrator (powershell.exe printed: ${admin:-nothing})" ;;
+  esac
   [ "$GAS_E2E_DESK_USER" = "$USERNAME" ] \
     || die "GAS_E2E_DESK_USER=$GAS_E2E_DESK_USER, but a Windows desk is the account that runs it ($USERNAME)"
   [ -z "${GAS_E2E_APPROVER:-}" ] || [ "$GAS_E2E_APPROVER" = "$USERNAME" ] \
@@ -93,6 +108,8 @@ desk_preflight() {
   [[ "$status" =~ gateway\ +running ]] || die "the gateway is not running: gas.cmd start first"
   [ -f "$DESK_SESSION" ] || die "no $DESK_SESSION: gas.cmd stop, then start"
   desk_session_field catalog > /dev/null || die "the running gateway's session.json does not name its catalog: gas.cmd stop, then start"
+  desk_session_field catalog_sha256 > /dev/null \
+    || die "the running gateway's session.json does not record its catalog's digest: gas.cmd stop, then start"
   if [ -z "${GAS_E2E_LEDGER:-}" ]; then
     data="$(desk_session_field data)" || die "the running gateway's session.json does not name its data directory"
     GAS_E2E_LEDGER="$(cygpath -u "$data")/audit.db"
