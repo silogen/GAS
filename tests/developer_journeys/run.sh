@@ -89,6 +89,7 @@ fi
 [ -n "$desk" ] || die "--desk FILE is required (copy desk.env.example)"
 [ -f "$desk" ] || die "no such contract file: $desk"
 while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"  # a file saved on Windows
   [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
   [[ "$line" =~ ^(GAS_E2E_[A-Z0-9_]+)=(.*)$ ]] || die "$desk: not a GAS_E2E_KEY=VALUE line: $line"
   k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
@@ -111,7 +112,7 @@ done
 [ -f "$E2E_LIB/desk/$GAS_E2E_PLATFORM.sh" ] || die "no desk driver for GAS_E2E_PLATFORM=$GAS_E2E_PLATFORM (lib/desk/$GAS_E2E_PLATFORM.sh)"
 [ -f "$E2E_LIB/harness/$GAS_E2E_HARNESS.sh" ] || die "no harness file for GAS_E2E_HARNESS=$GAS_E2E_HARNESS (lib/harness/$GAS_E2E_HARNESS.sh)"
 # shellcheck disable=SC2034  # read by journey.sh
-HARNESS_ID="" HARNESS_NAME="" HARNESS_READY="" HARNESS_BUSY=""
+HARNESS_ID="" HARNESS_NAME="" HARNESS_READY="" HARNESS_BUSY="" DESK_NO_JOURNEYS=""
 # shellcheck disable=SC1090
 source "$E2E_LIB/desk/$GAS_E2E_PLATFORM.sh"
 # shellcheck disable=SC1090
@@ -134,6 +135,7 @@ profile="catalogs/$GAS_E2E_CATALOG.env"
 profile_keys=" CATALOG_SHIPPED CATALOG_CODE_CHANGE_WAITS CATALOG_WRITE_ROW CATALOG_WRITE_LABEL CATALOG_PUSH_ROW CATALOG_PUSH_LABEL CATALOG_PULL_REQUESTS "
 for k in $profile_keys; do printf -v "$k" '%s' ""; done
 while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"  # a file saved on Windows
   [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
   [[ "$line" =~ ^(CATALOG_[A-Z_]+)=(.*)$ ]] || die "$profile: not a CATALOG_KEY=VALUE line: $line"
   k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
@@ -149,27 +151,37 @@ for k in CATALOG_WRITE_LABEL CATALOG_PUSH_LABEL; do [[ "${!k}" =~ ^[A-Za-z][A-Za
 
 # The desk matches the contract, or nothing runs.
 preflight() {
-  local have
+  local have router frontier upstream
   # First: a suite already running changes the gateway's settings and
   # restarts it, so a check taken under it would fail for that reason.
   desk_lock || die "cannot hold the desk for this suite"
   desk_preflight
-  desk_harness_command PROJECT > /dev/null || die "GAS_E2E_HARNESS=$GAS_E2E_HARNESS: this desk cannot start it"
+  # A driver that runs no journey yet still checks the desk (--check), and says why.
+  if [ -n "${DESK_NO_JOURNEYS:-}" ]; then
+    [ -n "$check_only" ] && [ -z "$require_all" ] \
+      || die "the $GAS_E2E_PLATFORM driver runs no journey yet: $DESK_NO_JOURNEYS. --check checks the desk alone"
+  else
+    desk_harness_command PROJECT > /dev/null || die "GAS_E2E_HARNESS=$GAS_E2E_HARNESS: this desk cannot start it"
+  fi
   have="$(desk_catalog | python3 "$E2E_LIB/catalog_check.py" - "$GAS_E2E_STACK/catalog/$CATALOG_SHIPPED" \
     "$CATALOG_WRITE_ROW:$CATALOG_WRITE_LABEL" "$CATALOG_PUSH_ROW:$CATALOG_PUSH_LABEL" ${GAS_E2E_PUSH_REPO:+"$GAS_E2E_PUSH_REPO"})" \
     || die "the installed catalog does not fit GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile, $GAS_E2E_STACK/catalog/$CATALOG_SHIPPED): $have"
+  # Settings that cannot be read stop the run rather than read as unset.
+  router="$(desk_gateway_value LEMON_ROUTER)" && frontier="$(desk_gateway_value LEMON_FORCE_FRONTIER)" \
+    && upstream="$(desk_gateway_value FRONTIER_UPSTREAM)" || die "cannot read the gateway's settings"
   case "$GAS_E2E_MODEL_ROUTE" in
-  router) [ "$(desk_gateway_value LEMON_ROUTER)" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but the gateway's settings have no LEMON_ROUTER=on" ;;
-  frontier) [ "$(desk_gateway_value LEMON_FORCE_FRONTIER)" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but the gateway's settings have no LEMON_FORCE_FRONTIER=1" ;;
-  local) [ "$(desk_gateway_value LEMON_ROUTER)" != on ] && [ "$(desk_gateway_value LEMON_FORCE_FRONTIER)" != 1 ] \
+  router) [ "$router" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but the gateway's settings have no LEMON_ROUTER=on" ;;
+  frontier) [ "$frontier" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but the gateway's settings have no LEMON_FORCE_FRONTIER=1" ;;
+  local) [ "$router" != on ] && [ "$frontier" != 1 ] \
     || die "GAS_E2E_MODEL_ROUTE=local, but the gateway's settings turn the router or the frontier on" ;;
   esac
   if [ "$GAS_E2E_MODEL_ROUTE" != local ]; then
-    [ -n "$(desk_gateway_value FRONTIER_UPSTREAM)" ] || die "GAS_E2E_MODEL_ROUTE=$GAS_E2E_MODEL_ROUTE, but the gateway's settings have no FRONTIER_UPSTREAM"
+    [ -n "$upstream" ] || die "GAS_E2E_MODEL_ROUTE=$GAS_E2E_MODEL_ROUTE, but the gateway's settings have no FRONTIER_UPSTREAM"
   fi
   desk_ledger --since "$(date +%s)" --summary > /dev/null \
     || die "cannot read the ledger $GAS_E2E_LEDGER (GAS_E2E_LEDGER)"
   echo "desk ok: $GAS_E2E_ENVIRONMENT, $GAS_E2E_PLATFORM desk, $HARNESS_NAME, $GAS_E2E_CATALOG catalog, $GAS_E2E_MODEL_ROUTE route, desk user $GAS_E2E_DESK_USER, approver ${GAS_E2E_APPROVER:-none}"
+  [ -z "${DESK_NO_JOURNEYS:-}" ] || echo "no journey runs on a $GAS_E2E_PLATFORM desk yet: $DESK_NO_JOURNEYS"
 }
 # The desk's clock against the Date header of GitHub's /rate_limit (the root's
 # is cached), the least of three reads, each taken before its request: a late

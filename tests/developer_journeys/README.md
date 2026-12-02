@@ -119,15 +119,15 @@ run, and holds no secrets.
 | Variable | Needed by | Meaning |
 |---|---|---|
 | `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case; `run.sh` refuses another form. It names how the desk was set up, not the host it runs on: a VM from `env/` is `ubuntu24-vm-<route>` on any host; others in use are `ubuntu24-ec2-litellm` and `ubuntu24-halo-frontier`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
-| `GAS_E2E_PLATFORM` | optional | The desk driver, default `linux` (below). |
+| `GAS_E2E_PLATFORM` | optional | The desk driver, `linux` (the default) or `windows` (below). |
 | `GAS_E2E_HARNESS` | optional | The harness the desk user starts, default `claude-code` (below). |
 | `GAS_E2E_DESK_USER` | every run | The desk user the journeys act as. |
-| `GAS_E2E_CATALOG` | every run | `interactive` or `production`: the catalog installed, whose promises `catalogs/<name>.env` states (below). Checked against `/etc/gas/catalog.json`. |
-| `GAS_E2E_MODEL_ROUTE` | every run | `local`, `router` or `frontier`, as `gateway.env` sets it. Checked there, and on every run against the tier each call took. |
+| `GAS_E2E_CATALOG` | every run | `interactive` or `production`: the catalog installed, whose promises `catalogs/<name>.env` states (below). Checked against `/etc/gas/catalog.json`; on Windows, against the catalog the running gateway was started with. |
+| `GAS_E2E_MODEL_ROUTE` | every run | `local`, `router` or `frontier`, as `gateway.env` sets it (on Windows, the environment `gas.cmd start` ran in). Checked there, and on every run against the tier each call took. |
 | `GAS_E2E_APPROVER` | J6, J10, J11's push; any journey under `production` | An account in `gas-approvers`. The journeys approve with `gas approve` as it, after a set delay. |
 | `GAS_E2E_PUSH_REPO`, `GAS_E2E_PUSH_REF` | J10, J11's push | The repository and branch the desk's Publish row is pinned to. |
-| `GAS_E2E_LEDGER` | optional | The ledger; the `linux` driver's default is `/var/lib/gas-broker/audit.db`. |
-| `GAS_E2E_STACK` | optional | The installed stack; the `linux` driver's default is `/opt/gas/stack`. |
+| `GAS_E2E_LEDGER` | optional | The ledger; the `linux` driver's default is `/var/lib/gas-broker/audit.db`, the `windows` driver's `audit.db` in the running session's data folder. |
+| `GAS_E2E_STACK` | optional | The installed stack; the `linux` driver's default is `/opt/gas/stack`, the `windows` driver's this clone's `stack`. |
 
 A journey, or a cell of one, that needs what the contract does not give is
 listed under "Not run on this desk" in `results.md`, with the reason. It is
@@ -150,7 +150,7 @@ checked by `--check`.
 | Driver | Desk | Status |
 |---|---|---|
 | `linux` | Installed with `install_service_accounts.sh`: `gas-*` systemd units, sudo for the operator | Used by every run so far |
-| `windows` | Installed with `gas.cmd install` | To be written, on a Windows machine |
+| `windows` | A clone where `gas.cmd install` and `gas.cmd start` ran, as the account that runs `run.sh` from Git Bash | `--check` only: runs no journey yet (below). [`windows-desk.yml`](../../.github/workflows/windows-desk.yml) runs it on a GitHub-hosted runner |
 
 `run.sh` refuses a driver that does not define every function below:
 
@@ -167,10 +167,38 @@ checked by `--check`.
 | `desk_session_owner` | Whose session is live, or `-` |
 | `desk_session_idle` | True once the gateway is back with no session started |
 | `desk_gateway_restart` | Restarts the gateway |
-| `desk_gateway_value KEY`, `desk_gateway_set KEY VALUE` | Reads a gateway setting; sets one for this run and registers putting it back |
+| `desk_gateway_value KEY`, `desk_gateway_set KEY VALUE` | Reads a gateway setting, empty when unset; fails when the settings cannot be read, which stops the run. Sets one for this run and registers putting it back |
 | `desk_catalog` | Prints the installed catalog |
 | `desk_ledger ARGS...` | Runs `lib/ledger.py ARGS` on the ledger |
 | `desk_end_suite` | Stops this suite's terminals and removes its checkouts unless `GAS_E2E_KEEP` |
+
+A driver that cannot run the journeys yet sets `DESK_NO_JOURNEYS` to why.
+`run.sh --check` still checks that desk, without asking it to start the
+harness; `run.sh` with journeys to run, and `--check --require-all`, stop
+with that reason (exit 2), so the desk never reads as passing.
+
+The `windows` driver acts as the account running `run.sh`: on Windows the
+desk user and the approver (`gas.cmd approve`) are that account, so
+`GAS_E2E_DESK_USER`, and `GAS_E2E_APPROVER` if set, must name it. It refuses
+an elevated shell, as `gas.cmd` does. It reads the catalog and the model
+routing the running gateway was started with from `session.json` in GAS
+home's `run` folder, which `gas.cmd start` writes, and the ledger from the
+data folder it names. A catalog file changed since `gas.cmd start` (its
+SHA-256 no longer the one recorded) is refused: the gateway then grants
+only what both that file and the catalog it started with allow. It runs no journey yet: `gas.cmd start` starts its
+work in GAS home rather than on a project, and the toolkit cannot type into
+the session VM's terminal (`gas.cmd claude`). From Git Bash in the clone,
+with the desk started:
+
+```bash
+tests/developer_journeys/run.sh --desk my-windows-desk.env --check
+```
+
+with `GAS_E2E_PLATFORM=windows`. On a GitHub-hosted runner the session VM
+works (`windows-2025`), but no model is reachable; the workflow starts the
+desk under each catalog and expects `--check` to pass, the other catalog's
+contract to be refused, and a run of the journeys to be refused
+([`env/windows-runner.ps1`](env/windows-runner.ps1)).
 
 A harness file sets `HARNESS_ID` (its key in `stack/harness/releases.json`,
 whose pinned version `build.txt` records), `HARNESS_NAME`, `HARNESS_READY`
@@ -308,4 +336,5 @@ A journey is one file, `journeys/J<nn>-<topic>.sh`. Copy one of the others.
 
 J1 and J2 (installing and upgrading the desk; `env/install-desk.sh` runs the
 steps, but nothing checks them yet), J7, J9 and J12 to J18 still run by hand,
-as the skill describes.
+as the skill describes. On Windows every journey still runs by hand: the `windows`
+driver checks the desk only.

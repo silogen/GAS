@@ -931,6 +931,14 @@ for a in "${AXIS_CLAUDE_ENV[@]}" "${AXIS_HARNESS_ENV[@]}"; do printf 'env=%s\n' 
   $script:HarnessModel = $m
 }
 
+# The gateway's model routing, for session.json: `status` and the end-to-end
+# suite (tests/developer_journeys) read it back. Names only these; never a key.
+function Get-Routing {
+  $r = [ordered]@{}
+  foreach ($k in "LEMON_ROUTER", "LEMON_FORCE_FRONTIER", "FRONTIER_UPSTREAM", "FRONTIER_MODEL") { $r[$k] = "$([Environment]::GetEnvironmentVariable($k))" }
+  return $r
+}
+
 function Start-Gas([string]$data, [string]$session) {
   $ErrorActionPreference = "Continue"
   Assert-InstalledMatchesClone
@@ -949,6 +957,9 @@ function Start-Gas([string]$data, [string]$session) {
     & $n scripts\start_gate.mjs
     if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
   } finally { Pop-Location }
+  # Taken before the gateway loads the catalog, so a later change to the file
+  # never matches it (session.json; the e2e toolkit's check refuses then).
+  $catalogSha = (Get-FileHash -Algorithm SHA256 $env:AXIS_CATALOG).Hash.ToLower()
   $script:StopOnFail = $true
   if (-not $NoDefenseClaw) { Start-DefenseClaw }
   Start-Broker $data
@@ -984,7 +995,8 @@ function Start-Gas([string]$data, [string]$session) {
       }
       Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "terminal in sbx-" } 300 $p.Id "Claude Code in the session VM" $log
     }
-    @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+    $rec = @{ data = $data; session = $session; model = $script:HarnessModel; upstream = $Lemonade; harness = "vm"; catalog = $env:AXIS_CATALOG; catalog_sha256 = $catalogSha; routing = (Get-Routing) } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $Run "session.json"), $rec, [Text.UTF8Encoding]::new($false))
     Say "gateway on $GwPipe (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
     Say "Claude Code $(Get-HarnessVersion) runs in the session VM: gas.ps1 claude attaches to it"
     $script:StopOnFail = $false
@@ -993,7 +1005,8 @@ function Start-Gas([string]$data, [string]$session) {
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
   Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
-  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host" } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+  $rec = @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade; harness = "host"; catalog = $env:AXIS_CATALOG; catalog_sha256 = $catalogSha; routing = (Get-Routing) } | ConvertTo-Json
+  [IO.File]::WriteAllText((Join-Path $Run "session.json"), $rec, [Text.UTF8Encoding]::new($false))
   Say "gateway on 127.0.0.1:$Port (pid $($p.Id), low integrity), session $session, catalog $Catalog, ledger $ledger"
   $script:StopOnFail = $false
 }
@@ -1004,7 +1017,7 @@ function Get-Session {
   if (-not (PidOf "gateway")) { Fail "the gateway is not running: gas.ps1 start" }
   $f = Join-Path $Run "session.json"
   if (-not (Test-Path $f)) { Fail "the gateway was started by an older gas.ps1: gas.ps1 stop, then start" }
-  $s = Get-Content $f -Raw | ConvertFrom-Json
+  $s = [IO.File]::ReadAllText($f) | ConvertFrom-Json
   if (-not $s.harness) { $s | Add-Member harness "host" }
   return $s
 }
@@ -1146,9 +1159,10 @@ function Show-Status {
   }
   $sf = Join-Path $Run "session.json"
   if ((PidOf "gateway") -and (Test-Path $sf)) {
-    $s = Get-Content $sf -Raw | ConvertFrom-Json
+    $s = [IO.File]::ReadAllText($sf) | ConvertFrom-Json
     Say "session $($s.session), model $($s.model) at $($s.upstream), Claude Code $(if ($s.harness -eq 'vm') { 'in the session VM (gas.ps1 claude attaches)' } else { 'on the host' })"
     Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Get-StateRoot $s.data)"
+    if ($s.catalog) { Say "catalog $($s.catalog)" }
   }
 }
 

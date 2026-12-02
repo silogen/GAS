@@ -239,6 +239,14 @@ managed device; enterprise policy may forbid virtualization.
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build; the guest image is
   `guest/build-rootfs.sh`'s build on Linux, attached by hand.
+- **CI starts a desk but makes no model call.**
+  `.github/workflows/windows-desk.yml` installs and starts a desk on a
+  GitHub-hosted `windows-2025` runner, under each catalog, and checks it with
+  `tests/developer_journeys/run.sh --check`. No model is reachable there, so
+  `gas.cmd e2e` and the journeys run only by hand. `status` names the catalog;
+  `start` records it, its SHA-256 and the model routing (`LEMON_ROUTER`,
+  `LEMON_FORCE_FRONTIER`, `FRONTIER_UPSTREAM`, `FRONTIER_MODEL`, never a key)
+  in `session.json`, in GAS home's `run` folder, for that check.
 - **One release per clone.** The helper and guest speak the sandbox protocol
   of the commit that pins them in `artifacts.json`, so `start` refuses an
   installed release this clone does not pin; run `install` after pulling. A
