@@ -68,7 +68,7 @@ if [ -n "$GAS_PREBUILT" ]; then
   say "release: Firecracker, guest kernel $(cat "$pre/vmlinux.tag") and rootfs from $pre (no build)"
   install -m 0755 "$pre/firecracker" "$OUT/firecracker"
   cp "$pre/vmlinux" "$pre/vmlinux.config" "$pre/vmlinux.tag" "$OUT/"
-  if [ ! -s "$OUT/rootfs.ext4" ] || [ "$(cat "$OUT/rootfs.ext4.sha256" 2>/dev/null)" != "$(cat "$pre/rootfs.ext4.sha256")" ]; then
+  if ! rootfs_reusable "$OUT" "$GAS_PREBUILT"; then
     cp --sparse=always "$pre/rootfs.ext4" "$OUT/rootfs.ext4"
     cp "$pre/rootfs.ext4.sha256" "$OUT/rootfs.ext4.sha256"
   fi

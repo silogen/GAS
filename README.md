@@ -104,11 +104,11 @@ What the box needs first:
 ### Install a release
 
 ```bash
-v=$(gh release view -R silogen/GAS --json tagName -q .tagName)    # the latest release; or v=vX.Y.Z
-gh release download "$v" -R silogen/GAS -p get-gas.sh
+v=$(gh release view -R silogen/GAS --json tagName -q .tagName) &&   # the latest release; or v=vX.Y.Z
+gh release download "$v" -R silogen/GAS -p get-gas.sh &&
 gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \
-  --source-ref "refs/tags/$v" --deny-self-hosted-runners
-bash get-gas.sh --version "$v"
+  --source-ref "refs/tags/$v" --deny-self-hosted-runners &&
+bash get-gas.sh --version "$v" &&
 cd "gas-$v" && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
 ```
 
@@ -216,7 +216,8 @@ shell sources `env.sh`. Versions are pinned in
 
 AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
 to follow `main` instead. A GAS release carries AXIS's own nightly build of
-that commit, checked against its sha256, and refuses another `AXIS_REF`. 0.4.0 is the first release with the
+that commit, checked against the sha256 `versions.env` pins for it
+(`AXIS_NIGHTLY_SHA256`), and refuses another `AXIS_REF`. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after
 [ROCm/axis#98](https://github.com/ROCm/axis/pull/98) keeps a call away from host

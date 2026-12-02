@@ -9,6 +9,7 @@
 #
 #   . prebuilt.sh && microvm_inputs <axis binary> <stack/isolation_sandbox>
 #   . prebuilt.sh && prebuilt_verify <prebuilt dir>
+#   . prebuilt.sh && rootfs_reusable <microvm artifacts dir> <prebuilt dir>
 #   . prebuilt.sh && pack_preflight <version> <repo>
 
 # What pack_release.sh refuses before it packs, so build_release.sh refuses it
@@ -33,6 +34,13 @@ microvm_inputs() {
   local axis="$1" sbx="$2" LC_ALL=C
   cat "$axis" "$sbx/Cargo.lock" "$sbx"/guest/* | sha256sum | cut -d' ' -f1
   find "$sbx/crates" -type f -print0 | LC_ALL=C sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1
+}
+
+# An installed rootfs is kept only when its own bytes are the release's
+# (<prebuilt>/microvm/rootfs.ext4.sha256, which prebuilt_verify checked).
+rootfs_reusable() {
+  local out="$1" pre="$2"
+  [ -s "$out/rootfs.ext4" ] && [ "$(sha256sum "$out/rootfs.ext4" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$pre/microvm/rootfs.ext4.sha256")" ]
 }
 
 # Every file prebuilt/SHA256SUMS names is the one packed, before any is used.

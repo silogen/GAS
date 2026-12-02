@@ -302,6 +302,8 @@ and a suggested fix.
   they test a clone. In a release, `run_vm_gateway.sh` takes the helper it brings, and `e2e-firecracker.sh`
   takes it with `HELPER_BIN_DIR`. With cargo added, a release's `env.sh` sends those builds to
   `$HALO_TOOLS/cargo-target`, so they test that build, and the packed helper still passes `prebuilt_verify`.
+  A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
+  run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
   (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,

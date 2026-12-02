@@ -252,8 +252,8 @@ jobs:
           **Linux (x86_64, Ubuntu 24.04):**
 
           \`\`\`bash
-          gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh
-          gh attestation verify get-gas.sh -R $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$VERSION --deny-self-hosted-runners
+          gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh &&
+          gh attestation verify get-gas.sh -R $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$VERSION --deny-self-hosted-runners &&
           bash get-gas.sh --version $VERSION
           \`\`\`
 

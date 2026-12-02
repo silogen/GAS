@@ -71,7 +71,7 @@ service_active(){ systemctl is-active --quiet "$1.service" 2>/dev/null; }
 # A release records its commit in .gas-ref: it is not a git tree, and may sit in one.
 if [ -f "$ROOT/.gas-ref" ]; then HEAD_REF="$(cat "$ROOT/.gas-ref")"
 else HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"; fi
-prebuilt=""; [ -f "$ROOT/prebuilt/SHA256SUMS" ] && prebuilt="$ROOT/prebuilt"
+prebuilt=""; [ -d "$ROOT/prebuilt" ] && prebuilt="$ROOT/prebuilt"
 OPT_REF="$(cat /opt/gas/.gas-ref 2>/dev/null || echo "a commit it did not record")"
 UPGRADE_CMD="sudo NODE=\"\$(command -v node)\" bash stack/platforms/halo/install_service_accounts.sh --upgrade"
 

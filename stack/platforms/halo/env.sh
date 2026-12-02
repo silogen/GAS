@@ -45,14 +45,18 @@ export DISABLE_AUTOUPDATER=1
 # the microVM's kernel, rootfs and Firecracker, built in CI, under prebuilt/:
 # setup.sh and install_microvm.sh install those and compile none of them. Set
 # from this tree only, never from the caller, so a clone always builds its own.
+# A prebuilt/ without its SHA256SUMS is still a release: prebuilt_verify refuses it.
 GAS_PREBUILT=""
-[ -f "$HALO_DIR/../../../prebuilt/SHA256SUMS" ] && GAS_PREBUILT="$(cd "$HALO_DIR/../../../prebuilt" && pwd)"
+[ -d "$HALO_DIR/../../../prebuilt" ] && GAS_PREBUILT="$(cd "$HALO_DIR/../../../prebuilt" && pwd)"
 export GAS_PREBUILT
 # A script that builds sandbox-helper or axis-channel in a release (the e2e
 # scripts do) builds them outside the tree: over the packed ones, every later
 # prebuilt_verify, and so setup.sh and the installer, would refuse the release.
+# A clone sourced in the same shell builds in its own tree again.
 if [ -n "$GAS_PREBUILT" ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
   export CARGO_TARGET_DIR="$HALO_TOOLS/cargo-target"
+elif [ -z "$GAS_PREBUILT" ] && [ "${CARGO_TARGET_DIR:-}" = "$HALO_TOOLS/cargo-target" ]; then
+  unset CARGO_TARGET_DIR
 fi
 
 # Optional components, where install.sh puts them.

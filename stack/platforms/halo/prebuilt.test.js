@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -141,6 +141,10 @@ test("get-gas.sh from a release unpacks only an archive with release.yml's prove
   assert.match(verify, / --source-ref refs\/tags\/v0\.1\.0 /);
   assert.match(verify, / --deny-self-hosted-runners$/);
 
+  r = getRelease(join(dir, "fork"), { GAS_RELEASE_REPO: "someone/GAS" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.gh, /someone/, "the repository and its signer stay silogen/GAS");
+
   r = getRelease(join(dir, "unsigned"), { GH_ATTEST_RC: "1" });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /has no provenance from silogen\/GAS's release\.yml for v0\.1\.0/);
@@ -182,6 +186,8 @@ test("prebuilt_verify passes the files packed and refuses a changed, a missing o
 
   writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
   assert.equal(verify().status, 1, "a SHA256SUMS that names nothing");
+  rmSync(join(dir, "prebuilt", "SHA256SUMS"));
+  assert.equal(verify().status, 1, "no SHA256SUMS");
 });
 
 test("microvm_inputs is the same in every locale, and changes with axis or a sandbox source", { skip }, (t) => {
@@ -231,6 +237,7 @@ test("env.sh sets GAS_PREBUILT from the tree it is in, whatever the caller set",
   assert.equal(show(join(halo, "env.sh")), "", "a tree with no prebuilt/ builds its own");
   assert.equal(show(join(HALO, "env.sh")), "", "this clone");
   mkdirSync(join(dir, "prebuilt"));
+  assert.equal(show(join(halo, "env.sh")), join(dir, "prebuilt"), "a release that lost its SHA256SUMS, which prebuilt_verify then refuses");
   writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
   assert.equal(show(join(halo, "env.sh")), join(dir, "prebuilt"));
 });
@@ -250,6 +257,8 @@ test("in a release env.sh sends cargo's builds outside the tree, so they leave t
   };
 
   assert.equal(target(), "", "a clone builds into its own target/");
+  assert.equal(target({ CARGO_TARGET_DIR: join(tools, "cargo-target") }), "unset", "a clone sourced after a release builds in its own tree again");
+  assert.equal(target({ CARGO_TARGET_DIR: "/mine" }), "/mine", "a clone keeps the caller's own target dir");
   mkdirSync(join(dir, "prebuilt"));
   writeFileSync(join(dir, "prebuilt", "SHA256SUMS"), "");
   assert.equal(target(), join(tools, "cargo-target"));
@@ -325,17 +334,18 @@ while [ $# -gt 0 ]; do [ "$1" = -O ] && { cp "$FAKE_AXIS/\${2##*/}" . || exit 22
   writeFileSync(join(fake, "axis-linux-x86_64", "axis"), "#!/bin/sh\necho axis 0.0.0\n", { mode: 0o755 });
   const r = bash('cd "$1" && tar -czf axis-linux-x86_64.tar.gz axis-linux-x86_64 && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256', [fake]);
   assert.equal(r.status, 0, r.stderr);
+  const pin = readFileSync(join(fake, "axis-linux-x86_64.tar.gz.sha256"), "utf8").split(" ")[0];
   const log = join(dir, "log");
   const build = join(dir, "build");
   const run = (args, env = {}) => {
     rmSync(log, { force: true });
     const res = spawnSync("/bin/bash", [join(halo, "build_release.sh"), ...args], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_AXIS: fake, BUILD_DIR: build, ...env },
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_AXIS: fake, BUILD_DIR: build, AXIS_NIGHTLY_SHA256: pin, ...env },
     });
     return { ...res, log: existsSync(log) ? readFileSync(log, "utf8") : "" };
   };
-  return { root, guest, fake, build, run };
+  return { root, guest, fake, bin, build, run };
 }
 
 test("build_release.sh --kernel-key is the key CI cached the kernel under before it, and changes with what builds the kernel", { skip }, (t) => {
@@ -408,10 +418,96 @@ test("build_release.sh --microvm puts the kernel over Firecracker's, and keeps i
   rmSync(join(kernel, ".key"));
   assert.ok(!built(), "a CI cache saved before .key, which has none");
 
+  // The asset and the sha256 beside it swapped together: versions.env's pin still refuses it.
+  let r = run(["--microvm"], { AXIS_NIGHTLY_SHA256: "0".repeat(64) });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no AXIS nightly of [0-9a-f]{40} that matches its sha256 and versions\.env's AXIS_NIGHTLY_SHA256/);
+  assert.doesNotMatch(r.log, /^(firecracker|kernel|rootfs)/m, "nothing built on it");
+  assert.ok(!existsSync(join(build, "axis-linux-x86_64")), "nothing unpacked");
+
   writeFileSync(join(fake, "axis-linux-x86_64.tar.gz.sha256"), `${"0".repeat(64)}  axis-linux-x86_64.tar.gz\n`);
-  const r = run(["--microvm"]);
+  r = run(["--microvm"]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /no AXIS nightly of [0-9a-f]{40} that matches its sha256/);
   assert.doesNotMatch(r.log, /^(firecracker|kernel|rootfs)/m, "nothing built on it");
   assert.ok(!existsSync(join(build, "axis-linux-x86_64")), "nothing unpacked");
+});
+
+test("get-gas.sh leaves no download behind once it hands over to install.sh", { skip }, (t) => {
+  const dir = scratch(t);
+  const { rel } = release(dir);
+  const tmp = join(dir, "tmp");
+  mkdirSync(tmp);
+  const r = spawnSync("/bin/bash", [GET, "--from", rel, "--version", "v0.1.0", "--dir", join(dir, "out")], {
+    encoding: "utf8", env: { ...process.env, TMPDIR: tmp },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(dir, "out", "ran")), "install.sh ran");
+  assert.deepEqual(readdirSync(tmp), [], "the archive and SHA256SUMS are gone");
+});
+
+test("build_release.sh builds the helper into the target/ pack_release.sh packs, whatever CARGO_TARGET_DIR the caller set", { skip }, (t) => {
+  const { root, bin, run } = buildTree(scratch(t));
+  writeFileSync(join(bin, "cargo"), '#!/usr/bin/env bash\necho "cargo $*" >> "$LOG"; exit 1\n', { mode: 0o755 });
+  const git = (...args) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  assert.equal(git("init", "-q").status, 0);
+  assert.equal(git("add", "-A").status, 0);
+  assert.equal(git("commit", "-qm", "tree").status, 0);
+  const r = run(["v0.1.0", join(root, "..", "out")], { CARGO_TARGET_DIR: "/elsewhere" });
+  const cargo = r.log.split("\n").find((l) => l.startsWith("cargo build "));
+  assert.ok(cargo, r.log + r.stderr);
+  assert.match(cargo, new RegExp(` --target-dir ${join(root, "stack", "isolation_sandbox", "target")} `));
+});
+
+test("an installed rootfs is kept only while its own bytes are the release's", { skip }, (t) => {
+  const dir = scratch(t);
+  const out = join(dir, "microvm");
+  const pre = join(dir, "prebuilt");
+  mkdirSync(out);
+  mkdirSync(join(pre, "microvm"), { recursive: true });
+  writeFileSync(join(pre, "microvm", "rootfs.ext4"), "release");
+  assert.equal(bash('cd "$1" && sha256sum rootfs.ext4 > rootfs.ext4.sha256', [join(pre, "microvm")]).status, 0);
+  const kept = () => bash('. "$1" && rootfs_reusable "$2" "$3"', [PREBUILT, out, pre]).status === 0;
+
+  assert.ok(!kept(), "none installed");
+  copyFileSync(join(pre, "microvm", "rootfs.ext4"), join(out, "rootfs.ext4"));
+  assert.ok(kept(), "the release's");
+  writeFileSync(join(out, "rootfs.ext4"), "changed");
+  copyFileSync(join(pre, "microvm", "rootfs.ext4.sha256"), join(out, "rootfs.ext4.sha256"));
+  assert.ok(!kept(), "changed, beside an unchanged rootfs.ext4.sha256");
+});
+
+test("run_vm_gateway.sh refuses a shell that sourced another tree's env.sh, before it checks or starts anything", { skip }, (t) => {
+  const dir = scratch(t);
+  const halo = join(dir, "stack", "platforms", "halo");
+  mkdirSync(halo, { recursive: true });
+  copyFileSync(join(HALO, "run_vm_gateway.sh"), join(halo, "run_vm_gateway.sh"));
+  const run = (env) => spawnSync("/bin/bash", [join(halo, "run_vm_gateway.sh")], { encoding: "utf8", env: { ...process.env, ...env } });
+
+  let r = run({ GAS_PREBUILT: "/another/release/prebuilt" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /GAS_PREBUILT is \/another\/release\/prebuilt, not this tree's \(none\)/, "a clone");
+  mkdirSync(join(dir, "prebuilt"));
+  for (const other of ["/another/release/prebuilt", ""]) {
+    r = run({ GAS_PREBUILT: other });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, new RegExp(`not this tree's \\(${join(dir, "prebuilt")}\\)`), other || "env.sh not sourced");
+  }
+  r = run({ GAS_PREBUILT: join(dir, "prebuilt"), PATH: "/usr/bin:/bin" });
+  assert.doesNotMatch(r.stderr, /not this tree's/, "this tree's own");
+
+  // env.sh sourced through a symlink to the tree, the script run by its real path.
+  copyFileSync(join(HALO, "env.sh"), join(halo, "env.sh"));
+  copyFileSync(join(HALO, "versions.env"), join(halo, "versions.env"));
+  const link = join(scratch(t), "link");
+  symlinkSync(dir, link);
+  r = bash('. "$1" >/dev/null 2>&1; PATH=/usr/bin:/bin bash "$2"', [join(link, "stack", "platforms", "halo", "env.sh"), join(halo, "run_vm_gateway.sh")],
+    { HOME: dir, NVM_DIR: join(dir, "no-nvm"), HALO_TOOLS: join(dir, "tools") });
+  assert.doesNotMatch(r.stderr, /not this tree's/, "the same tree by another path");
+});
+
+test("versions.env pins the sha256 of AXIS's nightly of AXIS_REF", { skip }, () => {
+  const r = bash('. "$1" && printf "%s %s" "$AXIS_REF" "$AXIS_NIGHTLY_SHA256"', [join(HALO, "versions.env")], { AXIS_REF: "", AXIS_NIGHTLY_SHA256: "" });
+  assert.match(r.stdout, /^[0-9a-f]{40} [0-9a-f]{64}$/);
 });

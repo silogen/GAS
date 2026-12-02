@@ -55,8 +55,9 @@ mkdir -p "$vm"
 say "AXIS: the nightly release of $AXIS_REF"
 base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
 (cd "$build" && curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256" \
-  && sha256sum -c --strict axis-linux-x86_64.tar.gz.sha256 && tar -xzf axis-linux-x86_64.tar.gz) \
-  || { echo "build_release.sh: no AXIS nightly of $AXIS_REF that matches its sha256" >&2; exit 1; }
+  && sha256sum -c --strict axis-linux-x86_64.tar.gz.sha256 \
+  && echo "$AXIS_NIGHTLY_SHA256  axis-linux-x86_64.tar.gz" | sha256sum -c --strict - && tar -xzf axis-linux-x86_64.tar.gz) \
+  || { echo "build_release.sh: no AXIS nightly of $AXIS_REF that matches its sha256 and versions.env's AXIS_NIGHTLY_SHA256" >&2; exit 1; }
 "$axis/axis" --version
 
 say "Firecracker $FC_VERSION"
@@ -86,7 +87,7 @@ if [ "$pack" = 0 ]; then
 fi
 
 say "sandbox-helper and axis-channel"
-cargo build --release --locked --manifest-path "$sbx/Cargo.toml" --bin sandbox-helper --bin axis-channel
+cargo build --release --locked --manifest-path "$sbx/Cargo.toml" --target-dir "$sbx/target" --bin sandbox-helper --bin axis-channel
 
 say "pack (pack_release.sh), twice, to the same bytes"
 tgz="gas-$version-linux-x86_64.tar.gz"

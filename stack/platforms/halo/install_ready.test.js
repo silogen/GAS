@@ -113,7 +113,7 @@ test("in a release the installer checks the packed sandbox-helper and axis-chann
   const text = readFileSync(INSTALL, "utf8");
   const verifyAt = text.indexOf('prebuilt_verify "$STACK/../prebuilt"');
   assert.ok(verifyAt > 0, "the installer runs prebuilt_verify");
-  assert.match(text.slice(text.lastIndexOf("\nif ", verifyAt), verifyAt), /-f "\$STACK\/\.\.\/prebuilt\/SHA256SUMS"/, "in a release");
+  assert.match(text.slice(text.lastIndexOf("\nif ", verifyAt), verifyAt), /-d "\$STACK\/\.\.\/prebuilt"/, "in a release, with its SHA256SUMS or without, which prebuilt_verify then refuses");
   assert.match(text.slice(verifyAt, text.indexOf("\n", verifyAt)), /\|\| die /, "a changed file stops the install");
   assert.ok(verifyAt > text.indexOf('HELPER="${HELPER:-'), "after the helper is chosen");
   assert.ok(verifyAt < text.lastIndexOf('if [ "$DRY_RUN" = 1 ]'), "before the plan, so --dry-run refuses too");

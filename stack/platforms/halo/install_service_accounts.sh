@@ -489,7 +489,7 @@ done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
 [ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (./install.sh --toolchain builds it, or --helper)"
 # A release installs its sandbox-helper and axis-channel only as it packed them.
-if [ "$HELPER" = "$STACK/isolation_sandbox/target/release/sandbox-helper" ] && [ -f "$STACK/../prebuilt/SHA256SUMS" ]; then
+if [ "$HELPER" = "$STACK/isolation_sandbox/target/release/sandbox-helper" ] && [ -d "$STACK/../prebuilt" ]; then
   . "$HALO_DIR/prebuilt.sh"
   prebuilt_verify "$STACK/../prebuilt" || die "the release's sandbox-helper or axis-channel changed since it was packed: unpack the release again, or --helper"
 fi

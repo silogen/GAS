@@ -55,8 +55,14 @@ case "${1:-}" in
   *) die "usage: run_vm_gateway.sh [--prompt \"<task>\"]" ;;
 esac
 
+# A release is this tree's prebuilt/, as env.sh decides; the helper and
+# axis-channel this script starts are this tree's too.
+PREBUILT=""
+[ -d "$STACK/../prebuilt" ] && PREBUILT="$(cd "$STACK/../prebuilt" && pwd)"
+{ [ -z "${GAS_PREBUILT:-}$PREBUILT" ] || { [ -n "${GAS_PREBUILT:-}" ] && [ -n "$PREBUILT" ] && [ "$GAS_PREBUILT" -ef "$PREBUILT" ]; }; } \
+  || die "GAS_PREBUILT is ${GAS_PREBUILT:-unset}, not this tree's (${PREBUILT:-none}): source $HALO/env.sh"
 command -v node >/dev/null || die "no node on PATH: source stack/platforms/halo/env.sh"
-[ -n "${GAS_PREBUILT:-}" ] || command -v cargo >/dev/null || die "no cargo on PATH: source stack/platforms/halo/env.sh"
+[ -n "$PREBUILT" ] || command -v cargo >/dev/null || die "no cargo on PATH: source stack/platforms/halo/env.sh"
 [ -d "$STACK/node_modules/better-sqlite3" ] || die "no $STACK/node_modules: run npm ci in $STACK"
 if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
   die "/dev/kvm is not readable and writable by $(id -un) (the kvm group)"
@@ -88,10 +94,10 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
 esac
 
 SBX="$STACK/isolation_sandbox"
-if [ -n "${GAS_PREBUILT:-}" ]; then
+if [ -n "$PREBUILT" ]; then
   # A release: the helper and axis-channel it was packed with, still unchanged.
   . "$HALO/prebuilt.sh"
-  prebuilt_verify "$GAS_PREBUILT" || die "the release's sandbox-helper or axis-channel changed since it was packed"
+  prebuilt_verify "$PREBUILT" || die "the release's sandbox-helper or axis-channel changed since it was packed"
   BIN="$SBX/target/release"
   echo "[vm-gateway] release: sandbox-helper and axis-channel from $BIN" >&2
 else

@@ -6,10 +6,10 @@
 # get-gas.sh — download a GAS release for Linux, check it, unpack it and run
 # its install.sh. Attached to every release (release.yml).
 #
-#   gh release download v0.1.0 -R silogen/GAS -p get-gas.sh
+#   gh release download v0.1.0 -R silogen/GAS -p get-gas.sh &&
 #   gh attestation verify get-gas.sh -R silogen/GAS \
 #     --signer-workflow silogen/GAS/.github/workflows/release.yml \
-#     --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners
+#     --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners &&
 #   bash get-gas.sh --version v0.1.0 [--dir ~/gas] [-- --no-router]
 #
 # Check this script's own provenance, as above, before running it: it is what
@@ -27,7 +27,7 @@
 # (gh attestation verify), or nothing is unpacked.
 set -euo pipefail
 
-repo="${GAS_RELEASE_REPO:-silogen/GAS}"
+repo=silogen/GAS
 version="" dir="" install=1 from=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -75,6 +75,7 @@ tar -xzf "$tmp/$tgz" -C "$dir" --strip-components=1
 echo "[get-gas] $version in $dir ($(cat "$dir/.gas-ref"))"
 if [ "$install" = 1 ]; then
   cd "$dir"
+  rm -rf "$tmp"; trap - EXIT
   exec ./install.sh "$@"
 fi
 echo "[get-gas] next: cd $dir && ./install.sh"
