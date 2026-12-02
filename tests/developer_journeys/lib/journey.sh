@@ -50,6 +50,11 @@ e2e_on_cleanup() { # DESCRIPTION CMD...
 # run. The desk is then not as the next run expects, so run.sh stops there.
 e2e_cleanup() {
   local i entry d cmd
+  # run.sh, stopped from here on, waits for the hooks instead of signalling
+  # them (the marker), and a TERM from elsewhere does not end the shell
+  # before the last one; a hook it stops fails and is recorded below.
+  : > "$E2E_RESULTS/cleaning"
+  trap ':' TERM
   for (( i=${#E2E_CLEANUP[@]}-1; i>=0; i-- )); do
     entry="${E2E_CLEANUP[$i]}"; d="${entry%%$'\x1f'*}"; cmd="${entry#*$'\x1f'}"
     if ! eval "$cmd" >> "$E2E_RUN_DIR/cleanup.log" 2>&1; then
@@ -58,6 +63,7 @@ e2e_cleanup() {
     fi
   done
   E2E_CLEANUP=()
+  rm -f "$E2E_RESULTS/cleaning"
 }
 
 # One row in checks.tsv: run, journey, cell, n, check, status, text.

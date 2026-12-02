@@ -218,7 +218,8 @@ stop_suite() { # SIGNAL
   if [ -n "$journey_pid" ]; then
     # Under set -e, a journey that has just exited (kill fails) or that TERM
     # ended (wait returns 143) would skip desk_end_suite.
-    kill -TERM -- "-$journey_pid" 2> /dev/null || true
+    # One already putting the desk back is left to finish (journey.sh, e2e_cleanup).
+    [ -e "$E2E_RESULTS/cleaning" ] || kill -TERM -- "-$journey_pid" 2> /dev/null || true
     while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null || true; done
   fi
   desk_end_suite
@@ -249,6 +250,7 @@ while read -r f; do
       rc=0
       # Its own process group (job control on for this one job), which
       # stop_suite signals as a whole.
+      rm -f "$E2E_RESULTS/cleaning"
       set -m
       (
         close_lock

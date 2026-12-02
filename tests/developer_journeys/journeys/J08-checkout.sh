@@ -34,7 +34,8 @@ J8_EDITOR=""
 stop_editor() {
   [ -n "$J8_EDITOR" ] || return 0
   kill -TERM "$J8_EDITOR" 2> /dev/null || true
-  wait "$J8_EDITOR" 2> /dev/null || true
+  # A TERM to the cleanup ends wait early; the job list says when it has gone.
+  while [[ " $(jobs -p | tr '\n' ' ') " == *" $J8_EDITOR "* ]]; do wait "$J8_EDITOR" 2> /dev/null || true; done
   J8_EDITOR=""
 }
 
