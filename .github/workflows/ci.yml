@@ -253,6 +253,11 @@ jobs:
       - run: python -m pytest -q test_router_ab_probe.py
         working-directory: tests/router_test
 
+      # A catalog change that breaks what an e2e catalog profile says fails here,
+      # not on the next desk that runs the journeys.
+      - run: python -m pytest -q test_catalog_profiles.py
+        working-directory: tests/developer_journeys
+
   # Two tiers. The blocking tier is deliberately narrow — only rules that flag
   # code which is broken, never code that is merely unidiomatic — so it is at
   # zero today and any red genuinely means someone shipped a bug. The advisory

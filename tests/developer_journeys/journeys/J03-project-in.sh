@@ -15,9 +15,7 @@ j_cells() { echo "project 12"; }
 
 second_work_refused() {
   local s="$E2E_SESSION-2"
-  sudo -n -iu "$GAS_E2E_DESK_USER" tmux -L "$E2E_TMUX" new-session -d -s "$s" -x 170 -y 50 \
-    "cd '$E2E_PROJECT' && gas claude --new-work --project '$E2E_PROJECT'; echo EXITED rc=\$?; sleep 600"
-  e2e_on_cleanup "stop the terminal session $s" td_stop "$s"
+  e2e_work_terminal "$s" 600
   td_wait_for "$s" "EXITED rc=" 120 || return 1
   td_capture "$s" "$E2E_RUN_DIR/tty-second-work.txt"
   ! grep -q "EXITED rc=0" "$E2E_RUN_DIR/tty-second-work.txt"
@@ -26,9 +24,9 @@ second_work_refused() {
 j_run() { # CELL DELAY
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
   local head; head="$(as_dev git -C "$E2E_PROJECT" rev-parse --short=7 HEAD)"
-  e2e_work_start || { e2e_check J3/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J3/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   e2e_say "$J3_PROMPT"
-  e2e_check J3/second-work-refused "a second gas claude --new-work is refused with a non-zero exit" second_work_refused
+  e2e_check J3/second-work-refused "a second new work is refused with a non-zero exit" second_work_refused
   e2e_collect
   e2e_check J3/project-in "axis.project_in records the copy" l_ge project_in 1
   e2e_check J3/agent-sees-files "the agent lists the project's files, CLAUDE.md and tests/test_prices.py among them" \

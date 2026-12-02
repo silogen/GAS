@@ -79,8 +79,8 @@ def main(results, known_path):
                     "finding": (k or {}).get("finding", ""), "issue": (k or {}).get("issue", ""), "runs": c["runs"]})
 
     md = [f"# GAS developer journeys on {env}", "", "| | |", "|---|---|"]
-    for key, label in [("package", "Package"), ("toolkit", "Toolkit"), ("skill", "Skill"), ("claude_code", "Claude Code"),
-                       ("catalog", "Catalog"), ("route", "Model route"), ("host", "Host"),
+    for key, label in [("package", "Package"), ("toolkit", "Toolkit"), ("skill", "Skill"), ("platform", "Desk"),
+                       ("harness", "Harness"), ("catalog", "Catalog"), ("route", "Model route"), ("host", "Host"),
                        ("runs", "Runs per cell"), ("started", "Started (UTC)"), ("github_clock", "Clock")]:
         if key in build:
             md.append(f"| {label} | {build[key]} |")
