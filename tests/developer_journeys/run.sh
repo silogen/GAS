@@ -207,9 +207,10 @@ rev_of() {
 close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
 
 # A signal to run.sh alone would release the lock while the journey still
-# runs, before it puts the desk's settings back. Pass it on as TERM (a
-# background journey ignores INT), wait for its cleanup and the suite's,
-# and only then exit, which releases the lock.
+# runs, before it puts the desk's settings back. Pass it on as TERM to the
+# journey's process group, so the command it is running stops too (sudo
+# passes TERM on), wait for its cleanup and the suite's, and only then exit,
+# which releases the lock.
 journey_pid=""
 stop_suite() { # SIGNAL
   trap '' TERM INT HUP
@@ -217,7 +218,7 @@ stop_suite() { # SIGNAL
   if [ -n "$journey_pid" ]; then
     # Under set -e, a journey that has just exited (kill fails) or that TERM
     # ended (wait returns 143) would skip desk_end_suite.
-    kill -TERM "$journey_pid" 2> /dev/null || true
+    kill -TERM -- "-$journey_pid" 2> /dev/null || true
     while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null || true; done
   fi
   desk_end_suite
@@ -246,6 +247,9 @@ while read -r f; do
         break 3
       fi
       rc=0
+      # Its own process group (job control on for this one job), which
+      # stop_suite signals as a whole.
+      set -m
       (
         close_lock
         # shellcheck disable=SC1091
@@ -255,6 +259,9 @@ while read -r f; do
         # shellcheck disable=SC1090
         source "$f"
         set +e
+        # Bash runs a TERM trap once the command in the foreground has ended,
+        # so the cleanup never runs beside it.
+        trap 'exit 143' TERM
         trap 'e2e_cleanup' EXIT
         e2e_begin "$cell" "$n"
         # shellcheck disable=SC2086
@@ -262,6 +269,7 @@ while read -r f; do
         e2e_end
       ) < /dev/null &
       journey_pid=$!
+      set +m
       wait "$journey_pid" || rc=$?
       journey_pid=""
       if [ "$rc" -eq 2 ]; then
