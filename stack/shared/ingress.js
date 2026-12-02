@@ -119,11 +119,16 @@ export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 // content that taints it taints the delegating session itself. The registry
 // hop's answer is the gateway's account of what it installed; like run's
 // output, what it quotes from the sandbox (pip's last lines) is still screened.
+// So are a service's: open_service quotes its log's end when it did not start.
+// open_pull_request answers in GAS's words, with the number and URL GitHub gave.
 export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "run",
   "delegate",
   "session_info",
   "install_packages",
+  "open_service",
+  "close_service",
+  "open_pull_request",
   ...PLANNING_TOOLS,
   ...FILE_TOOLS,
 ]);
@@ -579,6 +584,8 @@ const TAINT_CAUSES = [
   ["consult_unreachable", "a tool result could not be checked"],
   ["classifier_unreachable", "a tool result could not be checked in time"],
   ["unscanned", "a tool result was too long to check in full"],
+  ["inherited", "an earlier session on this work was tainted"],
+  ["work_taint_unreadable", "this work's earlier taint could not be read"],
 ];
 
 /** The taint in force as a refusal names it: what started it, why DefenseClaw
@@ -587,11 +594,12 @@ const TAINT_CAUSES = [
 export function describeTaint(taint) {
   if (!taint || taint.cleared) return null;
   if (!taint.began) return "the session is tainted";
-  const { tool, reasons = [], at, consult_reason: why = null } = taint.began;
+  const { tool, session = null, reasons = [], at, consult_reason: why = null } = taint.began;
   const found = TAINT_CAUSES.find(([reason]) => reasons.includes(reason));
   const cause = !found ? "the session is tainted" : found[0] === "consult_unreachable" && why ? `${found[1]}: ${why}` : found[1];
   const when = Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null;
-  return `${cause} (${[tool || "unknown tool", when].filter(Boolean).join(", ")})`;
+  const what = tool || (session ? `session ${session}` : found?.[0] === "work_taint_unreadable" ? "the ledger" : "unknown tool");
+  return `${cause} (${[what, when].filter(Boolean).join(", ")})`;
 }
 
 /** Unicode tag characters spell ASCII nobody sees. Returns what they spell. */

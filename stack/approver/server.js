@@ -35,13 +35,28 @@
 //      url is the page that will leave, up to the fetch row's url_chars, with
 //      known credential shapes masked. The ledger keeps the redacted form.
 //   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, category, held_lease_id}}
+//      A turn and a plan also carry approver_rule (self | approvers | null, the
+//      catalog rows' approver) and held_by (row, envelope, confirm, other: what
+//      held the turn), which decide whether their requester may approve them.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
+//   -> {op:"request", approval:{approval_id, kind:"service", session, turn, service_id, command, env, lease_id}}
+//      a server open_service starts, which opens a page in the session owner's
+//      browser (gateway/service_tool.js). The command and env are shown whole
+//      or refused; this log keeps the env's names, not its values.
 //      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
-//      the model has seen this session (shared/ingress.js).
+//      the model has seen this session (shared/ingress.js). A held turn of a
+//      session whose work's files changed under a taint carries changes:{digest,
+//      counts, files, files_total, diff, clipped, advice} (gateway/work_changes.js),
+//      or changes:{error, advice} when they could not be compared. advice is
+//      DefenseClaw's, overall and on each listed file, shown and recorded; it
+//      decides nothing.
+//   -> {op:"changes_page", approval_id, path, change, before, after, shown, advice, page, pages, text}
+//      after such a request, each changed file's whole diff page by page, in
+//      order; kept while the request is pending, up to PAGES_BYTES.
 //   <- {type:"queued", approval_id, expires_at}
 //   <- {type:"decision", approval_id, decision: approved|denied|expired|answered, approver, approver_uid,
 //       approver_source, reason, decided_at, clear_taint?:{reason}, answer?}
@@ -53,13 +68,17 @@
 //      what the gateway did with a decision's clear_taint: cleared, or not and why.
 // Admin protocol (approver: the client's name, used only without readPeer):
 //   -> {op:"list"}                                   <- {type:"list_item", approval} per held request
-//                                                       (plans clipped, no digest), then {type:"list_end", count}
-//   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan whole, with its digest)
-//   -> {op:"approve", approval_id, approver?, plan_digest?, clear_taint?:{reason}}
+//                                                       (plans and changes' diffs clipped, no digest), then {type:"list_end", count}
+//   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan or changes whole, with the digest)
+//   -> {op:"files", approval_id}                     <- {type:"list_item", approval:{path, change, before, after,
+//                                                       shown, advice, pages, received}} per changed file, then list_end
+//   -> {op:"page", approval_id, path, page}          <- {type:"page", path, change, before, after, shown, advice, pages, page, text}
+//   -> {op:"approve", approval_id, approver?, plan_digest?, changes_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
 //      A plan needs plan_digest, the one show gave: what is approved is the
-//      text shown whole. An approve that clears a taint is answered once the
-//      gateway says whether it cleared it.
+//      text shown whole. A clear on a held turn whose changes list a file
+//      needs changes_digest, the one show gave, the same way. An approve that
+//      clears a taint is answered once the gateway says whether it cleared it.
 //   -> {op:"deny", approval_id, approver?, reason?}
 //   -> {op:"answer", approval_id, approver?, answer} a question only
 //   -> {op:"stop", session, approver?, reason?}
@@ -79,14 +98,15 @@
 // This log keeps the digests of plans, questions and answers, never their text.
 //
 //   requester socket (optional, kernel-named callers only) the developer whose
-//                   session asked sees that session's plans and questions,
-//                   answers its questions, denies its plans, and approves a
-//                   plan selfApprovable() allows under the admin's limit
+//                   session asked sees that session's plans and questions, and
+//                   its held turns whose catalog row says approver: self,
+//                   answers its questions, denies its plans and turns, and
+//                   approves what selfApprovable() allows under the admin's limit
 //                   (APPROVER_SELF_APPROVE, off by default). Whose session it
 //                   is comes from the request's kernel-named requester; the
 //                   gateway's own account and root are never a requester here.
-// Requester protocol: list, show, approve (a plan, with plan_digest; never
-// clear_taint), deny, answer, as on the admin socket, and
+// Requester protocol: list, show, approve (a plan, with plan_digest, or a held
+// turn; never clear_taint), deny, answer, as on the admin socket, and
 //   -> {op:"watch"}  <- the list, as list_item lines and a list_end, then as they happen
 //                    <- {type:"pending", approval} (listed form)
 //                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
@@ -96,13 +116,17 @@ import net from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
+import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shared/catalog.js";
 import { accountForUid } from "../shared/identity_utils.js";
+import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
-const ADMIN_OPS = new Set(["list", "show", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages"]);
-const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine"]);
+const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request"]);
+const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
+const SERVICE_ENV = 16;
+const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
 const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const PLAN_MAX_CHARS = 16384;
@@ -113,29 +137,60 @@ export const SELF_APPROVE = Object.freeze(["off", "ExecuteLocal", "WriteCapable"
 const RANK = Object.freeze({ ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 });
 
 export const SELF_REFUSALS = Object.freeze({
-  not_a_plan: "only a plan is yours to approve; everything else needs an approver",
-  self_approve_off: "this host does not let a developer approve their own plans (APPROVER_SELF_APPROVE=off)",
+  not_a_plan:
+    "only a plan, or a held turn or pull request whose catalog row says approver: self, is yours to approve; everything else needs an approver",
+  self_approve_off:
+    "this host does not let a developer approve their own plans, pushes or pull requests (APPROVER_SELF_APPROVE=off); an approver decides them",
+  row_approvers: "the catalog row says what it holds and plans is an approver's (approver: approvers)",
   beyond_limit: "the plan needs more than a developer may approve here (APPROVER_SELF_APPROVE)",
   beyond_request: "the plan needs more than your request was classified as",
   held: "your request was held for an approver, so its plan is theirs to decide",
+  floor_hold: "something other than its catalog row held it (such as a DefenseClaw confirm), so it is an approver's",
+  floor_publish:
+    "it is held work that leaves this host (a push, a mail), and not all of it is a push to a repository its catalog row names, so someone other than you approves it",
   tainted: "the session has seen untrusted content, so its plan needs an approver",
 });
 
+// What a catalog row holds by itself: its require_approval, or a WriteCapable
+// turn. Any other hold is a policy engine's, and an approver's to decide.
+const ROW_HOLDS = new Set(["row", "envelope"]);
+const heldByRow = (a) => Array.isArray(a.held_by) && a.held_by.length > 0 && a.held_by.every((h) => ROW_HOLDS.has(h));
+
 /**
- * Why the developer whose session asked may not approve this plan, or null.
- * Anything wider than the admin's limit, than the request itself, or than a
- * clean, unheld turn stays an approver's.
+ * Why the developer whose session asked may not approve this plan or held
+ * turn, or null. The admin's limit is the ceiling and the row's approver rule
+ * (approver_rule, from the catalog) narrows it. A held turn is theirs only on
+ * a row that says self; a held plan only there too, and only when the row
+ * itself held it. Work held that leaves the host, unless all of it is a push
+ * to a repository the row names and the whole list was shown, and a tainted
+ * session, stay an approver's whatever the row says.
  */
 export function selfApprovable(approval, limit) {
-  if (approval?.kind !== "plan") return "not_a_plan";
+  const kind = approval?.kind;
+  const rule = approval?.approver_rule ?? null;
+  if (kind !== "plan" && !((kind === "turn" || kind === "pull_request") && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
-  const needs = Object.hasOwn(RANK, approval.needs) ? RANK[approval.needs] : Infinity;
+  if (rule !== null && rule !== "self") return "row_approvers";
+  const wants = kind === "plan" ? approval.needs : approval.envelope;
+  const needs = Object.hasOwn(RANK, wants) ? RANK[wants] : Infinity;
   if (needs > RANK[limit]) return "beyond_limit";
-  const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
-  if (needs > asked) return "beyond_request";
-  if (approval.held !== false) return "held";
+  if (kind === "plan") {
+    const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
+    if (needs > asked) return "beyond_request";
+  }
+  if (kind === "turn" || kind === "pull_request" || approval.held !== false) {
+    if (rule !== "self") return "held";
+    if (!heldByRow(approval)) return "floor_hold";
+    if (egressLeavesHost(approval.egress) && (approval.egress_clipped || !pushesOnlyToNamedRepo(approval.egress))) return "floor_publish";
+  }
   if (approval.taint && !approval.taint.cleared) return "tainted";
   return null;
+}
+
+/** The approver rule a request says it is under; one this approver does not know is approvers'. */
+function ruleOf(v) {
+  if (v === undefined || v === null) return null;
+  return APPROVER_RULES.includes(v) ? v : "approvers";
 }
 
 // What the approver reads is what runs, so a held command is kept whole, and
@@ -176,6 +231,18 @@ function taintOf(t) {
       reasons: strs(e?.reasons, 32),
       classifier: CLASSIFIER_VERDICTS.has(e?.classifier) ? e.classifier : null,
     })),
+    // The sessions on the same work this one started tainted from.
+    inherited: (Array.isArray(t.inherited) ? t.inherited : []).slice(0, 16).map((s) => ({
+      session: str(s?.session, 128),
+      carried_by: strs(s?.carried_by, 16).filter((v) => v === "files" || v === "conversation"),
+      reasons: strs(s?.reasons, 32),
+      tools: strs(s?.tools, 128),
+      evidence: (Array.isArray(s?.evidence) ? s.evidence : []).slice(-4).map((e) => ({
+        tool: str(e?.tool, 128),
+        source_class: str(e?.source_class, 16),
+        reasons: strs(e?.reasons, 32),
+      })),
+    })),
     cleared:
       t.cleared && typeof t.cleared === "object"
         ? {
@@ -188,7 +255,88 @@ function taintOf(t) {
   };
 }
 
-const KIND_NAME = { command: "a held command", web_fetch: "a held fetch" };
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const ADVICE_CLASSES = new Set(["clean", "unavailable", "confirm", "unreachable", "HIGH", "CRITICAL", "malicious"]);
+const CHANGE_KINDS = new Set(["added", "modified", "deleted"]);
+const SHOWN = new Set(["diff", "whole", "listed"]);
+const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
+// The diff a list shows of a held turn's changes; show gives it whole, with the digest a clear takes.
+export const LISTED_DIFF_LINES = 40;
+const CHANGES_DIFF_CHARS = 32 * 1024;
+// What one held turn's pages may hold (gateway/work_changes.js PAGED_BYTES, with their other fields).
+export const PAGES_BYTES = 9 * 1024 * 1024;
+const PAGED_FILES = 20000;
+const PAGED_PATH = 4096;
+const PAGE_CHARS = 48 * 1024;
+
+// DefenseClaw's verdict on one changed file; "unread" when it was not given it.
+function fileAdvice(a) {
+  if (!a || typeof a !== "object") return null;
+  return { class: a.class === "unread" || ADVICE_CLASSES.has(a.class) ? a.class : "unreachable", rule_ids: strs(a.rule_ids, 64, 16) };
+}
+
+function fileOf(f, pathChars) {
+  return {
+    path: str(f?.path, pathChars),
+    change: CHANGE_KINDS.has(f?.change) ? f.change : null,
+    before: Number.isSafeInteger(f?.before) ? f.before : null,
+    after: Number.isSafeInteger(f?.after) ? f.after : null,
+    shown: SHOWN.has(f?.shown) ? f.shown : null,
+    advice: fileAdvice(f?.advice),
+  };
+}
+
+// What a tainted session's work's files changed by, as the gateway showed it
+// (gateway/work_changes.js), and DefenseClaw's advice on it.
+function changesOf(c) {
+  if (!c || typeof c !== "object") return null;
+  const a = c.advice && typeof c.advice === "object" ? c.advice : null;
+  const advice = a && {
+    class: ADVICE_CLASSES.has(a.class) ? a.class : "unreachable",
+    severity: str(a.severity, 16),
+    rule_ids: strs(a.rule_ids, 64, 16),
+    reachable: a.reachable !== false,
+    flagged: strs(a.flagged, 256, 8),
+    read: count(a.read),
+    unread: count(a.unread),
+    truncated: a.truncated === true,
+    reason: str(a.reason, 200),
+  };
+  if (typeof c.error === "string") return { error: str(c.error, 300), advice };
+  if (!DIGEST_RE.test(c.digest ?? "")) return null;
+  return {
+    base_lease_id: str(c.base_lease_id, 64),
+    head_lease_id: str(c.head_lease_id, 64),
+    digest: c.digest,
+    counts: { added: count(c.counts?.added), modified: count(c.counts?.modified), deleted: count(c.counts?.deleted) },
+    files: (Array.isArray(c.files) ? c.files : []).slice(0, 64).map((f) => fileOf(f, 256)),
+    files_total: count(c.files_total),
+    diff: str(c.diff, CHANGES_DIFF_CHARS) ?? "",
+    clipped: c.clipped === true,
+    advice,
+  };
+}
+
+/** Changes with at least one file: a clear on them takes their digest. */
+const changed = (c) => Boolean(c?.digest) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
+
+// What may clear a taint, and so is shown the work's changed files under it.
+const CLEARS_ON_CHANGES = new Set(["turn", "plan"]);
+
+const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request" };
+
+// What a developer may approve for their own session, within selfApprovable.
+const SELF_KINDS = new Set(["turn", "plan", "pull_request"]);
+
+/** A pull request as the gateway sent it, with the digest checked here, or null. */
+function pullRequestOf(pr) {
+  if (!pr || typeof pr !== "object") return null;
+  const fields = { repo: str(pr.repo, 200), base: str(pr.base, 200), head: str(pr.head, 200), head_sha: pr.head_sha, title: pr.title, body: pr.body ?? "" };
+  if (!fields.repo || !fields.base || !fields.head || !isHeadSha(fields.head_sha) || pullRequestTextRefusal(fields)) return null;
+  if (fields.repo !== pr.repo || fields.base !== pr.base || fields.head !== pr.head) return null;
+  if (pr.digest !== pullRequestDigest(fields)) return null;
+  return { ...fields, digest: pr.digest };
+}
 
 function requesterOf(r) {
   if (!r || typeof r !== "object") return null;
@@ -200,7 +348,12 @@ const MIN_CLEAR_REASON = 8;
 // What only the broker's record of the approval mints: a held turn, and a
 // plan, whatever it needs: the broker asks for an approver whenever the
 // turn's catalog row needs approval, even for an ExecuteLocal plan.
-const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan";
+// A pull request too: the credential proxy opens it only on that record.
+const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
+
+// What approving a plan or a pull request takes (plan_digest on the wire):
+// the digest of all of it, which only show gives.
+const digestOf = (a) => (a?.kind === "plan" ? a.plan_digest : a?.kind === "pull_request" ? a.pull_request?.digest : null);
 
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
@@ -372,6 +525,9 @@ export async function startApprover({
       kind: p.approval.kind,
       envelope: p.approval.envelope,
       ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
+      ...(p.approval.changes
+        ? { changes_digest: p.approval.changes.digest ?? null, advice_class: p.approval.changes.advice?.class ?? null }
+        : {}),
     });
     const ok = { type: "ok", approver: msg.approver };
     const sent = send(p.socket, msg);
@@ -463,15 +619,29 @@ export async function startApprover({
     try {
       out = await recordApproval({
         approval_id: id,
+        kind: p.approval.kind,
         session: p.approval.session,
         turn: p.approval.turn,
         held_lease_id: p.approval.held_lease_id,
         envelope: p.approval.kind === "plan" ? p.approval.needs : p.approval.envelope,
         category: p.approval.category,
         labels: p.approval.labels,
+        ...(p.approval.kind === "pull_request"
+          ? {
+              pull_request: {
+                repo: p.approval.pull_request.repo,
+                base: p.approval.pull_request.base,
+                head: p.approval.pull_request.head,
+                head_sha: p.approval.pull_request.head_sha,
+                digest: p.approval.pull_request.digest,
+              },
+            }
+          : {}),
         approver: who.name,
         approver_uid: who.uid,
         approver_source: who.source,
+        approver_role: who.role ?? "approver",
+        requester_uid: p.approval.requester?.uid ?? null,
         decided_at: now() / 1000,
       });
     } catch (e) {
@@ -494,10 +664,59 @@ export async function startApprover({
    * further than the list does).
    */
   function view(approval, { whole = false } = {}) {
-    if (approval.kind !== "plan" || whole) return approval;
-    const listed = { ...approval, plan_digest: undefined };
+    if (whole) return approval;
+    let listed = approval;
+    if (changed(approval.changes)) {
+      const lines = approval.changes.diff.split("\n");
+      const diff = lines.length > LISTED_DIFF_LINES ? `${lines.slice(0, LISTED_DIFF_LINES).join("\n")}\n` : approval.changes.diff;
+      listed = { ...listed, changes: { ...approval.changes, digest: undefined, diff, diff_clipped: diff !== approval.changes.diff } };
+    }
+    if (approval.kind === "pull_request") {
+      const { digest: _digest, ...pr } = approval.pull_request;
+      if (pr.body.length > LISTED_PLAN_CHARS) Object.assign(pr, { body: pr.body.slice(0, LISTED_PLAN_CHARS), body_clipped: true });
+      return { ...listed, pull_request: pr };
+    }
+    if (approval.kind !== "plan") return listed;
+    listed = { ...listed, plan_digest: undefined };
     if (approval.plan.length <= LISTED_PLAN_CHARS) return listed;
     return { ...listed, plan: approval.plan.slice(0, LISTED_PLAN_CHARS), plan_clipped: true };
+  }
+
+  // A page of one changed file's diff, kept with its held turn while it is
+  // pending: from the connection the request came on, in order, within
+  // PAGES_BYTES and PAGED_FILES. One that is not is dropped and counted; it
+  // never answers the request.
+  function keepPage(socket, msg) {
+    const id = str(msg.approval_id, 128);
+    const p = id ? pending.get(id) : null;
+    if (!p || p.socket !== socket || !changed(p.approval.changes)) return;
+    const path = str(msg.path, PAGED_PATH);
+    const at = p.pages.get(path);
+    const page = Number.isSafeInteger(msg.page) ? msg.page : 0;
+    const pages = Number.isSafeInteger(msg.pages) ? msg.pages : 0;
+    const text = typeof msg.text === "string" && msg.text.length <= PAGE_CHARS ? msg.text : null;
+    const size = text === null ? 0 : Buffer.byteLength(text, "utf8") + (at ? 0 : Buffer.byteLength(path ?? "", "utf8"));
+    const fits =
+      path &&
+      text !== null &&
+      pages >= 1 &&
+      page === (at ? at.texts.length + 1 : 1) &&
+      page <= pages &&
+      (!at || at.pages === pages) &&
+      (at || p.pages.size < PAGED_FILES) &&
+      p.pagedBytes + size <= PAGES_BYTES;
+    if (!fits) {
+      if (!p.pagesDropped++) record({ type: "pages_dropped", approval_id: id, session: p.approval.session, files: p.pages.size, bytes: p.pagedBytes });
+      return;
+    }
+    p.pagedBytes += size;
+    if (at) at.texts.push(text);
+    else p.pages.set(path, { ...fileOf(msg, PAGED_PATH), pages, texts: [text] });
+  }
+
+  // The changed files of a held turn, each as its pages describe it.
+  function pagedFiles(p) {
+    return [...p.pages.values()].map(({ texts, ...f }) => ({ ...f, received: texts.length }));
   }
 
   function onGatewayRequest(socket, msg) {
@@ -507,6 +726,10 @@ export async function startApprover({
     }
     if (msg?.op === "stopped") {
       stopAnswered(str(msg.stop_id, 64), socket, msg);
+      return;
+    }
+    if (msg?.op === "changes_page") {
+      keepPage(socket, msg);
       return;
     }
     if (msg?.op !== "request") {
@@ -543,6 +766,12 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "a plan approval needs the whole plan and the sha256 digest of its text" });
       return;
     }
+    // A pull request is shown whole too: repo, base, head, title and body,
+    // under the digest pullRequestDigest gives them, computed here.
+    if (kind === "pull_request" && !pullRequestOf(a.pull_request)) {
+      send(socket, { type: "error", approval_id: id, error: "a pull request approval needs its repo, base, head, head commit, title, body and their digest" });
+      return;
+    }
     if (kind === "question" && !str(a.question, 2000)) {
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
       return;
@@ -559,6 +788,22 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: `a packages approval needs its stage and the whole list, at most ${MAX_PACKAGES}` });
       return;
     }
+    // A service is shown whole: its id, command and every env entry, or it is refused.
+    const serviceEnv = kind === "service" && a.env && typeof a.env === "object" && !Array.isArray(a.env) ? Object.entries(a.env) : [];
+    if (
+      kind === "service" &&
+      (typeof a.service_id !== "string" ||
+        !SERVICE_ID_RE.test(a.service_id) ||
+        typeof a.command !== "string" ||
+        !a.command ||
+        a.command.length > COMMAND_CHARS ||
+        (a.env != null && (typeof a.env !== "object" || Array.isArray(a.env))) ||
+        serviceEnv.length > SERVICE_ENV ||
+        serviceEnv.some(([k, v]) => !/^[A-Z_][A-Z0-9_]{0,63}$/.test(k) || typeof v !== "string" || v.length > 1024))
+    ) {
+      send(socket, { type: "error", approval_id: id, error: `a service approval needs its id, its whole command (at most ${COMMAND_CHARS} characters) and its env whole` });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -569,8 +814,16 @@ export async function startApprover({
       labels: strs(a.labels),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
+      ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
+      ...(CLEARS_ON_CHANGES.has(kind) && a.changes
+        ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
+        : {}),
+      ...(kind === "turn" || kind === "plan" || kind === "pull_request"
+        ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) }
+        : {}),
+      ...(kind === "pull_request" ? { pull_request: pullRequestOf(a.pull_request) } : {}),
       ...(kind === "command"
         ? {
             command: a.command,
@@ -612,6 +865,14 @@ export async function startApprover({
             lease_id: str(a.lease_id, 64),
           }
         : {}),
+      ...(kind === "service"
+        ? {
+            service_id: a.service_id,
+            command: a.command,
+            env: Object.fromEntries(serviceEnv),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
       ...(kind === "search"
         ? {
             query: str(a.query, 512),
@@ -626,7 +887,7 @@ export async function startApprover({
     };
     const timer = setTimeout(() => decide(id, "expired", null, "timeout"), timeoutS * 1000);
     timer.unref?.();
-    pending.set(id, { approval, socket, timer });
+    pending.set(id, { approval, socket, timer, pages: new Map(), pagedBytes: 0, pagesDropped: 0 });
     // The log keeps digests: never a plan's text, a question or its options.
     record({
       type: "pending",
@@ -635,7 +896,23 @@ export async function startApprover({
       question: undefined,
       header: undefined,
       options: undefined,
+      ...(approval.changes
+        ? {
+            changes: {
+              ...approval.changes,
+              files: undefined,
+              diff: undefined,
+              advice: approval.changes.advice && { ...approval.changes.advice, flagged: approval.changes.advice.flagged.length },
+              ...(approval.changes.diff ? { diff_digest: textDigest(approval.changes.diff) } : {}),
+            },
+          }
+        : {}),
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
+      ...(kind === "service" ? { env: undefined, env_keys: Object.keys(approval.env).sort() } : {}),
+      ...(kind === "pull_request"
+        ? { pull_request: { ...approval.pull_request, title: undefined, body: undefined, body_chars: approval.pull_request.body.length } }
+        : {}),
+      ...(SELF_KINDS.has(kind) ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
     tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
@@ -649,19 +926,52 @@ export async function startApprover({
         const p = pending.get(str(msg.approval_id, 128));
         return send(socket, p ? { type: "approval", approval: view(p.approval, { whole: true }) } : { type: "error", error: "unknown approval_id" });
       }
+      case "files": {
+        const p = pending.get(str(msg.approval_id, 128));
+        if (!p) return send(socket, { type: "error", error: "unknown approval_id" });
+        if (!changed(p.approval.changes)) return send(socket, { type: "error", error: "this request shows no changed files" });
+        return sendList(socket, pagedFiles(p));
+      }
+      case "page": {
+        const p = pending.get(str(msg.approval_id, 128));
+        if (!p) return send(socket, { type: "error", error: "unknown approval_id" });
+        const f = p.pages.get(str(msg.path, PAGED_PATH));
+        if (!f) return send(socket, { type: "error", error: "no such changed file in this request" });
+        const page = Number.isSafeInteger(msg.page) ? msg.page : 1;
+        if (page < 1 || page > f.pages) return send(socket, { type: "error", error: `the file has pages 1 to ${f.pages}` });
+        if (page > f.texts.length) return send(socket, { type: "error", error: `page ${page} of this file did not reach this service` });
+        const { texts, ...meta } = f;
+        return send(socket, { type: "page", ...meta, page, text: texts[page - 1] });
+      }
       case "approve":
       case "deny": {
         const who = approverOf(msg, peer);
         if (who.error) return send(socket, { type: "error", error: who.error });
         const id = str(msg.approval_id, 128);
         const plan = pending.get(id)?.approval;
-        if (msg.op === "approve" && plan?.kind === "plan" && str(msg.plan_digest, 80) !== plan.plan_digest) {
+        if (msg.op === "approve" && digestOf(plan) && str(msg.plan_digest, 80) !== digestOf(plan)) {
           return send(socket, {
             type: "error",
-            error: `a plan is approved by the digest of its whole text, which show gives: gas-approve show ${id}`,
+            error: `${plan.kind === "plan" ? "a plan is approved by the digest of its whole text" : "a pull request is approved by the digest of all it says"}, which show gives: gas-approve show ${id}`,
           });
         }
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
+        // A clear answers the changes to the work's files shown whole: like a
+        // plan, it takes the digest only show gives.
+        const changes = CLEARS_ON_CHANGES.has(plan?.kind) ? plan.changes : null;
+        if (clearTaint && changes?.error) {
+          return send(socket, {
+            type: "error",
+            error: `the work's files were not compared for this request (${changes.error}), so it cannot clear the taint: approve or deny it without --clear-taint`,
+          });
+        }
+        if (clearTaint && changed(changes) && str(msg.changes_digest, 80) !== changes.digest) {
+          const digests = plan.kind === "plan" ? "the plan's digest and then the changes' digest" : "the digest clearing it takes";
+          return send(socket, {
+            type: "error",
+            error: `this taint is cleared on the work's changed files, shown whole with ${digests}: gas-approve show ${id}`,
+          });
+        }
         if (msg.op === "deny") return send(socket, decide(id, "denied", who, str(msg.reason), null));
         approve(id, who, str(msg.reason), clearTaint, (later) => send(socket, later)).then((out) => {
           if (out) send(socket, out);
@@ -710,14 +1020,17 @@ export async function startApprover({
     return { name: lookupAccount(peer.uid)?.name ?? `uid ${peer.uid}`, uid: peer.uid, source: "kernel", role: "requester" };
   }
 
-  // A plan or a question from a session the kernel named as this caller's.
+  // A plan, a question, or a held turn or pull request whose row says
+  // approver: self, from a session the kernel named as this caller's.
   const yours = (approval, who) =>
-    (approval.kind === "plan" || approval.kind === "question") &&
+    (approval.kind === "plan" ||
+      approval.kind === "question" ||
+      ((approval.kind === "turn" || approval.kind === "pull_request") && approval.approver_rule === "self")) &&
     approval.requester?.source === "kernel" &&
     approval.requester.uid === who.uid;
 
   const withVerdict = (shown, approval) =>
-    approval.kind === "plan" ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
+    SELF_KINDS.has(approval.kind) ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
 
   function onRequesterRequest(socket, msg, peer) {
     const who = requesterOfPeer(peer);
@@ -742,8 +1055,9 @@ export async function startApprover({
       case "approve":
         if (!own) return send(socket, unknown);
         if (msg.clear_taint) return send(socket, { type: "error", error: "clearing a taint is an approver's decision, not the requester's" });
-        if (own.approval.kind === "plan" && str(msg.plan_digest, 80) !== own.approval.plan_digest) {
-          return send(socket, { type: "error", error: `a plan is approved by the digest of its whole text, which show gives: gas-ask show ${id}` });
+        if (digestOf(own.approval) && str(msg.plan_digest, 80) !== digestOf(own.approval)) {
+          const what = own.approval.kind === "plan" ? "a plan is approved by the digest of its whole text" : "a pull request is approved by the digest of all it says";
+          return send(socket, { type: "error", error: `${what}, which show gives: gas-ask show ${id}` });
         }
         // As an approver's: the broker mints the plan only on its record.
         approve(id, who, str(msg.reason), null, null).then((out) => send(socket, out));

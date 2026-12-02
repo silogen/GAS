@@ -42,8 +42,8 @@ use nix::{
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewApplyEntry, ViewApplyReport, ViewFile,
-    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_VIEW_PATH,
-    RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
+    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_SERVICES_ROOT, GUEST_VIEW_PATH,
+    MAX_SERVICES, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
 #[cfg(test)]
 use sandbox_protocol::GUEST_HARNESS_UID;
@@ -91,6 +91,7 @@ const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 mod harness_profile;
 mod pack;
 mod project;
+mod service;
 mod terminal;
 mod view;
 
@@ -221,6 +222,11 @@ pub struct RunnerConfig {
     pub tool_user: Option<ToolUser>,
     /// Distinct from `tool_user`. `None` means the runner's own uid (tests).
     pub harness_user: Option<ToolUser>,
+    /// The first service uid and the services' group: a service in slot `n`
+    /// runs as `uid + n`. `None` means the runner's own uid (tests).
+    pub service_user: Option<ToolUser>,
+    /// Where each service's own directory is made; outside the workspace.
+    pub services_root: PathBuf,
     pub harness_home: PathBuf,
     pub harness_root: PathBuf,
     pub canary_path: Option<PathBuf>,
@@ -253,6 +259,8 @@ impl Default for RunnerConfig {
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
             harness_user: None,
+            service_user: None,
+            services_root: GUEST_SERVICES_ROOT.into(),
             harness_home: GUEST_HARNESS_HOME.into(),
             harness_root: GUEST_HARNESS_ROOT.into(),
             canary_path: None,
@@ -294,6 +302,10 @@ impl RunnerConfig {
             harness_user: env_string("SANDBOX_RUNNER_HARNESS_USER")?
                 .map(|value| ToolUser::parse(&value))
                 .transpose()?,
+            service_user: env_string("SANDBOX_RUNNER_SERVICE_USER")?
+                .map(|value| ToolUser::parse(&value))
+                .transpose()?,
+            services_root: path_env("SANDBOX_RUNNER_SERVICES_ROOT", defaults.services_root)?,
             harness_home: path_env(
                 "SANDBOX_RUNNER_HARNESS_HOME",
                 defaults.harness_home,
@@ -343,6 +355,7 @@ impl RunnerConfig {
             ("setpriv", &self.setpriv_path),
             ("harness home", &self.harness_home),
             ("harness root", &self.harness_root),
+            ("services root", &self.services_root),
         ] {
             validate_absolute_normalized(path)
                 .map_err(|message| RunnerError::Configuration(format!("{name}: {message}")))?;
@@ -360,10 +373,20 @@ impl RunnerConfig {
         if !apart(&self.project_path, &self.workspace_path)
             || !apart(&self.view_path, &self.workspace_path)
             || !apart(&self.view_path, &self.project_path)
+            || !apart(&self.services_root, &self.workspace_path)
         {
             return Err(RunnerError::Configuration(
-                "the project path, the view and the workspace must each be outside the others".into(),
+                "the project path, the view, the services' root and the workspace must each be outside the others".into(),
             ));
+        }
+        if let Some(base) = self.service_user {
+            let uids = base.uid..base.uid.saturating_add(MAX_SERVICES);
+            let taken = [self.tool_user, self.harness_user].into_iter().flatten().any(|user| uids.contains(&user.uid) || user.gid == base.gid);
+            if taken || uids.contains(&nix::unistd::getuid().as_raw()) {
+                return Err(RunnerError::Configuration(
+                    "service uids and group must differ from the runner's, the tool's and the harness's".into(),
+                ));
+            }
         }
         if self.harness_home == Path::new("/") || self.harness_root == Path::new("/") {
             return Err(RunnerError::Configuration(
@@ -487,11 +510,21 @@ pub async fn run(config: RunnerConfig) -> Result<(), RunnerError> {
         let token = take_token(&config.token_path).await?;
         (token, probed(&config).await)
     };
-    serve_stream(
+    // Before any call runs, so no tool can hold the service port first.
+    let listener = match service::Listener::bind(&config.transport) {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::warn!(%error, "no service port: every service start is refused");
+            None
+        }
+    };
+    let services = service::Services::new(&config, &token, listener);
+    serve_stream_with(
         connect(&config.transport).await?,
         &config,
         token,
         enforcement,
+        &services,
     )
     .await
 }
@@ -582,12 +615,26 @@ async fn run_restore_hook(hook: &Path) -> Result<(), RunnerError> {
 }
 
 /// Serves one established helper stream. Requests execute sequentially until
-/// shutdown or EOF.
+/// shutdown or EOF. No service port: every service start is refused.
 pub async fn serve_stream<S>(
     stream: S,
     config: &RunnerConfig,
     token: String,
     enforcement: EnforcementReport,
+) -> Result<(), RunnerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let services = service::Services::new(config, &token, None);
+    serve_stream_with(stream, config, token, enforcement, &services).await
+}
+
+async fn serve_stream_with<S>(
+    stream: S,
+    config: &RunnerConfig,
+    token: String,
+    enforcement: EnforcementReport,
+    services: &service::Services,
 ) -> Result<(), RunnerError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -659,7 +706,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token).await
+            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -689,6 +736,7 @@ where
             }
         }
         if should_shutdown {
+            services.stop_all();
             stop_tools(config.harness_user);
             return Ok(());
         }
@@ -710,6 +758,7 @@ async fn dispatch(
     harness_pid: &mut Option<i32>,
     view_state: &mut view::ViewState,
     token: &str,
+    services: &service::Services,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
@@ -876,6 +925,17 @@ async fn dispatch(
                 Err(error) => error_response(request_id, &error),
             })
         }
+        RunnerRequest::StartService { service_id, lease, argv, env, policy, limits, ready_ms, .. } => {
+            let start = service::Start { service_id, lease, argv, env, policy, limits, ready_ms };
+            Reply::Frame(match services.start(config, start).await {
+                Ok(service) => RunnerResponse::ServiceStarted { version: RUNNER_PROTOCOL_VERSION, request_id, service },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::StopService { service_id, .. } => Reply::Frame(match services.stop(&service_id) {
+            Ok(service) => RunnerResponse::ServiceStopped { version: RUNNER_PROTOCOL_VERSION, request_id, service },
+            Err(error) => error_response(request_id, &error),
+        }),
     }
 }
 
@@ -2756,6 +2816,19 @@ mod tests {
             let config = RunnerConfig { view_path: view.into(), ..config.clone() };
             assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "the view at {view}");
         }
+        let in_the_workspace = RunnerConfig { services_root: "/work/session/services".into(), ..config.clone() };
+        assert!(matches!(in_the_workspace.validate(), Err(RunnerError::Configuration(_))), "a service's files are never synced back");
+    }
+
+    #[test]
+    fn service_uids_are_apart_from_the_tool_s_and_the_harness_s() {
+        let user = |uid, gid| Some(ToolUser { uid, gid });
+        let base = RunnerConfig { harness_user: user(10000, 10000), ..config() };
+        assert!(RunnerConfig { service_user: user(10100, 10100), ..base.clone() }.validate().is_ok());
+        for (uid, gid) in [(9998, 10100), (10001, 10100), (10100, 10001), (10100, 10000)] {
+            let config = RunnerConfig { service_user: user(uid, gid), ..base.clone() };
+            assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "services from {uid}:{gid}");
+        }
     }
 
     #[test]
@@ -2791,7 +2864,10 @@ mod tests {
         }
         let mut state = view::ViewState::default();
         let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
-        let Reply::Frame(RunnerResponse::Error { error, .. }) = dispatch(&config, request, &mut None, &mut state, "t").await else {
+        let services = service::Services::new(&config, "t", None);
+        let Reply::Frame(RunnerResponse::Error { error, .. }) =
+            dispatch(&config, request, &mut None, &mut state, "t", &services).await
+        else {
             panic!("a scan without the view drive is refused");
         };
         assert_eq!(error.kind, RunnerErrorKind::Rejected);

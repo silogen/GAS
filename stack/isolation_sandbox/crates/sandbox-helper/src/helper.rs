@@ -6,7 +6,7 @@
 //! the caller that created a sandbox; a different uid gets `not_found`.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
     fs::{self, DirBuilder},
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -21,9 +21,9 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
-    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport,
+    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, ServiceReport, ServiceSpec, TtySize, ViewCopyReport,
     ViewFillReport, ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID,
-    GUEST_PROJECT_PATH, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    GUEST_PROJECT_PATH, MAX_SERVICE_READY_MS, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -36,8 +36,9 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
-    broker::{exec_digest, harness_digest, policy_digest, Redeem, RedeemHarness},
+    broker::{exec_digest, harness_digest, policy_digest, service_digest, Redeem, RedeemHarness, RedeemService},
     config::HelperConfig,
+    service::ServiceRoute,
     export::{
         check_archive, extract_untrusted, fresh_export_dir, is_refused_path, pack_tree,
         relative_normal, swap_in_archive,
@@ -77,6 +78,19 @@ struct Session {
     /// Where a harness started on a `tty` is relayed; `None` on a backend
     /// without a terminal port.
     terminal: Option<Arc<Terminal>>,
+    /// How its services are reached; `None` on a backend without a service port.
+    service_route: Option<ServiceRoute>,
+    /// What a service connection's hello proves: the runner's token.
+    service_proof: String,
+    /// Services started and not stopped: the idle reap must not kill the VM
+    /// under them, and only these are connected to.
+    services: std::sync::Mutex<BTreeSet<String>>,
+}
+
+impl Session {
+    fn services(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.services.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub struct Helper {
@@ -206,6 +220,7 @@ impl Helper {
                 workspace_source: workspace_source.as_deref().filter(|_| !spec.empty_workspace),
                 boot_timeout: Duration::from_millis(self.config.boot_timeout_ms),
                 harness_http_unix: self.config.harness_http_unix.as_deref(),
+                developer_skills: spec.developer_skills.as_ref(),
             })
             .await;
         let launched = match launched {
@@ -219,6 +234,19 @@ impl Helper {
             let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
         }
         let terminal_port = launched.terminal;
+        let mut image = self.backend.image();
+        match (spec.developer_skills.is_some(), launched.developer_skills) {
+            (false, _) => {}
+            (true, Some(Ok(digest))) => image.developer_skills_digest = Some(digest),
+            (true, Some(Err(reason))) => {
+                tracing::warn!(sandbox = %sandbox_id, %reason, "developer skill set refused: the drive holds GAS's set alone");
+                image.developer_skills_refused = Some(reason);
+            }
+            (true, None) => {
+                image.developer_skills_refused =
+                    Some("this helper's sandboxes take no developer skill set (backend.developer_skills)".into());
+            }
+        }
         let mut process = launched.process;
         let mut stream = BufReader::new(launched.stream);
         let remaining = Duration::from_millis(self.config.boot_timeout_ms)
@@ -257,7 +285,7 @@ impl Helper {
             owner_uid: caller,
             created_at_ms: unix_ms(),
             boot_ms,
-            image: self.backend.image(),
+            image,
             enforcement: hello.enforcement,
             lease: spec.lease,
             workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),
@@ -278,6 +306,9 @@ impl Helper {
             harness_alive: AtomicBool::new(false),
             host_tree: Mutex::new(()),
             terminal: terminal_port.map(|port| Terminal::listen(&token, port)),
+            service_route: self.backend.service_route(),
+            service_proof: crate::service::proof(&token),
+            services: std::sync::Mutex::default(),
         });
         self.sessions.lock().await.insert(sandbox_id, session);
         tracing::info!(sandbox = %handle.sandbox_id, session = %handle.session_id, boot_ms, "sandbox ready");
@@ -573,27 +604,8 @@ impl Helper {
         request: impl FnOnce(String) -> RunnerRequest,
         answer: impl FnOnce(RunnerResponse) -> Option<T>,
     ) -> Result<T, HelperError> {
-        let mut channel = session.channel.lock().await;
-        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
-        let request_id = next_request_id(&mut channel);
         let deadline = Duration::from_millis(self.config.max_timeout_ms) + RESPONSE_GRACE;
-        let response = match round_trip(&mut channel, &request(request_id.clone()), deadline).await {
-            Ok(response) => response,
-            Err(error) => return Err(self.channel_failed(session, channel, error).await),
-        };
-        drop(channel);
-        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
-        if response.request_id() != request_id {
-            return Err(self.poison(session, format!("unexpected runner response {response:?}")).await);
-        }
-        if let RunnerResponse::Error { error, .. } = response {
-            return Err(exec_refusal(error.kind, error.message));
-        }
-        let unexpected = format!("unexpected runner response to a view operation: {response:?}");
-        match answer(response) {
-            Some(report) => Ok(report),
-            None => Err(self.poison(session, unexpected).await),
-        }
+        self.on_the_runner(session, request, deadline, answer).await
     }
 
     /// Attaches the caller to the terminal of the harness in `sandbox_id`,
@@ -640,6 +652,129 @@ impl Helper {
         let attach = terminal.attach(size).await?;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         Ok((session.handle.sandbox_id.clone(), attach))
+    }
+
+    /// Starts a service in the caller's sandbox, once the broker redeemed
+    /// its receipt (with a broker), and returns when its socket is there.
+    pub async fn start_service(&self, caller: u32, spec: ServiceSpec) -> Result<ServiceReport, HelperError> {
+        let session = self.owned(caller, &spec.sandbox_id).await?;
+        service_route(&session)?;
+        if !sandbox_protocol::valid_service_id(&spec.service_id) {
+            return Err(HelperError::InvalidRequest(format!("invalid service id {:?}", spec.service_id)));
+        }
+        validate_id("lease", &spec.lease)?;
+        if spec.argv.is_empty() || spec.policy.trim().is_empty() {
+            return Err(HelperError::InvalidRequest("a service needs its argv and the policy it runs under".into()));
+        }
+        if spec.ready_ms == 0 || spec.ready_ms > MAX_SERVICE_READY_MS {
+            return Err(HelperError::InvalidRequest(format!("ready_ms must be 1..={MAX_SERVICE_READY_MS}")));
+        }
+        if let Some(broker) = &self.config.broker {
+            let receipt = spec
+                .receipt
+                .as_deref()
+                .ok_or_else(|| HelperError::Rejected("start_service without a broker receipt".into()))?;
+            let redeem = RedeemService {
+                command_id: receipt,
+                session: &session.handle.session_id,
+                lease_id: &spec.lease,
+                policy_sha256: &policy_digest(&spec.policy),
+                service_sha256: &service_digest(&spec.service_id, &spec.argv, &spec.env),
+            };
+            crate::broker::redeem_service(broker, &redeem).await?;
+        }
+        let deadline = Duration::from_millis(spec.ready_ms) + RESPONSE_GRACE;
+        let service_id = spec.service_id.clone();
+        let request = |request_id| RunnerRequest::StartService {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            service_id: spec.service_id,
+            lease: spec.lease,
+            argv: spec.argv,
+            env: spec.env,
+            policy: spec.policy,
+            limits: spec.limits,
+            ready_ms: spec.ready_ms,
+        };
+        let started = self
+            .on_the_runner(&session, request, deadline, |response| match response {
+                RunnerResponse::ServiceStarted { service, .. } => Some(service),
+                _ => None,
+            })
+            .await?;
+        session.services().insert(service_id);
+        Ok(started)
+    }
+
+    /// Stops a service in the caller's sandbox. It is forgotten whatever the
+    /// runner answers, so a service that is gone never keeps the VM alive.
+    pub async fn stop_service(&self, caller: u32, sandbox_id: &str, service_id: &str) -> Result<ServiceReport, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        service_route(&session)?;
+        if !sandbox_protocol::valid_service_id(service_id) {
+            return Err(HelperError::InvalidRequest(format!("invalid service id {service_id:?}")));
+        }
+        let request = |request_id| RunnerRequest::StopService {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            service_id: service_id.to_owned(),
+        };
+        let stopped = self
+            .on_the_runner(&session, request, Duration::from_secs(15), |response| match response {
+                RunnerResponse::ServiceStopped { service, .. } => Some(service),
+                _ => None,
+            })
+            .await;
+        session.services().remove(service_id);
+        stopped
+    }
+
+    /// One connection to a service the caller started in its sandbox: the
+    /// stream is the service's from its next byte.
+    pub(crate) async fn connect_service(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        service_id: &str,
+    ) -> Result<BufReader<UnixStream>, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let route = service_route(&session)?;
+        if !session.services().contains(service_id) {
+            return Err(HelperError::NotFound(format!("no service {service_id:?} was started in {sandbox_id}")));
+        }
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        crate::service::connect(route, &session.dir, &session.service_proof, service_id).await
+    }
+
+    /// One runner operation: its report, picked out by `answer`, or its
+    /// refusal. Any other answer is a protocol violation.
+    async fn on_the_runner<T>(
+        &self,
+        session: &Arc<Session>,
+        request: impl FnOnce(String) -> RunnerRequest,
+        deadline: Duration,
+        answer: impl FnOnce(RunnerResponse) -> Option<T>,
+    ) -> Result<T, HelperError> {
+        let mut channel = session.channel.lock().await;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let request_id = next_request_id(&mut channel);
+        let response = match round_trip(&mut channel, &request(request_id.clone()), deadline).await {
+            Ok(response) => response,
+            Err(error) => return Err(self.channel_failed(session, channel, error).await),
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        if response.request_id() != request_id {
+            return Err(self.poison(session, format!("unexpected runner response {response:?}")).await);
+        }
+        if let RunnerResponse::Error { error, .. } = response {
+            return Err(exec_refusal(error.kind, error.message));
+        }
+        let unexpected = format!("unexpected runner response: {response:?}");
+        match answer(response) {
+            Some(report) => Ok(report),
+            None => Err(self.poison(session, unexpected).await),
+        }
     }
 
     async fn harness_started(
@@ -1088,6 +1223,7 @@ impl Helper {
                     now.saturating_sub(session.last_used_ms.load(Ordering::Relaxed))
                         > self.config.idle_timeout_ms
                         && !session.harness_alive.load(Ordering::Relaxed)
+                        && session.services().is_empty()
                         && session.channel.try_lock().is_ok()
                 })
                 .map(|(id, _)| id.clone())
@@ -1430,6 +1566,13 @@ fn terminal_for(session: &Session, wait: bool, size: TtySize) -> Result<Arc<Term
             "the {} backend has no terminal for a harness",
             session.handle.backend
         ))
+    })
+}
+
+/// How the sandbox's services are reached, where its backend has a service port.
+fn service_route(session: &Session) -> Result<ServiceRoute, HelperError> {
+    session.service_route.ok_or_else(|| {
+        HelperError::Rejected(format!("the {} backend has no service port", session.handle.backend))
     })
 }
 
@@ -1846,6 +1989,9 @@ mod tests {
             harness_alive: AtomicBool::new(false),
             host_tree: Mutex::new(()),
             terminal: None,
+            service_route: Some(ServiceRoute::Local),
+            service_proof: crate::service::proof("secret"),
+            services: std::sync::Mutex::default(),
         });
         helper.sessions.lock().await.insert("sbx-1".into(), session);
         (helper, source)
@@ -1994,6 +2140,140 @@ mod tests {
 
         helper.sessions.lock().await.clear();
         assert_eq!(runner.await.unwrap(), SYNC_BACK_ATTEMPTS as usize + 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Answers service starts and stops as a runner does, and returns the
+    /// requests it saw.
+    fn service_runner(stream: UnixStream) -> tokio::task::JoinHandle<Vec<RunnerRequest>> {
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(stream);
+            let mut seen = Vec::new();
+            while let Ok(line) = read_json_line(&mut stream, MAX_RUNNER_FRAME).await {
+                let request: RunnerRequest = serde_json::from_slice(&line).unwrap();
+                let report = |id: &str, running| ServiceReport {
+                    service_id: id.into(),
+                    lease: "L1".into(),
+                    uid: sandbox_protocol::GUEST_SERVICE_UID_BASE,
+                    pid: 7,
+                    running,
+                    log_tail: String::new(),
+                };
+                let response = match &request {
+                    RunnerRequest::StartService { request_id, service_id, .. } => RunnerResponse::ServiceStarted {
+                        version: RUNNER_PROTOCOL_VERSION,
+                        request_id: request_id.clone(),
+                        service: report(service_id, true),
+                    },
+                    RunnerRequest::StopService { request_id, service_id, .. } => RunnerResponse::ServiceStopped {
+                        version: RUNNER_PROTOCOL_VERSION,
+                        request_id: request_id.clone(),
+                        service: report(service_id, false),
+                    },
+                    other => panic!("unexpected {other:?}"),
+                };
+                seen.push(request);
+                write_json_line(&mut stream, &response).await.unwrap();
+            }
+            seen
+        })
+    }
+
+    /// Plays the runner's service port: checks the proof, accepts `web`,
+    /// echoes what follows.
+    fn service_port(dir: &Path) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join("service.sock")).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let line = read_json_line(&mut stream, 4096).await.unwrap();
+                    let hello: sandbox_protocol::ServiceHello = serde_json::from_slice(&line).unwrap();
+                    let ok = hello.proof == crate::service::proof("secret") && hello.service_id == "web";
+                    let accept = sandbox_protocol::ServiceAccept { ok, error: (!ok).then(|| "no".to_owned()) };
+                    write_json_line(&mut stream, &accept).await.unwrap();
+                    let mut buf = [0_u8; 4];
+                    if ok && stream.read_exact(&mut buf).await.is_ok() {
+                        stream.get_mut().write_all(&buf).await.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    fn service_spec(id: &str) -> ServiceSpec {
+        ServiceSpec {
+            sandbox_id: "sbx-1".into(),
+            service_id: id.into(),
+            lease: "L1".into(),
+            argv: vec!["uvicorn".into(), "app:app".into()],
+            env: std::collections::BTreeMap::new(),
+            policy: "version: 1\n".into(),
+            limits: None,
+            ready_ms: 5_000,
+            receipt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_started_service_is_connected_to_and_its_stop_forgets_it() {
+        let root = temp_root("service");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = service_runner(theirs);
+        let (helper, _) = helper_with_session(&root, ours).await;
+        service_port(&root.join("state/sbx-1"));
+
+        let never = helper.connect_service(1000, "sbx-1", "web").await.unwrap_err();
+        assert!(matches!(never, HelperError::NotFound(_)), "{never}");
+        let other = helper.start_service(1001, service_spec("web")).await.unwrap_err();
+        assert!(matches!(other, HelperError::NotFound(_)), "another uid's sandbox: {other}");
+        for (what, spec) in [
+            ("id", ServiceSpec { service_id: "../web".into(), ..service_spec("web") }),
+            ("lease", ServiceSpec { lease: "../L1".into(), ..service_spec("web") }),
+            ("policy", ServiceSpec { policy: " ".into(), ..service_spec("web") }),
+            ("ready", ServiceSpec { ready_ms: 0, ..service_spec("web") }),
+        ] {
+            let refused = helper.start_service(1000, spec).await.unwrap_err();
+            assert!(matches!(refused, HelperError::InvalidRequest(_)), "{what}: {refused}");
+        }
+
+        let started = helper.start_service(1000, service_spec("web")).await.unwrap();
+        assert!(started.running);
+        let mut stream = helper.connect_service(1000, "sbx-1", "web").await.unwrap();
+        stream.get_mut().write_all(b"ping").await.unwrap();
+        let mut back = [0_u8; 4];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ping");
+        assert!(helper.connect_service(1001, "sbx-1", "web").await.is_err(), "only the owner connects");
+
+        let stopped = helper.stop_service(1000, "sbx-1", "web").await.unwrap();
+        assert!(!stopped.running);
+        let gone = helper.connect_service(1000, "sbx-1", "web").await.unwrap_err();
+        assert!(matches!(gone, HelperError::NotFound(_)), "{gone}");
+
+        helper.sessions.lock().await.clear();
+        let seen = runner.await.unwrap();
+        assert_eq!(seen.len(), 2, "the refused starts never reached the runner: {seen:?}");
+        assert!(matches!(&seen[0], RunnerRequest::StartService { policy, lease, .. } if policy == "version: 1\n" && lease == "L1"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn with_a_broker_a_service_start_needs_its_receipt() {
+        let root = temp_root("service-broker");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = service_runner(theirs);
+        let extra = r#""broker": {"socket": "/nonexistent/gas-broker/helper.sock", "uid": 0}, "#;
+        let (helper, _) = helper_with_session_config(&root, ours, extra).await;
+        let unreceipted = helper.start_service(1000, service_spec("web")).await.unwrap_err();
+        assert!(unreceipted.to_string().contains("without a broker receipt"), "{unreceipted}");
+        let receipted = ServiceSpec { receipt: Some("service:s1:web:0".into()), ..service_spec("web") };
+        let unredeemed = helper.start_service(1000, receipted).await.unwrap_err();
+        assert!(matches!(unredeemed, HelperError::Rejected(_)), "a broker that is not there redeems nothing: {unredeemed}");
+        helper.sessions.lock().await.clear();
+        assert!(runner.await.unwrap().is_empty(), "nothing reached the runner");
         fs::remove_dir_all(&root).ok();
     }
 }

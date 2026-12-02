@@ -5,8 +5,10 @@
 //! Client <-> `sandbox-helper` control protocol: one JSON line request and one
 //! JSON line response per Unix socket connection. The helper identifies the
 //! caller by kernel peer credentials, never by a field in the request. The
-//! one exception is [`ControlOperation::AttachTerminal`]: after its `ok`
-//! response the connection carries terminal frames ([`crate::terminal`]).
+//! exceptions are [`ControlOperation::AttachTerminal`]: after its `ok`
+//! response the connection carries terminal frames ([`crate::terminal`]);
+//! and [`ControlOperation::ConnectService`]: after its `ok` response the
+//! connection is the service's ([`crate::service`]).
 //! `import_archive` and `fetch_archive` also carry a tar: after the request
 //! line until the caller closes its side, or after the response line.
 
@@ -45,6 +47,36 @@ pub struct CreateSpec {
     /// bring in just the directories it uses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_workspace: bool,
+    /// The developer's skill set for this sandbox, which GAS's launcher
+    /// checked and screened. A helper with `developer_skills` copies it,
+    /// hashes the copy against `digest`, and packs it on the skills drive
+    /// under `/skills/.developer`; the handle's image says whether it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills: Option<SkillSetSpec>,
+}
+
+/// A skill set sent in a request: every folder and file, parents first, as
+/// paths relative to the set's root. `digest` is `sha256:<hex>` over the
+/// tree, as for GAS's set (the isolation sandbox README, "Skill set").
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSetSpec {
+    pub digest: String,
+    pub entries: Vec<SkillSetEntry>,
+}
+
+/// One folder (`dir`) or file of a [`SkillSetSpec`]. A file's bytes are its
+/// UTF-8 `text`; `executable` gives it mode 0755 instead of 0644.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSetEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -116,6 +148,29 @@ pub struct HarnessSpec {
     /// helper configured with a view drive. Part of the receipt's digest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub view: bool,
+}
+
+/// A service to start ([`crate::service`]): `argv` from the lease directory
+/// `lease`, under `policy`, until it is stopped or the sandbox ends.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    pub sandbox_id: String,
+    pub service_id: String,
+    pub lease: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// AXIS policy (YAML) the service runs under; there is no default.
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<CallLimits>,
+    /// How long the start waits for the service's socket.
+    pub ready_ms: u64,
+    /// The broker's service receipt. A helper configured with a broker
+    /// redeems it before it starts anything, and refuses without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -224,6 +279,22 @@ pub enum ControlOperation {
         reset: Vec<String>,
         policy: String,
     },
+    /// Start a service. See `RunnerRequest::StartService`.
+    StartService {
+        spec: ServiceSpec,
+    },
+    /// Stop a service: every process of its uid.
+    StopService {
+        sandbox_id: String,
+        service_id: String,
+    },
+    /// One connection to a running service. After the `ok` response the
+    /// connection carries the service's bytes both ways until either end
+    /// closes it.
+    ConnectService {
+        sandbox_id: String,
+        service_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,6 +320,17 @@ pub struct ImageRef {
     /// set was refused (a link, a limit) or did not hash to its pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_refused: Option<String>,
+    /// The helper's sandboxes take a developer skill set
+    /// ([`CreateSpec::developer_skills`]). `describe` reports it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub developer_skills: bool,
+    /// The developer's set on this sandbox's skills drive, under
+    /// `.developer`: its digest. On a handle only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills_digest: Option<String>,
+    /// Why a developer set the create request carried is not on the drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_skills_refused: Option<String>,
 }
 
 /// What a helper boots, as `describe` reports it before any sandbox exists.
@@ -371,6 +453,9 @@ pub enum ControlResult {
     ViewCopiedBack { copy: crate::ViewCopyReport },
     ViewApplied { apply: crate::ViewApplyReport },
     ViewBytesRead { files: Vec<crate::ViewBytes> },
+    ServiceStarted { service: crate::ServiceReport },
+    ServiceStopped { service: crate::ServiceReport },
+    ServiceConnected { sandbox_id: String, service_id: String },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -512,6 +597,30 @@ mod tests {
     }
 
     #[test]
+    fn a_service_is_started_with_its_policy_and_receipt_and_connected_by_id() {
+        let start = r#"{"version":1,"op":{"operation":"start_service","spec":{"sandbox_id":"sbx-1","service_id":"web",
+            "lease":"L1","argv":["uvicorn","app:app"],"policy":"version: 1\n","ready_ms":30000,"receipt":"service:s1:web:0"}}}"#;
+        let ControlOperation::StartService { spec } = serde_json::from_str::<ControlRequest>(start).unwrap().op else {
+            panic!("expected start_service");
+        };
+        assert_eq!((spec.lease.as_str(), spec.receipt.as_deref(), spec.ready_ms), ("L1", Some("service:s1:web:0"), 30_000));
+        let no_policy = start.replace(r#""policy":"version: 1\n","#, "");
+        assert!(serde_json::from_str::<ControlRequest>(&no_policy).is_err());
+        let uid = start.replace(r#""ready_ms":30000"#, r#""ready_ms":30000,"uid":0"#);
+        assert!(serde_json::from_str::<ControlRequest>(&uid).is_err());
+
+        let connect = r#"{"version":1,"op":{"operation":"connect_service","sandbox_id":"sbx-1","service_id":"web"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ControlRequest>(connect).unwrap().op,
+            ControlOperation::ConnectService { ref service_id, .. } if service_id == "web"
+        ));
+        let connected = ControlResponse::ok(ControlResult::ServiceConnected { sandbox_id: "sbx-1".into(), service_id: "web".into() });
+        let encoded = serde_json::to_string(&connected).unwrap();
+        assert!(encoded.contains(r#""kind":"service_connected""#), "{encoded}");
+        assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), connected);
+    }
+
+    #[test]
     fn archive_operations_name_only_sandbox_paths() {
         let import = r#"{"version":1,"op":{"operation":"import_archive","sandbox_id":"sbx-1","dest":"L1/inbox"}}"#;
         let ControlOperation::ImportArchive { dest, .. } =
@@ -561,6 +670,37 @@ mod tests {
             serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn create_carries_the_developer_skill_set_and_the_handle_says_what_the_drive_holds() {
+        let request: ControlRequest = serde_json::from_str(
+            r##"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","dir":true},{"path":"a/SKILL.md","text":"---\nname: a\n---\n"},{"path":"a/run.sh","executable":true,"text":"#!/bin/sh\n"}]}}}}"##,
+        )
+        .unwrap();
+        let ControlOperation::Create { spec } = request.op else {
+            panic!("not a create");
+        };
+        let set = spec.developer_skills.unwrap();
+        assert_eq!(set.digest, "sha256:ab");
+        assert!(set.entries[0].dir && set.entries[0].text.is_none());
+        assert!(!set.entries[1].executable && set.entries[2].executable);
+        assert!(serde_json::from_str::<ControlRequest>(
+            r#"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","mode":511}]}}}}"#
+        )
+        .is_err(), "an entry takes no other field");
+        let encoded = serde_json::to_string(&ImageRef {
+            developer_skills_refused: Some("developer skills digest mismatch".into()),
+            ..ImageRef::default()
+        })
+        .unwrap();
+        assert_eq!(encoded, r#"{"developer_skills_refused":"developer skills digest mismatch"}"#);
+        let described = serde_json::to_string(&ImageRef {
+            developer_skills: true,
+            ..ImageRef::default()
+        })
+        .unwrap();
+        assert_eq!(described, r#"{"developer_skills":true}"#);
     }
 
     #[test]

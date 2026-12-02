@@ -25,6 +25,11 @@
 //                       set, listed in the system prompt and read with run
 //                       (shared/skills.js); auto uses the set GAS_SKILLS_DIR
 //                       names, and none when it names none.
+//   GAS_DEVELOPER_SKILLS off (default) | on: the developer's own skills, the
+//                       project's at the work's pinned commit and personal ones
+//                       an administrator allowlists by digest, each checked and
+//                       screened, listed in the system prompt and read with run
+//                       in the session VM (shared/developer_skills.js).
 //
 // The record also names the harness release when the launcher read it
 // (shared/harness_release.js), as the gateway checks each model call against
@@ -37,10 +42,12 @@
 // system prompt, and a GAS memory block in one that the record does not
 // account for taints the session (gateway/unified_server.js). Every admission
 // cites the memory in force (memoryEvidence), and memory nobody named by
-// GAS_PROJECT_MEMORY_REF taints the session from its start (projectMemoryTaint).
+// GAS_PROJECT_MEMORY_REF taints the session from its start (projectMemoryTaint),
+// as do the project's skills from such a commit (developerSkillsTaint).
 
 import { createHash } from "node:crypto";
 
+import { DEVELOPER_SKILLS_STATES, DEVELOPER_SKILL_STATES, SKILL_SOURCES, developerSkillsConfig } from "./developer_skills.js";
 import { PROMPT_MODES, promptMode } from "./harness_prompt.js";
 import { RELEASE_STATUSES } from "./harness_release.js";
 import { HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
@@ -78,7 +85,8 @@ export function launchOpens(env = {}) {
     harnessTools(env).tools.length > 0 ||
     projectMemoryMode(env) === "on" ||
     promptMode(env) !== "minimal" ||
-    skillsConfig(env) !== null
+    skillsConfig(env) !== null ||
+    developerSkillsConfig(env) !== null
   );
 }
 
@@ -115,6 +123,19 @@ function consultBlock(c) {
     latency_ms: Number.isFinite(c.latency_ms) ? c.latency_ms : null,
     policy_digest: str(c.policy_digest, 128),
     reason: str(c.reason, 256),
+  });
+}
+
+function developerSkill(s) {
+  return compact({
+    name: str(s?.name, 64),
+    source: SKILL_SOURCES.includes(s?.source) ? s.source : null,
+    state: DEVELOPER_SKILL_STATES.includes(s?.state) ? s.state : "refused",
+    reason: str(s?.reason, 160),
+    digest: hex(s?.digest, DIGEST),
+    files: num(s?.files),
+    flagged: Array.isArray(s?.flagged) ? s.flagged.slice(0, 8).map((f) => str(f, 512)).filter(Boolean) : null,
+    consult: consultBlock(s?.consult),
   });
 }
 
@@ -167,6 +188,25 @@ export function cleanHarnessLaunch(raw) {
       consult: consultBlock(s.consult),
       vm: s.vm && typeof s.vm === "object" ? compact({ digest: hex(s.vm.digest, DIGEST), refused: str(s.vm.refused, 300), error: str(s.vm.error, 160) }) : null,
       confirmed_without: s.confirmed_without && typeof s.confirmed_without === "object" ? compact({ approver: str(s.confirmed_without.approver, 64) }) : null,
+    });
+  }
+  const d = raw.developer_skills;
+  if (d && typeof d === "object") {
+    out.developer_skills = compact({
+      state: DEVELOPER_SKILLS_STATES.includes(d.state) ? d.state : "refused",
+      reason: str(d.reason, 160),
+      root: str(d.root, 512),
+      commit: hex(d.commit, COMMIT),
+      pinned_by: PINNED_BY.has(d.pinned_by) ? d.pinned_by : null,
+      project_reason: str(d.project_reason, 128),
+      personal_reason: str(d.personal_reason, 128),
+      digest: hex(d.digest, DIGEST),
+      dir: str(d.dir, 512),
+      files: num(d.files),
+      sha256: hex(d.sha256, SHA256),
+      bytes: num(d.bytes),
+      skills: Array.isArray(d.skills) ? d.skills.slice(0, MAX_LIST * 2).map(developerSkill) : null,
+      vm: d.vm && typeof d.vm === "object" ? compact({ error: str(d.vm.error, 160) }) : null,
     });
   }
   const h = raw.harness;
@@ -224,6 +264,39 @@ export function skillsEvidence(launch) {
   if (!s) return null;
   if (s.state !== "loaded") return { digest: NO_MEMORY_DIGEST, reason: s.state };
   return s.sha256 ? { digest: `sha256:${s.sha256}`, reason: null } : { digest: null, reason: "loaded_without_digest" };
+}
+
+/**
+ * The developer's skills in force, as every admission cites them
+ * (admission.evidence kind developer_skill) when the launch looked for them:
+ * the sha256 of the list passed; the digest of no bytes, with the set's state,
+ * when it passed none. null when the record has none.
+ */
+export function developerSkillsEvidence(launch) {
+  const s = launch?.developer_skills;
+  if (!s) return null;
+  if (s.state !== "loaded") return { digest: NO_MEMORY_DIGEST, reason: s.state };
+  return s.sha256 ? { digest: `sha256:${s.sha256}`, reason: null } : { digest: null, reason: "loaded_without_digest" };
+}
+
+/**
+ * The taint the project's skills put on the session when one loads from a
+ * commit GAS_PROJECT_MEMORY_REF did not name: repository text nobody reviewed
+ * for this work, as project memory is. Personal skills, which an
+ * administrator allowlisted by digest, do not taint. null otherwise.
+ */
+export function developerSkillsTaint(launch) {
+  const s = launch?.developer_skills;
+  if (!s || s.state !== "loaded" || s.pinned_by === "env") return null;
+  if (!s.skills?.some((k) => k.source === "project" && k.state === "loaded")) return null;
+  return {
+    taint: ["project_skills"],
+    tool: null,
+    source_class: "project_skills",
+    digest: developerSkillsEvidence(launch).digest,
+    withheld: false,
+    consult: null,
+  };
 }
 
 /**

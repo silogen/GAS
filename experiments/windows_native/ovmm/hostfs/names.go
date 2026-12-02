@@ -101,7 +101,7 @@ func Refused(parts []string) bool {
 		}
 	}
 	for i, part := range folded {
-		if anyFold(toolConfigDirs, part) || anyFold(refusedDirs, part) || virtualEnv(part) {
+		if anyFold(toolConfigDirs, part) || anyFold(refusedDirs, part) || virtualEnv(part) || nodeModules(part) {
 			return true
 		}
 		if i+1 < len(folded) && part == ".git" && !anyFold(gitData, folded[i+1]) {
@@ -117,6 +117,12 @@ func Refused(parts []string) bool {
 func virtualEnv(part string) bool {
 	p := fold(part)
 	return p == ".venv" || strings.HasPrefix(p, ".venv-")
+}
+
+// nodeModules mirrors export.rs is_node_modules: host node, npm test and
+// editors run what a node_modules holds, so the sandbox's stays there.
+func nodeModules(part string) bool {
+	return fold(part) == "node_modules"
 }
 
 // fold mirrors export.rs fold, Rust's to_uppercase then to_lowercase: the

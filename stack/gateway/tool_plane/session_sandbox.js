@@ -45,7 +45,10 @@
 // A launch that listed GAS's skill set at /skills (the launch record,
 // shared/skills.js) refuses a sandbox whose read-only skills drive is not
 // that set (handle image.skills_digest): the model would read files nobody
-// screened for this launch, or find none.
+// screened for this launch, or find none. A launch that listed the developer's
+// own skills (shared/developer_skills.js) sends the set it staged with the
+// create request, and refuses a sandbox whose drive does not show that set
+// at /skills/.developer (handle image.developer_skills_digest).
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -54,6 +57,7 @@ import { ulimitPrefix } from "./axis.js";
 import { GUEST_PROJECT_PATH } from "./native_files.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
+import { SESSION_VM_DEVELOPER_SKILLS, readStagedSet, skillSetSpec } from "../../shared/developer_skills.js";
 import { SESSION_VM_SKILLS } from "../../shared/skills.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
@@ -181,6 +185,26 @@ export function skillsMismatch(required, shown) {
   if (!shown) return `the session sandbox has no skill set; the launch listed ${required.digest} at ${SESSION_VM_SKILLS}`;
   if (String(shown).toLowerCase() !== String(required.digest ?? "").toLowerCase()) {
     return `the session sandbox shows skill set ${shown}, not ${required.digest}, the one the launch screened`;
+  }
+  return null;
+}
+
+/**
+ * Why a sandbox cannot serve a launch that listed the developer's skill set
+ * `required` ({ digest, root }), given the handle's image (its
+ * developer_skills_digest, or developer_skills_refused); null when it can.
+ */
+export function developerSkillsMismatch(required, image) {
+  if (required.root !== SESSION_VM_DEVELOPER_SKILLS) {
+    return `the launch listed the developer's skills at ${required.root ?? "no path"}, which the session sandbox does not show`;
+  }
+  const shown = image?.developer_skills_digest;
+  if (!shown) {
+    const why = image?.developer_skills_refused ? `: ${String(image.developer_skills_refused).slice(0, 300)}` : "";
+    return `the session sandbox has no developer skill set${why}; the launch listed ${required.digest} at ${SESSION_VM_DEVELOPER_SKILLS}`;
+  }
+  if (String(shown).toLowerCase() !== String(required.digest ?? "").toLowerCase()) {
+    return `the session sandbox shows developer skill set ${shown}, not ${required.digest}, the one the launch screened`;
   }
   return null;
 }
@@ -506,7 +530,9 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   // harness: false for a session that only runs calls (the start gate's
   // policy probe), whatever HARNESS_IN_VM says; it has no receipt for one.
   const harnessInVm = harness && envFlagOn(env.HARNESS_IN_VM);
-  const skills = launchRecordFromEnv(env)?.skills;
+  const record = launchRecordFromEnv(env);
+  const skills = record?.skills;
+  const developer = record?.developer_skills;
   // Under staged a native Bash runs only on its receipt: a helper that does
   // not redeem it never checks the command's exec_digest.
   const staged = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
@@ -523,6 +549,8 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         idleCloseMs: idleCloseMsFromEnv(env),
         requireReceipts: isProduction(env) || staged,
         requireSkills: skills?.state === "loaded" ? { digest: skills.digest ?? null, root: skills.root ?? null } : null,
+        requireDeveloperSkills:
+          developer?.state === "loaded" ? { digest: developer.digest ?? null, root: developer.root ?? null, dir: developer.dir ?? null } : null,
         log,
         onRelease,
         onSyncFailed,
@@ -584,7 +612,10 @@ export class SessionSandboxExecutor {
    *   file the harness edits.
    *   requireSkills ({ digest, root }, the skill set the launch listed)
    *   refuses a sandbox that does not show that set at /skills, before any
-   *   harness starts in it.
+   *   harness starts in it. requireDeveloperSkills ({ digest, root, dir },
+   *   the developer's set the launch listed and where it staged it) sends
+   *   that set with the create request, and refuses a sandbox that does not
+   *   show it.
    */
   constructor({
     socketPath,
@@ -601,6 +632,7 @@ export class SessionSandboxExecutor {
     idleCloseMs = 0,
     requireReceipts = false,
     requireSkills = null,
+    requireDeveloperSkills = null,
     onRelease = () => {},
     onSyncFailed = () => {},
     onViewCopyBack = () => {},
@@ -623,6 +655,7 @@ export class SessionSandboxExecutor {
     this.idleCloseMs = idleCloseMs;
     this.requireReceipts = requireReceipts;
     this.requireSkills = requireSkills;
+    this.requireDeveloperSkills = requireDeveloperSkills;
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
     this.onViewCopyBack = onViewCopyBack;
@@ -642,6 +675,8 @@ export class SessionSandboxExecutor {
     this.closing = false;
     this.lastActivity = Date.now();
     this.idleTimer = null;
+    /** @type {Map<string, string>} running services: service id → the lease it runs from */
+    this.services = new Map();
   }
 
   /**
@@ -773,6 +808,73 @@ export class SessionSandboxExecutor {
   async terminalSandbox() {
     if (this.closing || !this.harnessInVm || !this.harnessLaunch?.tty) return null;
     return (await this.#sandbox())?.handle?.sandbox_id ?? null;
+  }
+
+  /**
+   * Starts a service from `lease`'s directory (`workspace`) in the session
+   * sandbox, under the policy file `policyPath`, which must be readable: a
+   * service never falls back to the floor. `receipt` is the broker's. Resolves
+   * { ok: true, report } or { ok: false, kind, message }.
+   */
+  startService({ serviceId, lease, workspace, command, env = {}, policyPath, limits = null, readyMs, receipt = null }) {
+    const dir = this.#leaseDir(lease, workspace);
+    if (!dir) return Promise.resolve({ ok: false, kind: "no_lease_workspace", message: "the service needs its lease's directory" });
+    if (this.closing) return Promise.resolve({ ok: false, kind: "closing", message: "the session is ending" });
+    let policy = null;
+    try {
+      policy = policyPath ? this.readPolicy(policyPath) : null;
+    } catch (e) {
+      this.log(`cannot read AXIS policy ${policyPath}: ${e.message}`);
+    }
+    if (!policy) return Promise.resolve({ ok: false, kind: "policy_unavailable", message: "the lease's AXIS policy is not readable" });
+    return this.#serial(async () => {
+      let sandbox;
+      try {
+        sandbox = await this.#sandbox();
+        if (!this.leases.has(lease.lease_id) && !this.unsynced.has(lease.lease_id) && this.#held(lease.lease_id)) {
+          return { ok: false, kind: SANDBOX_LOST, message: SANDBOX_LOST_TEXT };
+        }
+        await this.#bringIn(sandbox, lease.lease_id, dir);
+        const report = await sandbox.startService({
+          serviceId,
+          lease: dir,
+          argv: execArgv(command),
+          env,
+          policy,
+          limits: callLimits(limits),
+          readyMs,
+          ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
+        });
+        this.services.set(serviceId, lease.lease_id);
+        return { ok: true, report };
+      } catch (e) {
+        if (sandbox && DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
+        this.log(`service ${serviceId} not started: ${e.message}`);
+        return { ok: false, kind: errorKind(e), message: e.message };
+      }
+    });
+  }
+
+  /** Stops a service, if the sandbox still has it. Not queued behind calls. */
+  async stopService(serviceId) {
+    if (!this.services.delete(serviceId)) return false;
+    const sandbox = this.ready ? await this.ready.catch(() => null) : null;
+    if (!sandbox) return false;
+    try {
+      await sandbox.stopService(serviceId);
+      return true;
+    } catch (e) {
+      this.log(`service ${serviceId} stop: ${e.message}`);
+      return false;
+    }
+  }
+
+  /** One connection to a running service (SessionSandbox.connectService).
+   *  Not queued behind calls: a browser's request does not wait for a tool. */
+  async connectService(serviceId) {
+    if (!this.services.has(serviceId) || !this.ready) throw new SandboxError("not_found", `no service ${serviceId}`);
+    const sandbox = await this.ready;
+    return sandbox.connectService(serviceId);
   }
 
   /** Boots the session sandbox ahead of its first call. Returns its
@@ -989,6 +1091,7 @@ export class SessionSandboxExecutor {
    *  exports the workspace before it deletes it. */
   close({ reason = "session_end" } = {}) {
     this.closing = true;
+    this.services.clear();
     this.#disarmIdle();
     return this.#serial(async () => {
       const ready = this.ready;
@@ -1020,6 +1123,11 @@ export class SessionSandboxExecutor {
   async #idleClose() {
     this.idleTimer = null;
     if (this.closing || !this.ready) return;
+    // A running service is the session's own: the service tool closes it when idle.
+    if (this.services.size) {
+      this.#armIdle(this.idleCloseMs);
+      return;
+    }
     const idle = Date.now() - this.lastActivity;
     if (idle < this.idleCloseMs) {
       this.#armIdle(this.idleCloseMs - idle);
@@ -1083,6 +1191,7 @@ export class SessionSandboxExecutor {
     if (!ready) return false;
     this.ready = null;
     this.viewLeaseId = null;
+    this.services.clear();
     this.#disarmIdle();
     let sandbox;
     try {
@@ -1136,6 +1245,7 @@ export class SessionSandboxExecutor {
     if (!this.ready) return;
     this.ready = null;
     this.viewLeaseId = null;
+    this.services.clear();
     this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
@@ -1207,14 +1317,36 @@ export class SessionSandboxExecutor {
     return run;
   }
 
+  /** The developer's set as the launch staged it, checked against its digest; null when the launch listed none. */
+  #developerSkillSet() {
+    const want = this.requireDeveloperSkills;
+    if (!want) return null;
+    const staged = want.dir ? readStagedSet(want.dir, want.digest) : { reason: "not_staged" };
+    if (staged.reason) {
+      throw new SandboxError(
+        "developer_skills_mismatch",
+        `the launch listed the developer's skill set ${want.digest}, but ${want.dir ?? "its store"} does not hold it (${staged.reason})`,
+      );
+    }
+    return skillSetSpec(want.digest, staged.entries);
+  }
+
   #sandbox() {
     if (!this.ready) {
+      let developerSkills = null;
+      try {
+        developerSkills = this.#developerSkillSet();
+      } catch (e) {
+        this.ready = Promise.reject(e);
+        return this.ready;
+      }
       this.ready = this.create({
         socketPath: this.socketPath,
         sessionId: this.sessionId,
         workspaceSource: this.stateRoot,
         emptyWorkspace: true,
         ...(this.treeBin ? { treeBin: this.treeBin } : {}),
+        ...(developerSkills ? { developerSkills } : {}),
       }).then(async (sandbox) => {
         const checked = await this.#checkSandbox(sandbox);
         if (this.harnessInVm) {
@@ -1259,7 +1391,7 @@ export class SessionSandboxExecutor {
   }
 
   async #checkSandbox(sandbox) {
-    if (!this.requireAssurance && !this.requireReceipts && !this.requireSkills) return sandbox;
+    if (!this.requireAssurance && !this.requireReceipts && !this.requireSkills && !this.requireDeveloperSkills) return sandbox;
     const info = sandbox.bindInfo();
     let refusal = null;
     let kind = "assurance";
@@ -1272,9 +1404,12 @@ export class SessionSandboxExecutor {
       refusal = `backend ${info.backend} does not report AXIS enforcing`;
     } else if (this.requireReceipts && info.receipts !== true) {
       refusal = "the helper does not redeem receipts with the broker";
-    } else if (this.requireSkills) {
+    } else if (this.requireSkills && skillsMismatch(this.requireSkills, sandbox.handle?.image?.skills_digest)) {
       kind = "skills_mismatch";
       refusal = skillsMismatch(this.requireSkills, sandbox.handle?.image?.skills_digest);
+    } else if (this.requireDeveloperSkills) {
+      kind = "developer_skills_mismatch";
+      refusal = developerSkillsMismatch(this.requireDeveloperSkills, sandbox.handle?.image);
     }
     if (!refusal) return sandbox;
     await sandbox.close().catch(() => {});

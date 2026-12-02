@@ -66,6 +66,23 @@ export function execDigest(argv) {
   return `sha256:${hash.digest("hex")}`;
 }
 
+/** `sha256:<hex>` of what a start_service starts: its id, argv and env, each
+ *  field length-prefixed. The helper computes the same (broker.rs
+ *  `service_digest`) when it redeems the service receipt. */
+export function serviceDigest({ serviceId, argv, env = {} } = {}) {
+  const fields = ["service-v1", String(serviceId), String(argv.length), ...argv.map(String)];
+  const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  fields.push(String(keys.length));
+  for (const key of keys) fields.push(key, String(env[key]));
+  const hash = createHash("sha256");
+  for (const field of fields) {
+    const bytes = Buffer.from(field, "utf8");
+    hash.update(`${bytes.length}:`);
+    hash.update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
 /** The argv `exec` sends for `command`. */
 export const execArgv = (command) => ["bash", "-c", command];
 
@@ -351,6 +368,103 @@ export class SessionSandbox {
     return body.result;
   }
 
+  /** Starts a service (README, "Services"): `argv` from the lease directory
+   *  `lease`, under the AXIS `policy` text (required), as the service's own
+   *  uid. `receipt` is the broker's command_id (serviceDigest of the same
+   *  id, argv and env); a helper configured with a broker redeems it, and
+   *  refuses the start without one. Resolves the helper's report once the
+   *  service listens on its socket, within `readyMs`. */
+  async startService({ serviceId, lease, argv, env = {}, policy, limits, readyMs = 30_000, receipt } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    if (!Array.isArray(argv) || argv.length === 0 || typeof policy !== "string" || !policy.trim()) {
+      throw new SandboxError("invalid_request", "startService needs argv and the policy it runs under");
+    }
+    const body = await controlRequest(
+      this.socketPath,
+      {
+        operation: "start_service",
+        spec: {
+          sandbox_id: this.handle.sandbox_id,
+          service_id: serviceId,
+          lease,
+          argv,
+          env,
+          policy,
+          ready_ms: readyMs,
+          ...(limits ? { limits } : {}),
+          ...(receipt ? { receipt } : {}),
+        },
+      },
+      { timeoutMs: readyMs + 15_000 },
+    );
+    return body.service;
+  }
+
+  /** Stops a service: every process of its uid. */
+  async stopService(serviceId) {
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "stop_service", sandbox_id: this.handle.sandbox_id, service_id: serviceId },
+      { timeoutMs: 15_000 },
+    );
+    return body.service;
+  }
+
+  /** One connection to a running service. Resolves the socket, paused, once
+   *  the helper's `ok` line is read: from there it carries the service's
+   *  bytes both ways, until the server's side ends. */
+  connectService(serviceId, { timeoutMs = 15_000 } = {}) {
+    if (this.closed) return Promise.reject(new SandboxError("closed", "sandbox already closed"));
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(this.socketPath);
+      let answer = Buffer.alloc(0);
+      let settled = false;
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        reject(error);
+      };
+      const timer = setTimeout(() => fail(new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)), timeoutMs);
+      const onData = (chunk) => {
+        answer = Buffer.concat([answer, chunk]);
+        const newline = answer.indexOf(0x0a);
+        if (newline === -1) {
+          if (answer.length > MAX_RESPONSE_BYTES) fail(new SandboxError("protocol", "helper response too large"));
+          return;
+        }
+        let response;
+        try {
+          response = JSON.parse(answer.subarray(0, newline).toString("utf8"));
+        } catch (e) {
+          fail(new SandboxError("protocol", `bad helper response: ${e.message}`));
+          return;
+        }
+        if (response.status !== "ok" || response.body?.kind !== "service_connected") {
+          fail(new SandboxError(response.error?.kind || "protocol", response.error?.message || "not a service connection"));
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        socket.off("data", onData);
+        socket.off("end", onEnd);
+        socket.pause();
+        const rest = answer.subarray(newline + 1);
+        if (rest.length) socket.unshift(rest);
+        resolve(socket);
+      };
+      const onEnd = () => fail(new SandboxError("protocol", "helper closed the connection without a response"));
+      socket.on("connect", () => {
+        const op = { operation: "connect_service", sandbox_id: this.handle.sandbox_id, service_id: serviceId };
+        socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+      });
+      socket.on("data", onData);
+      socket.on("error", (e) => fail(new SandboxError("unavailable", e.message)));
+      socket.on("end", onEnd);
+    });
+  }
+
   /** What this session is bound to, for the audit record. */
   bindInfo() {
     const h = this.handle;
@@ -363,6 +477,8 @@ export class SessionSandbox {
       rootfs_sha256: h.image.rootfs_sha256 ?? null,
       skills_digest: h.image.skills_digest ?? null,
       skills_refused: h.image.skills_refused ?? null,
+      developer_skills_digest: h.image.developer_skills_digest ?? null,
+      developer_skills_refused: h.image.developer_skills_refused ?? null,
       axis_sha256: h.enforcement.axis_sha256,
       policy_sha256: h.enforcement.policy_sha256,
       enforcing: Boolean(
@@ -541,7 +657,9 @@ export class SessionSandbox {
 /** Boots a sandbox for `sessionId`. `lease` uses the gateway's lineage fields.
  *  With `emptyWorkspace`, nothing is copied at boot: `workspaceSource` is only
  *  where `importPath` reads and `syncBack` writes. With `treeBin`, that is
- *  done here and the helper is never told the path. */
+ *  done here and the helper is never told the path. `developerSkills`
+ *  ({ digest, entries }, sandbox-protocol SkillSetSpec) goes on the skills
+ *  drive under /skills/.developer; the handle's image says whether it did. */
 export async function createSessionSandbox({
   socketPath,
   sessionId,
@@ -549,6 +667,7 @@ export async function createSessionSandbox({
   workspaceSource,
   emptyWorkspace = false,
   treeBin = null,
+  developerSkills = null,
   timeoutMs = 60_000,
 }) {
   if (treeBin && !(emptyWorkspace && workspaceSource)) {
@@ -558,6 +677,7 @@ export async function createSessionSandbox({
   if (lease) spec.lease = lease;
   if (workspaceSource && !treeBin) spec.workspace_source = workspaceSource;
   if (emptyWorkspace) spec.empty_workspace = true;
+  if (developerSkills) spec.developer_skills = developerSkills;
   const body = await controlRequest(socketPath, { operation: "create", spec }, { timeoutMs });
   return new SessionSandbox(socketPath, body.handle, {
     tree: treeBin ? { bin: treeBin, root: workspaceSource } : null,
@@ -566,7 +686,8 @@ export async function createSessionSandbox({
 
 /** What every sandbox of the helper at `socketPath` boots, before any exists:
  *  { backend, assurance, image }. image.skills_digest names its skill set;
- *  image.skills_refused says why a helper configured with one has none. */
+ *  image.skills_refused says why a helper configured with one has none;
+ *  image.developer_skills is true when its sandboxes take a developer set. */
 export async function describeHelper({ socketPath, timeoutMs = 5_000 }) {
   const body = await controlRequest(socketPath, { operation: "describe" }, { timeoutMs });
   return body.helper;

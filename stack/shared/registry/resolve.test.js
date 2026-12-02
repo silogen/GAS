@@ -109,6 +109,32 @@ test("a package pinned in the work's lockfile is green, and pins the version it 
   );
 });
 
+test("a rebuild's exact files: each the file the work installed, its class as before; a set that changed or a file gone is refused", async () => {
+  const first = await resolveNames(names("requests"), { ...world(), guest: GUEST });
+  const exactOf = (set) => new Map(set.map((p) => [p.key, { version: p.version, sha256: p.file.sha256 }]));
+  const any = hashOf("charset-normalizer", "charset_normalizer-3.5.2-py3-none-any.whl");
+  const exact = exactOf(first);
+  exact.set("charset-normalizer", { version: "3.5.2", sha256: any });
+  const again = await resolveNames(names("requests==2.34.2"), { ...world(), guest: GUEST, exact });
+  assert.deepEqual(
+    again.map((p) => [p.key, p.version, p.file.sha256, p.class, p.why]),
+    first.map((p) => [p.key, p.version, p.key === "charset-normalizer" ? any : p.file.sha256, p.class, p.why]),
+    "the recorded file, not the one the index would pick now, and every class and why as before",
+  );
+  const [b] = await resolveNames(names("b"), { ...world(), guest: GUEST, exact: new Map([["b", { version: "1.5", sha256: hashOf("b", "b-1.5-py3-none-any.whl") }]]) });
+  assert.equal(b.version, "1.5", "not the newer 2.1");
+
+  const gone = exactOf(first);
+  gone.set("certifi", { version: "2026.10.23", sha256: "0".repeat(64) });
+  await assert.rejects(resolveNames(names("requests==2.34.2"), { ...world(), guest: GUEST, exact: gone }), (e) => e.reason === "restore_file_gone" && /certifi==2026\.10\.23/.test(e.message));
+  const fewer = exactOf(first);
+  fewer.delete("certifi");
+  await assert.rejects(resolveNames(names("requests==2.34.2"), { ...world(), guest: GUEST, exact: fewer }), (e) => e.reason === "restore_changed" && /certifi \(for requests==2\.34\.2\)/.test(e.message));
+  const more = exactOf(first);
+  more.set("pysocks", { version: "1.7.1", sha256: hashOf("pysocks", "PySocks-1.7.1-py3-none-any.whl") });
+  await assert.rejects(resolveNames(names("requests==2.34.2"), { ...world(), guest: GUEST, exact: more }), (e) => e.reason === "restore_changed" && /pysocks/.test(e.message));
+});
+
 test("source only is amber; a conflict, an unknown name, a lying wheel, nothing for this Python: refused or skipped", async () => {
   const [sdist] = await resolveNames(names("onlysource"), { ...world(), guest: GUEST });
   assert.deepEqual([sdist.kind, sdist.class, sdist.why], ["sdist", "amber", "ships only source: building it runs its own code"]);

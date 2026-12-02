@@ -175,6 +175,7 @@ export const EVIDENCE_KIND = {
   ingress: "ingress",
   memory: "memory",
   plan: "plan",
+  developer_skill: "developer_skill",
 };
 
 export function digestOf(value) {
@@ -188,8 +189,9 @@ export function digestOf(value) {
  *  memoryEvidence): a digest, or null with the reason, so a record without it
  *  is one written before the field existed. `ingress` is the digests of the
  *  tool results that tainted the session; the newest 16 are cited. `skill` is
- *  GAS's skill set, only when the launch had GAS_SKILLS on. Do not invent
- *  retrieve / attach / base_model. */
+ *  GAS's skill set, only when the launch had GAS_SKILLS on; `developer_skill`
+ *  the developer's own, only when it had GAS_DEVELOPER_SKILLS on. Do not
+ *  invent retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
@@ -198,6 +200,7 @@ export function citeAdmissionEvidence({
   memory = { digest: null, reason: "no_launch_record" },
   plan = null,
   skills = null,
+  developerSkills = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -225,6 +228,11 @@ export function citeAdmissionEvidence({
     const skill = { kind: EVIDENCE_KIND.skill, digest: typeof skills.digest === "string" ? skills.digest : null };
     if (skills.reason) skill.reason = String(skills.reason);
     out.push(skill);
+  }
+  if (developerSkills) {
+    const own = { kind: EVIDENCE_KIND.developer_skill, digest: typeof developerSkills.digest === "string" ? developerSkills.digest : null };
+    if (developerSkills.reason) own.reason = String(developerSkills.reason);
+    out.push(own);
   }
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });

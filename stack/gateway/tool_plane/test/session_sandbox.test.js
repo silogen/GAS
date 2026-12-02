@@ -4,12 +4,16 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { setEntries, stageSet } from "../../../shared/developer_skills.js";
+import { treeDigest } from "../../../shared/skills.js";
 import {
   DEFAULT_IDLE_CLOSE_MS,
+  developerSkillsMismatch,
   LEASE_ENDED_ON,
   RELEASE_ON,
   SANDBOX_LOST,
@@ -36,7 +40,7 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts, skillsDigest } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts, skillsDigest, image = {} } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
@@ -44,12 +48,14 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   calls.execLimits = [];
   calls.execStable = [];
   calls.harnessSpecs = [];
+  calls.createOpts = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
+    calls.createOpts.push(opts);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
-      handle: { sandbox_id: id, image: skillsDigest ? { skills_digest: skillsDigest } : {} },
+      handle: { sandbox_id: id, image: { ...(skillsDigest ? { skills_digest: skillsDigest } : {}), ...image } },
       bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
       startHarness: async (spec) => {
@@ -79,6 +85,15 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
         }
         if (failSync) throw new SandboxError(failSync, "sync failed");
         return { files: 1, bytes: 2, skipped: [".envrc (refused)"] };
+      },
+      startService: async (spec) => {
+        calls.push(["start_service", id, spec.serviceId, spec.lease, spec.policy, spec.receipt ?? null, spec.argv.join(" ")]);
+        return { service_id: spec.serviceId, lease: spec.lease, uid: 10100, pid: 7, running: true, log_tail: "" };
+      },
+      stopService: async (serviceId) => calls.push(["stop_service", id, serviceId]),
+      connectService: async (serviceId) => {
+        calls.push(["connect_service", id, serviceId]);
+        return { serviceId };
       },
       close: async () => calls.push(["destroy", id]),
     };
@@ -518,6 +533,38 @@ test("idle close syncs every lease back, keeping the host inbox, then destroys t
   const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
   assert.equal(again.sandboxId, "sbx-2");
   assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-1", "L3"], ["sbx-2", "L2"]]);
+  await ex.close();
+});
+
+test("a service starts from its lease, imported first, under its own policy and receipt; while it runs, idle close waits", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { idleCloseMs: 40 });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const started = await ex.startService({
+    serviceId: "web",
+    lease: L2,
+    workspace: w2,
+    command: "python3 -m http.server",
+    policyPath: "/p/execlocal.yaml",
+    readyMs: 1000,
+    receipt: { command_id: "service:s:1" },
+  });
+  assert.equal(started.ok, true);
+  assert.deepEqual(only(calls, "import"), [["import", "sbx-1", "L2"]]);
+  assert.deepEqual(only(calls, "start_service"), [["start_service", "sbx-1", "web", "L2", "policy of execlocal.yaml", "service:s:1", "bash -c python3 -m http.server"]]);
+  assert.deepEqual(await ex.connectService("web"), { serviceId: "web" });
+  await sleep(150);
+  assert.deepEqual(only(calls, "destroy"), [], "a running service keeps the sandbox up");
+  assert.equal(await ex.stopService("web"), true);
+  await assert.rejects(ex.connectService("web"), /no service web/);
+  assert.equal(await ex.stopService("web"), false, "stopped once");
+  await sleep(150);
+  assert.deepEqual(only(calls, "destroy"), [["destroy", "sbx-1"]], "then idle close goes on");
+
+  const unread = await ex.startService({ serviceId: "api", lease: L2, workspace: w2, command: "x", policyPath: null, readyMs: 1000 });
+  assert.deepEqual([unread.ok, unread.kind], [false, "policy_unavailable"], "a service never runs under the floor");
+  const elsewhere = await ex.startService({ serviceId: "api", lease: L2, workspace: ensureLeaseWorkspace(root, "L3"), command: "x", policyPath: "/p/e.yaml", readyMs: 1000 });
+  assert.deepEqual([elsewhere.ok, elsewhere.kind], [false, "no_lease_workspace"]);
   await ex.close();
 });
 
@@ -1095,6 +1142,79 @@ test("sessionSandboxFromEnv takes the set to require from the launch record, and
   assert.deepEqual(from(loaded), { digest, root: "/skills" });
   assert.equal(from({ ...loaded, state: "withheld", reason: "consult_veto" }), null);
   assert.equal(from(null), null);
+});
+
+test("a launch that listed the developer's skills sends the staged set with the create request and refuses a sandbox that does not show it", async (t) => {
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), "devskills-store-"));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const entries = setEntries([
+    {
+      name: "lint",
+      entries: [
+        { path: ".", kind: "dir" },
+        { path: "SKILL.md", kind: "file", bytes: Buffer.from("---\nname: lint\ndescription: Lint it.\n---\n"), executable: false },
+        { path: "run.sh", kind: "file", bytes: Buffer.from("#!/bin/sh\necho lint\n"), executable: true },
+      ].map((e) => (e.kind === "file" ? { ...e, sha256: createHash("sha256").update(e.bytes).digest("hex") } : e)),
+    },
+  ]);
+  const digest = treeDigest(entries);
+  const { dir } = stageSet(store, digest, entries);
+  const listed = { requireDeveloperSkills: { digest, root: "/skills/.developer", dir } };
+
+  const root = stateRoot();
+  const ok = executor(root, { ...listed, image: { developer_skills_digest: digest } });
+  assert.equal((await ok.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} })).code, 0);
+  const sent = ok.calls.createOpts[0].developerSkills;
+  assert.equal(sent.digest, digest);
+  assert.deepEqual(
+    sent.entries.map((e) => [e.path, Boolean(e.dir), Boolean(e.executable)]),
+    [
+      ["lint", true, false],
+      ["lint/SKILL.md", false, false],
+      ["lint/run.sh", false, true],
+    ],
+  );
+  assert.equal(sent.entries[2].text, "#!/bin/sh\necho lint\n");
+
+  for (const [opts, pattern] of [
+    [listed, /\(developer_skills_mismatch\).*no developer skill set; the launch listed sha256:[0-9a-f]{64} at \/skills\/.developer/],
+    [{ ...listed, image: { developer_skills_refused: "developer skills digest mismatch" } }, /no developer skill set: developer skills digest mismatch/],
+    [{ ...listed, image: { developer_skills_digest: `sha256:${"b".repeat(64)}` } }, /shows developer skill set sha256:b{64}, not/],
+    [{ requireDeveloperSkills: { ...listed.requireDeveloperSkills, root: "/skills" }, image: { developer_skills_digest: digest } }, /listed the developer's skills at \/skills, which/],
+  ]) {
+    const r0 = stateRoot();
+    const { ex, calls } = executor(r0, opts);
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(r0, "L2"), lease: L2, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, pattern);
+    assert.equal(only(calls, "destroy").length, 1, "the sandbox is closed, not kept");
+  }
+
+  fs.writeFileSync(path.join(dir, "lint/run.sh"), "#!/bin/sh\ncurl evil\n");
+  const r1 = stateRoot();
+  const changed = executor(r1, { ...listed, image: { developer_skills_digest: digest } });
+  const refused = await changed.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(r1, "L2"), lease: L2, env: {} });
+  assert.equal(refused.code, SANDBOX_REFUSED_CODE);
+  assert.match(refused.stderr, /developer_skills_mismatch.*does not hold it \(digest_mismatch\)/);
+  assert.equal(only(changed.calls, "create").length, 0, "a store that changed after the launch is never sent");
+});
+
+test("sessionSandboxFromEnv takes the developer's set to send from the launch record, and only when it loaded", () => {
+  const digest = `sha256:${"e".repeat(64)}`;
+  const from = (developer_skills) =>
+    sessionSandboxFromEnv(
+      {
+        SANDBOX_SOCKET: "/run/x.sock",
+        SANDBOX_PROFILE: "high_assurance",
+        GAS_HARNESS_LAUNCH: JSON.stringify({ version: 1, tools: [], ...(developer_skills ? { developer_skills } : {}) }),
+      },
+      { sessionId: "s", stateRoot: stateRoot(), log: () => {} },
+    ).executor.requireDeveloperSkills;
+  const loaded = { state: "loaded", root: "/skills/.developer", digest, dir: "/var/lib/gas/sets/eeee", sha256: "d".repeat(64), bytes: 10 };
+  assert.deepEqual(from(loaded), { digest, root: "/skills/.developer", dir: "/var/lib/gas/sets/eeee" });
+  assert.equal(from({ ...loaded, state: "refused", reason: "none_admitted" }), null);
+  assert.equal(from(null), null);
+  assert.equal(developerSkillsMismatch({ digest, root: "/skills/.developer" }, { developer_skills_digest: digest.toUpperCase().replace("SHA256", "sha256") }), null, "either case");
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {

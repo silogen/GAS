@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import net from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +27,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
     const r = gas(args);
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
+    assert.match(r.err, /\| gas ask \[list \| show ID \| answer ID TEXT \| approve ID \[DIGEST\] \| deny ID \| watch\]/, args.join(" "));
   }
 });
 
@@ -113,6 +115,32 @@ test("gas approve: refused, and says why, without an approver to ask", { skip },
     const r = gas(["approve", "list"], { APPROVER_ADMIN_SOCKET: join(dir, "admin.sock") });
     assert.equal(r.code, 2);
     assert.match(r.err, /no approver at .*admin\.sock: the install has no --approver/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gas ask: refused, and says why, without the approver's developer socket, or for anyone but the desk user", { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-command-"));
+  const sock = join(dir, "requester.sock");
+  try {
+    const none = gas(["ask", "list"], { APPROVER_REQUESTER_SOCKET: sock });
+    assert.equal(none.code, 2);
+    assert.match(none.err, /no approver for developers at .*requester\.sock: the install has no --approver/);
+    const server = net.createServer();
+    await new Promise((r) => server.listen(sock, r));
+    try {
+      const inGroup = spawnSync("id", ["-nG"], { encoding: "utf8" }).stdout.split(/\s+/).includes("gas-session");
+      const r = gas(["ask", "list"], { APPROVER_REQUESTER_SOCKET: sock });
+      if (!inGroup) {
+        assert.equal(r.code, 2);
+        assert.match(r.err, /is not the desk user \(group gas-session\): gas ask answers for the desk user's session/);
+      } else {
+        assert.doesNotMatch(r.err, /not the desk user|no approver/, "the desk user gets past both checks");
+      }
+    } finally {
+      server.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

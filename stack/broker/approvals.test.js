@@ -1,0 +1,154 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The broker's own check of an approval the session's developer made
+// (approvals.js requesterRefusal): against the catalog the broker holds,
+// whatever the approver decided.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+
+import { approvalRecordFromWire, requesterRefusal } from "./approvals.js";
+import { assertCatalog } from "../shared/catalog.js";
+import { SqliteSink } from "../shared/sqlite_sink.js";
+
+const row = (role_id, label, extra = {}) => ({
+  role_id,
+  label,
+  description: label,
+  envelope: "ExecuteLocal",
+  authority_boundary: true,
+  approval: "allow",
+  egress: [],
+  ...extra,
+});
+const catalog = assertCatalog({
+  schema_version: 2,
+  rows: [
+    row(0, "Development", { approver: "self" }),
+    row(1, "Review", { approval: "require_approval", approver: "self" }),
+    row(2, "Release", { approval: "require_approval", approver: "approvers" }),
+    row(3, "Testing"),
+    row(4, "Remediation", { approval: "require_approval" }),
+    row(5, "Publish", { envelope: "WriteCapable", approval: "require_approval", egress: [{ audience: "github", scopes: ["repo.push"] }] }),
+    row(6, "Ship", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      approver: "self",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
+    }),
+    row(7, "Hand-off", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      egress: [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }],
+    }),
+    row(8, "Unpinned", {
+      envelope: "WriteCapable",
+      approval: "require_approval",
+      approver: "self",
+      egress: [{ audience: "github", scopes: ["repo.push"] }],
+    }),
+  ],
+});
+
+test("a requester's approval stands only where the broker's catalog lets it", () => {
+  for (const [what, want] of [
+    [{ kind: "turn", category: "Review", labels: ["Review"] }, null],
+    [{ kind: "plan", category: "Review" }, null],
+    [{ kind: "plan", category: "Development" }, null],
+    [{ kind: "plan", category: "Testing" }, null],
+    [{ kind: "plan", category: null }, null],
+    [{ kind: "turn", category: "Release", labels: ["Release"] }, "requester_not_allowed"],
+    [{ kind: "plan", category: "Release" }, "requester_not_allowed"],
+    [{ kind: "turn", category: "Development", labels: ["Release"] }, "requester_not_allowed"],
+    [{ kind: "turn", category: "Testing" }, "requester_not_allowed"],
+    [{ kind: "turn", category: "Remediation", labels: ["Remediation"] }, "requester_not_allowed"],
+    [{ kind: "plan", category: "Remediation" }, "requester_not_allowed"],
+    [{ kind: "plan", category: "Publish" }, "requester_publish"],
+    [{ kind: "turn", category: "Development", labels: ["Publish"] }, "requester_publish"],
+    // A push to the repository the row names, on a row that says self.
+    [{ kind: "turn", category: "Ship", labels: ["Ship"] }, null],
+    [{ kind: "plan", category: "Ship" }, null],
+    [{ kind: "turn", category: "Development", labels: ["Ship"] }, null],
+    [{ kind: "turn", category: "Ship", labels: ["Ship", "Publish"] }, "requester_publish"],
+    [{ kind: "turn", category: "Ship", labels: ["Ship", "Release"] }, "requester_not_allowed"],
+    // Naming the repository is not enough: the row must say self.
+    [{ kind: "turn", category: "Hand-off", labels: ["Hand-off"] }, "requester_publish"],
+    [{ kind: "plan", category: "Hand-off" }, "requester_publish"],
+    // Saying self is not enough either: the row must name the repository.
+    [{ kind: "turn", category: "Unpinned", labels: ["Unpinned"] }, "requester_publish"],
+    [{ kind: "plan", category: "Unpinned" }, "requester_publish"],
+    [{ kind: "turn", category: "Nowhere" }, "requester_not_allowed"],
+    [{ kind: "command", category: "Development" }, "requester_not_allowed"],
+    [{ kind: undefined, category: "Development" }, "requester_not_allowed"],
+  ]) {
+    assert.equal(requesterRefusal(catalog, what), want, JSON.stringify(what));
+  }
+  assert.equal(requesterRefusal(null, { kind: "plan", category: "Development" }), "requester_no_catalog");
+});
+
+test("approval.record: the role is stored, an unknown one is refused, and a requester's record is checked against the catalog", () => {
+  const sink = { leases: () => new Map([["held-1", { lease_id: "held-1" }]]) };
+  const base = { approval_id: "a1", session: "s1", turn: 1, held_lease_id: "held-1", envelope: "ExecuteLocal", approver: "alice", approver_uid: 4242 };
+  const record = (msg) => approvalRecordFromWire(sink, { ...base, ...msg }, { catalog });
+  assert.equal(record({ category: "Release", labels: ["Release"] }).row.approver_role, "approver", "an approver from before roles were recorded");
+  assert.equal(record({ approver_role: "approver", category: "Release" }).row.approver_role, "approver");
+  assert.deepEqual(record({ approver_role: "admin", category: "Development" }), { ok: false, reason: "invalid_approver_role" });
+  const mine = record({ approver_role: "requester", kind: "turn", category: "Review", labels: ["Review"] });
+  assert.deepEqual([mine.ok, mine.row.approver_role], [true, "requester"]);
+  assert.deepEqual(record({ approver_role: "requester", kind: "turn", category: "Release", labels: ["Release"] }), {
+    ok: false,
+    reason: "requester_not_allowed",
+  });
+  assert.deepEqual(record({ approver_role: "requester", kind: "plan", category: "Publish" }), { ok: false, reason: "requester_publish" });
+  const shipped = record({ approver_role: "requester", kind: "turn", envelope: "WriteCapable", category: "Ship", labels: ["Ship"] });
+  assert.deepEqual([shipped.ok, shipped.row.approver_role, shipped.row.envelope], [true, "requester", "WriteCapable"]);
+  assert.deepEqual(record({ approver_role: "requester", kind: "turn", category: "Hand-off", labels: ["Hand-off"] }), { ok: false, reason: "requester_publish" });
+  assert.deepEqual(approvalRecordFromWire(sink, { ...base, approver_role: "requester", kind: "plan", category: "Development" }), {
+    ok: false,
+    reason: "requester_no_catalog",
+  });
+});
+
+test("a ledger from before approver_role opens with the column added, and records the role", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "approvals-role-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const old = new Database(dbPath);
+    old.exec(`CREATE TABLE approvals (
+      approval_id TEXT PRIMARY KEY, session TEXT NOT NULL, turn INTEGER, held_lease_id TEXT NOT NULL,
+      envelope TEXT NOT NULL, category TEXT, labels TEXT NOT NULL, approver TEXT NOT NULL, approver_uid INTEGER,
+      approver_source TEXT, decided_at REAL, recorded_at REAL NOT NULL, expires_at REAL NOT NULL,
+      turn_lease_id TEXT, used_at REAL)`);
+    old.prepare(
+      `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver, recorded_at, expires_at)
+       VALUES ('before', 's1', 1, 'held-0', 'ExecuteLocal', 'Testing', '[]', 'carol', 1, 2)`,
+    ).run();
+    old.close();
+    const sink = new SqliteSink({ dbPath });
+    const now = Date.now() / 1000;
+    const recorded = sink.recordApproval({
+      approval_id: "after", session: "s1", turn: 2, held_lease_id: "held-1", envelope: "ExecuteLocal", category: "Review",
+      labels: ["Review"], approver: "alice", approver_uid: 4242, approver_source: "kernel", approver_role: "requester",
+      decided_at: now, recorded_at: now, expires_at: now + 60,
+    });
+    assert.equal(recorded.ok, true);
+    sink.close();
+    const db = new Database(dbPath, { readonly: true });
+    const rows = db.prepare("SELECT approval_id, approver_role FROM approvals ORDER BY approval_id").all();
+    const event = JSON.parse(db.prepare("SELECT data FROM events WHERE event = 'axis.approval.recorded'").get().data);
+    db.close();
+    assert.deepEqual(rows.map((r) => ({ ...r })), [
+      { approval_id: "after", approver_role: "requester" },
+      { approval_id: "before", approver_role: null },
+    ]);
+    assert.equal(event.approver_role, "requester");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

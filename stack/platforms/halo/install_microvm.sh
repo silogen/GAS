@@ -121,6 +121,11 @@ fi
 if [ -n "${GAS_SKILLS_DIR:-}" ] && [ -n "${GAS_SKILLS_DIGEST:-}" ]; then
   say "skill set for the helper: backend.skills_source $GAS_SKILLS_DIR, backend.skills_digest $GAS_SKILLS_DIGEST"
 fi
+# The developer's own skills (GAS_DEVELOPER_SKILLS=on) go on the same drive,
+# under /skills/.developer, packed per session from the set the gateway sends.
+if [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]; then
+  say "developer skills for the helper: backend.developer_skills true"
+fi
 
 say "boot smoke test (5 calls in a Firecracker sandbox)"
 # The helper's unix sockets live under TMPDIR and must stay under 108 bytes.

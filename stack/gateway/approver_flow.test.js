@@ -17,15 +17,17 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import net from "node:net";
+import { createServer } from "node:http";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { COMMAND_CHARS, startApprover } from "../approver/server.js";
+import { COMMAND_CHARS, PAGES_BYTES, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 import { hasUnshown, shown } from "../approver/show.js";
-import { defaultCatalogPath } from "../shared/catalog.js";
+import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
+import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 
 const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
@@ -125,6 +127,65 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
   });
 });
 
+test("an edit request whose cross-check does not confirm it is held for an approver, and approved it runs as picked", async () => {
+  const selector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels: ["Development"] }) } }] }));
+    });
+  });
+  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
+  __setLayaLoaderForTests(async () => ({
+    systemOne: (state, questions) => ({
+      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
+    }),
+  }));
+  const doorAt =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\gas-test-door-${randomUUID().slice(0, 8)}`
+      : join(tmpdir(), `gas-door-${randomUUID().slice(0, 8)}.sock`);
+  const sessionDoor = {
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null),
+  };
+  try {
+    const env = {
+      LEMON_CLASSIFY_MODE: "llm",
+      AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
+      AXIS_CATALOG: shippedCatalogPath("interactive"),
+      GATEWAY_SESSION_DOOR: doorAt,
+      GAS_LAYOUT: "user",
+    };
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.door.listen();
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+      await gw.classifyRequest(newTurn("in src/parse.js, change the off-by-one in readHeader"));
+      assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly", "held, it acts ReadOnly");
+      await waitFor(() => approver.pending.size === 1);
+      const held = (await admin({ op: "list" })).pending[0];
+      assert.equal(held.envelope, "ExecuteLocal");
+      assert.deepEqual(held.labels, ["Development"]);
+      const door = (await askSessionDoor(gw.door.path)).body.held;
+      assert.match(
+        holdLine(door),
+        /^turn \d+ asks for ExecuteLocal \(Development\): held for approval since \S+Z, as the cross-check did not confirm Development \(it picked Investigation\)$/,
+        "the developer's terminal says why the turn is held",
+      );
+      assert.match(door.note, /as the cross-check did not confirm Development \(it picked Investigation\)/, "so is the model");
+
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "ExecuteLocal");
+      assert.deepEqual(approvalRows().map((r) => r.event), ["axis.approval.pending", "axis.approval.decided"]);
+    }, { env, gwOpts: { sessionDoor } });
+  } finally {
+    __setLayaLoaderForTests(null);
+    await new Promise((r) => selector.close(r));
+  }
+});
+
 test("with a broker to record in, a turn is approved only once the broker recorded it; a held command is not recorded", async () => {
   const records = [];
   let brokerUp = false;
@@ -153,6 +214,7 @@ test("with a broker to record in, a turn is approved only once the broker record
       assert.ok(decided_at > 0);
       assert.deepEqual(recorded, {
         approval_id: held.approval_id,
+        kind: "turn",
         session: held.session,
         turn: held.turn,
         held_lease_id: held.held_lease_id,
@@ -162,6 +224,8 @@ test("with a broker to record in, a turn is approved only once the broker record
         approver: "bob",
         approver_uid: null,
         approver_source: "claimed",
+        approver_role: "approver",
+        requester_uid: held.requester.uid,
       });
       const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);
@@ -275,6 +339,51 @@ test("several held commands of control characters are all listed, each whole", a
       env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "bob" },
     });
     assert.equal(stdout.match(/^ {4}\$ "\d (\\u\{[0-9a-f]+\})+"$/gm)?.length, commands.length, stdout.slice(0, 400));
+    socket.destroy();
+  });
+});
+
+test("a held turn's pages are kept only from its own connection, in order, within PAGES_BYTES, and only for changed files", async () => {
+  await withApprover(async ({ sockets, approver, admin, logPath }) => {
+    const open = () =>
+      new Promise((resolve) => {
+        const socket = net.createConnection(sockets.gateway);
+        const heard = [];
+        readLines(socket, (m) => heard.push(m));
+        socket.on("connect", () => resolve({ socket, heard }));
+      });
+    const { socket, heard } = await open();
+    const digest = `sha256:${"a".repeat(64)}`;
+    const changes = { digest, counts: { added: 2, modified: 0, deleted: 0 }, files: [], files_total: 2, diff: "", clipped: false, advice: null };
+    send(socket, { op: "request", approval: { approval_id: "t1", session: "s", kind: "turn", changes } });
+    send(socket, { op: "request", approval: { approval_id: "t0", session: "s", kind: "turn", changes: { ...changes, counts: { added: 0, modified: 0, deleted: 0 } } } });
+    await waitFor(() => heard.filter((m) => m.type === "queued").length === 2);
+    const page = (o) => ({ op: "changes_page", approval_id: "t1", change: "added", before: null, after: 4, shown: "diff", advice: { class: "HIGH", rule_ids: ["R1"] }, ...o });
+    send(socket, page({ path: "a.txt", page: 2, pages: 2, text: "late\n" }));
+    send(socket, page({ path: "a.txt", page: 1, pages: 2, text: "one\n" }));
+    send(socket, page({ path: "a.txt", page: 2, pages: 2, text: "two\n" }));
+    send(socket, { ...page({ path: "z.txt", page: 1, pages: 1, text: "x\n" }), approval_id: "t0" });
+    const other = await open();
+    send(other.socket, page({ path: "b.txt", page: 1, pages: 1, text: "not yours\n" }));
+    const big = "x".repeat(40 * 1024);
+    const n = Math.ceil(PAGES_BYTES / big.length) + 1;
+    for (let i = 1; i <= n; i += 1) send(socket, page({ path: "huge.txt", page: i, pages: n, text: big }));
+    await waitFor(() => approver.pending.get("t1").pagesDropped >= 3, 10000);
+
+    const files = (await admin({ op: "files", approval_id: "t1" })).pending;
+    assert.deepEqual(files.map((f) => [f.path, f.pages, f.received]).slice(0, 1), [["a.txt", 2, 2]]);
+    assert.deepEqual(files[0].advice, { class: "HIGH", rule_ids: ["R1"] }, "DefenseClaw's verdict on the file is kept with it");
+    const huge = files.find((f) => f.path === "huge.txt");
+    assert.ok(huge.received < n, "past PAGES_BYTES the rest is dropped");
+    assert.ok(!files.some((f) => f.path === "b.txt"), "a page from another connection is not kept");
+    assert.deepEqual([(await admin({ op: "page", approval_id: "t1", path: "a.txt", page: 2 })).text], ["two\n"], "out of order is dropped");
+    assert.match((await admin({ op: "page", approval_id: "t1", path: "huge.txt", page: n })).error, /did not reach this service/);
+    assert.match((await admin({ op: "files", approval_id: "t0" })).error, /no changed files/);
+    assert.equal(approver.pending.get("t0").pages.size, 0, "a turn with no changed files keeps no pages");
+    assert.equal(heard.filter((m) => m.type === "error").length, 0, "a dropped page never answers the request");
+    assert.equal(approver.pending.size, 2);
+    assert.equal(readFileSync(logPath, "utf8").split("\n").filter((l) => l.includes('"pages_dropped"')).length, 1, "logged once");
+    other.socket.destroy();
     socket.destroy();
   });
 });

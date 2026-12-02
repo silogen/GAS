@@ -4,8 +4,9 @@
 
 // Resource limits per lease. The platform's pinned lease-limits.yaml, beside
 // the envelope policies, names one set per envelope; each lease gets its own
-// cgroup with its envelope's set (gateway/tool_plane/lease_cgroups.js). Not in
-// the catalog: a role cannot change them. WriteCapable runs in the sandbox as
+// cgroup with its envelope's set (gateway/tool_plane/lease_cgroups.js). A
+// catalog row's `limits` may only lower them, never raise them (catalog.js
+// normalizeRowLimits, lease_cgroups.js leaseLimitsFor). WriteCapable runs in the sandbox as
 // ExecuteLocal does (shared/envelope_policy.js), so it takes ExecuteLocal's
 // set and the file cannot give it one of its own.
 

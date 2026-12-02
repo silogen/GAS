@@ -242,7 +242,7 @@ export function launcherWorkChild(catalogAdmit) {
   return ids.length === 1 ? { lease_id: ids[0] } : { ambiguous: ids };
 }
 
-/** Chat classification owns admit; AXIS_TASK is launcher-only. */
+/** Chat classification owns admit unless LEMON_CLASSIFY=off; AXIS_TASK is launcher-only. */
 export function sessionAdmitSkippedForClassify(env = {}) {
-  return env.LEMON_CLASSIFY === "on";
+  return env.LEMON_CLASSIFY !== "off";
 }

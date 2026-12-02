@@ -112,7 +112,7 @@ export function skillsConfig(env = {}) {
  * following a link: { entries, total, refused? }. A file entry carries its
  * bytes, sha256 and whether any execute bit is set.
  */
-export function readSkillTree(root, { maxFiles = MAX_FILES, maxFileBytes = MAX_FILE_BYTES, maxTotalBytes = MAX_TOTAL_BYTES } = {}) {
+export function readSkillTree(root, { maxFiles = MAX_FILES, maxFileBytes = MAX_FILE_BYTES, maxTotalBytes = MAX_TOTAL_BYTES, maxDepth = MAX_DEPTH } = {}) {
   const entries = [];
   let files = 0;
   let total = 0;
@@ -132,7 +132,7 @@ export function readSkillTree(root, { maxFiles = MAX_FILES, maxFileBytes = MAX_F
       const st = lstatSync(join(abs, name));
       if (st.isSymbolicLink()) return `symlink: ${path}`;
       if (st.isDirectory()) {
-        if (depth + 1 > MAX_DEPTH) return `too_deep: ${path}`;
+        if (depth + 1 > maxDepth) return `too_deep: ${path}`;
         entries.push({ path, kind: "dir", stat: st });
         const r = walk(join(abs, name), path, depth + 1);
         if (r) return r;
@@ -265,10 +265,15 @@ export function composeSkillsIndex({ dir, digest, skills }) {
  * sha256. `recorded` is the record's skills when loaded, else null.
  */
 export function unrecordedSkills(texts, recorded = null) {
+  return unrecordedLists(texts, SKILLS_HEADER, recorded);
+}
+
+/** unrecordedSkills for the list that begins with `header`. */
+export function unrecordedLists(texts, header, recorded = null) {
   const out = [];
   const bytes = Number.isInteger(recorded?.bytes) ? recorded.bytes : -1;
   for (const text of texts) {
-    for (let at = text.indexOf(SKILLS_HEADER); at >= 0; at = text.indexOf(SKILLS_HEADER, at + SKILLS_HEADER.length)) {
+    for (let at = text.indexOf(header); at >= 0; at = text.indexOf(header, at + header.length)) {
       const rest = Buffer.from(text.slice(at), "utf8");
       const accounted = Boolean(recorded?.sha256) && bytes >= 0 && rest.length >= bytes && sha256(rest.subarray(0, bytes)) === recorded.sha256;
       if (!accounted) out.push(`sha256:${sha256(rest)}`);
@@ -288,11 +293,12 @@ export function skillsReach(dir, env = {}) {
   return { ok: false, reason: "not_granted_to_every_lease" };
 }
 
-function currentUser() {
+export function currentUser() {
   return { uid: typeof process.getuid === "function" ? process.getuid() : null, gids: typeof process.getgroups === "function" ? process.getgroups() : [] };
 }
 
-function decode(bytes) {
+/** A file's text: { text } for UTF-8 with no NUL, else { reason }. */
+export function decode(bytes) {
   if (bytes.includes(0)) return { reason: "binary" };
   try {
     return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
@@ -302,7 +308,7 @@ function decode(bytes) {
 }
 
 /** What the session VM's helper boots ({ backend, assurance, image }), by its describe request. */
-async function describeSessionVm(socketPath) {
+export async function describeSessionVm(socketPath) {
   return (await controlRequest(socketPath, { operation: "describe" }, { timeoutMs: 5_000 })).helper;
 }
 

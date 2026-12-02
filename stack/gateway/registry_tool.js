@@ -34,6 +34,7 @@ import { openRepository, pinPath, readPin } from "../shared/project_memory.js";
 import { createRegistryFetcher } from "../shared/registry/fetch.js";
 import { FACTS_COMMAND, parseFacts, runRegistryHop } from "../shared/registry/hop.js";
 import { createIndexClient } from "../shared/registry/index_client.js";
+import { runNpmHop } from "../shared/registry/npm_hop.js";
 import { createQuarantine } from "../shared/registry/quarantine.js";
 import { refuse } from "../shared/registry/refusal.js";
 import { normalizeName, parseRequirement } from "../shared/registry/requirements.js";
@@ -50,11 +51,19 @@ export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?
 
 /** What a rebuild asks for to install again what one call's done row
  *  installed: the names the model asked for, each pinned to the version
- *  installed (their dependencies resolve again), or the same lockfile. Null
+ *  installed, with `files`, every file the call resolved (each package and
+ *  dependency, by version and sha256), which the rebuild takes and nothing
+ *  else; or the same lockfile. An npm install also carries the catalog's
+ *  prebuilt binaries it used, which the rebuild must find the same. Null
  *  when nothing was. */
 export function restoreArgs(rec) {
   if (rec?.decision !== "installed") return null;
-  if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment } : null;
+  const binaries = rec.ecosystem === "npm" && Array.isArray(rec.npm?.prebuilt) ? { prebuilt: rec.npm.prebuilt } : {};
+  if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment, ...binaries } : null;
+  if (rec.ecosystem === "npm") {
+    const top = Array.isArray(rec.npm?.top) ? rec.npm.top.filter((t) => typeof t === "string" && t.lastIndexOf("@") > 0) : [];
+    return top.length ? { ecosystem: "npm", packages: top, files: Array.isArray(rec.npm.files) ? rec.npm.files : [], ...binaries } : null;
+  }
   const versions = new Map((rec.installed ?? []).map((i) => [normalizeName(i.name), i.version]));
   const packages = [];
   for (const spec of rec.requested ?? []) {
@@ -62,7 +71,9 @@ export function restoreArgs(rec) {
     const version = versions.get(r.key);
     if (version) packages.push(`${r.name}${r.extras.length ? `[${r.extras.join(",")}]` : ""}==${version}`);
   }
-  return packages.length ? { packages, environment: rec.environment } : null;
+  if (!packages.length) return null;
+  const files = (Array.isArray(rec.resolved) ? rec.resolved : []).map((p) => ({ name: p?.name, version: p?.version, sha256: p?.sha256 }));
+  return { packages, environment: rec.environment, files };
 }
 
 /** The packages of one approval request, as the approver is shown them. */
@@ -94,10 +105,19 @@ export function packageApprovalKey(registry, stage, packages) {
 }
 
 export const INSTALL_PACKAGES_DESCRIPTION =
-  "Install Python packages into a virtual environment in the workspace, through GAS: GAS resolves and fetches them on the host " +
-  "from the registry the catalog names, checks every file's sha256, and installs them in the sandbox with no network. " +
-  "Ask for packages by name and version (packages), or for a hash-pinned requirements file in the repository (lockfile), " +
-  "read at the commit the work started at. After reading outside content, only the lockfile is taken.";
+  "Install Python packages into a virtual environment in the workspace, or a package-lock.json's npm packages into node_modules, " +
+  "through GAS: GAS resolves and fetches them on the host from the registry the catalog names, checks every file's hash, and " +
+  "installs them in the sandbox with no network. For Python, ask for packages by name and version (packages), or for a " +
+  "hash-pinned requirements file in the repository (lockfile); for npm, ask for the package-lock.json (lockfile), or for " +
+  "packages by name with ecosystem npm (packages: name, name@version or name@range, installed into the workspace's " +
+  "node_modules), installed with the Node release the catalog pins, install scripts off unless allowed. Lockfiles are read " +
+  "at the commit the work started at. After reading outside content, only the lockfile is taken.";
+
+/** Which of the catalog's registries a request is for: the one it names, else a package-lock.json is npm's and anything else PyPI's. */
+export const ecosystemOf = (args) => {
+  if (args?.ecosystem != null) return args.ecosystem === "npm" || args.ecosystem === "pypi" ? args.ecosystem : "unknown";
+  return typeof args?.lockfile === "string" && /(?:^|\/)package-lock\.json$/.test(args.lockfile) ? "npm" : "pypi";
+};
 
 /** The registry cache, beside the ledger and outside the state root, so no sandbox sees it. */
 export function registryCacheRoot(auditDb, env = {}) {
@@ -180,13 +200,15 @@ export function createRegistryTool({
   const live = (lease) =>
     Boolean(lease) && lease.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
 
-  /** A live lease of this turn with a registry claim (the turn's own, or one of its catalog leases): { leaseId, claim }, or null. */
-  function registryLease() {
+  /** A live lease of this turn with a registry claim for `ecosystem` (the turn's own, or one of its catalog leases): { leaseId, claim }, or null. */
+  function registryLease(ecosystem = null) {
     const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id)];
     for (const id of ids) {
       const lease = id ? sink.leases?.()?.get?.(id) : null;
       if (!live(lease)) continue;
-      const claim = (Array.isArray(lease.egress) ? lease.egress : []).find((e) => e?.audience === "registry");
+      const claim = (Array.isArray(lease.egress) ? lease.egress : []).find(
+        (e) => e?.audience === "registry" && (ecosystem === null || (e.ecosystem ?? "pypi") === ecosystem),
+      );
       if (claim) return { leaseId: id, claim };
     }
     return null;
@@ -206,6 +228,7 @@ export function createRegistryTool({
     if (!tools.has(key)) {
       const fetcher = createRegistryFetcher({ hosts: registry.file_hosts, ...(fetchImpl ? { fetchImpl } : {}) });
       tools.set(key, {
+        fetcher,
         index: createIndexClient({ index: registry.index, fetcher, timeoutMs: registry.limits.timeout_ms }),
         quarantine: createQuarantine({ root: join(cacheRoot, registry.slot), fetcher }),
       });
@@ -331,10 +354,11 @@ export function createRegistryTool({
    *  (`restore`) asks nobody and is marked so in the ledger. */
   async function hop(args, harness, { restore = false } = {}) {
     const mark = restore ? { restore: true } : {};
-    const found = registryLease();
+    const ecosystem = ecosystemOf(args);
+    const found = registryLease(ecosystem);
     if (!found) {
-      record({ stage: "done", ...mark, decision: "refused", reason: "no_registry_lease", tainted: Boolean(isTainted()) });
-      return { text: "[blocked] install_packages refused: no lease this turn carries a registry route (the catalog's registry row was not admitted for this request)\n", record: null };
+      record({ stage: "done", ...mark, decision: "refused", reason: "no_registry_lease", ecosystem, tainted: Boolean(isTainted()) });
+      return { text: `[blocked] install_packages refused: no lease this turn carries a registry route for ${ecosystem} (the catalog's ${ecosystem} registry row was not admitted for this request)\n`, record: null };
     }
     const turn = turnLease();
     if (!turn.leaseId) {
@@ -347,9 +371,14 @@ export function createRegistryTool({
     const registry = found.claim;
     const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...mark };
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
-    const { index, quarantine } = toolsFor(registry);
-    const out = await runRegistryHop(args, {
+    const { fetcher, index, quarantine } = toolsFor(registry);
+    const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
+    const { files, prebuilt, ...request } = args;
+    const out = await run(request, {
+      ...(restore && request.packages ? { exact: files ?? null } : {}),
+      ...(restore && Array.isArray(prebuilt) ? { exactPrebuilt: prebuilt } : {}),
       registry,
+      fetcher,
       scope: isLockfileOnly(registry) ? "lockfile" : "full",
       tainted: Boolean(isTainted()),
       guest: () => guestFacts(harness),

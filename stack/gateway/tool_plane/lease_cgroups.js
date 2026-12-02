@@ -17,6 +17,8 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
+import { lowerLimits } from "../../shared/authority_epoch.js";
+import { rowLimits } from "../../shared/catalog.js";
 import { policyDir } from "../../shared/envelope_policy.js";
 import { leaseLimitsRequired, loadLeaseLimits } from "../../shared/lease_limits.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
@@ -237,12 +239,34 @@ export function leaseLimitsDigest(env = process.env) {
  * The limits a call at `envelope` runs under here: { values } ({ tasks,
  * memory_mb, cpus }, or null where the platform sets none), or { refused }
  * (limits_unavailable) where it sets limits that cannot be read.
+ *
+ * `rows` are the catalog rows of the call's lease and the leases above it
+ * (authority_epoch.js leaseRows). A row's `limits` only lower the
+ * platform's: each is taken where it is lower, and a row that asks more
+ * than the platform gives its own envelope is refused, as is a row with
+ * limits on a platform that sets none. GAS_LEASE_LIMITS=off (dev) turns
+ * every limit off, a row's too.
  */
-export function leaseLimitsFor(env, envelope) {
+export function leaseLimitsFor(env, envelope, { rows = [] } = {}) {
   const loaded = loadLeaseLimits(policyDir(env), env);
-  if (!leaseLimitsRequired(loaded, env)) return { values: null, refused: null };
-  const values = loaded.ok ? loaded.limits.get(envelope) : null;
+  const asking = rows.map((row) => ({ row, asked: rowLimits(row) })).filter((r) => r.asked);
+  if (!leaseLimitsRequired(loaded, env)) {
+    if (asking.length === 0 || String(env.GAS_LEASE_LIMITS || "").trim() === "off") return { values: null, refused: null };
+    return { values: null, refused: refusedResult("limits_unavailable", `catalog ${asking[0].row.label} sets limits and this platform sets none`) };
+  }
+  let values = loaded.ok ? loaded.limits.get(envelope) : null;
   if (!values) return { values: null, refused: refusedResult("limits_unavailable", `lease limits ${loaded.reason}`) };
+  for (const { row, asked } of asking) {
+    const own = loaded.limits.get(row.envelope) ?? loaded.limits.get("ReadOnly");
+    const over = Object.keys(asked).find((key) => asked[key] > own[key]);
+    if (over) {
+      return {
+        values: null,
+        refused: refusedResult("limits_unavailable", `catalog ${row.label} limits ${over} ${asked[over]} is above this platform's ${own[over]} for ${row.envelope}`),
+      };
+    }
+    values = lowerLimits(values, asked);
+  }
   return { values, refused: null };
 }
 

@@ -39,13 +39,15 @@ ExecuteLocal or narrower with no egress, and a turn that needs more is held
 for the approver. `gas-approve approve <id> --clear-taint <reason>` clears
 the taint until the next result that taints.
 
-A resumed conversation is a new session on the same root lease, and nothing
-carries the taint into it. Nothing carries it into a sub-agent started by
-[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh)
-either. So a session that read outside content can write files and end, and
-a later session on the same work reads them as ordinary workspace content.
-The gap exists today for anything a tainted session writes through `run`,
-independent of the routes below.
+A resumed conversation is a new session on the same root lease. Before
+`GAS_WORK_TAINT`, nothing carried the taint into it, or into a sub-agent
+started by
+[`scripts/spawn_subagent_session.sh`](./scripts/spawn_subagent_session.sh).
+So a session that read outside content could write files and end, and a
+later session on the same work read them as ordinary workspace content. The
+gap existed for anything a tainted session writes through `run`, independent
+of the routes below. The design below closes it; "The work's taint as built"
+says how.
 
 ### Taint belongs to the work
 
@@ -75,9 +77,28 @@ counts toward it.
   `inherited` row names is lifted, for as long as that session writes no
   tainting row newer than the `inherited` row. A clear lifts what the
   approver was shown, no more.
-- The work is tainted while any session on it is tainted and not lifted.
+- The work is tainted for a starting session while any session on it is
+  tainted, not lifted, and can reach it (below).
 - A work with no taint history starts untainted. A work whose sessions are
   all cleared or lifted starts untainted too.
+
+**Where a tainted session's content can reach a later one.** Two ways, and a
+taint carries along each one only:
+
+- *The work's files.* The tainted session ran a call that could change them
+  after it was tainted: any call on a lease wider than ReadOnly, the
+  gateway's file tools, and the parent's copy of a sub-agent's inbox
+  included. The gateway marks it (`wrote`) before the call runs. A clear and
+  a new taint start with nothing marked: what was written before the clear
+  was the approver's to see.
+- *The conversation.* A resume continues the harness conversation, whose
+  transcript holds the outside content, and no tool result brings it back
+  for the screen to see. A session on the same conversation as a tainted one
+  inherits it whether or not files changed.
+
+A session that only read outside content, and then a new conversation on the
+work, leaves no taint behind. What cannot be told counts: a row with no
+`wrote`, or a session or row with no conversation named, carries both ways.
 
 **A lift never widens a running session.** It changes what later sessions
 start with. A session that is still running keeps its own taint, capped as
@@ -118,11 +139,57 @@ before, until it is cleared itself.
 - The approver's clear works as it does today, in the session it was
   approved in. The lift is what is new.
 
+### The work's taint as built
+
+`GAS_WORK_TAINT` (on by default). When the unified gateway binds a session
+to its work, it asks the broker for the work's `axis.taint` rows
+(`taint.history`, read from the ledger's `campaign_id`) and folds them as
+above ([`shared/work_taint.js`](./shared/work_taint.js)), each session by its
+newest row, which carries its whole taint so far. Every row says `wrote` and
+the session's `conversation_id` (`GAS_HARNESS_CONVERSATION_ID`). A tainted
+work taints the session before its first turn, with reason `inherited`, the
+sources' tools, rule ids and digests, and an `inherited` list naming each
+source session with its evidence and `carried_by` (`files`,
+`conversation`); `gas-approve list` shows it. The session writes that taint
+as one `axis.taint` row once its lease is bound, as it does a taint it took
+before the bind, so every row names the work.
+
+- A ledger that can't give the history (an error, or more than 5000 sessions with a row)
+  taints the session with `work_taint_unreadable`: failing closed.
+- The project door's pull to the developer's checkout is refused (409,
+  `work_tainted`) while files changed under a taint not cleared, this
+  session's or an earlier one's, or while the history can't be read. Out
+  there no taint cap holds the files.
+- The approver who decides on that taint, on a held turn or a plan, sees
+  what changed ([`gateway/work_changes.js`](./gateway/work_changes.js)): from
+  the lease the taint whose writes began first (`wrote_at`) started from
+  (`wrote_base`, else the work-root) to what a pull would bring, the
+  sandbox's files synced back first, as a list and a diff, with
+  DefenseClaw's advice on what the changes add, overall and file by file.
+  `gas-approve list` clips the diff; `gas-approve show` gives it with the
+  digest a clear takes, and the gateway checks that digest against the files
+  before it clears. Files that could not be compared clear nothing. Every changed file's whole diff
+  follows the request as pages, up to 8 MB a request, which the approver
+  service keeps while it is pending: `gas-approve files` lists each changed
+  file with DefenseClaw's verdict on it, and `gas-approve show <id> <file>
+  [page]` reads one page by page. A file with too many changed lines for a
+  diff is shown as it is now. The advice is shown and recorded; it holds nothing and clears
+  nothing. The approval rows keep the digest, the counts, the advice and the
+  decision, so a later reader can tell what the approver was shown and what
+  DefenseClaw said (`TELEMETRY_CONTRACT.md` §3.12).
+- A `delegate` sub-agent inherits the parent's taint as before and the
+  work's on top. When it ends, only taint it took itself flows back to the
+  parent, not `inherited` or `work_taint_unreadable`.
+- The stdio connector reads the same history once its lease is bound and
+  exits (code 2) on a tainted or unreadable work.
+- `GAS_WORK_TAINT=off` skips the read.
+
 ### Coarse on purpose
 
-This is coarse on purpose: once a piece of work is tainted, every later
-session on it starts tainted until an approver clears it, even a session
-that never touches what the tainted session wrote. In exchange it's simple,
+This is coarse on purpose: once a session wrote under a taint, every later
+session on the work starts tainted until an approver clears it, even a session
+that never touches what the tainted session wrote, and the gateway counts a
+call that could change files, not a change it saw. In exchange it's simple,
 it uses rows the ledger already writes, and moving to a finer model later
 only loosens it, which is the safe direction to change a control in. The
 cost to developers is more approvals, so measurements of how long tasks take
@@ -271,7 +338,7 @@ consult and receipt.
 
 ## The registry hop
 
-Python first, through pip. npm follows on the same design.
+Python first, through pip; npm, for a work's lockfile, on the same design ([npm](#npm)).
 
 ### What the model may ask for
 
@@ -368,8 +435,83 @@ There is no larger global limit.
 
 ### npm
 
-npm follows in a later change, on the same design. Every install runs with
-`--ignore-scripts` unless the catalog allows a named package's scripts.
+Built ([`shared/registry/npm_hop.js`](./shared/registry/npm_hop.js)), on
+the same design, for a work's `package-lock.json` (versions 2 and 3), and
+for packages by name. A catalog row with `ecosystem: npm` names the index,
+`nodejs.org` among its file hosts, and the Node release (with its npm) by
+exact version and the sha256 of its tarball per platform. The host plans the
+lockfile without running npm
+([`shared/registry/npm_lockfile.js`](./shared/registry/npm_lockfile.js)):
+
+- a registry package pinned by the lockfile's sha512 is green, whichever
+  registry the lockfile recorded it from: its tarball comes from the row's
+  index and is checked against that sha512;
+- with no sha512, `lock_hashes: strict` (the default) refuses it, and
+  `lock_hashes: registry` takes the sha512 the index publishes and records
+  it; a tainted session refuses it;
+- a tarball by URL on one of the row's hosts, with a sha512, is amber; git
+  dependencies, local paths outside the project's workspaces, plain http
+  and registries that need a credential are refused;
+- optional packages for another platform are left out.
+
+The sandbox's `npm ci` runs offline, with `--ignore-scripts` and no shell
+for one, on a pinned copy of the lockfile that gives every entry the URL
+and sha512 it was fetched and checked by, so npm finds each tarball in its
+cache by that digest; the workspace's lockfile is put back after. npm reads
+a package's metadata document when a peer range in the lockfile is not met:
+the host fetches that document from the index and the install runs again,
+three times at most; a tarball npm asks for is a refusal. Install scripts
+run, after the install and with no network, for the packages the row's
+`allow_scripts` names and those the approver allows; the rest stay off, and
+the install goes on. An install script that downloads its package's
+binary with `prebuild-install` fails with no network, and then fails to
+compile it, since the sandbox has no compiler. The row's `prebuilt` pins
+such binaries: each by package, exact version, platform, release URL on
+one of its file hosts, and sha256, and named as prebuild-install names it,
+for the pinned Node's ABI or a Node-API version. The host fetches one
+after the receipt, only for that package and version on the sandbox's
+platform and only when its install script runs, checks it in quarantine,
+and delivers it to a folder `npm_config_<package>_local_prebuilds` names,
+where prebuild-install looks before it downloads. A rebuild must find the
+same binaries in the catalog, or installs nothing (`restore_changed`). A
+package that ships its binaries inside its npm tarball, such as
+`better-sqlite3` 13.2, needs none of this. The pinned Node's `bin/` and `lib/` are unpacked by the
+sandbox's Python (under AXIS, GNU tar fails to create files with EPERM)
+and stay in `node_modules/.gas-node`, which sync-back never brings home, for
+the model's own `npm` and `node`.
+
+By name (`ecosystem: npm`, `packages: ["is-odd@^3"]`): a version, a range
+or a dist-tag of a package on the row's index, never a URL, a path, git or
+an alias; 20 names at most; refused in a tainted session. The host does not
+run npm, so the sandbox's npm resolves the tree
+([`shared/registry/npm_resolve.js`](./shared/registry/npm_resolve.js)):
+
+- a name the row's `allow` does not list goes to the approver before the
+  index is asked about it;
+- the host fetches the metadata documents of the tree it guesses, both
+  forms of each, then records the receipt, so nothing but metadata comes
+  before it;
+- the sandbox's `npm install --package-lock-only` runs offline in a scratch
+  project; when it stops on a document the host did not guess, the host
+  fetches it and npm resolves again, eight times at most, 1000 documents
+  at most;
+- of the lockfile npm wrote, the host keeps only each entry's path and
+  version. Each must be a version a document the host fetched publishes;
+  its tarball URL is the row's, and its sha512, install script, bin,
+  platform and dependencies are the document's. Each must also be reached
+  from the request, as node finds it, at a version inside the range that
+  asks for it (a dist-tag, the version the tag names), so a name on the
+  row's list cannot bring an older version or a package nothing needs past
+  the approver. A bundled package counts only inside a package the walk
+  reached. Anything else is refused;
+- a dependency the row does not list is amber, shown to the approver with
+  what required it; then the install goes on as for a lockfile, in the
+  scratch project, and its packages are moved into the workspace's
+  `node_modules`. The workspace's own `package.json` and lockfile are not
+  changed;
+- a rebuild takes exactly the paths, versions and sha512s the install
+  recorded, with no resolve: a file the index no longer serves the same, or
+  a record that does not name them, installs nothing.
 
 ## WebFetch
 
@@ -473,8 +615,8 @@ which the screen and the conditions above limit.
   A cut result names the characters kept, the page's digest, and the next
   `start`. A `start` past the end is GAS's own words. Omitting `start`
   fetches the page again and replaces the kept body.
-- Not yet: saving a fetched page to disk with its outside origin, taint
-  that lasts the work (Part G), or the service envelope.
+- Not yet: saving a fetched page to disk with its outside origin, or the
+  service envelope.
 
 ## WebSearch
 
@@ -675,6 +817,34 @@ This is what makes it different from the hidden background process in the
 threat model's persistence row: it is visible and separately owned, with a
 receipt when it starts, its own lease and uid, a place in status and rows in
 the ledger, and later calls reach it only through that one connection.
+
+Where it stands:
+
+- The catalog item is `"services"` (or `{"audience": "services",
+  "scopes"}`), with no other field. A row without it has no services, and a
+  tainted session holds none, as with every egress but web, search and a
+  narrowed registry claim.
+- The broker issues a service receipt (`commitServiceStart`) only under a
+  live lease that holds the item, for the digest of the service's id, argv
+  and env, and the helper redeems it once (`service.redeem`), with the lease
+  still live, still holding the item, and the policy the service runs under
+  one the lease is entitled to (`axis.service.intent`,
+  `axis.service.redeemed`).
+- The sandbox side, a service as its own uid reached through a port only the
+  host dials, is in the isolation sandbox's README, "Services".
+- The gateway's side is `open_service` and `close_service`
+  (`GAS_SERVICE_PORTS=on`, `gateway/service_tool.js`): the approval per open,
+  the receipt, a port on 127.0.0.1 per service that takes only the owner's
+  token, which the session door gives them and the model never sees, a
+  `Content-Security-Policy` on every answer that keeps what its pages send
+  to that port (`THREAT_MODEL.md` says what it leaves open), and
+  `axis.service_open`, `axis.service_traffic` and `axis.service_close`.
+- As built it differs from the design above in two ways. It runs from the
+  turn's own lease, not a lease of its own, so it lasts as long as that
+  lease: to the turn's end, unless the next turn keeps the lease. And only
+  the owner's browser reaches it, never a turn.
+- Not yet: websockets, TCP servers and a turn's own connection to a service
+  (they need AXIS's loopback mode).
 
 ## Package screening
 

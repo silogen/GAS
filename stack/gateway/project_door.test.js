@@ -36,7 +36,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -58,7 +58,7 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}
   };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused });
+  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -78,7 +78,7 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused } = {}
   await door.listen();
   t.after(() => door.close());
   const clientEnv = { XDG_STATE_HOME: join(dir, "xdg") };
-  await fn({ dir, stateRoot, checkout, door: path, recorded, refused, clientEnv, as: (uid) => (peer = { uid, pid: 1 }) });
+  await fn({ dir, stateRoot, checkout, door: path, project, recorded, refused, clientEnv, as: (uid) => (peer = { uid, pid: 1 }) });
 }
 
 /** A turn: the work head moves to `lease`, seeded from what was the head. */
@@ -323,6 +323,31 @@ test("while the work's edits have no one head, nothing leaves it, and the client
   );
 });
 
+test("while files changed under an uncleared taint, nothing leaves the work for the checkout, and the client says why", async (t) => {
+  let why = null;
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, recorded, clientEnv }) => {
+      put(checkout, "src/main.c", "int main(){}\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      put(turn(stateRoot, ROOT, "L103"), "src/main.c", "int main(){ return 1; }\n");
+
+      why = "session s-a changed the work's files after it read outside content; to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
+      await assert.rejects(projectManifest(door), (e) => e.status === 409 && e.code === "work_tainted" && /session s-a changed/.test(e.message));
+      await assert.rejects(fetchProjectFiles(door, ["src/main.c"], () => {}, () => {}), (e) => e.status === 409 && e.code === "work_tainted");
+      await assert.rejects(pull(door, checkout, { env: clientEnv }), (e) => e.code === "work_tainted" && /--clear-taint/.test(e.message));
+      assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(){}\n");
+      assert.equal(recorded.filter(([d]) => d === "out").length, 0);
+
+      why = null;
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual([r.lease_id, r.written], ["L103", ["src/main.c"]]);
+    },
+    { outTainted: () => why },
+  );
+});
+
 test("a checkout does not come into work that has files", async (t) => {
   await withProject(t, async ({ stateRoot, checkout, door, clientEnv }) => {
     put(checkout, "a.txt", "a\n");
@@ -382,6 +407,40 @@ test("a pull first syncs the head lease back from the session sandbox, at most e
     },
     { executor, env: { GAS_PROJECT_SYNC_MS: "1500" } },
   );
+});
+
+test("an approver's comparison syncs the held head back each time, within GAS_PROJECT_SYNC_MS or with it 0, and fails when the sync-back does", async (t) => {
+  for (const syncMs of ["60000", "0"]) {
+    const synced = [];
+    let stateRootSeen = null;
+    let fail = false;
+    const executor = {
+      holds: (lease) => lease === "L-turn-1",
+      syncLease: async (lease) => {
+        if (fail) return { ok: false, reason: "pack_too_large" };
+        synced.push(lease);
+        put(join(stateRootSeen, lease), "src/live.c", `edit ${synced.length}\n`);
+        return { ok: true };
+      },
+    };
+    await withProject(
+      t,
+      async ({ stateRoot, checkout, door, project, clientEnv }) => {
+        stateRootSeen = stateRoot;
+        put(checkout, "a.txt", "a\n");
+        await askSessionDoor(door, { start: true });
+        await bringIn(door, checkout, { env: clientEnv });
+        turn(stateRoot, ROOT, "L-turn-1");
+        const first = await project.changes(ROOT);
+        const second = await project.changes(ROOT);
+        assert.deepEqual(synced, ["L-turn-1", "L-turn-1"], `GAS_PROJECT_SYNC_MS=${syncMs}: synced for each comparison`);
+        assert.notEqual(first.digest, second.digest, "each compares the sandbox's files as they are");
+        fail = true;
+        await assert.rejects(project.changes(ROOT), (e) => e.code === "head_not_synced" && /pack_too_large/.test(e.message));
+      },
+      { executor, env: { GAS_PROJECT_SYNC_MS: syncMs } },
+    );
+  }
 });
 
 test("a pull is refused while the sync-back of the held head fails, and goes on once one succeeds", async (t) => {

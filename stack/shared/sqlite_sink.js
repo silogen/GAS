@@ -76,6 +76,7 @@ import { movedMessage, readTombstone } from "./ledger_tombstone.js";
 
 const DEFAULT_DB = "./audit.db";
 const REGISTRY_HISTORY_ROWS = 2000;
+const TAINT_HISTORY_SESSIONS = 5000;
 
 /** A new ledger starts 0600; SQLite gives its -wal and -shm the same mode. */
 function createPrivate(path) {
@@ -248,6 +249,11 @@ function migrateApprovals(db) {
       PRIMARY KEY (approval_id, label)
     );
   `);
+  // Whether the session's own developer approved it (requester), or an approver.
+  const cols = new Set(db.prepare("PRAGMA table_info(approvals)").all().map((c) => c.name));
+  if (!cols.has("approver_role")) db.exec("ALTER TABLE approvals ADD COLUMN approver_role TEXT");
+  // A pull request approval: {repo, base, head, digest}, spent once (used_at).
+  if (!cols.has("pull_request")) db.exec("ALTER TABLE approvals ADD COLUMN pull_request TEXT");
 }
 
 function parseApprovalRow(row) {
@@ -258,7 +264,13 @@ function parseApprovalRow(row) {
   } catch {
     labels = [];
   }
-  return { ...row, labels: Array.isArray(labels) ? labels : [] };
+  let pull_request = null;
+  try {
+    pull_request = row.pull_request ? JSON.parse(row.pull_request) : null;
+  } catch {
+    pull_request = null;
+  }
+  return { ...row, labels: Array.isArray(labels) ? labels : [], pull_request: pull_request && typeof pull_request === "object" ? pull_request : null };
 }
 
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
@@ -567,11 +579,16 @@ export class SqliteSink {
         this.#db
           .prepare(
             `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
-               approver_uid, approver_source, decided_at, recorded_at, expires_at)
+               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request)
              VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
-               @approver_uid, @approver_source, @decided_at, @recorded_at, @expires_at)`,
+               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request)`,
           )
-          .run({ ...row, labels: JSON.stringify(row.labels ?? []) });
+          .run({
+            ...row,
+            approver_role: row.approver_role ?? null,
+            labels: JSON.stringify(row.labels ?? []),
+            pull_request: row.pull_request ? JSON.stringify(row.pull_request) : null,
+          });
         this.#insertEventInner({
           event: "axis.approval.recorded",
           time: row.recorded_at,
@@ -585,7 +602,9 @@ export class SqliteSink {
           approver: row.approver,
           approver_uid: row.approver_uid,
           approver_source: row.approver_source,
+          approver_role: row.approver_role ?? null,
           expires_at: row.expires_at,
+          ...(row.pull_request ? { pull_request: row.pull_request } : {}),
         });
         return { ok: true, reason: null, approval: this.approval(row.approval_id) };
       });
@@ -623,6 +642,25 @@ export class SqliteSink {
           .run(String(lease_id), at, String(approval_id));
         if (info.changes !== 1) return false;
         this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "turn" });
+        return true;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Broker-only: mark a pull request approval spent on the one pull request
+   *  it lets the proxy open. False when it was already spent. Never throws. */
+  spendApprovalOnPullRequest(approval_id, at = Date.now() / 1000) {
+    if (!this.#db || !this.#writeTx) return false;
+    try {
+      return this.#inWriteTx(() => {
+        const info = this.#db
+          .prepare("UPDATE approvals SET used_at = ? WHERE approval_id = ? AND pull_request IS NOT NULL AND used_at IS NULL")
+          .run(at, String(approval_id));
+        if (info.changes !== 1) return false;
+        const lease_id = this.#db.prepare("SELECT held_lease_id FROM approvals WHERE approval_id = ?").get(String(approval_id))?.held_lease_id ?? null;
+        this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "pull_request" });
         return true;
       });
     } catch {
@@ -981,6 +1019,26 @@ export class SqliteSink {
     }
   }
 
+  /** The commit the campaign's last push to `ref` on `repo` put there, or
+   *  null when that push did not land: GAS pushes a commit of its own, not
+   *  the workspace's HEAD. */
+  lastAppliedPush({ campaign_id, repo, ref } = {}) {
+    if (!this.#db || !campaign_id || !repo || !ref) return null;
+    try {
+      const row = this.#db
+        .prepare(
+          `SELECT commit_sha, apply_receipt FROM publish_grants
+           WHERE campaign_id = ? AND repo = ? AND ref = ? AND effect_type = ? AND consumed_at IS NOT NULL
+           ORDER BY consumed_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(String(campaign_id), String(repo), String(ref), EFFECT_TYPE.gitPush);
+      if (!row || parseApplyReceipt(row.apply_receipt)?.status !== APPLY_STATUS.applied) return null;
+      return typeof row.commit_sha === "string" && /^[0-9a-f]{40}$/.test(row.commit_sha) ? row.commit_sha : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Spend the grant slot (CAS) and stamp apply outcome. A retry of a spent
    *  grant with a recorded receipt is replay of that outcome, not a failure. */
   consumePublishGrant(command_id, receipt) {
@@ -1272,6 +1330,34 @@ export class SqliteSink {
           const body = row.event === "axis.registry_call" ? { registry: e.registry } : { approval: e.approval };
           return { event: row.event, session: e.identity?.session ?? null, ...body };
         });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The newest axis.taint row of each session on one work, sub-agents'
+   * included, oldest first, each { session, taint } (shared/work_taint.js
+   * reads them). Each row carries its session's whole taint so far, so the
+   * newest one is that session's state. Null when the ledger cannot be read,
+   * or the work has more than TAINT_HISTORY_SESSIONS sessions with a row, so
+   * a history cut short is never taken as a whole one. Never throws.
+   */
+  taintHistory(campaign_id) {
+    if (!this.#db || !campaign_id) return null;
+    try {
+      const rows = this.#db
+        .prepare(
+          `SELECT data FROM events WHERE id IN (
+             SELECT MAX(id) FROM events WHERE campaign_id = ? AND event = 'axis.taint' GROUP BY session
+           ) ORDER BY id LIMIT ?`,
+        )
+        .all(String(campaign_id), TAINT_HISTORY_SESSIONS + 1);
+      if (rows.length > TAINT_HISTORY_SESSIONS) return null;
+      return rows.map((row) => {
+        const e = JSON.parse(row.data);
+        return { session: e.identity?.session ?? null, taint: e.taint ?? null };
+      });
     } catch {
       return null;
     }

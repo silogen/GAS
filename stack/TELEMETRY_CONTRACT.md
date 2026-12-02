@@ -236,7 +236,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
 | `native_file_tools` | object \| omitted | Under `GAS_NATIVE_FILE_TOOLS=staged` only: `{ mode: "staged", baseline_digest, baseline_entries }`, the digest (`sha256:<hex>`, as its `.digest` pin) and length of the native baseline the session's commits take as the harness's own (`catalog/<name>.native-baseline.json`, beside the catalog, its owner's; §6.12). Omitted when the setting is off. |
-| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
+| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `developer_skills`, under `GAS_DEVELOPER_SKILLS=on` (`shared/developer_skills.js`): the set's `state` (`loaded`, `refused`, `absent`), `reason` (among them `host_run_unsupported` and `session_vm_has_no_developer_skills`: the set exists only in a session VM whose helper packs it, `backend.developer_skills`), the `root` the list names (`/skills/.developer`), the `commit` the project's skills were read from and what pinned it (`pinned_by`, as for memory), why there were no project or personal skills (`project_reason`, `personal_reason`), the set's `digest` and the store `dir` it was staged in, the number of `files`, the `sha256` and `bytes` of the list passed, and each skill found (`skills`: `name`, `source` `project` or `personal`, `state` `loaded`, `withheld`, `unscreened`, `refused`, `not_allowed` by the allowlist, `name_taken` by GAS's set, `set_full`; its `reason`, `digest`, `files`, `flagged` and `consult`). Never the text. The gateway refuses a session sandbox whose drive does not show `digest`; every admission cites the list's digest (`admission.evidence` `developer_skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
@@ -564,9 +564,16 @@ Both rows have `tool` `null`, `source_class` `project_memory` and the
 memory's `digest`. A GAS skills list (`shared/skills.js`) in a system prompt
 that the record does not account for taints it the same way (reason
 `skills_unrecorded`, `source_class` `skills`); the set the record names was
-pinned by the operator and screened, and taints nothing. The standalone inference proxy and the stdio connector
+pinned by the operator and screened, and taints nothing. The developer's
+skills (`shared/developer_skills.js`) taint as memory does: a set the record
+says loaded a project skill from a commit nobody named by
+`GAS_PROJECT_MEMORY_REF` taints the session when it starts (reason and
+`source_class` `project_skills`, the list's `digest`), and a developer skills
+list the record does not account for taints it (reason
+`developer_skills_unrecorded`, `source_class` `developer_skills`). Personal
+skills, allowlisted by digest, taint nothing. The standalone inference proxy and the stdio connector
 have no cap and write no `axis.taint`; the stdio connector refuses to start
-on a launch record of memory nobody named, and the launcher does not plan
+on a launch record of memory or project skills nobody named, and the launcher does not plan
 one (`scripts/harness_launch.mjs`).
 `taint` carries the session's taint so far (`taint_id`, `generation`, how many
 results have tainted the session, `since_turn`, `reasons`, `tools`,
@@ -594,6 +601,41 @@ session's.
 The next tainting result's row has `retainted_after`, the clear it ended, and
 `cleared` back to `null`. Carries the §10 lineage fields of the lease acting
 when the row was written. Never the content.
+
+Every row also has `wrote` (true once the session, tainted, ran a call that
+could change the work's files: a lease wider than ReadOnly; false again after
+a clear and a new taint) and `conversation_id` (the harness conversation the
+launcher named, `GAS_HARNESS_CONVERSATION_ID`, or `null`). The row written
+when `wrote` turns true has `wrote_on`, the lease of that call, and
+`narrowed` `null`. While `wrote` is true, every row has `wrote_base`: the
+lease that call's lease was seeded from, whose directory no call writes
+again, or `null` when the gateway did not seed it; and `wrote_at`, when that
+call was marked (epoch seconds), which orders sessions' writes. An approver's view of
+the work's changed files starts there (§3.12).
+
+**Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
+`shared/work_taint.js`). When a session binds its work-root, a new session,
+a resume or a subagent, the gateway reads the work's `axis.taint` rows by
+`campaign_id` (through the broker, `taint.history`): each session's newest row,
+since every row carries the session's whole taint so far. A session counts toward
+the work's taint while its newest row there has `cleared` `null`, unless it
+was lifted: a later session that named it in its own first row was then
+cleared, and it has written no uncleared row since. It counts for the new
+session only where its content can reach it: through the files when its
+`wrote` is not `false`, through the conversation when its `conversation_id`
+is the new session's, or either is `null`. If any session counts, the
+new session starts tainted, before its first turn lease, and writes a row
+with `reasons` `["inherited"]`, `turn` the current turn, `narrowed` `null`,
+and `inherited`: each session it inherited from, with its `session`,
+`carried_by` (`files`, `conversation`, or both),
+`taint_id`, `reasons`, `tools`, `rule_ids`, newest 4 `digests` and newest 4
+`evidence` (`tool`, `source_class`, `digest`, `reasons`). `tools`, `rule_ids`
+and `digests` add theirs. An approver's clear of that session lifts each
+session `inherited` names. A history the ledger cannot give (a read error, or
+more than 5,000 sessions with a row) taints the session with `reasons`
+`["work_taint_unreadable"]` and no `inherited`. A clear never widens a session
+that is still running; it changes what later sessions start with. The stdio
+connector refuses to run on a tainted work (exit 2).
 
 ```json
 {
@@ -904,6 +946,31 @@ names, with each written file's hash and each conflict's reason; null for an
 empty list). Sent for each pull that wrote, removed, or found a conflict not
 reported before. Lineage fields of the session. Never names or content.
 
+### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
+
+`open_pull_request` (`gateway/pull_request.js`). Each pull request is held
+for the approver (`axis.approval.pending` and `decided`, kind
+`pull_request`, with `pull_request` `repo`, `base`, `head`, `head_sha`,
+`digest`; the approver is shown the title, body and commit whole, and
+approves by `digest`, which binds the commit too).
+`axis.pull_request.intent` is written once it is approved, before the
+credential proxy is asked to open it; `axis.pull_request`, how the call
+ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
+the github item), `repo`, `base`, `head`, `head_sha`, `head_sha_from` (`call`, or `last_push`: the session's last push to that branch that landed), `digest`, `title_chars`,
+`body_chars`, `approval` (`approval_id`, `decision`, `approver`,
+`approver_role`), `decision` (`approved` on the intent; `opened` \|
+`refused` \| `failed`), and `reason` (a refusal: `no_grant`,
+`not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
+`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`, `not_pushed`,
+`bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
+`no_proxy`; a failure: the proxy's or the broker's reason, among them
+`head_moved` (the branch was not at `head_sha`, so nothing was opened),
+`head_moved_after_open` (GitHub opened it at another commit and the proxy
+closed it) and `github_app_permission` (the installation lacks
+`pull_requests: write`)), with `status` and `detail`
+(GitHub's status and message, credential shapes masked) on `failed`, and
+`number` and `url` on `opened`; `latency_ms`. Never the title or body.
+
 ### 3.10 `axis.catalog.admit`
 
 Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):
@@ -925,9 +992,10 @@ session lineage fields.
 The approver (`approver/`). On Linux it takes the approver from the kernel on
 its admin socket, and refuses an approve from the uid whose session asked
 (`self_approval`); on Windows the approver is the name `gas-approve` sends.
-The one approval by the session's own user is a plan on the requester socket,
-within `APPROVER_SELF_APPROVE` (off by default), recorded with
-`approver_role` `requester`. `approval` carries:
+The one approval by the session's own user is a plan, or a turn its catalog
+row holds when that row says `approver: self`, on the requester socket, within
+`APPROVER_SELF_APPROVE` (off by default), recorded with `approver_role`
+`requester`. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
   for a held page; `search` for a held query, §3.9.4; absent for a held turn), `session`, `turn`, for a turn
@@ -942,22 +1010,59 @@ within `APPROVER_SELF_APPROVE` (off by default), recorded with
   (what it is asked under: the turn's catalog row as it is in force and the
   outside tools offered, §17; an edit of another row does not change it),
   and `requested_at`. A plan also
-  carries `classified` (what the user's request was classified as) and
-  `held` (whether the turn was held for a person), from which the approver
-  decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
+  carries `classified` (what the user's request was classified as),
+  `held` (whether the turn was held for a person) and `egress`. A turn and a
+  plan carry `approver_rule` (`self` \| `approvers`, the narrowest `approver`
+  of the turn's category and of the rows that held it, a row the catalog lacks
+  counting as `approvers`; null when none says) and `held_by` (what held the
+  turn: `row` for a `require_approval` row, `confirm` for DefenseClaw,
+  `envelope` for `WriteCapable`, `other`), from which the approver decides
+  whether its requester may approve it (`APPROVER_SELF_APPROVE`). The
+  approver's own log records that as `self_approvable`: `true`, or the reason
+  not (`self_approve_off`, `row_approvers`, `beyond_limit`, `beyond_request`,
+  `held`, `floor_hold`, `floor_publish`, `tainted`, `not_a_plan`).
+  A held turn or a plan of a tainted session whose work's files changed under
+  a taint not cleared (the session's own after `wrote`, or an earlier
+  session's carried by files, §3.5) carries `changes`, what its approver was
+  shown of them (`gateway/work_changes.js`): `base_lease_id` (the `wrote_base`
+  of the taint with the earliest `wrote_at`; the work-root when any such
+  taint has no `wrote_base`, or, with more than one, no `wrote_at`),
+  `head_lease_id` (what a pull would bring, the sandbox's files synced back
+  first, whatever `GAS_PROJECT_SYNC_MS`),
+  `digest` (every changed name with its size, sha256 and execute bit on each
+  side), `counts` (`added`, `modified`, `deleted`), `clipped` (the diff the
+  approver read stopped short), and `advice`: DefenseClaw's on what the
+  changes add, `class`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
+  `flagged` (how many files it found something in), `read`, `unread` (binary or
+  too large), `truncated`, or `null` with no consult; or `error` and `advice`
+  when they could not be compared, and then the request clears nothing. Never
+  names or content: the two lease directories hold them. The approver is
+  shown the list and a diff, each changed file's whole diff page by page with
+  DefenseClaw's verdict on that file (`gas-approve files`), and clears only
+  with `digest`, which `gas-approve show` gives (on a plan, after the plan's
+  own digest). The pages and the per-file verdicts are not on this row.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
   `outcome` (`stale`, `epoch_changed` when the turn's `authority_id` is no
   longer the one it was asked under, `taint_changed` when the session's taint
   is no longer the `taint` the approver was shown (the turn is then asked
-  again, with the current taint), `mint_failed`, `ran`, or a `block_reason`),
+  again, with the current taint), `changes_changed` when an approve that
+  clears answered `changes` the work's files no longer match (a turn is asked
+  again, with the changes as they are; a plan's agent is told to submit it
+  again), `changes_unread` when an approve that clears answered `changes`
+  with `error` (asked again in the same way), `mint_failed`, `ran`, or a
+  `block_reason`),
   `approver`, `approver_uid` and
-  `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
-  a question `approver_role` (`requester` for the developer whose session
-  asked, on the approver's requester socket; `approver` otherwise), `reason`,
+  `approver_source` (`kernel` \| `claimed`; null when expired), for a turn, a
+  call, a plan or a question `approver_role` (`requester` for the developer
+  whose session asked, on the approver's requester socket; `approver`
+  otherwise; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
-  the approved call's `command.seq`.
+  the approved call's `command.seq`. A turn or plan whose pending row had `changes`
+  adds `changes_digest` and `advice_class`, the changes and DefenseClaw's
+  advice the decision answered, and `cleared_taint`, whether it cleared: who
+  decided what, on which changes, with which advice, in one row.
 - **carried:** a new turn kept the current turn's lease and approval instead
   of ending them: it asked for no wider envelope, no other category and no
   other egress, the session is not tainted, its classifier did not fail, the
@@ -994,9 +1099,22 @@ gateway hears of it, in the broker's own rows (§3.14):
 
 - **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
   `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,
-  `approver_source`, `expires_at`; `identity.session`.
-- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
-  `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
+  `approver_source`, `approver_role` (`requester` \| `approver`; an approver
+  that sends none is `approver`), `expires_at`; `identity.session`. The
+  broker checks a `requester` record against the catalog it holds, whatever
+  the approver decided, and refuses one for a publish row unless the row
+  says `self` and all its work leaving the host is a push to a repository
+  it names (`requester_publish`), for a row that says `approvers`, a held turn whose
+  row says nothing, or a plan a `require_approval` row covers without
+  `approver: self` (`requester_not_allowed`), or with no catalog
+  (`requester_no_catalog`); the approval is then not recorded. A pull
+  request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
+  `digest`); one without them is `invalid_pull_request`, and a `requester`
+  one stands only on a row that says `self` and names its repository
+  (`requester_publish`). It never mints a turn (`approval_other_kind`).
+- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
+  or for a pull request the lease it was asked under), `use` (`turn` \|
+  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
@@ -1018,7 +1136,9 @@ sandbox was kept with the lease's work in it. `lease_id`, `sandbox`
 Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
-  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`. Kind
+  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`.
+  Purpose `pull_request` carries `approval_id` (`broker/checks.js`
+  checkPullRequest; a yes spends it). Kind
   `person` is the credential proxy asking before it hands a session a
   person's token for one request (`broker/checks.js` checkPersonLease):
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
@@ -1072,6 +1192,16 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.harness.redeemed`:** the helper redeemed that receipt, once, right
   before starting the harness. `identity.session`, `command_id`, `handle_id`,
   `lease_id`, `lease_epoch`, `harness_sha256`.
+- **`axis.service.intent`:** the broker issued a receipt to start one service
+  in the session's sandbox, from the lease the session is bound to, which
+  holds the catalog's `services` egress. `identity`, `command_id`,
+  `handle_id`, `lease_id`, `campaign_id`, `lease_epoch`, `service_sha256`
+  (the digest of the service's id, argv and env).
+- **`axis.service.redeemed`:** the helper redeemed that receipt, once, right
+  before starting the service, with the lease still live and still holding
+  `services`. `identity.session`, `command_id`, `handle_id`, `lease_id`,
+  `lease_epoch`, `policy_digest` (the policy the service runs under, one the
+  lease is entitled to), `service_sha256`.
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
@@ -1135,9 +1265,10 @@ off the delegating turn's (CAMPAIGN_JOIN.md). A subagent's lease has
 `subagent_depth` in `leases`; no other lease does. A subagent's own
 subagents' rows are its gateway's: `session` is the subagent's, and
 `root_session` the top-level one. A subagent whose delegating session was
-tainted starts tainted: its first `axis.taint` row has `reasons`
-`["inherited"]` and `inherited_from`, the delegating session. Never the task
-or the answer.
+tainted, or whose work is (§3.5), starts tainted: its first `axis.taint` row
+has `reasons` `["inherited"]`, `inherited_from`, the delegating session when
+that session was tainted, and `inherited`, the sessions that keep the work
+tainted. Never the task or the answer.
 
 ### 3.15 `axis.session_door` (unified gateway, `GATEWAY_SESSION_DOOR`)
 
@@ -1292,7 +1423,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 |--------|---------|---------|
 | `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
-| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
+| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`, and for npm `scripts`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
 inherited by the turn's catalog children), and every call under it cites it
@@ -1327,8 +1458,39 @@ installed), and:
   `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
-  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`)
-  and `message`.
+  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
+  `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
+- For an npm row (`shared/registry/npm_hop.js`), the `done` row has
+  `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it
+  installed), `environment` null and `resolved` empty, and in their place
+  `npm`: `packages` (tarballs planned), `skipped`, `pinned_by_lockfile`,
+  `pinned_by_index` (each `name@version` pinned to the index's sha512),
+  `amber`, `scripts` (`allowed`, `approved`, `off`), `prebuilt` (each
+  binary of the row's `prebuilt` delivered for an install script: `name`,
+  `version`, `file`, `sha256`), `lockfile_sha256`,
+  `pinned_sha256` (the copy `npm ci` read), `pinned_changed`, `metadata`
+  (each document URL the host fetched for npm) and `rounds`; `delivered` is
+  `tarballs`, `node` and, when any, `prebuilt` (how many), `installed` is `installed` and `unexpected`, and
+  `installer` is Node's `name`, `version`, `filename`, `sha256`. Its reasons
+  include `lockfile_hash_missing`, `lockfile_credentialed_registry`,
+  `lockfile_url_host`, `lockfile_git`, `lockfile_not_enough`,
+  `tainted_index_pin` and `installer_platform`; its receipt carries `npm`,
+  `installer` and `into`. An npm install by name has `kind` `names`,
+  `requested` (each `name@range` the model asked for), `into`
+  `node_modules`, and in `npm` also `top` (each requested package's
+  `name@version`, as npm resolved it), `documents` (metadata documents
+  fetched), `resolve_rounds` and `files` (each `path` of the lockfile the
+  host built, its `version`, `sha512`, and `inBundle`, `optional`, `dev`,
+  `peer` when set: what a rebuild takes, exactly, with no resolve);
+  `pinned_by_lockfile` is 0 and `pinned_by_index` lists every package. Its
+  reasons also include `resolve_failed`, `resolve_unverified` (npm chose
+  what no document the host fetched publishes, a version outside the range
+  that asks for it, or a package the request does not reach),
+  `resolve_too_large`,
+  `index_hash_missing`, and for a rebuild `restore_unpinned`,
+  `restore_changed` and `restore_file_gone`; its
+  receipt, recorded before any tarball and after the metadata documents
+  only, carries `kind` `names`, `requested`, `installer` and `into`.
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox
@@ -1338,8 +1500,14 @@ before that lease's first call, unless `GAS_REGISTRY_RESTORE=off`: this
 session's, and the `done` rows that installed in the work's earlier sessions,
 which the gateway reads once a session from the ledger while the work's root
 is `ACTIVE` (through the broker, `registry.history`). Each asks for the names
-the model asked for, pinned to the versions installed, or the same lockfile,
-under the leases the turn holds now, with every check again. Nobody is asked:
+the model asked for, pinned to the versions installed, and takes exactly the
+files that row's `resolved` names, by version and sha256; or the same
+lockfile; under the leases the turn holds now, with every check again. An
+index that no longer serves one of those files for the sandbox is refused as
+`restore_file_gone`, a set that resolves to other packages, or an npm
+install whose catalog now gives other prebuilt binaries than its `prebuilt`
+names, as `restore_changed`, and a row whose `resolved` does not name each file as
+`restore_unpinned`; nothing is installed. Nobody is asked:
 what needs the approver takes the work's earlier approval of exactly that
 request (an `axis.approval.decided` `approved` for a packages request of the
 same `registry`, `stage` and packages, §3.12), recorded as
@@ -1350,6 +1518,35 @@ install (no registry claim, or `ReadOnly`) gets no rebuild and no row.
 The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
 Names, versions and sha256s; never a file.
+
+### 3.10.1 `axis.service_open`, `axis.service_traffic`, `axis.service_close` (unified gateway, `GAS_SERVICE_PORTS=on`)
+
+One service `open_service` opened (`gateway/service_tool.js`). Each row's
+`service` carries `service_id` and `lease_id` (the turn's lease it runs
+from), and:
+
+- `axis.service_open`, once it listens and its port is open, before the
+  owner is given the link: `lease_epoch`, `command_redacted`, `env_keys`
+  (names only), `service_sha256` (the digest the broker's receipt is for,
+  `axis.service.intent`), `command_id` (that receipt), `approval_id` and
+  `approver` (its `axis.approval.decided`, `kind` `service`),
+  `policy_digest`, `uid` (the service's, in the sandbox), `host_port` and
+  `owner_uid`. A service whose open the ledger does not take is stopped.
+- `axis.service_traffic`, at most once a minute while its counts change,
+  and once more as it closes (`last: true`): `requests` (forwarded),
+  `refused` (no token, another Host, an upgrade, too large), `failed` (the
+  service did not answer, or an answer passed the limit), `bytes_in`,
+  `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
+  opened.
+- `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
+  at the epoch it opened under, `lease_released:<why>`: its lease left the
+  sandbox, as at a turn's end, `tainted`, `idle`, `gateway_closing`),
+  `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
+  counts.
+
+Its approval is `axis.approval.pending` and `axis.approval.decided` with
+`kind` `service`, `service_id`, `lease_id`, `command` (redacted) and
+`env_keys` (§3.12). Never the link, its token, a path, a header or a body.
 
 ---
 
@@ -1455,7 +1652,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by, or, with both engines, `admission.engine.policy_digest`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. `plan`, on every admission under a lease an approved plan minted or its children (§3.9): the plan's `sha256:`, as on the lease row (`leases.plan_digest`); absent under any other lease. A row without a `memory` citation was written before the field existed. `skill` is on every admission of a launch that had `GAS_SKILLS=on`: the `sha256:` of GAS's skills list passed in the system prompt (§3.1 `harness_launch.skills.sha256`), or the digest of no bytes with `reason` the set's state when it passed none; absent otherwise (`shared/harness_launch.js` `skillsEvidence`). Unused until a skill store exists: `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress`, `memory`, `plan` and `skill` are additive). Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. `plan`, on every admission under a lease an approved plan minted or its children (§3.9): the plan's `sha256:`, as on the lease row (`leases.plan_digest`); absent under any other lease. A row without a `memory` citation was written before the field existed. `skill` is on every admission of a launch that had `GAS_SKILLS=on`: the `sha256:` of GAS's skills list passed in the system prompt (§3.1 `harness_launch.skills.sha256`), or the digest of no bytes with `reason` the set's state when it passed none; absent otherwise (`shared/harness_launch.js` `skillsEvidence`). `developer_skill`, the same for the developer's own skills on every admission of a launch that had `GAS_DEVELOPER_SKILLS=on` (§3.1 `harness_launch.developer_skills.sha256`; `developerSkillsEvidence`). Unused until a skill store exists: `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress`, `memory`, `plan`, `skill` and `developer_skill` are additive). Not ground truth. |
 | `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does); `agent_identity_id` and `agent_instance_id` when it names the agent identity and session instance it derived for the call (DefenseClaw's `agt-…` and `ais-…`, on its hook route from 1.0.6; DefenseClaw's own ids, not GAS's `harness.agent_id` and `harness.conversation_id`). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
 | `admission.authority` | object \| absent | What the writer admitted the call under besides its policy (§17): `label` and `row` (the lease stamp's catalog row and that row's version at the mint; null for none), `catalog` (the digest of the catalog file in force, null without one), `admission_rules` (the writer's admission rules version, as in `axis.policy.changed`), and, when the gateway sent its own, `rules` `{gateway, writer, match}`. Absent on a call refused before admission. Additive: no schema bump. |
 
@@ -1493,7 +1690,7 @@ set. The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 | `envelope` | string \| omitted | The lease's envelope: `ReadOnly` \| `ExecuteLocal` \| `WriteCapable`. Omitted for a lease without one (root, legacy), which runs under ReadOnly. |
 | `policy_digest` | `sha256:<hex>` \| omitted | The AXIS policy the call was given: its envelope's pinned policy, composed with the lease's AXIS capabilities when it has some. Omitted when no policy verified; the call is then refused (`outcome=sandbox_error`). |
 | `policy_digest_reason` | string \| omitted | Set only when the call did not get the policy it was meant to, and says why: its turn's lease was minted ReadOnly because the policy of the envelope the turn was given did not verify (`envelope` is then `ReadOnly`), or its lease's own policy did not verify at the call. `policy_digest` is then ReadOnly's, or absent when even ReadOnly did not verify. `mismatch` (the policy does not match its pin), `skipped` (no pin), `unavailable`, `policy_missing`, `capabilities_invalid` (a capability the platform does not define, or a malformed capabilities file), `capabilities_<reason>` (the capabilities file fails its pin). |
-| `limits` | object \| omitted | The lease limits the call was given, those of its policy's envelope in the pinned `lease-limits.yaml`: `tasks`, `memory_mb` (no swap), `cpus`. Host AXIS applies them to the lease's cgroup; in the session sandbox the runner applies them to the call. A call they cannot be applied to is refused (`outcome=sandbox_error`) and never runs. Omitted where leases run without limits. |
+| `limits` | object \| omitted | The lease limits the call was given, those of its policy's envelope in the pinned `lease-limits.yaml`, each lowered to any its lease's catalog row or a row above it sets (`limits`): `tasks`, `memory_mb` (no swap), `cpus`. Host AXIS applies them to the lease's cgroup; in the session sandbox the runner applies them to the call. A call they cannot be applied to is refused (`outcome=sandbox_error`) and never runs. Omitted where leases run without limits. |
 
 ### `publish_scan` (export and git push)
 
@@ -1633,7 +1830,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
 | `request.namespaces_expanded` | string[] \| absent | A Responses API call under `GAS_RESPONSES_NAMESPACES=expand`: the namespaces sent upstream as plain functions (`mcp__axis`), whose calls went back to the harness in their namespace |
 | `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`) \| `refused` (not forwarded, `result.status` 400; Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate. API Error: 403" and drops the message, so the refusal is a 400 that carries it. `request.refusal` says why: `ungoverned_tool`, under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, and every later model call in the session is refused too; `harness_release`, under `GAS_HARNESS_QUALIFICATION=enforce` the harness release may not run here, `harness.release` says where it stands; or, with no `request.refusal`, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; in every `GAS_UNGOVERNED_TOOLS` mode, `keep` included, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API without `GAS_RESPONSES_UPSTREAM`; `result.status` is `404`; one row per refused request and turn: the same method, URL (its query included) and body, byte for byte, again in the same turn is refused without a row) \| `refused` (not forwarded, `result.status` 400; Claude Code 2.1.121 prints an HTTP 403 as "Failed to authenticate. API Error: 403" and drops the message, so the refusal is a 400 that carries it. `request.refusal` says why: `ungoverned_tool`, under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered, and every later model call in the session is refused too; `harness_release`, under `GAS_HARNESS_QUALIFICATION=enforce` the harness release may not run here, `harness.release` says where it stands; or, with no `request.refusal`, under `strip`, `strip-all` and `refuse`, a Responses API call carried `previous_response_id` or `conversation`, history the provider keeps, `result.status` 400) |
 | `request.refusal` | string \| absent | On `decision=refused`, the reason when it has one: `ungoverned_tool` or `harness_release` |
 | `harness.release` | object \| absent | The harness release the call's User-Agent names (`shared/harness_release.js`): `status` (`pinned`, `qualified`, `unqualified`, `other_harness`: a harness other than `GAS_HARNESS`'s, `unidentified`), `harness` and `version` (null when unidentified). The harness's own word, against the pinned `harness/releases.json` |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
@@ -1798,8 +1995,9 @@ with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `hidden_chars`. `cross_check` is null unless the `llm` selector's pick was
 checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
 (the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
-same label), `granted` (the label the turn got, null when it fell to
-ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
+same label), `granted` (the label the turn got, null when it was not
+confirmed: the turn is then held for an approver, `approval`
+`require_approval`) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9). A prompt whose system prompt and messages are those of the

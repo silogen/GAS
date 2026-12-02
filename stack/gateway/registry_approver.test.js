@@ -55,6 +55,13 @@ test("a packages approval: the whole list with each package's class and reason, 
       ["approved", "bob"],
     );
 
+    send(socket, { op: "request", approval: { ...request, approval_id: "s1", registry: "npm", stage: "scripts", packages: [{ name: "esbuild", class: "amber", why: "runs an install script" }] } });
+    await waitFor(() => approver.pending.size === 1);
+    const [scripts] = (await requestOnce(sockets.admin, { op: "list" })).pending;
+    assert.deepEqual([scripts.registry, scripts.stage, scripts.packages[0].name], ["npm", "scripts", "esbuild"], "an npm install script waits for the approver like any stage");
+    assert.equal((await requestOnce(sockets.admin, { op: "deny", approval_id: "s1", approver: "bob" })).type, "ok");
+    await waitFor(() => approver.pending.size === 0);
+
     send(socket, { op: "request", approval: { ...request, approval_id: "p2", packages: [] } });
     send(socket, { op: "request", approval: { ...request, approval_id: "p3", stage: "whenever" } });
     send(socket, { op: "request", approval: { ...request, approval_id: "p4", packages: [{ class: "amber" }] } });

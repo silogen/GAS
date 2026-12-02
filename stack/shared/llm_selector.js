@@ -13,8 +13,9 @@
 // more than LAYA's top label would. The same label agrees. Two labels whose
 // rows both auto-mint more than ReadOnly and both have an authority boundary
 // agree when one row's grant fits inside the other's, and the turn gets the
-// narrower of the two. Otherwise, or if LAYA fails, nothing is selected and the
-// turn falls back to ReadOnly. Picks that need approval are not cross-checked.
+// narrower of the two. Otherwise, or if LAYA fails, nothing is selected, and
+// the turn is held for an approver of the pick (catalog_admit holdUnconfirmed).
+// Picks that need approval are not cross-checked.
 
 import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./catalog.js";
 import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
@@ -59,7 +60,7 @@ function grantWithin(wide, narrow) {
   return canonicalJson(otherFields(wide)) === canonicalJson(otherFields(narrow));
 }
 
-/** The label a cross-checked turn gets, or null for ReadOnly. On the same
+/** The label a cross-checked turn gets, or null when none is confirmed. On the same
  *  grant, the model's pick. */
 function crossCheckedLabel(rows, { label, laya_top, agreed }) {
   if (agreed) return label;
@@ -122,7 +123,7 @@ export function parseLabels(text) {
  * @returns JEV-shaped scores: chosen labels 1, the rest 0, rule=threshold at 0.5,
  *   plus cross_check { label, laya_top, agreed, granted, error? } when one ran:
  *   agreed when LAYA's top label is the model's, granted the label the turn
- *   gets (null: ReadOnly), error LAYA's error code or name when it failed.
+ *   gets (null: none confirmed, so held), error LAYA's error code or name when it failed.
  */
 export async function callLlmSelector({
   catalog,

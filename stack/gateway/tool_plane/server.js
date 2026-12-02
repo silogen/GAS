@@ -39,8 +39,9 @@ import {
 } from "./sqlite_events.js";
 import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
-import { bindHarnessConversation } from "../../shared/work_conversation.js";
-import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
+import { bindHarnessConversation, safeConversationId } from "../../shared/work_conversation.js";
+import { developerSkillsTaint, harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
+import { workTaint } from "../../shared/work_taint.js";
 import { sessionHarness } from "../../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -59,6 +60,7 @@ import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
+import { leaseRows } from "../../shared/authority_epoch.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
@@ -175,12 +177,38 @@ function bindConversation() {
   }
 }
 
+// This connector has no taint cap, so it does not run on a work that another
+// session left tainted (shared/work_taint.js), or whose taint the ledger
+// cannot give, unless GAS_WORK_TAINT=off.
+function refuseTaintedWork() {
+  if (String(process.env.GAS_WORK_TAINT ?? "").trim() === "off" || !identity.lineageBound) return;
+  const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+  const rows = typeof sink.taintHistory === "function" ? sink.taintHistory(root) : null;
+  const conversation = safeConversationId(process.env.GAS_HARNESS_CONVERSATION_ID);
+  const work = Array.isArray(rows) ? workTaint(rows, { conversation }) : null;
+  if (work && !work.tainted) return;
+  log(
+    work
+      ? `refusing to run: work ${root} is tainted by session ${work.sources.map((s) => s.session).join(", ")}, ` +
+          "and this connector has no taint cap (run it through the unified gateway, where an approver can clear the taint)"
+      : `refusing to run: the taint of work ${root} could not be read from the ledger, and this connector has no taint cap`,
+  );
+  process.exit(2);
+}
+
 // This connector has no taint cap (the unified gateway has one): a launch
 // whose record says it passed project memory nobody named by
 // GAS_PROJECT_MEMORY_REF would need one, so it does not start.
 if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
   log(
     "refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF, " +
+      "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
+  );
+  process.exit(2);
+}
+if (developerSkillsTaint(harnessLaunchFromEnv(process.env))) {
+  log(
+    "refusing to start: the launch passed project skills from a commit nobody named by GAS_PROJECT_MEMORY_REF, " +
       "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
   );
   process.exit(2);
@@ -249,6 +277,7 @@ async function ensureSessionStarted() {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       if (started?.ok) bindConversation();
+      if (started?.ok) refuseTaintedWork();
       sink.emit(buildSessionStart(identity, extra));
       if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
@@ -355,6 +384,7 @@ server.tool(
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       if (s?.ok) bindConversation();
+      if (s?.ok) refuseTaintedWork();
     }
     // New user turn → mint the turn's child lease (under the work-root, or a
     // subagent's own lease) and switch the acting lease to it, before any
@@ -394,8 +424,10 @@ server.tool(
       process.env,
       leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
     );
-    // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
-    const limits = leaseLimitsFor(process.env, sel.envelope);
+    // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's,
+    // lowered by any the rows of the lease and those above it set.
+    const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+    const limits = leaseLimitsFor(process.env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
     call.lineage.limits = limits.values;
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;

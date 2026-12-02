@@ -32,6 +32,12 @@ case ",$AXIS_ALLOWED_TOOLS," in
   *,mcp__axis__web_fetch,*) ;;
   *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
 esac
+# And open_pull_request wherever a catalog row grants repo.pull_request
+# (gateway/pull_request.js); each one waits for the approver.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__open_pull_request,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__open_pull_request" ;;
+esac
 
 # Also the gateway's file tools, each a governed call like run
 # (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified
@@ -120,6 +126,10 @@ AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 # gateway installs packages; the harness only asks.
 # shellcheck disable=SC2034
 AXIS_REGISTRY_GATEWAY_TOOLS="mcp__axis__install_packages"
+# Services (GAS_SERVICE_PORTS=on, the gateway's setting): the gateway starts
+# and stops them; the harness only asks.
+# shellcheck disable=SC2034
+AXIS_SERVICE_GATEWAY_TOOLS="mcp__axis__open_service,mcp__axis__close_service"
 
 # Whether this launch plans through GAS.
 axis_planning_on() {
@@ -127,9 +137,12 @@ axis_planning_on() {
 }
 
 # Whether this launch looks for GAS's skill set (stack/shared/skills.js):
-# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR.
+# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR; or
+# for the developer's own (stack/shared/developer_skills.js):
+# GAS_DEVELOPER_SKILLS=on.
 axis_skills_on() {
-  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; }
+  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; } ||
+    [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]
 }
 
 # GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
@@ -171,6 +184,7 @@ axis_harness_tools() {
   add="$AXIS_HARNESS_TOOLS"
   axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
   [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
+  [ "${GAS_SERVICE_PORTS:-off}" = on ] && add="$add,$AXIS_SERVICE_GATEWAY_TOOLS"
   local t
   for t in ${add//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in
@@ -194,12 +208,14 @@ axis_harness_prompt() {
 }
 
 # GAS's prompt for a launch here: the planned file (GAS_SYSTEM_PROMPT_FILE), or
-# the same text from harness_launch.mjs for a probe that has no plan.
+# the same text from harness_launch.mjs for a probe that has no plan. A launch
+# through an MCP config sets AXIS_MCP_CONFIG to it, so the prompt names the
+# tools that server serves (the stdio connector: run alone).
 axis_gas_prompt() {
   if [ -n "${GAS_SYSTEM_PROMPT_FILE:-}" ]; then
     cat "$GAS_SYSTEM_PROMPT_FILE"
   else
-    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)"
+    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)" ${AXIS_MCP_CONFIG:+--mcp-config "$AXIS_MCP_CONFIG"}
   fi
 }
 
@@ -290,9 +306,9 @@ axis_product_launch_prep() {
 }
 
 # What a launch appends to Claude Code's system prompt, as claude_job.sh does
-# for a host launch: the project memory, then GAS's skills list, with a blank
-# line between.
-#   axis_append_text MEMORY_FILE SKILLS_FILE
+# for a host launch: the project memory, then GAS's skills list, then the
+# developer's skills list, with a blank line between.
+#   axis_append_text MEMORY_FILE SKILLS_FILE DEVELOPER_SKILLS_FILE
 axis_append_text() {
   local text="" f
   for f in "$@"; do
@@ -404,11 +420,12 @@ axis_guest_launch() {
     }
     GAS_PROJECT_MEMORY_FILE=""
     GAS_SKILLS_FILE=""
+    GAS_DEVELOPER_SKILLS_FILE=""
     GAS_SYSTEM_PROMPT_FILE=""
     eval "$launch"
-    AXIS_GUEST_APPEND="$(axis_append_text "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE")"
+    AXIS_GUEST_APPEND="$(axis_append_text "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_DEVELOPER_SKILLS_FILE")"
     [ -n "$GAS_SYSTEM_PROMPT_FILE" ] && text="$(cat "$GAS_SYSTEM_PROMPT_FILE")"
-    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
+    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SKILLS_FILE" "$GAS_DEVELOPER_SKILLS_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
       [ -n "$f" ] && rm -rf "$(dirname "$f")"
     done
   fi

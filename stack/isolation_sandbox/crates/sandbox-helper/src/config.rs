@@ -174,6 +174,17 @@ pub struct FirecrackerConfig {
     /// `Backend::new`, never by the config file.
     #[serde(skip)]
     pub skills_image: Option<PathBuf>,
+    /// Build the skills drive per sandbox instead of once: GAS's set (when
+    /// `skills_source` is set) at its root, and the developer's set a create
+    /// request carries under `.developer`. Every VM then has the drive, empty
+    /// without either. Off unless `"developer_skills": true`.
+    #[serde(default)]
+    pub developer_skills: bool,
+    /// The copy of GAS's set the helper made at startup and its digest, which
+    /// each sandbox's drive is packed from with `developer_skills`. Set by
+    /// `Backend::new`, never by the config file.
+    #[serde(skip)]
+    pub skills_tree: Option<Box<(PathBuf, String)>>,
     #[serde(default = "default_mkfs")]
     pub mkfs_ext4: PathBuf,
     #[serde(default)]
@@ -286,7 +297,7 @@ fn is_sha256(digest: &str) -> bool {
 }
 
 /// `sha256:` and 64 hex digits, the form the skill set's pin takes.
-fn is_tree_digest(digest: &str) -> bool {
+pub(crate) fn is_tree_digest(digest: &str) -> bool {
     digest.strip_prefix("sha256:").is_some_and(is_sha256)
 }
 
@@ -631,6 +642,25 @@ mod tests {
             serde_json::from_str::<HelperConfig>(&text).is_err(),
             "only the firecracker backend mounts a skills drive"
         );
+    }
+
+    #[test]
+    fn developer_skills_is_off_unless_asked_and_firecracker_only() {
+        let BackendConfig::Firecracker(fc) = config(None, FIRECRACKER).unwrap().backend else {
+            panic!("firecracker");
+        };
+        assert!(!fc.developer_skills && fc.skills_tree.is_none());
+        let on = FIRECRACKER.replace('}', r#", "developer_skills": true}"#);
+        let BackendConfig::Firecracker(fc) = config(None, &on).unwrap().backend else {
+            panic!("firecracker");
+        };
+        assert!(fc.developer_skills);
+        let container = CONTAINER.replace('}', r#", "developer_skills": true}"#);
+        let text = format!(
+            r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                "profile": "standard", "backend": {container}}}"#
+        );
+        assert!(serde_json::from_str::<HelperConfig>(&text).is_err());
     }
 
     #[test]

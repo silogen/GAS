@@ -29,6 +29,10 @@
 # Prints one JSON line per mode; the artifacts of each run stay in OUTDIR/<mode>.
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+# The AXIS here is a stub that runs nothing, with no DefenseClaw beside it and
+# no process for a lease to limit: the AMD rules alone, and no lease limits.
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
+export GAS_LEASE_LIMITS="${GAS_LEASE_LIMITS:-off}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../../../stack" && pwd)"
@@ -62,6 +66,11 @@ cat > "$OUT/axis" <<'EOF'
 echo "stub-axis: not executed"
 EOF
 chmod +x "$OUT/record.sh" "$OUT/rogue_mcp.sh" "$OUT/axis"
+# Every mode's axis server is the stdio connector (run_mode), so GAS's prompt
+# names run alone; axis_isolation_flags runs before a mode writes its own config.
+printf '{"mcpServers":{"axis":{"command":"node","args":["%s"]}}}' "$STACK/gateway/tool_plane/server.js" > "$OUT/connector.mcp.json"
+# shellcheck disable=SC2034  # read by axis_gas_prompt
+AXIS_MCP_CONFIG="$OUT/connector.mcp.json"
 
 # hooks_block MATCHER OUTFILE [async]: the "hooks" value recording to OUTFILE.
 hooks_block() {
@@ -71,8 +80,10 @@ hooks_block() {
 
 # run_mode NAME settings|plugin [FLAGS...]: the second argument says how the
 # gateway's hook is supplied. MODE_ENV, if set, holds VAR=value words exported
-# for that run only; MODE_ALLOWED replaces AXIS_ALLOWED_TOOLS, and MODE_FAKE
-# (an array) adds scripted calls before the two run commands.
+# for that run only; MODE_ALLOWED replaces AXIS_ALLOWED_TOOLS, MODE_FAKE
+# (an array) adds scripted calls before the two run commands, and
+# MODE_PERMISSION, if set, serves the permission prompt tool beside the tool
+# plane's (permission_tool.mjs).
 MODE_FAKE=()
 run_mode() {
   local name="$1" via="$2"; shift 2
@@ -97,8 +108,10 @@ run_mode() {
     printf '{"hooks":%s}' "$(hooks_block mcp__axis__run "$d/our_hook.jsonl" async)" > "$d/plugin/hooks/hooks.json"
     set -- "$@" --plugin-dir "$d/plugin"
   fi
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"modes-%s"}}}}' \
-    "$STACK/gateway/tool_plane/server.js" "$OUT/axis" "$STACK/platforms/halo/axis-policy-native.yaml" \
+  local server="\"$STACK/gateway/tool_plane/server.js\""
+  [ -n "${MODE_PERMISSION:-}" ] && server="\"$HERE/permission_tool.mjs\",\"$d/permission.jsonl\",$server"
+  printf '{"mcpServers":{"axis":{"command":"node","args":[%s],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"modes-%s"}}}}' \
+    "$server" "$OUT/axis" "$STACK/platforms/halo/axis-policy-native.yaml" \
     "$d/audit.db" "$name" > "$d/mcp.json"
 
   node "$STACK/shared/testing/fake_anthropic.js" --port "$PORT" \
@@ -150,10 +163,11 @@ run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
 # What claude_job.sh runs when a launch opens something (stack/shared/harness_launch.js):
 # GAS_HARNESS_TOOLS=bookkeeping (open_tools: its default launch), GAS_PROJECT_MEMORY=on (here with a fixed text
 # in place of the screened CLAUDE.md the launcher reads), both, and
-# GAS_HARNESS_TOOLS=planning's tool list (its prompts go to the unified
-# gateway, which this survey does not run; with no permission prompt tool,
-# Claude Code 2.1.317 withholds plan mode and its questions, so that row
-# offers the todo list alone). The model also calls TaskCreate,
+# GAS_HARNESS_TOOLS=planning, with claude_job.sh's --permission-prompt-tool:
+# Claude Code 2.1.317 offers plan mode and its questions only with one, and
+# stops at the first tool call when the tool it names is not served. Its
+# prompts go to the unified gateway's permission tool, which this survey
+# serves through permission_tool.mjs. The model also calls TaskCreate,
 # then Read on a file outside the work directory.
 # open_mode NAME GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
 open_mode() {
@@ -165,12 +179,15 @@ open_mode() {
   [ "$3" = on ] && memory=(--append-system-prompt "$(printf '# Project memory\n\n%s\n' "$MEMORY_CANARY")")
   printf 'outside the work directory\n' > "$OUT/outside.txt"
   MODE_ALLOWED="$AXIS_ALLOWED_TOOLS"
+  MODE_PERMISSION="${AXIS_PERMISSION_PROMPT[*]:-}"
   MODE_FAKE=(--call TaskCreate '{"subject":"Run the checks","description":"Run the checks, then report.","activeForm":"Running the checks"}'
     --call Read "{\"file_path\":\"$OUT/outside.txt\"}")
-  run_mode "$1" settings "${AXIS_ISOLATION[@]}" ${memory[@]+"${memory[@]}"}
+  run_mode "$1" settings "${AXIS_ISOLATION[@]}" ${memory[@]+"${memory[@]}"} \
+    ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"}
   AXIS_ALLOWED_TOOLS="$saved"
   AXIS_DISALLOWED_TOOLS="$denied"
   MODE_ALLOWED=""
+  MODE_PERMISSION=""
   MODE_FAKE=()
 }
 open_mode open_tools    bookkeeping off

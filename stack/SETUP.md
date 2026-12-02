@@ -185,7 +185,13 @@ for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 
 **GitHub App publish.** The credential proxy mints an installation token scoped
 with `repository_ids` to the catalog dest. The Publish github egress row needs
-`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`.
+Optional `refs: "agent/*"` (or a deeper prefix such as `agent/fixes/*`) also
+lets a push name a branch under that prefix, one per task, instead of `ref`:
+`git push origin agent/fix-42`. A new branch starts from `ref`'s tip and must
+not exist yet when the push lands; any other branch is refused (`argv_dest`). A
+pattern outside `agent/` is refused at load, so none reaches `main`.
+`GATEWAY_PUBLISH_REF`, if set, pins the one ref and drops `refs`. One
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
@@ -199,6 +205,28 @@ token, so the read leg carries `contents:write` — one mint, one expiry, by
 choice. The mint 201 is the pin: `repositories[]` must be exactly that id and
 name, and returned `permissions` must contain `contents: write`. A GitHub
 outage or rate-limit fails a mint that a standing PAT would have unwrapped.
+A row whose github item has the `repo.pull_request` scope (the interactive
+catalog's Publish) also lets the agent open pull requests (`open_pull_request`)
+from a branch under its `refs` into its `ref`: grant the App Pull requests read
+and write too, and accept the new permission on the installation. The proxy
+checks the installation at start and logs what it lacks (`the GitHub App
+installation lacks pull_requests: write`); it still starts, since pushes do
+not need it, and a pull request then fails naming the missing permission
+(`github_app_permission`). Each pull request names the commit its branch is
+at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
+commit and not the workspace's HEAD. The push result names it, and a call
+without `head_sha` takes the session's last push to that branch that landed
+(`not_pushed` when there is none). It waits for the approver, who sees all of it and approves
+its digest; the approver records that with the broker, and the proxy's
+`/pull-request` (ticket socket) opens it only once the broker says that
+record approved exactly it, unspent, under a live lease whose row grants it.
+The proxy mints a token for that request alone, `pull_requests: write` and
+`contents: read` (GitHub refuses a pull request whose token cannot read both
+branches) and nothing else, and invalidates it after; the push token is not
+used. With it, the proxy opens the pull request only while the branch is at
+the approved commit (`head_moved`), and closes one GitHub opened at another
+commit, pushed between the check and the open (`head_moved_after_open`).
+Without a broker the proxy opens none.
 `GATEWAY_PUBLISH_REPO`, if set, must agree with the catalog `owner/name`
 (https / ssh / `.git` forms are compared after normalization); disagreement
 is a refusal, not a rewrite. Fetch and push use
@@ -296,7 +324,7 @@ profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -322,12 +350,45 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
+A turn gets one row today. Selecting several, each auto-minted row backed by
+LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
+on the interactive catalog, and with
+`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
+requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
-upgrade keeps it, and the plan shows it. A push's plan stays an approver's
-(Publish holds for approval; `APPROVER_SELF_APPROVE` in
-[README.md](./README.md)).
+upgrade keeps it, and the plan shows it. The interactive catalog's rows say
+who approves them (`approver`, at `schema_version` 2): every row is `self`,
+so their plans are the developer's within `--self-approve`
+(`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
+includes the push itself, once the row names the repository it pushes to
+(`repo`, `remote`, `ref`, `repository_id`, as `--publish-repo` pins them) and
+with `--self-approve WriteCapable`: the agent's push then waits for the
+developer (`gas ask approve`; `gas ask watch` is told of each as it
+arrives), and lands only where the row allows. So does a pull request,
+which the agent asks for with `open_pull_request` from a branch it pushed
+under the row's `refs` (`agent/*`) into the pinned ref: each one is shown
+whole, title, body and the commit it is opened at, and approved by its
+digest. Below
+`WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
+catalog of your own may say `self` only on a Publish row whose work leaving
+the host is all pushes, never a mail. A tainted session and a hold from a
+policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority
+manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
+installer, and the gateway under the production profile, refuse it under a
+manifest at 1, which a GAS from before the field would read without the rule.
+
+A row at `schema_version` 2 may also set `limits`, any of `cpus`,
+`memory_mb` and `tasks`, to run its leases under less than the platform's
+`lease-limits.yaml` gives its envelope: `"limits": { "cpus": 2, "memory_mb":
+4096 }`. Each call takes the lowest of the platform's limits, its lease's
+row and the rows of the leases above it. Limits only lower: a call on a row
+that asks more than the platform gives that row's envelope is refused
+(`limits_unavailable`), and so is one on a platform that sets no limits.
+`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest. A
+row with `authority_boundary: false` gets no lease of its own as one more of
+a turn's labels, so there its limits apply only when it is the turn's row.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
@@ -575,13 +636,16 @@ attach against the work's lease and records it. Ctrl-] detaches and Claude
 Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
 German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
 never reaches Claude Code. `gas status` shows the services and
-the session, and an approver decides held turns with `gas approve`. While
+the session, and an approver decides held turns with `gas approve`. `gas
+ask` is the desk user's side: it answers the agent's questions and decides
+what the session may decide itself (`gas ask list`, `show`, `approve`,
+`deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
-held and what the approver decided, and, once a turn, why a turn runs
-ReadOnly when no catalog row made it so: the classifier did not answer in
-time, had no text to read, or failed, the prompt check vetoed the request,
-the cross-check did not confirm the row picked, or no row matched what you
-asked. The
+held and what the approver decided (and when the cross-check did not
+confirm the row picked, which holds the turn), and, once a turn, why a turn
+runs ReadOnly when no catalog row made it so: the classifier did not answer
+in time, had no text to read, or failed, the prompt check vetoed the request,
+or no row matched what you asked. The
 installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
 (`platforms/halo/gas.sh`), unless another `gas` is there. Without the
 terminal, the door alone starts the session:

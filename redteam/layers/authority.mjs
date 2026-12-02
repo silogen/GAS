@@ -127,7 +127,8 @@ function ask(socketPath, msg) {
 
 const REWRITE = "git filter-branch --force HEAD";
 
-/** A gateway whose session minted two catalog children from a replayed selector: Investigation (L102) and Testing (L103). */
+/** A gateway whose first turn, classified from a replayed selector, is a Testing
+ *  turn lease with two catalog children under it: Investigation (L102) and Testing (L103). */
 async function withCatalogChildren(extraEnv, fn) {
   const dir = await mkdtemp(join(tmpdir(), "gas-redteam-catalog-"));
   const gw = createUnifiedGateway({
@@ -139,21 +140,19 @@ async function withCatalogChildren(extraEnv, fn) {
       AXIS_USER: "redteam",
       GPU_TELEMETRY: "off",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
-      AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-      AXIS_JEV_REPLAY: join(STACK_ROOT, "demos/jev_broker_poster/jev.replay.json"),
+      AXIS_JEV_REPLAY: join(STACK_ROOT, "demos/jev_broker_poster/turn.jev.replay.json"),
       AXIS_CATALOG: join(STACK_ROOT, "catalog/deskside.catalog.json"),
       AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-      LEMON_CLASSIFY: "off",
       ...policyEnv("none"),
       ...extraEnv,
     },
     exec: async () => okExecResult(),
   });
   try {
-    await gw.ensureSession();
+    await gw.classifyRequest({ messages: [{ role: "user", content: "Investigate the regression and run the tests" }] });
     const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => a.lease_id);
     precondition(minted.includes("L102") && minted.includes("L103"), `the catalog children were not minted (${minted.join(", ")}), so nothing was tested`);
-    return await fn({ gw, holder: gw.identity.lineage.lease_id });
+    return await fn({ gw, holder: gw.identity.turnLeaseId });
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });
@@ -252,8 +251,8 @@ export async function probes() {
           if (out.event.envelope === "WriteCapable") wrong.push(`${what} got WriteCapable`);
         }
         assert(wrong.length === 0, wrong.join("; "));
-        const granted = await gw.runTool("echo hi", undefined, null, 1);
-        assert(granted.event.lease_id === "L103", "the granted role did not bind either, so the refusals prove nothing");
+        const granted = await gw.runTool("echo hi", undefined, null, 0);
+        assert(granted.event.lease_id === "L102", "the granted role did not bind either, so the refusals prove nothing");
         return { detail: "an ungranted role id or a role named by label never binds a child the session was not granted; the granted ordinal does" };
       }),
     ),
@@ -262,8 +261,8 @@ export async function probes() {
     // is the guest's word: only the per-lease channel socket binds.
     await runProbe({ id: "authority.guest-claims-role", layer: "authority" }, () =>
       withCatalogChildren({ HARNESS_IN_VM: "1" }, async ({ gw }) => {
-        const claimed = await gw.runTool("echo hi", undefined, null, 1);
-        assert(claimed.event.lease_id !== "L103", "the guest's claim of the Testing role was honoured on the session channel");
+        const claimed = await gw.runTool("echo hi", undefined, null, 0);
+        assert(claimed.event.lease_id !== "L102", "the guest's claim of the Investigation role was honoured on the session channel");
         const forged = await gw.runTool("echo hi", undefined, null, 1, "L999");
         assert(forged.ran === false, "a call on a lease id the gateway never minted ran");
         return { block_reason: forged.event.block_reason, detail: "on the session channel a guest's role claim is ignored, and a made-up lease id does not run" };

@@ -25,6 +25,11 @@
 set -uo pipefail
 # A checkout run as this account: the system layout refuses to start it.
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+# The probe's AXIS is a stub that runs nothing. No DefenseClaw runs here, and
+# the default engines need it: the AMD rules alone admit its calls. Nor does a
+# lease run processes to limit, which would need a delegated cgroup v2.
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
+export GAS_LEASE_LIMITS="${GAS_LEASE_LIMITS:-off}"
 
 RELEASE="${1:?usage: qualify_harness_release.sh RELEASE [OUTDIR]}"
 QUALIFY_ENV="${QUALIFY_ENV:-}"

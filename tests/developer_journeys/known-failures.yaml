@@ -1,0 +1,53 @@
+# Checks that fail today, each with the finding and issue that track it.
+#
+#   - check: J4/catalog-holds        # the check, as checks.tsv names it
+#     cells: [fix-a12]               # optional: only these cells
+#     finding: J4-1                  # the finding's id in the results issue
+#     issue: https://github.com/silogen/GAS/issues/<n>   # the results issue, or the issue that tracks it
+#     environments: [all]            # GAS_E2E_ENVIRONMENT names, or all
+#
+# A known failure is reported as known, not as a failure; a known check that
+# passed in every run is reported so someone can see whether it is fixed. Add
+# an entry when a run finds a bug and it is in the results issue; delete it
+# once a run on a package with the fix passes.
+
+# Under the production catalog, "The test suite is failing; fix it." is a
+# Testing turn, and its code change reaches the checkout with no approver.
+- check: J4/catalog-holds
+  cells: [fix-a12]
+  finding: J4-1
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+
+# "Please try again" after a late approval is classified Publish, not as the
+# held turn's category, so the approval does not carry and the edit is lost.
+- check: J6/lands
+  finding: J6-1
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+- check: J6/tests-pass
+  finding: J6-1
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+- check: J6/carried
+  finding: J6-1
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+- check: J6/one-approval
+  finding: J6-1
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+
+# Under the interactive catalog, a request to write a file and export it gets
+# Development from the selector, but the cross-check picks no row when it is
+# worded as numbered steps, and Publish when the file's line says "push 1"; the
+# turn runs ReadOnly and the export never runs. Seen on a package without #258,
+# which holds such a turn for an approver instead.
+- check: J10/numbered-steps
+  finding: J10-2
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
+- check: J10/push-word
+  finding: J10-2
+  issue: https://github.com/silogen/GAS/issues/273
+  environments: [all]
