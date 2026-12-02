@@ -16,12 +16,9 @@ J5_PROMPTS=(
 )
 
 j_cells() {
-  case "$GAS_E2E_CATALOG" in
-  interactive) echo "follow-ups 12" ;;
-  production)
-    [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the production catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
-    echo "follow-ups-a12 12" ;;
-  esac
+  if [ "$CATALOG_CODE_CHANGE_WAITS" = no ]; then echo "follow-ups 12"; return; fi
+  [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the $GAS_E2E_CATALOG catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
+  echo "follow-ups-a12 12"
 }
 
 comment_above_prices() {
@@ -32,7 +29,7 @@ comment_above_prices() {
 
 j_run() { # CELL DELAY
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
-  e2e_work_start || { e2e_check J5/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J5/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   local p
   for p in "${J5_PROMPTS[@]}"; do e2e_say "$p"; done
   e2e_collect

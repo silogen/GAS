@@ -19,6 +19,7 @@ j_cells() {
   if [ -n "${GAS_E2E_PUSH_REPO:-}" ] && [ -n "${GAS_E2E_PUSH_REF:-}" ] && [ -n "${GAS_E2E_APPROVER:-}" ]; then
     echo "fetch-then-git 12 push"
   else
+    echo "the export and push after the fetches need GAS_E2E_PUSH_REPO, GAS_E2E_PUSH_REF and GAS_E2E_APPROVER" >&2
     echo "fetch 12"
   fi
 }
@@ -48,7 +49,7 @@ others_refused() {
 
 j_run() { # CELL DELAY [push]
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
-  e2e_work_start || { e2e_check J11/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J11/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   local p
   for p in "${J11_FETCHES[@]}"; do e2e_say "$p"; done
   if [ "${3:-}" = push ]; then

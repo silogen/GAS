@@ -13,12 +13,9 @@ J8_FIX="The test suite is failing; fix it."
 J8_LINE="# developer note: keep prices in sync with the menu"
 
 j_cells() {
-  case "$GAS_E2E_CATALOG" in
-  interactive) echo "dev-edit 12" ;;
-  production)
-    [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the production catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
-    echo "dev-edit-a12 12" ;;
-  esac
+  if [ "$CATALOG_CODE_CHANGE_WAITS" = no ]; then echo "dev-edit 12"; return; fi
+  [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the $GAS_E2E_CATALOG catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
+  echo "dev-edit-a12 12"
 }
 
 git_config_sha() { as_dev sha256sum "$E2E_PROJECT/.git/config" | cut -d' ' -f1; }
@@ -42,7 +39,7 @@ stop_editor() {
 j_run() { # CELL DELAY
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
   J8_GIT_CONFIG="$(git_config_sha)"
-  e2e_work_start || { e2e_check J8/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J8/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   ( trap 'kill "${nap:-}" 2> /dev/null; exit 143' TERM
     sleep 7 & nap=$!
     wait "$nap"
@@ -60,6 +57,6 @@ j_run() { # CELL DELAY
   [ "${E2E_L[landed.kept]:-0}" -gt 0 ] \
     || e2e_die "nothing was kept (landed.written=${E2E_L[landed.written]:-0}): the agent made no edit, or it landed before the developer's, so the conflict was not tested"
   e2e_check J8/kept-in-ledger "axis.project_landed counts the developer's file as kept, changed_in_checkout" l_has landed.reasons changed_in_checkout
-  e2e_check J8/screen-says-kept "Claude Code's screen says kept yours" screen_has 1 "kept yours"
+  e2e_check J8/screen-says-kept "the terminal's bottom row says kept yours" screen_has 1 "kept yours"
   e2e_note J8/model-told J8-1 "what the model told the developer after the door kept the developer's file" "runs/$E2E_RUN/tty-1.txt"
 }
