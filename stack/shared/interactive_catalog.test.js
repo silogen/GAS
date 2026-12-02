@@ -57,12 +57,28 @@ test("only Publish waits for an approver; Publish pushes, Research reads product
       assert.equal(row.approval, "allow");
       assert.equal(row.envelope, "ReadOnly");
       for (const item of row.egress) assert.deepEqual(item.trusted, item.sites, "every site is trusted, so a page does not taint");
+    } else if (row.label === "Development") {
+      assert.deepEqual(row.egress.map((e) => e.audience), ["registry"], "Development installs packages, and reaches nothing else");
     } else assert.deepEqual(row.egress, [], row.label);
   }
   assert.equal(catalog.rows.some((r) => r.label === "Remediation"), false);
   const dev = catalog.rows.find((r) => r.label === "Development");
   assert.equal(dev.envelope, "ExecuteLocal");
   assert.deepEqual(dev.axis, ["rocm"], "Testing's rocm moves to Development");
+});
+
+test("Development installs from PyPI alone, with pip pinned; pytest, requests and their dependencies need no approver", () => {
+  const [pypi] = loadCatalogFile(INTERACTIVE).rows.find((r) => r.label === "Development").egress;
+  assert.equal(pypi.ecosystem, "pypi");
+  assert.equal(pypi.index, "https://pypi.org/simple/");
+  assert.deepEqual(pypi.file_hosts, ["pypi.org", "files.pythonhosted.org"]);
+  assert.deepEqual(pypi.installer, { name: "pip", version: "26.3", sha256: "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13" });
+  assert.deepEqual(
+    pypi.allow.map((a) => [a.key, a.versions]),
+    ["pytest", "pluggy", "iniconfig", "packaging", "pygments", "requests", "idna", "urllib3", "certifi", "charset-normalizer"].map((k) => [k, ""]),
+  );
+  assert.equal(pypi.amber, "approver", "any other package asks the approver");
+  assert.deepEqual(pypi.allow_pth, [], "a .pth file always asks");
 });
 
 test("a fresh install serves web_fetch: a documentation question folds Research, with its web item, into the turn without a hold", () => {

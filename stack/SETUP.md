@@ -324,7 +324,7 @@ profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -340,6 +340,18 @@ Development waits for an approver; a turn asked for both gets the leading
 row's envelope and egress, so it either runs code with no `web_fetch`
 (Development leads) or fetches those pages and runs ReadOnly (Research leads),
 not both.
+Development also installs Python packages, through the registry hop: the
+agent calls `install_packages` (pip in a command has no network), and GAS
+fetches from PyPI alone, on the host, checks every file's sha256, and installs
+with the pip the row pins, in the session microVM with no network, into a
+`.venv` that never reaches the checkout. pytest, requests and their
+dependencies are on the row's green list (`allow`) and need no one; any other
+package, a source-only one or a `.pth` file goes to the approver (`--approver`,
+never the developer: `--self-approve` covers plans, held turns and pull
+requests, not packages), and without an approver it is refused. The hop is on because the catalog names a registry
+(`GAS_REGISTRY_HOP=auto`, the default; the plan says which); the production
+catalog names none, so it is off there. `--env GAS_REGISTRY_HOP=on` or `off`
+forces it.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
 pinned); the operator re-runs the installer with another `--catalog`. An
 upgrade keeps the installed catalog, and a desk installed before the
