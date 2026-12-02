@@ -52,14 +52,17 @@ if (-not $Inner) {
   # check that asks it (net session) cannot tell; the token still says so.
   $ErrorActionPreference = "Continue"
   Stop-Service LanmanServer -Force -ErrorAction SilentlyContinue
+  $svc = (Get-Service LanmanServer -ErrorAction SilentlyContinue).Status
+  & net session 2>&1 | Out-Null
+  "Server service: $svc; net session exits $LASTEXITCODE"
   $desk = Join-Path $work "desk-admin.env"
   @("GAS_E2E_ENVIRONMENT=windows2025-github-local", "GAS_E2E_PLATFORM=windows", "GAS_E2E_DESK_USER=$env:USERNAME",
     "GAS_E2E_CATALOG=interactive", "GAS_E2E_MODEL_ROUTE=local") | Set-Content -Path $desk -Encoding ascii
   $out = & $Bash -lc "cd '$(Unix $Repo)' && tests/developer_journeys/run.sh --desk '$(Unix $desk)' --check" 2>&1 | ForEach-Object { "$_" }
   $rc = $LASTEXITCODE
   $out
-  $ok = $rc -eq 2 -and ($out -join "`n") -match "runs as administrator"
-  Add-Content $results ("run.sh --check as administrator, Server service stopped: exit {0}, want 2 and /runs as administrator/ {1}" -f $rc, $(if ($ok) { "ok" } else { "FAIL" }))
+  $ok = "$svc" -eq "Stopped" -and $rc -eq 2 -and ($out -join "`n") -match "runs as administrator"
+  Add-Content $results ("run.sh --check as administrator, Server service {0}: exit {1}, want Stopped, 2 and /runs as administrator/ {2}" -f $svc, $rc, $(if ($ok) { "ok" } else { "FAIL" }))
   # Only a run that reached its last step says complete; one that stopped
   # early has fewer results, all of which may be ok.
   $state = if (Test-Path (Join-Path $work "done")) { (Get-Content (Join-Path $work "done") -Raw).Trim() } else { "" }
