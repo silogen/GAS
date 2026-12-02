@@ -213,8 +213,10 @@ stop_suite() { # SIGNAL
   trap '' TERM INT HUP
   echo "run.sh: $1: stopping the journey; the desk stays locked until it has cleaned up" >&2
   if [ -n "$journey_pid" ]; then
-    kill -TERM "$journey_pid" 2> /dev/null
-    while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null; done
+    # Under set -e, a journey that has just exited (kill fails) or that TERM
+    # ended (wait returns 143) would skip desk_end_suite.
+    kill -TERM "$journey_pid" 2> /dev/null || true
+    while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null || true; done
   fi
   desk_end_suite
   exit $((128 + $(kill -l "$1")))
