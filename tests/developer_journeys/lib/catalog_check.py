@@ -15,8 +15,9 @@ repository. INSTALLED may be - for stdin (the installed catalog is root's).
 catalog_check.py --profile PROFILE CATALOG_DIR: does a profile (catalogs/*.env)
 fit the shipped catalog it names, with no desk? Its rows exist under their
 labels; CATALOG_CODE_CHANGE_WAITS says whether its write row waits for an
-approver; its push row waits for one; CATALOG_PULL_REQUESTS says whether that
-row's github egress opens pull requests from branches under a refs pattern.
+approver; its push row waits for one and its github egress pushes;
+CATALOG_PULL_REQUESTS says whether that egress opens pull requests from
+branches under a refs pattern, and with yes the pattern holds J10's branch.
 A catalog change that breaks what a profile says fails here, in its own pull
 request, and the change or the profile (and the docs it follows) is fixed.
 """
@@ -75,6 +76,19 @@ def main(installed, shipped, write, push, push_repo=None):
     return 0
 
 
+# J10's pull-request cell pushes agent/e2e-<suite>-<run> (journeys/J10-push.sh).
+PR_BRANCH_PREFIX = "agent/e2e-"
+PR_BRANCH = f"{PR_BRANCH_PREFIX}20261201T000000Z-J10-pull-request-1"
+
+
+def refs_allow(pattern, ref):
+    """Whether a refs pattern (agent/*, agent/fixes/*) holds ref, as the gateway reads it."""
+    if not isinstance(pattern, str) or not pattern.startswith("agent/") or not pattern.endswith("/*"):
+        return False
+    prefix = pattern[:-1]
+    return ref.startswith(prefix) and len(ref) > len(prefix)
+
+
 def read_profile(path):
     """KEY=VALUE lines, as run.sh reads them: comments and blank lines skipped."""
     out = {}
@@ -117,10 +131,16 @@ def profile_problems(profile, catalog_dir):
         if push.get("approval") != "require_approval":
             problems.append(f"the {push.get('label')} row's approval is {push.get('approval')}: a push waits for an approver")
         github = [e for e in push.get("egress") or [] if isinstance(e, dict) and e.get("audience") == "github"]
-        opens = "yes" if any("repo.pull_request" in (e.get("scopes") or []) and e.get("refs") for e in github) else "no"
+        if not any("repo.push" in (e.get("scopes") or []) for e in github):
+            problems.append(f"the {push.get('label')} row's github egress has no repo.push scope: it cannot push")
+        prs = [e for e in github if "repo.pull_request" in (e.get("scopes") or []) and e.get("refs")]
+        opens = "yes" if prs else "no"
         if p.get("CATALOG_PULL_REQUESTS") != opens:
             problems.append(f"CATALOG_PULL_REQUESTS={p.get('CATALOG_PULL_REQUESTS')}, but the {push.get('label')} "
                             f"row's github egress {'opens' if opens == 'yes' else 'opens no'} pull requests")
+        elif opens == "yes" and not any("repo.push" in e["scopes"] and refs_allow(e["refs"], PR_BRANCH) for e in prs):
+            problems.append(f"the {push.get('label')} row's refs ({', '.join(str(e['refs']) for e in prs)}) do not "
+                            f"hold J10's branch {PR_BRANCH_PREFIX}…, so its push and pull request would be refused")
     return problems
 
 

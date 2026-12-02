@@ -69,6 +69,31 @@ def test_a_push_row_that_starts_pull_requests_fails(tmp_path):
     assert any("CATALOG_PULL_REQUESTS" in p for p in changed(tmp_path, "production.env", edit))
 
 
+@pytest.mark.parametrize("profile_name", ["interactive.env", "production.env"])
+def test_a_push_row_without_github_egress_fails(tmp_path, profile_name):
+    def edit(rows):
+        rows["Publish"]["egress"] = [e for e in rows["Publish"]["egress"] if e.get("audience") != "github"]
+    assert any("cannot push" in p for p in changed(tmp_path, profile_name, edit))
+
+
+def test_a_push_row_without_the_push_scope_fails(tmp_path):
+    def edit(rows):
+        rows["Publish"]["egress"][0]["scopes"] = ["repo.pull_request"]
+    assert any("cannot push" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+@pytest.mark.parametrize("refs", ["agent/review/*", "agent/e2e/*"])
+def test_a_refs_pattern_without_j10s_branch_fails(tmp_path, refs):
+    def edit(rows):
+        rows["Publish"]["egress"][0]["refs"] = refs
+    assert any("J10's branch" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+def test_j10_pushes_the_branch_the_check_tests():
+    j10 = (HERE / "journeys" / "J10-push.sh").read_text()
+    assert f'local branch="{catalog_check.PR_BRANCH_PREFIX}$E2E_SUITE-$E2E_RUN"' in j10
+
+
 def test_a_renamed_row_fails(tmp_path):
     def edit(rows):
         rows["Publish"]["label"] = "Release"
