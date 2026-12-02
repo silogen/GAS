@@ -127,6 +127,9 @@ export GAS_E2E_LEDGER GAS_E2E_STACK GAS_E2E_PLATFORM GAS_E2E_HARNESS
 # The desk matches the contract, or nothing runs.
 preflight() {
   local want have
+  # First: a suite already running changes the gateway's settings and
+  # restarts it, so a check taken under it would fail for that reason.
+  desk_lock || die "cannot hold the desk for this suite"
   desk_preflight
   desk_harness_command PROJECT > /dev/null || die "GAS_E2E_HARNESS=$GAS_E2E_HARNESS: this desk cannot start it"
   case "$GAS_E2E_CATALOG" in interactive) want=interactive.catalog.json ;; production) want=deskside.catalog.json ;; esac
@@ -143,7 +146,6 @@ preflight() {
   fi
   desk_ledger --since "$(date +%s)" --summary > /dev/null \
     || die "cannot read the ledger $GAS_E2E_LEDGER (GAS_E2E_LEDGER)"
-  desk_lock || die "cannot hold the desk for this suite"
   echo "desk ok: $GAS_E2E_ENVIRONMENT, $GAS_E2E_PLATFORM desk, $HARNESS_NAME, $GAS_E2E_CATALOG catalog, $GAS_E2E_MODEL_ROUTE route, desk user $GAS_E2E_DESK_USER, approver ${GAS_E2E_APPROVER:-none}"
 }
 # The desk's clock against the Date header of GitHub's /rate_limit (the root's

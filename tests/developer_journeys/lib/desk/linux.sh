@@ -104,7 +104,7 @@ desk_preflight() {
 desk_lock() {
   command -v flock > /dev/null || { echo "flock is not installed" >&2; return 1; }
   sudo -n sh -c "umask 022; set -C; : > $DESK_LOCK" 2> /dev/null || true
-  exec {E2E_LOCK_FD}< "$DESK_LOCK" || { echo "cannot open $DESK_LOCK" >&2; return 1; }
+  exec {E2E_LOCK_FD}< "$DESK_LOCK" || { echo "cannot open $DESK_LOCK, which root creates: run 'sudo -v' first" >&2; return 1; }
   flock -n "$E2E_LOCK_FD" || { echo "$DESK_LOCK is held, by another run.sh on this desk or what 'fuser -v $DESK_LOCK' shows; wait for it to end" >&2; return 1; }
 }
 
