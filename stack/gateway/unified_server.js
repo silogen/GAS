@@ -2347,6 +2347,7 @@ export function createUnifiedGateway({
             : null;
         },
         outTainted: pullTainted,
+        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
       })
     : null;
   if (doorConfig) {

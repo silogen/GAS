@@ -244,6 +244,45 @@ test("a tainted session installs the lockfile at the work's pinned commit, not t
   );
 });
 
+test("with no launcher (an installed desk), the work is pinned when its checkout comes in, and a later commit does not move the pin", async () => {
+  await world(
+    async ({ dir, tool, rows }) => {
+      const untainted = await tool.installPackages({ lockfile: "requirements.txt" });
+      assert.match(untainted, /no pinned commit/);
+      assert.doesNotMatch(untainted, /name the packages/, "a tainted session may not install by name");
+
+      const work = join(dir, "state", "root1");
+      mkdirSync(join(dir, "state", "outer"), { recursive: true });
+      execFileSync("git", ["-C", join(dir, "state"), "init", "-q"]);
+      mkdirSync(join(dir, "state", "plain"));
+      assert.equal(tool.pinStart("root1", join(dir, "state", "plain")).reason, "not_a_repository", "never the repository above it");
+
+      mkdirSync(work);
+      const git = (...args) => execFileSync("git", ["-C", work, ...args], { stdio: "pipe" }).toString().trim();
+      git("init", "-q");
+      git("config", "user.email", "t@example.com");
+      git("config", "user.name", "t");
+      writeFileSync(join(work, "requirements.txt"), `${LOCK}\n`);
+      git("add", "requirements.txt");
+      git("commit", "-q", "-m", "pin");
+      const commit = git("rev-parse", "HEAD");
+      assert.deepEqual(tool.pinStart("root1", work), { commit, pinned_by: "work_start" });
+
+      writeFileSync(join(work, "requirements.txt"), `evil==1.0 --hash=sha256:${"e".repeat(64)}\n`);
+      git("commit", "-q", "-am", "the sandbox's commit");
+      assert.deepEqual(tool.pinStart("root1", work), { commit, pinned_by: "work" }, "the first pin stays");
+
+      const text = await tool.installPackages({ lockfile: "requirements.txt" });
+      assert.match(text, /^installed into \.venv/, text);
+      assert.deepEqual(rows().filter((r) => r.stage === "done").pop().requested, ["requests==2.34.2", "idna==3.20", "certifi==2026.10.23"]);
+    },
+    { tainted: true, scopes: ["lockfile"] },
+  );
+  await world(async ({ tool }) => {
+    assert.match(await tool.installPackages({ lockfile: "requirements.txt" }), /no pinned commit .*; name the packages to install instead/);
+  });
+});
+
 test("the policy authority: no answer refuses; an alert holds the request for the approver", async () => {
   await world(
     async ({ tool, rows }) => {

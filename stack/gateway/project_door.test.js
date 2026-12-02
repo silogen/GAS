@@ -22,6 +22,7 @@ import {
   sendProject,
   sessionDoorFromEnv,
 } from "./session_door.js";
+import { openRepository } from "../shared/project_memory.js";
 import { createProjectDoor } from "./project_door.js";
 import { bringIn, pull, watch } from "./project_client.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
@@ -36,7 +37,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted, onReceived } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -58,7 +59,7 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused, outTa
   };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted });
+  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted, onReceived });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -80,6 +81,31 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused, outTa
   const clientEnv = { XDG_STATE_HOME: join(dir, "xdg") };
   await fn({ dir, stateRoot, checkout, door: path, project, recorded, refused, clientEnv, as: (uid) => (peer = { uid, pid: 1 }) });
 }
+
+test("once a git checkout is in the work-root, onReceived gets it as a repository of its own; a throw there fails nothing", async (t) => {
+  const got = [];
+  const onReceived = (work, dir) => {
+    const repo = openRepository(dir);
+    got.push([work, repo?.commitOf("HEAD") ?? null]);
+    throw new Error("pin failed");
+  };
+  await withProject(
+    t,
+    async ({ checkout, door, clientEnv }) => {
+      const git = (...args) => spawnSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).stdout.trim();
+      git("init", "-q");
+      git("config", "user.email", "t@example.com");
+      git("config", "user.name", "t");
+      put(checkout, "requirements.txt", "requests==2.34.2\n");
+      git("add", "requirements.txt");
+      git("commit", "-q", "-m", "start");
+      assert.equal((await askSessionDoor(door, { start: true })).status, 200);
+      assert.equal((await bringIn(door, checkout, { env: clientEnv })).root, ROOT);
+      assert.deepEqual(got, [[ROOT, git("rev-parse", "HEAD")]]);
+    },
+    { onReceived },
+  );
+});
 
 /** A turn: the work head moves to `lease`, seeded from what was the head. */
 function turn(stateRoot, from, lease) {

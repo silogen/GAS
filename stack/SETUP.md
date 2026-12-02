@@ -342,22 +342,32 @@ Development waits for an approver; a turn asked for both gets the leading
 row's envelope and egress, so it either runs code with no `web_fetch`
 (Development leads) or fetches those pages and runs ReadOnly (Research leads),
 not both.
-Development also installs Python packages, through the registry hop: the
-agent calls `install_packages` (pip in a command has no network), and GAS
-fetches from PyPI alone, on the host, checks every file's sha256, and installs
-with the pip the row pins, in the session microVM with no network, into a
-`.venv` that never reaches the checkout. pytest, requests and their
-dependencies are on the row's green list (`allow`) and need no one; any other
-package, a source-only one or a `.pth` file goes to the approver (`--approver`,
-never the developer: `--self-approve` covers plans, held turns and pull
-requests, not packages), and without an approver it is refused. The hop is on because the catalog names a registry
-(`GAS_REGISTRY_HOP=auto`, the default; the plan says which); the production
-catalog names none, so it is off there. `--env GAS_REGISTRY_HOP=on` or `off`
-forces it.
+Development also installs packages, through the registry hop: the agent
+calls `install_packages` (pip or npm in a command has no network), and GAS
+fetches on the host, checks every file's hash, and installs in the session
+microVM with no network, Python packages from PyPI with the pip the row pins
+into a `.venv`, and npm packages from the npm registry with the Node the row
+pins into `node_modules`; neither reaches the checkout. pytest, requests and
+their dependencies, and lodash, are on the rows' green lists (`allow`) and
+need no one; any other package, a source-only one, a `.pth` file or an npm
+install script goes to the approver (`--approver`, never the developer:
+`--self-approve` covers plans, held turns and pull requests, not packages),
+and without an approver it is refused. A lockfile (`requirements.txt`,
+`package-lock.json`) is read at the commit the work started at, the HEAD of
+the checkout `gas claude --project` brought in, never the workspace's copy; a
+work started from no git checkout installs by name only, and a tainted
+session, which may install only its lockfile, installs nothing there. The
+hop is on because the catalog names a registry (`GAS_REGISTRY_HOP=auto`, the
+default; the plan says which); the production catalog names none, so it is
+off there. `--env GAS_REGISTRY_HOP=on` or `off` forces it.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
 pinned); the operator re-runs the installer with another `--catalog`. An
 upgrade keeps the installed catalog, and a desk installed before the
 interactive catalog keeps the production one until `--catalog` says otherwise.
+So does a desk installed with an older interactive catalog, one with no
+registry rows: re-run the upgrade with `--catalog interactive` (and, with
+`--authority-manifest`, a manifest re-signed at a higher version for the new
+catalog) to install packages.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
 (remote `origin`), so no hand-written catalog is needed; on an upgrade without
