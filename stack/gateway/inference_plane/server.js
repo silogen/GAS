@@ -62,6 +62,8 @@ import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
+import { llmSelectorConfig } from "../../shared/llm_selector.js";
+import { selectorPortFetch } from "../../shared/selector_owner.js";
 import { assertIngressReadable, createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
@@ -257,6 +259,9 @@ export function createInferenceProxy({
   }
   if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
   const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
+  // A local model on the selector's port gets the conversation: it is called
+  // only while that port's AXIS_SELECTOR_UID answers, as the selector is.
+  const upstreamFetch = selectorPortFetch(env, llmSelectorConfig(env).baseUrl);
 
   function requestLineage() {
     if (typeof lineageOf !== "function") return null;
@@ -900,7 +905,7 @@ export function createInferenceProxy({
 
     let upstream;
     try {
-      upstream = await fetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
+      upstream = await upstreamFetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
     } catch (err) {
       const durationMs = Date.now() - started;
       emitLlmRequest({
@@ -1211,7 +1216,7 @@ export function createInferenceProxy({
 
   async function proxyPassthrough(req, res, url, bodyBuf) {
     try {
-      const upstream = await fetch(`${cfg.upstream}${url}`, {
+      const upstream = await upstreamFetch(`${cfg.upstream}${url}`, {
         method: req.method,
         headers: forwardReqHeaders(req, LEMONADE_REQ).headers,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf.length ? bodyBuf : undefined,

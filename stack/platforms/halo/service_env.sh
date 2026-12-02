@@ -11,7 +11,7 @@
 # CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
 # HARNESS_LAUNCH, LOCAL_MODEL, SELECTOR_UID, AUTHORITY_MANIFEST,
 # AUTHORITY_ANCHORS, APPROVERS, DESK_USERS, REGISTRY_HOP and EXTRA_ENV, and its
-# uid_of, gid_of and NODE.
+# uid_of, gid_of, NODE and STACK.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -176,6 +176,15 @@ extra_env_value(){
     if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
   done
   printf '%s' "$v"
+}
+
+# Whether some --env sets $1, even to nothing.
+extra_env_given(){
+  local kv
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    [ "${kv%%=*}" != "$1" ] || return 0
+  done
+  return 1
 }
 
 # Why the --env settings cannot go together, or nothing. GAS_HARNESS_TOOLS=
@@ -379,24 +388,42 @@ selector_port(){
   "$NODE" -e 'const u = new URL(process.argv[1]); console.log(u.port || (u.protocol === "https:" ? 443 : 80))' "$url" 2>/dev/null
 }
 
-# The uids listening on TCP port $1, one per line.
+# Whether the gateway asks the LLM selector: --env LEMON_CLASSIFY_MODE=llm, or
+# none under the production profile, whose default it is (turn_classify.js).
+selector_is_llm(){
+  local mode
+  mode="$(extra_env_value LEMON_CLASSIFY_MODE)"
+  mode="${mode//[[:space:]]/}"
+  [ "$mode" = llm ] || { [ -z "$mode" ] && [ "$PROFILE" != dev ]; }
+}
+
+# The uids listening on TCP port $1, one per line, as the gateway reads them
+# (shared/selector_owner.js, from /proc/net/tcp and tcp6): ss prints no uid
+# for root's sockets. Fails when the tables cannot be read.
 listener_uids(){
-  { ss -ltneH "sport = :$1" 2>/dev/null || true; } | { grep -o 'uid:[0-9]*' || true; } | cut -d: -f2 | sort -u
+  "$NODE" --input-type=module -e '
+    const [mod, port] = process.argv.slice(1);
+    const { pathToFileURL } = await import("node:url");
+    const { listenerUids } = await import(pathToFileURL(mod).href);
+    for (const uid of [...listenerUids(Number(port))].sort((a, b) => a - b)) console.log(uid);' \
+    "$STACK/shared/selector_owner.js" "$1"
 }
 
 # Why the gateway must not take the selector's answers from uid $1, or nothing:
-# one of GAS's own accounts or a desk user, whose processes include the
-# agent's and the developer's, or any login account (UID_MIN and up).
+# a uid with no account, one of GAS's own accounts or a desk user, whose
+# processes include the agent's and the developer's, or any login account
+# (UID_MIN and up).
 selector_uid_refusal(){
   local uid="$1" name min u
   [[ "$uid" =~ ^[0-9]+$ ]] || { echo "AXIS_SELECTOR_UID=$uid, which is not a uid"; return 0; }
   name="$({ getent passwd "$uid" || true; } | cut -d: -f1)"
+  [ -n "$name" ] || { echo "uid $uid, which has no account"; return 0; }
   case "$name" in gas|gas-*) echo "uid $uid ($name), one of GAS's own accounts"; return 0 ;; esac
   for u in ${DESK_USERS[@]+"${DESK_USERS[@]}"}; do
     [ "$name" != "$u" ] || { echo "uid $uid ($name), a desk user"; return 0; }
   done
   min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
-  [ "$uid" -lt "${min:-1000}" ] || echo "uid $uid${name:+ ($name)}, a login account"
+  [ "$uid" -lt "${min:-1000}" ] || echo "uid $uid ($name), a login account"
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

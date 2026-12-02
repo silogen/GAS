@@ -322,15 +322,19 @@ install ends with every unit's state.
 
 **Who serves the selector.** Lemonade takes no key, so any local process on
 the selector's port would read every prompt and pick each turn's row. The
-installer records the uid listening on that port (`ss -ltne`) as
-`AXIS_SELECTOR_UID`, and the gateway asks the selector only while that uid
-holds every listening socket on the port; otherwise the turn runs ReadOnly.
-Start Lemonade (`systemctl start lemond`) before installing, or give
-`--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses GAS's
-own accounts, a desk user, and any login account (`UID_MIN` and up), so
-Lemonade needs its own system account, as its package sets up. The check
-reads `/proc/net/tcp` and `/proc/net/tcp6` before each call; the port could
-still change hands between the check and the connection.
+installer records the uid listening on that port (from `/proc/net/tcp` and
+`tcp6`) as `AXIS_SELECTOR_UID`. The gateway asks the selector over a
+connection of its own, closed after the one request, and sends the prompt only
+once those tables show that uid owns the other end of that connection;
+otherwise the turn runs ReadOnly. Its model calls and Lemonade health probe to
+the same loopback port go the same way, so a squatter gets neither the
+conversation nor a "Lemonade up". A model upstream on another port or host is
+not checked. Start Lemonade (`systemctl start lemond`) before installing, or
+give `--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses an
+empty value, a uid with no account, GAS's own accounts, a desk user, and any
+login account (`UID_MIN` and up), so Lemonade needs its own system account, as
+its package sets up. A `--profile dev` install checks the port only with
+`--env LEMON_CLASSIFY_MODE=llm`.
 
 **Which catalog.** The profile says which controls hold; the catalog says
 which work waits for an approver. Every installed desk runs the production

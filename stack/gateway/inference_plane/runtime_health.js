@@ -7,7 +7,9 @@
 // is DefenseClaw. Probed once per sampler tick, so the ledger shows the
 // runtimes' state whether or not any request is served.
 //
-//   Lemonade     GET <LEMON_UPSTREAM>/api/v1/health  -> { status, model_loaded }
+//   Lemonade     GET <LEMON_UPSTREAM>/api/v1/health  -> { status, model_loaded };
+//                down when it is the selector's port and AXIS_SELECTOR_UID
+//                does not answer it (shared/selector_owner.js)
 //   router       GET <SEMANTIC_ROUTER_URL>/health   only when LEMON_ROUTER=on;
 //                otherwise its columns are null (not configured, not "down")
 //   DefenseClaw  GET <DEFENSECLAW_URL>/health       only when
@@ -19,6 +21,8 @@
 //   RUNTIME_HEALTH_TIMEOUT_MS    per probe, default 2000
 
 import { consultConfig } from "../../shared/admit_consult.js";
+import { llmSelectorConfig } from "../../shared/llm_selector.js";
+import { selectorPortFetch } from "../../shared/selector_owner.js";
 
 const DEFAULT_TIMEOUT_MS = 2_000;
 
@@ -77,11 +81,12 @@ export function createRuntimeHealth({
   if (!cfg.enabled || typeof fetchImpl !== "function") return null;
   let last = EMPTY;
   const optional = (url) => (url ? probe(fetchImpl, url, cfg.timeoutMs, clock) : null);
+  const lemonadeFetch = selectorPortFetch(env, llmSelectorConfig(env).baseUrl, fetchImpl);
   return {
     latest: () => last,
     async refresh() {
       const [lem, router, dc] = await Promise.all([
-        probe(fetchImpl, cfg.lemonadeUrl, cfg.timeoutMs, clock),
+        probe(lemonadeFetch, cfg.lemonadeUrl, cfg.timeoutMs, clock),
         optional(cfg.routerUrl),
         optional(cfg.defenseclawUrl),
       ]);

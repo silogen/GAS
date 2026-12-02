@@ -782,13 +782,14 @@ test("the gateway is told who serves the selector's port, and the installer owns
   assert.match(sh("installer_keys"), /^AXIS_SELECTOR_UID$/m);
 });
 
-test("the selector's answers are not taken from GAS's accounts, a desk user or a login account", { skip }, () => {
+test("the selector's answers are not taken from a uid with no account, GAS's accounts, a desk user or a login account", { skip }, () => {
   const why = (uid, passwd = "") =>
     sh(`getent(){ [ -z ${q(passwd)} ] || echo ${q(passwd)}; }
 DESK_USERS=(alice)
 selector_uid_refusal ${q(uid)}`).trim();
   assert.equal(why("999", "lemonade:x:999:999::/var/lib/lemonade:/usr/sbin/nologin"), "");
   assert.equal(why("0", "root:x:0:0::/root:/bin/bash"), "");
+  assert.equal(why("777"), "uid 777, which has no account");
   assert.match(why("990", "gas:x:990:990::/var/lib/gas:/usr/sbin/nologin"), /GAS's own accounts/);
   assert.match(why("991", "gas-broker:x:991:991::/:/usr/sbin/nologin"), /GAS's own accounts/);
   assert.match(why("998", "alice:x:998:998::/home/alice:/bin/bash"), /a desk user/);
@@ -796,9 +797,26 @@ selector_uid_refusal ${q(uid)}`).trim();
   assert.match(why("lemonade"), /not a uid/);
 });
 
+test("listener_uids reads the port's listeners as the gateway does, root's too", { skip }, async () => {
+  const { createServer } = await import("node:net");
+  const server = createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const r = spawnSync("bash", ["-c", `set -euo pipefail
+. ${q(SERVICE_ENV)}
+NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("..", import.meta.url)))}
+listener_uids ${port}; echo end; listener_uids 1`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, `${process.getuid()}\nend\n`);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
 test("the installer pins the account listening on the selector's port, and refuses what it must not trust", { skip }, () => {
   const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
-  const start = installer.indexOf("# The gateway takes the selector's answers only while");
+  const start = installer.indexOf("# The gateway takes the LLM selector's answers only from");
   const end = installer.indexOf("\nfi\n", installer.indexOf('why="$(selector_uid_refusal'));
   assert.ok(start > 0 && end > start, "the installer's selector block");
   const block = installer.slice(start, end + 4);
@@ -811,12 +829,12 @@ test("the installer pins the account listening on the selector's port, and refus
 . ${q(SERVICE_ENV)}
 NODE=${q(process.execPath)}
 die(){ echo "$1" >&2; exit 1; }
-ss(){ local u; for u in ${listening}; do echo "LISTEN 0 5 127.0.0.1:13305 0.0.0.0:* uid:$u ino:1 sk:1 <->"; done; }
+listener_uids(){ [ ${q(listening)} != unreadable ] || return 1; local u; for u in ${listening}; do echo "$u"; done; }
 getent(){ case "$2" in 999) echo "lemonade:x:999:999::/:/usr/sbin/nologin" ;; 60000) echo "test:x:60000:60000::/home/test:/bin/bash" ;; esac; }
 declare -A FROM=()
 PROFILE=${q(profile)} DESK_USERS=(test) EXTRA_ENV=(${extra.map(q).join(" ")})
 ${block}
-echo "$SELECTOR_PORT \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
+echo "\${SELECTOR_PORT:-none} \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
       ],
       { encoding: "utf8" },
     );
@@ -833,10 +851,24 @@ echo "$SELECTOR_PORT \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
   assert.equal(ok({ listening: "999" }), "13305 999 listening");
   assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env");
   assert.equal(ok({ extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env", "given, with Lemonade stopped");
-  assert.equal(ok({ extra: ["LEMONADE_PORT=8000"], profile: "dev" }), "8000 none", "dev with nothing listening");
+  assert.equal(ok({ extra: ["LEMONADE_PORT=8000", "LEMON_CLASSIFY_MODE=llm"], profile: "dev" }), "8000 none", "dev llm with nothing listening");
+  // A dev install whose gateway does not ask the llm selector checks nothing,
+  // so Lemonade under the developer's own account (run_lemonade.sh) is fine.
+  assert.equal(ok({ listening: "60000", profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["AXIS_SELECTOR_UID=60000"], profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["LEMON_CLASSIFY_MODE=keyword"], profile: "dev" }), "none none");
+  refused({ listening: "60000", extra: ["LEMON_CLASSIFY_MODE=llm"], profile: "dev" }, /uid 60000 \(test\), a desk user/);
   refused({}, /nothing listens on the selector's port 13305/);
   refused({ listening: "60000" }, /uid 60000 \(test\), a desk user/);
   refused({ listening: "999 60000" }, /more than one account/);
   refused({ listening: "60000", extra: ["AXIS_SELECTOR_UID=999"] }, /held by uid 60000, not --env AXIS_SELECTOR_UID=999/);
   refused({ extra: ["AXIS_SELECTOR_UID=lemonade"] }, /not a uid/);
+  refused({ extra: ["AXIS_SELECTOR_UID=777"] }, /uid 777, which has no account/);
+  refused({ listening: "unreadable" }, /cannot read who listens on the selector's port 13305/);
+  // An empty value would be written after the installer's line and win.
+  for (const profile of ["production", "dev"]) {
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID="], profile }, /--env AXIS_SELECTOR_UID= is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID=999", "AXIS_SELECTOR_UID="], profile }, /is empty/);
+  }
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=", "AXIS_SELECTOR_UID=999"] }), "13305 999 env", "a later value wins");
 });

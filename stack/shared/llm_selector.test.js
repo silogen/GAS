@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
 import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { classifyTurnEnvelope, decideBroker, heldLabels, mintedLabels } from "./catalog_admit.js";
@@ -240,34 +241,64 @@ test("HTTP errors and unparseable replies throw (callers fail closed)", async ()
   await assert.rejects(() => callLlmSelector({ catalog, state: "x", fetchImpl: fakeFetch("no idea") }), /no JSON/);
 });
 
-test("a selector port held by the wrong account is never asked: the prompt is not sent", async () => {
+/** A selector on 127.0.0.1 run by this process's account; `bodies` are the requests it got. */
+async function withSelector(fn) {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d)).on("end", () => {
+      bodies.push(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"labels":["Testing"]}' } }] }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    return await fn({ url: `http://127.0.0.1:${server.address().port}`, bodies });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+}
+
+const procNet = { skip: process.platform !== "linux" && "reads /proc/net/tcp" };
+const neverFetch = async () => assert.fail("fetchImpl is not used with AXIS_SELECTOR_UID set");
+
+test("a selector answered by another account is never sent the prompt: the real check", procNet, async () => {
+  await withSelector(async ({ url, bodies }) => {
+    const env = { AXIS_SELECTOR_UID: String(process.getuid() + 1), AXIS_SELECTOR_URL: url };
+    await assert.rejects(
+      () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl: neverFetch }),
+      (e) => e.code === "selector_owner" && new RegExp(`answered by uid ${process.getuid()}, not AXIS_SELECTOR_UID=${process.getuid() + 1}`).test(e.message),
+    );
+    assert.deepEqual(bodies, []);
+  });
+});
+
+test("a selector answered by AXIS_SELECTOR_UID's account is asked, through the real check", procNet, async () => {
+  await withSelector(async ({ url, bodies }) => {
+    const env = { AXIS_SELECTOR_UID: String(process.getuid()), AXIS_SELECTOR_URL: url, AXIS_SELECTOR_CROSSCHECK: "off" };
+    const jev = await callLlmSelector({ catalog, state: "run the tests", env, fetchImpl: neverFetch });
+    assert.equal(jev.questions.Testing.noul, 1);
+    assert.equal(bodies.length, 1);
+    assert.match(JSON.parse(bodies[0]).messages[1].content, /run the tests/);
+  });
+});
+
+test("production without AXIS_SELECTOR_UID, or with one that is not a uid, does not ask", async () => {
   const sent = [];
   const fetchImpl = async (url, init) => (sent.push(init.body), fakeFetch('{"labels":["Testing"]}')(url, init));
-  const env = { AXIS_SELECTOR_UID: "999", AXIS_SELECTOR_URL: "http://127.0.0.1:13305" };
-  const asked = [];
-  const wrong = (e, baseUrl) => (asked.push([e.AXIS_SELECTOR_UID, baseUrl]), "the selector's port 13305 is held by uid 1000, not AXIS_SELECTOR_UID=999");
   await assert.rejects(
-    () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl, ownerRefusal: wrong }),
-    (e) => e.code === "selector_owner" && /uid 1000/.test(e.message),
+    () => callLlmSelector({ catalog, state: "secret plan", env: { GAS_PROFILE: "production" }, fetchImpl }),
+    (e) => e.code === "selector_owner" && /production asks the selector only with AXIS_SELECTOR_UID/.test(e.message),
   );
-  assert.deepEqual(asked, [["999", "http://127.0.0.1:13305"]]);
-  const unreadable = () => {
-    throw new Error("cannot read /proc/net/tcp or /proc/net/tcp6 to see who serves the selector");
-  };
   await assert.rejects(
-    () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl, ownerRefusal: unreadable }),
-    (e) => e.code === "selector_owner",
+    () => callLlmSelector({ catalog, state: "secret plan", env: { AXIS_SELECTOR_UID: "lemonade" }, fetchImpl }),
+    (e) => e.code === "selector_owner" && /is not a uid/.test(e.message),
   );
   assert.deepEqual(sent, []);
-  const jev = await callLlmSelector({
-    catalog,
-    state: "run the tests",
-    env: { ...env, AXIS_SELECTOR_CROSSCHECK: "off" },
-    fetchImpl,
-    ownerRefusal: () => null,
-  });
-  assert.equal(jev.questions.Testing.noul, 1);
-  assert.equal(sent.length, 1);
+  const dev = await callLlmSelector({ catalog, state: "run the tests", env: { AXIS_SELECTOR_CROSSCHECK: "off" }, fetchImpl });
+  assert.equal(dev.questions.Testing.noul, 1, "dev without AXIS_SELECTOR_UID asks unchecked");
 });
 
 test("config honours AXIS_SELECTOR_URL, LEMONADE_PORT and AXIS_SELECTOR_MODEL", () => {

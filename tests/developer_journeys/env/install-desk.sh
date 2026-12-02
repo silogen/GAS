@@ -19,6 +19,9 @@
 #       with the approver; the ledger enrolled; probe_service_accounts.sh.
 #       INSTALLER_ARGS go to install_service_accounts.sh as they are, such as
 #       --github-app-* and --publish-* for J10, or --env KEY=VALUE.
+#       The selector's answers are taken from a lemonade system account's uid
+#       (GAS_E2E_SELECTOR_UID for another): one GAS_E2E_VM_LEMONADE_PORT's ssh
+#       forward holds is the operator's, a login account, which is refused.
 #
 # Each step's output is in ~/gas-e2e-desk/<step>.log, and steps.tsv has its exit
 # code and seconds. The model route and its key go into /etc/gas/gateway.env
@@ -68,6 +71,9 @@ case "$cmd" in
     source stack/platforms/halo/env.sh || exit 2
     N="$(command -v node)" A="$HOME/gas-authority-test"
     step accounts bash -c 'for u in dev1 dev2 approver1 witness; do id "$u" > /dev/null 2>&1 || sudo useradd -m -s /bin/bash "$u"; done'
+    # The account Lemonade's package runs it as: production takes the selector's
+    # answers only from the uid serving its port (SETUP.md, Who serves the selector).
+    step selector-account bash -c 'id lemonade > /dev/null 2>&1 || sudo useradd --system --no-create-home -s /usr/sbin/nologin lemonade'
     # install.sh started the operator's own DefenseClaw; the installed services run their own.
     step defenseclaw-stop bash stack/platforms/halo/start_defenseclaw.sh --stop
     step witness bash -c '
@@ -113,7 +119,8 @@ case "$cmd" in
       --desk-user dev1 --desk-user dev2 --approver approver1 --catalog "$catalog" \
       --ledger-key "$HOME/ledger-key" --witness-url http://127.0.0.1:13470 --witness-pubkey "$HOME/witness-key.pub.pem" \
       --authority-manifest "$A/authority.manifest.json" --authority-anchors "$A/authority-anchors.json" \
-      --env AXIS_SELECTOR_MODEL="${GAS_E2E_SELECTOR_MODEL:-Qwen3-Coder-30B-A3B-Instruct-GGUF}" "$@"
+      --env AXIS_SELECTOR_MODEL="${GAS_E2E_SELECTOR_MODEL:-Qwen3-Coder-30B-A3B-Instruct-GGUF}" \
+      --env AXIS_SELECTOR_UID="${GAS_E2E_SELECTOR_UID:-$(id -u lemonade)}" "$@"
     step enroll bash -c 'id=$(sudo -u gas-broker env AUDIT_DB=/var/lib/gas-broker/audit.db /opt/gas/bin/node /opt/gas/stack/scripts/ledger_checkpoint.mjs id) &&
       sudo -u witness env WITNESS_STATE_DIR=/var/lib/gas-witness /opt/gas-witness/bin/node /opt/gas-witness/stack/witness/witness-admin.mjs \
         enroll --ledger "$id" --pubkey /etc/gas/ledger-key.pub.pem --desk "$(hostname)" --owner dev1 --by gas-e2e'

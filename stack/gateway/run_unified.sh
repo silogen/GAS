@@ -40,8 +40,8 @@
 #   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
-#   AXIS_SELECTOR_UID     -                uid serving the selector's port; llm is asked
-#                                          only while it holds it; production requires it
+#   AXIS_SELECTOR_UID     -                uid serving the selector's port; a call there is
+#                                          sent only on a connection it answers; production requires it
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
 #                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off,
 #                                          GAS_LEASE_LIMITS=off and GATEWAY_MODEL_AUTH=off;

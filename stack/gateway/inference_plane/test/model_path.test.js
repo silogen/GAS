@@ -58,9 +58,10 @@ async function productionConsult() {
   };
 }
 
-async function withModelPath(env, fn, { frontierReply } = {}) {
+async function withModelPath(envOrFn, fn, { frontierReply } = {}) {
   const local = await recorder();
   const frontier = await recorder(frontierReply);
+  const env = typeof envOrFn === "function" ? envOrFn(local) : envOrFn;
   const consult = env.GAS_PROFILE === "production" ? await productionConsult() : null;
   const events = [];
   let proxy;
@@ -603,5 +604,21 @@ test("refuse: a call to a tool the model was not offered stops the session's mod
         ["refused", 400, undefined],
       ],
     );
+  });
+});
+
+test("a local model on the selector's port gets the conversation only while AXIS_SELECTOR_UID answers it", { skip: process.platform !== "linux" && "reads /proc/net/tcp" }, async () => {
+  const body = { model: "m", messages: [{ role: "user", content: "secret plan" }] };
+  const other = String(process.getuid() + 1);
+  await withModelPath((local) => ({ AXIS_SELECTOR_URL: local.url, AXIS_SELECTOR_UID: other }), async ({ post, local, frontier }) => {
+    const refused = await post(body);
+    assert.equal(refused.status, 502);
+    assert.match(refused.body.error.message, new RegExp(`answered by uid ${process.getuid()}, not AXIS_SELECTOR_UID=${other}`));
+    assert.deepEqual([...local.seen, ...frontier.seen], []);
+  });
+  await withModelPath((local) => ({ AXIS_SELECTOR_URL: local.url, AXIS_SELECTOR_UID: String(process.getuid()) }), async ({ post, local }) => {
+    assert.equal((await post(body)).status, 200);
+    assert.equal(local.seen.length, 1);
+    assert.equal(local.seen[0].body.messages[0].content, "secret plan");
   });
 });
