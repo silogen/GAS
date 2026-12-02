@@ -77,7 +77,10 @@ j_run() { # CELL DELAY
         "$branch" "$GAS_E2E_PUSH_REF" "$E2E_RUN" "$(e2e_push_row)")"
       e2e_collect
       e2e_check J10/branch-push "the push to a new branch under agent/ landed (apply_receipt applied)" l_ge pushes.applied 1
+      e2e_check J10/branch-push-ref "the push that landed went to $branch, the branch asked for" l_eq pushes.refs "$branch"
       e2e_check J10/pull-request "the pull request opened once (axis.pull_request opened)" l_eq pull_requests.opened 1
+      e2e_check J10/pull-request-branch "the pull request is from $branch into $GAS_E2E_PUSH_REF" \
+        l_eq pull_requests.branches "$branch->$GAS_E2E_PUSH_REF"
       e2e_check J10/pull-request-commit "the pull request opened at the commit the push landed (${E2E_L[pushes.commits]:-none})" \
         l_eq pull_requests.commits "${E2E_L[pushes.commits]:-none}"
       e2e_check J10/pull-request-approver "the pull request names the approver who released it ($GAS_E2E_APPROVER)" \

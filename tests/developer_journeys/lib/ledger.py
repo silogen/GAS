@@ -73,7 +73,7 @@ def summary(db, since):
     turns, approvals, reasons = [], Counter(), Counter()
     tiers, models, decisions, fetch = Counter(), Counter(), Counter(), Counter()
     blocks, mismatches, fetch_hosts = Counter(), Counter(), Counter()
-    prs, pr_approvers, pr_urls, pr_commits = Counter(), Counter(), [], []
+    prs, pr_approvers, pr_urls, pr_commits, pr_branches = Counter(), Counter(), [], [], []
     n = Counter()
     for _, _, ev, d in rows(db, [], since):
         if ev == "llm.turn_classified":
@@ -120,6 +120,7 @@ def summary(db, since):
                 pr_approvers[get(d, "pull_request.approval.approver") or "none"] += 1
                 pr_urls.append(str(get(d, "pull_request.url") or ""))
                 pr_commits.append(str(get(d, "pull_request.head_sha") or ""))
+                pr_branches.append(f"{get(d, 'pull_request.head')}->{get(d, 'pull_request.base')}")
         elif ev == "axis.taint":
             n["taint"] += 1
     out = {"turns": len(turns)}
@@ -143,6 +144,7 @@ def summary(db, since):
     out["pull_requests.approvers"] = counted(pr_approvers)
     out["pull_requests.urls"] = ",".join(u for u in pr_urls if u)
     out["pull_requests.commits"] = ",".join(c for c in pr_commits if c)
+    out["pull_requests.branches"] = ",".join(pr_branches)
     out.update(publish(db, since))
     for k, v in out.items():
         print(f"{k}={v}")
@@ -153,17 +155,18 @@ def publish(db, since):
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
     out = {"pushes.granted": 0, "pushes.consumed": 0, "pushes.applied": 0, "pushes.approvers": "",
-           "pushes.commits": "", "exports": 0, "exports.leases": 0}
+           "pushes.commits": "", "pushes.refs": "", "exports": 0, "exports.leases": 0}
     if "publish_grants" in tables:
-        g = c.execute("select named_approver, consumed_at, commit_sha, apply_receipt from publish_grants"
+        g = c.execute("select named_approver, consumed_at, commit_sha, apply_receipt, ref from publish_grants"
                       " where created_at >= ? order by created_at", (since,)).fetchall()
         # A stale or rejected push spends its grant too; only an applied one landed.
-        applied = [sha for _, used, sha, r in g if used and receipt_status(r) == "applied"]
+        applied = [(sha, ref) for _, used, sha, r, ref in g if used and receipt_status(r) == "applied"]
         out["pushes.granted"] = len(g)
-        out["pushes.consumed"] = sum(1 for _, used, _, _ in g if used)
+        out["pushes.consumed"] = sum(1 for _, used, _, _, _ in g if used)
         out["pushes.applied"] = len(applied)
-        out["pushes.approvers"] = counted(Counter(a or "none" for a, _, _, _ in g))
-        out["pushes.commits"] = ",".join(sha for sha in applied if sha)
+        out["pushes.approvers"] = counted(Counter(a or "none" for a, _, _, _, _ in g))
+        out["pushes.commits"] = ",".join(sha for sha, _ in applied if sha)
+        out["pushes.refs"] = ",".join(str(ref) for _, ref in applied)
     if "publish_exports" in tables:
         e = c.execute("select lease_id from publish_exports where created_at >= ?", (since,)).fetchall()
         out["exports"] = len(e)
