@@ -722,6 +722,7 @@ test("a push that landed carried its export: the next fetch has none", async (t)
     }).ok,
     true,
   );
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "an unspent grant");
   assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
   assert.equal(
     (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
@@ -756,9 +757,10 @@ test("a push that did not land is no pull request's head commit", async (t) => {
     }).ok,
     true,
   );
-  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "an unspent grant");
+  const last = () => b.gateway({ op: "push.last", campaign_id: root, repo: "amd/foo", ref: "main" });
+  assert.deepEqual([(await last()).ok, (await last()).result], [true, null], "an unspent grant");
   assert.equal(consumePublishGrant(sink, pub.command_id, { status: "stale" }).ok, true);
-  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "a stale push");
+  assert.deepEqual([(await last()).ok, (await last()).result], [true, null], "a stale push");
 });
 
 test("the file hop's apply needs a matching, live file grant", async (t) => {
