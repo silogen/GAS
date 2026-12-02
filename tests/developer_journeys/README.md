@@ -190,7 +190,9 @@ set its keys.
 
 CI checks each profile against the shipped catalog it names, with no desk
 (`test_catalog_profiles.py`, `lib/catalog_check.py --profile`): its rows
-exist under their labels, the push row's `github` egress can push, and
+exist under their labels, the write row can export a file (`ExecuteLocal` or
+`WriteCapable`, with no `github` egress), the push row is `WriteCapable` and
+its `github` egress can push, and
 `CATALOG_CODE_CHANGE_WAITS`, `CATALOG_PULL_REQUESTS` and the push row's
 approval agree with the catalog. With `CATALOG_PULL_REQUESTS=yes`, the row's
 `refs` pattern must also hold the branch J10 pushes (`agent/e2e-…`).

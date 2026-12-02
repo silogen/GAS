@@ -14,8 +14,10 @@ repository. INSTALLED may be - for stdin (the installed catalog is root's).
 
 catalog_check.py --profile PROFILE CATALOG_DIR: does a profile (catalogs/*.env)
 fit the shipped catalog it names, with no desk? Its rows exist under their
-labels; CATALOG_CODE_CHANGE_WAITS says whether its write row waits for an
-approver; its push row waits for one and its github egress pushes;
+labels; its write row can export a file (ExecuteLocal or WriteCapable, no
+github egress) and CATALOG_CODE_CHANGE_WAITS says whether it waits for an
+approver; its push row is WriteCapable, waits for one and its github egress
+pushes;
 CATALOG_PULL_REQUESTS says whether that egress opens pull requests from
 branches under a refs pattern, and with yes the pattern holds J10's branch.
 A catalog change that breaks what a profile says fails here, in its own pull
@@ -76,6 +78,9 @@ def main(installed, shipped, write, push, push_repo=None):
     return 0
 
 
+# The envelopes the gateway exports a file from (stack/shared/publish.js, canExportFromLease).
+EXPORT_ENVELOPES = {"ExecuteLocal", "WriteCapable"}
+
 # J10's pull-request cell pushes agent/e2e-<suite>-<run> (journeys/J10-push.sh).
 PR_BRANCH_PREFIX = "agent/e2e-"
 PR_BRANCH = f"{PR_BRANCH_PREFIX}20261201T000000Z-J10-pull-request-1"
@@ -122,12 +127,21 @@ def profile_problems(profile, catalog_dir):
         else:
             found[key] = match[0]
     if "WRITE" in found:
-        waits = "yes" if found["WRITE"].get("approval") == "require_approval" else "no"
+        write = found["WRITE"]
+        waits = "yes" if write.get("approval") == "require_approval" else "no"
         if p.get("CATALOG_CODE_CHANGE_WAITS") != waits:
             problems.append(f"CATALOG_CODE_CHANGE_WAITS={p.get('CATALOG_CODE_CHANGE_WAITS')}, but the "
-                            f"{found['WRITE'].get('label')} row's approval is {found['WRITE'].get('approval')}")
+                            f"{write.get('label')} row's approval is {write.get('approval')}")
+        if write.get("envelope") not in EXPORT_ENVELOPES:
+            problems.append(f"the {write.get('label')} row's envelope is {write.get('envelope')}: "
+                            f"a file exports only from {' or '.join(sorted(EXPORT_ENVELOPES))}")
+        if any(isinstance(e, dict) and e.get("audience") == "github" for e in write.get("egress") or []):
+            problems.append(f"the {write.get('label')} row has github egress: a file does not export from a row that pushes")
     if "PUSH" in found:
         push = found["PUSH"]
+        if push.get("envelope") != "WriteCapable":
+            problems.append(f"the {push.get('label')} row's envelope is {push.get('envelope')}: "
+                            "a push and a pull request need WriteCapable")
         if push.get("approval") != "require_approval":
             problems.append(f"the {push.get('label')} row's approval is {push.get('approval')}: a push waits for an approver")
         github = [e for e in push.get("egress") or [] if isinstance(e, dict) and e.get("audience") == "github"]

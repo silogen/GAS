@@ -45,6 +45,26 @@ def test_a_write_row_that_stops_waiting_fails(tmp_path):
     assert any("CATALOG_CODE_CHANGE_WAITS" in p for p in changed(tmp_path, "production.env", edit))
 
 
+@pytest.mark.parametrize("profile_name,row", [("interactive.env", "Development"), ("production.env", "Remediation")])
+def test_a_write_row_that_cannot_export_fails(tmp_path, profile_name, row):
+    def edit(rows):
+        rows[row]["envelope"] = "ReadOnly"
+    assert any("exports only from" in p for p in changed(tmp_path, profile_name, edit))
+
+
+def test_a_write_row_with_github_egress_fails(tmp_path):
+    def edit(rows):
+        rows["Development"]["egress"] = [dict(rows["Publish"]["egress"][0])]
+    assert any("does not export" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+@pytest.mark.parametrize("profile_name", ["interactive.env", "production.env"])
+def test_a_push_row_that_is_not_write_capable_fails(tmp_path, profile_name):
+    def edit(rows):
+        rows["Publish"]["envelope"] = "ExecuteLocal"
+    assert any("need WriteCapable" in p for p in changed(tmp_path, profile_name, edit))
+
+
 def test_a_push_that_stops_waiting_fails(tmp_path):
     def edit(rows):
         rows["Publish"]["approval"] = "allow"
