@@ -313,7 +313,7 @@ installer_keys(){
     EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
-    HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
+    HARNESS=vm HARNESS_ARGV='["claude"]' HARNESS_LAUNCH='{}' NO_DC=0
     gateway_env catalog token servers
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }

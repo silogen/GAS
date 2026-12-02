@@ -41,6 +41,24 @@ fi
 # against (scripts/tool_gating.env.sh, CLAUDE_KNOWN_GOOD).
 export DISABLE_AUTOUPDATER=1
 
+# A release (pack_release.sh) carries AXIS, sandbox-helper, axis-channel and
+# the microVM's kernel, rootfs and Firecracker, built in CI, under prebuilt/:
+# setup.sh and install_microvm.sh install those and compile none of them. Set
+# from this tree only, never from the caller, so a clone always builds its own.
+# A prebuilt/ without its SHA256SUMS is still a release: prebuilt_verify refuses it.
+GAS_PREBUILT=""
+[ -d "$HALO_DIR/../../../prebuilt" ] && GAS_PREBUILT="$(cd "$HALO_DIR/../../../prebuilt" && pwd)"
+export GAS_PREBUILT
+# A script that builds sandbox-helper or axis-channel in a release (the e2e
+# scripts do) builds them outside the tree: over the packed ones, every later
+# prebuilt_verify, and so setup.sh and the installer, would refuse the release.
+# A clone sourced in the same shell builds in its own tree again.
+if [ -n "$GAS_PREBUILT" ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  export CARGO_TARGET_DIR="$HALO_TOOLS/cargo-target"
+elif [ -z "$GAS_PREBUILT" ] && [ "${CARGO_TARGET_DIR:-}" = "$HALO_TOOLS/cargo-target" ]; then
+  unset CARGO_TARGET_DIR
+fi
+
 # Optional components, where install.sh puts them.
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
 export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"
@@ -48,11 +66,12 @@ export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
 # The connector's default admission engine; start_defenseclaw.sh writes this token.
 export DEFENSECLAW_TOKEN_FILE="${DEFENSECLAW_TOKEN_FILE:-$DEFENSECLAW_HOME/token}"
 
-# PATH: built axis bin dir first, then Go, then Rust/cargo, then the lemonade
-# venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box
-# because python3-venv/system packages need sudo; the venv provides
-# lemonade-server -> lemonade-server-dev).
-export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
+# PATH: built axis bin dir first, then Go, then Rust/cargo; the Python venvs
+# (lemon-venv's lemonade-server, install_router.sh's hf-venv) go last. Their
+# python3 lives under $HALO_TOOLS, which a sandboxed command cannot see: first
+# on PATH, the gateway's policy probe could not start python3 and refused to
+# start (host_socket_unprobed).
+export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$PATH:$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin"
 
 # A private temp dir, so files with fixed names (the gateway's per-session
 # trace statefile) don't collide with other users of a shared /tmp. Kept

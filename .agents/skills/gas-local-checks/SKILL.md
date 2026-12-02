@@ -90,6 +90,9 @@ bash .github/scripts/windows-release-pin.sh origin/main
 - The `microvm` job (the session microVM's e2e, then the red team with its live probes) runs on the GitHub
   runner's KVM and is not part of `ci-gate`. On a host with `/dev/kvm`, AXIS and the guest artifacts:
   `AXIS_BIN=<axis> ARTIFACTS=<dir> bash redteam/run_halo.sh`. Live probes report `skipped` without them.
+  `bash stack/platforms/halo/build_release.sh --microvm` builds them as the job does: AXIS in
+  `$BUILD_DIR/axis-linux-x86_64`, the rest in `$BUILD_DIR/microvm` (`BUILD_DIR` defaults to
+  `~/.cache/gas-release`).
 - `tests/agent_harness_integrations/` and `tests/lemonade_test/` need real hardware or inference access, and
   `tests/developer_journeys/` an installed desk; CI does not run them, though the lint job checks their scripts.
 - Workflows under `.github/` are "ask first" (AGENTS.md).

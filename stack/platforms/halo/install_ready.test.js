@@ -109,6 +109,32 @@ test("the installer checks the new tree against the manifest before it changes a
   assert.match(text, /AXIS_POLICY_DIR="\$HALO_DIR"/);
 });
 
+test("in a release the installer checks the packed sandbox-helper and axis-channel before the plan and any change", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const verifyAt = text.indexOf('prebuilt_verify "$STACK/../prebuilt"');
+  assert.ok(verifyAt > 0, "the installer runs prebuilt_verify");
+  assert.match(text.slice(text.lastIndexOf("\nif ", verifyAt), verifyAt), /-d "\$STACK\/\.\.\/prebuilt"/, "in a release, with its SHA256SUMS or without, which prebuilt_verify then refuses");
+  assert.match(text.slice(verifyAt, text.indexOf("\n", verifyAt)), /\|\| die /, "a changed file stops the install");
+  assert.ok(verifyAt > text.indexOf('HELPER="${HELPER:-'), "after the helper is chosen");
+  assert.ok(verifyAt < text.lastIndexOf('if [ "$DRY_RUN" = 1 ]'), "before the plan, so --dry-run refuses too");
+  assert.ok(verifyAt < text.indexOf('say "accounts"'), "before any account or file is written");
+});
+
+test("--publish-repo without --catalog pins the catalog the gateway runs: the installed one, else its own", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const block = text.slice(text.indexOf("# Without --catalog, the catalog the gateway runs"), text.indexOf('CATALOG_TMP="$(mktemp -d'));
+  const flag = block.indexOf('publish_src="$CATALOG"');
+  const installed = block.indexOf('publish_src="$ETC/catalog.json"');
+  const own = block.indexOf("defaultCatalogPath()");
+  assert.ok(flag > 0 && installed > flag && own > installed, "--catalog, then the installed catalog, then the gateway's own");
+  assert.ok(block.indexOf('-s "$ETC/catalog.json"') < installed, "an installed catalog only if it is there");
+  assert.equal((block.match(/\bdie\b/g) || []).length, 2, "refused only when the gateway's own cannot be found or is empty");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e",
+    `import { defaultCatalogPath } from ${JSON.stringify(new URL("../../shared/catalog.js", import.meta.url).href)}; console.log(defaultCatalogPath());`], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout.trim(), /catalog[\\/]deskside\.catalog\.json$/, "the production catalog the gateway runs with none installed");
+});
+
 test("a refusal asking for a signature over the pinned catalog keeps that catalog past the run", { skip }, () => {
   const text = readFileSync(INSTALL, "utf8");
   const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];

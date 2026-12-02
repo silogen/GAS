@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# get-gas.sh — download a GAS release for Linux, check it, unpack it and run
+# its install.sh. Attached to every release (release.yml).
+#
+#   gh release download v0.1.0 -R silogen/GAS -p get-gas.sh &&
+#   gh attestation verify get-gas.sh -R silogen/GAS \
+#     --signer-workflow silogen/GAS/.github/workflows/release.yml \
+#     --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners &&
+#   bash get-gas.sh --version v0.1.0 [--dir ~/gas] [-- --no-router]
+#
+# Check this script's own provenance, as above, before running it: it is what
+# checks the archive, and nothing checks it once it runs.
+#
+#   --version vX.Y.Z   the release (default: the latest one that is not a prerelease)
+#   --dir DIR          where to unpack (default: ./gas-<version>); must not exist
+#   --no-install       unpack only
+#   --from DIR         take the archive and SHA256SUMS from DIR, not the release (CI)
+#   -- ARGS            passed to install.sh (./install.sh --help)
+#
+# The repository is private, so the download signs in with gh (gh auth login).
+# The archive must match the release's SHA256SUMS and, from a release, carry
+# the provenance release.yml signed for that tag on a GitHub-hosted runner
+# (gh attestation verify), or nothing is unpacked.
+set -euo pipefail
+
+repo=silogen/GAS
+version="" dir="" install=1 from=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) version="${2:?--version needs a value}"; shift 2 ;;
+    --dir) dir="${2:?--dir needs a value}"; shift 2 ;;
+    --no-install) install=0; shift ;;
+    --from) from="${2:?--from needs a value}"; shift 2 ;;
+    --) shift; break ;;
+    -h|--help) sed -n '6,21p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "see the header of get-gas.sh"; exit 0 ;;
+    *) echo "get-gas.sh: unknown option $1 (--help)" >&2; exit 2 ;;
+  esac
+done
+
+[ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || { echo "get-gas.sh: GAS releases are for Linux x86_64 (Windows: stack\\platforms\\windows\\gas.cmd install)" >&2; exit 2; }
+[ -n "$from" ] || command -v gh >/dev/null || { echo "get-gas.sh: needs gh, signed in to GitHub (https://cli.github.com, then gh auth login)" >&2; exit 2; }
+if [ -z "$version" ]; then
+  [ -z "$from" ] || { echo "get-gas.sh: --from needs --version" >&2; exit 2; }
+  version="$(gh release view -R "$repo" --json tagName -q .tagName 2>/dev/null)" \
+    || { echo "get-gas.sh: no release of $repo to install; name one with --version" >&2; exit 2; }
+fi
+[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "get-gas.sh: $version is not a GAS release (vX.Y.Z)" >&2; exit 2; }
+tgz="gas-$version-linux-x86_64.tar.gz"
+dir="${dir:-$PWD/gas-$version}"
+[ ! -e "$dir" ] || { echo "get-gas.sh: $dir exists; remove it or pass --dir" >&2; exit 2; }
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+if [ -n "$from" ]; then
+  cp "$from/$tgz" "$from/SHA256SUMS" "$tmp/"
+else
+  echo "[get-gas] downloading $repo $version"
+  gh release download "$version" -R "$repo" -p "$tgz" -p SHA256SUMS -D "$tmp"
+fi
+grep "  $tgz\$" "$tmp/SHA256SUMS" > "$tmp/want" || { echo "get-gas.sh: SHA256SUMS of $version names no $tgz" >&2; exit 1; }
+( cd "$tmp" && sha256sum -c --quiet --strict want ) || { echo "get-gas.sh: $tgz is not the one $version's SHA256SUMS names" >&2; exit 1; }
+if [ -z "$from" ]; then
+  gh attestation verify --help >/dev/null 2>&1 || { echo "get-gas.sh: this gh has no 'attestation verify'; update gh (https://cli.github.com)" >&2; exit 2; }
+  gh attestation verify "$tmp/$tgz" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$version" --deny-self-hosted-runners >/dev/null \
+    || { echo "get-gas.sh: $tgz has no provenance from $repo's release.yml for $version" >&2; exit 1; }
+  echo "[get-gas] provenance: built by release.yml for $version on a GitHub-hosted runner"
+fi
+
+mkdir -p "$dir"
+tar -xzf "$tmp/$tgz" -C "$dir" --strip-components=1
+echo "[get-gas] $version in $dir ($(cat "$dir/.gas-ref"))"
+if [ "$install" = 1 ]; then
+  cd "$dir"
+  rm -rf "$tmp"; trap - EXIT
+  exec ./install.sh "$@"
+fi
+echo "[get-gas] next: cd $dir && ./install.sh"

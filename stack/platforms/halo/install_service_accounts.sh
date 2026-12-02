@@ -117,7 +117,8 @@
 # private key, and a catalog whose github egress row names the repository and
 # its repository_id. --publish-repo, --publish-repository-id and --publish-ref
 # pin the catalog's one github row to them (remote origin), so a shipped
-# catalog serves too. The credential proxy then runs as gas-cred: neither the
+# catalog serves too; without --catalog they pin the one the upgrade keeps. The
+# credential proxy then runs as gas-cred: neither the
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
 #
@@ -487,6 +488,11 @@ for f in firecracker vmlinux rootfs.ext4; do
 done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
 [ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (./install.sh --toolchain builds it, or --helper)"
+# A release installs its sandbox-helper and axis-channel only as it packed them.
+if [ "$HELPER" = "$STACK/isolation_sandbox/target/release/sandbox-helper" ] && [ -d "$STACK/../prebuilt" ]; then
+  . "$HALO_DIR/prebuilt.sh"
+  prebuilt_verify "$STACK/../prebuilt" || die "the release's sandbox-helper or axis-channel changed since it was packed: unpack the release again, or --helper"
+fi
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
 # On Ubuntu 24.04 bwrap jails no microVM until an AppArmor profile is loaded;
 # the install loads it (bwrap_userns.sh exits 3 for that case).
@@ -583,9 +589,20 @@ esac
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
-  publish_src="${CATALOG:-$ETC/catalog.json}"
-  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
-  [ -n "$CATALOG" ] || FROM[CATALOG]=installed
+  # Without --catalog, the catalog the gateway runs: the one installed, or with
+  # none installed its default (production).
+  if [ -n "$CATALOG" ]; then
+    publish_src="$CATALOG"
+  elif [ -s "$ETC/catalog.json" ]; then
+    publish_src="$ETC/catalog.json"
+    FROM[CATALOG]=installed
+  else
+    publish_src="$("$NODE" --input-type=module -e "import { defaultCatalogPath } from '$STACK/shared/catalog.js'; console.log(defaultCatalogPath());")" \
+      || die "--publish-repo: cannot find the gateway's own catalog"
+    CATALOG_SHOWN="catalog/deskside.catalog.json (production)"
+    FROM[CATALOG]="none installed: the gateway's own"
+  fi
+  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin at $publish_src; give --catalog interactive|production|<file>"
   # In /tmp, not a TMPDIR the operator who signs may not reach (keep_pinned).
   CATALOG_TMP="$(mktemp -d /tmp/gas-catalog.XXXXXX)"
   trap 'rm -rf "$CATALOG_TMP"' EXIT
@@ -750,8 +767,12 @@ rm -f "$harness_check"
 
 # --- the plan, before anything changes ---
 gitc(){ git -c safe.directory='*' -C "$STACK" "$@" 2>/dev/null; }
-NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
-[ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+# A release (get-gas.sh) records its commit in .gas-ref; it is not a git tree.
+if [ -f "$STACK/../.gas-ref" ]; then NEW_REF="$(cat "$STACK/../.gas-ref")"
+else
+  NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
+  [ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+fi
 OLD_REF="$(cat "$OPT/.gas-ref" 2>/dev/null || echo "a commit it did not record")"
 planned_catalog="" planned_servers=""
 [ ! -s "${CATALOG:-$ETC/catalog.json}" ] || planned_catalog="$ETC/catalog.json"

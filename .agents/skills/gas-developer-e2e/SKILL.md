@@ -191,7 +191,7 @@ hand, on a dev-mode gateway, send the same prompts and check the same things.
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator: `install.sh`, Quick start A, `smoke.sh`, `run.sh` | each step's exit code and output; the units; time; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | *scripted*: `tests/developer_journeys/journeys/J03-project-in.sh` | the file's checks |
 | J4 | Fix the failing test with a held write | *scripted*: `tests/developer_journeys/journeys/J04-fix-the-test.sh` | the file's checks |
@@ -298,6 +298,14 @@ and a suggested fix.
 - **A managed DefenseClaw on the same host** takes port 18970 and its MCP scanner can reject GAS's own server.
   Use a host without one, or record it.
 - **Restarting the broker on a newer build** may add ledger columns; that's expected.
+- **A release has no cargo.** `stack/scripts/halo_*` and `run_swebench_vm.sh` build the helper with cargo, so
+  they test a clone. In a release, `run_vm_gateway.sh` takes the helper it brings, and `e2e-firecracker.sh`
+  takes it with `HELPER_BIN_DIR`. With cargo added, a release's `env.sh` sends those builds to
+  `$HALO_TOOLS/cargo-target`, so they test that build, and the packed helper still passes `prebuilt_verify`.
+  A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
+  run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
+- **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

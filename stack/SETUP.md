@@ -216,7 +216,9 @@ not need it, and a pull request then fails naming the missing permission
 at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
 commit and not the workspace's HEAD. The push result names it, and a call
 without `head_sha` takes the session's last push to that branch that landed
-(`not_pushed` when there is none). It waits for the approver, who sees all of it and approves
+(`not_pushed` when there is none). A gateway with a broker reads that push
+through it (`push.last`), so the broker and the gateway are upgraded together;
+an older broker refuses the read and the call is `not_pushed`. It waits for the approver, who sees all of it and approves
 its digest; the approver records that with the broker, and the proxy's
 `/pull-request` (ticket socket) opens it only once the broker says that
 record approved exactly it, unspent, under a live lease whose row grants it.
@@ -346,7 +348,8 @@ upgrade keeps the installed catalog, and a desk installed before the
 interactive catalog keeps the production one until `--catalog` says otherwise.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
-(remote `origin`), so no hand-written catalog is needed. The selector's label
+(remote `origin`), so no hand-written catalog is needed; on an upgrade without
+`--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 A turn gets one row today. Selecting several, each auto-minted row backed by

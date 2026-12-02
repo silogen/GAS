@@ -379,6 +379,10 @@ export class RemoteLedger {
     return command_id ? this.call("grant.get", { command_id })?.result ?? null : null;
   }
 
+  lastAppliedPush({ campaign_id, repo, ref } = {}) {
+    return campaign_id && repo && ref ? this.call("push.last", { campaign_id, repo, ref })?.result ?? null : null;
+  }
+
   campaignPublishExport(campaign_id, repo = "") {
     return this.brokerRemote.campaignPublishExport(campaign_id, repo);
   }

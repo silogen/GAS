@@ -493,9 +493,11 @@ test("a harness that is not a -p run starts on a terminal, under refuse, and --e
 
 test("installer_keys has the terminal's settings, so a re-run writes them again rather than keeping the last ones", { skip }, () => {
   const keys = sh("installer_keys").split("\n");
-  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL"]) assert.ok(keys.includes(k), k);
-  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]) }).gatewayText;
-  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS)=/.test(kv)), "not kept from the installer's own lines");
+  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL", "GAS_HARNESS_LAUNCH"]) assert.ok(keys.includes(k), k);
+  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]), harnessLaunch: '{"version":1,"tools":[]}' }).gatewayText;
+  assert.match(text, /^GAS_HARNESS_LAUNCH=/m);
+  // Kept, the upgrade's plan would list the launch record it writes again as dropped.
+  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS|GAS_HARNESS_LAUNCH)=/.test(kv)), "not kept from the installer's own lines");
   const marked = `${text}GAS_UNGOVERNED_TOOLS=refuse\n`;
   assert.ok(kept(marked).includes("GAS_UNGOVERNED_TOOLS=refuse"), "an --env line below the mark is kept");
 });
