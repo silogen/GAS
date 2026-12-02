@@ -13,11 +13,12 @@ role_id. With PUSH_REPO, the PUSH row's github egress must name that
 repository. INSTALLED may be - for stdin (the installed catalog is root's).
 
 catalog_check.py --profile PROFILE CATALOG_DIR: does a profile (catalogs/*.env)
-fit the shipped catalog it names, with no desk? Its rows exist under their
-labels; its write row can export a file (ExecuteLocal or WriteCapable, no
+fit the shipped catalog it names, with no desk? It has only the keys run.sh
+reads; the catalog has one github egress item, which --publish-repo pins; its
+rows exist under their labels; its write row can export a file (ExecuteLocal or WriteCapable, no
 github egress) and CATALOG_CODE_CHANGE_WAITS says whether it waits for an
 approver; its push row is WriteCapable, waits for one and its github egress
-pushes;
+pushes (scopes as a list, as the gateway reads them);
 CATALOG_PULL_REQUESTS says whether that egress opens pull requests from
 branches under a refs pattern, and with yes the pattern holds J10's branch.
 A catalog change that breaks what a profile says fails here, in its own pull
@@ -94,6 +95,17 @@ def refs_allow(pattern, ref):
     return ref.startswith(prefix) and len(ref) > len(prefix)
 
 
+# The keys run.sh reads from a profile (its profile_keys); it refuses any other.
+PROFILE_KEYS = ("CATALOG_SHIPPED", "CATALOG_CODE_CHANGE_WAITS", "CATALOG_WRITE_ROW", "CATALOG_WRITE_LABEL",
+                "CATALOG_PUSH_ROW", "CATALOG_PUSH_LABEL", "CATALOG_PULL_REQUESTS")
+
+
+def scopes(item):
+    """An egress item's scopes as the gateway loads them: anything but a list is none."""
+    s = item.get("scopes")
+    return [str(x) for x in s] if isinstance(s, list) else []
+
+
 def read_profile(path):
     """KEY=VALUE lines, as run.sh reads them: comments and blank lines skipped."""
     out = {}
@@ -111,12 +123,16 @@ def read_profile(path):
 def profile_problems(profile, catalog_dir):
     """What in a profile does not fit the shipped catalog it names, or []."""
     p = read_profile(profile)
+    problems = [f"{k} is not a profile key: run.sh refuses it" for k in p if k not in PROFILE_KEYS]
     path = f"{catalog_dir}/{p.get('CATALOG_SHIPPED', '')}"
     try:
         have = rows(path)
     except (OSError, ValueError, KeyError) as e:
-        return [f"CATALOG_SHIPPED: cannot read {path}: {e}"]
-    problems = []
+        return problems + [f"CATALOG_SHIPPED: cannot read {path}: {e}"]
+    # --publish-repo pins the catalog's one github item (stack/shared/catalog.js, pinGithubDest).
+    items = sum(1 for r in have for e in r.get("egress") or [] if isinstance(e, dict) and e.get("audience") == "github")
+    if items != 1:
+        problems.append(f"{path} has {items} github egress items: --publish-repo pins a catalog with exactly one")
     found = {}
     for key in ("WRITE", "PUSH"):
         spec = f"{p.get(f'CATALOG_{key}_ROW', '')}:{p.get(f'CATALOG_{key}_LABEL', '')}"
@@ -145,14 +161,14 @@ def profile_problems(profile, catalog_dir):
         if push.get("approval") != "require_approval":
             problems.append(f"the {push.get('label')} row's approval is {push.get('approval')}: a push waits for an approver")
         github = [e for e in push.get("egress") or [] if isinstance(e, dict) and e.get("audience") == "github"]
-        if not any("repo.push" in (e.get("scopes") or []) for e in github):
+        if not any("repo.push" in scopes(e) for e in github):
             problems.append(f"the {push.get('label')} row's github egress has no repo.push scope: it cannot push")
-        prs = [e for e in github if "repo.pull_request" in (e.get("scopes") or []) and e.get("refs")]
+        prs = [e for e in github if "repo.pull_request" in scopes(e) and e.get("refs")]
         opens = "yes" if prs else "no"
         if p.get("CATALOG_PULL_REQUESTS") != opens:
             problems.append(f"CATALOG_PULL_REQUESTS={p.get('CATALOG_PULL_REQUESTS')}, but the {push.get('label')} "
                             f"row's github egress {'opens' if opens == 'yes' else 'opens no'} pull requests")
-        elif opens == "yes" and not any("repo.push" in e["scopes"] and refs_allow(e["refs"], PR_BRANCH) for e in prs):
+        elif opens == "yes" and not any("repo.push" in scopes(e) and refs_allow(e["refs"], PR_BRANCH) for e in prs):
             problems.append(f"the {push.get('label')} row's refs ({', '.join(str(e['refs']) for e in prs)}) do not "
                             f"hold J10's branch {PR_BRANCH_PREFIX}…, so its push and pull request would be refused")
     return problems

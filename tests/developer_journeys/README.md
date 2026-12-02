@@ -189,10 +189,12 @@ catalog. It is read as `KEY=VALUE` lines, not run, and the environment cannot
 set its keys.
 
 CI checks each profile against the shipped catalog it names, with no desk
-(`test_catalog_profiles.py`, `lib/catalog_check.py --profile`): its rows
-exist under their labels, the write row can export a file (`ExecuteLocal` or
-`WriteCapable`, with no `github` egress), the push row is `WriteCapable` and
-its `github` egress can push, and
+(`test_catalog_profiles.py`, `lib/catalog_check.py --profile`): it has only
+the keys `run.sh` reads, the catalog has the one `github` egress item
+`--publish-repo` pins, its rows exist under their labels, the write row can
+export a file (`ExecuteLocal` or `WriteCapable`, with no `github` egress),
+the push row is `WriteCapable` and its `github` egress can push (`scopes` a
+list, as the gateway reads it), and
 `CATALOG_CODE_CHANGE_WAITS`, `CATALOG_PULL_REQUESTS` and the push row's
 approval agree with the catalog. With `CATALOG_PULL_REQUESTS=yes`, the row's
 `refs` pattern must also hold the branch J10 pushes (`agent/e2e-…`).

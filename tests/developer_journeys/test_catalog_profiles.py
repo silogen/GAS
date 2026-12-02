@@ -114,6 +114,33 @@ def test_j10_pushes_the_branch_the_check_tests():
     assert f'local branch="{catalog_check.PR_BRANCH_PREFIX}$E2E_SUITE-$E2E_RUN"' in j10
 
 
+@pytest.mark.parametrize("where", ["Publish", "Research"])
+def test_a_second_github_item_fails(tmp_path, where):
+    def edit(rows):
+        rows[where]["egress"].insert(0, {"audience": "github"})
+    assert any("exactly one" in p for p in changed(tmp_path, "interactive.env", edit))
+
+
+@pytest.mark.parametrize("profile_name,value", [("interactive.env", "repo.push,repo.pull_request"),
+                                                ("production.env", "repo.push")])
+def test_scopes_that_are_not_a_list_fail(tmp_path, profile_name, value):
+    def edit(rows):
+        next(e for e in rows["Publish"]["egress"] if e.get("audience") == "github")["scopes"] = value
+    assert any("cannot push" in p for p in changed(tmp_path, profile_name, edit))
+
+
+def test_a_key_run_sh_refuses_fails(tmp_path):
+    profile = tmp_path / "p.env"
+    profile.write_text((HERE / "catalogs" / "interactive.env").read_text() + "CATALOG_PULL_REQUEST=yes\n")
+    assert any("CATALOG_PULL_REQUEST is not a profile key" in p for p in catalog_check.profile_problems(profile, CATALOGS))
+
+
+def test_the_profile_keys_are_run_shs():
+    run_sh = (HERE / "run.sh").read_text()
+    line = next(x for x in run_sh.splitlines() if x.startswith("profile_keys="))
+    assert line.split("=", 1)[1].strip('" ').split() == list(catalog_check.PROFILE_KEYS)
+
+
 def test_a_renamed_row_fails(tmp_path):
     def edit(rows):
         rows["Publish"]["label"] = "Release"
