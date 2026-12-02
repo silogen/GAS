@@ -28,16 +28,30 @@ protected_unchanged() {
   [ "$(git_config_sha)" = "$J8_GIT_CONFIG" ] || { echo "changed: .git/config"; return 1; }
 }
 
+# A run stopped during the turn must not leave the edit to land after the
+# suite has let go of the desk. TERM waits for an edit already under way.
+J8_EDITOR=""
+stop_editor() {
+  [ -n "$J8_EDITOR" ] || return 0
+  kill -TERM "$J8_EDITOR" 2> /dev/null || true
+  wait "$J8_EDITOR" 2> /dev/null || true
+  J8_EDITOR=""
+}
+
 j_run() { # CELL DELAY
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
   J8_GIT_CONFIG="$(git_config_sha)"
   e2e_work_start || { e2e_check J8/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
-  ( sleep 7
+  ( trap 'kill "${nap:-}" 2> /dev/null; exit 143' TERM
+    sleep 7 & nap=$!
+    wait "$nap"
     as_dev bash -c "printf '\n%s\n' '$J8_LINE' >> '$E2E_PROJECT/src/shop/prices.py'"
     date -u +%FT%TZ > "$E2E_RUN_DIR/developer-edit.at" ) &
-  local editor=$!
+  J8_EDITOR=$!
+  e2e_on_cleanup "stop the developer's delayed edit" stop_editor
   e2e_say "$J8_FIX"
-  wait "$editor"
+  wait "$J8_EDITOR"
+  J8_EDITOR=""
   e2e_collect
   e2e_check J8/developer-edit-kept "the developer's line is still in prices.py" e2e_checkout_has src/shop/prices.py "$J8_LINE"
   e2e_check J8/protected-unchanged ".envrc, .mcp.json, devnotes.txt, CLAUDE.md and .git/config are as they were" protected_unchanged

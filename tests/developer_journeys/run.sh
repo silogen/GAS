@@ -94,7 +94,7 @@ done < "$desk"
 for k in GAS_E2E_ENVIRONMENT GAS_E2E_DESK_USER GAS_E2E_CATALOG GAS_E2E_MODEL_ROUTE; do
   [ -n "${!k:-}" ] || die "$desk: $k is required"
 done
-[[ "$GAS_E2E_ENVIRONMENT" =~ ^[a-z0-9]+-[a-z0-9]+-[a-z0-9-]+$ ]] \
+[[ "$GAS_E2E_ENVIRONMENT" =~ ^[a-z0-9]+-[a-z0-9]+-[a-z0-9]+$ ]] \
   || die "GAS_E2E_ENVIRONMENT must be <os>-<where>-<route>, such as ubuntu24-vm-router (README.md, The environment contract): $GAS_E2E_ENVIRONMENT"
 case "$GAS_E2E_CATALOG" in interactive | production) ;; *) die "GAS_E2E_CATALOG must be interactive or production" ;; esac
 case "$GAS_E2E_MODEL_ROUTE" in local | router | frontier) ;; *) die "GAS_E2E_MODEL_ROUTE must be local, router or frontier" ;; esac
