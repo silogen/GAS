@@ -15,7 +15,10 @@
 # Check this script's own provenance, as above, before running it: it is what
 # checks the archive, and nothing checks it once it runs.
 #
-#   --version vX.Y.Z   the release (default: the latest one that is not a prerelease)
+#   --version vX.Y.Z   the release (default: the latest one that is not a prerelease),
+#                      or a nightly, nightly-<commit>
+#   --nightly          the newest nightly: a prerelease release.yml builds each day
+#                      from main's latest commit
 #   --dir DIR          where to unpack (default: ./gas-<version>); must not exist
 #   --no-install       unpack only
 #   --from DIR         take the archive and SHA256SUMS from DIR, not the release (CI)
@@ -23,32 +26,47 @@
 #
 # The repository is private, so the download signs in with gh (gh auth login).
 # The archive must match the release's SHA256SUMS and, from a release, carry
-# the provenance release.yml signed for that tag on a GitHub-hosted runner
-# (gh attestation verify), or nothing is unpacked.
+# the provenance release.yml signed for that tag (a nightly: for main at its
+# commit) on a GitHub-hosted runner (gh attestation verify), or nothing is
+# unpacked.
 set -euo pipefail
 
 repo=silogen/GAS
-version="" dir="" install=1 from=""
+version="" dir="" install=1 from="" nightly=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="${2:?--version needs a value}"; shift 2 ;;
+    --nightly) nightly=1; shift ;;
     --dir) dir="${2:?--dir needs a value}"; shift 2 ;;
     --no-install) install=0; shift ;;
     --from) from="${2:?--from needs a value}"; shift 2 ;;
     --) shift; break ;;
-    -h|--help) sed -n '6,21p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "see the header of get-gas.sh"; exit 0 ;;
+    -h|--help) sed -n '6,25p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "see the header of get-gas.sh"; exit 0 ;;
     *) echo "get-gas.sh: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done
 
 [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || { echo "get-gas.sh: GAS releases are for Linux x86_64 (Windows: stack\\platforms\\windows\\gas.cmd install)" >&2; exit 2; }
 [ -n "$from" ] || command -v gh >/dev/null || { echo "get-gas.sh: needs gh, signed in to GitHub (https://cli.github.com, then gh auth login)" >&2; exit 2; }
-if [ -z "$version" ]; then
+if [ "$nightly" = 1 ]; then
+  [ -z "$version" ] || { echo "get-gas.sh: --nightly or --version, not both" >&2; exit 2; }
+  [ -z "$from" ] || { echo "get-gas.sh: --from needs --version" >&2; exit 2; }
+  version="$(gh api "repos/$repo/releases?per_page=100" --jq \
+    '[.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))] | first | .tag_name // empty' 2>/dev/null)" || version=""
+  [ -n "$version" ] || { echo "get-gas.sh: no nightly of $repo to install" >&2; exit 2; }
+elif [ -z "$version" ]; then
   [ -z "$from" ] || { echo "get-gas.sh: --from needs --version" >&2; exit 2; }
   version="$(gh release view -R "$repo" --json tagName -q .tagName 2>/dev/null)" \
     || { echo "get-gas.sh: no release of $repo to install; name one with --version" >&2; exit 2; }
 fi
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "get-gas.sh: $version is not a GAS release (vX.Y.Z)" >&2; exit 2; }
+# Where release.yml built it: a vX.Y.Z from its tag, a nightly from main at its commit.
+if [[ "$version" =~ ^nightly-([0-9a-f]{40})$ ]]; then
+  source=(--source-ref refs/heads/main --source-digest "${BASH_REMATCH[1]}")
+elif [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+  source=(--source-ref "refs/tags/$version")
+else
+  echo "get-gas.sh: $version is not a GAS release (vX.Y.Z, or nightly-<commit>)" >&2; exit 2
+fi
 tgz="gas-$version-linux-x86_64.tar.gz"
 dir="${dir:-$PWD/gas-$version}"
 [ ! -e "$dir" ] || { echo "get-gas.sh: $dir exists; remove it or pass --dir" >&2; exit 2; }
@@ -65,7 +83,7 @@ grep "  $tgz\$" "$tmp/SHA256SUMS" > "$tmp/want" || { echo "get-gas.sh: SHA256SUM
 if [ -z "$from" ]; then
   gh attestation verify --help >/dev/null 2>&1 || { echo "get-gas.sh: this gh has no 'attestation verify'; update gh (https://cli.github.com)" >&2; exit 2; }
   gh attestation verify "$tmp/$tgz" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
-    --source-ref "refs/tags/$version" --deny-self-hosted-runners >/dev/null \
+    "${source[@]}" --deny-self-hosted-runners >/dev/null \
     || { echo "get-gas.sh: $tgz has no provenance from $repo's release.yml for $version" >&2; exit 1; }
   echo "[get-gas] provenance: built by release.yml for $version on a GitHub-hosted runner"
 fi

@@ -135,6 +135,26 @@ v0.0.0-dev <dir>` in a clone with no uncommitted changes builds and packs it as
 has no provenance). On Windows, a release is its tag's source and
 `gas.cmd install`.
 
+### Install a nightly
+
+A nightly is main's latest commit, built and checked as a release is, every day
+at 06:00 UTC when main has changed: a prerelease named `nightly-<commit>`. It is
+for trying what main has now; the commands above never pick one. The newest 7
+are kept.
+
+```bash
+v=$(gh release list -R silogen/GAS --json tagName,isPrerelease,isDraft \
+  -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))][0].tagName') &&
+gh release download "$v" -R silogen/GAS -p get-gas.sh &&
+gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \
+  --source-ref refs/heads/main --source-digest "${v#nightly-}" --deny-self-hosted-runners &&
+bash get-gas.sh --version "$v"
+```
+
+`get-gas.sh` checks a nightly's archive as it does a release's, against the
+provenance `release.yml` signed for main at that commit. `get-gas.sh --nightly`
+picks the newest one itself.
+
 ### Install with your coding agent
 
 Paste this into Cursor, Claude Code, Codex or another coding agent that can

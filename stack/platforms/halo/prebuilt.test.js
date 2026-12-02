@@ -36,15 +36,15 @@ function scratch(t) {
 
 // A release dir with gas-v0.1.0-linux-x86_64.tar.gz, whose install.sh writes
 // its arguments to ran, and SHA256SUMS.
-function release(dir) {
-  const src = join(dir, "src", "gas-v0.1.0");
+function release(dir, version = "v0.1.0") {
+  const src = join(dir, "src", `gas-${version}`);
   mkdirSync(src, { recursive: true });
   writeFileSync(join(src, ".gas-ref"), "0123456789ab\n");
   writeFileSync(join(src, "install.sh"), '#!/usr/bin/env bash\necho "$*" > "$(dirname "$0")/ran"\n', { mode: 0o755 });
   const rel = join(dir, "rel");
   mkdirSync(rel);
-  const tgz = "gas-v0.1.0-linux-x86_64.tar.gz";
-  const r = bash('tar -C "$1" -czf "$2/$3" gas-v0.1.0 && (cd "$2" && sha256sum "$3" > SHA256SUMS)', [join(dir, "src"), rel, tgz]);
+  const tgz = `gas-${version}-linux-x86_64.tar.gz`;
+  const r = bash('tar -C "$1" -czf "$2/$3" "$4" && (cd "$2" && sha256sum "$3" > SHA256SUMS)', [join(dir, "src"), rel, tgz, `gas-${version}`]);
   assert.equal(r.status, 0, r.stderr);
   return { rel, tgz };
 }
@@ -103,9 +103,9 @@ test("get-gas.sh refuses an existing --dir and a version that is not vX.Y.Z", { 
   assert.match(r.stderr, /--from needs --version/);
 });
 
-// A gh that serves rel as the release and answers attestation verify with
-// GH_ATTEST_RC; each call is a line of GH_LOG.
-function fakeGh(dir, rel) {
+// A gh that serves rel as the release, GH_RELEASES as the release list, and
+// answers attestation verify with GH_ATTEST_RC; each call is a line of GH_LOG.
+function fakeGh(dir, rel, args = ["--version", "v0.1.0"]) {
   const bin = join(dir, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash
@@ -113,13 +113,14 @@ echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "release download") while [ $# -gt 0 ]; do [ "$1" = -D ] && d="$2"; shift; done; cp "${rel}"/* "$d"/ ;;
   "attestation verify") [ "$3" = --help ] && exit "\${GH_NO_ATTEST:-0}"; exit "\${GH_ATTEST_RC:-0}" ;;
+  "api "*) [ "$2" = "repos/silogen/GAS/releases?per_page=100" ] || exit 9; [ "$3" = --jq ] || exit 9; printf '%s' "\${GH_RELEASES:-[]}" | jq -r "$4" ;;
   *) exit 9 ;;
 esac
 `, { mode: 0o755 });
   const log = join(dir, "gh.log");
   return (out, env = {}) => {
     rmSync(log, { force: true });
-    const r = spawnSync("/bin/bash", [GET, "--version", "v0.1.0", "--dir", out, "--no-install"], {
+    const r = spawnSync("/bin/bash", [GET, ...args, "--dir", out, "--no-install"], {
       encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_LOG: log, ...env },
     });
     return { ...r, gh: existsSync(log) ? readFileSync(log, "utf8") : "" };
@@ -160,6 +161,45 @@ test("get-gas.sh from a release unpacks only an archive with release.yml's prove
   assert.equal(r.status, 1);
   assert.doesNotMatch(r.gh, /attestation verify .*\.tar\.gz/, "the checksum fails first");
   assert.ok(!existsSync(join(dir, "swapped")));
+});
+
+test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was built from main at that commit", { skip }, (t) => {
+  const dir = scratch(t);
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const { rel, tgz } = release(dir, `nightly-${sha}`);
+  const getNightly = fakeGh(dir, rel, ["--nightly"]);
+  const releases = JSON.stringify([
+    { tag_name: `nightly-${"f".repeat(40)}`, prerelease: true, draft: true },
+    { tag_name: "v0.2.0-rc.1", prerelease: true, draft: false },
+    { tag_name: `nightly-${sha}`, prerelease: true, draft: false },
+    { tag_name: `nightly-${"e".repeat(40)}`, prerelease: true, draft: false },
+    { tag_name: "v0.1.0", prerelease: false, draft: false },
+  ]);
+
+  let r = getNightly(join(dir, "ok"), { GH_RELEASES: releases });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.gh, new RegExp(`^release download nightly-${sha} `, "m"), "the newest published nightly, not a draft or an rc");
+  const verify = r.gh.split("\n").find((l) => l.startsWith("attestation verify ") && !l.includes("--help"));
+  assert.match(verify, new RegExp(`/${tgz} -R silogen/GAS `));
+  assert.match(verify, / --signer-workflow silogen\/GAS\/\.github\/workflows\/release\.yml /);
+  assert.match(verify, new RegExp(` --source-ref refs/heads/main --source-digest ${sha} --deny-self-hosted-runners$`));
+
+  r = getNightly(join(dir, "unsigned"), { GH_RELEASES: releases, GH_ATTEST_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.ok(!existsSync(join(dir, "unsigned")));
+
+  r = getNightly(join(dir, "none"), { GH_RELEASES: JSON.stringify([{ tag_name: "v0.1.0", prerelease: false, draft: false }]) });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /no nightly of silogen\/GAS to install/);
+
+  for (const bad of [`nightly-${sha.slice(0, 12)}`, `nightly-${sha.toUpperCase()}`, `nightly-${sha}/../v0.1.0`]) {
+    r = spawnSync("/bin/bash", [GET, "--from", rel, "--version", bad, "--dir", join(dir, "bad")], { encoding: "utf8" });
+    assert.equal(r.status, 2, bad);
+    assert.match(r.stderr, /is not a GAS release/);
+  }
+  r = spawnSync("/bin/bash", [GET, "--nightly", "--version", "v0.1.0", "--dir", join(dir, "both")], { encoding: "utf8" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /--nightly or --version, not both/);
 });
 
 test("prebuilt_verify passes the files packed and refuses a changed, a missing or an unlisted set", { skip }, (t) => {
@@ -385,6 +425,8 @@ test("build_release.sh refuses a version, an AXIS_REF or a tree pack_release.sh 
   };
 
   refused(["1.0", join(root, "out")], /version 1\.0 is not vX\.Y\.Z/);
+  refused([`nightly-${"a".repeat(40)}`, join(root, "out")], /is not this tree's commit/);
+  refused(["nightly-abc", join(root, "out")], /is not vX\.Y\.Z or nightly-<commit>/);
   refused(["v0.1.0", join(root, "out")], /AXIS_REF main is not a commit/, { AXIS_REF: "main" });
   writeFileSync(join(root, "stack", "platforms", "halo", "versions.env"), "\n", { flag: "a" });
   refused(["v0.1.0", join(root, "out")], /the tree has uncommitted changes/);

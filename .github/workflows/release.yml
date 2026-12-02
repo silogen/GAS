@@ -16,6 +16,15 @@ name: Release
 # installed runs all but the release and keeps the files as a workflow
 # artifact.
 #
+# A nightly is the same, every day at 06:00 UTC (or run by hand) from main's
+# latest commit: a prerelease named nightly-<commit>, published at once, signed
+# for refs/heads/main at that commit (get-gas.sh --nightly checks both). The
+# run refuses a commit that is not main's latest, and a commit that already
+# has its nightly gets no second one. The newest 7 nightlies are kept; older
+# ones are deleted with their tags. get-gas.sh and the README install the
+# latest release that is not a prerelease, so a nightly reaches only those who
+# ask for it.
+#
 # Windows keeps its windows-v* releases (windows-release.yml): a vX.Y.Z on
 # Windows is its source and gas.cmd install, which downloads the windows-v*
 # release its artifacts.json pins.
@@ -23,6 +32,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -41,8 +53,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  VERSION: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0-pr' }}
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || github.event_name == 'pull_request' && 'v0.0.0-pr' || format('nightly-{0}', github.sha) }}
+  NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
   SYFT_VERSION: 1.57.2
   SYFT_LINUX_AMD64_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
 
@@ -53,6 +70,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: A nightly is main's latest commit
+        if: env.NIGHTLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_SHA" = "$main" ] \
+            || { echo "::error::a nightly builds main's latest commit ($main), not $GITHUB_REF at $GITHUB_SHA"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -215,14 +240,16 @@ jobs:
           subject-checksums: ${{ runner.temp }}/out/SHA256SUMS
       - name: Verify as the README (get-gas.sh) and get-gas.sh (the archive) do
         run: |
+          source=(--source-ref "$GITHUB_REF")
+          [ "$NIGHTLY" != true ] || source=(--source-ref refs/heads/main --source-digest "$GITHUB_SHA")
           for f in get-gas.sh "gas-$VERSION-linux-x86_64.tar.gz"; do
             gh attestation verify "$RUNNER_TEMP/out/$f" -R "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+              "${source[@]}" --deny-self-hosted-runners
           done
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     needs: [test, build, install, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -236,17 +263,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The tag is on main and has no release yet
+        if: env.NIGHTLY != 'true'
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
             || { echo "::error::$VERSION is not on main"; exit 1; }
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "::error::$VERSION already has a release; a release is never replaced, tag a new version"; exit 1
           fi
+      # Again, just before it is published: main may have moved during the build.
+      - name: The nightly is still main's latest commit, and has no release yet
+        if: env.NIGHTLY == 'true'
+        id: nightly
+        run: |
+          main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_SHA" = "$main" ] \
+            || { echo "::error::main moved to $main during the build; the next nightly builds it"; exit 1; }
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "$VERSION is already published: main has not changed since"
+            echo "published=true" >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gas-linux
           path: ${{ runner.temp }}/out
       - name: Draft release
+        if: env.NIGHTLY != 'true'
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           **Linux (x86_64, Ubuntu 24.04):**
@@ -263,5 +304,39 @@ jobs:
 
           **Windows:** this tag's source, then \`stack\\platforms\\windows\\gas.cmd install\`, which downloads the \`windows-v*\` release its \`artifacts.json\` pins.
           EOF
+          # What changed since the release before it on main, never since a nightly or a windows-v* one.
+          prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA^" 2>/dev/null || true)"
+          changes=()
+          [ -z "$prev" ] || changes=(--generate-notes --notes-start-tag "$prev")
           gh release create "$VERSION" --draft --verify-tag --title "GAS $VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "$RUNNER_TEMP"/out/*
+            --notes-file "$RUNNER_TEMP/notes.md" "${changes[@]}" "$RUNNER_TEMP"/out/*
+      - name: Nightly prerelease
+        if: env.NIGHTLY == 'true' && steps.nightly.outputs.published != 'true'
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Nightly build of main at $GITHUB_SHA. Not a release: for testing what main has now.
+
+          **Linux (x86_64, Ubuntu 24.04):**
+
+          \`\`\`bash
+          gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh &&
+          gh attestation verify get-gas.sh -R $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/heads/main --source-digest $GITHUB_SHA --deny-self-hosted-runners &&
+          bash get-gas.sh --version $VERSION
+          \`\`\`
+
+          \`get-gas.sh --nightly\` installs the newest nightly. It checks the archive against \`SHA256SUMS\` and its build provenance (signed by \`release.yml\` for main at this commit, on a GitHub-hosted runner) before it unpacks it.
+          EOF
+          gh release create "$VERSION" --prerelease --latest=false --target "$GITHUB_SHA" --title "Nightly $GITHUB_SHA" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/*
+      # Only nightly-<commit> prereleases go, never a vX.Y.Z, a windows-v* or a draft.
+      - name: Keep the newest 7 nightlies
+        if: env.NIGHTLY == 'true'
+        run: |
+          set -o pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -r 'add | [.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))]
+            | sort_by(.created_at) | reverse | .[7:] | .[].tag_name' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
+          while read -r tag; do
+            echo "deleting $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done < "$RUNNER_TEMP/old.txt"
