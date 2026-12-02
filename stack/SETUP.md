@@ -216,7 +216,9 @@ not need it, and a pull request then fails naming the missing permission
 at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
 commit and not the workspace's HEAD. The push result names it, and a call
 without `head_sha` takes the session's last push to that branch that landed
-(`not_pushed` when there is none). It waits for the approver, who sees all of it and approves
+(`not_pushed` when there is none). A gateway with a broker reads that push
+through it (`push.last`), so the broker and the gateway are upgraded together;
+an older broker refuses the read and the call is `not_pushed`. It waits for the approver, who sees all of it and approves
 its digest; the approver records that with the broker, and the proxy's
 `/pull-request` (ticket socket) opens it only once the broker says that
 record approved exactly it, unspent, under a live lease whose row grants it.

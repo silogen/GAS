@@ -727,6 +727,38 @@ test("a push that landed carried its export: the next fetch has none", async (t)
     (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
     "no_export",
   );
+  // open_pull_request's head commit when the call names none.
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), "c".repeat(40));
+  assert.equal(sink.lastAppliedPush({ campaign_id: "C-other", repo: "amd/foo", ref: "main" }), null);
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "agent/other" }), null);
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/bar", ref: "main" }), null);
+  for (const ask of [b.helper, b.proxy]) {
+    assert.equal((await ask({ op: "push.last", campaign_id: root, repo: "amd/foo", ref: "main" })).error, "op_not_allowed");
+  }
+});
+
+test("a push that did not land is no pull request's head commit", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const { root, writer, publisher, pub, paths } = publishSetup(sink, "s-stale-head");
+  assert.equal(
+    commitPublishGrant(sink, {
+      command_id: pub.command_id,
+      publish_lease_id: publisher.lease_id,
+      writer_lease_id: writer.lease_id,
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: paths,
+      commit_sha: "d".repeat(40),
+      precondition: "0".repeat(40),
+    }).ok,
+    true,
+  );
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "an unspent grant");
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "stale" }).ok, true);
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "a stale push");
 });
 
 test("the file hop's apply needs a matching, live file grant", async (t) => {

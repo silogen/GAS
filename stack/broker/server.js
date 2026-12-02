@@ -245,6 +245,10 @@ export async function startBroker({
     device_sample: ({ sample }) => ({ ok: true, result: sink.recordDeviceSample(sample ?? null) }),
     "lease.get": ({ lease_id }) => ({ ok: true, result: str(lease_id) ? sink.leases()?.get(lease_id) ?? null : null }),
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
+    "push.last": ({ campaign_id, repo, ref }) => ({
+      ok: true,
+      result: sink.lastAppliedPush({ campaign_id: str(campaign_id), repo: str(repo), ref: str(ref) }),
+    }),
     turn_envelope: ({ session, turn }) => ({ ok: true, result: sink.latestTurnEnvelope(str(session), turn) }),
     "registry.history": ({ campaign_id }) => ({ ok: true, result: sink.registryHistory(str(campaign_id)) }),
     "taint.history": ({ campaign_id }) => ({ ok: true, result: sink.taintHistory(str(campaign_id)) }),
