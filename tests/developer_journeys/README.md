@@ -1,8 +1,8 @@
 # Developer journeys, end to end
 
 `run.sh` runs the developer journeys against an installed desk the way its
-people use it: the desk user's `gas claude` on a terminal, the approver's
-`gas approve`, the files in the checkout, and the ledger. It writes the
+people use it: the desk user's harness on a terminal (`gas claude` on Linux),
+the approver's `gas approve`, the files in the checkout, and the ledger. It writes the
 evidence of every run and a results table you can paste into an issue. Use it
 to check a release, to retest a fix, or to reproduce a finding on your own
 machine.
@@ -24,7 +24,11 @@ which docs promise what it checks.
   and an approver account (`--approver`). Any machine works: a lab node, an EC2
   instance with nested virtualization, a VM.
 - **A desk no one else is working on.** Each run restarts `gas-gateway`, which
-  ends the session on it.
+  ends the session on it. A VM of your own from `env/` (below) is the
+  simplest. On a desk you have to share, `run.sh` holds a lock for the whole
+  suite, so a second operator's `run.sh` on it is refused until the first
+  ends. Stopped with Ctrl-C or `kill`, `run.sh` keeps the lock until the
+  journey it was running has put the desk back.
 - **An operator account** with sudo (run `sudo -v` first if it asks for a
   password), `python3`, `tmux` and `git`.
 - **A model route**, set in `/etc/gas/gateway.env` by the installer or the
@@ -113,17 +117,61 @@ run, and holds no secrets.
 
 | Variable | Needed by | Meaning |
 |---|---|---|
-| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, such as `ubuntu24-ec2-litellm`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
+| `GAS_E2E_ENVIRONMENT` | every run | A name for this desk's setup, `<os>-<where>-<route>` in lower case; `run.sh` refuses another form. It names how the desk was set up, not the host it runs on: a VM from `env/` is `ubuntu24-vm-<route>` on any host; others in use are `ubuntu24-ec2-litellm` and `ubuntu24-halo-frontier`. It heads `results.md` and picks the entries of `known-failures.yaml` that apply. |
+| `GAS_E2E_PLATFORM` | optional | The desk driver, default `linux` (below). |
+| `GAS_E2E_HARNESS` | optional | The harness the desk user starts, default `claude-code` (below). |
 | `GAS_E2E_DESK_USER` | every run | The desk user the journeys act as. |
 | `GAS_E2E_CATALOG` | every run | `interactive` or `production`: the catalog installed. Checked against `/etc/gas/catalog.json`. |
 | `GAS_E2E_MODEL_ROUTE` | every run | `local`, `router` or `frontier`, as `gateway.env` sets it. Checked there, and on every run against the tier each call took. |
 | `GAS_E2E_APPROVER` | J6, J10, J11's push; any journey under `production` | An account in `gas-approvers`. The journeys approve with `gas approve` as it, after a set delay. |
 | `GAS_E2E_PUSH_REPO`, `GAS_E2E_PUSH_REF` | J10, J11's push | The repository and branch the desk's Publish row is pinned to. |
-| `GAS_E2E_LEDGER` | optional | The ledger, default `/var/lib/gas-broker/audit.db`. |
-| `GAS_E2E_STACK` | optional | The installed stack, default `/opt/gas/stack`. |
+| `GAS_E2E_LEDGER` | optional | The ledger; the `linux` driver's default is `/var/lib/gas-broker/audit.db`. |
+| `GAS_E2E_STACK` | optional | The installed stack; the `linux` driver's default is `/opt/gas/stack`. |
 
 A journey that needs what the contract does not give is listed under "Not run
 on this desk" in `results.md`, with the reason. It is not a pass.
+
+## Desk drivers and harnesses
+
+The journeys say what the desk's people do; a **desk driver** in `lib/desk/`
+says how that is done on one kind of desk, and a **harness file** in
+`lib/harness/` says what the harness shows on its terminal. A driver is per
+kind of desk, not per machine: every Linux desk installed as `stack/SETUP.md`
+says, whether a lab node, a shared host, an EC2 instance or a VM from `env/`,
+uses `linux`. What differs between those machines goes in `desk.env`; what
+the driver needs from one (passwordless sudo, no one else's session) is
+checked by `--check`.
+
+| Driver | Desk | Status |
+|---|---|---|
+| `linux` | Installed with `install_service_accounts.sh`: `gas-*` systemd units, sudo for the operator | Used by every run so far |
+| `windows` | Installed with `gas.cmd install` | To be written, on a Windows machine |
+
+`run.sh` refuses a driver that does not define every function below:
+
+| Function | Does |
+|---|---|
+| `desk_preflight` | Checks the desk has what the driver needs: tools, the accounts, no other account's session |
+| `desk_lock` | Holds the desk for this suite until `run.sh` exits, taken before any other check of the desk, on the file descriptor in `E2E_LOCK_FD`, which `run.sh` closes in each journey's subshell (a TERM, INT or HUP to `run.sh` waits for that journey's cleanup before it exits); fails when another suite holds it |
+| `desk_describe` | Prints `package=` and `host=` for `build.txt` |
+| `desk_as_dev CMD...`, `desk_as_approver CMD...` | Runs a command as the desk user or the approver, as their login shell would. On `linux` that shell expands a `$` in the arguments: read a file with `cat` and work on it locally rather than passing a `$` |
+| `desk_dev_home` | The desk user's home, where the checkouts go |
+| `desk_tmux ARGS...`, `desk_terminal SESSION CMD` | The desk user's tmux on this suite's socket; a new terminal session running CMD |
+| `desk_harness_command PROJECT` | The desk user's command that starts new work on PROJECT with the harness; fails when the desk cannot start it |
+| `desk_approve_wrapper FILE` | Writes FILE, a script that runs `gas approve ARGS` as the approver |
+| `desk_session_owner` | Whose session is live, or `-` |
+| `desk_session_idle` | True once the gateway is back with no session started |
+| `desk_gateway_restart` | Restarts the gateway |
+| `desk_gateway_value KEY`, `desk_gateway_set KEY VALUE` | Reads a gateway setting; sets one for this run and registers putting it back |
+| `desk_catalog` | Prints the installed catalog |
+| `desk_ledger ARGS...` | Runs `lib/ledger.py ARGS` on the ledger |
+| `desk_end_suite` | Stops this suite's terminals and removes its checkouts unless `GAS_E2E_KEEP` |
+
+A harness file sets `HARNESS_ID` (its key in `stack/harness/releases.json`,
+whose pinned version `build.txt` records), `HARNESS_NAME`, `HARNESS_READY`
+(on screen once it takes input, `grep -E`) and `HARNESS_BUSY` (on screen
+while it works, `grep`). Only `claude-code` is written: an installed desk
+starts no other harness.
 
 ## What a run leaves
 
@@ -131,7 +179,7 @@ on this desk" in `results.md`, with the reason. It is not a pass.
 
 | File | What |
 |---|---|
-| `results.md` | What was tested (package, Claude Code pin, catalog, route, host) and one row per check and cell, then what a person has to judge and what did not run |
+| `results.md` | What was tested (package, desk driver, harness and its pin, catalog, route, host) and one row per check and cell, then what a person has to judge and what did not run |
 | `results.json` | The same, for tools |
 | `checks.tsv` | Every check of every run |
 | `runs/<journey>-<cell>-<n>/` | `turn-*.prompt`, the screen after each turn (`tty-*.txt`), `approver.log`, `ledger.txt` and `ledger-summary.txt` (the run's ledger rows, no payloads), `checkout.diff` |

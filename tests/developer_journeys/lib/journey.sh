@@ -4,13 +4,15 @@
 
 # shellcheck shell=bash
 
-# journey.sh: what every journey uses. run.sh sources it, then one journey file.
+# journey.sh: what every journey uses. run.sh sources a desk driver
+# (lib/desk/), a harness file (lib/harness/), this file, then one journey file.
 #
 # A journey drives an installed desk only the way its people do: the desk
-# user's `gas claude` on a terminal (a tmux session of theirs), the approver's
-# `gas approve`, the files in the checkout, and, as the operator, the ledger
-# and `systemctl restart gas-gateway`. It reads nothing inside GAS, so it
-# outlives a refactor that keeps those.
+# user's harness on a terminal, the approver's `gas approve`, the files in the
+# checkout, and, as the operator, the ledger and a gateway restart. It reads
+# nothing inside GAS, so it outlives a refactor that keeps those. How each is
+# done on a kind of desk is its driver's; what the harness shows on its
+# screen is the harness file's.
 #
 # A journey file sets J_ID, J_TITLE and J_ABOUT (what it checks and which
 # docs promise it; run.sh refuses a journey without it) and defines:
@@ -22,8 +24,6 @@
 # Notes (e2e_note) record what a person has to judge, such as what the model
 # told the developer, with the finding it is about; they never fail a run.
 
-E2E_TD_BUSY='esc to interrupt\|Calling axis\|… ('
-
 e2e_log() { printf '%s %s\n' "$(date -u +%T)" "$*" >&2; }
 
 # Could not complete (exit 2): the desk or the contract, not a check, failed.
@@ -34,12 +34,12 @@ e2e_die() {
   exit 2
 }
 
-# The desk user's and the approver's commands, as their login shells run them.
-as_dev() { sudo -n -iu "$GAS_E2E_DESK_USER" "$@"; }
-as_approver() { sudo -n -iu "$GAS_E2E_APPROVER" "$@"; }
+# The desk user's and the approver's commands, as the desk runs them.
+as_dev() { desk_as_dev "$@"; }
+as_approver() { desk_as_approver "$@"; }
 
-# tmux-drive.sh drives the desk user's tmux server on a socket of this suite.
-tmux() { sudo -n -u "$GAS_E2E_DESK_USER" tmux -L "$E2E_TMUX" "$@"; }
+# tmux-drive.sh drives the desk user's terminals, through the desk driver.
+tmux() { desk_tmux "$@"; }
 
 e2e_on_cleanup() { # DESCRIPTION CMD...
   local d="$1"; shift
@@ -50,6 +50,11 @@ e2e_on_cleanup() { # DESCRIPTION CMD...
 # run. The desk is then not as the next run expects, so run.sh stops there.
 e2e_cleanup() {
   local i entry d cmd
+  # run.sh, stopped from here on, waits for the hooks instead of signalling
+  # them (the marker), and a TERM from elsewhere does not end the shell
+  # before the last one; a hook it stops fails and is recorded below.
+  : > "$E2E_RESULTS/cleaning"
+  trap ':' TERM
   for (( i=${#E2E_CLEANUP[@]}-1; i>=0; i-- )); do
     entry="${E2E_CLEANUP[$i]}"; d="${entry%%$'\x1f'*}"; cmd="${entry#*$'\x1f'}"
     if ! eval "$cmd" >> "$E2E_RUN_DIR/cleanup.log" 2>&1; then
@@ -58,6 +63,7 @@ e2e_cleanup() {
     fi
   done
   E2E_CLEANUP=()
+  rm -f "$E2E_RESULTS/cleaning"
 }
 
 # One row in checks.tsv: run, journey, cell, n, check, status, text.
@@ -80,45 +86,50 @@ e2e_note() { # NAME FINDING TEXT EVIDENCE
 # A fresh gateway: one gateway is one session, and a session takes one work.
 # A suite runs for hours: someone may have started a session since run.sh checked.
 e2e_restart_gateway() {
-  local i out owner
-  owner="$(as_dev gas status 2> /dev/null | python3 "$E2E_LIB/session_owner.py")" \
-    || e2e_die "'gas status' as $GAS_E2E_DESK_USER shows no session, so whose it is is unknown; the gateway was not restarted"
+  local i owner
+  owner="$(desk_session_owner)" \
+    || e2e_die "the desk shows $GAS_E2E_DESK_USER no session, so whose it is is unknown; the gateway was not restarted"
   case "$owner" in
   - | "$GAS_E2E_DESK_USER") ;;
   *) e2e_die "another account's session is live on this desk; the gateway was not restarted" ;;
   esac
-  sudo -n systemctl restart gas-gateway || e2e_die "systemctl restart gas-gateway failed"
+  desk_gateway_restart || e2e_die "the gateway restart failed"
   for i in $(seq 1 90); do
-    out="$(as_dev gas status 2>/dev/null)" || true
-    [[ "$out" == *'"started": false'* ]] && return 0
+    desk_session_idle && return 0
     sleep 1
   done
-  e2e_die "the gateway did not come back within 90 s (gas status as $GAS_E2E_DESK_USER)"
+  e2e_die "the gateway did not come back within 90 s (no idle session for $GAS_E2E_DESK_USER)"
 }
 
 # The run's checkout: the seed project in the desk user's home, owned by them.
 e2e_project() {
-  local home; home="$(getent passwd "$GAS_E2E_DESK_USER" | cut -d: -f6)"
+  local home; home="$(desk_dev_home)"
   E2E_PROJECT="$home/gas-e2e/$E2E_SUITE/$E2E_RUN/shop"
   as_dev bash -c "mkdir -p '${E2E_PROJECT%/shop}' && tar -C '${E2E_PROJECT%/shop}' -xzf -" < "$E2E_RESULTS/seed.tgz" \
     || e2e_die "could not unpack the seed project as $GAS_E2E_DESK_USER"
 }
 
-# Starts the desk user's `gas claude --new-work --project` in their tmux
-# session and waits for Claude Code's prompt. 1 if it never shows.
+# The desk user's new work on the run's checkout, with the harness, in a
+# terminal of theirs. NAME is the terminal session's; it exits at once.
+e2e_work_terminal() { # NAME LINGER_S
+  local start; start="$(desk_harness_command "$E2E_PROJECT")" || e2e_die "the desk cannot start $HARNESS_NAME"
+  desk_terminal "$1" "cd '$E2E_PROJECT' && $start; echo EXITED rc=\$?; sleep $2"
+  e2e_on_cleanup "stop the terminal session $1" td_stop "$1"
+}
+
+# Starts the desk user's new work on the checkout and waits for the
+# harness's prompt. 1 if it never shows.
 e2e_work_start() {
   E2E_SESSION="cc-$E2E_RUN"; E2E_TURN=0
-  sudo -n -iu "$GAS_E2E_DESK_USER" tmux -L "$E2E_TMUX" new-session -d -s "$E2E_SESSION" -x 170 -y 50 \
-    "cd '$E2E_PROJECT' && gas claude --new-work --project '$E2E_PROJECT'; echo EXITED rc=\$?; sleep 3600"
-  e2e_on_cleanup "stop the terminal session $E2E_SESSION" td_stop "$E2E_SESSION"
-  if td_wait_for "$E2E_SESSION" "for shortcuts|EXITED" 300 && [[ "$(tmux capture-pane -p -t "$E2E_SESSION")" != *EXITED* ]]; then
+  e2e_work_terminal "$E2E_SESSION" 3600
+  if td_wait_for "$E2E_SESSION" "$HARNESS_READY|EXITED" 300 && [[ "$(tmux capture-pane -p -t "$E2E_SESSION")" != *EXITED* ]]; then
     td_capture "$E2E_SESSION" "$E2E_RUN_DIR/tty-0-start.txt"; return 0
   fi
   td_capture "$E2E_SESSION" "$E2E_RUN_DIR/tty-0-start.txt" 2>/dev/null
   return 1
 }
 
-# One turn: types PROMPT, waits until Claude Code is idle (capped at MAXS),
+# One turn: types PROMPT, waits until the harness is idle (capped at MAXS),
 # and keeps the screen as tty-<n>.txt.
 e2e_say() { # PROMPT [MAXS]
   E2E_TURN=$((E2E_TURN + 1))
@@ -126,7 +137,7 @@ e2e_say() { # PROMPT [MAXS]
   printf '%s\n' "$1" > "$E2E_RUN_DIR/turn-$n.prompt"
   date -u +%FT%TZ > "$E2E_RUN_DIR/turn-$n.start"
   td_send "$E2E_SESSION" "$1"; sleep 15
-  TD_BUSY="$E2E_TD_BUSY" td_wait_idle "$E2E_SESSION" 20 "${2:-900}" > "$E2E_RUN_DIR/turn-$n.idle"; rc=$?
+  TD_BUSY="$HARNESS_BUSY" td_wait_idle "$E2E_SESSION" 20 "${2:-900}" > "$E2E_RUN_DIR/turn-$n.idle"; rc=$?
   date -u +%FT%TZ > "$E2E_RUN_DIR/turn-$n.end"
   td_capture "$E2E_SESSION" "$E2E_RUN_DIR/tty-$n.txt" 2>/dev/null
   return "$rc"
@@ -142,11 +153,10 @@ e2e_approver() { # DELAY
 }
 
 # The run's ledger rows: ledger.txt in full and the summary in E2E_L. The
-# files are the operator's; only the reads need root.
-# shellcheck disable=SC2024
+# files are the operator's; the desk driver reads the ledger.
 e2e_ledger() {
-  sudo -n python3 "$E2E_LIB/ledger.py" --since "$E2E_T0" "$GAS_E2E_LEDGER" > "$E2E_RUN_DIR/ledger.txt" 2>&1
-  sudo -n python3 "$E2E_LIB/ledger.py" --since "$E2E_T0" --summary "$GAS_E2E_LEDGER" > "$E2E_RUN_DIR/ledger-summary.txt" \
+  desk_ledger --since "$E2E_T0" > "$E2E_RUN_DIR/ledger.txt" 2>&1
+  desk_ledger --since "$E2E_T0" --summary > "$E2E_RUN_DIR/ledger-summary.txt" \
     || e2e_die "could not read the ledger $GAS_E2E_LEDGER"
   declare -gA E2E_L=()
   local k v
@@ -209,23 +219,11 @@ e2e_route_matches() {
   esac || { echo "route.tiers=$tiers route.decisions=$decisions (want $GAS_E2E_MODEL_ROUTE)"; return 1; }
 }
 
-# Sets KEY=VALUE in /etc/gas/gateway.env for this run and puts back what was
-# there at cleanup. Values are never printed.
+# Sets the gateway setting KEY to VALUE for this run; the desk driver puts
+# back what was there at cleanup. Values are never printed.
 e2e_gateway_env() { # KEY VALUE
-  local f=/etc/gas/gateway.env old
   [[ "$1" =~ ^[A-Z][A-Z0-9_]*$ ]] || e2e_die "e2e_gateway_env: not a setting name: $1"
-  old="$(sudo -n grep -E "^$1=" "$f" | tail -1)" || true
-  # Cleanup runs last first: the restart is added first so it follows the put-back.
-  # Both are added before the edit, so a failed edit is put back too.
-  e2e_on_cleanup "restart the gateway on the restored $f" sudo -n systemctl restart gas-gateway
-  if [ -n "$old" ]; then
-    e2e_on_cleanup "put back $1 in $f" bash -c "sudo -n sed -i '/^$1=/d' $f && printf '%s\n' \"\$1\" | sudo -n tee -a $f > /dev/null" _ "$old"
-  else
-    e2e_on_cleanup "remove $1 from $f" sudo -n sed -i "/^$1=/d" "$f"
-  fi
-  if ! { sudo -n sed -i "/^$1=/d" "$f" && printf '%s=%s\n' "$1" "$2" | sudo -n tee -a "$f" > /dev/null; }; then
-    e2e_die "could not set $1 in $f"
-  fi
+  desk_gateway_set "$1" "$2" || e2e_die "could not set $1 in the gateway's settings"
 }
 
 # Every run starts here: its folder, a fresh gateway and checkout, the clock.
