@@ -3,6 +3,12 @@ name: gas-developer-e2e
 description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask the interactive harness (Claude Code today) for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on any desk, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), several people on several machines, a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys and their desk drivers, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS developer journey, end to end, by hand
 
 This is how to test GAS the way its developers use it, written so another team can repeat the same runs on

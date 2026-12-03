@@ -3,6 +3,12 @@ name: gas-open-pr
 description: Open or update a GAS pull request - the title and body CONTRIBUTING.md asks for, a self-review of the diff as a reviewer looking for the bug, Copilot's review handled before asking a person, and every claim in the body checked against the final head. Use before gh pr create, before marking a draft ready for review, and after each push to your own pull request.
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Opening a GAS pull request
 
 CONTRIBUTING.md and AGENTS.md set the rules for titles, bodies, tests and size. This skill is the

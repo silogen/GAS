@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Contributing to GAS
 
 We follow Google's [Engineering Practices](https://google.github.io/eng-practices/) for code review, with "pull request" for "CL":

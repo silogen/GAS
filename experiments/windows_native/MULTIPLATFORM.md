@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Taking the GAS session sandbox to more platforms
 
 Status: proposal, backed by the measurements in [README.md](README.md).
