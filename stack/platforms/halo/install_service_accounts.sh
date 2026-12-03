@@ -113,6 +113,11 @@
 # upgrade without --catalog keeps the installed one, or, with none installed,
 # the production catalog the gateway already runs under.
 #
+# The registry hop (install_packages) follows the catalog: on when one of its
+# rows names a registry, as interactive's Development row names PyPI, off
+# otherwise. gateway.env gets the result, and the default harness lists the
+# tool by it. --env GAS_REGISTRY_HOP=on or off forces it either way.
+#
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a catalog whose github egress row names the repository and
 # its repository_id. --publish-repo, --publish-repository-id and --publish-ref
@@ -512,40 +517,6 @@ done
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 refusal="$(extra_env_refusal)"
 [ -z "$refusal" ] || die "$refusal"
-# A re-run without --harness keeps host if the last install wrote it, and
-# without --harness-argv the argv it wrote, unless that was the default.
-if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
-  && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
-  installed HARNESS host
-fi
-HARNESS="${HARNESS:-vm}"
-HARNESS_ARGV_DEFAULT=0
-case "$HARNESS" in
-  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
-  vm)
-    given_argv="$HARNESS_ARGV"
-    choose_harness_argv "$STACK" "$ETC/gateway.env" \
-      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3, and NODE); give --harness-argv '<JSON array>', or --harness host"
-    if [ -n "$given_argv" ]; then
-      say "the session microVM starts the harness --harness-argv names"
-    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
-      say "the session microVM starts the default harness: Claude Code on a terminal, which $DESK_USER attaches to with gas claude (--harness-argv names another)"
-    else
-      say "the session microVM starts the harness the last install named (--harness-argv names another)"
-    fi
-    refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
-    [ -z "$refusal" ] || die "$refusal"
-    CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
-    for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
-      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (./install.sh --toolchain builds both beside the default helper)"
-    done
-    HARNESS_TREE="$MICROVM/claude-harness"
-    for f in claude node; do
-      [ -x "$HARNESS_TREE/bin/$f" ] || die "--harness vm: no $HARNESS_TREE/bin/$f (install_microvm.sh packs the Claude harness tree when claude is on PATH)"
-    done
-    ;;
-  *) die "--harness is vm or host" ;;
-esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
@@ -616,6 +587,57 @@ if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   CATALOG="$CATALOG_TMP/catalog.json"
   CATALOG_SHOWN="${CATALOG_SHOWN:-$ETC/catalog.json}, publishing to $PUBLISH_REPO $PUBLISH_REF (repository_id $PUBLISH_ID)"
 fi
+# The registry hop: --env GAS_REGISTRY_HOP=on|off, else auto, on when the
+# catalog this install keeps has a registry row (scripts/registry_hop_setting.mjs).
+# Resolved before the default harness, which lists install_packages by it.
+hop_catalog=""
+if [ -n "$CATALOG" ]; then hop_catalog="$CATALOG"
+elif [ -s "$ETC/catalog.json" ]; then hop_catalog="$ETC/catalog.json"
+fi
+hop_asked="$(extra_env_value GAS_REGISTRY_HOP)"
+hop_asked="${hop_asked#[\"\']}" hop_asked="${hop_asked%[\"\']}"
+REGISTRY_HOP="$(GAS_REGISTRY_HOP="$hop_asked" AXIS_CATALOG="$hop_catalog" \
+  "$NODE" "$STACK/scripts/registry_hop_setting.mjs" 2>/dev/null)" \
+  || die "$(from_env GAS_REGISTRY_HOP) is '$hop_asked': it is on, off or auto"
+case "${hop_asked:-auto}:$REGISTRY_HOP" in
+  auto:on) say "the registry hop is on: the catalog names a registry, and the agent installs from it with install_packages (--env GAS_REGISTRY_HOP=off turns it off)" ;;
+  auto:off) say "the registry hop is off: the catalog names no registry" ;;
+  *) say "the registry hop is $REGISTRY_HOP ($(from_env GAS_REGISTRY_HOP))" ;;
+esac
+# A re-run without --harness keeps host if the last install wrote it, and
+# without --harness-argv the argv it wrote, unless that was the default.
+if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
+  && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
+  installed HARNESS host
+fi
+HARNESS="${HARNESS:-vm}"
+HARNESS_ARGV_DEFAULT=0
+case "$HARNESS" in
+  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
+  vm)
+    given_argv="$HARNESS_ARGV"
+    choose_harness_argv "$STACK" "$ETC/gateway.env" \
+      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3, and NODE); give --harness-argv '<JSON array>', or --harness host"
+    if [ -n "$given_argv" ]; then
+      say "the session microVM starts the harness --harness-argv names"
+    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
+      say "the session microVM starts the default harness: Claude Code on a terminal, which $DESK_USER attaches to with gas claude (--harness-argv names another)"
+    else
+      say "the session microVM starts the harness the last install named (--harness-argv names another)"
+    fi
+    refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
+    [ -z "$refusal" ] || die "$refusal"
+    CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
+    for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
+      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (./install.sh --toolchain builds both beside the default helper)"
+    done
+    HARNESS_TREE="$MICROVM/claude-harness"
+    for f in claude node; do
+      [ -x "$HARNESS_TREE/bin/$f" ] || die "--harness vm: no $HARNESS_TREE/bin/$f (install_microvm.sh packs the Claude harness tree when claude is on PATH)"
+    done
+    ;;
+  *) die "--harness is vm or host" ;;
+esac
 # The broker, always production, mints only under a signed authority manifest,
 # and the gateway trusts the catalog and the policies only as it names them. A
 # re-run without the options keeps the installed pair.

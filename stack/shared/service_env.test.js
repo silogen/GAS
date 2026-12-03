@@ -32,13 +32,14 @@ const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "", registryHop = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
 HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)}
+REGISTRY_HOP=${q(registryHop)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -596,6 +597,25 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
   assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");
+});
+
+test("REGISTRY_HOP=on: the default harness lists install_packages, GAS's prompt names it, and gateway.env gets the same value", { skip }, () => {
+  const off = defaultArgv();
+  assert.ok(!flag(off, "--allowedTools").includes("mcp__axis__install_packages"), "off, the default: not offered");
+  assert.ok(!off[off.indexOf("--system-prompt") + 1].includes("install_packages"));
+  const on = defaultArgv([], { REGISTRY_HOP: "on" });
+  assert.ok(flag(on, "--allowedTools").includes("mcp__axis__install_packages"));
+  assert.ok(on[on.indexOf("--system-prompt") + 1].includes("mcp__axis__install_packages"), "the prompt tells the model to install with it");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "off" }), off);
+  const record = JSON.parse(defaultLaunchText([], { REGISTRY_HOP: "on" }));
+  assert.deepEqual(record.work_pin, { reason: "not_a_repository" }, "the plan pins no work of the installer's: it runs in an empty directory");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "on", GAS_REGISTRY_HOP: "off" }), on, "the installer's own environment does not choose it");
+
+  assert.equal(generated({ registryHop: "on" }).gateway.GAS_REGISTRY_HOP, "on");
+  assert.equal(generated({ registryHop: "off" }).gateway.GAS_REGISTRY_HOP, "off");
+  assert.equal(generated().gateway.GAS_REGISTRY_HOP, undefined);
+  assert.equal(generated({ registryHop: "on", extra: ["GAS_REGISTRY_HOP=off"] }).gateway.GAS_REGISTRY_HOP, "off", "an --env line, below the installer's, wins");
+  assert.ok(sh("installer_keys").split("\n").includes("GAS_REGISTRY_HOP"), "the installer's own line: a re-run writes it again rather than keeping the old one");
 });
 
 test("choose_harness_argv: --harness-argv, else the last install's own argv, else the default, which a re-run makes again", { skip }, () => {

@@ -2628,7 +2628,12 @@ export function createUnifiedGateway({
   }
 
   // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
+  // auto is resolved to on or off before start (run_unified.sh); one that
+  // reaches here unresolved serves nothing, as the launches were planned off.
   let registryTool = null;
+  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "auto") {
+    log("GAS_REGISTRY_HOP=auto was not resolved before start (gateway/run_unified.sh does): install_packages is not offered");
+  }
   if (registryHopOn(env)) {
     if (process.platform === "win32") {
       log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
