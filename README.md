@@ -495,6 +495,10 @@ This blueprint integrates the following open-source components, each governed by
 | [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM | Apache-2.0 |
 | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Synchronous SQLite bindings for Node.js — audit event sink | MIT |
 
+[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) lists everything else: the third-party content in
+this repository, what the release archives carry (including the session microVM's Linux kernel and
+Ubuntu root filesystem), the packages the installers fetch, and the tools used only to develop GAS.
+
 ---
 
 ## Terms of Use
