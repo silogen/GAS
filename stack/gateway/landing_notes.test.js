@@ -27,6 +27,10 @@ test("a sync-back's skipped entries: what the developer would miss is named, wha
     ".git/hooks/pre-commit (refused)",
     ".claude/settings.local.json (refused)",
     ".git (refused)",
+    "src/__pycache__ (refused)",
+    "pkg/.venv (refused)",
+    "web/node_modules (refused)",
+    "sub/.git (refused)",
     "no reason given",
     "",
   ]) {

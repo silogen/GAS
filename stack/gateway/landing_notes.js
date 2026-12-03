@@ -33,10 +33,10 @@ const MAX_NAMED = 50;
 
 /** A skipped entry GAS keeps in the session by design: nobody is told. */
 function quiet(path) {
+  // A refused directory is labelled by itself (src/__pycache__), or by a file under it.
   const parts = path.split("/").filter(Boolean).map(fold);
+  if (parts.some((p) => QUIET_DIRS.has(p) || p === ".venv" || p.startsWith(".venv-"))) return true;
   const last = parts.at(-1) ?? "";
-  if (parts.slice(0, -1).some((p) => QUIET_DIRS.has(p) || p === ".venv" || p.startsWith(".venv-"))) return true;
-  if (parts.length === 1 && (QUIET_DIRS.has(last) || last === ".venv" || last.startsWith(".venv-"))) return true;
   return last.endsWith(".pyc") || last.endsWith(".pyo");
 }
 
