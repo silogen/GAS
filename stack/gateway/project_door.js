@@ -34,6 +34,9 @@
 //                    for the approver deciding on that taint, so not refused for it.
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
+//                    The files it kept (`kept_paths` [{ path, reason }]) go
+//                    to `onKept`, so the model is told they did not land:
+//                    only paths a manifest of the work offered.
 //
 // The head is the lease the work's next turn would be seeded from
 // (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
@@ -83,13 +86,15 @@ export class ProjectRefused extends Error {
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
- *   outRefused?: () => string | null, outTainted?: () => string | null }} opts
+ *   outRefused?: () => string | null, outTainted?: () => string | null,
+ *   onKept?: (kept: { path: string, reason: string }[]) => void }} opts
  */
 export function createProjectDoor({
   stateRoot,
   identity,
   executor = null,
   record = () => {},
+  onKept = () => {},
   log = () => {},
   env = process.env,
   now = Date.now,
@@ -105,6 +110,9 @@ export function createProjectDoor({
   let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
   // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
   const facts = new Map();
+  // Every path a manifest of the work offered, whatever its head lease: a
+  // pull keeps only those (and removals of those), so a receipt names no other.
+  const offered = new Map();
 
   function workRoot() {
     if (!identity.lineageBound) return null;
@@ -217,6 +225,9 @@ export function createProjectDoor({
       files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
     }
     for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
+    const paths = offered.get(work) ?? new Set();
+    for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+    offered.set(work, paths);
     return { root: work, lease_id: lease, files };
   }
 
@@ -261,6 +272,12 @@ export function createProjectDoor({
       if (!LANDED_REASONS.includes(reason)) bad(`unknown reason ${reason}`);
       count(n);
     }
+    const keptPaths = receipt.kept_paths ?? [];
+    if (!Array.isArray(keptPaths) || keptPaths.length > count(receipt.kept)) bad("kept_paths is not a list of at most kept");
+    const paths = offered.get(work);
+    const kept = keptPaths.filter(
+      (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) && mayLeaveWork(k.path) && paths?.has(k.path),
+    );
     const fields = {
       lease_id: lease,
       written: count(receipt.written),
@@ -272,6 +289,7 @@ export function createProjectDoor({
       kept_digest: digest(receipt.kept_digest ?? null),
     };
     record("landed", fields);
+    if (kept.length) onKept(kept.map(({ path, reason }) => ({ path, reason })));
     return { ok: true };
   }
 

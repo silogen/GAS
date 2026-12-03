@@ -768,7 +768,13 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`), and with `start --interactive` so does the bottom row of
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
-it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
+it (also in the window title while it waits for a decision). The agent is told
+too, once per file, in the result of its next GAS tool call, so it does not say
+those edits landed. So it is for a file the agent made that the sandbox never
+brings back (a new `.envrc` or `.mcp.json`, a symlink), and the attached
+terminal says it as `not in your checkout`; a virtualenv, `node_modules`,
+bytecode, `.git` and `.claude` stay in the session without a word, and so does
+an edit to such a file the work already had. Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the

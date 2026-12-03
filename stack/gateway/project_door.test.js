@@ -36,7 +36,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted, onKept } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -58,7 +58,7 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused, outTa
   };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted });
+  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted, onKept });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
@@ -178,13 +178,49 @@ test("the door refuses a receipt that is not one", async (t) => {
       { ...ok, reasons: { evil: 1 } },
       { ...ok, reasons: { __proto__: null, hooks_path: "1" } },
       { ...ok, removed_digest: "md5:abc" },
-      { ...ok, pad: "x".repeat(5000) },
+      { ...ok, pad: "x".repeat(50_000) },
+      { ...ok, kept_paths: [{ path: "a.txt", reason: "changed_in_checkout" }] },
+      { ...ok, kept_paths: "a.txt" },
       [ok],
     ]) {
       await assert.rejects(reportProjectLanded(door, bad), (e) => e.status === 400 && e.code === "bad_receipt", JSON.stringify(bad).slice(0, 80));
     }
     assert.equal(recorded.filter(([d]) => d === "landed").length, 1);
   });
+});
+
+test("a pull's kept files reach onKept, so the model is told: only paths the work offered, with a reason a pull gives", async (t) => {
+  const told = [];
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv }) => {
+      put(checkout, "src/prices.py", "v1\n");
+      put(checkout, "src/test_prices.py", "t1\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      const t1 = turn(stateRoot, ROOT, "L-turn-1");
+      put(t1, "src/prices.py", "agent fix\n");
+      put(t1, "src/test_prices.py", "agent test\n");
+      put(checkout, "src/prices.py", "developer note\n");
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual(r.conflicts, [{ path: "src/prices.py", reason: "changed_in_checkout" }]);
+      assert.deepEqual(told, [[{ path: "src/prices.py", reason: "changed_in_checkout" }]]);
+
+      const receipt = { root: ROOT, lease_id: "L-turn-1", written: 0, removed: 0, kept: 3, reasons: {} };
+      await reportProjectLanded(door, {
+        ...receipt,
+        kept_paths: [
+          { path: "never/offered.py", reason: "changed_in_checkout" },
+          { path: "src/test_prices.py", reason: "evil" },
+          { path: "src/test_prices.py", reason: "exists_in_checkout" },
+        ],
+      });
+      assert.deepEqual(told.at(-1), [{ path: "src/test_prices.py", reason: "exists_in_checkout" }]);
+      await reportProjectLanded(door, { ...receipt, kept_paths: [{ path: "never/offered.py", reason: "changed_in_checkout" }] });
+      assert.equal(told.length, 2, "a receipt naming only paths the work never offered tells nothing");
+    },
+    { onKept: (kept) => told.push(kept) },
+  );
 });
 
 const hasGit = spawnSync("git", ["--version"]).status === 0;

@@ -519,7 +519,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, onSynced, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -555,6 +555,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onRelease,
         onSyncFailed,
         onViewCopyBack,
+        onSynced,
         stablePath: staged,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
@@ -600,13 +601,15 @@ export class SessionSandboxExecutor {
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, syncError: string }) => void,
-   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void }} opts
+   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void,
+   *   onSynced?: (r: { leaseId: string, dir: string, skipped: string[] }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
    *   onViewCopyBack gets what a call on the view's lease changed, copied
-   *   into the view (fillView). stablePath runs every call with its lease at
+   *   into the view (fillView). onSynced gets each sync-back that reached the
+   *   host, with the directory it wrote and what it left in the sandbox. stablePath runs every call with its lease at
    *   /work/project, where the harness sees its view
    *   (GAS_NATIVE_FILE_TOOLS=staged), so a path and a traceback name the
    *   file the harness edits.
@@ -636,6 +639,7 @@ export class SessionSandboxExecutor {
     onRelease = () => {},
     onSyncFailed = () => {},
     onViewCopyBack = () => {},
+    onSynced = () => {},
     stablePath = false,
     harnessInVm = false,
     harnessLaunch = null,
@@ -659,6 +663,7 @@ export class SessionSandboxExecutor {
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
     this.onViewCopyBack = onViewCopyBack;
+    this.onSynced = onSynced;
     this.stablePath = stablePath;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
@@ -760,6 +765,7 @@ export class SessionSandboxExecutor {
     if (this.syncEach) {
       await sandbox
         .syncBack({ path: dir, keep: HOST_AUTHORITATIVE })
+        .then((synced) => this.#synced(leaseId, dir, synced))
         .catch((e) => this.log(`sync-back of ${leaseId} failed: ${e.message}`));
     }
     const info = this.#info(sandbox);
@@ -978,6 +984,7 @@ export class SessionSandboxExecutor {
     }
     try {
       const synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
+      this.#synced(leaseId, lease.dir, synced);
       return {
         ok: true,
         synced,
@@ -1030,6 +1037,7 @@ export class SessionSandboxExecutor {
   async #syncBack(sandbox, leaseId, dir) {
     try {
       const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
+      this.#synced(leaseId, dir, synced);
       return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false };
     } catch (e) {
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
@@ -1266,6 +1274,16 @@ export class SessionSandboxExecutor {
       });
     } catch (e) {
       this.log(`release hook for ${leaseId}: ${e.message}`);
+    }
+  }
+
+  #synced(leaseId, dir, synced) {
+    const skipped = Array.isArray(synced?.skipped) ? synced.skipped : [];
+    if (!skipped.length) return;
+    try {
+      this.onSynced({ leaseId, dir: resolve(this.stateRoot, dir), skipped });
+    } catch (e) {
+      this.log(`synced hook for ${leaseId}: ${e.message}`);
     }
   }
 

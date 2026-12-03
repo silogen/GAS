@@ -64,6 +64,7 @@ import {
   buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
 import { createDoorTerminal } from "./door_terminal.js";
@@ -465,6 +466,9 @@ export function createUnifiedGateway({
     nativeBaseline = loadNativeBaseline(nativeBaselinePath(catalogPath), { catalogSource: gatewayCatalog.source, required: isProduction(env) });
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
+  // What did not reach the developer's checkout: the model's next tool result
+  // and the session door say it.
+  const landing = createLandingNotes();
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -479,6 +483,7 @@ export function createUnifiedGateway({
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
     onViewCopyBack: (copied) => nativeView?.copied(copied),
+    onSynced: ({ dir, skipped }) => landing.skipped(skipped, dir),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
     harnessToken: cfg.mcpToken,
     modelAuth: cfg.modelAuth,
@@ -2347,6 +2352,7 @@ export function createUnifiedGateway({
             : null;
         },
         outTainted: pullTainted,
+        onKept: (kept) => landing.kept(kept),
       })
     : null;
   if (doorConfig) {
@@ -2390,6 +2396,7 @@ export function createUnifiedGateway({
       hold: holdView,
       services: () => serviceTool?.view() ?? [],
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
+      unlanded: () => landing.unlanded(),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
       sessionToken: () => sessionToken,
       // As a start would offer it to `who`: the kernel's uid and its account, in this session's tenant.
@@ -2773,7 +2780,8 @@ export function createUnifiedGateway({
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (!channelLeaseId && out.event?.block_reason === "authority_changed" && readmitTurn()) out = await once();
-    return channelLeaseId ? out : waitOnHold(out, once);
+    if (!channelLeaseId) out = await waitOnHold(out, once);
+    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
   }
 
   // The writer revoked a lease of this turn because it no longer fit what is
