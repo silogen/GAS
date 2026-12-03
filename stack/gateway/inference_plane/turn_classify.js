@@ -109,13 +109,35 @@ function scoresDigest(jev) {
   }
 }
 
+// A follow-up that names no new work: every word is one of these, and one of
+// them asks to go on or says the approval came. Read alone, such a message
+// gives the selector nothing to pick a row by. Any other word (a verb, a file,
+// "not") makes it a prompt like any other.
+const GO_ON = new Set(["again", "retry", "continue", "proceed", "resume", "ahead", "going", "carry", "approved", "granted"]);
+const FOLLOW_UP_WORDS = new Set([
+  ...GO_ON,
+  "a", "an", "and", "approval", "approver", "been", "can", "could", "done", "go", "given", "has", "have",
+  "i", "i've", "is", "it", "it's", "its", "just", "keep", "may", "now", "ok", "okay", "on", "please", "should",
+  "so", "sure", "thank", "thanks", "that", "the", "then", "they", "this", "try", "was", "we", "we've", "yes",
+  "you",
+]);
+
+/** Does the developer's message name no new work ("try again", "the approver has approved it")? */
+export function namesNoNewWork(text) {
+  const words = String(text || "").toLowerCase().replace(/[’]/g, "'").match(/[a-z']+/g) ?? [];
+  if (!words.length || words.length > 20) return false;
+  return words.every((w) => FOLLOW_UP_WORDS.has(w)) && words.some((w) => GO_ON.has(w));
+}
+
 /**
  * Classify one user turn's prompt into a single envelope proposal.
  * `catalog` is the gateway's startup copy; null fails closed. Omitted, the
  * file at AXIS_CATALOG is read on every call. trace and lineage are the
  * turn's, for the DefenseClaw consult on the prompt.
- * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
- *   Fail-closed to ReadOnly on any error.
+ * @returns {Promise<{envelope, category, approval, egress, scores_digest, source, continuation}>}
+ *   Fail-closed to ReadOnly on any error. continuation: the prompt names no
+ *   new work (namesNoNewWork), and the gateway gives the turn the last one's
+ *   classification.
  */
 export async function classifyTurn(
   promptText,
@@ -138,6 +160,7 @@ export async function classifyTurn(
     decisions: [],
     task_digest: null,
     task_source: "chat",
+    continuation: false,
   };
   try {
     const prompt = String(promptText || "").trim();
@@ -173,6 +196,7 @@ export async function classifyTurn(
       task_source: "chat",
       consult: consultSummary(verdict),
       hidden_chars: hidden,
+      continuation: namesNoNewWork(state),
     };
   } catch (err) {
     return { ...failClosed, timed_out: isTimeout(err), unset: classifierUnset(env) };

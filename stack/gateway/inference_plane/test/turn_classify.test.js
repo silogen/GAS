@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifierUnset, classifyTurn, isTimeout, readOnlyWhy } from "../turn_classify.js";
+import { classifierUnset, classifyTurn, isTimeout, namesNoNewWork, readOnlyWhy } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -231,6 +231,44 @@ test("with the llm selector, a pick the cross-check does not confirm is held for
   } finally {
     __setLayaLoaderForTests(null);
   }
+});
+
+test("a follow-up that names no new work is a continuation; one that names any is not, and a failed classifier marks none", async () => {
+  for (const text of [
+    "The approver has approved it, please try again.",
+    "try again",
+    "Retry",
+    "ok, continue",
+    "go ahead",
+    "it's approved now, please proceed",
+    "keep going",
+    "carry on",
+    "the approval was granted, you can resume",
+  ]) {
+    assert.equal(namesNoNewWork(text), true, text);
+  }
+  for (const text of [
+    "",
+    "yes",
+    "thanks",
+    "push it now",
+    "try again and push it",
+    "don't try again",
+    "do not continue",
+    "continue with deleting the branch",
+    "bob approved it, try again",
+    "try the fix again",
+    `${"please ".repeat(20)}try again`,
+  ]) {
+    assert.equal(namesNoNewWork(text), false, text);
+  }
+  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  assert.equal((await classifyTurn("The approver has approved it, please try again.", env)).continuation, true);
+  assert.equal((await classifyTurn("apply the fix and patch the file", env)).continuation, false);
+  assert.equal((await classifyTurn("try again", {})).continuation, false, "fail closed");
+  const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+  assert.equal(buildTurnClassified(identity, { turn: 1 }, { continuation: true }).continuation, true);
+  assert.equal("continuation" in buildTurnClassified(identity, { turn: 1 }, { continuation: false }), false);
 });
 
 test("buildTurnClassified never carries prompt text; carries envelope + turn", () => {

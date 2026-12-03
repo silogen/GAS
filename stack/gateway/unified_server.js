@@ -2171,7 +2171,8 @@ export function createUnifiedGateway({
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
   // turn child so lineageOf / device ticks during this request see the new lease.
-  async function recordTurn(_session, turn, cls) {
+  async function recordTurn(_session, turn, proposed) {
+    const cls = followUp(turn, proposed);
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
     // A turn that runs ReadOnly though no catalog row made it so has no hold
@@ -2183,6 +2184,20 @@ export function createUnifiedGateway({
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
+    return cls;
+  }
+
+  // A follow-up that names no new work ("try again", "the approver has
+  // approved it") asks for what the turn before it asked for, whatever row the
+  // selector picked for it alone. carryTo and keepTo then decide, as for any
+  // turn, whether that turn's approval or lease still holds. A prompt the
+  // consult vetoed, or one that follows no classified turn, keeps its own.
+  function followUp(turn, cls) {
+    if (!cls?.continuation || cls.source === "fail_closed" || cls.category === "consult_veto" || currentTurn === turn) return cls;
+    const last = turnState.get(identity.session, currentTurn);
+    if (!last || last.source === "fail_closed") return cls;
+    log(`turn ${turn}: names no new work; asks for turn ${currentTurn}'s ${last.envelope} (${last.category || "?"}), not the selector's ${cls.envelope} (${cls.category || "?"})`);
+    return { ...last, task_digest: cls.task_digest, consult: cls.consult, hidden_chars: cls.hidden_chars, continuation: true, follows_turn: currentTurn };
   }
 
   // The FULL inference pipeline (router/frontier/lemonade/gpu/telemetry). On a
@@ -2727,8 +2742,8 @@ export function createUnifiedGateway({
     const info = extractRequest(reqBody);
     const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { catalog: gatewayCatalog, lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
-    await recordTurn(identity.session, classifyCounter, cls);
-    return { classified: true, turn: classifyCounter, envelope: cls.envelope };
+    const recorded = await recordTurn(identity.session, classifyCounter, cls);
+    return { classified: true, turn: classifyCounter, envelope: recorded.envelope };
   }
 
   // Tool plane: child is usually already minted at classify. Fallback mint

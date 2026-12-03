@@ -1998,7 +1998,14 @@ checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
 same label), `granted` (the label the turn got, null when it was not
 confirmed: the turn is then held for an approver, `approval`
 `require_approval`) and, when LAYA failed, `error`: the code or name of LAYA's error
-(such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
+(such as `ERR_MODULE_NOT_FOUND`), never its message. `continuation: true`
+when every word of the prompt is one of a short list that asks to go on or
+says the approval came ("try again", "the approver has approved it") and
+none names new work; omitted otherwise, and when the selector failed. The
+row keeps the selector's proposal, but the gateway gives such a turn the last
+turn's classification, so a pending or approved grant carries to it
+(`axis.approval.carried`, §3.12) whatever row the selector picked for the
+words alone. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9). A prompt whose system prompt and messages are those of the
 request that opened the current turn is a retry: it continues that turn and is

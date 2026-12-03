@@ -898,6 +898,55 @@ test("while pending, a \"try again\" keeps the hold, and the approval applies to
   });
 });
 
+test("approved Remediation, a follow-up that names no new work carries it whatever row the selector picks, and gets no push from that row", async () => {
+  const scoreAs = (env, scores) => {
+    const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+    const questions = Object.fromEntries(rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  };
+  const classified = (env) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT data FROM events WHERE event = 'llm.turn_classified' ORDER BY id").all().map((r) => JSON.parse(r.data));
+    } finally {
+      db.close();
+    }
+  };
+  await withApprover(
+    async ({ gw, env, approver, admin, approvalRows }) => {
+      const first = await gw.classifyRequest(newTurn("apply a remediation: patch the bug in prices.py"));
+      const held = await approveOnly(approver, admin);
+      assert.equal(held.category, "Remediation");
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      scoreAs(env, { Publish: 0.99 });
+      const next = await gw.classifyRequest(newTurn("The approver has approved it, please try again."));
+      assert.equal(next.envelope, "WriteCapable");
+      const after = await gw.runTool("echo again");
+      assert.equal(after.event.envelope, "WriteCapable");
+      assert.equal(after.event.lease_id, approved.event.lease_id);
+      assert.equal(approver.pending.size, 0, "no new approval");
+      const [carried] = carriedRows(approvalRows);
+      assert.deepEqual(
+        [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.category],
+        [held.approval_id, "approved", first.turn, next.turn, "Remediation"],
+      );
+      const proposal = classified(env).at(-1);
+      assert.deepEqual([proposal.category, proposal.continuation], ["Publish", true], "the ledger keeps what the selector picked");
+      const push = await gw.runTool(PUSH_OTHER_REF);
+      assert.notEqual(push.event.block_reason, "publish_mismatch", "Remediation's approval releases no push");
+      assert.equal(publishAuthority(gw), undefined);
+
+      await gw.classifyRequest(newTurn("push it to main"));
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal((await admin({ op: "list" })).pending[0].category, "Publish", "new work asks again");
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Remediation: 0.99 } }) },
+  );
+});
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
