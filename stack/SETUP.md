@@ -124,8 +124,19 @@ the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
 `/etc/gas/otelcol/splunk.token`, and a timer that runs `ship_otlp.mjs` every
 30 seconds as `gas-broker` (`SHIP_INTERVAL`, `SPLUNK_AO_SPANS`,
 `SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
-a private home. `--remove` takes it out and keeps the watermark. The HEC copy
-stays direct: `ship_ledger.mjs` sends to Splunk itself (TELEMETRY_CONTRACT §14).
+a private home. `--remove` takes it out and keeps the watermark.
+
+The same script installs the HEC copy when asked, and leaves it off
+otherwise: `GAS_SPLUNK_HEC=collector` sends it through the collector (its HEC
+receiver on `127.0.0.1:8088`, `COLLECTOR_HEC_PORT`), `GAS_SPLUNK_HEC=direct`
+straight to Splunk, each with `SPLUNK_HEC_URL` and `SPLUNK_HEC_TOKEN_FILE`
+(Splunk's HEC and its token), and a timer that runs `ship_ledger.mjs` as
+`gas-broker` on the same interval (`SPLUNK_INDEX`, `SPLUNK_SHIP_LAYERS`;
+`SPLUNK_SHIP_LAYERS=authority` for the authority rows and the authority log
+only). Direct, with `SPLUNK_HEC_ACK=1`, a row counts as shipped once Splunk
+indexed it; through the collector, once Splunk answered 200
+(TELEMETRY_CONTRACT §14). Rerunning with `GAS_SPLUNK_HEC=off` takes the HEC
+copy out and keeps its watermarks.
 
 **Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
 command, and the connector enforces the stricter verdict. The default,

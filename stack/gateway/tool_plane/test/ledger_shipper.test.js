@@ -185,6 +185,74 @@ test("ship_ledger.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting 
   }
 });
 
+function ledgerData(dbPath) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db.prepare("SELECT data FROM events ORDER BY id").all().map((r) => r.data);
+  } finally {
+    db.close();
+  }
+}
+
+test("with eventAsString each row goes as its stored bytes in a string, and each authority record as its serialised record", async () => {
+  const { hec, dbPath, splunk, cleanup } = await fixture();
+  try {
+    commit(dbPath, 4);
+    logLeases(dbPath, 3);
+    const db = new Database(dbPath);
+    db.prepare("UPDATE events SET data = ? WHERE id = 2").run(
+      JSON.stringify({ ...JSON.parse(db.prepare("SELECT data FROM events WHERE id = 2").get().data), zeta: 1, alpha: 0.10 }),
+    );
+    db.close();
+    const asString = { ...splunk, eventAsString: true };
+    assert.deepEqual(await shipLedger({ dbPath, splunk: asString, pageSize: 3, sinkOptions: fast }), { shipped: 4, watermark: 4, error: null });
+    assert.deepEqual(await shipAuthorityLog({ dbPath, splunk: asString, sinkOptions: fast }), { shipped: 3, seq: 3, error: null });
+    const sent = hec.envelopes("axis");
+    assert.ok(sent.every((e) => typeof e.event === "string"));
+    assert.deepEqual(sent.slice(0, 4).map((e) => e.event), ledgerData(dbPath), "each row's bytes, key order included");
+    assert.deepEqual(sent.slice(4).map((e) => e.event), logRows(dbPath).map((r) => JSON.stringify(authorityLogRecord(r))));
+    const rows = ledgerEvents(dbPath);
+    assert.deepEqual(sent.slice(0, 4).map((e) => [e.time, e.host]), rows.map((r) => [r.time, r.identity?.device_id]), "routing from the row");
+    assert.ok(sent.slice(4).every((e) => e.sourcetype === AUTHORITY_LOG_SOURCETYPE && e.source === "authority_log"));
+  } finally {
+    await cleanup();
+  }
+});
+
+test("ship_ledger.mjs through a collector on this host needs no token file and sends each row as a string; a collector off this host is refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ledger-shipper-"));
+  const hec = await startFakeHec({ tokens: { "gas-collector": { indexes: ["axis"], ack: true } } });
+  const dbPath = join(dir, "audit.db");
+  const run = (extra = {}) =>
+    new Promise((resolve) => {
+      const env = { PATH: process.env.PATH, AUDIT_DB: dbPath, SPLUNK_HEC_URL: hec.url, SPLUNK_HEC_VIA_COLLECTOR: "1", SPLUNK_HEC_ACK: "1", ...extra };
+      execFile(process.execPath, [SHIP], { env, encoding: "utf8" }, (error, _stdout, stderr) =>
+        resolve({ status: error ? error.code : 0, stderr }),
+      );
+    });
+  try {
+    commit(dbPath, 3);
+    logLeases(dbPath, 2);
+    const off = await run({ SPLUNK_HEC_URL: "http://splunk.example:8088" });
+    assert.equal(off.status, 2);
+    assert.match(off.stderr, /SPLUNK_HEC_VIA_COLLECTOR=1 needs SPLUNK_HEC_URL on this host/);
+    assert.equal(hec.eventRequests(), 0);
+
+    const ok = await run();
+    assert.equal(ok.status, 0, ok.stderr);
+    const sent = hec.envelopes("axis");
+    assert.deepEqual(sent.slice(0, 3).map((e) => e.event), ledgerData(dbPath));
+    assert.deepEqual(sent.slice(3).map((e) => e.event), logRows(dbPath).map((r) => JSON.stringify(authorityLogRecord(r))));
+
+    const direct = await run({ SPLUNK_HEC_VIA_COLLECTOR: "" });
+    assert.equal(direct.status, 2, "the direct route still needs Splunk's token file");
+    assert.match(direct.stderr, /SPLUNK_HEC_TOKEN_FILE is not set/);
+  } finally {
+    await hec.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 let leaseNo = 0;
 function logLeases(dbPath, count) {
   const db = new Database(dbPath);

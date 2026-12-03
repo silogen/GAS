@@ -2863,11 +2863,22 @@ ledger, which stays the record.
   Splunk down, the collector restarted), all 7,896 queued events were gone
   while the shipper's watermark said sent. Spans Splunk accepts and still rejects are logged by the
   collector, not reported back to the shipper.
-- **Not the HEC copy.** The ledger's HEC copy does not go through the
-  collector. Its `splunk_hec` receiver parses each event and its exporter
-  writes it out again with the keys reordered, so Splunk would no longer hold
-  the rows as written (on Halo, none of 7,896 envelopes kept their bytes), and
-  its acknowledgement means only that the collector has the event.
+- **The HEC copy, when asked.** `install_collector.sh` with
+  `GAS_SPLUNK_HEC=collector` sends the HEC copy through the same collector
+  (`direct`: straight to Splunk; `off`, the default: none). `ship_ledger.mjs`
+  then runs with `SPLUNK_HEC_VIA_COLLECTOR=1` and sends each row's `data` as a
+  JSON string rather than an object: the collector's `splunk_hec` receiver
+  decodes an object and its exporter writes it out with the keys re-sorted
+  (on Halo, all 8,146 envelopes), but passes a string through, so Splunk still
+  holds the rows as written (on Halo, all 7,896 events and authority records,
+  byte-identical, sourcetype, index, source and host as sent; the envelope
+  `time` re-written within a microsecond in 472). Passed through as above,
+  the collector answers only after Splunk has: with Splunk answering 503 the
+  shipper moved no watermark, and with the collector killed mid-run it had
+  claimed only what Splunk took, so the next run lost nothing (250 events
+  arrived twice). Its HEC exporter has no indexer acknowledgement, so through
+  the collector a row counts as shipped once Splunk answered 200; direct, with
+  `SPLUNK_HEC_ACK=1`, once Splunk indexed it.
 
 ## 15. The Claude Code hook stream (`claude_code.pretooluse`)
 

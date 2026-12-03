@@ -437,6 +437,7 @@ This two-process seam is locked at the code level by
 | `SPLUNK_HEC_URL` | _(unset)_ | HEC base URL the shipper sends to |
 | `SPLUNK_HEC_TOKEN_FILE` | _(unset)_ | file holding the main index's HEC token (never the token itself) |
 | `SPLUNK_HEC_ACK` | `0` | `1` when the token has indexer acknowledgement: a row counts as shipped once indexed |
+| `SPLUNK_HEC_VIA_COLLECTOR` | `0` | `1`: `SPLUNK_HEC_URL` is the Splunk OpenTelemetry Collector's HEC receiver on this host (`platforms/halo/install_collector.sh` with `GAS_SPLUNK_HEC=collector`), which holds Splunk's token, so `SPLUNK_HEC_TOKEN_FILE` is not needed; each row goes as a string so the collector passes its bytes on as written; a URL off this host is refused. A row then counts as shipped once Splunk answered 200, not once indexed |
 | `SPLUNK_SEARCH_URL` | _(unset)_ | Splunk's management API, for reading back |
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |

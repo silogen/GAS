@@ -16,12 +16,32 @@
 #     sudo COLLECTOR_TARGET=otlp COLLECTOR_OTLP_URL=http://127.0.0.1:3903/v1/traces bash stack/platforms/halo/install_collector.sh
 #   sudo bash stack/platforms/halo/install_collector.sh --remove
 #
+# The HEC copy of the ledger (splunk/ship_ledger.mjs) is off unless
+# GAS_SPLUNK_HEC names a route, with SPLUNK_HEC_URL and SPLUNK_HEC_TOKEN_FILE
+# for Splunk's HEC:
+#   GAS_SPLUNK_HEC=collector  through this collector: its splunk_hec receiver
+#                             on 127.0.0.1:COLLECTOR_HEC_PORT, passed through
+#                             to Splunk; each row goes as a string, so its
+#                             bytes arrive as written
+#   GAS_SPLUNK_HEC=direct     straight to Splunk, the token in /etc/gas/ship-hec
+#                             for gas-broker; with SPLUNK_HEC_ACK=1 (the
+#                             default) a row counts as shipped once Splunk has
+#                             indexed it
+#   GAS_SPLUNK_HEC=off        (default) no HEC copy; a rerun with off takes an
+#                             installed one out, its watermarks kept
+# Through the collector a row counts as shipped once Splunk answered 200: its
+# HEC exporter has no indexer acknowledgement. SPLUNK_SHIP_LAYERS=authority
+# sends only the authority rows and the authority log.
+#
 # Creates:
 #   user  gas-otelcol (no login) runs the collector
 #   /opt/gas/otelcol/otelcol-<version>  the release binary, sha256 pinned in versions.env
 #   /etc/gas/otelcol/collector.yaml     root:gas-otelcol 0640
 #   /etc/gas/otelcol/splunk.token       root:gas-otelcol 0640, the key without its line end
 #   systemd units gas-otelcol.service, gas-ship-otlp.service and gas-ship-otlp.timer
+#   with GAS_SPLUNK_HEC: gas-ship-hec.service and gas-ship-hec.timer, and Splunk's
+#   HEC token in /etc/gas/otelcol/hec.token (collector) or
+#   /etc/gas/ship-hec/hec.token, root:gas-broker 0640 (direct)
 #
 # The collector listens on 127.0.0.1:COLLECTOR_PORT (OTLP/HTTP) only.
 # gas-ship-otlp runs splunk/ship_otlp.mjs from this checkout every
@@ -42,7 +62,9 @@
 # Settings: COLLECTOR_PORT (4318), COLLECTOR_HEALTH_PORT (13133),
 # COLLECTOR_METRICS_PORT (8888), SHIP_INTERVAL (30s), SPLUNK_AO_SPANS (genai),
 # SPLUNK_AO_LAYERS (all), AUDIT_DB (/var/lib/gas-broker/audit.db), NODE (the
-# node on PATH).
+# node on PATH); for HEC: GAS_SPLUNK_HEC (off), SPLUNK_HEC_URL,
+# SPLUNK_HEC_TOKEN_FILE, SPLUNK_INDEX (axis), SPLUNK_SHIP_LAYERS (all),
+# SPLUNK_HEC_ACK (1, direct only), COLLECTOR_HEC_PORT (8088).
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -54,14 +76,21 @@ die(){ echo "FATAL: $*" >&2; exit 2; }
 
 OPT=/opt/gas/otelcol
 ETC=/etc/gas/otelcol
+HEC_ETC=/etc/gas/ship-hec
 UNITS=/etc/systemd/system
 
+remove_hec(){
+  systemctl disable --now gas-ship-hec.timer gas-ship-hec.service 2>/dev/null || true
+  rm -f "$UNITS/gas-ship-hec.timer" "$UNITS/gas-ship-hec.service" "$ETC/hec.token"
+  rm -rf "$HEC_ETC"
+}
 if [ "${1:-}" = "--remove" ]; then
+  remove_hec
   systemctl disable --now gas-ship-otlp.timer gas-ship-otlp.service gas-otelcol.service 2>/dev/null || true
   rm -f "$UNITS/gas-ship-otlp.timer" "$UNITS/gas-ship-otlp.service" "$UNITS/gas-otelcol.service"
   systemctl daemon-reload
   rm -rf "$ETC" "$OPT"
-  echo "removed the collector and the timer; the watermark beside the ledger is kept, so a reinstall resumes from it"
+  echo "removed the collector and the timers; the watermarks beside the ledger are kept, so a reinstall resumes from them"
   exit 0
 fi
 
@@ -106,14 +135,34 @@ case "$SPANS" in genai|all) ;; *) die "SPLUNK_AO_SPANS is genai or all" ;; esac
 word_ok "${LAYERS//,/}" || die "SPLUNK_AO_LAYERS is a comma-separated list of layers"
 [[ "$INTERVAL" =~ ^[0-9]+(s|min)$ ]] || die "SHIP_INTERVAL is like 30s or 5min"
 
+HEC="${GAS_SPLUNK_HEC:-off}"
+HEC_PORT="${COLLECTOR_HEC_PORT:-8088}"
+HEC_INDEX="${SPLUNK_INDEX:-axis}"
+HEC_LAYERS="${SPLUNK_SHIP_LAYERS:-all}"
+HEC_ACK="${SPLUNK_HEC_ACK:-1}"
+case "$HEC" in
+  off) ;;
+  collector|direct)
+    url_ok "${SPLUNK_HEC_URL:-}" || die "GAS_SPLUNK_HEC=$HEC needs SPLUNK_HEC_URL, Splunk's HEC (https://splunk.example:8088)"
+    HEC_BASE="${SPLUNK_HEC_URL%%/services/collector*}"; HEC_BASE="${HEC_BASE%/}"
+    [ -n "${SPLUNK_HEC_TOKEN_FILE:-}" ] && [ -r "$SPLUNK_HEC_TOKEN_FILE" ] || die "GAS_SPLUNK_HEC=$HEC needs SPLUNK_HEC_TOKEN_FILE, a readable file holding Splunk's HEC token"
+    [ -n "$(tr -d '\r\n' < "$SPLUNK_HEC_TOKEN_FILE")" ] || die "$SPLUNK_HEC_TOKEN_FILE is empty"
+    word_ok "$HEC_INDEX" || die "SPLUNK_INDEX is an index name (letters, digits, . _ -)"
+    word_ok "${HEC_LAYERS//,/}" || die "SPLUNK_SHIP_LAYERS is a comma-separated list of layers"
+    case "$HEC_ACK" in 0|1) ;; *) die "SPLUNK_HEC_ACK is 0 or 1" ;; esac ;;
+  *) die "GAS_SPLUNK_HEC is off, collector or direct" ;;
+esac
+
 id gas-broker >/dev/null 2>&1 || die "no gas-broker user: install the broker first (install_broker.sh or install_service_accounts.sh)"
 [ -f "$DB" ] || die "no ledger at $DB (set AUDIT_DB)"
 [ -n "$NODE" ] && [ -x "$NODE" ] || die "no node: set NODE to the node binary gas-broker should run"
 sudo -u gas-broker test -x "$NODE" || die "gas-broker cannot run $NODE: set NODE to one outside a private home"
 sudo -u gas-broker test -r "$STACK/splunk/ship_otlp.mjs" || die "gas-broker cannot read $STACK: install from a checkout outside a private home"
-for p in "$PORT" "$HEALTH_PORT" "$METRICS_PORT"; do
+ports=("$PORT" "$HEALTH_PORT" "$METRICS_PORT")
+[ "$HEC" = collector ] && ports+=("$HEC_PORT")
+for p in "${ports[@]}"; do
   if [ -n "$(ss -ltnH "sport = :$p" 2>/dev/null)" ] && ! systemctl is-active -q gas-otelcol.service; then
-    die "port $p is in use (set COLLECTOR_PORT, COLLECTOR_HEALTH_PORT or COLLECTOR_METRICS_PORT)"
+    die "port $p is in use (set COLLECTOR_PORT, COLLECTOR_HEALTH_PORT, COLLECTOR_METRICS_PORT or COLLECTOR_HEC_PORT)"
   fi
 done
 
@@ -145,20 +194,57 @@ if [ "$TARGET" != otlp ]; then
 else
   rm -f "$ETC/splunk.token"
 fi
+# $1 dir, $2 group: Splunk's HEC token there, without its line end
+hec_token(){
+  install -d -o root -g "$2" -m 0750 "$1"
+  local t; t="$(mktemp)"
+  tr -d '\r\n' < "$SPLUNK_HEC_TOKEN_FILE" > "$t"
+  install -o root -g "$2" -m 0640 "$t" "$1/hec.token"
+  rm -f "$t"
+}
+HEC_EXT="" HEC_RECEIVER="" HEC_EXPORTER="" HEC_PIPELINE=""
+case "$HEC" in
+  off) remove_hec ;;
+  direct)
+    rm -f "$ETC/hec.token"
+    hec_token "$HEC_ETC" gas-broker ;;
+  collector)
+    rm -rf "$HEC_ETC"
+    hec_token "$ETC" gas-otelcol
+    HEC_EXT="  ack:"
+    HEC_RECEIVER="  splunk_hec:
+    endpoint: 127.0.0.1:$HEC_PORT
+    ack:
+      extension: ack"
+    HEC_EXPORTER="  splunk_hec/splunk:
+    endpoint: \"$HEC_BASE/services/collector/event\"
+    token: \${file:$ETC/hec.token}
+    sending_queue:
+      enabled: false
+    retry_on_failure:
+      enabled: false"
+    HEC_PIPELINE="    logs:
+      receivers: [splunk_hec]
+      exporters: [splunk_hec/splunk]" ;;
+esac
 conf="$(mktemp)"
 cat > "$conf" <<EOF
 # Written by install_collector.sh; rerun it to change this.
 extensions:
   health_check:
     endpoint: 127.0.0.1:$HEALTH_PORT
-
+${HEC_EXT:+$HEC_EXT
+}
 receivers:
   otlp:
     protocols:
       http:
         endpoint: 127.0.0.1:$PORT
-
+${HEC_RECEIVER:+$HEC_RECEIVER
+}
 exporters:
+${HEC_EXPORTER:+$HEC_EXPORTER
+}
   otlp_http/splunk:
     traces_endpoint: "$ENDPOINT"
 ${HEADERS:+    headers:
@@ -180,11 +266,12 @@ service:
               prometheus:
                 host: 127.0.0.1
                 port: $METRICS_PORT
-  extensions: [health_check]
+  extensions: [health_check${HEC_EXT:+, ack}]
   pipelines:
     traces:
       receivers: [otlp]
       exporters: [otlp_http/splunk]
+${HEC_PIPELINE}
 EOF
 install -o root -g gas-otelcol -m 0640 "$conf" "$ETC/collector.yaml"
 rm -f "$conf"
@@ -246,6 +333,52 @@ Unit=gas-ship-otlp.service
 [Install]
 WantedBy=timers.target
 EOF
+if [ "$HEC" != off ]; then
+  if [ "$HEC" = collector ]; then
+    HEC_ENV="Environment=SPLUNK_HEC_URL=http://127.0.0.1:$HEC_PORT
+Environment=SPLUNK_HEC_VIA_COLLECTOR=1
+Environment=SPLUNK_HEC_ACK=1"
+  else
+    HEC_ENV="Environment=SPLUNK_HEC_URL=$HEC_BASE
+Environment=SPLUNK_HEC_TOKEN_FILE=$HEC_ETC/hec.token
+Environment=SPLUNK_HEC_ACK=$HEC_ACK"
+  fi
+  cat > "$UNITS/gas-ship-hec.service" <<EOF
+[Unit]
+Description=GAS: send the ledger's new rows to Splunk HEC ($HEC)
+After=gas-otelcol.service gas-broker.service
+${HEC_EXT:+Wants=gas-otelcol.service
+}
+[Service]
+Type=oneshot
+User=gas-broker
+Group=gas-broker
+UMask=0077
+Environment=AUDIT_DB=$DB
+$HEC_ENV
+Environment=SPLUNK_INDEX=$HEC_INDEX
+Environment=SPLUNK_SHIP_LAYERS=$HEC_LAYERS
+ExecStart=$NODE $STACK/splunk/ship_ledger.mjs
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=$(dirname "$DB")
+EOF
+  cat > "$UNITS/gas-ship-hec.timer" <<EOF
+[Unit]
+Description=GAS: send the ledger's new rows to Splunk HEC every $INTERVAL
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=$INTERVAL
+AccuracySec=1s
+Unit=gas-ship-hec.service
+
+[Install]
+WantedBy=timers.target
+EOF
+fi
 
 say "start"
 systemctl daemon-reload
@@ -259,7 +392,18 @@ WM="$DB.splunk-ao-shipped"
 systemctl start gas-ship-otlp.service || true
 journalctl -u gas-ship-otlp.service -n 3 --no-pager -o cat
 systemctl enable --now gas-ship-otlp.timer >/dev/null
+if [ "$HEC" != off ]; then
+  [ -f "$DB.splunk-shipped" ] && echo "HEC watermark $DB.splunk-shipped: $(cat "$DB.splunk-shipped")"
+  systemctl start gas-ship-hec.service || true
+  journalctl -u gas-ship-hec.service -n 3 --no-pager -o cat
+  systemctl enable --now gas-ship-hec.timer >/dev/null
+fi
 echo
 echo "collector:  127.0.0.1:$PORT -> $ENDPOINT   (journalctl -u gas-otelcol)"
 echo "shipper:    every $INTERVAL as gas-broker, spans $SPANS, layers $LAYERS   (journalctl -u gas-ship-otlp)"
-echo "counters:   curl -s 127.0.0.1:$METRICS_PORT/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent|exporter_send_failed)_spans'"
+case "$HEC" in
+  collector) echo "HEC:        every $INTERVAL, layers $HEC_LAYERS: 127.0.0.1:$HEC_PORT -> $HEC_BASE (index $HEC_INDEX; journalctl -u gas-ship-hec)" ;;
+  direct)    echo "HEC:        every $INTERVAL, layers $HEC_LAYERS: straight to $HEC_BASE (index $HEC_INDEX, ack $HEC_ACK; journalctl -u gas-ship-hec)" ;;
+  off)       echo "HEC:        off (GAS_SPLUNK_HEC=collector or direct turns it on)" ;;
+esac
+echo "counters:   curl -s 127.0.0.1:$METRICS_PORT/metrics | grep -E '^otelcol_(receiver_accepted|exporter_sent|exporter_send_failed)_(spans|log_records)'"

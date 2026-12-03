@@ -68,9 +68,10 @@ export function writeWatermark(path, id, eventId, layers) {
  * watermark cannot be used; a delivery failure is returned as `error`, with
  * the watermark left at the last page Splunk accepted.
  *
- * @param {{ dbPath: string, splunk: { url: string, token: string, index: string, ack?: boolean },
+ * @param {{ dbPath: string, splunk: { url: string, token: string, index: string, ack?: boolean, eventAsString?: boolean },
  *           statePath?: string, pageSize?: number, sinkOptions?: object, layers?: Set<string>|null }} args
  *   `layers`: ship only rows of these layers (null: every row, whatever its layer)
+ *   `splunk.eventAsString`: each row's `data` goes as a string, its bytes as stored
  * @returns {Promise<{ shipped: number, withheld?: number, watermark: number, error: string|null }>}
  *   `withheld`: rows of the layers left out, only when some are
  */
@@ -103,10 +104,10 @@ export async function shipLedger({ dbPath, splunk, statePath = watermarkPath(dbP
       const rows = page.all(watermark, pageSize);
       if (rows.length === 0) return result(null);
       const events = rows.map((row) => JSON.parse(row.data));
-      const sending = events.filter(keep);
+      const sending = rows.map((row, i) => [events[i], row.data]).filter(([event]) => keep(event));
       if (sending.length) {
         const sink = new SplunkHecSink({ ...splunk, ack: Boolean(splunk.ack), log: () => {}, ...sinkOptions });
-        for (const event of sending) sink.emit(event);
+        for (const [event, data] of sending) sink.emit(event, data);
         await sink.close();
         if (!sink.ok()) {
           return result(sink.health().lastError ?? "Splunk did not accept the events");
@@ -157,8 +158,9 @@ export function authorityLogRecord(row) {
  * used; a delivery failure is returned as `error`, with the watermark left at
  * the last page Splunk accepted.
  *
- * @param {{ dbPath: string, splunk: { url: string, token: string, index: string, ack?: boolean },
+ * @param {{ dbPath: string, splunk: { url: string, token: string, index: string, ack?: boolean, eventAsString?: boolean },
  *           statePath?: string, pageSize?: number, sinkOptions?: object }} args
+ *   `splunk.eventAsString`: each record goes as the string authorityLogRecord() serialises to
  * @returns {Promise<{ shipped: number, seq: number, absent?: true, error: string|null }>}
  *   `absent`: the ledger has no authority log
  */
