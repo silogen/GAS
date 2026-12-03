@@ -22,7 +22,8 @@
 //   tell(text)       `text` with what the model has not been told yet.
 //   unlanded()       the files no sync-back brought back, for the session door.
 //
-// At most MAX_NAMED files are named in a session.
+// At most MAX_NAMED files are named in a session, each with its control
+// characters shown as "?" and at most MAX_SHOWN characters of it.
 
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -30,6 +31,14 @@ import { join } from "node:path";
 const QUIET_DIRS = new Set([".git", ".claude", "node_modules", "__pycache__"]);
 const fold = (name) => name.toUpperCase().toLowerCase();
 const MAX_NAMED = 50;
+const MAX_SHOWN = 240;
+
+// The sandbox names the files, so a name may hold a newline that would forge a
+// line of the note, or an escape sequence for the developer's terminal.
+const shown = (text) => {
+  const s = String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?");
+  return s.length > MAX_SHOWN ? `${s.slice(0, MAX_SHOWN)}...` : s;
+};
 
 /** A skipped entry GAS keeps in the session by design: nobody is told. */
 function quiet(path) {
@@ -48,7 +57,7 @@ const WHY = {
 
 /** "path (why)" → { path, why }, or null for one nobody is told of. */
 export function skippedEntry(label) {
-  const m = /^(.*) \(([^()]+)\)$/.exec(String(label ?? ""));
+  const m = /^([\s\S]*) \(([^()]+)\)$/.exec(String(label ?? ""));
   if (!m) return null;
   const path = m[1].replace(/^\.\//, "");
   if (!path || quiet(path)) return null;
@@ -78,7 +87,9 @@ export function createLandingNotes() {
   const notLanded = new Map();
   const told = new Set();
 
-  function add(path, why, kind) {
+  function add(name, reason, kind) {
+    const path = shown(name);
+    const why = shown(reason);
     if (notLanded.get(path)?.why === why || (!notLanded.has(path) && notLanded.size >= MAX_NAMED)) return;
     notLanded.set(path, { why, kind });
     told.delete(path);
