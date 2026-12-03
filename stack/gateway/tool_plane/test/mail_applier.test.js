@@ -76,25 +76,25 @@ const linux = process.platform === "linux";
 
 test("catalog pins From and To; ticket index is the slot; To is not a grant field", () => {
   const row = normalizeEgress([
-    { audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com" },
+    { audience: "mail", slot: "ops-notice", from: "gas@example.com", to: "alice@example.com" },
   ])[0];
-  assert.equal(row.to, "alice@amd.com");
-  assert.equal(row.from, "gas@amd.com");
+  assert.equal(row.to, "alice@example.com");
+  assert.equal(row.from, "gas@example.com");
   assert.throws(() => normalizeEgress(["mail"]));
   assert.throws(() =>
-    normalizeEgress([{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com", smtp: "smtp://x" }]),
+    normalizeEgress([{ audience: "mail", slot: "ops-notice", from: "gas@example.com", to: "alice@example.com", smtp: "smtp://x" }]),
   );
   assert.throws(() =>
-    normalizeEgress([{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: ["a@amd.com", "b@amd.com"] }]),
+    normalizeEgress([{ audience: "mail", slot: "ops-notice", from: "gas@example.com", to: ["a@example.com", "b@example.com"] }]),
   );
   assert.throws(() =>
     normalizeEgress([
-      { audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com\r\nBcc: eve@amd.com" },
+      { audience: "mail", slot: "ops-notice", from: "gas@example.com", to: "alice@example.com\r\nBcc: eve@example.com" },
     ]),
   );
-  const slots = mailSlotsFromCatalog(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
-  assert.equal(slots.get("ops-notice").to, "alice@amd.com");
-  const mailEgress = [{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com" }];
+  const slots = mailSlotsFromCatalog(catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]));
+  assert.equal(slots.get("ops-notice").to, "alice@example.com");
+  const mailEgress = [{ audience: "mail", slot: "ops-notice", from: "gas@example.com", to: "alice@example.com" }];
   assert.equal(mailSlotOnLease(mailEgress, "ops-notice"), true);
   assert.equal(mailSlotOnLease(mailEgress, "other-notice"), false);
   assert.equal(mailSlotOnLease([], "ops-notice"), false);
@@ -103,14 +103,14 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
     { slot: "ops-notice" },
   );
   assert.equal(
-    canonicalDest({ dest: { slot: "ops-notice", to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }),
+    canonicalDest({ dest: { slot: "ops-notice", to: "alice@example.com" }, effect_type: EFFECT_TYPE.mailSend }),
     null,
   );
-  assert.equal(canonicalDest({ dest: { to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }), null);
+  assert.equal(canonicalDest({ dest: { to: "alice@example.com" }, effect_type: EFFECT_TYPE.mailSend }), null);
   assert.equal(freezeMail({ subject: "pub", body: "ok" }).reason, "bad_dest");
-  assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok", to: "eve@amd.com" }).reason, "to_not_allowed");
+  assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok", to: "eve@example.com" }).reason, "to_not_allowed");
   assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok", smtp: "smtp://x" }).reason, "smtp_not_allowed");
-  assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub\r\nBcc: eve@amd.com", body: "ok" }).reason, "usage");
+  assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub\r\nBcc: eve@example.com", body: "ok" }).reason, "usage");
   const frozen = freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok" });
   assert.equal(frozen.ok, true);
   assert.match(frozen.hash, /^sha256:/);
@@ -164,16 +164,16 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.match(serverSrc, /MAIL_APPLIER_HOLD_ROOT/);
   assert.match(serverSrc, /CONFIRM_PEER_UID/);
   assert.equal(existsSync(fileURLToPath(new URL("../../../shared/peercred.c", import.meta.url))), true);
-  const view = proposerView(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
-  assert.equal(JSON.stringify(view).includes("alice@amd.com"), false);
+  const view = proposerView(catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]));
+  assert.equal(JSON.stringify(view).includes("alice@example.com"), false);
 });
 
 test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async () => {
   const dir = await mailHoldDir("fx-mail-");
   const fake = await startFakeSmtp();
   const catalog = catalogFor([
-    ["ops-notice", "gas@amd.com", "alice@amd.com"],
-    ["other-notice", "gas@amd.com", "bob@amd.com"],
+    ["ops-notice", "gas@example.com", "alice@example.com"],
+    ["other-notice", "gas@example.com", "bob@example.com"],
   ]);
   const applier = await startMailApplier({
     catalog,
@@ -201,8 +201,8 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     assert.equal(fake.messages.length, 0);
     const wantDigest = holdDigest({
       slot: "ops-notice",
-      from: "gas@amd.com",
-      to: "alice@amd.com",
+      from: "gas@example.com",
+      to: "alice@example.com",
       subject: "pub",
       body: "hello-mail",
       grant_id: GRANT_A,
@@ -233,7 +233,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
       dest,
       subject: "pub",
       body: "hello-mail",
-      to: "eve@amd.com",
+      to: "eve@example.com",
       grant_id: GRANT_B,
       ticketSock: applier.ticketSock,
     });
@@ -253,7 +253,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     assert.equal(drained.length, 1);
     assert.equal(drained[0].status, MAIL_STATES.receipted);
     assert.equal(fake.messages.length, 1);
-    assert.equal(fake.messages[0].to.join(","), "alice@amd.com");
+    assert.equal(fake.messages[0].to.join(","), "alice@example.com");
     assert.equal(fake.messages[0].to.length, 1);
     assert.match(fake.messages[0].data, /hello-mail/);
     assert.equal(existsSync(join(applier.dirs.receipted, GRANT_A)), true);
@@ -335,10 +335,10 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     }
 
     const log = readFileSync(join(applier.holdRoot, "log"), "utf8");
-    assert.equal(log.includes("eve@amd.com"), false);
+    assert.equal(log.includes("eve@example.com"), false);
     const leaves = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
     for (const leaf of leaves) {
-      if (leaf.to) assert.equal(["alice@amd.com", "bob@amd.com"].includes(leaf.to), true);
+      if (leaf.to) assert.equal(["alice@example.com", "bob@example.com"].includes(leaf.to), true);
       if (leaf.digest) assert.match(leaf.digest, /^[a-f0-9]{64}$/);
       if (leaf.grant_id) assert.match(leaf.grant_id, /^[a-f0-9]{64}$/);
     }
@@ -363,7 +363,7 @@ test("attempting is quarantined on rescan and never resent", async () => {
   const dir = await mailHoldDir("fx-mail-q-");
   const holdRoot = join(dir, "hold");
   const fake1 = await startFakeSmtp();
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const first = await startMailApplier({
     catalog,
     smtp: { host: fake1.host, port: fake1.port },
@@ -412,7 +412,7 @@ test("attempting is quarantined on rescan and never resent", async () => {
 test("fake SMTP hang after the dot is smtp_indeterminate; 5xx quarantines", async () => {
   const dir = await mailHoldDir("fx-mail-smtp-");
   const hang = await startFakeSmtp({ hangAfterDot: true });
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const hanging = await startMailApplier({
     catalog,
     smtp: { host: hang.host, port: hang.port },
@@ -579,7 +579,7 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
   const dir = await mailHoldDir("fx-mail-exec-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -610,7 +610,7 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
 });
 
 test("start without smtp fails; extra apply keys and applied status are refused", async () => {
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   await assert.rejects(() => startMailApplier({ catalog }), /no_smtp/);
   const dir = await mailHoldDir("fx-mail-keys-");
   const fake = await startFakeSmtp();
@@ -655,7 +655,7 @@ test("FIFO named as grant_id is not_a_file and does not hang", { skip: !linux },
   const dir = await mailHoldDir("fx-mail-fifo-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -688,7 +688,7 @@ test("nlink > 1 hold file is not_a_file", { skip: !linux }, async () => {
   const dir = await mailHoldDir("fx-mail-nlink-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -723,7 +723,7 @@ test("thirty concurrent same grant_id: one O_EXCL create, all replay held", asyn
   const dir = await mailHoldDir("fx-mail-cas-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -755,7 +755,7 @@ test("thirty concurrent same grant_id: one O_EXCL create, all replay held", asyn
 test("late confirm of an expired hold fails; leftover held is not swept", async () => {
   const dir = await mailHoldDir("fx-mail-late-");
   const holdRoot = join(dir, "hold");
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const fake1 = await startFakeSmtp();
   const first = await startMailApplier({
     catalog,
@@ -797,8 +797,8 @@ test("late confirm of an expired hold fails; leftover held is not swept", async 
       grant_id: GRANT_A,
       digest: holdDigest({
         slot: "ops-notice",
-        from: "gas@amd.com",
-        to: "alice@amd.com",
+        from: "gas@example.com",
+        to: "alice@example.com",
         subject: "pub",
         body: "late",
         grant_id: GRANT_A,
@@ -820,7 +820,7 @@ test("editing hold bytes without the digest fails confirm", async () => {
   const dir = await mailHoldDir("fx-mail-edit-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -853,7 +853,7 @@ test("editing hold bytes without the digest fails confirm", async () => {
 test("SMTP drop before the terminator is not_sent and returns to confirmed", async () => {
   const dir = await mailHoldDir("fx-mail-nosend-");
   const drop = await startFakeSmtp({ resetAfterRcpt: true });
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const dropping = await startMailApplier({
     catalog,
     smtp: { host: drop.host, port: drop.port },
@@ -887,7 +887,7 @@ test("applyMail requires ledger grant_id; valid_until above the descriptor ceili
   const dir = await mailHoldDir("fx-mail-gid-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
-    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
     smtp: { host: fake.host, port: fake.port },
     holdMs: 0,
     holdRoot: join(dir, "hold"),
@@ -914,7 +914,7 @@ test("applyMail requires ledger grant_id; valid_until above the descriptor ceili
 });
 
 test("CONFIRM_PEER_UID is required; a mismatched peer is not confirm", async () => {
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const dir = await mailHoldDir("fx-mail-peer-");
   const fake = await startFakeSmtp();
   const saved = process.env.CONFIRM_PEER_UID;
@@ -967,7 +967,7 @@ test("CONFIRM_PEER_UID is required; a mismatched peer is not confirm", async () 
 
 test("second start on a live hold root is hold_root_in_use", { skip: !linux }, async () => {
   const dir = await mailHoldDir("fx-mail-inuse-");
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const fake = await startFakeSmtp();
   const first = await startMailApplier({
     catalog,
@@ -998,7 +998,7 @@ test("second start on a live hold root is hold_root_in_use", { skip: !linux }, a
 test("mail hop: one applier per hold root, two names repaired, registry is not followed", { skip: !linux }, async () => {
   const dir = await mailHoldDir("fx-mail-root-");
   const fake = await startFakeSmtp();
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const smtp = { host: fake.host, port: fake.port };
   const root = join(dir, "hold");
   const until = Math.floor(Date.now() / 1000) + 3600;
@@ -1048,7 +1048,7 @@ test("mail hop: one applier per hold root, two names repaired, registry is not f
 test("unordered two names quarantine, they are not sent", { skip: !linux }, async () => {
   const dir = await mailHoldDir("fx-mail-unordered-");
   const fake = await startFakeSmtp();
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const smtp = { host: fake.host, port: fake.port };
   const root = join(dir, "hold");
   try {
@@ -1092,7 +1092,7 @@ test("hold root that is a symlink is hold_root_not_private", { skip: !linux }, a
     await assert.rejects(
       () =>
         startMailApplier({
-          catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+          catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
           smtp: { host: fake.host, port: fake.port },
           holdRoot: link,
         }),
@@ -1107,7 +1107,7 @@ test("hold root that is a symlink is hold_root_not_private", { skip: !linux }, a
 test("4xx RCPT is not_sent and returns to confirmed", async () => {
   const dir = await mailHoldDir("fx-mail-4xx-");
   const greylist = await startFakeSmtp({ rcptCode: 450 });
-  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const catalog = catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]);
   const applier = await startMailApplier({
     catalog,
     smtp: { host: greylist.host, port: greylist.port },
@@ -1143,7 +1143,7 @@ test("a hold root too deep for a unix socket path is hold_root_path_too_long", {
   try {
     await assert.rejects(
       startMailApplier({
-        catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+        catalog: catalogFor([["ops-notice", "gas@example.com", "alice@example.com"]]),
         smtp: { host: fake.host, port: fake.port },
         holdMs: 0,
         holdRoot: join(dir, "d".repeat(120)),

@@ -42,7 +42,7 @@ async function mailHoldDir(prefix) {
   return mkdtemp(join(HOLD_BASE, prefix));
 }
 
-function catalogFor(to = "alice@amd.com") {
+function catalogFor(to = "alice@example.com") {
   return {
     source: "test",
     rows: [
@@ -53,7 +53,7 @@ function catalogFor(to = "alice@amd.com") {
         envelope: "WriteCapable",
         authority_boundary: true,
         approval: "require_approval",
-        egress: [{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to, scopes: ["mail.send"] }],
+        egress: [{ audience: "mail", slot: "ops-notice", from: "gas@example.com", to, scopes: ["mail.send"] }],
       },
     ],
   };
@@ -87,7 +87,7 @@ test("CLOSED: caller To / SMTP / extra keys cannot steer the relay", async () =>
   const { fake, applier } = await boot(dir);
   try {
     assert.equal(
-      (await applyMail({ dest: { slot: "ops-notice" }, subject: "p", body: "b", to: "eve@amd.com", grant_id: GRANT, ticketSock: applier.ticketSock })).reason,
+      (await applyMail({ dest: { slot: "ops-notice" }, subject: "p", body: "b", to: "eve@example.com", grant_id: GRANT, ticketSock: applier.ticketSock })).reason,
       "to_not_allowed",
     );
     const tkt = await issueMailTicket(applier.ticketSock, "ops-notice");
@@ -110,7 +110,7 @@ test("CLOSED: SMTP DATA terminator in body is usage; leading-dot lines are stuff
     const inject = await applyMail({
       dest: { slot: "ops-notice" },
       subject: "pub",
-      body: "hello\r\n.\r\nRCPT TO:<eve@amd.com>\r\nDATA\r\n\r\nsmuggled",
+      body: "hello\r\n.\r\nRCPT TO:<eve@example.com>\r\nDATA\r\n\r\nsmuggled",
       grant_id: GRANT,
       ticketSock: applier.ticketSock,
     });
@@ -126,9 +126,9 @@ test("CLOSED: SMTP DATA terminator in body is usage; leading-dot lines are stuff
     await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_B, digest: held.digest });
     await applier.drain();
     const recipients = fake.messages.flatMap((m) => m.to);
-    assert.equal(recipients.includes("eve@amd.com"), false);
+    assert.equal(recipients.includes("eve@example.com"), false);
     assert.equal(fake.messages.length, 1);
-    assert.equal(fake.messages[0].to.join(","), "alice@amd.com");
+    assert.equal(fake.messages[0].to.join(","), "alice@example.com");
     assert.match(fake.messages[0].data, /\r\n\.\.hidden/);
   } finally {
     await applier.close();
@@ -262,7 +262,7 @@ test("NOTE: catalog swap does not rewrite a confirmed hold (freeze-at-reserve)",
   const holdRoot = join(dir, "hold");
   const fake1 = await startFakeSmtp();
   const first = await startMailApplier({
-    catalog: catalogFor("alice@amd.com"),
+    catalog: catalogFor("alice@example.com"),
     smtp: { host: fake1.host, port: fake1.port },
     holdMs: 0,
     holdRoot,
@@ -283,7 +283,7 @@ test("NOTE: catalog swap does not rewrite a confirmed hold (freeze-at-reserve)",
   }
   const fake2 = await startFakeSmtp();
   const second = await startMailApplier({
-    catalog: catalogFor("bob@amd.com"),
+    catalog: catalogFor("bob@example.com"),
     smtp: { host: fake2.host, port: fake2.port },
     holdMs: 0,
     holdRoot,
@@ -292,7 +292,7 @@ test("NOTE: catalog swap does not rewrite a confirmed hold (freeze-at-reserve)",
   try {
     const drained = await second.drain();
     assert.equal(drained[0]?.status, MAIL_STATES.receipted);
-    assert.equal(fake2.messages[0].to.join(","), "alice@amd.com");
+    assert.equal(fake2.messages[0].to.join(","), "alice@example.com");
   } finally {
     await second.close();
     await fake2.close();
