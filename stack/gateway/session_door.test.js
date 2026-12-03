@@ -47,7 +47,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, classification = undefined, listWork = undefined, workEnded = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, deskMcp = null, hold = undefined, classification = undefined, listWork = undefined, workEnded = undefined, endsWithHarness = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -74,6 +74,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     ...(classification ? { classification } : {}),
     ...(listWork ? { listWork } : {}),
     ...(workEnded ? { workEnded } : {}),
+    endsWithHarness,
   });
   await door.listen();
   try {
@@ -301,6 +302,19 @@ test("both answers list the outside servers the session goes without until its u
     },
     { signinRequired: () => needed },
   );
+});
+
+test("both answers say ends_with_harness only when the session ends with its harness", async () => {
+  for (const endsWithHarness of [false, true]) {
+    await withDoor(
+      async ({ kernel, ask }) => {
+        kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+        assert.equal((await ask(true)).body.ends_with_harness, endsWithHarness || undefined);
+        assert.equal((await ask(false)).body.ends_with_harness, endsWithHarness || undefined);
+      },
+      { endsWithHarness },
+    );
+  }
 });
 
 test("both answers carry the current turn's hold while there is one", async () => {
@@ -1253,6 +1267,62 @@ test("the session sandbox (and with it a guest harness) boots when the session g
     r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
     assert.ok(r.body.lease_id);
     assert.equal(warms, 1, "the start that bound the work booted it");
+  } finally {
+    for (const g of open) await g.close().catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("a gateway with its harness on a terminal ends its session with the harness only under GAS_SESSION_ENDS_WITH_HARNESS=on, and its door says so", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-ends-"));
+  const base = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+    SANDBOX_SOCKET: join(dir, "helper.sock"),
+    HARNESS_IN_VM: "1",
+    GATEWAY_CHANNEL: "1",
+    HARNESS_TTY: "1",
+    HARNESS_ARGV: JSON.stringify(["/harness/bin/claude"]),
+    GAS_UNGOVERNED_TOOLS: "refuse",
+  };
+  const open = [];
+  try {
+    const answerOf = async (session, env, onHarnessEnded) => {
+      const kernel = fakeKernel();
+      kernel.set({ uid: 1001, gid: 1001, pid: 950 });
+      const gw = createUnifiedGateway({
+        env: { ...base, ...env, AXIS_SESSION: session, GATEWAY_SESSION_DOOR: doorPath(mkdtempSync(join(dir, "door-"))) },
+        exec: okExec,
+        sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+        ...(onHarnessEnded ? { onHarnessEnded } : {}),
+      });
+      open.push(gw);
+      if (gw.sandbox) gw.sandbox.warm = async () => null;
+      await gw.door.listen();
+      const started = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      return started.body;
+    };
+    const ended = () => {};
+    assert.equal((await answerOf("gw-ends", { GAS_SESSION_ENDS_WITH_HARNESS: "on" }, ended)).ends_with_harness, true);
+    assert.equal((await answerOf("gw-stays", {}, ended)).ends_with_harness, undefined, "off by default: a dev run keeps its gateway");
+    assert.equal(
+      (await answerOf("gw-nobody", { GAS_SESSION_ENDS_WITH_HARNESS: "on" }, null)).ends_with_harness,
+      undefined,
+      "with no one to end the process, the session does not say it ends",
+    );
+    const host = await answerOf("gw-host", { GAS_SESSION_ENDS_WITH_HARNESS: "on", HARNESS_IN_VM: "0", HARNESS_TTY: "0", GATEWAY_CHANNEL: "0" }, ended);
+    assert.equal(host.ends_with_harness, undefined, "no harness on a terminal, nothing to end with");
   } finally {
     for (const g of open) await g.close().catch(() => {});
     try {

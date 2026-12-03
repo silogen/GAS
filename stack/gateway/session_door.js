@@ -88,6 +88,10 @@
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
+// Both answers say `ends_with_harness: true` when the session ends once the
+// harness on the door's terminal exits (GAS_SESSION_ENDS_WITH_HARNESS): the
+// next start then reaches a new gateway, with a new session.
+//
 // They also carry `services` [{ service_id, url, lease_id, opened_at }]: the
 // services open_service opened (gateway/service_tool.js), each with its link,
 // which carries the service's token. Only the uid that started the session
@@ -592,6 +596,7 @@ export function createSessionDoor({
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  endsWithHarness = false,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -636,6 +641,7 @@ export function createSessionDoor({
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
       ...(open?.length ? { services: open } : {}),
+      ...(endsWithHarness ? { ends_with_harness: true } : {}),
     };
   }
 

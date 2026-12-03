@@ -67,7 +67,16 @@ door_ready(){
     fi
     die "$(id -un) is not the desk user (group gas-session): the session door is the desk user's"
   fi
-  [ -S "$DOOR" ] || die "no session door at $DOOR: gas-gateway is $(systemctl is-active gas-gateway.service 2>/dev/null || echo "not installed") (journalctl -u gas-gateway)"
+  # A gateway whose harness exited is replaced by a new one, which has no door for a few seconds.
+  local i state
+  for i in $(seq 1 60); do
+    [ -S "$DOOR" ] && return
+    state="$(systemctl is-active gas-gateway.service 2>/dev/null || true)"
+    case "$state" in activating | active) ;; *) break ;; esac
+    [ "$i" -gt 1 ] || echo "gas: gas-gateway is starting a new session: waiting for its door" >&2
+    sleep 0.5
+  done
+  die "no session door at $DOOR: gas-gateway is $(systemctl is-active gas-gateway.service 2>/dev/null || echo "not installed") (journalctl -u gas-gateway)"
 }
 
 cmd="${1:-}"

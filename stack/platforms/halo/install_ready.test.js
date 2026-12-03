@@ -98,6 +98,14 @@ test("the installer waits for DefenseClaw /health before it starts the gateway",
   assert.match(text, /not_ready gas-policy/);
 });
 
+test("the gateway's unit ends the session with a terminal harness and starts a new gateway after it", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const unit = text.slice(text.indexOf('cat > "$UNITS/gas-gateway.service" <<EOF'), text.indexOf("systemctl daemon-reload", text.indexOf('cat > "$UNITS/gas-gateway.service"')));
+  assert.match(unit, /\[ "\$HARNESS" != vm \] \|\| echo "Environment=GAS_SESSION_ENDS_WITH_HARNESS=on"/);
+  assert.match(unit, /^Restart=always$/m, "a clean exit, the session ended with its harness, starts a new gateway");
+  assert.doesNotMatch(unit, /^Restart=on-failure$/m);
+});
+
 test("the installer checks the new tree against the manifest before it changes anything, for every profile", () => {
   const text = readFileSync(INSTALL, "utf8");
   const verifyAt = text.indexOf('"$STACK/scripts/verify_authority_manifest.mjs"');

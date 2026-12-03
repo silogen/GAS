@@ -786,6 +786,15 @@ changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
 
+When Claude Code exits while you are attached (`/exit`, Ctrl-D, or it ends on
+its own), the session ends with it: the gateway syncs the work back, records
+the session's end and exits, and systemd starts a new gateway, with a new
+session (the unit's `Restart=always`, and `GAS_SESSION_ENDS_WITH_HARNESS=on`
+with the install's harness on a terminal). A few seconds later, `gas claude
+--new-work` starts new work and `gas claude --resume <root>` goes back to the
+work you left (`gas work` lists it); neither needs root. A harness that exits
+while no terminal is attached does not end the session.
+
 Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
 `gas claude` says so, and by whom for a stop. That gateway takes no other
 work: restart it (`sudo systemctl restart gas-gateway`) for a new session.
