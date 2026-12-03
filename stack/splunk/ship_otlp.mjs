@@ -20,7 +20,10 @@
 //   SPLUNK_AO_API_KEY_FILE     sent as Splunk-AO-API-Key
 //   SPLUNK_AO_O11Y_TOKEN_FILE  sent as X-SF-Token (Observability Cloud)
 // SPLUNK_AO_PROJECT and SPLUNK_AO_AGENT_STREAM are sent as `project` and
-// `agentstream`. SPLUNK_AO_LAYERS: the layers of the record to send
+// `agentstream`. SPLUNK_AO_VIA_COLLECTOR=1: SPLUNK_AO_OTLP_URL is an
+// OpenTelemetry Collector on this host (platforms/halo/install_collector.sh),
+// which holds the key and adds those headers itself, so none of the three is
+// needed here; a URL off this host is refused. SPLUNK_AO_LAYERS: the layers of the record to send
 // (shared/trace_layers.js), all by default. SPLUNK_AO_SPANS: `genai` (the
 // default) sends only the span types Agent Observability documents (agent,
 // model call, tool call); `all` also sends every other traced row (results,
@@ -47,6 +50,17 @@ const url = env.SPLUNK_AO_OTLP_URL ? trim(env.SPLUNK_AO_OTLP_URL)
 if (!/^https?:\/\/[^/]+/.test(url)) {
   problems.push("set SPLUNK_AO_OTLP_URL, SPLUNK_AO_CONSOLE_URL or SPLUNK_AO_REALM to an http(s) receiver");
 }
+const viaCollector = env.SPLUNK_AO_VIA_COLLECTOR === "1";
+const onThisHost = (u) => {
+  try {
+    return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(u).hostname);
+  } catch {
+    return false;
+  }
+};
+if (viaCollector && !(env.SPLUNK_AO_OTLP_URL && onThisHost(url))) {
+  problems.push("SPLUNK_AO_VIA_COLLECTOR=1 needs SPLUNK_AO_OTLP_URL on this host, e.g. http://127.0.0.1:4318/v1/traces");
+}
 const headers = {};
 const keys = [["SPLUNK_AO_API_KEY_FILE", "splunk-ao-api-key"], ["SPLUNK_AO_O11Y_TOKEN_FILE", "x-sf-token"]];
 for (const [name, header] of keys) {
@@ -57,12 +71,12 @@ for (const [name, header] of keys) {
     problems.push(e.message);
   }
 }
-if (!keys.some(([name]) => env[name])) {
+if (!viaCollector && !keys.some(([name]) => env[name])) {
   problems.push("set SPLUNK_AO_API_KEY_FILE or SPLUNK_AO_O11Y_TOKEN_FILE; the key is read from a file, never from the environment");
 }
 for (const [name, header] of [["SPLUNK_AO_PROJECT", "project"], ["SPLUNK_AO_AGENT_STREAM", "agentstream"]]) {
   if (env[name]) headers[header] = env[name];
-  else problems.push(`${name} is not set`);
+  else if (!viaCollector) problems.push(`${name} is not set`);
 }
 let layers = null;
 try {

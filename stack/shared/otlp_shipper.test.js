@@ -390,3 +390,31 @@ test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it
     await cleanup();
   }
 });
+
+test("through a collector on this host, ship_otlp.mjs needs no key, project or agent stream and sends none; a collector off this host is refused", async () => {
+  const { rx, dbPath, cleanup } = await fixture();
+  const run = (extra = {}) =>
+    new Promise((resolve) => {
+      const env = { PATH: process.env.PATH, AUDIT_DB: dbPath, SPLUNK_AO_OTLP_URL: rx.url, SPLUNK_AO_VIA_COLLECTOR: "1", SPLUNK_AO_SPANS: "all", ...extra };
+      execFile(process.execPath, [SHIP], { env, encoding: "utf8" }, (error, _stdout, stderr) => resolve({ status: error ? error.code : 0, stderr }));
+    });
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    for (const url of [rx.url.replace("127.0.0.1", "203.0.113.7"), "not a url"]) {
+      const off = await run({ SPLUNK_AO_OTLP_URL: url });
+      assert.deepEqual([off.status, /SPLUNK_AO_VIA_COLLECTOR=1 needs SPLUNK_AO_OTLP_URL on this host/.test(off.stderr)], [2, true], url);
+    }
+    const realm = await run({ SPLUNK_AO_OTLP_URL: "", SPLUNK_AO_REALM: "us1" });
+    assert.equal(realm.status, 2, "a realm is Splunk's, not a collector on this host");
+    assert.equal(rx.got.length, 0);
+
+    const ok = await run();
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stderr, /sent 3 span\(s\)/);
+    const { headers } = rx.got.at(-1);
+    assert.deepEqual([headers["splunk-ao-api-key"], headers["x-sf-token"], headers.project, headers.agentstream], [undefined, undefined, undefined, undefined],
+      "the collector adds them");
+  } finally {
+    await cleanup();
+  }
+});

@@ -115,6 +115,18 @@ as OpenTelemetry spans (TELEMETRY_CONTRACT §14): `SPLUNK_AO_CONSOLE_URL` (or
 and `SPLUNK_AO_AGENT_STREAM`. It keeps its own watermark, so it runs beside
 `ship_ledger.mjs`, as the same user.
 
+To send them live through the Splunk OpenTelemetry Collector instead, run
+`sudo COLLECTOR_TARGET=o11y SPLUNK_REALM=<realm> SPLUNK_TOKEN_FILE=<file> bash platforms/halo/install_collector.sh`
+(`COLLECTOR_TARGET=ao` with `SPLUNK_AO_CONSOLE_URL`, `SPLUNK_AO_PROJECT` and
+`SPLUNK_AO_AGENT_STREAM` for Agent Observability; `COLLECTOR_TARGET=otlp` with
+`COLLECTOR_OTLP_URL` for any OTLP receiver, such as a local Tempo). It runs
+the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
+`/etc/gas/otelcol/splunk.token`, and a timer that runs `ship_otlp.mjs` every
+30 seconds as `gas-broker` (`SHIP_INTERVAL`, `SPLUNK_AO_SPANS`,
+`SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
+a private home. `--remove` takes it out and keeps the watermark. The HEC copy
+stays direct: `ship_ledger.mjs` sends to Splunk itself (TELEMETRY_CONTRACT §14).
+
 **Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
 command, and the connector enforces the stricter verdict. The default,
 `defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The

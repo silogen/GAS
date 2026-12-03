@@ -2851,6 +2851,23 @@ ledger, which stays the record.
   The key from a file: `SPLUNK_AO_API_KEY_FILE` (header `Splunk-AO-API-Key`)
   or `SPLUNK_AO_O11Y_TOKEN_FILE` (`X-SF-Token`). `SPLUNK_AO_PROJECT` and
   `SPLUNK_AO_AGENT_STREAM` go as `project` and `agentstream`.
+- **Through the Splunk OpenTelemetry Collector.** `platforms/halo/install_collector.sh`
+  runs the collector on `127.0.0.1` and a timer that runs `ship_otlp.mjs` as
+  `gas-broker` with `SPLUNK_AO_VIA_COLLECTOR=1` and `SPLUNK_AO_OTLP_URL` on
+  this host. The collector holds the key and adds the headers above itself;
+  the shipper needs none of them, and refuses a collector URL off this host.
+  The collector is configured to pass each request through (no queue, no
+  batching, no retry of its own), so its receiver answers only once Splunk
+  has, and the watermark moves only for spans Splunk took. With its default
+  queue it acknowledges what it has only queued: on Halo (its HEC receiver,
+  Splunk down, the collector restarted), all 7,896 queued events were gone
+  while the shipper's watermark said sent. Spans Splunk accepts and still rejects are logged by the
+  collector, not reported back to the shipper.
+- **Not the HEC copy.** The ledger's HEC copy does not go through the
+  collector. Its `splunk_hec` receiver parses each event and its exporter
+  writes it out again with the keys reordered, so Splunk would no longer hold
+  the rows as written (on Halo, none of 7,896 envelopes kept their bytes), and
+  its acknowledgement means only that the collector has the event.
 
 ## 15. The Claude Code hook stream (`claude_code.pretooluse`)
 
