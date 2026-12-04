@@ -103,7 +103,7 @@ test("get-gas.sh refuses an existing --dir and a version that is not vX.Y.Z", { 
   assert.match(r.stderr, /--from needs --version/);
 });
 
-// A gh that serves rel as the release, GH_RELEASES as the release list (or
+// A gh that serves rel's files as the release, GH_RELEASES as the release list (or
 // GH_RELEASES_PAGES, its pages), and answers attestation verify with
 // GH_ATTEST_RC; each call is a line of GH_LOG. As gh does, the list is its
 // first page unless --paginate, which runs --jq on each page in turn, and
@@ -152,6 +152,31 @@ test("get-gas.sh from a release unpacks only an archive with release.yml's prove
   assert.match(verify, / --signer-workflow silogen\/GAS\/\.github\/workflows\/release\.yml /);
   assert.match(verify, / --source-ref refs\/tags\/v0\.1\.0 /);
   assert.match(verify, / --deny-self-hosted-runners$/);
+  assert.match(r.gh, /^release download v0\.1\.0 .* -p gas-v0\.1\.0\.sigstore\.json /m);
+  assert.match(verify, / -R silogen\/GAS --limit 1000 /, "a release without a bundle: GitHub's newest 1000, not gh's default 30");
+  assert.doesNotMatch(verify, /--bundle/);
+
+  writeFileSync(join(rel, "gas-v0.1.0.sigstore.json"), "{}\n");
+  r = getRelease(join(dir, "bundled"));
+  assert.equal(r.status, 0, r.stderr);
+  const bundled = r.gh.split("\n").find((l) => l.startsWith("attestation verify ") && !l.includes("--help"));
+  assert.match(bundled, / -R silogen\/GAS --bundle \S+\/gas-v0\.1\.0\.sigstore\.json --signer-workflow /, "the release's own bundle");
+  assert.doesNotMatch(bundled, /--limit/);
+  r = getRelease(join(dir, "badbundle"), { GH_ATTEST_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.equal(r.gh.split("\n").filter((l) => l.startsWith("attestation verify ") && !l.includes("--help")).length, 1,
+    "a bundle that fails is not retried as a lookup");
+  assert.ok(!existsSync(join(dir, "badbundle")));
+  rmSync(join(rel, "gas-v0.1.0.sigstore.json"));
+
+  const later = join(dir, "later");
+  mkdirSync(later);
+  const getLater = fakeGh(later, release(later, "v0.2.0").rel, ["--version", "v0.2.0"]);
+  r = getLater(join(dir, "nobundle"));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /v0\.2\.0 has no gas-v0\.2\.0\.sigstore\.json/, "only v0.1.0 may go without a bundle");
+  assert.doesNotMatch(r.gh, /^attestation verify \//m, "nor is it looked up instead");
+  assert.ok(!existsSync(join(dir, "nobundle")));
 
   r = getRelease(join(dir, "fork"), { GAS_RELEASE_REPO: "someone/GAS" });
   assert.equal(r.status, 0, r.stderr);
@@ -178,6 +203,7 @@ test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was
   const dir = scratch(t);
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const { rel, tgz } = release(dir, `nightly-${sha}`);
+  writeFileSync(join(rel, `gas-nightly-${sha}.sigstore.json`), "{}\n");
   const getNightly = fakeGh(dir, rel, ["--nightly"]);
   const releases = JSON.stringify([
     { tag_name: `nightly-${"f".repeat(40)}`, prerelease: true, draft: true, published_at: null },
@@ -191,7 +217,7 @@ test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.gh, new RegExp(`^release download nightly-${sha} `, "m"), "the last-published nightly, not a draft, an rc or the one listed first");
   const verify = r.gh.split("\n").find((l) => l.startsWith("attestation verify ") && !l.includes("--help"));
-  assert.match(verify, new RegExp(`/${tgz} -R silogen/GAS `));
+  assert.match(verify, new RegExp(`/${tgz} -R silogen/GAS --bundle \\S+/gas-nightly-${sha}\\.sigstore\\.json `));
   assert.match(verify, / --signer-workflow silogen\/GAS\/\.github\/workflows\/release\.yml /);
   assert.match(verify, new RegExp(` --source-ref refs/heads/main --source-digest ${sha} --deny-self-hosted-runners$`));
 

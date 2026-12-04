@@ -6,11 +6,11 @@
 # get-gas.sh — download a GAS release for Linux, check it, unpack it and run
 # its install.sh. Attached to every release (release.yml).
 #
-#   gh release download v0.1.0 -R silogen/GAS -p get-gas.sh &&
-#   gh attestation verify get-gas.sh -R silogen/GAS \
+#   gh release download vX.Y.Z -R silogen/GAS -p get-gas.sh -p gas-vX.Y.Z.sigstore.json &&
+#   gh attestation verify get-gas.sh -R silogen/GAS --bundle gas-vX.Y.Z.sigstore.json \
 #     --signer-workflow silogen/GAS/.github/workflows/release.yml \
-#     --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners &&
-#   bash get-gas.sh --version v0.1.0 [--dir ~/gas] [-- --no-router]
+#     --source-ref refs/tags/vX.Y.Z --deny-self-hosted-runners &&
+#   bash get-gas.sh --version vX.Y.Z [--dir ~/gas] [-- --no-router]
 #
 # Check this script's own provenance, as above, before running it: it is what
 # checks the archive, and nothing checks it once it runs.
@@ -28,7 +28,10 @@
 # The archive must match the release's SHA256SUMS and, from a release, carry
 # the provenance release.yml signed for that tag (a nightly: for main at its
 # commit) on a GitHub-hosted runner (gh attestation verify), or nothing is
-# unpacked.
+# unpacked. The provenance is the release's signed bundle,
+# gas-<version>.sigstore.json. Only v0.1.0, released before there was one, is
+# checked against GitHub's attestations for the archive instead, which gh
+# lists newest first, at most 1000.
 set -euo pipefail
 
 repo=silogen/GAS
@@ -71,6 +74,7 @@ else
   echo "get-gas.sh: $version is not a GAS release (vX.Y.Z, or nightly-<commit>)" >&2; exit 2
 fi
 tgz="gas-$version-linux-x86_64.tar.gz"
+bundle="gas-$version.sigstore.json"
 dir="${dir:-$PWD/gas-$version}"
 [ ! -e "$dir" ] || { echo "get-gas.sh: $dir exists; remove it or pass --dir" >&2; exit 2; }
 
@@ -79,13 +83,19 @@ if [ -n "$from" ]; then
   cp "$from/$tgz" "$from/SHA256SUMS" "$tmp/"
 else
   echo "[get-gas] downloading $repo $version"
-  gh release download "$version" -R "$repo" -p "$tgz" -p SHA256SUMS -D "$tmp"
+  # gh skips a pattern no asset matches; a missing archive fails at SHA256SUMS.
+  gh release download "$version" -R "$repo" -p "$tgz" -p SHA256SUMS -p "$bundle" -D "$tmp"
 fi
 grep "  $tgz\$" "$tmp/SHA256SUMS" > "$tmp/want" || { echo "get-gas.sh: SHA256SUMS of $version names no $tgz" >&2; exit 1; }
 ( cd "$tmp" && sha256sum -c --quiet --strict want ) || { echo "get-gas.sh: $tgz is not the one $version's SHA256SUMS names" >&2; exit 1; }
 if [ -z "$from" ]; then
   gh attestation verify --help >/dev/null 2>&1 || { echo "get-gas.sh: this gh has no 'attestation verify'; update gh (https://cli.github.com)" >&2; exit 2; }
-  gh attestation verify "$tmp/$tgz" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+  # A bundle that is there but does not pass refuses; it is never looked up instead.
+  if [ -f "$tmp/$bundle" ]; then proof=(--bundle "$tmp/$bundle")
+  elif [ "$version" = v0.1.0 ]; then proof=(--limit 1000)
+  else echo "get-gas.sh: $version has no $bundle, its signed provenance" >&2; exit 1
+  fi
+  gh attestation verify "$tmp/$tgz" -R "$repo" "${proof[@]}" --signer-workflow "$repo/.github/workflows/release.yml" \
     "${source[@]}" --deny-self-hosted-runners >/dev/null \
     || { echo "get-gas.sh: $tgz has no provenance from $repo's release.yml for $version" >&2; exit 1; }
   echo "[get-gas] provenance: built by release.yml for $version on a GitHub-hosted runner"
