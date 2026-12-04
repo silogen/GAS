@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
 """ledger.py: read a GAS audit.db.
 
   ledger.py [--since EPOCH] AUDIT_DB [EVENT_PREFIX ...]   one line per event: id, time, event, flattened data

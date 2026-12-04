@@ -1,3 +1,6 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # Checks that fail today, each with the finding and issue that track it.
 #
 #   - check: J4/catalog-holds        # the check, as checks.tsv names it

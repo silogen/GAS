@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # AMD GAS on Windows: end-to-end validation report
 
 Date: 2026-10-15 · GAS: current main plus the changes listed under "Changes required" (development branch, not yet merged)
