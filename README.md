@@ -139,8 +139,9 @@ has no provenance). On Windows, a release is its tag's source and
 
 A nightly is main's latest commit, built and checked as a release is, every day
 at 06:00 UTC when main has changed: a prerelease named `nightly-<commit>`. It is
-for trying what main has now; the commands above never pick one. The newest 7
-are kept.
+for trying what main has now; the commands above never pick one. A nightly is
+kept for 30 days after it is published, so a pin on one keeps working that
+long; pin a `vX.Y.Z` release for longer.
 
 ```bash
 v=$(gh release list -R silogen/GAS --json tagName,isPrerelease,isDraft,publishedAt \

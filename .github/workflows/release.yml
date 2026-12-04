@@ -20,8 +20,10 @@ name: Release
 # latest commit: a prerelease named nightly-<commit>, published at once, signed
 # for refs/heads/main at that commit (get-gas.sh --nightly checks both). The
 # run starts only from main's latest commit, stops before the build when that
-# commit already has its nightly, and publishes only a commit on main. The
-# newest 7 nightlies are kept; older ones are deleted with their tags. get-gas.sh and the README install the
+# commit already has its nightly, and publishes only a commit on main. A
+# nightly is kept for 30 days after it is published, so a pin on one keeps
+# working that long, and the newest is always kept; older ones are deleted
+# with their tags. get-gas.sh and the README install the
 # latest release that is not a prerelease, so a nightly reaches only those who
 # ask for it.
 #
@@ -369,12 +371,14 @@ jobs:
           gh release create "$VERSION" --prerelease --latest=false --target "$GITHUB_SHA" --title "Nightly $GITHUB_SHA" \
             --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/*
       # Only nightly-<commit> prereleases go, never a vX.Y.Z, a windows-v* or a draft.
-      - name: Keep the newest 7 nightlies
+      - name: Keep nightlies for 30 days, and always the newest
         run: |
           set -o pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           jq -r 'add | [.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))]
-            | sort_by(.published_at) | reverse | .[7:] | .[].tag_name' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
+            | sort_by(.published_at) | reverse | .[1:]
+            | .[] | select((.published_at | fromdateiso8601) < (now - 30 * 86400)) | .tag_name' \
+            "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
           while read -r tag; do
             echo "deleting $tag"
             gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
