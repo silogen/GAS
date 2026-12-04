@@ -19,9 +19,9 @@ name: Release
 # A nightly is the same, every day at 06:00 UTC (or run by hand) from main's
 # latest commit: a prerelease named nightly-<commit>, published at once, signed
 # for refs/heads/main at that commit (get-gas.sh --nightly checks both). The
-# run refuses a commit that is not main's latest, and a commit that already
-# has its nightly gets no second one. The newest 7 nightlies are kept; older
-# ones are deleted with their tags. get-gas.sh and the README install the
+# run starts only from main's latest commit, stops before the build when that
+# commit already has its nightly, and publishes only a commit on main. The
+# newest 7 nightlies are kept; older ones are deleted with their tags. get-gas.sh and the README install the
 # latest release that is not a prerelease, so a nightly reaches only those who
 # ask for it.
 #
@@ -53,8 +53,10 @@ on:
 permissions:
   contents: read
 
+# One group for both nightly triggers, so a scheduled and a hand-started
+# nightly run one after the other.
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -64,20 +66,40 @@ env:
   SYFT_LINUX_AMD64_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
 
 jobs:
-  # ci.yml's node job on the release's own commit: main's commits have no CI
-  # run, and install.sh from a release does not run these again.
-  test:
+  # Before the hour-long build: a nightly starts from main's latest commit, and
+  # a commit that already has its nightly stops here.
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      published: ${{ steps.nightly.outputs.published }}
     steps:
-      - name: A nightly is main's latest commit
+      - name: A nightly is main's latest commit, and has no nightly yet
         if: env.NIGHTLY == 'true'
+        id: nightly
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_SHA" = "$main" ] \
             || { echo "::error::a nightly builds main's latest commit ($main), not $GITHUB_REF at $GITHUB_SHA"; exit 1; }
+          if state="$(gh release view "$VERSION" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+                --jq 'if .isDraft then "draft" elif .isPrerelease then "published" else "release" end' 2>"$RUNNER_TEMP/err")"; then
+            [ "$state" = published ] || { echo "::error::$VERSION is a $state, not a published prerelease; delete it to publish this nightly"; exit 1; }
+            echo "$VERSION is already published: main has not changed since"
+            echo "published=true" >>"$GITHUB_OUTPUT"
+          else
+            grep -qx "release not found" "$RUNNER_TEMP/err" || { cat "$RUNNER_TEMP/err" >&2; exit 1; }
+          fi
+
+  # ci.yml's node job on the release's own commit: main's commits have no CI
+  # run, and install.sh from a release does not run these again.
+  test:
+    needs: plan
+    if: needs.plan.outputs.published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -95,6 +117,8 @@ jobs:
         working-directory: stack/isolation_sandbox/client
 
   build:
+    needs: plan
+    if: needs.plan.outputs.published != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -249,7 +273,7 @@ jobs:
           done
 
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push'
     needs: [test, build, install, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -263,31 +287,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The tag is on main and has no release yet
-        if: env.NIGHTLY != 'true'
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
             || { echo "::error::$VERSION is not on main"; exit 1; }
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "::error::$VERSION already has a release; a release is never replaced, tag a new version"; exit 1
           fi
-      # Again, just before it is published: main may have moved during the build.
-      - name: The nightly is still main's latest commit, and has no release yet
-        if: env.NIGHTLY == 'true'
-        id: nightly
-        run: |
-          main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
-          [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_SHA" = "$main" ] \
-            || { echo "::error::main moved to $main during the build; the next nightly builds it"; exit 1; }
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "$VERSION is already published: main has not changed since"
-            echo "published=true" >>"$GITHUB_OUTPUT"
-          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gas-linux
           path: ${{ runner.temp }}/out
       - name: Draft release
-        if: env.NIGHTLY != 'true'
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           **Linux (x86_64, Ubuntu 24.04):**
@@ -310,8 +320,35 @@ jobs:
           [ -z "$prev" ] || changes=(--generate-notes --notes-start-tag "$prev")
           gh release create "$VERSION" --draft --verify-tag --title "GAS $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" "${changes[@]}" "$RUNNER_TEMP"/out/*
+
+  nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [test, build, install, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # main may have moved during the build; the provenance still names this commit.
+      - name: The commit is on main and has no nightly yet
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
+          if gh release view "$VERSION" >/dev/null 2>"$RUNNER_TEMP/err"; then
+            echo "::error::$VERSION already exists (published or a draft); delete a draft to publish it again"; exit 1
+          fi
+          grep -qx "release not found" "$RUNNER_TEMP/err" || { cat "$RUNNER_TEMP/err" >&2; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
       - name: Nightly prerelease
-        if: env.NIGHTLY == 'true' && steps.nightly.outputs.published != 'true'
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Nightly build of main at $GITHUB_SHA. Not a release: for testing what main has now.
@@ -330,7 +367,6 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/*
       # Only nightly-<commit> prereleases go, never a vX.Y.Z, a windows-v* or a draft.
       - name: Keep the newest 7 nightlies
-        if: env.NIGHTLY == 'true'
         run: |
           set -o pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"

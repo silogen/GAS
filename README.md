@@ -152,8 +152,9 @@ bash get-gas.sh --version "$v"
 ```
 
 `get-gas.sh` checks a nightly's archive as it does a release's, against the
-provenance `release.yml` signed for main at that commit. `get-gas.sh --nightly`
-picks the newest one itself.
+provenance `release.yml` signed for main at that commit. A nightly's own
+`get-gas.sh` also takes `--nightly` and picks the newest one itself; the
+`get-gas.sh` of v0.1.0 does not know that option.
 
 ### Install with your coding agent
 

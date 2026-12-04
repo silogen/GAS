@@ -113,7 +113,7 @@ echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "release download") while [ $# -gt 0 ]; do [ "$1" = -D ] && d="$2"; shift; done; cp "${rel}"/* "$d"/ ;;
   "attestation verify") [ "$3" = --help ] && exit "\${GH_NO_ATTEST:-0}"; exit "\${GH_ATTEST_RC:-0}" ;;
-  "api "*) [ "$2" = "repos/silogen/GAS/releases?per_page=100" ] || exit 9; [ "$3" = --jq ] || exit 9; printf '%s' "\${GH_RELEASES:-[]}" | jq -r "$4" ;;
+  "api "*) [ -z "\${GH_API_ERR:-}" ] || { echo "$GH_API_ERR" >&2; exit 4; }; [ "$2" = "repos/silogen/GAS/releases?per_page=100" ] || exit 9; [ "$3" = --jq ] || exit 9; printf '%s' "\${GH_RELEASES:-[]}" | jq -r "$4" ;;
   *) exit 9 ;;
 esac
 `, { mode: 0o755 });
@@ -191,6 +191,13 @@ test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was
   r = getNightly(join(dir, "none"), { GH_RELEASES: JSON.stringify([{ tag_name: "v0.1.0", prerelease: false, draft: false }]) });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /no nightly of silogen\/GAS to install/);
+
+  r = getNightly(join(dir, "signedout"), { GH_RELEASES: releases, GH_API_ERR: "To get started with GitHub CLI, please run:  gh auth login" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /gh auth login/, "gh's own error reaches the user");
+  assert.match(r.stderr, /could not list the releases of silogen\/GAS/);
+  assert.doesNotMatch(r.stderr, /no nightly/);
+  assert.ok(!existsSync(join(dir, "signedout")));
 
   for (const bad of [`nightly-${sha.slice(0, 12)}`, `nightly-${sha.toUpperCase()}`, `nightly-${sha}/../v0.1.0`]) {
     r = spawnSync("/bin/bash", [GET, "--from", rel, "--version", bad, "--dir", join(dir, "bad")], { encoding: "utf8" });
