@@ -74,23 +74,23 @@ test("addressClass: this machine, IPv4 inside IPv6 and this host's own addresses
 });
 
 test("GAS_DESK_MCP_ORIGINS: exact hosts and *.domain on label boundaries, https and the port fixed", () => {
-  const list = parseOrigins("docs.amd.com, *.amd.com  wiki.example:8443 10.1.2.3 [fd00::1]");
+  const list = parseOrigins("docs.example.com, *.example.com  wiki.example:8443 10.1.2.3 [fd00::1]");
   const ok = (url) => originAllowed(list, new URL(url));
-  assert.equal(ok("https://docs.amd.com/mcp"), true);
-  assert.equal(ok("https://a.b.amd.com/mcp"), true, "one or more labels under amd.com");
-  assert.equal(ok("https://DOCS.AMD.COM./mcp"), true, "lowercased, trailing dot dropped");
-  assert.equal(ok("https://amd.com/mcp"), false, "the wildcard is not the domain itself");
-  assert.equal(ok("https://evil.amd.com.evil.org/mcp"), false);
-  assert.equal(ok("https://evilamd.com/mcp"), false, "a label boundary, not a suffix");
-  assert.equal(ok("https://docs.amd.com:8443/mcp"), false, "443 unless the entry names a port");
+  assert.equal(ok("https://docs.example.com/mcp"), true);
+  assert.equal(ok("https://a.b.example.com/mcp"), true, "one or more labels under example.com");
+  assert.equal(ok("https://DOCS.EXAMPLE.COM./mcp"), true, "lowercased, trailing dot dropped");
+  assert.equal(ok("https://example.com/mcp"), false, "the wildcard is not the domain itself");
+  assert.equal(ok("https://evil.example.com.evil.org/mcp"), false);
+  assert.equal(ok("https://evilexample.com/mcp"), false, "a label boundary, not a suffix");
+  assert.equal(ok("https://docs.example.com:8443/mcp"), false, "443 unless the entry names a port");
   assert.equal(ok("https://wiki.example:8443/mcp"), true);
   assert.equal(ok("https://wiki.example/mcp"), false);
-  assert.equal(ok("http://docs.amd.com/mcp"), false, "https only");
+  assert.equal(ok("http://docs.example.com/mcp"), false, "https only");
   assert.equal(ok("https://10.1.2.3/mcp"), true, "an address only when listed exactly");
   assert.equal(ok("https://10.1.2.4/mcp"), false);
   assert.equal(ok("https://[fd00::1]/mcp"), true);
   assert.equal(originAllowed(parseOrigins("*.bücher.example"), new URL("https://docs.xn--bcher-kva.example/")), true, "compared as punycode");
-  for (const bad of ["https://docs.amd.com", "docs.amd.com/mcp", "*.10.1.2.3", "*.com", "a*.amd.com", "user@docs.amd.com"]) {
+  for (const bad of ["https://docs.example.com", "docs.example.com/mcp", "*.10.1.2.3", "*.com", "a*.example.com", "user@docs.example.com"]) {
     assert.throws(() => parseOrigins(bad), /GAS_DESK_MCP_ORIGINS/, bad);
   }
   assert.deepEqual(parseOrigins(""), []);

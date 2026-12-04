@@ -279,7 +279,7 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
-  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.amd.com'] \
+  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.example.com'] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -526,7 +526,7 @@ their own at the session door, without root and without restarting the
 gateway, which would end the session (`gateway/desk_mcp.js`):
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.amd.com/mcp --header Authorization
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.example.com/mcp --header Authorization
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs list
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs remove --name docs
 ```
@@ -581,9 +581,9 @@ held, and a desk server grants no envelope.
   DefenseClaw or an allowlist takes desk servers for the next start only.
 - **The allowlist.** Entries are `host`, `host:port` or `*.domain[:port]`,
   separated by commas or spaces. The scheme is always https and the port 443
-  unless named. `*.amd.com` matches one or more labels under `amd.com` on
-  label boundaries, not `amd.com` itself, so `evil.amd.com.evil.org` does
-  not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
+  unless named. `*.example.com` matches one or more labels under
+  `example.com` on label boundaries, not `example.com` itself, so
+  `evil.example.com.evil.org` does not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
   are compared lowercased, as punycode, without a trailing dot, and an IP
   address only when listed exactly.
 - **What DefenseClaw certifies.** At the add: the entry and the tool

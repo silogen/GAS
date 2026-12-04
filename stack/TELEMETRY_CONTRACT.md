@@ -793,7 +793,7 @@ The server's tools have their own `axis.outside_tools` row, with `desk: true`.
 {
   "event": "axis.desk_mcp",
   "desk": { "action": "add", "uid": 1001, "user": "alice", "mid_session": true, "profile": "production",
-            "decision": "refused", "reason": "session_tainted", "server": "docs", "origin": "https://docs.amd.com",
+            "decision": "refused", "reason": "session_tainted", "server": "docs", "origin": "https://docs.example.com",
             "header_names": ["Authorization"], "entry_digest": "sha256:9a1e…" }
 }
 ```
