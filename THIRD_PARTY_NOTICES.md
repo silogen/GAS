@@ -15,7 +15,7 @@ NOTICE files; those are in the package or repository named.
 |---------|-----------------------|
 | [1](#1-in-this-repository) | Committed to this repository |
 | [2](#2-in-the-release-archives) | Built in CI and shipped in GAS's release archives |
-| [3](#3-installed-on-the-users-machine) | Downloaded and installed on the user's machine by GAS's installers, not shipped by GAS |
+| [3](#3-installed-on-the-users-machine) | Installed on the user's machine, by GAS's installers or by the user as a prerequisite; not shipped by GAS |
 | [4](#4-development-and-ci-only) | Used to develop and test GAS; never shipped |
 
 The package lists in sections 2 and 3 come from `stack/package-lock.json`,
@@ -46,7 +46,7 @@ The Linux release (`stack/platforms/halo/build_release.sh`, `pack_release.sh`) a
 | Firecracker | Linux archive | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION` | Apache-2.0 |
 | Linux kernel (`vmlinux`), the session microVM's guest kernel | Linux and Windows archives | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, built by `stack/isolation_sandbox/guest/build-kernel.sh` with `kernel-config.fragment` | GPL-2.0-only. Source: the tag named, plus the build script and configuration in this repository. |
 | Guest root filesystem (`rootfs.ext4`): Ubuntu 24.04 packages `bash`, `ca-certificates`, `coreutils`, `findutils`, `git`, `grep`, `iproute2`, `procps`, `python3`, `sed`, `util-linux` and their dependencies | Linux and Windows archives | [Ubuntu 24.04](https://ubuntu.com/) archive, through the `ubuntu:24.04` image (`stack/isolation_sandbox/guest/Containerfile`) | Each package's own licenses, among them GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0 and PSF-2.0. Each package's license is in its Debian copyright file (`/usr/share/doc/<package>/copyright`). Sources are in the Ubuntu archive (`apt-get source <package>`). |
-| OpenVMM (`openvmm.exe`) | Windows archive | [microsoft/openvmm](https://github.com/microsoft/openvmm) | MIT |
+| OpenVMM (`openvmm.exe`) | Windows archive | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`: the `x64-windows-openvmm` artifact of OpenVMM CI run `38639549342`, pinned by sha256 in `.github/workflows/windows-release.yml` | MIT |
 | GAS's Rust binaries (`sandbox-helper`, `axis-channel`, `libaxis_channel.so`, `sandbox-runner`) | Linux archive; `axis-channel` and `sandbox-runner` inside the guest root filesystem | This repository, statically linking the crates below | The crates' licenses, below |
 | GAS's Go binaries (`ovmm-helper.exe`, `console-interrupt.exe`) | Windows archive | This repository, linking the modules below | The modules' licenses, below |
 
@@ -75,22 +75,34 @@ Not built for Linux, but in the lock file: redox_syscall 0.5.18 (MIT), valuable 
 
 ## 3. Installed on the user's machine
 
-GAS's installers fetch these at the versions pinned in `stack/platforms/halo/versions.env` (Windows:
-`stack/platforms/windows/versions.json`). GAS does not ship them. Each is used under its own license
-or terms.
+GAS does not ship any of these. Each is used under its own license or terms.
 
-| Component | Used for | Source | License |
-|-----------|----------|--------|---------|
-| Node.js, through nvm | Runs the gateway | [nodejs.org](https://nodejs.org/), [nvm-sh/nvm](https://github.com/nvm-sh/nvm) | MIT (Node.js bundles components under their own licenses) |
-| npm packages (below) | The gateway's dependencies, from `npm ci` in `stack/` | [registry.npmjs.org](https://registry.npmjs.org/) | Below |
-| DefenseClaw | Policy engine (command verdicts, content screening) | [cisco-ai-defense/defenseclaw](https://github.com/cisco-ai-defense/defenseclaw) release, sha256-pinned | Apache-2.0 (its NOTICE lists what it bundles) |
-| Lemonade SDK | Local model server | [lemonade-sdk/lemonade](https://github.com/lemonade-sdk/lemonade) | Apache-2.0 |
-| vLLM Semantic Router, `huggingface_hub` | Optional local/frontier routing | [vllm-project/semantic-router](https://github.com/vllm-project/semantic-router), [PyPI](https://pypi.org/project/huggingface-hub/) | Apache-2.0 |
-| Go toolchain | Installed by `setup.sh` for building from source | [go.dev](https://go.dev/) | BSD-3-Clause |
-| Claude Code | The agent harness GAS governs | `@anthropic-ai/claude-code` on npm | Anthropic's terms ([anthropic.com/legal](https://www.anthropic.com/legal)), not an open-source license |
-| Codex CLI, OpenCode, GitHub Copilot CLI | Optional harnesses, installed by the user | Their publishers | Apache-2.0, MIT, GitHub's terms |
-| Models (for example Qwen GGUF builds) | Local inference, loaded into Lemonade by the user | Hugging Face | Each model's own license |
-| AXIS, Firecracker, the guest kernel and root filesystem | When installing from a clone instead of a release | As in section 2 | As in section 2 |
+**Fetched by GAS's installers**, at the versions pinned in `stack/platforms/halo/versions.env` (Linux)
+or `stack/platforms/windows/versions.json` (Windows), or in the script named:
+
+| Component | Platform | Used for | Source | License |
+|-----------|----------|----------|--------|---------|
+| Node.js, through nvm | Linux | Runs the gateway | [nodejs.org](https://nodejs.org/), [nvm-sh/nvm](https://github.com/nvm-sh/nvm) | MIT (Node.js bundles components under their own licenses) |
+| npm packages (below) | Linux, Windows | The gateway's dependencies, from `npm ci` in `stack/` | [registry.npmjs.org](https://registry.npmjs.org/) | Below |
+| DefenseClaw | Linux, Windows | Policy engine (command verdicts, content screening) | [cisco-ai-defense/defenseclaw](https://github.com/cisco-ai-defense/defenseclaw) release, sha256-pinned | Apache-2.0 (its NOTICE lists what it bundles) |
+| Claude Code | Linux, Windows | The agent harness GAS governs | `@anthropic-ai/claude-code` on npm | Anthropic's terms ([anthropic.com/legal](https://www.anthropic.com/legal)), not an open-source license |
+| Go toolchain | Linux | Building from source (`stack/platforms/halo/setup.sh`) | [go.dev](https://go.dev/) | BSD-3-Clause |
+| AXIS, Firecracker, the guest kernel and root filesystem | Linux | Installing from a clone instead of a release | As in section 2 | As in section 2 |
+| vLLM Semantic Router, `huggingface_hub` | Linux, optional (`stack/platforms/halo/install_router.sh`) | Local/frontier routing | [vllm-project/semantic-router](https://github.com/vllm-project/semantic-router) @ `ROUTER_REF`, [PyPI](https://pypi.org/project/huggingface-hub/) @ `HF_HUB_VERSION` | Apache-2.0 (the router's code and `huggingface_hub`) |
+| Router models: `mmbert-embed-32k-2d-matryoshka` and `mom-embedding-light`, named in `tests/router_test/config.yaml` (the default `ROUTER_CONFIG`); also `mmbert32k-jailbreak-detector-merged` when `ROUTER_CONFIG` is `stack/platforms/halo/router-config-checks.yaml` | Linux, optional (`install_router.sh`) | The router's embeddings and its optional jailbreak check | Hugging Face: the router's `--download-only` for the models its config names; `llm-semantic-router/mmbert32k-jailbreak-detector-merged` for the jailbreak model | Each model's own license, on its Hugging Face model card. The router's Apache-2.0 does not cover them. |
+| Lemonade | Linux, when `stack/lemonade/run_lemonade.sh` runs and finds no Lemonade | Local model server | The `lemonade-server` apt or dnf package, or the [lemonade-sdk/lemonade](https://github.com/lemonade-sdk/lemonade) prebuilt release `LEMON_EMBED_VERSION` | Apache-2.0 |
+| `Qwen3-8B-GGUF` | Linux, when `run_lemonade.sh` runs without `LEMON_MODEL` | Default local model | Lemonade's model registry (Hugging Face) | The model's own license, on its model card |
+
+**Prerequisites the user installs.** GAS's installers check for these, or need them at start, but do
+not install them:
+
+| Component | Platform | Used for | Source | License |
+|-----------|----------|----------|--------|---------|
+| Node.js 22.15 or later, on `PATH` | Windows (`gas.ps1 install` stops without it) | Runs the gateway | [nodejs.org](https://nodejs.org/) (`winget install OpenJS.NodeJS.LTS`) | MIT (Node.js bundles components under their own licenses) |
+| Git for Windows | Windows | The bash Claude Code's launch runs in | [gitforwindows.org](https://gitforwindows.org/) (`winget install Git.Git`) | GPL-2.0 (Git), with the components it bundles under their own licenses |
+| Lemonade, or an Anthropic-compatible model endpoint | Windows; Linux when `run_lemonade.sh` is not used | Model server | [lemonade-server.ai](https://lemonade-server.ai/), or the endpoint's provider | Lemonade: Apache-2.0. An endpoint: its provider's terms. |
+| Models | Linux, Windows | Local inference, loaded into Lemonade by the user | Hugging Face | Each model's own license |
+| Codex CLI, OpenCode, GitHub Copilot CLI | Linux | Optional harnesses | Their publishers | Apache-2.0, MIT, GitHub's terms |
 
 **npm packages** (`stack/package-lock.json`):
 
@@ -116,7 +128,8 @@ Not shipped, not linked into anything GAS ships.
 |------|----------|---------|
 | ShellCheck | Lint job (`.github/workflows/ci.yml`) | GPL-3.0 |
 | Ruff, pytest | Lint job, Python tests | MIT |
-| GitHub Actions (`actions/checkout`, `setup-node`, `setup-go`, `setup-python`, `cache`, `upload-artifact`) | CI | MIT |
+| GitHub Actions (`actions/checkout`, `setup-node`, `setup-go`, `setup-python`, `cache`, `upload-artifact`, `download-artifact`, `attest`) | CI and release (`.github/workflows/`) | MIT |
+| Syft | The release's SPDX SBOM (`.github/workflows/release.yml`, `SYFT_VERSION`, sha256-pinned) | Apache-2.0 |
 | Rust toolchain image `rust:*-slim-bookworm` | Build stage of the guest image; not in its output | MIT / Apache-2.0 (Debian base: each package's own) |
 | Matplotlib | `stack/assets/make_architecture.py` and experiment charts | Matplotlib License (PSF-based) |
 | τ-bench, gaia | Experiments and test integrations (`experiments/tokenomics_tau_bench/`, `tests/agent_harness_integrations/gaia/`) | MIT |
