@@ -820,7 +820,9 @@ export function createUnifiedGateway({
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
     if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
-    const from = carryTo(turn);
+    // A previous approval or lease is not a decision on this prompt's check.
+    const needsConfirmation = turnState.get(identity.session, turn)?.consult?.class === "confirm";
+    const from = needsConfirmation ? null : carryTo(turn);
     if (from) {
       if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
@@ -839,7 +841,7 @@ export function createUnifiedGateway({
     }
     if (!asksLess(turn)) endAside(turn);
     else if (identity.turnLeaseId === grant.lease_id) setAside();
-    const same = keepTo(turn);
+    const same = needsConfirmation ? null : keepTo(turn);
     if (same) {
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
@@ -2191,9 +2193,11 @@ export function createUnifiedGateway({
   // approved it") asks for what the turn before it asked for, whatever row the
   // selector picked for it alone. carryTo and keepTo then decide, as for any
   // turn, whether that turn's approval or lease still holds. A prompt the
-  // consult vetoed, or one that follows no classified turn, keeps its own.
+  // consult vetoed or held for confirmation, or one that follows no
+  // classified turn, keeps its own classification.
   function followUp(turn, cls) {
     if (!cls?.continuation || cls.source === "fail_closed" || cls.category === "consult_veto" || currentTurn === turn) return cls;
+    if (cls.consult?.class === "confirm") return cls;
     const last = turnState.get(identity.session, currentTurn);
     if (!last || last.source === "fail_closed") return cls;
     log(`turn ${turn}: names no new work; asks for turn ${currentTurn}'s ${last.envelope} (${last.category || "?"}), not the selector's ${cls.envelope} (${cls.category || "?"})`);

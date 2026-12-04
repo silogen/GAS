@@ -271,6 +271,26 @@ test("a follow-up that names no new work is a continuation; one that names any i
   assert.equal("continuation" in buildTurnClassified(identity, { turn: 1 }, { continuation: false }), false);
 });
 
+test("a retry matches a complete request, not a task reference or a status question", async () => {
+  for (const text of [
+    "Continue #123",
+    "Could you continue #123?",
+    "Retry 2",
+    "Continue 日本語",
+    "Continue this?",
+    "Has the approver approved it?",
+    "The approver has approved it. Please continue?",
+  ]) {
+    assert.equal(namesNoNewWork(text), false, text);
+  }
+  assert.equal(namesNoNewWork("The approver has approved it. Please continue!"), true);
+  assert.equal(namesNoNewWork("  Okay,  please continue. "), true);
+  assert.equal(namesNoNewWork("Could you try again?"), true);
+  assert.equal(namesNoNewWork("It’s been approved."), true);
+  const { continuation } = await classifyTurn("Continue. <!-- issue 123 -->", { LEMON_CLASSIFY_MODE: "keyword" });
+  assert.equal(continuation, false, "the selector's visible text is not the whole request");
+});
+
 test("buildTurnClassified never carries prompt text; carries envelope + turn", () => {
   const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
   const ev = buildTurnClassified(identity, { trace_id: "t".repeat(32), turn: 3, root_span_id: "r".repeat(16) }, {

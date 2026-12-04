@@ -947,6 +947,61 @@ test("approved Remediation, a follow-up that names no new work carries it whatev
   );
 });
 
+test("a fresh prompt confirmation holds a retry on its own lease", async (t) => {
+  for (const previous of ["automatic", "approved"]) {
+    await t.test(`after an ${previous} Testing lease`, async () => {
+      let action = previous === "automatic" ? "allow" : "confirm";
+      const consult = createServer((req, res) => {
+        req.resume();
+        if (req.method !== "POST" || req.url !== "/api/v1/inspect/tool") return res.writeHead(404).end();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ action, raw_action: action, severity: "MEDIUM", mode: "action" }));
+      });
+      await new Promise((resolve) => consult.listen(0, "127.0.0.1", resolve));
+      try {
+        await withApprover(
+          async ({ gw, approver, admin, approvalRows }) => {
+            await gw.classifyRequest(newTurn("run the unit tests"));
+            const oldApproval = previous === "approved" ? await approveOnly(approver, admin) : null;
+            await gw.approvalsSettled();
+            const oldLease = gw.identity.turnLeaseId;
+            assert.equal(gw.identity.lineage.envelope, "ExecuteLocal");
+
+            action = "confirm";
+            const { turn } = await gw.classifyRequest(newTurn("Please try again."));
+            assert.equal(gw.turnState.get(gw.identity.session, turn).consult.class, "confirm");
+            assert.equal(gw.identity.lineage.envelope, "ReadOnly");
+            assert.notEqual(gw.identity.turnLeaseId, oldLease);
+            assert.deepEqual(carriedRows(approvalRows), []);
+            await waitFor(() => approver.pending.size === 1);
+            const [held] = (await admin({ op: "list" })).pending;
+            assert.equal(held.turn, turn);
+            assert.equal(held.category, "Testing");
+            assert.deepEqual(held.held_by, ["confirm"]);
+            assert.notEqual(held.approval_id, oldApproval?.approval_id);
+            await admin({ op: "deny", approval_id: held.approval_id });
+            await gw.approvalsSettled();
+          },
+          {
+            prepare: async (dir) => {
+              const tokenFile = join(dir, "consult-token");
+              await writeFile(tokenFile, randomUUID(), { mode: 0o600 });
+              return { ...(await publishSetup(dir, { scores: { Testing: 0.99 } })), DEFENSECLAW_TOKEN_FILE: tokenFile };
+            },
+            env: {
+              DEFENSECLAW_CONSULT: "enforce",
+              DEFENSECLAW_SESSION: "off",
+              DEFENSECLAW_URL: `http://127.0.0.1:${consult.address().port}`,
+            },
+          },
+        );
+      } finally {
+        await new Promise((resolve) => consult.close(resolve));
+      }
+    });
+  }
+});
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
