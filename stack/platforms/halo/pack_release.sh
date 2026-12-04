@@ -10,7 +10,7 @@
 #
 # <axis-dir> holds axis, axisd, axis-seccomp-launcher and axis-netns-helper
 # built from versions.env's AXIS_REF (AXIS's own release of that commit), and
-# may hold its LICENSE. <microvm-dir> holds firecracker, vmlinux,
+# its LICENSE, which the archive must carry. <microvm-dir> holds firecracker, vmlinux,
 # vmlinux.config, vmlinux.tag, rootfs.ext4 and rootfs.ext4.sha256, the rootfs
 # built with that axis (build-kernel.sh, build-rootfs.sh). sandbox-helper,
 # axis-channel and libaxis_channel.so come from stack/isolation_sandbox/
@@ -46,7 +46,7 @@ git -C "$repo" rev-parse --short=12 HEAD > "$root/.gas-ref"
 
 mkdir -p "$root/prebuilt/axis" "$root/prebuilt/microvm" "$root/stack/isolation_sandbox/target/release"
 install -m 0755 "$axis/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$root/prebuilt/axis/"
-[ ! -f "$axis/LICENSE" ] || install -m 0644 "$axis/LICENSE" "$root/prebuilt/axis/LICENSE"
+install -m 0644 "$axis/LICENSE" "$root/prebuilt/axis/LICENSE"
 echo "$AXIS_REPO $AXIS_REF" > "$root/prebuilt/axis/.axis-ref"
 install -m 0755 "$vm/firecracker" "$root/prebuilt/microvm/"
 install -m 0644 "$vm/"{vmlinux,vmlinux.config,vmlinux.tag,rootfs.ext4.sha256} "$root/prebuilt/microvm/"

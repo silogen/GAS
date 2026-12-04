@@ -4,14 +4,22 @@
 
 name: Windows release
 
-# Builds the native Windows host tools (gas-windows-host-<tag>.tar.gz) on a
-# GitHub runner and attaches them, with SHA256SUMS, to the release <tag>,
-# which must already exist (a draft is fine). The guest image
-# (gas-guest-<tag>.tar.gz) is attached by hand: it is built by install.sh on
-# Linux, with AXIS, and is not rebuilt here.
+# Builds the native Windows release on a GitHub runner and attaches both
+# archives, with SHA256SUMS, to the release <tag>, which must already exist (a
+# draft is fine):
+# - gas-windows-host-<tag>.tar.gz, the host tools, built here;
+# - gas-guest-<tag>.tar.gz, the session microVM's kernel and rootfs from the
+#   GAS Linux release LINUX_RELEASE, which release.yml built at that tag (the
+#   same bytes boot under Firecracker and OpenVMM). Its archive is checked as
+#   get-gas.sh checks it, and its rootfs must have been built from this
+#   commit's sandbox sources and its AXIS (prebuilt.sh's microvm_inputs, as
+#   install.sh checks a release's rootfs), so the guest speaks this commit's
+#   sandbox protocol. When those sources change, LINUX_RELEASE must move to a
+#   release built from them.
 #
-# The archive is reproducible: the same commit, Go version and openvmm.exe give
-# the same sha256 as stack/platforms/windows/pack_release.sh run anywhere else.
+# The host archive is reproducible: the same commit, Go version and openvmm.exe
+# give the same sha256 as stack/platforms/windows/pack_release.sh run anywhere
+# else.
 
 on:
   push:
@@ -23,9 +31,10 @@ permissions:
 jobs:
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: write
+      attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
@@ -33,6 +42,7 @@ jobs:
       # artifact of this OpenVMM CI run (commit 6feb6f0e, kept until 2027-01-12).
       OPENVMM_RUN: "38639549342"
       OPENVMM_SHA256: 14b85536ec85f9688806cfc1a4a09d90e4f29ebbae7dec8b7fd554ebc196d870
+      LINUX_RELEASE: v0.1.0
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -48,18 +58,35 @@ jobs:
           echo "$OPENVMM_SHA256  $f" | sha256sum -c -
           cp "$f" "$RUNNER_TEMP/openvmm.exe"
 
-      - name: Pack the host tools
-        run: bash stack/platforms/windows/pack_release.sh "$TAG" "$RUNNER_TEMP/openvmm.exe" - "$RUNNER_TEMP/out"
+      - name: The guest image from GAS ${{ env.LINUX_RELEASE }}
+        run: |
+          [[ "$LINUX_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::LINUX_RELEASE $LINUX_RELEASE is not vX.Y.Z"; exit 1; }
+          d="$RUNNER_TEMP/linux"; tgz="gas-$LINUX_RELEASE-linux-x86_64.tar.gz"; pre="gas-$LINUX_RELEASE/prebuilt"
+          gh release download "$LINUX_RELEASE" -R "$GITHUB_REPOSITORY" -p "$tgz" -p SHA256SUMS -D "$d"
+          grep "  $tgz\$" "$d/SHA256SUMS" > "$d/want" || { echo "::error::SHA256SUMS of $LINUX_RELEASE names no $tgz"; exit 1; }
+          (cd "$d" && sha256sum -c --strict want)
+          gh attestation verify "$d/$tgz" -R "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$LINUX_RELEASE" --deny-self-hosted-runners
+          tar -xzf "$d/$tgz" -C "$d" "$pre/axis/axis" "$pre/microvm/vmlinux" "$pre/microvm/rootfs.ext4" \
+            "$pre/microvm/rootfs.ext4.sha256" "$pre/microvm/rootfs.inputs"
+          (cd "$d/$pre/microvm" && sha256sum -c rootfs.ext4.sha256)
+          source stack/platforms/halo/prebuilt.sh
+          [ "$(microvm_inputs "$d/$pre/axis/axis" stack/isolation_sandbox)" = "$(cat "$d/$pre/microvm/rootfs.inputs")" ] \
+            || { echo "::error::$LINUX_RELEASE's rootfs was not built from this commit's sandbox sources and AXIS; move LINUX_RELEASE to a release that was"; exit 1; }
+          mkdir "$RUNNER_TEMP/guest"
+          mv "$d/$pre/microvm/vmlinux" "$RUNNER_TEMP/guest/vmlinux-6.18"
+          mv "$d/$pre/microvm/rootfs.ext4" "$RUNNER_TEMP/guest/rootfs.ext4"
+          rm -rf "$d"
+
+      - name: Pack the host tools and the guest image
+        run: bash stack/platforms/windows/pack_release.sh "$TAG" "$RUNNER_TEMP/openvmm.exe" "$RUNNER_TEMP/guest" "$RUNNER_TEMP/out"
 
       - name: Attach to the release
         run: |
-          out="$RUNNER_TEMP/out"; host="gas-windows-host-$TAG.tar.gz"
-          gh release download "$TAG" -p SHA256SUMS -O "$RUNNER_TEMP/SHA256SUMS.prev" || : > "$RUNNER_TEMP/SHA256SUMS.prev"
-          { grep -v "  $host\$" "$RUNNER_TEMP/SHA256SUMS.prev" || true; cat "$out/SHA256SUMS"; } | sort -k2 > "$out/SHA256SUMS.all"
-          mv "$out/SHA256SUMS.all" "$out/SHA256SUMS"
-          gh release upload "$TAG" "$out/$host" "$out/SHA256SUMS" --clobber
+          out="$RUNNER_TEMP/out"
+          gh release upload "$TAG" "$out/gas-windows-host-$TAG.tar.gz" "$out/gas-guest-$TAG.tar.gz" "$out/SHA256SUMS" --clobber
           {
-            echo "### $host"
             echo '```'
             cat "$out/SHA256SUMS"
             echo '```'

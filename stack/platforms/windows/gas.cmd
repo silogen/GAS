@@ -1,5 +1,5 @@
 @echo off
-rem Copyright © Advanced Micro Devices, Inc., or its affiliates.
+rem Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 rem
 rem SPDX-License-Identifier: MIT
 rem Runs gas.ps1 whatever the machine's PowerShell script policy is.
