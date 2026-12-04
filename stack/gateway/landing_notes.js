@@ -16,9 +16,10 @@
 //                    the internals of `.git`, and the harness's own .claude.
 //                    Nor one `dir` has: the agent's edit to a host file GAS
 //                    never brings back is not told.
+//   offered(files)   the outgoing manifest lists a regular replacement:
+//                    retire the old skip, without assuming the pull landed it.
 //   kept(conflicts)  a pull's kept files ({ path, reason }, project_door.js
-//                    landed): the developer changed or added the file, so the
-//                    agent's version was not written there; it stays in the work.
+//                    landed): the pull did not apply the agent's change.
 //   tell(text)       `text` with what the model has not been told yet.
 //   unlanded()       the files no sync-back brought back, for the session door.
 //
@@ -66,9 +67,9 @@ export function skippedEntry(label) {
 }
 
 const KEPT_WHY = {
-  changed_in_checkout: "the developer changed it in their checkout, so your edit was not written there",
-  exists_in_checkout: "the developer has their own file there, so yours was not written",
-  deleted_in_checkout: "the developer deleted it in their checkout, so your edit was not written there",
+  changed_in_checkout: "the developer changed it in their checkout",
+  exists_in_checkout: "the developer has their own file there",
+  deleted_in_checkout: "the developer deleted it in their checkout",
 };
 
 // A sync-back lists every refused file in the sandbox, changed or not, and
@@ -83,12 +84,12 @@ function onHost(dir, path) {
 }
 
 export function createLandingNotes() {
-  // path → { why, kind }, in the order first seen; `told` the paths the model has had.
+  // Keep retired entries as null to preserve the per-session cap. Match
+  // exact paths; sanitize only when rendering a model or terminal message.
   const notLanded = new Map();
   const told = new Set();
 
-  function add(name, reason, kind) {
-    const path = shown(name);
+  function add(path, reason, kind) {
     const why = shown(reason);
     if (notLanded.get(path)?.why === why || (!notLanded.has(path) && notLanded.size >= MAX_NAMED)) return;
     notLanded.set(path, { why, kind });
@@ -102,22 +103,30 @@ export function createLandingNotes() {
         if (e && !(dir && onHost(dir, e.path))) add(e.path, e.why, "skipped");
       }
     },
+    offered(files) {
+      for (const [path, note] of notLanded) {
+        if (note?.kind === "skipped" && Object.hasOwn(files, path)) {
+          notLanded.set(path, null);
+          told.delete(path);
+        }
+      }
+    },
     kept(conflicts) {
       for (const c of Array.isArray(conflicts) ? conflicts : []) {
-        const why = KEPT_WHY[c.reason] ?? `the developer's checkout kept its own (${c.reason}), so your edit was not written there`;
-        add(c.path, `${why}; your version stays in the work`, "kept");
+        const why = KEPT_WHY[c.reason] ?? `the developer's checkout kept its own (${c.reason})`;
+        add(c.path, `${why}, so your change was not applied`, "kept");
       }
     },
     tell(text) {
-      const fresh = [...notLanded].filter(([path]) => !told.has(path));
+      const fresh = [...notLanded].filter(([path, note]) => note && !told.has(path));
       if (!fresh.length || typeof text !== "string") return text;
       for (const [path] of fresh) told.add(path);
-      const lines = fresh.map(([path, { why }]) => `- ${path}: ${why}`);
+      const lines = fresh.map(([path, { why }]) => `- ${shown(path)}: ${why}`);
       return `${text}${text && !text.endsWith("\n") ? "\n" : ""}[GAS: not in the developer's checkout; tell them, and do not say these changes landed:\n${lines.join("\n")}]\n`;
     },
     // The developer's terminal already says each kept file (keptLine).
     unlanded() {
-      return [...notLanded].filter(([, e]) => e.kind === "skipped").map(([path, { why }]) => ({ path, why }));
+      return [...notLanded].filter(([, e]) => e?.kind === "skipped").map(([path, { why }]) => ({ path: shown(path), why }));
     },
   };
 }

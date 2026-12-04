@@ -947,8 +947,9 @@ empty list). Sent for each pull that wrote, removed, or found a conflict not
 reported before. Lineage fields of the session. Never names or content. The
 receipt's `kept_paths` (each newly kept file's `path` and `reason`, at most
 `kept` of them) is not recorded: the gateway tells the agent those files did
-not land, in its next tool result, when the work offered them and the reason is
-one above.
+not land in its next tool result. It accepts only the reasons above and paths
+eligible to leave the work that were offered by a manifest or received in the
+initial checkout import.
 
 ### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
 

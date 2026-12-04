@@ -35,8 +35,8 @@
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
 //                    The files it kept (`kept_paths` [{ path, reason }]) go
-//                    to `onKept`, so the model is told they did not land:
-//                    only paths a manifest of the work offered.
+//                    to `onKept`, so the model is told they did not land.
+//                    Only paths the work offered or took in initially count.
 //
 // The head is the lease the work's next turn would be seeded from
 // (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
@@ -87,6 +87,7 @@ export class ProjectRefused extends Error {
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
  *   outRefused?: () => string | null, outTainted?: () => string | null,
+ *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
  *   onKept?: (kept: { path: string, reason: string }[]) => void }} opts
  */
 export function createProjectDoor({
@@ -94,6 +95,7 @@ export function createProjectDoor({
   identity,
   executor = null,
   record = () => {},
+  onOffered = () => {},
   onKept = () => {},
   log = () => {},
   env = process.env,
@@ -113,6 +115,9 @@ export function createProjectDoor({
   // Every path a manifest of the work offered, whatever its head lease: a
   // pull keeps only those (and removals of those), so a receipt names no other.
   const offered = new Map();
+  // The initial checkout is also the client's baseline. Keep its eligible
+  // names separately: a path can be deleted before the first outgoing manifest.
+  const imported = new Map();
 
   function workRoot() {
     if (!identity.lineageBound) return null;
@@ -148,6 +153,7 @@ export function createProjectDoor({
     const staging = join(`${root}.project`, `${work}-${randomBytes(4).toString("hex")}`);
     mkdirSync(staging, { recursive: true, mode: 0o700 });
     const skipped = [];
+    const paths = new Set();
     try {
       const got = await readFrames(readable, {
         maxBytes,
@@ -157,12 +163,18 @@ export function createProjectDoor({
             skipped.push(`${path} (the gateway's own name)`);
             return null;
           }
-          return inPlaceSink(staging, path, { exec, onDone: () => {} });
+          return inPlaceSink(staging, path, {
+            exec,
+            onDone: () => {
+              if (mayLeaveWork(path)) paths.add(path);
+            },
+          });
         },
       });
       if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
       mkdirSync(dir, { recursive: true });
       for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
+      imported.set(work, paths);
       const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
@@ -228,6 +240,7 @@ export function createProjectDoor({
     const paths = offered.get(work) ?? new Set();
     for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
     offered.set(work, paths);
+    onOffered(files);
     return { root: work, lease_id: lease, files };
   }
 
@@ -275,8 +288,10 @@ export function createProjectDoor({
     const keptPaths = receipt.kept_paths ?? [];
     if (!Array.isArray(keptPaths) || keptPaths.length > count(receipt.kept)) bad("kept_paths is not a list of at most kept");
     const paths = offered.get(work);
+    const initial = imported.get(work);
     const kept = keptPaths.filter(
-      (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) && mayLeaveWork(k.path) && paths?.has(k.path),
+      (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) &&
+        mayLeaveWork(k.path) && (paths?.has(k.path) || initial?.has(k.path)),
     );
     const fields = {
       lease_id: lease,

@@ -49,7 +49,7 @@ test("the model is told each file once, in its next tool result; the door lists 
     "ran 3 tests\n[GAS: not in the developer's checkout; tell them, and do not say these changes landed:\n" +
       "- .envrc: GAS never brings it out of the session\n" +
       "- link: it is a link, and GAS brings back regular files only\n" +
-      "- src/prices.py: the developer changed it in their checkout, so your edit was not written there; your version stays in the work]\n",
+      "- src/prices.py: the developer changed it in their checkout, so your change was not applied]\n",
   );
   assert.equal(notes.tell("next"), "next", "told once");
   notes.skipped([".envrc (refused)"]);
@@ -57,6 +57,18 @@ test("the model is told each file once, in its next tool result; the door lists 
   notes.kept([{ path: ".envrc", reason: "exists_in_checkout" }]);
   assert.match(notes.tell("x"), /- \.envrc: the developer has their own file there/, "a new reason is told");
   assert.deepEqual(notes.unlanded(), [{ path: "link", why: "it is a link, and GAS brings back regular files only" }]);
+});
+
+test("once a replacement is offered, the terminal no longer reports the old skip", () => {
+  const notes = createLandingNotes();
+  notes.skipped(["latest.txt (symlink)", ".envrc (refused)"]);
+
+  notes.offered({ "latest.txt": {} });
+
+  const body = { not_landed: notes.unlanded() };
+  assert.deepEqual(doorNotices(body, null, { first: true }).notices, [
+    "not in your checkout: .envrc (GAS never brings it out of the session)",
+  ]);
 });
 
 test("a skipped file the host lease has came from the host, and is not told: only what the agent made in the session", () => {

@@ -2352,6 +2352,7 @@ export function createUnifiedGateway({
             : null;
         },
         outTainted: pullTainted,
+        onOffered: (files) => landing.offered(files),
         onKept: (kept) => landing.kept(kept),
       })
     : null;

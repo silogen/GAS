@@ -145,6 +145,31 @@ test("unified + sandbox: what a sync-back left in the session is told in the nex
   );
 });
 
+test("unified + sandbox: the outgoing manifest retires a skip when it offers a regular replacement", async () => {
+  const skipped = ["latest.txt (symlink)", ".envrc (refused)"];
+  await withGateway(
+    async ({ gw, env, helper }) => {
+      await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+      await gw.runTool("ls -la");
+      const first = await gw.projectDoor.manifest();
+      assert.equal(Object.hasOwn(first.files, "latest.txt"), false);
+      assert.ok(helper.calls.some((c) => c.op === "sync_back"), "the first pull saw the skipped paths");
+
+      skipped.shift();
+      const dir = workspacePath(env.AXIS_STATE_ROOT, first.lease_id);
+      await writeFile(join(dir, "latest.txt"), "regular replacement\n");
+      const next = await gw.projectDoor.manifest();
+      assert.ok(next.files["latest.txt"], "a pull can now fetch the replacement");
+
+      const { mcpText } = await gw.runTool("ls -la");
+      assert.match(mcpText, /- \.envrc:/, "a different skip is still reported");
+      assert.doesNotMatch(mcpText, /latest\.txt/, "the obsolete skip is no longer reported");
+    },
+    { GAS_PROJECT_SYNC_MS: "1" },
+    { skipped },
+  );
+});
+
 test("unified + sandbox: a file a pull kept as the developer's is told in the next tool result, once", async () => {
   await withGateway(async ({ gw, env }) => {
     await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
@@ -164,7 +189,7 @@ test("unified + sandbox: a file a pull kept as the developer's is told in the ne
       kept_paths: [{ path: "src/prices.py", reason: "changed_in_checkout" }],
     });
     const next = await gw.runTool("pytest -q");
-    assert.match(next.mcpText, /- src\/prices\.py: the developer changed it in their checkout, so your edit was not written there; your version stays in the work\]\n$/);
+    assert.match(next.mcpText, /- src\/prices\.py: the developer changed it in their checkout, so your change was not applied\]\n$/);
     assert.doesNotMatch((await gw.runTool("pytest -q")).mcpText, /src\/prices\.py/, "told once");
   });
 });

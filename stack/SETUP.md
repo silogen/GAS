@@ -770,9 +770,12 @@ replaced), and a file only you have is never touched: the watcher reports it
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
 it (also in the window title while it waits for a decision). The agent is told
 too, once per file, in the result of its next GAS tool call, so it does not say
-those edits landed. So it is for a file the agent made that the sandbox never
+those changes landed. That includes a deletion the first pull could not apply.
+The agent is also told about a file it made that the sandbox never
 brings back (a new `.envrc` or `.mcp.json`, a symlink), and the attached
-terminal says it as `not in your checkout`; a virtualenv, `node_modules`,
+terminal says it as `not in your checkout`. If a later pull finds a regular
+replacement ready to copy, GAS drops the old skip notice and reports any
+checkout conflict separately. A virtualenv, `node_modules`,
 bytecode, `.git` and `.claude` stay in the session without a word, and so does
 an edit to such a file the work already had. Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most

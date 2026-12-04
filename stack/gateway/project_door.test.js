@@ -223,6 +223,31 @@ test("a pull's kept files reach onKept, so the model is told: only paths the wor
   );
 });
 
+test("the first pull reports a kept deletion for a file from the initial import", async (t) => {
+  const kept = [];
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv, recorded }) => {
+      put(checkout, "old.txt", "original\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      // The file is deleted before any outgoing manifest has listed it.
+      rmSync(join(turn(stateRoot, ROOT, "L-turn-1"), "old.txt"));
+      put(checkout, "old.txt", "developer edit\n");
+
+      const result = await pull(door, checkout, { env: clientEnv });
+      const conflict = { path: "old.txt", reason: "changed_in_checkout" };
+      assert.deepEqual(result.conflicts, [conflict]);
+      assert.equal(result.receipt, "recorded");
+      assert.equal(readFileSync(join(checkout, "old.txt"), "utf8"), "developer edit\n");
+      assert.deepEqual(kept, [conflict]);
+      assert.equal(recorded.at(-1)[1].kept, 1);
+      assert.equal(Object.hasOwn(recorded.at(-1)[1], "kept_paths"), false);
+    },
+    { onKept: (entries) => kept.push(...entries) },
+  );
+});
+
 const hasGit = spawnSync("git", ["--version"]).status === 0;
 const gitIn = (dir, ...args) => {
   const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
