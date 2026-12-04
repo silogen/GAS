@@ -144,7 +144,7 @@ kept for 30 days after it is published, so a pin on one keeps working that
 long; pin a `vX.Y.Z` release for longer.
 
 ```bash
-v=$(gh release list -R silogen/GAS --json tagName,isPrerelease,isDraft,publishedAt \
+v=$(gh release list -R silogen/GAS --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt \
   -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))] | sort_by(.publishedAt) | last | .tagName // empty') &&
 gh release download "$v" -R silogen/GAS -p get-gas.sh &&
 gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \

@@ -103,8 +103,11 @@ test("get-gas.sh refuses an existing --dir and a version that is not vX.Y.Z", { 
   assert.match(r.stderr, /--from needs --version/);
 });
 
-// A gh that serves rel as the release, GH_RELEASES as the release list, and
-// answers attestation verify with GH_ATTEST_RC; each call is a line of GH_LOG.
+// A gh that serves rel as the release, GH_RELEASES as the release list (or
+// GH_RELEASES_PAGES, its pages), and answers attestation verify with
+// GH_ATTEST_RC; each call is a line of GH_LOG. As gh does, the list is its
+// first page unless --paginate, which runs --jq on each page in turn, and
+// GH_API_ERR fails page GH_API_ERR_PAGE (1).
 function fakeGh(dir, rel, args = ["--version", "v0.1.0"]) {
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -113,7 +116,15 @@ echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "release download") while [ $# -gt 0 ]; do [ "$1" = -D ] && d="$2"; shift; done; cp "${rel}"/* "$d"/ ;;
   "attestation verify") [ "$3" = --help ] && exit "\${GH_NO_ATTEST:-0}"; exit "\${GH_ATTEST_RC:-0}" ;;
-  "api "*) [ -z "\${GH_API_ERR:-}" ] || { echo "$GH_API_ERR" >&2; exit 4; }; [ "$2" = "repos/silogen/GAS/releases?per_page=100" ] || exit 9; [ "$3" = --jq ] || exit 9; printf '%s' "\${GH_RELEASES:-[]}" | jq -r "$4" ;;
+  "api "*)
+    shift; n=1
+    [ "$1" = --paginate ] && { n=; shift; }
+    [ "$1" = "repos/silogen/GAS/releases?per_page=100" ] && [ "$2" = --jq ] || exit 9
+    one="\${GH_RELEASES:-[]}"; pages="\${GH_RELEASES_PAGES:-[$one]}"
+    for ((i = 0; i < \${n:-$(jq length <<<"$pages")}; i++)); do
+      if [ -n "\${GH_API_ERR:-}" ] && [ "$((i + 1))" = "\${GH_API_ERR_PAGE:-1}" ]; then echo "$GH_API_ERR" >&2; exit 4; fi
+      jq -c ".[$i]" <<<"$pages" | jq -r "$3" || exit 5
+    done ;;
   *) exit 9 ;;
 esac
 `, { mode: 0o755 });
@@ -198,6 +209,24 @@ test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was
   assert.match(r.stderr, /could not list the releases of silogen\/GAS/);
   assert.doesNotMatch(r.stderr, /no nightly/);
   assert.ok(!existsSync(join(dir, "signedout")));
+
+  const pages = JSON.stringify([
+    [
+      { tag_name: "v0.2.0-rc.1", prerelease: true, draft: false, published_at: "2026-12-05T06:00:00Z" },
+      { tag_name: `nightly-${"e".repeat(40)}`, prerelease: true, draft: false, published_at: "2026-12-03T06:00:00Z" },
+    ],
+    [{ tag_name: `nightly-${sha}`, prerelease: true, draft: false, published_at: "2026-12-04T06:00:00Z" }],
+  ]);
+  r = getNightly(join(dir, "paged"), { GH_RELEASES_PAGES: pages });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.gh, new RegExp(`^release download nightly-${sha} `, "m"), "the newest nightly on any page, not the first page's");
+
+  r = getNightly(join(dir, "halfread"), { GH_RELEASES_PAGES: pages, GH_API_ERR: "HTTP 502: Bad Gateway", GH_API_ERR_PAGE: "2" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /HTTP 502/);
+  assert.match(r.stderr, /could not list the releases of silogen\/GAS/);
+  assert.doesNotMatch(r.gh, /^release download /m, "a list read half way picks nothing");
+  assert.ok(!existsSync(join(dir, "halfread")));
 
   for (const bad of [`nightly-${sha.slice(0, 12)}`, `nightly-${sha.toUpperCase()}`, `nightly-${sha}/../v0.1.0`]) {
     r = spawnSync("/bin/bash", [GET, "--from", rel, "--version", bad, "--dir", join(dir, "bad")], { encoding: "utf8" });
