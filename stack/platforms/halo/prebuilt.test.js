@@ -169,16 +169,16 @@ test("get-gas.sh --nightly takes the newest nightly prerelease and checks it was
   const { rel, tgz } = release(dir, `nightly-${sha}`);
   const getNightly = fakeGh(dir, rel, ["--nightly"]);
   const releases = JSON.stringify([
-    { tag_name: `nightly-${"f".repeat(40)}`, prerelease: true, draft: true },
-    { tag_name: "v0.2.0-rc.1", prerelease: true, draft: false },
-    { tag_name: `nightly-${sha}`, prerelease: true, draft: false },
-    { tag_name: `nightly-${"e".repeat(40)}`, prerelease: true, draft: false },
-    { tag_name: "v0.1.0", prerelease: false, draft: false },
+    { tag_name: `nightly-${"f".repeat(40)}`, prerelease: true, draft: true, published_at: null },
+    { tag_name: "v0.2.0-rc.1", prerelease: true, draft: false, published_at: "2026-12-05T06:00:00Z" },
+    { tag_name: `nightly-${"e".repeat(40)}`, prerelease: true, draft: false, published_at: "2026-12-03T06:00:00Z" },
+    { tag_name: `nightly-${sha}`, prerelease: true, draft: false, published_at: "2026-12-04T06:00:00Z" },
+    { tag_name: "v0.1.0", prerelease: false, draft: false, published_at: "2026-12-02T14:58:17Z" },
   ]);
 
   let r = getNightly(join(dir, "ok"), { GH_RELEASES: releases });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.gh, new RegExp(`^release download nightly-${sha} `, "m"), "the newest published nightly, not a draft or an rc");
+  assert.match(r.gh, new RegExp(`^release download nightly-${sha} `, "m"), "the last-published nightly, not a draft, an rc or the one listed first");
   const verify = r.gh.split("\n").find((l) => l.startsWith("attestation verify ") && !l.includes("--help"));
   assert.match(verify, new RegExp(`/${tgz} -R silogen/GAS `));
   assert.match(verify, / --signer-workflow silogen\/GAS\/\.github\/workflows\/release\.yml /);

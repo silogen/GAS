@@ -333,6 +333,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The commit, not refs/heads/main: checking out the branch resets
+          # origin/main to this commit, and the check below needs main's tip.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       # main may have moved during the build; the provenance still names this commit.
@@ -371,7 +374,7 @@ jobs:
           set -o pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           jq -r 'add | [.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))]
-            | sort_by(.created_at) | reverse | .[7:] | .[].tag_name' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
+            | sort_by(.published_at) | reverse | .[7:] | .[].tag_name' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
           while read -r tag; do
             echo "deleting $tag"
             gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes

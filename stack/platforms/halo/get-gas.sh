@@ -52,7 +52,7 @@ if [ "$nightly" = 1 ]; then
   [ -z "$version" ] || { echo "get-gas.sh: --nightly or --version, not both" >&2; exit 2; }
   [ -z "$from" ] || { echo "get-gas.sh: --from needs --version" >&2; exit 2; }
   version="$(gh api "repos/$repo/releases?per_page=100" --jq \
-    '[.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))] | first | .tag_name // empty')" \
+    '[.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))] | sort_by(.published_at) | last | .tag_name // empty')" \
     || { echo "get-gas.sh: could not list the releases of $repo (gh's error is above)" >&2; exit 2; }
   [ -n "$version" ] || { echo "get-gas.sh: no nightly of $repo to install" >&2; exit 2; }
 elif [ -z "$version" ]; then

@@ -143,8 +143,8 @@ for trying what main has now; the commands above never pick one. The newest 7
 are kept.
 
 ```bash
-v=$(gh release list -R silogen/GAS --json tagName,isPrerelease,isDraft \
-  -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))][0].tagName') &&
+v=$(gh release list -R silogen/GAS --json tagName,isPrerelease,isDraft,publishedAt \
+  -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))] | sort_by(.publishedAt) | last | .tagName // empty') &&
 gh release download "$v" -R silogen/GAS -p get-gas.sh &&
 gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \
   --source-ref refs/heads/main --source-digest "${v#nightly-}" --deny-self-hosted-runners &&
