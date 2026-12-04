@@ -22,6 +22,7 @@ import {
   sendProject,
   sessionDoorFromEnv,
 } from "./session_door.js";
+import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { bringIn, pull, watch } from "./project_client.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
@@ -36,7 +37,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted, onKept } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outRefused, outTainted, onOffered, onKept } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -44,41 +45,50 @@ async function withProject(t, fn, { executor = null, env = {}, outRefused, outTa
   mkdirSync(stateRoot);
   mkdirSync(checkout);
   let peer = { uid: 1001, pid: 4242 };
-  const identity = {
-    session: "s-project",
-    user: null,
-    uid: null,
-    userSource: null,
-    lineageBound: false,
-    lineage: { lease_id: null, campaign_id: null },
-    presentedLeaseId: null,
-    bindKernelUser(who) {
-      Object.assign(this, { user: who.user, uid: who.uid, userSource: "kernel" });
-    },
-  };
   const recorded = [];
   const refused = [];
-  const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted, onKept });
   const path = process.platform === "win32" ? `\\\\.\\pipe\\gas-project-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock");
-  const door = createSessionDoor({
-    config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
-    identity,
-    start: async () => {
-      identity.lineageBound = true;
-      identity.lineage = { lease_id: ROOT, campaign_id: ROOT };
-      return { ok: true };
-    },
-    project,
-    record: (r) => refused.push(r),
-    readPeer: () => peer,
-    lookupAccount,
-    ownUid: 990,
-    env: {},
-  });
-  await door.listen();
+  let door;
+  async function listen() {
+    const identity = {
+      session: "s-project",
+      user: null,
+      uid: null,
+      userSource: null,
+      lineageBound: false,
+      lineage: { lease_id: null, campaign_id: null },
+      presentedLeaseId: null,
+      bindKernelUser(who) {
+        Object.assign(this, { user: who.user, uid: who.uid, userSource: "kernel" });
+      },
+    };
+    const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outRefused, outTainted, onOffered, onKept });
+    door = createSessionDoor({
+      config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
+      identity,
+      start: async () => {
+        identity.lineageBound = true;
+        identity.lineage = { lease_id: ROOT, campaign_id: ROOT };
+        return { ok: true };
+      },
+      project,
+      record: (r) => refused.push(r),
+      readPeer: () => peer,
+      lookupAccount,
+      ownUid: 990,
+      env: {},
+    });
+    await door.listen();
+    return project;
+  }
+  const project = await listen();
   t.after(() => door.close());
   const clientEnv = { XDG_STATE_HOME: join(dir, "xdg") };
-  await fn({ dir, stateRoot, checkout, door: path, project, recorded, refused, clientEnv, as: (uid) => (peer = { uid, pid: 1 }) });
+  const restart = async () => {
+    await door.close();
+    return listen();
+  };
+  await fn({ dir, stateRoot, checkout, door: path, project, recorded, refused, clientEnv, restart, as: (uid) => (peer = { uid, pid: 1 }) });
 }
 
 /** A turn: the work head moves to `lease`, seeded from what was the head. */
@@ -245,6 +255,57 @@ test("the first pull reports a kept deletion for a file from the initial import"
       assert.equal(Object.hasOwn(recorded.at(-1)[1], "kept_paths"), false);
     },
     { onKept: (entries) => kept.push(...entries) },
+  );
+});
+
+test("the first pull after resuming work reports a kept deletion with no in-memory import", async (t) => {
+  const notes = createLandingNotes();
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv, restart, recorded }) => {
+      put(checkout, "old.txt", "original\n");
+      assert.equal((await askSessionDoor(door, { start: true })).status, 200);
+      await bringIn(door, checkout, { env: clientEnv });
+      rmSync(join(turn(stateRoot, ROOT, "L-turn-1"), "old.txt"));
+      put(checkout, "old.txt", "developer edit\n");
+
+      await restart();
+      assert.equal((await askSessionDoor(door, { start: true, resume: ROOT })).status, 200);
+      assert.deepEqual(await bringIn(door, checkout, { env: clientEnv }), { resumed: true, root: ROOT });
+      const result = await pull(door, checkout, { env: clientEnv });
+      assert.equal(result.receipt, "recorded");
+      assert.equal(readFileSync(join(checkout, "old.txt"), "utf8"), "developer edit\n");
+      assert.match(notes.tell(""), /old\.txt: the developer changed it in their checkout/);
+      assert.equal(recorded.filter(([kind]) => kind === "in").length, 1, "resume did not re-import the checkout");
+    },
+    { onKept: (entries) => notes.kept(entries) },
+  );
+});
+
+test("a regular replacement that conflicts with the checkout reports the conflict instead of the old skip", async (t) => {
+  const notes = createLandingNotes();
+  await withProject(
+    t,
+    async ({ stateRoot, checkout, door, clientEnv }) => {
+      put(checkout, "seed.txt", "project\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      const head = turn(stateRoot, ROOT, "L-turn-1");
+
+      notes.skipped([" latest.txt (symlink)"]);
+      assert.equal(notes.unlanded()[0].path, " latest.txt");
+      put(head, " latest.txt", "regular replacement\n");
+      put(checkout, " latest.txt", "developer copy\n");
+
+      const result = await pull(door, checkout, { env: clientEnv });
+      assert.equal(result.receipt, "recorded");
+      assert.equal(readFileSync(join(checkout, " latest.txt"), "utf8"), "developer copy\n");
+      const text = notes.tell("");
+      assert.match(text, /-  latest\.txt: the developer has their own file there/);
+      assert.doesNotMatch(text, /it is a link/);
+      assert.deepEqual(notes.unlanded(), []);
+    },
+    { onOffered: (files) => notes.offered(files), onKept: (entries) => notes.kept(entries) },
   );
 });
 

@@ -949,7 +949,8 @@ receipt's `kept_paths` (each newly kept file's `path` and `reason`, at most
 `kept` of them) is not recorded: the gateway tells the agent those files did
 not land in its next tool result. It accepts only the reasons above and paths
 eligible to leave the work that were offered by a manifest or received in the
-initial checkout import.
+initial checkout import. On resume, the gateway can recover the initial paths
+from the original work tree when it is still available.
 
 ### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
 

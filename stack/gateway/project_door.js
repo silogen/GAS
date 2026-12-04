@@ -46,12 +46,14 @@
 
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { safeLeaseId, workspacePath } from "../shared/state_namespace.js";
 import {
   LANDED_REASONS,
   LEASE_OWN,
+  credentialName,
   fileFactsAsync,
   inPlaceSink,
   mayLeaveWork,
@@ -117,6 +119,7 @@ export function createProjectDoor({
   const offered = new Map();
   // The initial checkout is also the client's baseline. Keep its eligible
   // names separately: a path can be deleted before the first outgoing manifest.
+  // After restart, recover the names from the original work tree, not the head.
   const imported = new Map();
 
   function workRoot() {
@@ -174,7 +177,7 @@ export function createProjectDoor({
       if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
       mkdirSync(dir, { recursive: true });
       for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
-      imported.set(work, paths);
+      imported.set(work, { paths });
       const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
@@ -215,11 +218,45 @@ export function createProjectDoor({
     return lease;
   }
 
+  function recoverImport(work) {
+    const saved = imported.get(work);
+    if (saved) return saved.ready;
+    const state = { paths: new Set(), ready: null };
+    imported.set(work, state);
+    state.ready = (async () => {
+      try {
+        const dir = workspacePath(root, work);
+        const stat = await lstat(dir).catch((e) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        });
+        if (!stat?.isDirectory()) return;
+        const { files } = await scanTreeAsync(dir, {
+          keep: (rel, isDir) => mayLeaveWork(rel) && !credentialName(rel, { isDir }),
+          skipTop: LEASE_OWN,
+          facts: false,
+        });
+        for (const path of files.keys()) {
+          if (state.paths.size >= maxFiles) break;
+          state.paths.add(path);
+        }
+      } catch (e) {
+        // A path may have changed during the scan. Retry on the next manifest.
+        if (imported.get(work) === state) imported.delete(work);
+        if (e.code !== "ENOENT") log(`project: could not recover the initial paths for ${work} (${e.code ?? "unknown error"})`);
+      } finally {
+        state.ready = null;
+      }
+    })();
+    return state.ready;
+  }
+
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
     const work = needOut();
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
+    if (lease !== work) await recoverImport(work);
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
@@ -288,7 +325,7 @@ export function createProjectDoor({
     const keptPaths = receipt.kept_paths ?? [];
     if (!Array.isArray(keptPaths) || keptPaths.length > count(receipt.kept)) bad("kept_paths is not a list of at most kept");
     const paths = offered.get(work);
-    const initial = imported.get(work);
+    const initial = imported.get(work)?.paths;
     const kept = keptPaths.filter(
       (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) &&
         mayLeaveWork(k.path) && (paths?.has(k.path) || initial?.has(k.path)),
