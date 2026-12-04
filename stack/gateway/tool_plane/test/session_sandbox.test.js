@@ -706,6 +706,29 @@ test("syncLease copies the lease back without releasing it", async () => {
   assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
 });
 
+test("what a sync-back skipped reaches onSynced, from a mid-turn sync and from settle; a throwing listener does not fail the sync", async () => {
+  const root = stateRoot();
+  const seen = [];
+  const { ex } = executor(root, { onSynced: (s) => seen.push(s) });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.syncLease("L2");
+  await ex.settle("L2");
+  assert.deepEqual(seen, [
+    { leaseId: "L2", dir: w2, skipped: [".envrc (refused)"] },
+    { leaseId: "L2", dir: w2, skipped: [".envrc (refused)"] },
+  ]);
+
+  const loud = executor(stateRoot(), {
+    onSynced: () => {
+      throw new Error("listener");
+    },
+  });
+  await loud.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(loud.ex.stateRoot, "L2"), lease: L2, env: {} });
+  assert.equal((await loud.ex.syncLease("L2")).ok, true);
+  assert.deepEqual(await loud.ex.settle("L2"), { current: true, inSandbox: true });
+});
+
 test("syncLease fails closed when the lease was never imported", async () => {
   const root = stateRoot();
   const { ex } = executor(root);
