@@ -19,7 +19,7 @@
 // the turn is held for an approver of the pick (catalog_admit holdUnconfirmed).
 // Picks that need approval are not cross-checked.
 
-import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./catalog.js";
+import { catalogByLabel, normalizeAxis, normalizeEgress, normalizeRowTools, proposerView } from "./catalog.js";
 import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
 import { canonicalJson } from "./canonical_json.js";
 import { callLayaLocal, layaSelectionFromEnv } from "./laya_selector.js";
@@ -31,14 +31,18 @@ const MAX_LABELS = 1;
 // the grant fields one by one, and every other field must be the same in both
 // rows, so a field added to rows later fails closed.
 const NAMING = new Set(["label", "description", "role_id"]);
-const COMPARED = new Set(["envelope", "approval", "authority_boundary", "egress", "axis"]);
+const COMPARED = new Set(["envelope", "approval", "authority_boundary", "egress", "axis", "tools"]);
 
 export function crossCheckEnabled(env = {}) {
   return String(env.AXIS_SELECTOR_CROSSCHECK || "").trim() !== "off";
 }
 
+// A row that names outside tools grants more than ReadOnly at any envelope.
+const rowTools = (raw) => normalizeRowTools(raw) ?? [];
+
 function needsCrossCheck(row) {
-  return row?.approval === "allow" && (ENVELOPE_RANK[row.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly;
+  if (row?.approval !== "allow") return false;
+  return (ENVELOPE_RANK[row.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly || rowTools(row.tools).length > 0;
 }
 
 function otherFields(row) {
@@ -60,6 +64,7 @@ function grantWithin(wide, narrow) {
   if (!envelopeWithin(wide.envelope, narrow.envelope)) return false;
   if (!holdsAll(wide.egress, narrow.egress, normalizeEgress)) return false;
   if (!holdsAll(wide.axis, narrow.axis, normalizeAxis)) return false;
+  if (!holdsAll(wide.tools, narrow.tools, rowTools)) return false;
   return canonicalJson(otherFields(wide)) === canonicalJson(otherFields(narrow));
 }
 

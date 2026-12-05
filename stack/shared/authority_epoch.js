@@ -42,7 +42,17 @@
 
 import { createHash } from "node:crypto";
 
-import { loadCatalogFile, narrowerApprover, normalizeAxis, normalizeEgress, rowApprover, rowLimits } from "./catalog.js";
+import {
+  catalogScopesTools,
+  loadCatalogFile,
+  narrowerApprover,
+  normalizeAxis,
+  normalizeEgress,
+  normalizeRowTools,
+  rowApprover,
+  rowGrantsTool,
+  rowLimits,
+} from "./catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
@@ -156,7 +166,23 @@ function rowGrant(row) {
     authority_boundary: row?.authority_boundary === true,
     ...(approver ? { approver } : {}),
     ...(limits ? { limits } : {}),
+    ...(Object.hasOwn(row ?? {}, "tools") ? { tools: safeList(normalizeRowTools, row.tools) } : {}),
   };
+}
+
+// The outside tools a row grants in `catalog`: its list where the catalog
+// scopes tools by row, null (every tool) where it does not.
+function toolsOf(catalog, grant) {
+  return catalogScopesTools(catalog) ? (grant.tools ?? []) : null;
+}
+
+// Tools both grant: a name one grants that the other grants too, by name or
+// by its server's "*". null when neither scopes.
+function commonTools(a, b) {
+  if (a === null) return b;
+  if (b === null) return a;
+  const covers = (list, name) => list.includes(name) || list.includes(`${name.slice(0, name.indexOf("__"))}__*`);
+  return [...new Set([...a.filter((n) => covers(b, n)), ...b.filter((n) => covers(a, n))])].sort();
 }
 
 /** Each limit either sets, at the lower value where both do; null when neither sets any. */
@@ -184,6 +210,18 @@ export function leaseRows(store, catalog, lease_id) {
     lease = lease.parent_lease_id ? (store.get(lease.parent_lease_id) ?? null) : null;
   }
   return out;
+}
+
+/**
+ * Whether a lease holding `rows` (leaseRows: its own and those above it) may
+ * call the outside tool `offered`. Where `catalog` scopes tools by row
+ * (catalogScopesTools), it needs at least one row, and every one names the
+ * tool, so a lease calls no tool a lease above it may not. Where it does
+ * not, the rows decide nothing.
+ */
+export function rowsGrantTool(catalog, rows, offered) {
+  if (!catalogScopesTools(catalog)) return true;
+  return Array.isArray(rows) && rows.length > 0 && rows.every((row) => rowGrantsTool(row, offered));
 }
 
 /** A digest of what the row `label` grants in `catalog`, or null when there is no such row. */
@@ -249,8 +287,9 @@ function common(a, b) {
 /**
  * The catalog that grants no more than either: each row both have, at the
  * narrower envelope, with the egress and capabilities both grant, needing
- * approval if either does. A row one lacks is not granted. `b` null (a file
- * that does not read or parse) grants no row.
+ * approval if either does, and the outside tools both grant (every row
+ * names its tools when either catalog scopes them). A row one lacks is not
+ * granted. `b` null (a file that does not read or parse) grants no row.
  */
 export function overlapCatalogs(a, b) {
   const theirs = rowsByLabel(b);
@@ -259,13 +298,15 @@ export function overlapCatalogs(a, b) {
     .map((row) => {
       const mine = rowGrant(row);
       const other = rowGrant(theirs.get(row.label));
-      const { approver: _approver, limits: _limits, ...rest } = row;
+      const { approver: _approver, limits: _limits, tools: _tools, ...rest } = row;
       const approver = narrowerApprover(mine.approver, other.approver);
       const limits = lowerLimits(mine.limits, other.limits);
+      const tools = commonTools(toolsOf(a, mine), toolsOf(b, other));
       return {
         ...rest,
         ...(approver ? { approver } : {}),
         ...(limits ? { limits } : {}),
+        ...(tools ? { tools } : {}),
         envelope: narrower(mine.envelope, other.envelope),
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),

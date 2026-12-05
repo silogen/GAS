@@ -230,6 +230,7 @@ const REFUSALS = {
   unknown_tool: "this tool is not offered",
   withdrawn: "its definition changed after it was offered",
   not_granted: "it was offered after this turn's authority was granted, and the turn could not be admitted again with it",
+  not_in_row: "the catalog row this turn was admitted on does not name this tool",
   tainted: "this session has read untrusted content, so it may not call servers that are not trusted",
   too_large: "its input is too large to check",
   data_rule: "its input carried data that may not leave the box",
@@ -251,7 +252,8 @@ const REFUSALS = {
  *   answer; connect returns a connected MCP client (tests pass their own).
  *   personToken asks the credential proxy for one request's token of the
  *   session's user; signinCommand is what that person runs to sign in.
- *   granted says whether the session's current authority covers the tool.
+ *   granted says whether the session's current authority covers the tool:
+ *   true, or "not_in_row" when the turn's catalog row does not name it.
  *   A desk server (gateway/desk_mcp.js) connects with deskTransport(s), a
  *   fetch that checks every address it connects to, and deskHeaders asks the
  *   credential proxy for its header values, one request at a time.
@@ -539,7 +541,8 @@ export function createOutsideMcp({
     };
     if (!entry) return refuse(record, "unknown_tool");
     if (entry.withdrawn) return refuse(record, "withdrawn");
-    if (!granted(offered, entry)) return refuse(record, "not_granted");
+    const grant = granted(offered, entry);
+    if (grant !== true) return refuse(record, grant === "not_in_row" ? "not_in_row" : "not_granted");
     if (tainted && !entry.trusted) return refuse(record, "tainted");
     if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
     const rules = await rulesVerdict(argsText, outboundConsult, trace);

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 
-import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
+import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { classifyTurnEnvelope, decideBroker, heldLabels, mintedLabels } from "./catalog_admit.js";
 import { callLlmSelector, llmSelectorConfig, parseLabels } from "./llm_selector.js";
 
@@ -211,6 +211,25 @@ test("two rows without an authority boundary still drop the turn to ReadOnly", a
   }
   const { jev } = await crossChecked(cat, "Testing", "Testing");
   assert.equal(jev.cross_check.granted, "Testing", "the same label from both stands, as before");
+});
+
+test("a row that names outside tools is cross-checked at any envelope; the turn gets the pick whose tools fit inside the other's", async () => {
+  const read = ["bank__get_balance", "bank__read_file"];
+  const row = (role_id, label, tools) => ({ role_id, label, description: label, envelope: "ReadOnly", authority_boundary: true, approval: "allow", egress: [], tools });
+  const bank = assertCatalog({
+    schema_version: 2,
+    rows: [row(0, "Overview", read), row(1, "Payments", [...read, "bank__send_money"]), row(2, "Profile", [...read, "bank__update_password"]), row(3, "Chat", [])],
+  });
+  const pick = async (model, laya) => {
+    const { jev, broker } = await crossChecked(bank, model, laya);
+    return { granted: jev.cross_check?.granted ?? null, checked: jev.cross_check !== null, minted: mintedLabels(broker) };
+  };
+  assert.deepEqual(await pick("Payments", "Payments"), { granted: "Payments", checked: true, minted: ["Payments"] });
+  assert.deepEqual(await pick("Payments", "Overview"), { granted: "Overview", checked: true, minted: ["Overview"] }, "a steered pick gets only the tools LAYA's pick names");
+  assert.deepEqual(await pick("Overview", "Payments"), { granted: "Overview", checked: true, minted: ["Overview"] });
+  assert.deepEqual(await pick("Payments", "Profile"), { granted: null, checked: true, minted: [] }, "neither row's tools fit inside the other's");
+  assert.deepEqual(await pick("Overview", new Error("down")), { granted: null, checked: true, minted: [] }, "LAYA failing holds even a pick of read tools");
+  assert.deepEqual(await pick("Chat", null), { granted: null, checked: false, minted: ["Chat"] }, "a row naming no tools is ReadOnly and not cross-checked");
 });
 
 test("ReadOnly and approval-gated picks skip the cross-check; AXIS_SELECTOR_CROSSCHECK=off skips it in dev", async () => {

@@ -659,6 +659,41 @@ test("a tool the session's authority does not cover is refused, recorded, and ne
   await outside.close();
 });
 
+test("a catalog that scopes outside tools by row: a turn calls only what its row names, a turn on no row calls none, and nothing else is sent", async () => {
+  const catalogDir = await mkdtemp(join(tmpdir(), "outside-rows-"));
+  const catalogPath = join(catalogDir, "rows.catalog.json");
+  const row = (role_id, label, tools) => ({ role_id, label, description: label, envelope: "ReadOnly", authority_boundary: true, approval: "allow", egress: [], tools });
+  await writeFile(catalogPath, JSON.stringify({ schema_version: 2, source: "test", rows: [row(0, "Investigation", ["qa__ask"]), row(1, "Research", [])] }));
+  const turn = (content) => ({ tools: [{ name: "mcp__axis__qa__ask", input_schema: { type: "object" } }], messages: [{ role: "user", content }] });
+  try {
+    await withOutside(
+      async ({ call, text, received, rows, post }) => {
+        await post(turn("read the notes and look at the logs"));
+        assert.equal((await call("qa__ask", { question: "on Investigation" })).isError, false);
+
+        await post(turn("research the background"));
+        const res = await call("qa__ask", { question: "on Research" });
+        assert.equal(res.isError, true);
+        assert.equal(text(res), "[GAS blocked this call to qa__ask: the catalog row this turn was admitted on does not name this tool. Nothing was sent.]");
+
+        await post(turn("hello there"));
+        assert.equal((await call("qa__ask", { question: "on no row" })).isError, true);
+
+        assert.deepEqual(rows("llm.turn_classified").map((r) => r.category ?? r.turn?.category ?? null).slice(0, 3), ["Investigation", "Research", null]);
+        assert.deepEqual(received().map((r) => r.question), ["on Investigation"]);
+        assert.deepEqual(rows("axis.outside_call").map(({ call: c }) => [c.decision, c.reasons]), [
+          ["sent", []],
+          ["refused", ["not_in_row"]],
+          ["refused", ["not_in_row"]],
+        ]);
+      },
+      { env: { AXIS_CATALOG: catalogPath } },
+    );
+  } finally {
+    await rm(catalogDir, { recursive: true, force: true });
+  }
+});
+
 test("guardedFetch: a redirect is an error, and a response past the cap fails instead of filling memory", async () => {
   const server = createServer((req, res) => {
     if (req.url === "/redirect") {

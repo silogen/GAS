@@ -208,7 +208,7 @@ import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary,
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
-import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
+import { authorityCatalog, leaseRows, parseStamp, rowsGrantTool, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
@@ -565,8 +565,12 @@ export function createUnifiedGateway({
     return currentAuthority(sink, { label: label ?? null, tools: authorityTools() })?.id ?? null;
   }
   // An outside tool offered after the turn's lease was granted is not under
-  // that grant: the turn is admitted again with it first (readmitTurn).
+  // that grant: the turn is admitted again with it first (readmitTurn). Where
+  // the catalog in force scopes outside tools by row, the turn's row must name
+  // the tool too; admitting the turn again would not change its row.
   function outsideGranted(offered, tool) {
+    const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+    if (!rowsGrantTool(catalogNow, leaseRows(sink.leases?.(), catalogNow, identity.turnLeaseId), offered)) return "not_in_row";
     const id = toolId(offered, tool);
     const covers = () => {
       const g = leaseStamp(identity.turnLeaseId);
