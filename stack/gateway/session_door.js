@@ -40,6 +40,9 @@
 //                         revoke, its expiry or its completion), the answer has
 //                         `work_ended` { lease_id, state, stopped? }: the
 //                         session takes no other work.
+//   GET  /session/start   check whether a start can be attempted, without
+//                         binding the session or starting work. Both methods
+//                         answer 503 session_ending during shutdown.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Once started,
 //                         only the uid that started it sees the state; any
@@ -88,6 +91,10 @@
 // ("cross_check"), other (the cross-check's pick) and failed }.
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
+//
+// Both answers say `ends_with_harness: true` when the session ends once the
+// harness on the door's terminal exits (GAS_SESSION_ENDS_WITH_HARNESS): the
+// next start then reaches a new gateway, with a new session.
 //
 // They also carry `services` [{ service_id, url, lease_id, opened_at }]: the
 // services open_service opened (gateway/service_tool.js), each with its link,
@@ -245,13 +252,13 @@ export function keptLine(conflicts, log) {
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
- * newWork for new work or resume for a lease to resume), GET /session/work
- * (work: true) or GET /session.
+ * newWork for new work or resume for a lease to resume), GET /session/start
+ * (checkStart: true), GET /session/work (work: true) or GET /session.
  * Resolves { status, body }; rejects when the door cannot be reached or does
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+export function askSessionDoor(path, { start = false, checkStart = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
   const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
@@ -261,12 +268,13 @@ export function askSessionDoor(path, { start = false, work = false, newWork = fa
         // One connection per ask: a pooled one outlives a gateway restarted at the same path.
         agent: false,
         method: start ? "POST" : "GET",
-        path: start ? "/session/start" : work ? "/session/work" : "/session",
+        path: start || checkStart ? "/session/start" : work ? "/session/work" : "/session",
         ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
       },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
         res.on("end", () => {
           let body = null;
           try {
@@ -559,6 +567,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // The session's start (ensureSession), asked again on a later start; resolves
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
  *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
+ *   isEnding?: () => boolean, // shutdown has begun; the caller can retry on a new gateway
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   // The session's terminal (gateway/door_terminal.js), or null without one:
  *   // open() refuses with an error, or gives what runs the switched connection.
@@ -593,6 +602,7 @@ export function createSessionDoor({
   config,
   identity,
   start,
+  isEnding = () => false,
   onBound = () => {},
   terminal = null,
   project = null,
@@ -606,6 +616,7 @@ export function createSessionDoor({
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  endsWithHarness = false,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -652,6 +663,7 @@ export function createSessionDoor({
       ...(note ? { classification: note } : {}),
       ...(open?.length ? { services: open } : {}),
       ...(notLanded?.length ? { not_landed: notLanded } : {}),
+      ...(endsWithHarness ? { ends_with_harness: true } : {}),
     };
   }
 
@@ -832,21 +844,16 @@ export function createSessionDoor({
       if (peer?.uid !== startedBy.uid) return reply(200, { started: true, you });
       return reply(200, { started: true, ...sessionView(), you });
     }
-    if (req.method !== "POST") return reply(405, { error: "method_not_allowed" });
+    const checking = req.method === "GET";
+    if (!checking && req.method !== "POST") return reply(405, { error: "method_not_allowed" });
     if (body === null) return reply(413, { error: "body_too_large" });
-    const ask = startAsk(body);
+    const ask = checking ? {} : startAsk(body);
     if (ask.error) return reply(400, { error: ask.error });
     const why = refusalFor(peer, account);
-    if (why) {
-      const refused = { reason: why, peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
-      log(`session door refused uid ${refused.peer_uid ?? "?"} (pid ${refused.peer_pid ?? "?"}): ${why}`);
-      try {
-        record(refused);
-      } catch (e) {
-        log("session door record failed:", e.message || e);
-      }
-      return reply(403, { error: why });
-    }
+    if (why) return deny(why);
+    // This is a safe retry only before the request can bind or start work.
+    if (isEnding()) return reply(503, { error: "session_ending" });
+    if (checking) return reply(200, {});
     const sameWork = ask.resume && [identity.lineage.campaign_id, identity.lineage.lease_id].includes(ask.resume);
     if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });

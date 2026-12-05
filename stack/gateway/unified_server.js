@@ -296,6 +296,7 @@ export function createUnifiedGateway({
   deskLookup = null,
   settleParent = null,
   startGate = true,
+  onHarnessEnded = null,
 } = {}) {
   if (startGate) {
     const nativeReasons = nativeFileToolsStartReasons(env);
@@ -2376,12 +2377,19 @@ export function createUnifiedGateway({
       })
     : null;
   if (doorConfig) {
+    const onTerminal = Boolean(sandboxing.executor?.harnessLaunch?.tty);
+    // One gateway is one session, and its work is bound for good: with the
+    // harness gone, a new session is a new gateway, which the installed unit
+    // (Restart=always) starts once this one exits.
+    const endsWithHarness = onTerminal && envFlagOn(env.GAS_SESSION_ENDS_WITH_HARNESS) && typeof onHarnessEnded === "function";
     door = createSessionDoor({
       ...sessionDoor,
       config: doorConfig,
       identity,
       env,
       log,
+      endsWithHarness,
+      isEnding: () => closing,
       deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
@@ -2401,13 +2409,18 @@ export function createUnifiedGateway({
       },
       // The harness's terminal reaches its person only through the door,
       // each attach checked by the broker against the work's lease.
-      terminal: sandboxing.executor?.harnessLaunch?.tty
+      terminal: onTerminal
         ? createDoorTerminal({
             sink,
             identity,
             terminalSandbox: () => sandboxing.executor.terminalSandbox(),
             socketPath: sandboxing.executor.socketPath,
             log,
+            onHarnessEnded: (ended) => {
+              if (!endsWithHarness) return;
+              log(`the harness on ${ended.sandbox_id} exited: the session ends (GAS_SESSION_ENDS_WITH_HARNESS=on), work ${ended.lease_id} stays resumable`);
+              onHarnessEnded(ended);
+            },
           })
         : null,
       project: projectDoor,
@@ -4128,14 +4141,17 @@ if (invokedAsMain()) {
   let gw;
   try {
     layout = enforceLayout({ env: process.env, component: "gateway" });
-    gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
+    gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups, onHarnessEnded: () => shutdown() });
   } catch (e) {
     console.error(e.message || e);
     process.exit(2);
   }
   gw.sink.emit({ event: "axis.gateway.layout", time: Date.now() / 1000, ...layout });
   let channelChild = null;
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try { channelChild?.kill("SIGTERM"); } catch { /* best-effort */ }
     gw.close().finally(() => process.exit(0));
   };

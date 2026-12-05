@@ -1301,10 +1301,12 @@ WorkingDirectory=$VAR
 EnvironmentFile=$ETC/gateway.env
 Environment=PATH=$OPT/bin:/usr/bin:/bin
 LoadCredential=mcp-token:$ETC/mcp-token
+$([ "$HARNESS" != vm ] || echo "Environment=GAS_SESSION_ENDS_WITH_HARNESS=on")
 ExecStart=/bin/bash $OPT/stack/gateway/run_unified.sh
 KillSignal=SIGTERM
 TimeoutStopSec=60
-Restart=on-failure
+Restart=always
+RestartSec=1
 ReadWritePaths=$VAR
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
