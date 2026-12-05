@@ -12,8 +12,9 @@
 // approved, and for each approved label's catalog child once, under that turn
 // lease.
 
-import { approverRuleFor, publishRow } from "../shared/catalog.js";
+import { approverRuleFor, normalizeEgress, publishRow, pushesOnlyToNamedRepo, rowApprover } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
+import { isHeadSha, isPullRequestDigest } from "../shared/pull_request.js";
 
 /** How long after it is recorded an approval can still mint its turn lease. */
 export const APPROVAL_USE_TTL_S = 300;
@@ -29,16 +30,20 @@ const APPROVER_ROLES = new Set(["approver", "requester"]);
 /**
  * Why the broker's own catalog does not let the session's developer have
  * approved this, or null. Whatever the approver decided: a row that says
- * approvers, or that holds work leaving the host, is never the requester's; a
- * held turn is theirs only on rows that all say self; a plan on a row without
- * a rule only when the row did not hold it. No catalog, no requester approval.
+ * approvers is never the requester's, nor is one that holds work leaving the
+ * host unless it says self and all of that work is a push to a repository it
+ * names; a held turn is theirs only on rows that all say self; a plan on a row
+ * without a rule only when the row did not hold it. No catalog, no requester
+ * approval.
  */
 export function requesterRefusal(catalog, { kind, category, labels = [] }) {
   if (!catalog) return "requester_no_catalog";
-  if (kind !== "turn" && kind !== "plan") return "requester_not_allowed";
+  if (kind !== "turn" && kind !== "plan" && kind !== "pull_request") return "requester_not_allowed";
   const named = [category, ...labels].filter(Boolean);
   const rows = new Map((catalog.rows ?? []).map((r) => [r.label, r]));
-  if (named.some((l) => publishRow(rows.get(l)))) return "requester_publish";
+  const selfPush = (row) => rowApprover(row) === "self" && pushesOnlyToNamedRepo(normalizeEgress(row.egress));
+  if (kind === "pull_request") return named.length && named.every((l) => selfPush(rows.get(l))) ? null : "requester_publish";
+  if (named.some((l) => publishRow(rows.get(l)) && !selfPush(rows.get(l)))) return "requester_publish";
   const rule = approverRuleFor(catalog, named);
   if (rule === "approvers") return "requester_not_allowed";
   if (rule === "self") return null;
@@ -66,6 +71,11 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
   // An approver from before roles were recorded sends none: an approver's.
   const approver_role = msg.approver_role === undefined || msg.approver_role === null ? "approver" : text(msg.approver_role, 16);
   if (!APPROVER_ROLES.has(approver_role)) return { ok: false, reason: "invalid_approver_role" };
+  let pull_request = null;
+  if (msg.kind === "pull_request") {
+    pull_request = pullRequestFromWire(msg.pull_request);
+    if (!pull_request || !text(msg.category, 128)) return { ok: false, reason: "invalid_pull_request" };
+  }
   if (approver_role === "requester") {
     const why = requesterRefusal(catalog, { kind: msg.kind, category: text(msg.category, 128), labels });
     if (why) return { ok: false, reason: why };
@@ -87,8 +97,21 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
       decided_at: Number.isFinite(msg.decided_at) ? msg.decided_at : null,
       recorded_at: now,
       expires_at: now + ttlS,
+      ...(pull_request ? { pull_request } : {}),
     },
   };
+}
+
+const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
+
+/** The pull request an approval approved: repo, base, head, head commit and
+ *  the digest of what it says. The title and body stay with the approver and the proxy. */
+function pullRequestFromWire(pr) {
+  const repo = text(pr?.repo, 200);
+  const base = text(pr?.base, 200);
+  const head = text(pr?.head, 200);
+  if (!repo || !base || !head || !BRANCH.test(base) || !BRANCH.test(head) || !isHeadSha(pr?.head_sha) || !isPullRequestDigest(pr?.digest)) return null;
+  return { repo, base, head, head_sha: pr.head_sha, digest: pr.digest };
 }
 
 /**
@@ -99,6 +122,7 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
 export function checkTurnApproval(sink, approval_id, { session, parent, envelope, category, now = Date.now() / 1000 }) {
   const rec = sink.approval(approval_id);
   if (!rec) return { ok: false, reason: "approval_unknown" };
+  if (rec.pull_request) return { ok: false, reason: "approval_other_kind" };
   if (rec.turn_lease_id) return { ok: false, reason: "approval_used" };
   if (now > rec.expires_at) return { ok: false, reason: "approval_expired" };
   if (rec.session !== session) return { ok: false, reason: "approval_other_session" };

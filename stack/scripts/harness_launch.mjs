@@ -53,11 +53,13 @@ import Database from "better-sqlite3";
 
 import { approvalClientFromEnv } from "../gateway/approval_client.js";
 import { fileToolsOn, fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
+import { loadCatalogFile } from "../shared/catalog.js";
 import { developerSkillsConfig, planDeveloperSkills } from "../shared/developer_skills.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { catalogPathFromEnv, isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, developerSkillsTaint, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
 import { FILE_TOOLS } from "../shared/ingress.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
+import { catalogGrantsPullRequests } from "../shared/pull_request.js";
 import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
 import { isCommitId, pinPath, pinWork, planProjectMemory } from "../shared/project_memory.js";
 import { askToGoWithoutSkills, asksBeforeWithout, planSkills, skillsConfig } from "../shared/skills.js";
@@ -94,19 +96,30 @@ function servesRunAlone(config) {
  * The gateway's tools GAS's prompt names, as tool_gating.env.sh allows them:
  * run; the file tools unless GAS_FILE_TOOLS=off, and only where the gateway
  * would offer them (fileToolsRunnable: host AXIS needs python3); install_packages
- * with GAS_REGISTRY_HOP=on, which the gateway does not serve on Windows.
- * Through the stdio connector, run alone. A GAS_FILE_TOOLS the gateway would
- * not start with stops the plan.
+ * with GAS_REGISTRY_HOP=on, which the gateway does not serve on Windows;
+ * open_pull_request when the catalog the gateway reads (AXIS_CATALOG) grants
+ * pull requests. Through the stdio connector, run alone. A GAS_FILE_TOOLS the
+ * gateway would not start with stops the plan.
  */
 function promptTools(env, { runAlone = false } = {}) {
   const files = fileToolsOn(env) && fileToolsRunnable(env);
-  const tools = { runTool: toolName(env, "run"), fileTools: null, installTool: null };
+  const tools = { runTool: toolName(env, "run"), fileTools: null, installTool: null, pullRequestTool: null };
   if (runAlone) return tools;
   if (files) tools.fileTools = Object.fromEntries(FILE_TOOLS.map((t) => [t, toolName(env, t)]));
   if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && process.platform !== "win32") {
     tools.installTool = toolName(env, "install_packages");
   }
+  if (catalogOffersPullRequests(env)) tools.pullRequestTool = toolName(env, "open_pull_request");
   return tools;
+}
+
+/** Only what the prompt says: a catalog that does not load names no pull requests. */
+function catalogOffersPullRequests(env) {
+  try {
+    return catalogGrantsPullRequests(loadCatalogFile(catalogPathFromEnv(env)));
+  } catch {
+    return false;
+  }
 }
 
 /** The work-root of a presented lease, read-only; the lease itself when the ledger cannot say. */

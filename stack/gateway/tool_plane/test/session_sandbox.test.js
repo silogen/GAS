@@ -86,6 +86,15 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
         if (failSync) throw new SandboxError(failSync, "sync failed");
         return { files: 1, bytes: 2, skipped: [".envrc (refused)"] };
       },
+      startService: async (spec) => {
+        calls.push(["start_service", id, spec.serviceId, spec.lease, spec.policy, spec.receipt ?? null, spec.argv.join(" ")]);
+        return { service_id: spec.serviceId, lease: spec.lease, uid: 10100, pid: 7, running: true, log_tail: "" };
+      },
+      stopService: async (serviceId) => calls.push(["stop_service", id, serviceId]),
+      connectService: async (serviceId) => {
+        calls.push(["connect_service", id, serviceId]);
+        return { serviceId };
+      },
       close: async () => calls.push(["destroy", id]),
     };
   };
@@ -527,6 +536,38 @@ test("idle close syncs every lease back, keeping the host inbox, then destroys t
   await ex.close();
 });
 
+test("a service starts from its lease, imported first, under its own policy and receipt; while it runs, idle close waits", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { idleCloseMs: 40 });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const started = await ex.startService({
+    serviceId: "web",
+    lease: L2,
+    workspace: w2,
+    command: "python3 -m http.server",
+    policyPath: "/p/execlocal.yaml",
+    readyMs: 1000,
+    receipt: { command_id: "service:s:1" },
+  });
+  assert.equal(started.ok, true);
+  assert.deepEqual(only(calls, "import"), [["import", "sbx-1", "L2"]]);
+  assert.deepEqual(only(calls, "start_service"), [["start_service", "sbx-1", "web", "L2", "policy of execlocal.yaml", "service:s:1", "bash -c python3 -m http.server"]]);
+  assert.deepEqual(await ex.connectService("web"), { serviceId: "web" });
+  await sleep(150);
+  assert.deepEqual(only(calls, "destroy"), [], "a running service keeps the sandbox up");
+  assert.equal(await ex.stopService("web"), true);
+  await assert.rejects(ex.connectService("web"), /no service web/);
+  assert.equal(await ex.stopService("web"), false, "stopped once");
+  await sleep(150);
+  assert.deepEqual(only(calls, "destroy"), [["destroy", "sbx-1"]], "then idle close goes on");
+
+  const unread = await ex.startService({ serviceId: "api", lease: L2, workspace: w2, command: "x", policyPath: null, readyMs: 1000 });
+  assert.deepEqual([unread.ok, unread.kind], [false, "policy_unavailable"], "a service never runs under the floor");
+  const elsewhere = await ex.startService({ serviceId: "api", lease: L2, workspace: ensureLeaseWorkspace(root, "L3"), command: "x", policyPath: "/p/e.yaml", readyMs: 1000 });
+  assert.deepEqual([elsewhere.ok, elsewhere.kind], [false, "no_lease_workspace"]);
+  await ex.close();
+});
+
 test("idle close keeps the sandbox and its leases when a lease does not sync back", async () => {
   const root = stateRoot();
   const { ex, calls, released, failed } = executor(root, {
@@ -663,6 +704,29 @@ test("syncLease copies the lease back without releasing it", async () => {
   const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
   assert.equal(again.sandboxId, "sbx-1");
   assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
+});
+
+test("what a sync-back skipped reaches onSynced, from a mid-turn sync and from settle; a throwing listener does not fail the sync", async () => {
+  const root = stateRoot();
+  const seen = [];
+  const { ex } = executor(root, { onSynced: (s) => seen.push(s) });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.syncLease("L2");
+  await ex.settle("L2");
+  assert.deepEqual(seen, [
+    { leaseId: "L2", dir: w2, skipped: [".envrc (refused)"] },
+    { leaseId: "L2", dir: w2, skipped: [".envrc (refused)"] },
+  ]);
+
+  const loud = executor(stateRoot(), {
+    onSynced: () => {
+      throw new Error("listener");
+    },
+  });
+  await loud.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(loud.ex.stateRoot, "L2"), lease: L2, env: {} });
+  assert.equal((await loud.ex.syncLease("L2")).ok, true);
+  assert.deepEqual(await loud.ex.settle("L2"), { current: true, inSandbox: true });
 });
 
 test("syncLease fails closed when the lease was never imported", async () => {

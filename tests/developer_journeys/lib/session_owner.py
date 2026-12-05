@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
 """Whose session is live, from `gas status` on stdin.
 
 Prints the owner's account, or "-" when no session is live; prints nothing

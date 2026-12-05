@@ -1,0 +1,455 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: Release
+
+# The Linux release, gas-<tag>-linux-x86_64.tar.gz: the commit's sources with
+# AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs
+# and Firecracker built here (stack/platforms/halo/build_release.sh), so
+# install.sh compiles none of them. A vX.Y.Z tag runs the unit tests on its
+# commit, builds the archive twice and requires the same bytes, writes its SPDX
+# SBOM, installs it with get-gas.sh on a fresh runner, signs build provenance
+# for each file in SHA256SUMS into one bundle, gas-<tag>.sigstore.json (what
+# get-gas.sh verifies), and attaches them to
+# a draft release, which a maintainer reads and publishes. An existing release
+# is never replaced. A pull request that changes how the release is built or
+# installed runs all but the release and keeps the files as a workflow
+# artifact.
+#
+# A nightly is the same, every day at 06:00 UTC (or run by hand) from main's
+# latest commit: a prerelease named nightly-<commit>, published at once, signed
+# for refs/heads/main at that commit (get-gas.sh --nightly checks both). The
+# run starts only from main's latest commit and skips the build when the
+# nightly already exists. Before publishing, it verifies the tag points to
+# the built commit on main. Retention runs after publishing or on a no-build run. A
+# nightly is kept for 30 days after it is published, so a pin on one keeps
+# working that long, and the newest is always kept; older ones are deleted
+# with their tags. get-gas.sh and the README install the
+# latest release that is not a prerelease, so a nightly reaches only those who
+# ask for it.
+#
+# Windows keeps its windows-v* releases (windows-release.yml): a vX.Y.Z on
+# Windows is its source and gas.cmd install, which downloads the windows-v*
+# release its artifacts.json pins.
+
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - stack/platforms/halo/build_release.sh
+      - stack/platforms/halo/env.sh
+      - stack/platforms/halo/get-gas.sh
+      - stack/platforms/halo/install_microvm.sh
+      - stack/platforms/halo/prebuilt.sh
+      - stack/platforms/halo/pack_release.sh
+      - stack/platforms/halo/setup.sh
+      - stack/platforms/halo/versions.env
+      - stack/isolation_sandbox/guest/**
+      - stack/isolation_sandbox/scripts/e2e-firecracker.sh
+
+permissions:
+  contents: read
+
+# One group for both nightly triggers, so a scheduled and a hand-started
+# nightly run one after the other.
+concurrency:
+  group: release-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || github.event_name == 'pull_request' && 'v0.0.0-pr' || format('nightly-{0}', github.sha) }}
+  NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+  NIGHTLY_RELEASE_QUERY: >-
+    query($owner: String!, $name: String!, $tag: String!) {
+      repository(owner: $owner, name: $name) {
+        release(tagName: $tag) { isDraft isPrerelease }
+      }
+    }
+  SYFT_VERSION: 1.57.2
+  SYFT_LINUX_AMD64_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+
+jobs:
+  # Before the hour-long build: a nightly starts from main's latest commit, and
+  # a commit that already has its nightly stops here.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      published: ${{ steps.nightly.outputs.published }}
+    steps:
+      - name: A nightly is main's latest commit, and has no nightly yet
+        if: env.NIGHTLY == 'true'
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_SHA" = "$main" ] \
+            || { echo "::error::a nightly builds main's latest commit ($main), not $GITHUB_REF at $GITHUB_SHA"; exit 1; }
+          # A successful query with release=null is absence, not a lookup
+          # error masked by gh release view's separate draft/published lookups.
+          state="$(gh api graphql -f query="$NIGHTLY_RELEASE_QUERY" \
+            -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$VERSION" \
+            --jq '.data.repository | if . == null then error("repository unavailable")
+              elif .release == null then "missing" elif .release.isDraft then "draft"
+              elif .release.isPrerelease then "published" else "release" end')"
+          case "$state" in
+            missing) ;;
+            published)
+              echo "$VERSION is already published: main has not changed since"
+              echo "published=true" >>"$GITHUB_OUTPUT"
+              ;;
+            *) echo "::error::$VERSION is a $state, not a published prerelease; delete it to publish this nightly"; exit 1 ;;
+          esac
+
+  # ci.yml's node job on the release's own commit: main's commits have no CI
+  # run, and install.sh from a release does not run these again.
+  test:
+    needs: plan
+    if: needs.plan.outputs.published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: stack
+      - name: Gateway tests
+        run: npm test
+        working-directory: stack
+      - name: Session-sandbox client tests
+        run: node --test
+        working-directory: stack/isolation_sandbox/client
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.published != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          echo "BUILD_DIR=$RUNNER_TEMP" >>"$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/out" >>"$GITHUB_ENV"
+
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # A pull request takes the kernel ci.yml's microvm job cached (the same
+      # key); a release builds its own (about 11 minutes), so nothing it ships
+      # comes from a cache.
+      - name: Guest kernel cache key
+        if: github.event_name == 'pull_request'
+        id: kernel
+        run: |
+          key=$(bash stack/platforms/halo/build_release.sh --kernel-key)
+          echo "key=$key" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: ${{ runner.temp }}/kernel
+          key: ${{ steps.kernel.outputs.key }}
+
+      - name: Build and pack, twice, to the same bytes (build_release.sh)
+        run: bash stack/platforms/halo/build_release.sh "$VERSION" "$OUT"
+
+      - name: SBOM (Syft, SPDX)
+        run: |
+          set -o pipefail
+          syft_tgz="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/$syft_tgz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/$syft_tgz"
+          echo "$SYFT_LINUX_AMD64_SHA256  $RUNNER_TEMP/$syft_tgz" | sha256sum -c --strict
+          tar -xzf "$RUNNER_TEMP/$syft_tgz" -C "$RUNNER_TEMP" syft
+          mkdir "$RUNNER_TEMP/tree"
+          tar -xzf "$OUT/gas-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/tree"
+          SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft" scan "dir:$RUNNER_TEMP/tree/gas-$VERSION" \
+            --source-name gas --source-version "$VERSION" -o "spdx-json=$OUT/gas-$VERSION-linux-x86_64.spdx.json"
+          jq -e '.packages | length > 0' "$OUT/gas-$VERSION-linux-x86_64.spdx.json" >/dev/null
+
+      - name: get-gas.sh and SHA256SUMS
+        run: |
+          install -m 0755 stack/platforms/halo/get-gas.sh "$OUT/get-gas.sh"
+          (cd "$OUT" && sha256sum get-gas.sh "gas-$VERSION-linux-x86_64.spdx.json" >> SHA256SUMS && LC_ALL=C sort -k2 -o SHA256SUMS SHA256SUMS)
+          cat "$OUT/SHA256SUMS"
+          ls -l "$OUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gas-linux
+          path: ${{ env.OUT }}
+          retention-days: 7
+          if-no-files-found: error
+
+  # From the archive alone, on a runner that has never built anything: no
+  # checkout, no Rust, no docker. A release that still needed either fails here.
+  install:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor;
+      # bubblewrap (the Firecracker jail) and AXIS need them.
+      - name: Unprivileged user namespaces, bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null
+          bwrap --ro-bind / / true
+
+      # What README.md's "Install" asks for, as on a fresh Ubuntu 24.04.
+      - run: sudo apt-get install -y -qq git curl python3 python3-venv build-essential pkg-config >/dev/null
+
+      - name: No Rust, no docker
+        run: |
+          rm -rf "$HOME/.cargo" "$HOME/.rustup"
+          sudo systemctl stop docker.socket docker.service
+          if command -v cargo; then echo "::error::cargo is still on PATH"; exit 1; fi
+          if docker info >/dev/null 2>&1; then echo "::error::docker still answers"; exit 1; fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
+
+      - name: Install (get-gas.sh)
+        run: |
+          out="$RUNNER_TEMP/out"
+          bash "$out/get-gas.sh" --from "$out" --version "$VERSION" --dir "$RUNNER_TEMP/gas" -- --no-router --no-service
+
+      - name: Check (install.sh --check)
+        working-directory: ${{ runner.temp }}/gas
+        run: |
+          set -o pipefail
+          ./install.sh --check | tee check.txt
+          grep -E '^ +axis +ok ' check.txt
+          grep -E '^ +microvm +ok ' check.txt
+
+  # SLSA build provenance for every file SHA256SUMS names, then the check
+  # get-gas.sh makes (a pull request's is for its refs/pull/N/merge). A tag
+  # that is not on main is refused before anything is signed.
+  attest:
+    needs: [test, build, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is on main
+        if: github.event_name == 'push'
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$VERSION is not on main, so it is not signed"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
+        with:
+          subject-checksums: ${{ runner.temp }}/out/SHA256SUMS
+      # The release carries its signed bundle: looked up on GitHub instead, a
+      # file's attestations are listed newest first, and an unchanged
+      # get-gas.sh gets one from every run, so an older release's falls out.
+      - name: The signed bundle, gas-<version>.sigstore.json
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir "$RUNNER_TEMP/bundle"
+          cp "$BUNDLE" "$RUNNER_TEMP/bundle/gas-$VERSION.sigstore.json"
+      - name: Verify as the README (get-gas.sh) and get-gas.sh (the archive) do
+        run: |
+          source=(--source-ref "$GITHUB_REF")
+          [ "$NIGHTLY" != true ] || source=(--source-ref refs/heads/main --source-digest "$GITHUB_SHA")
+          for f in get-gas.sh "gas-$VERSION-linux-x86_64.tar.gz"; do
+            gh attestation verify "$RUNNER_TEMP/out/$f" -R "$GITHUB_REPOSITORY" \
+              --bundle "$RUNNER_TEMP/bundle/gas-$VERSION.sigstore.json" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              "${source[@]}" --deny-self-hosted-runners
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gas-linux-bundle
+          path: ${{ runner.temp }}/bundle
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [test, build, install, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is on main and has no release yet
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$VERSION is not on main"; exit 1; }
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::$VERSION already has a release; a release is never replaced, tag a new version"; exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux-bundle
+          path: ${{ runner.temp }}/out
+      - name: Draft release
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          **Linux (x86_64, Ubuntu 24.04):**
+
+          \`\`\`bash
+          gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh -p gas-$VERSION.sigstore.json &&
+          gh attestation verify get-gas.sh -R $GITHUB_REPOSITORY --bundle gas-$VERSION.sigstore.json --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$VERSION --deny-self-hosted-runners &&
+          bash get-gas.sh --version $VERSION
+          \`\`\`
+
+          Run \`get-gas.sh\` only once \`gh attestation verify\` passes it: it does not check itself. It downloads \`gas-$VERSION-linux-x86_64.tar.gz\`, checks it against \`SHA256SUMS\` and its build provenance (\`gh attestation verify\`), unpacks it to \`./gas-$VERSION\` and runs its \`install.sh\`.
+          \`gas-$VERSION-linux-x86_64.spdx.json\` is its SBOM, and \`gas-$VERSION.sigstore.json\` the signed provenance of every file \`SHA256SUMS\` names.
+          AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs and Firecracker come built; Node, Claude Code and DefenseClaw install as from a clone.
+
+          **Windows:** this tag's source, then \`stack\\platforms\\windows\\gas.cmd install\`, which downloads the \`windows-v*\` release its \`artifacts.json\` pins.
+          EOF
+          # What changed since the release before it on main, never since a nightly or a windows-v* one.
+          prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA^" 2>/dev/null || true)"
+          changes=()
+          [ -z "$prev" ] || changes=(--generate-notes --notes-start-tag "$prev")
+          gh release create "$VERSION" --draft --verify-tag --title "GAS $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${changes[@]}" "$RUNNER_TEMP"/out/*
+
+  nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [test, build, install, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit, not refs/heads/main: checking out the branch resets
+          # origin/main to this commit, and the check below needs main's tip.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # main may have moved during the build; the provenance still names this commit.
+      - name: The commit is on main and has no nightly yet
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
+          state="$(gh api graphql -f query="$NIGHTLY_RELEASE_QUERY" \
+            -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$VERSION" \
+            --jq '.data.repository | if . == null then error("repository unavailable")
+              elif .release == null then "missing" else "exists" end')"
+          [ "$state" = missing ] \
+            || { echo "::error::$VERSION already exists (published or a draft); delete a draft to publish it again"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux-bundle
+          path: ${{ runner.temp }}/out
+      - name: Nightly prerelease
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Nightly build of main at $GITHUB_SHA. Not a release: for testing what main has now.
+
+          **Linux (x86_64, Ubuntu 24.04):**
+
+          \`\`\`bash
+          gh release download $VERSION -R $GITHUB_REPOSITORY -p get-gas.sh -p gas-$VERSION.sigstore.json &&
+          gh attestation verify get-gas.sh -R $GITHUB_REPOSITORY --bundle gas-$VERSION.sigstore.json --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/heads/main --source-digest $GITHUB_SHA --deny-self-hosted-runners &&
+          bash get-gas.sh --version $VERSION
+          \`\`\`
+
+          \`get-gas.sh --nightly\` installs the newest nightly. It checks the archive against \`SHA256SUMS\` and its build provenance (signed by \`release.yml\` for main at this commit, on a GitHub-hosted runner) before it unpacks it.
+          EOF
+          # The Releases API ignores --target for an existing tag. Create it
+          # without overwriting anything, then resolve the exact tag to a commit.
+          repo="repos/$GITHUB_REPOSITORY"
+          tag="refs/tags/$VERSION"
+          refs="$(gh api "$repo/git/matching-refs/tags/$VERSION" --jq '.[].ref')"
+          if ! grep -Fxq "$tag" <<<"$refs"; then
+            gh api "$repo/git/refs" --method POST -f ref="$tag" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          target="$(gh api "$repo/commits/refs%2Ftags%2F$VERSION" --jq .sha)"
+          [ "$target" = "$GITHUB_SHA" ] \
+            || { echo "::error::$tag points to $target, expected $GITHUB_SHA" >&2; exit 1; }
+          gh release create "$VERSION" --prerelease --latest=false --verify-tag --target "$GITHUB_SHA" --title "Nightly $GITHUB_SHA" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/*
+
+  prune-nightlies:
+    needs: [plan, nightly]
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.plan.result == 'success' &&
+      (needs.nightly.result == 'success' ||
+       (needs.nightly.result == 'skipped' && needs.plan.outputs.published == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Only nightly-<commit> prereleases go, never a vX.Y.Z, a windows-v* or a draft.
+      - name: Keep nightlies for 30 days, and always the newest
+        run: |
+          set -o pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -r 'add | [.[] | select(.prerelease and (.draft | not) and (.tag_name | test("^nightly-[0-9a-f]{40}$")))]
+            | sort_by(.published_at) | reverse | .[1:]
+            | .[] | select((.published_at | fromdateiso8601) < (now - 30 * 86400)) | .tag_name' \
+            "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
+          while read -r tag; do
+            echo "deleting $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done < "$RUNNER_TEMP/old.txt"

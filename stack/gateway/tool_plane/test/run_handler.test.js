@@ -930,6 +930,44 @@ test("handleRun: a push to a branch the row's refs allow lands there, new from t
     assert.equal(grant.precondition, ZERO_OID);
     assert.equal(execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], { encoding: "utf8" }).trim(), baseTip);
     assert.match(execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" }), /old\.txt/);
+    // GAS pushes a commit of its own: open_pull_request needs this one, not the workspace's HEAD.
+    assert.notEqual(grant.commit_sha, baseTip);
+    assert.ok(out.mcpText.endsWith(`\n[GAS pushed commit ${grant.commit_sha} to agent/fix-1 on ${grant.repo}.]`), out.mcpText);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant.repo, ref: "agent/fix-1" }), grant.commit_sha);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant.repo, ref: "agent/other" }), null);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-OTHER", repo: grant.repo, ref: "agent/fix-1" }), null, "another session's push is not this one's");
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: a push the remote rejects names no commit, and is no session's last push", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-branch-rejected-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+    assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
+    const baseTip = plantDestTip(repo);
+    const out = await handleRun({
+      command: "git push origin agent/fix-1",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir, { GATEWAY_PUBLISH_REF: "" }),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      issueTicket: async () => ({ ok: true, ticket: "tkt_1" }),
+      destFetch: async (ticket, ctx) => (ctx.ref === "main" ? destFetchPlanted(repo, baseTip)(ticket, ctx) : destFetchMissing()(ticket, ctx)),
+      egressForward: async () => ({ code: 1, stdout: "", stderr: "! [rejected] (fetch first)", stdoutRaw: "", stderrRaw: "! [rejected] (fetch first)" }),
+    });
+    assert.doesNotMatch(out.mcpText ?? "", /GAS pushed commit/);
+    const grant = out.receipt ? sink.publishGrant(out.receipt.command_id) : null;
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant?.repo ?? githubDest[0].repo, ref: "agent/fix-1" }), null);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

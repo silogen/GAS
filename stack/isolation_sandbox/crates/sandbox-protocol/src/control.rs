@@ -5,8 +5,10 @@
 //! Client <-> `sandbox-helper` control protocol: one JSON line request and one
 //! JSON line response per Unix socket connection. The helper identifies the
 //! caller by kernel peer credentials, never by a field in the request. The
-//! one exception is [`ControlOperation::AttachTerminal`]: after its `ok`
-//! response the connection carries terminal frames ([`crate::terminal`]).
+//! exceptions are [`ControlOperation::AttachTerminal`]: after its `ok`
+//! response the connection carries terminal frames ([`crate::terminal`]);
+//! and [`ControlOperation::ConnectService`]: after its `ok` response the
+//! connection is the service's ([`crate::service`]).
 //! `import_archive` and `fetch_archive` also carry a tar: after the request
 //! line until the caller closes its side, or after the response line.
 
@@ -148,6 +150,29 @@ pub struct HarnessSpec {
     pub view: bool,
 }
 
+/// A service to start ([`crate::service`]): `argv` from the lease directory
+/// `lease`, under `policy`, until it is stopped or the sandbox ends.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    pub sandbox_id: String,
+    pub service_id: String,
+    pub lease: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// AXIS policy (YAML) the service runs under; there is no default.
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<CallLimits>,
+    /// How long the start waits for the service's socket.
+    pub ready_ms: u64,
+    /// The broker's service receipt. A helper configured with a broker
+    /// redeems it before it starts anything, and refuses without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlOperation {
@@ -253,6 +278,22 @@ pub enum ControlOperation {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reset: Vec<String>,
         policy: String,
+    },
+    /// Start a service. See `RunnerRequest::StartService`.
+    StartService {
+        spec: ServiceSpec,
+    },
+    /// Stop a service: every process of its uid.
+    StopService {
+        sandbox_id: String,
+        service_id: String,
+    },
+    /// One connection to a running service. After the `ok` response the
+    /// connection carries the service's bytes both ways until either end
+    /// closes it.
+    ConnectService {
+        sandbox_id: String,
+        service_id: String,
     },
 }
 
@@ -412,6 +453,9 @@ pub enum ControlResult {
     ViewCopiedBack { copy: crate::ViewCopyReport },
     ViewApplied { apply: crate::ViewApplyReport },
     ViewBytesRead { files: Vec<crate::ViewBytes> },
+    ServiceStarted { service: crate::ServiceReport },
+    ServiceStopped { service: crate::ServiceReport },
+    ServiceConnected { sandbox_id: String, service_id: String },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -550,6 +594,30 @@ mod tests {
         let encoded = serde_json::to_string(&attached).unwrap();
         assert!(encoded.contains(r#""kind":"terminal_attached""#), "{encoded}");
         assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), attached);
+    }
+
+    #[test]
+    fn a_service_is_started_with_its_policy_and_receipt_and_connected_by_id() {
+        let start = r#"{"version":1,"op":{"operation":"start_service","spec":{"sandbox_id":"sbx-1","service_id":"web",
+            "lease":"L1","argv":["uvicorn","app:app"],"policy":"version: 1\n","ready_ms":30000,"receipt":"service:s1:web:0"}}}"#;
+        let ControlOperation::StartService { spec } = serde_json::from_str::<ControlRequest>(start).unwrap().op else {
+            panic!("expected start_service");
+        };
+        assert_eq!((spec.lease.as_str(), spec.receipt.as_deref(), spec.ready_ms), ("L1", Some("service:s1:web:0"), 30_000));
+        let no_policy = start.replace(r#""policy":"version: 1\n","#, "");
+        assert!(serde_json::from_str::<ControlRequest>(&no_policy).is_err());
+        let uid = start.replace(r#""ready_ms":30000"#, r#""ready_ms":30000,"uid":0"#);
+        assert!(serde_json::from_str::<ControlRequest>(&uid).is_err());
+
+        let connect = r#"{"version":1,"op":{"operation":"connect_service","sandbox_id":"sbx-1","service_id":"web"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ControlRequest>(connect).unwrap().op,
+            ControlOperation::ConnectService { ref service_id, .. } if service_id == "web"
+        ));
+        let connected = ControlResponse::ok(ControlResult::ServiceConnected { sandbox_id: "sbx-1".into(), service_id: "web".into() });
+        let encoded = serde_json::to_string(&connected).unwrap();
+        assert!(encoded.contains(r#""kind":"service_connected""#), "{encoded}");
+        assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), connected);
     }
 
     #[test]

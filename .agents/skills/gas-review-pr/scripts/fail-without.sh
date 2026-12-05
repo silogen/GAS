@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # fail-without.sh BASE -- COMMAND...: show the PR's tests catch what it fixes.
 # Puts every non-test file the PR modified (BASE..HEAD, e.g. origin/main on a
 # review worktree) back to BASE, keeps the PR's tests, runs COMMAND, then

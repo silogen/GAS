@@ -49,8 +49,8 @@ test("a refs value that is not a pattern under agent/ is refused at load", () =>
   }
 });
 
-test("refs needs the whole pinned dest", () => {
-  assert.throws(() => normalizeEgress([{ audience: "github", refs: "agent/*" }]), /needs repo, remote, ref, and repository_id/);
+test("refs may stand before the dest is pinned, but not beside part of one", () => {
+  assert.deepEqual(normalizeEgress([{ audience: "github", refs: "agent/*" }]), [{ audience: "github", scopes: [], refs: "agent/*" }]);
   const { ref: _ref, ...noRef } = DEST;
   assert.throws(() => normalizeEgress([{ ...noRef, refs: "agent/*" }]), /needs repo, remote, ref, and repository_id/);
 });

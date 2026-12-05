@@ -5,7 +5,8 @@
 //! Receipt redemption. Before each exec the helper asks the broker whether
 //! the call's receipt may run now, in this session and lease directory, under
 //! this policy; before it starts the harness, whether this session may start
-//! exactly this harness. The broker decides; the helper refuses on anything
+//! exactly this harness; before it starts a service, whether this session may
+//! start exactly this service from this lease. The broker decides; the helper refuses on anything
 //! but a yes, and the refusal is the call's, not the sandbox's.
 
 use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
@@ -37,6 +38,18 @@ pub struct RedeemHarness<'a> {
     pub command_id: &'a str,
     pub session: &'a str,
     pub harness_sha256: &'a str,
+}
+
+/// What the broker is asked for one service start: as for an exec, with
+/// `service_sha256` (`service_digest`) for the argv, so a run receipt never
+/// starts a service, nor a service receipt runs a call.
+#[derive(Debug, Serialize)]
+pub struct RedeemService<'a> {
+    pub command_id: &'a str,
+    pub session: &'a str,
+    pub lease_id: &'a str,
+    pub policy_sha256: &'a str,
+    pub service_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -148,6 +161,40 @@ pub fn harness_digest(
             let _ = write!(out, "{byte:02x}");
             out
         })
+}
+
+/// `sha256:<hex>` of what a `start_service` runs: its id, argv and env, each
+/// field length-prefixed. The gateway computes the same (client
+/// `serviceDigest`) when it asks the broker for the receipt.
+#[must_use]
+pub fn service_digest(service_id: &str, argv: &[String], env: &BTreeMap<String, String>) -> String {
+    let mut hash = Sha256::new();
+    let mut field = |text: &str| {
+        hash.update(format!("{}:", text.len()).as_bytes());
+        hash.update(text.as_bytes());
+    };
+    field("service-v1");
+    field(service_id);
+    field(&argv.len().to_string());
+    for arg in argv {
+        field(arg);
+    }
+    field(&env.len().to_string());
+    for (key, value) in env {
+        field(key);
+        field(value);
+    }
+    hash.finalize()
+        .iter()
+        .fold(String::from("sha256:"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Asks the broker to redeem one service receipt, on the same terms.
+pub async fn redeem_service(broker: &BrokerConfig, redeem: &RedeemService<'_>) -> Result<(), HelperError> {
+    ask(broker, "service.redeem", redeem).await
 }
 
 /// Asks the broker to redeem one receipt. A broker that cannot be reached,
@@ -370,6 +417,33 @@ mod tests {
             "sha256:5fa381be4a7e69707cf95dc3a74f440c2d4060a299b08d4d23a0b15c2bdedee6",
             "the same start out of the view"
         );
+    }
+
+    #[tokio::test]
+    async fn a_service_start_is_redeemed_with_its_own_digest() {
+        let argv = vec!["uvicorn".to_string(), "app:app".to_string()];
+        let digest = service_digest("web", &argv, &BTreeMap::new());
+        assert_ne!(digest, exec_digest(&argv), "a run receipt's digest never matches a service's");
+        assert_ne!(digest, service_digest("api", &argv, &BTreeMap::new()), "the id is part of it");
+        let with_env = BTreeMap::from([("TZ".to_string(), "UTC".to_string())]);
+        assert_ne!(digest, service_digest("web", &argv, &with_env));
+        let redeem = RedeemService {
+            command_id: "service:s1:web:0",
+            session: "s1",
+            lease_id: "L1",
+            policy_sha256: "sha256:00",
+            service_sha256: &digest,
+        };
+        let (path, task) = fake_broker("{\"id\":1,\"ok\":true}\n");
+        redeem_service(&config(path, me()), &redeem).await.unwrap();
+        let request = task.await.unwrap().unwrap();
+        assert_eq!(request["op"], "service.redeem");
+        assert_eq!(request["lease_id"], "L1");
+        assert_eq!(request["service_sha256"], digest.as_str());
+
+        let (path, _task) = fake_broker("{\"id\":1,\"ok\":false,\"error\":\"op_not_allowed\"}\n");
+        let error = redeem_service(&config(path, me()), &redeem).await.unwrap_err();
+        assert!(matches!(&error, HelperError::Rejected(message) if message.contains("op_not_allowed")), "{error}");
     }
 
     #[tokio::test]

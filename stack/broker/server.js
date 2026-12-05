@@ -11,7 +11,8 @@
 //                   receipt, turn and catalog children, retire, publish
 //                   export, grant and consume).
 //   helper socket   the sandbox helper redeems a run receipt before each exec,
-//                   and a harness receipt before it starts the harness.
+//                   a harness receipt before it starts the harness, and a
+//                   service receipt before it starts a service.
 //   proxy socket    the credential proxy and the file hop check a ticket, an
 //                   apply or the root lease a person's token is asked under,
 //                   against live STATE.
@@ -64,6 +65,7 @@ import {
   liveLease,
   redeemHarness,
   redeemReceipt,
+  redeemService,
 } from "./checks.js";
 import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
@@ -243,6 +245,10 @@ export async function startBroker({
     device_sample: ({ sample }) => ({ ok: true, result: sink.recordDeviceSample(sample ?? null) }),
     "lease.get": ({ lease_id }) => ({ ok: true, result: str(lease_id) ? sink.leases()?.get(lease_id) ?? null : null }),
     "grant.get": ({ command_id }) => ({ ok: true, result: sink.publishGrant(str(command_id)) }),
+    "push.last": ({ campaign_id, repo, ref }) => ({
+      ok: true,
+      result: sink.lastAppliedPush({ campaign_id: str(campaign_id), repo: str(repo), ref: str(ref) }),
+    }),
     turn_envelope: ({ session, turn }) => ({ ok: true, result: sink.latestTurnEnvelope(str(session), turn) }),
     "registry.history": ({ campaign_id }) => ({ ok: true, result: sink.registryHistory(str(campaign_id)) }),
     "taint.history": ({ campaign_id }) => ({ ok: true, result: sink.taintHistory(str(campaign_id)) }),
@@ -291,6 +297,13 @@ export async function startBroker({
       result: writers.commitHarnessStart(sink, {
         identity: identityFromWire(wire),
         harness_sha256: str(harness_sha256),
+      }),
+    }),
+    commitServiceStart: ({ identity: wire, service_sha256 }) => ({
+      ok: true,
+      result: writers.commitServiceStart(sink, {
+        identity: identityFromWire(wire),
+        service_sha256: str(service_sha256),
       }),
     }),
     "terminal.attach": (msg) => {
@@ -457,6 +470,12 @@ export async function startBroker({
       if (!out.ok) log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
       return out.ok ? { ok: true, lease_id: out.lease_id } : { ok: false, error: out.reason };
     },
+    "service.redeem": (msg) => {
+      writers.sweepAuthority(sink, env);
+      const out = redeemService(sink, msg, { env, ttlS: receiptTtlS });
+      if (!out.ok) log(`service receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      return out.ok ? { ok: true, lease_id: out.lease_id, policy_digest: out.policy_digest } : { ok: false, error: out.reason };
+    },
   };
 
   const checked = (kind, msg, out) => {
@@ -467,12 +486,13 @@ export async function startBroker({
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
+      ...(str(msg.approval_id) ? { approval_id: str(msg.approval_id) } : {}),
       ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
     });
     if (!out.ok) {
-      const what = str(msg.command_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
+      const what = str(msg.command_id) ?? str(msg.approval_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
       log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
     }
   };

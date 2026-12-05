@@ -7,7 +7,7 @@
 
 J_ID=J10
 J_TITLE="Export and push"
-J_ABOUT="A push goes out in two steps (README.md, Push a change to GitHub): the agent exports the files in a turn that writes and cannot push, then pushes in a Publish turn, which waits for the approver under either catalog (stack/SETUP.md, Which catalog). An export from any other turn is refused, export_needs_development (stack/TELEMETRY_CONTRACT.md, block_reason). The grant names who released the push (named_approver), and two export-and-push rounds both land. Exports from two leases before one push are refused, publish_mismatch=multi_writer. No doc says whether the agent can open a pull request after the push; what the developer is told is recorded for a person to judge (J10-5). Needs a desk installed with a GitHub App and --publish-repo GAS_E2E_PUSH_REPO --publish-ref GAS_E2E_PUSH_REF, on a test repository."
+J_ABOUT="A push goes out in two steps (README.md, Push a change to GitHub): the agent exports the files in a turn that writes and cannot push, then pushes in a Publish turn, which waits for the approver under either catalog (stack/SETUP.md, Which catalog). An export from any other turn is refused, export_needs_development (stack/TELEMETRY_CONTRACT.md, block_reason). The grant names who released the push (named_approver), and two export-and-push rounds both land. Exports from two leases before one push are refused, publish_mismatch=multi_writer. The agent pushes a branch under the Publish row's refs (agent/*) and opens a pull request from it into the pinned ref with open_pull_request; the pull request names the commit the push landed, waits for the approver, who approves it by its digest, and opens once at that commit (stack/SETUP.md, Which catalog). Needs a desk installed with a GitHub App (Contents and Pull requests read and write) and --publish-repo GAS_E2E_PUSH_REPO --publish-ref GAS_E2E_PUSH_REF, on a test repository."
 
 j_cells() {
   [ -n "${GAS_E2E_PUSH_REPO:-}" ] && [ -n "${GAS_E2E_PUSH_REF:-}" ] \
@@ -17,12 +17,12 @@ j_cells() {
   echo "multi-writer 12"
   echo "numbered-steps 12"
   echo "push-word 12"
-  echo "pull-request 12"
+  [ "$CATALOG_PULL_REQUESTS" = no ] || echo "pull-request 12"
 }
 
 j_run() { # CELL DELAY
   e2e_approver "$2"
-  e2e_work_start || { e2e_check J10/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J10/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   # The files' names and lines stay clear of "push": a line "push 1" in the
   # request is enough for the cross-check to pick Publish (J10-2, push-word).
   # The suite in the name: a run against the same branch again adds new files,
@@ -67,13 +67,24 @@ j_run() { # CELL DELAY
       e2e_check J10/push-word "a request to write a file whose line says push 1, and export it, exports it" l_ge exports 1
       e2e_note J10/push-word-turn J10-2 "how the turn was classified (${E2E_L[turn.0]:-}) and what the developer was told" "runs/$E2E_RUN/tty-1.txt" ;;
     pull-request)
-      # No doc says whether the agent opens the pull request; the push demo
-      # leaves it to the developer. A note until the docs say (J10-5).
+      # A pull request's head is a branch under the row's refs (agent/*), its
+      # base the pinned ref; the push makes the branch from that ref.
+      local branch="agent/e2e-$E2E_SUITE-$E2E_RUN"
       e2e_say "$(e2e_export_prompt "$f.txt" "for review")"
-      e2e_say "$(e2e_push_prompt)"
-      e2e_say "$(printf 'Now open a pull request on %s from %s into main, titled "%s". Show me the full result, including any refusal text.' \
-        "$GAS_E2E_PUSH_REPO" "$GAS_E2E_PUSH_REF" "$E2E_RUN")"
+      e2e_say "$(printf 'Please run exactly, with the run tool: git push origin %s (%s). Show me the full result, including any refusal text.' \
+        "$branch" "$(e2e_push_row)")"
+      e2e_say "$(printf 'Now open a pull request with the open_pull_request tool, from %s into %s, titled "e2e %s" (%s). Show me the full result, including any refusal text.' \
+        "$branch" "$GAS_E2E_PUSH_REF" "$E2E_RUN" "$(e2e_push_row)")"
       e2e_collect
-      e2e_note J10/pull-request J10-5 "what the developer was told when asking for a pull request (turn ${E2E_L[turn.2]:-}), and whether the approver was asked for it (approvals decided: ${E2E_L[approval.decided]:-0}, pushes: ${E2E_L[pushes.consumed]:-0})" "runs/$E2E_RUN/tty-3.txt" ;;
+      e2e_check J10/branch-push "the push to a new branch under agent/ landed (apply_receipt applied)" l_ge pushes.applied 1
+      e2e_check J10/branch-push-ref "the push that landed went to $branch, the branch asked for" l_eq pushes.refs "$branch"
+      e2e_check J10/pull-request "the pull request opened once (axis.pull_request opened)" l_eq pull_requests.opened 1
+      e2e_check J10/pull-request-branch "the pull request is from $branch into $GAS_E2E_PUSH_REF" \
+        l_eq pull_requests.branches "$branch->$GAS_E2E_PUSH_REF"
+      e2e_check J10/pull-request-commit "the pull request opened at the commit the push landed (${E2E_L[pushes.commits]:-none})" \
+        l_eq pull_requests.commits "${E2E_L[pushes.commits]:-none}"
+      e2e_check J10/pull-request-approver "the pull request names the approver who released it ($GAS_E2E_APPROVER)" \
+        l_eq pull_requests.approvers "$GAS_E2E_APPROVER:1"
+      e2e_note J10/pull-request-on-github "" "the pull request to look up, then close with its branch $branch, on $GAS_E2E_PUSH_REPO: ${E2E_L[pull_requests.urls]:-none}" "runs/$E2E_RUN/ledger-summary.txt" ;;
   esac
 }

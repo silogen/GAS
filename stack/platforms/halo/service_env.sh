@@ -9,8 +9,8 @@
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
 # CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
-# HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS
-# and EXTRA_ENV, and its uid_of and gid_of.
+# HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS,
+# REGISTRY_HOP and EXTRA_ENV, and its uid_of and gid_of.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -83,29 +83,43 @@ HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
 # exports with it (GAS_HARNESS_LAUNCH, empty when the launch opens nothing),
 # which the gateway writes on axis.session_start. The installer's own
 # environment chooses neither: the tool lists and the system prompt follow the
-# --env settings the gateway reads, and project memory, the work pin, a
-# skill set and the developer's skills stay off. A launch with GAS's prompt, the default, has a record
-# even when it opens no tool. gateway.env
+# --env settings the gateway reads, install_packages follows REGISTRY_HOP (the
+# GAS_REGISTRY_HOP gateway.env gets, on or off), and project memory, a skill
+# set and the developer's skills stay off. The plan runs in an empty directory,
+# so the record pins no work of the installer's. A launch with GAS's prompt,
+# the default, has a record even when it opens no tool. gateway.env
 # holds both single-quoted, and GAS's prompt in the argv has apostrophes: each
 # goes in as \u0027, the same JSON once parsed.
 default_harness(){ # STACK
   (
     unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS GAS_HARNESS_LAUNCH GAS_REGISTRY_HOP \
       GAS_SKILLS GAS_SKILLS_DIR GAS_SKILLS_DIGEST GAS_SYSTEM_PROMPT_FILE GAS_DEVELOPER_SKILLS
+    # tool_gating.env.sh runs `node`, and sudo's PATH has none or another one;
+    # NODE may also be named otherwise (node22).
+    # shellcheck disable=SC2329 # tool_gating.env.sh calls it
+    [ -z "${NODE:-}" ] || node(){ "$NODE" "$@"; }
     # shellcheck disable=SC2034 # tool_gating.env.sh reads them
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
+    # shellcheck disable=SC2034
+    GAS_SERVICE_PORTS="$(extra_env_value GAS_SERVICE_PORTS)"
     # shellcheck disable=SC2034
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
     GAS_HARNESS_TOOLS="$(extra_env_value GAS_HARNESS_TOOLS)"
     GAS_HARNESS_PROMPT="$(extra_env_value GAS_HARNESS_PROMPT)"
     GAS_PROJECT_MEMORY=off
-    export GAS_HARNESS_TOOLS GAS_HARNESS_PROMPT GAS_PROJECT_MEMORY
-    sq="'" esc='\u0027'
+    GAS_REGISTRY_HOP="${REGISTRY_HOP:-off}"
+    export GAS_HARNESS_TOOLS GAS_HARNESS_PROMPT GAS_PROJECT_MEMORY GAS_REGISTRY_HOP
+    WORKDIR="$(mktemp -d)" || exit 1
+    export WORKDIR
+    sq="'" esc='\u0027' rc=0
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
       && axis_guest_claude_tty_argv default >/dev/null \
       && launch="${GAS_HARNESS_LAUNCH:-}" \
-      && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}"
+      && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}" \
+      || rc=$?
+    rm -rf "$WORKDIR"
+    exit "$rc"
   )
 }
 default_harness_argv(){ # STACK
@@ -293,6 +307,9 @@ gateway_env(){
   fi
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  # The registry hop as the installer resolved it for this catalog: the default
+  # harness above lists install_packages by the same value.
+  [ -z "${REGISTRY_HOP:-}" ] || echo "GAS_REGISTRY_HOP=$REGISTRY_HOP"
   [ -z "$servers" ] || echo "GAS_MCP_SERVERS=$servers"
   # The git hop is the App's; the ticket socket also hands out people's tokens
   # and their desk servers' header values.
@@ -318,10 +335,10 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model REGISTRY_HOP=off
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
-    HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
+    HARNESS=vm HARNESS_ARGV='["claude"]' HARNESS_LAUNCH='{}' NO_DC=0
     gateway_env catalog token servers
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
@@ -386,6 +403,17 @@ cred_env(){
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
     echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   fi
+}
+
+# Prints gas-approver when the approver unit $1 serves its requester socket to
+# the group whose gid is $2, the two lines install_approver.sh writes; then
+# gas-approver belongs in that group. Anything else prints nothing.
+approver_requester_member(){ # UNIT GID
+  [ -n "$2" ] \
+    && grep -qx "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock" "$1" 2>/dev/null \
+    && grep -qx "Environment=APPROVER_REQUESTER_GID=$2" "$1" 2>/dev/null \
+    && echo gas-approver
+  return 0
 }
 
 # Names in a desk-users file: one account per line, # comments and blank lines

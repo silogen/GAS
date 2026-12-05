@@ -130,16 +130,19 @@ else
   expect_group gas-broker-approver gas-broker
 fi
 [ "$VM" = 0 ] || expect_group gas-channel-socket gas gas-sandbox
-# gas-session holds gas and every desk user. An install from before desk-users
-# held gas and the one account running this probe.
+# gas-session holds gas and every desk user, and gas-approver when the
+# approver serves its requester socket to that group (install_approver.sh).
+# An install from before desk-users held gas and the one account running this probe.
+mapfile -t session_also < <(approver_requester_member /etc/systemd/system/gas-approver.service \
+  "$(getent group gas-session | cut -d: -f3)")
 if [ -r /etc/gas/desk-users ]; then
   mapfile -t desks < <(desk_users_in /etc/gas/desk-users)
   if [ "${#desks[@]}" -gt 0 ]; then ok "desk users: ${desks[*]}"; else bad "/etc/gas/desk-users names no desk user"; fi
-  expect_group gas-session gas "${desks[@]}"
+  expect_group gas-session gas ${session_also[@]+"${session_also[@]}"} "${desks[@]}"
   if printf '%s\n' "${desks[@]}" | grep -qx "$(id -un)"; then ok "$(id -un) is a desk user"; else bad "$(id -un) is not listed in /etc/gas/desk-users"; fi
   ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "${desks[@]}"
 else
-  expect_group gas-session gas "$(id -un)"
+  expect_group gas-session gas ${session_also[@]+"${session_also[@]}"} "$(id -un)"
   ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
 fi
 in_group=0

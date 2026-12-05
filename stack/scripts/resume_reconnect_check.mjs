@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
 // One reconnect against an existing harness dir. Not a grant.
 // Unset AXIS_LEASE_ID → expect resume_unresolved.
 // AXIS_LEASE_ID=<root> → expect the same lease_id and a run.

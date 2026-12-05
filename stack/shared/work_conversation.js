@@ -13,6 +13,8 @@
 //   <AUDIT_DB stem>.conversations/          (GAS_CONVERSATIONS_DIR overrides)
 //     <root lease id>.json                  {harness, conversation_id}
 //     claude/<conversation id>/             CLAUDE_CONFIG_DIR for its jobs
+//     pins/<root lease id>.json             the work's commit when no launcher
+//                                           pinned it (workPinPath)
 //
 // Beside the ledger, outside the state root: no lease directory contains it,
 // so no sandbox sees or syncs it.
@@ -50,6 +52,16 @@ export function conversationsDir(auditDb, env = process.env) {
 export function harnessConfigDir(dir, conversationId) {
   const id = safeConversationId(conversationId);
   return id ? join(dir, "claude", id) : null;
+}
+
+/**
+ * A work's pin taken by the gateway, from the checkout the project door
+ * received before its first turn: an installed desk's harness starts with no
+ * launcher, so no conversation of its own to pin beside.
+ */
+export function workPinPath(dir, rootLeaseId) {
+  const root = safeLeaseId(rootLeaseId);
+  return root ? join(dir, "pins", `${root}.json`) : null;
 }
 
 export function readBinding(dir, rootLeaseId) {

@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,13 +32,14 @@ const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "", registryHop = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
 HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)}
+REGISTRY_HOP=${q(registryHop)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -493,9 +494,11 @@ test("a harness that is not a -p run starts on a terminal, under refuse, and --e
 
 test("installer_keys has the terminal's settings, so a re-run writes them again rather than keeping the last ones", { skip }, () => {
   const keys = sh("installer_keys").split("\n");
-  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL"]) assert.ok(keys.includes(k), k);
-  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]) }).gatewayText;
-  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS)=/.test(kv)), "not kept from the installer's own lines");
+  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL", "GAS_HARNESS_LAUNCH"]) assert.ok(keys.includes(k), k);
+  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]), harnessLaunch: '{"version":1,"tools":[]}' }).gatewayText;
+  assert.match(text, /^GAS_HARNESS_LAUNCH=/m);
+  // Kept, the upgrade's plan would list the launch record it writes again as dropped.
+  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS|GAS_HARNESS_LAUNCH)=/.test(kv)), "not kept from the installer's own lines");
   const marked = `${text}GAS_UNGOVERNED_TOOLS=refuse\n`;
   assert.ok(kept(marked).includes("GAS_UNGOVERNED_TOOLS=refuse"), "an --env line below the mark is kept");
 });
@@ -523,6 +526,27 @@ function defaultLaunchText(extra = [], env = {}) {
   return r.stdout.trim();
 }
 const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
+
+test("the default harness is made with the installer's NODE, whatever node sudo's PATH finds", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-path-node-"));
+  writeFileSync(join(dir, "node"), "#!/bin/sh\necho 'not the installer node' >&2\nexit 1\n", { mode: 0o755 });
+  try {
+    const env = { PATH: `${dir}:${process.env.PATH}` };
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); default_harness_argv ${q(STACK)}`], {
+      encoding: "utf8",
+      env: { ...process.env, ...env, NODE: "" },
+    });
+    assert.notEqual(r.status, 0, "without NODE, the node on PATH makes it, and this one fails");
+    assert.deepEqual(defaultArgv([], { ...env, NODE: process.execPath }), defaultArgv(), "with NODE, the same argv as with Node on PATH");
+    const named = join(dir, "versioned");
+    mkdirSync(named);
+    symlinkSync(process.execPath, join(named, "node22"));
+    writeFileSync(join(named, "node"), "#!/bin/sh\necho 'not the installer node either' >&2\nexit 1\n", { mode: 0o755 });
+    assert.deepEqual(defaultArgv([], { ...env, NODE: join(named, "node22") }), defaultArgv(), "NODE itself, under another name, beside another node");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("without --harness-argv, --harness vm starts Claude Code's own interface from the harness drive, on a terminal, with GAS's tool lists", { skip }, () => {
   const argv = defaultArgv();
@@ -573,6 +597,25 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
   assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");
+});
+
+test("REGISTRY_HOP=on: the default harness lists install_packages, GAS's prompt names it, and gateway.env gets the same value", { skip }, () => {
+  const off = defaultArgv();
+  assert.ok(!flag(off, "--allowedTools").includes("mcp__axis__install_packages"), "off, the default: not offered");
+  assert.ok(!off[off.indexOf("--system-prompt") + 1].includes("install_packages"));
+  const on = defaultArgv([], { REGISTRY_HOP: "on" });
+  assert.ok(flag(on, "--allowedTools").includes("mcp__axis__install_packages"));
+  assert.ok(on[on.indexOf("--system-prompt") + 1].includes("mcp__axis__install_packages"), "the prompt tells the model to install with it");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "off" }), off);
+  const record = JSON.parse(defaultLaunchText([], { REGISTRY_HOP: "on" }));
+  assert.deepEqual(record.work_pin, { reason: "not_a_repository" }, "the plan pins no work of the installer's: it runs in an empty directory");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "on", GAS_REGISTRY_HOP: "off" }), on, "the installer's own environment does not choose it");
+
+  assert.equal(generated({ registryHop: "on" }).gateway.GAS_REGISTRY_HOP, "on");
+  assert.equal(generated({ registryHop: "off" }).gateway.GAS_REGISTRY_HOP, "off");
+  assert.equal(generated().gateway.GAS_REGISTRY_HOP, undefined);
+  assert.equal(generated({ registryHop: "on", extra: ["GAS_REGISTRY_HOP=off"] }).gateway.GAS_REGISTRY_HOP, "off", "an --env line, below the installer's, wins");
+  assert.ok(sh("installer_keys").split("\n").includes("GAS_REGISTRY_HOP"), "the installer's own line: a re-run writes it again rather than keeping the old one");
 });
 
 test("choose_harness_argv: --harness-argv, else the last install's own argv, else the default, which a re-run makes again", { skip }, () => {
@@ -676,6 +719,44 @@ test("the desk-users file keeps one account per line, and a bad line or a symlin
     const linked = spawnSync("bash", ["-c", `set -euo pipefail\n. ${q(SERVICE_ENV)}\ndesk_users_in ${q(link)}`], { encoding: "utf8" });
     assert.notEqual(linked.status, 0);
     assert.match(linked.stderr, /symlink/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the probe expects gas-approver in gas-session only when the approver unit serves that group its requester socket", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "approver-unit-"));
+  const unit = join(dir, "gas-approver.service");
+  const SOCKET = "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock";
+  const probe = readFileSync(fileURLToPath(new URL("../platforms/halo/probe_service_accounts.sh", import.meta.url)), "utf8");
+  const groupCheck = probe.match(/^members\(\)\{.*\nexpect_group\(\)\{.*\n.*; \}$/m)?.[0];
+  assert.ok(groupCheck, "the probe's members and expect_group");
+  const lookup = probe.match(/^mapfile -t session_also < <\(approver_requester_member .*\\\n.*\)$/m)?.[0];
+  assert.ok(lookup, "the probe's gas-session lookup");
+  assert.equal((probe.match(/expect_group gas-session gas \$\{session_also\[@\]\+"\$\{session_also\[@\]\}"\} /g) || []).length, 2, "both gas-session checks add only that");
+  // The probe's own lines, on this unit and a gas-session (gid 963) that holds `held`.
+  const check = (lines, held, gid = "963") => {
+    if (lines) writeFileSync(unit, ["[Service]", ...lines, "ExecStart=/opt/gas/bin/node approver.mjs", ""].join("\n"));
+    else rmSync(unit, { force: true });
+    return sh(`ok(){ echo "PASS $*"; }; bad(){ echo "FAIL $*"; }
+getent(){ [ "$2" = gas-session ] && echo "gas-session:x:${gid}:${held}"; }
+${groupCheck}
+${lookup.replace("/etc/systemd/system/gas-approver.service", q(unit))}
+expect_group gas-session gas \${session_also[@]+"\${session_also[@]}"} alice`).trim();
+  };
+  const GID = "Environment=APPROVER_REQUESTER_GID=963";
+  const withApprover = "gas,gas-approver,alice";
+  try {
+    assert.match(check([SOCKET, GID], withApprover), /^PASS /, "both lines install_approver.sh writes, with gas-session's gid");
+    assert.match(check([GID], withApprover), /^FAIL /, "no requester socket");
+    assert.match(check([SOCKET], withApprover), /^FAIL /, "no gid");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID=964"], withApprover), /^FAIL /, "another group's gid");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID=9630"], withApprover), /^FAIL /, "a gid that only starts with it");
+    assert.match(check([`${SOCKET}.old`, GID], withApprover), /^FAIL /, "another socket");
+    assert.match(check(null, withApprover), /^FAIL /, "gas-approver in the group with no approver unit");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID="], withApprover, ""), /^FAIL /, "no gas-session gid");
+    assert.match(check(null, "gas,alice"), /^PASS /, "no approver: gas and the desk users");
+    assert.match(check([SOCKET, GID], "gas,gas-approver,alice,mallory"), /^FAIL /, "anyone else still fails");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

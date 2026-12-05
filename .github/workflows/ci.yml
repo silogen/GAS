@@ -8,7 +8,8 @@ name: CI
 # Lemonade server, no Splunk and no API keys. The harnesses under
 # tests/agent_harness_integrations/ and tests/lemonade_test/ need real hardware
 # or real inference access, so they are deliberately out of scope. The microvm
-# job uses the runner's KVM and AXIS's nightly build; it does not block a merge.
+# job uses the runner's KVM and AXIS's nightly build; it does not block a merge,
+# nor does rust-stable.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and
@@ -187,7 +188,29 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           GAS_REQUIRE_USERNS: "1"
+      # The library setup.sh copies, where axis-channel's build.rs puts it.
+      - run: test -f target/debug/libaxis_channel.so
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # What setup.sh builds in a clone, with rustup's current stable, which is what
+  # a developer's install gets (GAS pins no Rust): axis-channel, with
+  # libaxis_channel.so beside it, where setup.sh copies it from, and
+  # sandbox-helper, which install_service_accounts.sh installs. A new stable
+  # can turn this red with no change on our side, so it does not block a merge.
+  rust-stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        working-directory: stack/isolation_sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
+      - run: cargo --version && cargo build --release --locked -p axis-channel -p sandbox-helper
+      - run: test -f target/release/axis-channel && test -f target/release/libaxis_channel.so && test -x target/release/sandbox-helper
 
   # The Windows helper, broker port, guest and hostfs build and test on Linux
   # too; their *_windows_test.go files need a Windows runner, which CI has not.
@@ -229,6 +252,11 @@ jobs:
 
       - run: python -m pytest -q test_router_ab_probe.py
         working-directory: tests/router_test
+
+      # A catalog change that breaks what an e2e catalog profile says fails here,
+      # not on the next desk that runs the journeys.
+      - run: python -m pytest -q test_catalog_profiles.py
+        working-directory: tests/developer_journeys
 
   # Two tiers. The blocking tier is deliberately narrow — only rules that flag
   # code which is broken, never code that is merely unidiomatic — so it is at
@@ -313,8 +341,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          echo "ARTIFACTS=$RUNNER_TEMP/artifacts" >>"$GITHUB_ENV"
-          echo "KERNEL=$RUNNER_TEMP/kernel" >>"$GITHUB_ENV"
+          echo "BUILD_DIR=$RUNNER_TEMP" >>"$GITHUB_ENV"
+          echo "ARTIFACTS=$RUNNER_TEMP/microvm" >>"$GITHUB_ENV"
 
       - name: KVM for the runner user
         run: |
@@ -335,44 +363,21 @@ jobs:
 
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: AXIS (the nightly release of the pinned commit)
-        run: |
-          . stack/platforms/halo/versions.env
-          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
-          sha256sum -c axis-linux-x86_64.tar.gz.sha256
-          tar -xzf axis-linux-x86_64.tar.gz
-          axis-linux-x86_64/axis --version
-
-      - name: Firecracker
-        run: |
-          . stack/platforms/halo/versions.env
-          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$ARTIFACTS"
-
       - name: Guest kernel cache key
         id: kernel
         run: |
-          key=$({ grep -E 'GUEST_KERNEL_' stack/platforms/halo/versions.env
-                  cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
-                | sha256sum | cut -c1-16)
-          echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
+          key=$(bash stack/platforms/halo/build_release.sh --kernel-key)
+          echo "key=$key" >>"$GITHUB_OUTPUT"
       - uses: actions/cache@v6
-        id: kernel-cache
         with:
           path: ${{ runner.temp }}/kernel
           key: ${{ steps.kernel.outputs.key }}
-      - name: Guest kernel with Landlock (build-kernel.sh)
-        if: steps.kernel-cache.outputs.cache-hit != 'true'
-        run: |
-          . stack/platforms/halo/versions.env
-          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
-            bash stack/isolation_sandbox/guest/build-kernel.sh "$KERNEL"
-      # Over the kernel fetch-firecracker.sh writes, which has no Landlock.
-      - run: cp "$KERNEL"/vmlinux "$KERNEL"/vmlinux.config "$KERNEL"/vmlinux.tag "$ARTIFACTS"/
 
-      - name: Rootfs (build-rootfs.sh)
-        run: AXIS_DIR="$RUNNER_TEMP/axis-linux-x86_64" bash stack/isolation_sandbox/guest/build-rootfs.sh "$ARTIFACTS"
+      # AXIS (the nightly release of the pinned commit) in
+      # $RUNNER_TEMP/axis-linux-x86_64; Firecracker, the guest kernel and the
+      # rootfs in $ARTIFACTS, as a release builds them.
+      - name: AXIS and the microVM (build_release.sh --microvm)
+        run: bash stack/platforms/halo/build_release.sh --microvm
 
       - name: microVM e2e (e2e-firecracker.sh)
         run: N=10 bash stack/isolation_sandbox/scripts/e2e-firecracker.sh

@@ -18,6 +18,7 @@ export const GATEWAY_OPS = new Set([
   "device_sample",
   "lease.get",
   "grant.get",
+  "push.last",
   "turn_envelope",
   "registry.history",
   "taint.history",
@@ -26,6 +27,7 @@ export const GATEWAY_OPS = new Set([
   "listResumableWork",
   "commitRunAdmit",
   "commitHarnessStart",
+  "commitServiceStart",
   "terminal.attach",
   "terminal.check",
   "terminal.detach",
@@ -44,7 +46,7 @@ export const GATEWAY_OPS = new Set([
   "campaignPublishExport",
 ]);
 
-export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem"]);
+export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem", "service.redeem"]);
 
 export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "person.check"]);
 
@@ -61,6 +63,8 @@ export const BROKER_EVENTS = new Set([
   "axis.receipt.redeemed",
   "axis.harness.intent",
   "axis.harness.redeemed",
+  "axis.service.intent",
+  "axis.service.redeemed",
   "axis.terminal.attach",
   "axis.terminal.detach",
   "axis.ticket.checked",

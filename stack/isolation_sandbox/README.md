@@ -412,6 +412,45 @@ the jail.
   either run GPU calls in a container backend at a lower assurance level, or move
   to a microVM with VFIO passthrough (Cloud Hypervisor or QEMU).
 
+## Services
+
+A service is a server left running in the sandbox, such as a dev server,
+which only the sandbox's owner reaches from the host. The control
+operations are `start_service`, `stop_service` and `connect_service`
+(`crates/sandbox-protocol/src/service.rs`).
+
+- **Start.** `start_service` names the service (`[a-z0-9-]`, at most 64),
+  the lease it serves, its argv and env, the AXIS policy it runs under
+  (required; there is no default) and how long to wait for it (`ready_ms`,
+  at most 120 s). A helper configured with a broker refuses a start without
+  a receipt, which it redeems as `service.redeem` against a digest of the
+  id, argv and env.
+- **In the guest.** The runner starts it with `setpriv` as uid 10100 plus a
+  slot (at most 4 at once), in group 10100, never the tool's or the
+  harness's uid, so `stop_tools` after each call leaves it running and a
+  tool cannot signal it. Its own directory is `/run/gas-services/<id>`
+  (0700, AXIS's `{workspace}`, outside the workspace, so nothing in it is
+  synced back); it runs from its lease, which group 10100 may read. It
+  listens on the unix socket `$GAS_SERVICE_SOCKET` in that directory, and
+  its policy decides what else it reaches. Its stdout and stderr go to
+  `service.log` there; a start that sees no socket in time is stopped and
+  refused as `service_not_ready` with the log's tail.
+- **Connect.** After `connect_service`'s `ok` line, the control connection
+  carries the service's bytes both ways, until the server's side ends.
+  The helper dials the guest's vsock port 10243 (the local backend: a
+  `service.sock` beside the runner's socket), which the runner binds at
+  boot, before any tool runs. It accepts only the host, and only a hello
+  with a digest of the runner's token, so a listener that is not the runner
+  never learns the token. The OCI backend has no service port.
+- **End.** `stop_service`, the sandbox's destroy and the runner's shutdown
+  kill the service's uid. A session with a service running is not reaped as
+  idle.
+
+GAS's side is `open_service` (`GAS_SERVICE_PORTS=on`, `stack/README.md`):
+the approval, the receipt, a port on 127.0.0.1 for the owner's browser, the
+ledger rows, and the stop when its lease ends. Not here yet: TCP servers
+(they need AXIS's loopback mode).
+
 ## Skill set
 
 GAS's launcher can list a pinned, screened skill set in the model's system
@@ -507,6 +546,14 @@ AXIS_DIR=<axis build dir> bash guest/build-rootfs.sh   # rootfs.ext4, prints sha
 bash scripts/e2e-firecracker.sh                  # checks + create/exec/export/destroy latency
 ```
 
+`../platforms/halo/build_release.sh --microvm` runs the first three as CI
+does, with AXIS's nightly release of the pinned commit (its output says
+where; `ARTIFACTS` is its `microvm/`).
+
+`e2e-firecracker.sh` builds `sandbox-helper` with cargo first; with
+`HELPER_BIN_DIR=<dir>` it runs the one built there instead (a GAS release's
+`target/release`, which `install_microvm.sh` tests that way).
+
 If the probe reports `not_enforcing`, its `detail` carries AXIS's own error.
 AXIS 0.3.5 needs Landlock ABI >= 3 (kernel >= 6.2); the Firecracker CI
 kernels have no Landlock at all.
@@ -534,8 +581,13 @@ command runs changes.
   harness receipt (`commitHarnessStart`, under the session's live lease) and
   the helper redeems it (`harness.redeem`) against the sha256 of the argv,
   env, cwd and MCP config it is about to start, and of whether it starts on
-  a terminal, not the terminal's size (`harness_digest`). Without
-  `broker`, execs and harness starts need no receipt
+  a terminal, not the terminal's size (`harness_digest`). A service start
+  is held the same way: a service receipt (`commitServiceStart`, under a
+  live lease with the catalog's `services` egress) that the helper redeems
+  (`service.redeem`) against the sha256 of the service's id, argv and env
+  (`service_digest`; the client's `serviceDigest`) and of the policy it runs
+  under, which the lease must be entitled to. Without
+  `broker`, execs, harness and service starts need no receipt
   (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted
   `run` with an empty workspace (`empty_workspace`). Its workspace source is

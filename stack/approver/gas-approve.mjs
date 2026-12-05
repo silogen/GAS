@@ -5,7 +5,7 @@
 
 // gas-approve: decide held turns, held commands, held searches and plans, and
 // answer the agent's questions, on the approver's admin socket. A search's
-// approval approves that query only.
+// approval approves that query only; a service's, that command and env once.
 //
 //   gas-approve list
 //   gas-approve show <approval_id>           the whole plan, with its digest, or question;
@@ -66,6 +66,18 @@ function printProposal(p, { whole = false } = {}) {
     if (whole) console.log(`    approve this plan with: gas-approve approve ${p.approval_id} ${p.plan_digest}`);
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
     if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole, planDigest: p.plan_digest });
+    return true;
+  }
+  if (p.kind === "pull_request") {
+    const pr = p.pull_request;
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} pull request on ${shown(pr.repo)} waiting ${age(p.requested_at)}`);
+    console.log(`    into ${shown(pr.base)} from ${shown(pr.head)} at ${shown(pr.head_sha ?? "?")}`);
+    console.log(`    title: ${shown(pr.title)}`);
+    console.log(pr.body ? indent(pr.body, whole ? Infinity : 12) : "    (no body)");
+    if (pr.body_clipped) console.log("    (body clipped in this list)");
+    printRequester(p.requester);
+    if (whole) console.log(`    approve this pull request with: gas-approve approve ${p.approval_id} ${pr.digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
     return true;
   }
   if (p.kind === "packages") {
@@ -277,6 +289,18 @@ try {
         if (hasUnshown(p.command)) console.log("    (quoted: it holds control or invisible characters, shown escaped)");
         printRequester(p.requester);
         printTaint(p.taint, p.approval_id, "command");
+        continue;
+      }
+      if (p.kind === "service") {
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} service ${shown(p.service_id)} from ${shown(p.lease_id)} waiting ${age(p.requested_at)}`);
+        console.log("    opens a page in the session owner's browser, served by code from this work");
+        console.log(`    $ ${shown(p.command)}`);
+        for (const [k, v] of Object.entries(p.env ?? {})) console.log(`    ${shown(k)}=${shown(v)}`);
+        if (hasUnshown(p.command) || Object.values(p.env ?? {}).some(hasUnshown)) {
+          console.log("    (quoted: it holds control or invisible characters, shown escaped)");
+        }
+        printRequester(p.requester);
+        printTaint(p.taint, p.approval_id, "service");
         continue;
       }
       if (p.kind === "web_fetch") {

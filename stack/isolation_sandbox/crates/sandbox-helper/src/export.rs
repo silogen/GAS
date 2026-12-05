@@ -76,8 +76,8 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
         if relative == Path::new(".gas-pack-skipped") {
             let mut buf = String::new();
             entry.read_to_string(&mut buf)?;
-            for line in buf.lines() {
-                let line = line.trim();
+            // The runner joins names with LF. Other whitespace is part of the name.
+            for line in buf.split_terminator('\n') {
                 if !line.is_empty() {
                     result.skipped.push(format!("{line} (symlink)"));
                 }
@@ -802,6 +802,20 @@ mod tests {
         assert_eq!(
             result.skipped,
             vec!["venv (symlink)".to_owned(), "leak (symlink)".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn preserves_whitespace_in_pack_skipped_filenames() {
+        let bytes = archive(|builder| {
+            file(builder, ".gas-pack-skipped", b" latest.txt\nnested/link \n");
+        });
+        let dest = temp("pack-skipped-whitespace");
+        let result = extract_untrusted(&bytes, &dest).unwrap();
+        assert_eq!(
+            result.skipped,
+            vec![" latest.txt (symlink)", "nested/link  (symlink)"]
         );
         let _ = fs::remove_dir_all(&dest);
     }
