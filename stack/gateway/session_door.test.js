@@ -10,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { connect as connectSocket, createServer as createNetServer } from "node:net";
 import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -315,6 +315,46 @@ test("both answers say ends_with_harness only when the session ends with its har
       { endsWithHarness },
     );
   }
+});
+
+test("the interactive exit hint resumes the work root, not the current turn lease", async () => {
+  const terminal = {
+    open: async () => ({
+      ok: true,
+      run: (socket) => new Promise((resolve) => {
+        socket.on("error", () => {});
+        socket.once("close", resolve);
+        socket.resume();
+        socket.end(Buffer.concat([
+          Buffer.from('{"status":"ok","body":{"sandbox_id":"sbx-exit","pid":7}}\n'),
+          encodeFrame(FRAME.EXIT, Buffer.alloc(4)),
+        ]));
+      }),
+    }),
+  };
+  await withDoor(async ({ door, kernel }) => {
+    kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+    const r = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), "start", "--interactive", "--quiet", "--door", door.path],
+        { timeout: 10_000, env: { ...process.env, GAS_DETACH_KEY: "" } },
+        (error, stdout, stderr) => resolve({ error, stderr }),
+      );
+    });
+    assert.ifError(r.error);
+    assert.match(r.stderr, /the harness exited with 0/);
+    assert.match(r.stderr, /gas claude --resume L-root goes back to this one/);
+    assert.doesNotMatch(r.stderr, /gas claude --resume L-turn/);
+  }, {
+    terminal,
+    endsWithHarness: true,
+    onStart: (_, identity) => {
+      identity.bindLease({ lease_id: "L-turn", campaign_id: "L-root" });
+      identity.lineageBound = true;
+      return { ok: true };
+    },
+  });
 });
 
 test("both answers carry the current turn's hold while there is one", async () => {
@@ -1330,6 +1370,127 @@ test("a gateway with its harness on a terminal ends its session with the harness
     } catch (e) {
       if (e?.code !== "EBUSY") throw e;
     }
+  }
+});
+
+test("start waits across a gateway shutdown and replacement, but does not retry an ordinary refusal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-restart-"));
+  const path = doorPath(dir);
+  const kernel = fakeKernel();
+  const alice = { uid: 1001, gid: 1001, pid: 950 };
+  kernel.set(alice);
+  const gateway = (session) => createUnifiedGateway({
+    env: {
+      AUDIT_DB: join(dir, "audit.db"),
+      GAS_POLICY_ENGINES: "none",
+      GAS_LAYOUT: "user",
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_USER: "alice",
+      AXIS_SESSION: session,
+      GATEWAY_SESSION_DOOR: path,
+      LEMON_CLASSIFY: "off",
+      GATEWAY_MCP_TOKEN: "tok",
+    },
+    exec: okExec,
+    sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+  });
+  const start = () => askSessionDoor(path, { start: true, newWork: true });
+  const cli = (onStderr) => new Promise((resolve) => {
+    const child = execFile(
+      process.execPath,
+      [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), "start", "--new-work", "--door", path, "--token-file", join(dir, "token")],
+      { timeout: 10_000 },
+      (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }),
+    );
+    if (onStderr) child.stderr.on("data", onStderr);
+  });
+  let gw;
+  let closing;
+  const drain = Promise.withResolvers();
+  try {
+    gw = gateway("gw-before-restart");
+    await gw.door.listen();
+    assert.deepEqual(await askSessionDoor(path, { checkStart: true }), { status: 200, body: {} });
+    assert.equal(gw.door.isBound(), false, "checking readiness does not bind or start work");
+    const first = await start();
+    assert.equal(first.status, 200);
+    assert.ok(first.body.campaign_id);
+    const live = await cli();
+    assert.equal(live.code, 1, live.stderr);
+    assert.match(live.stderr, /refused: session_has_work/);
+    assert.doesNotMatch(live.stderr, /waiting/);
+
+    const closeDoor = gw.door.close;
+    gw.door.close = async () => {
+      await drain.promise;
+      await closeDoor();
+    };
+    closing = gw.close();
+    gw = null;
+    kernel.set({ uid: 1002, gid: 1002, pid: 951 });
+    const refused = await cli();
+    assert.equal(refused.code, 1, refused.stderr);
+    assert.match(refused.stderr, /refused: session_belongs_to_another_user/);
+    assert.doesNotMatch(refused.stderr, /waiting/);
+    kernel.set(alice);
+    assert.deepEqual(await start(), { status: 503, body: { error: "session_ending" } });
+
+    const waiting = Promise.withResolvers();
+    let output = "";
+    const next = cli((chunk) => {
+      output += chunk;
+      if (output.includes("waiting")) waiting.resolve();
+    });
+    await Promise.race([waiting.promise, next.then((r) => assert.fail(`start exited before retrying: ${r.stderr}`))]);
+    drain.resolve();
+    await closing;
+    gw = gateway("gw-after-restart");
+    await gw.door.listen();
+    const result = await next;
+    assert.equal(result.code, 0, result.stderr);
+    const work = JSON.parse(result.stdout);
+    assert.equal(work.session, "gw-after-restart");
+    assert.ok(work.campaign_id && work.campaign_id !== first.body.campaign_id, "new work starts on the replacement");
+  } finally {
+    drain.resolve();
+    await closing;
+    await gw?.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+});
+
+test("start retries a reset readiness check but never replays a start with an unknown outcome", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-reset-"));
+  const path = doorPath(dir);
+  const asks = [];
+  const server = createServer((req, res) => {
+    asks.push([req.method, req.url]);
+    if (asks.length === 1 || req.method === "POST") {
+      req.socket.destroy();
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    }
+  });
+  try {
+    await new Promise((resolve) => server.listen(path, resolve));
+    const r = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), "start", "--new-work", "--door", path, "--token-file", join(dir, "token")],
+        { timeout: 10_000 },
+        (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stderr }),
+      );
+    });
+    assert.equal(r.code, 2, r.stderr);
+    assert.match(r.stderr, /waiting for the gateway/);
+    assert.match(r.stderr, /socket hang up/);
+    assert.deepEqual(asks, [["GET", "/session/start"], ["GET", "/session/start"], ["POST", "/session/start"]]);
+    assert.equal(existsSync(join(dir, "token")), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -57,7 +57,7 @@ units(){
   done
 }
 
-door_ready(){
+check_desk_access(){
   if [ ! -x "$NODE" ] || [ ! -d "$STACK" ]; then
     die "no GAS in $OPT: install it with install_service_accounts.sh"
   fi
@@ -67,6 +67,10 @@ door_ready(){
     fi
     die "$(id -un) is not the desk user (group gas-session): the session door is the desk user's"
   fi
+}
+
+door_ready(){
+  check_desk_access
   # A gateway whose harness exited is replaced by a new one, which has no door for a few seconds.
   local i state
   for i in $(seq 1 60); do
@@ -117,7 +121,8 @@ case "$cmd" in
       esac
     done
     if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
-    door_ready
+    check_desk_access
+    # One wait in the client covers both the old door draining and the new one appearing.
     exec "$NODE" "$STACK/scripts/session_door.mjs" "${args[@]}"
     ;;
   status)

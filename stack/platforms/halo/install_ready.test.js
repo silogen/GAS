@@ -9,7 +9,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -17,6 +19,7 @@ import { authorityFixture } from "../../shared/authority_test_support.js";
 
 const WAIT = fileURLToPath(new URL("./wait_http.sh", import.meta.url));
 const INSTALL = fileURLToPath(new URL("./install_service_accounts.sh", import.meta.url));
+const GAS = fileURLToPath(new URL("./gas.sh", import.meta.url));
 const VERIFY = fileURLToPath(new URL("../../scripts/verify_authority_manifest.mjs", import.meta.url));
 const skip = process.platform === "win32" ? "the installed services are Linux" : false;
 
@@ -104,6 +107,37 @@ test("the gateway's unit ends the session with a terminal harness and starts a n
   assert.match(unit, /\[ "\$HARNESS" != vm \] \|\| echo "Environment=GAS_SESSION_ENDS_WITH_HARNESS=on"/);
   assert.match(unit, /^Restart=always$/m, "a clean exit, the session ended with its harness, starts a new gateway");
   assert.doesNotMatch(unit, /^Restart=on-failure$/m);
+});
+
+test("gas claude hands start to the client while the gateway is stopping and the door is absent", { skip }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-launcher-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(dir, "stack"));
+  const wrapper = join(bin, "gas");
+  const door = join(dir, "door.sock");
+  copyFileSync(GAS, wrapper);
+  writeFileSync(join(bin, "node"), '#!/bin/sh\nprintf "client: %s\\n" "$*"\n', { mode: 0o755 });
+  writeFileSync(join(bin, "systemctl"), "#!/bin/sh\necho deactivating\nexit 3\n", { mode: 0o755 });
+  writeFileSync(join(bin, "id"), '#!/bin/sh\ncase "$1" in -nG) echo "$GROUPS_FOR_TEST";; -un) echo desk-test-user;; esac\n', { mode: 0o755 });
+  writeFileSync(join(bin, "getent"), "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+  const run = (groups, ...args) => spawnSync("python3", [
+    "-c", "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+    "/bin/bash", wrapper, "claude", ...args,
+  ], {
+    encoding: "utf8", timeout: 5_000,
+    env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, GROUPS_FOR_TEST: groups, GATEWAY_SESSION_DOOR: door },
+  });
+  for (const args of [["--new-work"], ["--resume", "L-root"]]) {
+    const r = run("users gas-session", ...args);
+    assert.equal(r.status, 0, r.error ?? (r.stderr || r.stdout));
+    assert.ok(r.stdout.includes(`client: ${join(dir, "stack", "scripts", "session_door.mjs")} start --interactive --quiet --door ${door} ${args.join(" ")}`), r.stdout);
+  }
+  const r = run("users", "--new-work");
+  assert.equal(r.status, 2, r.error ?? (r.stderr || r.stdout));
+  assert.match(r.stdout, /desk-test-user is not the desk user/);
+  assert.doesNotMatch(r.stdout, /client:/);
 });
 
 test("the installer checks the new tree against the manifest before it changes anything, for every profile", () => {

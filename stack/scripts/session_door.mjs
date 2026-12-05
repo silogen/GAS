@@ -288,24 +288,36 @@ if (cmd === "work") {
 
 const detach = interactive ? detachKeyOrExit("[session-door]") : null;
 // A gateway whose harness exited is replaced by a new one (GAS_SESSION_ENDS_WITH_HARNESS);
-// its door is gone or not yet listening for a few seconds.
+// the old door may still be answering while the gateway shuts down.
 const RESTART_WAIT_MS = 30_000;
+const starting = cmd === "start";
 let answer;
 const waitUntil = Date.now() + RESTART_WAIT_MS;
 let waiting = false;
 for (;;) {
+  let checking = starting;
   try {
-    answer = await askSessionDoor(door, { start: cmd === "start", newWork, resume });
-    break;
+    if (checking) {
+      // Only a read-only check can be retried if the old listener resets the
+      // socket. After a POST reset, work might already have been created.
+      answer = await askSessionDoor(door, { checkStart: true, timeoutMs: Math.max(1, waitUntil - Date.now()) });
+      checking = false;
+    }
+    // Older gateways do not have the readiness check.
+    if (!starting || answer.status === 200 || answer.status === 405) {
+      answer = await askSessionDoor(door, { start: starting, newWork, resume });
+    }
+    if (!starting || answer.status !== 503 || answer.body?.error !== "session_ending" || Date.now() >= waitUntil) break;
   } catch (e) {
-    if (cmd !== "start" || !["ENOENT", "ECONNREFUSED"].includes(e.code) || Date.now() >= waitUntil) {
+    const retryable = ["ENOENT", "ECONNREFUSED"].includes(e.code) || (checking && ["ECONNRESET", "EPIPE"].includes(e.code));
+    if (!starting || !retryable || Date.now() >= waitUntil) {
       console.error(`[session-door] ${door}: ${e.message || e}`);
       process.exit(2);
     }
-    if (!waiting) console.error("[session-door] no gateway at the door yet (one starts after the last session ended): waiting");
-    waiting = true;
-    await new Promise((r) => setTimeout(r, 500));
   }
+  if (!waiting) console.error("[session-door] waiting for the gateway to be ready for a new session");
+  waiting = true;
+  await new Promise((r) => setTimeout(r, 500));
 }
 const { token, ...shown } = answer.body ?? {};
 if (!quiet || answer.status !== 200) console.log(JSON.stringify(shown, null, 2));
@@ -439,9 +451,9 @@ if (interactive) {
     console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}${next ? `; ${next}` : ""}`);
     process.exit(e.status ? 1 : 2);
   }
-  const lease = answer.body?.lease_id;
+  const root = answer.body?.campaign_id;
   const exitNote = answer.body?.ends_with_harness
-    ? `the session has ended with it; gas claude --new-work starts new work${lease ? `, gas claude --resume ${lease} goes back to this one` : ""}`
+    ? `the session has ended with it; gas claude --new-work starts new work${root ? `, gas claude --resume ${root} goes back to this one` : ""}`
     : null;
   screen = runTerminal(attached, { label: "[session-door]", detach, exitNote });
   if (unsaid) screen.notify(unsaid);

@@ -799,8 +799,9 @@ When Claude Code exits while you are attached (`/exit`, Ctrl-D, or it ends on
 its own), the session ends with it: the gateway syncs the work back, records
 the session's end and exits, and systemd starts a new gateway, with a new
 session (the unit's `Restart=always`, and `GAS_SESSION_ENDS_WITH_HARNESS=on`
-with the install's harness on a terminal). A few seconds later, `gas claude
---new-work` starts new work and `gas claude --resume <root>` goes back to the
+with the install's harness on a terminal). The next `gas claude` waits briefly
+if the gateway is still restarting. `gas claude --new-work` starts new work
+and the `gas claude --resume <root>` command printed on exit goes back to the
 work you left (`gas work` lists it); neither needs root. A harness that exits
 while no terminal is attached does not end the session.
 

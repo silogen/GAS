@@ -2389,6 +2389,7 @@ export function createUnifiedGateway({
       env,
       log,
       endsWithHarness,
+      isEnding: () => closing,
       deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
