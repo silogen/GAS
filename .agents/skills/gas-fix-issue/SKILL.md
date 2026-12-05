@@ -3,6 +3,12 @@ name: gas-fix-issue
 description: Fix a GAS issue, a priority-list item or a row of an end-to-end results issue, from reading it to an open pull request - check it still happens on main and that no open pull request covers it, reproduce it, write a test that fails on main, fix it, run the local checks and the user's steps again, update the docs and the issue's status. Use when asked to fix, implement or work on a GAS issue or finding. Not for reviewing someone else's pull request (see gas-review-pr).
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Fixing a GAS issue
 
 CONTRIBUTING.md and AGENTS.md set the rules. This skill is the order to apply them in, so that a fix

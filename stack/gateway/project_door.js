@@ -34,6 +34,9 @@
 //                    for the approver deciding on that taint, so not refused for it.
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
+//                    The files it kept (`kept_paths` [{ path, reason }]) go
+//                    to `onKept`, so the model is told they did not land.
+//                    Only paths the work offered or took in initially count.
 //
 // The head is the lease the work's next turn would be seeded from
 // (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
@@ -43,12 +46,14 @@
 
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { safeLeaseId, workspacePath } from "../shared/state_namespace.js";
 import {
   LANDED_REASONS,
   LEASE_OWN,
+  credentialName,
   fileFactsAsync,
   inPlaceSink,
   mayLeaveWork,
@@ -83,13 +88,17 @@ export class ProjectRefused extends Error {
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
- *   outRefused?: () => string | null, outTainted?: () => string | null }} opts
+ *   outRefused?: () => string | null, outTainted?: () => string | null,
+ *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
+ *   onKept?: (kept: { path: string, reason: string }[]) => void }} opts
  */
 export function createProjectDoor({
   stateRoot,
   identity,
   executor = null,
   record = () => {},
+  onOffered = () => {},
+  onKept = () => {},
   log = () => {},
   env = process.env,
   now = Date.now,
@@ -105,6 +114,13 @@ export function createProjectDoor({
   let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
   // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
   const facts = new Map();
+  // Every path a manifest of the work offered, whatever its head lease: a
+  // pull keeps only those (and removals of those), so a receipt names no other.
+  const offered = new Map();
+  // The initial checkout is also the client's baseline. Keep its eligible
+  // names separately: a path can be deleted before the first outgoing manifest.
+  // After restart, recover the names from the original work tree, not the head.
+  const imported = new Map();
 
   function workRoot() {
     if (!identity.lineageBound) return null;
@@ -140,6 +156,7 @@ export function createProjectDoor({
     const staging = join(`${root}.project`, `${work}-${randomBytes(4).toString("hex")}`);
     mkdirSync(staging, { recursive: true, mode: 0o700 });
     const skipped = [];
+    const paths = new Set();
     try {
       const got = await readFrames(readable, {
         maxBytes,
@@ -149,12 +166,18 @@ export function createProjectDoor({
             skipped.push(`${path} (the gateway's own name)`);
             return null;
           }
-          return inPlaceSink(staging, path, { exec, onDone: () => {} });
+          return inPlaceSink(staging, path, {
+            exec,
+            onDone: () => {
+              if (mayLeaveWork(path)) paths.add(path);
+            },
+          });
         },
       });
       if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
       mkdirSync(dir, { recursive: true });
       for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
+      imported.set(work, { paths });
       const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
@@ -195,11 +218,45 @@ export function createProjectDoor({
     return lease;
   }
 
+  function recoverImport(work) {
+    const saved = imported.get(work);
+    if (saved) return saved.ready;
+    const state = { paths: new Set(), ready: null };
+    imported.set(work, state);
+    state.ready = (async () => {
+      try {
+        const dir = workspacePath(root, work);
+        const stat = await lstat(dir).catch((e) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        });
+        if (!stat?.isDirectory()) return;
+        const { files } = await scanTreeAsync(dir, {
+          keep: (rel, isDir) => mayLeaveWork(rel) && !credentialName(rel, { isDir }),
+          skipTop: LEASE_OWN,
+          facts: false,
+        });
+        for (const path of files.keys()) {
+          if (state.paths.size >= maxFiles) break;
+          state.paths.add(path);
+        }
+      } catch (e) {
+        // A path may have changed during the scan. Retry on the next manifest.
+        if (imported.get(work) === state) imported.delete(work);
+        if (e.code !== "ENOENT") log(`project: could not recover the initial paths for ${work} (${e.code ?? "unknown error"})`);
+      } finally {
+        state.ready = null;
+      }
+    })();
+    return state.ready;
+  }
+
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
     const work = needOut();
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
+    if (lease !== work) await recoverImport(work);
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
@@ -217,6 +274,10 @@ export function createProjectDoor({
       files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
     }
     for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
+    const paths = offered.get(work) ?? new Set();
+    for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+    offered.set(work, paths);
+    onOffered(files);
     return { root: work, lease_id: lease, files };
   }
 
@@ -261,6 +322,14 @@ export function createProjectDoor({
       if (!LANDED_REASONS.includes(reason)) bad(`unknown reason ${reason}`);
       count(n);
     }
+    const keptPaths = receipt.kept_paths ?? [];
+    if (!Array.isArray(keptPaths) || keptPaths.length > count(receipt.kept)) bad("kept_paths is not a list of at most kept");
+    const paths = offered.get(work);
+    const initial = imported.get(work)?.paths;
+    const kept = keptPaths.filter(
+      (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) &&
+        mayLeaveWork(k.path) && (paths?.has(k.path) || initial?.has(k.path)),
+    );
     const fields = {
       lease_id: lease,
       written: count(receipt.written),
@@ -272,6 +341,7 @@ export function createProjectDoor({
       kept_digest: digest(receipt.kept_digest ?? null),
     };
     record("landed", fields);
+    if (kept.length) onKept(kept.map(({ path, reason }) => ({ path, reason })));
     return { ok: true };
   }
 

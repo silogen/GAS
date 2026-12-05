@@ -69,7 +69,8 @@
 //                         are not cleared (work_tainted).
 //   POST /session/project/files    {"paths": [...]}: those files, as frames.
 //   POST /session/project/landed   what one pull did in the checkout, as the
-//                         client reports it (counts and digests), for the ledger.
+//                         client reports it (counts and digests), for the ledger,
+//                         and the files it kept, for the model.
 //                         The four, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
@@ -97,6 +98,11 @@
 // which carries the service's token. Only the uid that started the session
 // gets it; the model never does. An attached terminal says each link once.
 //
+// And `not_landed` [{ path, why }]: what the agent changed that no sync-back
+// brought out of the session (.envrc, a link, ...; gateway/landing_notes.js),
+// which the model is told in its next tool result. An attached terminal says
+// each once.
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may open the door; the kernel's uid is who they are; the desk-user list is
 // which of them may start the session.
@@ -122,7 +128,8 @@ import { readFrames, writeFrames } from "../shared/project_tree.js";
 const MAX_BODY = 1024;
 const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
-const MAX_RECEIPT_BODY = 4096;
+// The counts and digests, and the kept files' names (project_client.js keptPaths).
+const MAX_RECEIPT_BODY = 40 * 1024;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -211,8 +218,9 @@ export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""}
  * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
  * no catalog row made it so, once a turn, and each new decision on the turn's
  * hold; on attach (`first`) only a hold still waiting, not one decided before;
- * and each service's link once, while it is open.
- * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[] } }}
+ * each service's link once, while it is open; and each file the agent
+ * changed that did not come out of the session, once.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[], notLanded: string[] } }}
  */
 export function doorNotices(body, seen = null, { first = false } = {}) {
   const classification = body?.classification ?? null;
@@ -225,7 +233,11 @@ export function doorNotices(body, seen = null, { first = false } = {}) {
   for (const s of open) {
     if (!seen?.services?.includes(s.url)) notices.push(`service ${s.service_id} is open: ${s.url}`);
   }
-  return { notices, seen: { classification, hold, services: open.map((s) => s.url) } };
+  const notLanded = Array.isArray(body?.not_landed) ? body.not_landed.filter((f) => typeof f?.path === "string") : [];
+  for (const f of notLanded) {
+    if (!seen?.notLanded?.includes(f.path)) notices.push(`not in your checkout: ${f.path} (${f.why})`);
+  }
+  return { notices, seen: { classification, hold, services: open.map((s) => s.url), notLanded: notLanded.map((f) => f.path) } };
 }
 
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
@@ -565,6 +577,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // why the turn runs ReadOnly without a row or a hold, for `classification`
+ *   unlanded?: () => { path: string, why: string }[], // for `not_landed`
  *   // The session's bearer for /mcp and model calls, in a start's answer only:
  *   // only the account that started the session gets one.
  *   sessionToken?: () => string|null,
@@ -593,6 +606,7 @@ export function createSessionDoor({
   hold = () => null,
   services = () => [],
   classification = () => null,
+  unlanded = () => [],
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
@@ -627,6 +641,7 @@ export function createSessionDoor({
     const held = hold();
     const note = classification();
     const open = services();
+    const notLanded = unlanded();
     const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
@@ -641,6 +656,7 @@ export function createSessionDoor({
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
       ...(open?.length ? { services: open } : {}),
+      ...(notLanded?.length ? { not_landed: notLanded } : {}),
       ...(endsWithHarness ? { ends_with_harness: true } : {}),
     };
   }

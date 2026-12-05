@@ -64,6 +64,7 @@ import {
   buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
 import { createDoorTerminal } from "./door_terminal.js";
@@ -466,6 +467,9 @@ export function createUnifiedGateway({
     nativeBaseline = loadNativeBaseline(nativeBaselinePath(catalogPath), { catalogSource: gatewayCatalog.source, required: isProduction(env) });
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
+  // What did not reach the developer's checkout: the model's next tool result
+  // and the session door say it.
+  const landing = createLandingNotes();
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -480,6 +484,7 @@ export function createUnifiedGateway({
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
     onViewCopyBack: (copied) => nativeView?.copied(copied),
+    onSynced: ({ dir, skipped }) => landing.skipped(skipped, dir),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
     harnessToken: cfg.mcpToken,
     modelAuth: cfg.modelAuth,
@@ -821,7 +826,9 @@ export function createUnifiedGateway({
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
     if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
-    const from = carryTo(turn);
+    // A previous approval or lease is not a decision on this prompt's check.
+    const needsConfirmation = turnState.get(identity.session, turn)?.consult?.class === "confirm";
+    const from = needsConfirmation ? null : carryTo(turn);
     if (from) {
       if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
@@ -840,7 +847,7 @@ export function createUnifiedGateway({
     }
     if (!asksLess(turn)) endAside(turn);
     else if (identity.turnLeaseId === grant.lease_id) setAside();
-    const same = keepTo(turn);
+    const same = needsConfirmation ? null : keepTo(turn);
     if (same) {
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
@@ -2172,7 +2179,8 @@ export function createUnifiedGateway({
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
   // turn child so lineageOf / device ticks during this request see the new lease.
-  async function recordTurn(_session, turn, cls) {
+  async function recordTurn(_session, turn, proposed) {
+    const cls = followUp(turn, proposed);
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
     // A turn that runs ReadOnly though no catalog row made it so has no hold
@@ -2184,6 +2192,22 @@ export function createUnifiedGateway({
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
+    return cls;
+  }
+
+  // A follow-up that names no new work ("try again", "the approver has
+  // approved it") asks for what the turn before it asked for, whatever row the
+  // selector picked for it alone. carryTo and keepTo then decide, as for any
+  // turn, whether that turn's approval or lease still holds. A prompt the
+  // consult vetoed or held for confirmation, or one that follows no
+  // classified turn, keeps its own classification.
+  function followUp(turn, cls) {
+    if (!cls?.continuation || cls.source === "fail_closed" || cls.category === "consult_veto" || currentTurn === turn) return cls;
+    if (cls.consult?.class === "confirm") return cls;
+    const last = turnState.get(identity.session, currentTurn);
+    if (!last || last.source === "fail_closed") return cls;
+    log(`turn ${turn}: names no new work; asks for turn ${currentTurn}'s ${last.envelope} (${last.category || "?"}), not the selector's ${cls.envelope} (${cls.category || "?"})`);
+    return { ...last, task_digest: cls.task_digest, consult: cls.consult, hidden_chars: cls.hidden_chars, continuation: true, follows_turn: currentTurn };
   }
 
   // The FULL inference pipeline (router/frontier/lemonade/gpu/telemetry). On a
@@ -2348,6 +2372,8 @@ export function createUnifiedGateway({
             : null;
         },
         outTainted: pullTainted,
+        onOffered: (files) => landing.offered(files),
+        onKept: (kept) => landing.kept(kept),
       })
     : null;
   if (doorConfig) {
@@ -2402,6 +2428,7 @@ export function createUnifiedGateway({
       hold: holdView,
       services: () => serviceTool?.view() ?? [],
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
+      unlanded: () => landing.unlanded(),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
       sessionToken: () => sessionToken,
       // As a start would offer it to `who`: the kernel's uid and its account, in this session's tenant.
@@ -2739,8 +2766,8 @@ export function createUnifiedGateway({
     const info = extractRequest(reqBody);
     const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { catalog: gatewayCatalog, lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
-    await recordTurn(identity.session, classifyCounter, cls);
-    return { classified: true, turn: classifyCounter, envelope: cls.envelope };
+    const recorded = await recordTurn(identity.session, classifyCounter, cls);
+    return { classified: true, turn: classifyCounter, envelope: recorded.envelope };
   }
 
   // Tool plane: child is usually already minted at classify. Fallback mint
@@ -2785,7 +2812,8 @@ export function createUnifiedGateway({
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (!channelLeaseId && out.event?.block_reason === "authority_changed" && readmitTurn()) out = await once();
-    return channelLeaseId ? out : waitOnHold(out, once);
+    if (!channelLeaseId) out = await waitOnHold(out, once);
+    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
   }
 
   // The writer revoked a lease of this turn because it no longer fit what is
