@@ -19,6 +19,7 @@ import {
   loadPinnedCatalog,
   platformGuard,
   productionGuard,
+  selectorSetting,
   sessionSeamReasons,
   verifyCatalogPin,
 } from "./gas_profile.js";
@@ -77,6 +78,15 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GATEWAY_MODEL_AUTH=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
+});
+
+test("the selector is GAS_SELECTOR, else its old name LEMON_CLASSIFY_MODE", () => {
+  assert.equal(selectorSetting({}), "");
+  assert.equal(selectorSetting({ LEMON_CLASSIFY_MODE: " keyword " }), "keyword");
+  assert.equal(selectorSetting({ GAS_SELECTOR: "llm", LEMON_CLASSIFY_MODE: "keyword" }), "llm");
+  assert.equal(selectorSetting({ GAS_SELECTOR: " ", LEMON_CLASSIFY_MODE: "keyword" }), "keyword", "blank is unset");
+  assert.equal(productionGuard({ GAS_SELECTOR: "laya" }).selector, "laya");
+  assert.ok(productionGuard({ GAS_PROFILE: "production", GAS_SELECTOR: "keyword" }).reasons.includes("keyword selector"));
 });
 
 test("production needs both policy engines, however the setting lists them", () => {

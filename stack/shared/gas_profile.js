@@ -157,17 +157,23 @@ function consultReasons(env) {
   return reasons;
 }
 
+/** The turn classifier `env` names: GAS_SELECTOR, else its old name
+ *  LEMON_CLASSIFY_MODE; "" when neither is set. */
+export function selectorSetting(env = process.env) {
+  return String(env.GAS_SELECTOR || "").trim() || String(env.LEMON_CLASSIFY_MODE || "").trim();
+}
+
 /**
  * @returns {{ ok: boolean, reasons: string[], selector: string }}
  */
 export function productionGuard(env = process.env) {
   if (!isProduction(env)) {
-    return { ok: true, reasons: [], selector: String(env.LEMON_CLASSIFY_MODE || "").trim() || "dev" };
+    return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
   const reasons = [];
   if (env.LEMON_CLASSIFY === "off") reasons.push("LEMON_CLASSIFY=off");
 
-  const mode = String(env.LEMON_CLASSIFY_MODE || "llm").trim() || "llm";
+  const mode = selectorSetting(env) || "llm";
   if (mode === "keyword") reasons.push("keyword selector");
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
   if (String(env.AXIS_CONSULT_REPLAY || "").trim()) reasons.push("AXIS_CONSULT_REPLAY");
