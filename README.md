@@ -105,8 +105,9 @@ What the box needs first:
 
 ```bash
 v=$(gh release view -R silogen/GAS --json tagName -q .tagName) &&   # the latest release; or v=vX.Y.Z
-gh release download "$v" -R silogen/GAS -p get-gas.sh &&
-gh attestation verify get-gas.sh -R silogen/GAS --signer-workflow silogen/GAS/.github/workflows/release.yml \
+gh release download "$v" -R silogen/GAS -p get-gas.sh -p "gas-$v.sigstore.json" &&
+if [ "$v" = v0.1.0 ]; then proof=(--limit 1000); else proof=(--bundle "gas-$v.sigstore.json"); fi &&   # v0.1.0 has none
+gh attestation verify get-gas.sh -R silogen/GAS "${proof[@]}" --signer-workflow silogen/GAS/.github/workflows/release.yml \
   --source-ref "refs/tags/$v" --deny-self-hosted-runners &&
 bash get-gas.sh --version "$v" &&
 cd "gas-$v" && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
@@ -123,7 +124,12 @@ archive against the release's `SHA256SUMS` and its build provenance
 (`gh attestation verify`: signed by `release.yml` for that tag on a
 GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
 `install.sh` (arguments after `--` go to it, `install.sh` options below).
-`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM.
+`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM, and
+`gas-<version>.sigstore.json` the signed provenance of every file in
+`SHA256SUMS`: both checks read it, so they do not depend on what GitHub still
+lists. v0.1.0 has no such file. Its checks look up GitHub's attestations
+instead, at most the newest 1000 for a file, and every release run of an
+unchanged `get-gas.sh` adds one.
 While the repository is private it downloads with `gh`, signed in. The
 semantic router still builds from source and needs Rust: without it the
 install skips the router and says so. To change GAS itself, install from a
@@ -134,6 +140,28 @@ v0.0.0-dev <dir>` in a clone with no uncommitted changes builds and packs it as
 --version v0.0.0-dev` installs it, checked against its `SHA256SUMS` only (it
 has no provenance). On Windows, a release is its tag's source and
 `gas.cmd install`.
+
+### Install a nightly
+
+A nightly is main's latest commit, built and checked as a release is, every day
+at 06:00 UTC when main has changed: a prerelease named `nightly-<commit>`. It is
+for trying what main has now; the commands above never pick one. A nightly is
+kept for 30 days after it is published, so a pin on one keeps working that
+long; pin a `vX.Y.Z` release for longer.
+
+```bash
+v=$(gh release list -R silogen/GAS --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt \
+  -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))] | sort_by(.publishedAt) | last | .tagName // empty') &&
+gh release download "$v" -R silogen/GAS -p get-gas.sh -p "gas-$v.sigstore.json" &&
+gh attestation verify get-gas.sh -R silogen/GAS --bundle "gas-$v.sigstore.json" --signer-workflow silogen/GAS/.github/workflows/release.yml \
+  --source-ref refs/heads/main --source-digest "${v#nightly-}" --deny-self-hosted-runners &&
+bash get-gas.sh --version "$v"
+```
+
+`get-gas.sh` checks a nightly's archive as it does a release's, against the
+provenance `release.yml` signed for main at that commit. A nightly's own
+`get-gas.sh` also takes `--nightly` and picks the newest one itself; the
+`get-gas.sh` of v0.1.0 does not know that option.
 
 ### Install with your coding agent
 
