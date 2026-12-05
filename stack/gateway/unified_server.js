@@ -2372,6 +2372,7 @@ export function createUnifiedGateway({
             : null;
         },
         outTainted: pullTainted,
+        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => landing.kept(kept),
       })

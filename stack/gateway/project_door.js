@@ -5,7 +5,8 @@
 // The gateway's side of a developer's checkout (GAS #103, shared/project_tree.js),
 // reached only through the session door by the account that started the session.
 //
-//   receive(stream)  the checkout's files, into the work-root's directory, once:
+//   receive(stream)  the checkout's files, into the work-root's directory, once
+//                    (then onReceived(work, dir): the registry hop pins the work):
 //                    refused (409) without bound work, after a turn's lease was
 //                    seeded (work_started), or when the directory holds files
 //                    (work_not_empty). Written to a directory beside the state
@@ -90,7 +91,8 @@ export class ProjectRefused extends Error {
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
  *   outRefused?: () => string | null, outTainted?: () => string | null,
  *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
- *   onKept?: (kept: { path: string, reason: string }[]) => void }} opts
+ *   onKept?: (kept: { path: string, reason: string }[]) => void,
+ *   onReceived?: (work: string, dir: string) => void }} opts
  */
 export function createProjectDoor({
   stateRoot,
@@ -104,6 +106,7 @@ export function createProjectDoor({
   now = Date.now,
   outRefused = () => null,
   outTainted = () => null,
+  onReceived = () => {},
 }) {
   const root = resolve(stateRoot);
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
@@ -182,6 +185,11 @@ export function createProjectDoor({
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
       record("in", result);
+      try {
+        onReceived(work, dir);
+      } catch (e) {
+        log("project in: after receiving:", e?.message || e);
+      }
       return result;
     } finally {
       rmSync(staging, { recursive: true, force: true });

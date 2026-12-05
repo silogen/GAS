@@ -58,7 +58,7 @@ test("only Publish waits for an approver; Publish pushes, Research reads product
       assert.equal(row.envelope, "ReadOnly");
       for (const item of row.egress) assert.deepEqual(item.trusted, item.sites, "every site is trusted, so a page does not taint");
     } else if (row.label === "Development") {
-      assert.deepEqual(row.egress.map((e) => e.audience), ["registry"], "Development installs packages, and reaches nothing else");
+      assert.deepEqual(row.egress.map((e) => [e.audience, e.slot]), [["registry", "pypi"], ["registry", "npm"]], "Development installs packages, and reaches nothing else");
     } else assert.deepEqual(row.egress, [], row.label);
   }
   assert.equal(catalog.rows.some((r) => r.label === "Remediation"), false);
@@ -67,7 +67,7 @@ test("only Publish waits for an approver; Publish pushes, Research reads product
   assert.deepEqual(dev.axis, ["rocm"], "Testing's rocm moves to Development");
 });
 
-test("Development installs from PyPI alone, with pip pinned; pytest, requests and their dependencies need no approver", () => {
+test("Development installs Python packages from PyPI alone, with pip pinned; pytest, requests and their dependencies need no approver", () => {
   const [pypi] = loadCatalogFile(INTERACTIVE).rows.find((r) => r.label === "Development").egress;
   assert.equal(pypi.ecosystem, "pypi");
   assert.equal(pypi.index, "https://pypi.org/simple/");
@@ -79,6 +79,25 @@ test("Development installs from PyPI alone, with pip pinned; pytest, requests an
   );
   assert.equal(pypi.amber, "approver", "any other package asks the approver");
   assert.deepEqual(pypi.allow_pth, [], "a .pth file always asks");
+});
+
+test("Development installs npm packages from the npm registry alone, with Node pinned; lodash needs no approver, and no install script runs unasked", () => {
+  const [, npm] = loadCatalogFile(INTERACTIVE).rows.find((r) => r.label === "Development").egress;
+  assert.equal(npm.ecosystem, "npm");
+  assert.equal(npm.index, "https://registry.npmjs.org/");
+  assert.deepEqual(npm.file_hosts, ["registry.npmjs.org", "nodejs.org"]);
+  assert.deepEqual(npm.installer, {
+    name: "node",
+    version: "22.23.4",
+    sha256: {
+      "linux-arm64": "f7a1e486dbc8b286847815b477d4fb5e9fb963ed4489c3e1588853d685f589f9",
+      "linux-x64": "b8492284c76a54baf58d61668dd0e41ee0fc98adabf9503d30f05d08f55b4406",
+    },
+  });
+  assert.deepEqual(npm.allow.map((a) => [a.key, a.versions]), [["lodash", ""]]);
+  assert.equal(npm.amber, "approver", "any other package asks the approver");
+  assert.deepEqual(npm.allow_scripts, [], "an install script always asks");
+  assert.deepEqual(npm.prebuilt, []);
 });
 
 test("a fresh install serves web_fetch: a documentation question folds Research, with its web item, into the turn without a hold", () => {
