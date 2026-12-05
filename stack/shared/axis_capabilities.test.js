@@ -19,7 +19,7 @@ import {
   rowCapabilities,
 } from "./axis_capabilities.js";
 import { assertCatalog } from "./catalog.js";
-import { selectPolicyForLease } from "./envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "./envelope_policy.js";
 import { digestFile } from "./policy_digest.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
@@ -91,6 +91,17 @@ test("a catalog row names only defined capabilities, and none with devices on Re
   );
 });
 
+test("the catalog refuses GPU passthrough when tool calls use the session sandbox", () => {
+  const host = { AXIS_POLICY_DIR: HALO };
+  const sandbox = { ...host, SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "0" };
+  const gpu = { rows: [row({ axis: ["gpu", "rocm"] })] };
+  const mixed = { rows: [row({ label: "Other", axis: ["unknown"] }), ...gpu.rows] };
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv(gpu, host));
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(gpu, sandbox), /Testing: gpu.*requires host AXIS/);
+  assert.throws(() => assertCatalogCapabilitiesFromEnv(mixed, sandbox), /Testing: gpu.*requires host AXIS/);
+  assert.doesNotThrow(() => assertCatalogCapabilitiesFromEnv({ rows: [row({ axis: ["rocm"] })] }, sandbox));
+});
+
 test("the catalog's axis is a list of capability names, sorted and unique", () => {
   const catalog = assertCatalog({ rows: [row({ axis: ["rocm", "gpu", "rocm"] }), row({ role_id: 1, label: "Other" })] });
   assert.deepEqual(catalog.rows.map((r) => r.axis), [["gpu", "rocm"], []]);
@@ -149,6 +160,27 @@ test("on Halo a lease granted gpu runs with the GPU's devices and passthrough, a
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("the session sandbox cannot select a GPU policy even for an already granted lease", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-gpu-sandbox-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = {
+    AXIS_POLICY_DIR: HALO,
+    AUDIT_DB: join(dir, "audit.db"),
+    SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock",
+  };
+  const lease = { envelope: "ExecuteLocal", axis: ["gpu", "rocm"] };
+  for (const write of [true, false]) {
+    const gpu = selectPolicyForLease(lease, env, { write });
+    assert.equal(gpu.verified, false);
+    assert.equal(gpu.reason, "gpu_passthrough_requires_host_axis");
+    assert.equal(gpu.policy, null);
+    assert.equal(gpu.policyDigest, null);
+  }
+  const rocm = selectPolicyForLease({ ...lease, axis: ["rocm"] }, env);
+  assert.equal(rocm.verified, true, rocm.reason);
+  assert.deepEqual(rocm.axis, ["rocm"]);
 });
 
 test("every_lease names defined capabilities that grant no devices", () => {

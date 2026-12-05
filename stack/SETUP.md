@@ -795,8 +795,15 @@ topology and the amdgpu module under `/sys`, and AXIS's GPU passthrough
 (`amd.gpu_passthrough`, AXIS 0.4.0 or later), which lets the ROCm runtime set
 its threads' CPU affinity. No shipped row grants it, a ReadOnly row cannot,
 and the user the gateway runs as must be in the `render` group (`sudo usermod
--aG render <user>`, then log in again). The session microVM's guest has no
-GPU: `gpu` is for calls under host AXIS.
+-aG render <user>`, then log in again). `gpu` requires calls to run under host
+AXIS. The start gate refuses a catalog that grants GPU passthrough when
+`SANDBOX_SOCKET` is set. Installed desks run calls in the session microVM
+even with `--harness host`, so leave `gpu` out of their catalogs.
+
+Existing Halo desks upgrading to the release that adds `gpu` need a
+higher-version signed authority manifest for the changed
+`axis-capabilities.yaml`, even if their catalog stays the same and never
+grants `gpu`.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
