@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # lease-diff.sh SEED_TGZ STATE_ROOT OUT_DIR
 # What the agent changed: each lease folder under STATE_ROOT compared with the seed project.
 # Writes OUT_DIR/lease-diffs.txt (per lease: entries changed or added, and seed entries missing) and

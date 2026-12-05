@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # auto-approve.sh DELAY_S GAS_APPROVE_WRAPPER LOG
 # Approves each new pending approval DELAY_S seconds after it first appears in `gas-approve list`. A plan or a
 # pull request is approved by the digest of all it says, so each approval is read with `gas-approve show` first

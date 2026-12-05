@@ -3,6 +3,12 @@ name: gas-developer-e2e
 description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask the interactive harness (Claude Code today) for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on any desk, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), several people on several machines, a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys and their desk drivers, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS developer journey, end to end, by hand
 
 This is how to test GAS the way its developers use it, written so another team can repeat the same runs on
@@ -191,7 +197,7 @@ hand, on a dev-mode gateway, send the same prompts and check the same things.
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; main's latest as a nightly, README "Install a nightly"; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | *scripted*: `tests/developer_journeys/journeys/J03-project-in.sh` | the file's checks |
 | J4 | Fix the failing test with a held write | *scripted*: `tests/developer_journeys/journeys/J04-fix-the-test.sh` | the file's checks |

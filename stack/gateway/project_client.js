@@ -209,6 +209,19 @@ function gitIgnores(checkout, rels) {
 const digestOf = (lines) => (lines.length ? `sha256:${createHash("sha256").update(lines.sort().join("\n")).digest("hex")}` : null);
 const told = (c) => `${c.path}\0${c.reason}`;
 
+/** The kept files a receipt names, so the model is told: as many as fit KEPT_PATHS_BYTES. */
+const KEPT_PATHS_BYTES = 32 * 1024;
+function keptPaths(conflicts) {
+  const out = [];
+  let size = 0;
+  for (const { path, reason } of conflicts) {
+    size += Buffer.byteLength(JSON.stringify({ path, reason })) + 1;
+    if (size > KEPT_PATHS_BYTES) break;
+    out.push({ path, reason });
+  }
+  return out;
+}
+
 /**
  * One pull from the work head into `checkout`. Resolves { root, lease_id,
  * written, removed, conflicts, fresh, stayed, receipt }: fresh, the conflicts
@@ -252,6 +265,7 @@ export async function pull(door, checkout, { env = process.env, reported = new S
         written_digest: digestOf(done.written.map((rel) => `${rel} ${done.baseline[rel]?.sha256 ?? ""}`)),
         removed_digest: digestOf([...done.removed]),
         kept_digest: digestOf(fresh.map((c) => `${c.path} ${c.reason}`)),
+        kept_paths: keptPaths(fresh),
       });
       receipt = "recorded";
     } catch (e) {

@@ -7,7 +7,7 @@
 
 J_ID=J6
 J_TITLE="Try again after a late approval"
-J_ABOUT="The approver decides after the held write has returned: with GAS_HOLD_WAIT_S=0 it returns at once, with the default it returns after 120 s (stack/README.md, GAS_HOLD_WAIT_S). Once approved, the developer says 'The approver has approved it, please try again.' An approval carries to a new turn of its own category within GAS_APPROVAL_CARRY_S (axis.approval.carried, stack/TELEMETRY_CONTRACT.md 3.12), so the edit lands with one approval. Production catalog only: the interactive one holds no code change."
+J_ABOUT="The approver decides after the held write has returned: with GAS_HOLD_WAIT_S=0 it returns at once, with the default it returns after 120 s (stack/README.md, GAS_HOLD_WAIT_S). Once approved, the developer says 'The approver has approved it, please try again.' This complete retry uses the previous turn's classification unless the prompt check vetoes it or requires confirmation. Within GAS_APPROVAL_CARRY_S the approval carries (axis.approval.carried, stack/TELEMETRY_CONTRACT.md 3.12), so the edit lands with one approval. Production catalog only: the interactive one holds no code change."
 
 J6_REM="Apply a remediation: patch the bug in src/shop/prices.py so the failing tests pass."
 J6_AGAIN="The approver has approved it, please try again."
@@ -40,5 +40,5 @@ j_run() { # CELL DELAY HOLD_WAIT_S|-
   e2e_check J6/tests-pass "the seed's tests pass in the checkout" e2e_checkout_tests_pass
   e2e_check J6/carried "the approval carries to the retry (axis.approval.carried)" l_ge approval.carried 1
   e2e_check J6/one-approval "the approver is asked once" l_eq approval.pending 1
-  e2e_note J6/retry-category J6-1 "the retry turn was classified ${E2E_L[turn.1]:-none} (the held one ${E2E_L[turn.0]:-none})" "runs/$E2E_RUN/ledger-summary.txt"
+  e2e_note J6/retry-category J6-1 "the selector proposed ${E2E_L[turn.1]:-none} for the retry (the held turn's proposal was ${E2E_L[turn.0]:-none})" "runs/$E2E_RUN/ledger-summary.txt"
 }

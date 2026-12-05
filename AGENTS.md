@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # AGENTS.md
 
 Instructions for AI coding agents working in this repository. Everything in [CONTRIBUTING.md](CONTRIBUTING.md) applies to you too; this file covers what agents most often get wrong here.

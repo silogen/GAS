@@ -778,7 +778,16 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`), and with `start --interactive` so does the bottom row of
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
-it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
+it (also in the window title while it waits for a decision). The agent is told
+too, once per file, in the result of its next GAS tool call, so it does not say
+those changes landed. That includes a deletion the first pull could not apply.
+The agent is also told about a file it made that the sandbox never
+brings back (a new `.envrc` or `.mcp.json`, a symlink), and the attached
+terminal says it as `not in your checkout`. If a later pull finds a regular
+replacement ready to copy, GAS drops the old skip notice and reports any
+checkout conflict separately. A virtualenv, `node_modules`,
+bytecode, `.git` and `.claude` stay in the session without a word, and so does
+an edit to such a file the work already had. Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
@@ -795,6 +804,16 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+When Claude Code exits while you are attached (`/exit`, Ctrl-D, or it ends on
+its own), the session ends with it: the gateway syncs the work back, records
+the session's end and exits, and systemd starts a new gateway, with a new
+session (the unit's `Restart=always`, and `GAS_SESSION_ENDS_WITH_HARNESS=on`
+with the install's harness on a terminal). The next `gas claude` waits briefly
+if the gateway is still restarting. `gas claude --new-work` starts new work
+and the `gas claude --resume <root>` command printed on exit goes back to the
+work you left (`gas work` lists it); neither needs root. A harness that exits
+while no terminal is attached does not end the session.
 
 Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
 `gas claude` says so, and by whom for a stop. That gateway takes no other

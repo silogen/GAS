@@ -45,11 +45,12 @@ export function detachKeyOrExit(label) {
 /**
  * Runs the terminal `attached` names ({ socket, reader, sandboxId, pid,
  * frames }) until it ends, and exits: with the harness's exit code when it
- * ends, 0 on a detach, 1 when the terminal closes. Returns { notify(text),
+ * ends, 0 on a detach, 1 when the terminal closes. `exitNote`, when given, is
+ * said after the harness's exit. Returns { notify(text),
  * titleNote(text) }: a notice on the bottom row, as a refusal's, and what the
  * title says until titleNote(null).
  */
-export function runTerminal(attached, { label = "[gas-terminal]", detach = detachKeyOrExit(label) } = {}) {
+export function runTerminal(attached, { label = "[gas-terminal]", detach = detachKeyOrExit(label), exitNote = null } = {}) {
   const { socket, reader } = attached;
   const modes = new ModeTracker();
   const title = titleSequences(attached.sandboxId, detach.name);
@@ -147,8 +148,10 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     const note =
       (dropped ? `; the filter dropped ${dropped}` : "") +
       (total ? `; the harness was refused ${total} process start${total === 1 ? "" : "s"}` : "");
-    if (code !== null) console.error(`\n${label} the harness exited with ${code}${note}`);
-    else if (detached) console.error(`\n${label} detached; the harness goes on`);
+    if (code !== null) {
+      console.error(`\n${label} the harness exited with ${code}${note}`);
+      if (exitNote) console.error(`${label} ${exitNote}`);
+    } else if (detached) console.error(`\n${label} detached; the harness goes on`);
     else console.error(`\n${label} the terminal closed${note}`);
     process.exit(code !== null ? (code >= 0 && code <= 255 ? code : 1) : detached ? 0 : 1);
   };

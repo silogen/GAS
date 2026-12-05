@@ -3,6 +3,12 @@ name: gas-local-checks
 description: Run, on your own machine, the checks GAS's CI runs on a pull request - the gateway's Node tests, the session-sandbox client, the red team and admission-corpus A/B against the base, the Rust crates with clippy, the Python suites, the blocking lint tier and the Windows release pin - and read what a failure means. Use before pushing a change to GAS, when a CI job is red, or to choose which checks a change needs. Not for the end-to-end developer journey on a KVM host (see gas-developer-e2e).
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS's CI checks, run locally
 
 `.github/workflows/ci.yml` is the source of truth: when it and this skill differ, it wins, and this skill

@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Developer journeys, end to end
 
 `run.sh` runs the developer journeys against an installed desk the way its

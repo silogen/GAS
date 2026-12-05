@@ -40,6 +40,9 @@
 //                         revoke, its expiry or its completion), the answer has
 //                         `work_ended` { lease_id, state, stopped? }: the
 //                         session takes no other work.
+//   GET  /session/start   check whether a start can be attempted, without
+//                         binding the session or starting work. Both methods
+//                         answer 503 session_ending during shutdown.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Once started,
 //                         only the uid that started it sees the state; any
@@ -69,7 +72,8 @@
 //                         are not cleared (work_tainted).
 //   POST /session/project/files    {"paths": [...]}: those files, as frames.
 //   POST /session/project/landed   what one pull did in the checkout, as the
-//                         client reports it (counts and digests), for the ledger.
+//                         client reports it (counts and digests), for the ledger,
+//                         and the files it kept, for the model.
 //                         The four, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
@@ -88,10 +92,19 @@
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
+// Both answers say `ends_with_harness: true` when the session ends once the
+// harness on the door's terminal exits (GAS_SESSION_ENDS_WITH_HARNESS): the
+// next start then reaches a new gateway, with a new session.
+//
 // They also carry `services` [{ service_id, url, lease_id, opened_at }]: the
 // services open_service opened (gateway/service_tool.js), each with its link,
 // which carries the service's token. Only the uid that started the session
 // gets it; the model never does. An attached terminal says each link once.
+//
+// And `not_landed` [{ path, why }]: what the agent changed that no sync-back
+// brought out of the session (.envrc, a link, ...; gateway/landing_notes.js),
+// which the model is told in its next tool result. An attached terminal says
+// each once.
 //
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may open the door; the kernel's uid is who they are; the desk-user list is
@@ -118,7 +131,8 @@ import { readFrames, writeFrames } from "../shared/project_tree.js";
 const MAX_BODY = 1024;
 const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
-const MAX_RECEIPT_BODY = 4096;
+// The counts and digests, and the kept files' names (project_client.js keptPaths).
+const MAX_RECEIPT_BODY = 40 * 1024;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -207,8 +221,9 @@ export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""}
  * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
  * no catalog row made it so, once a turn, and each new decision on the turn's
  * hold; on attach (`first`) only a hold still waiting, not one decided before;
- * and each service's link once, while it is open.
- * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[] } }}
+ * each service's link once, while it is open; and each file the agent
+ * changed that did not come out of the session, once.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[], notLanded: string[] } }}
  */
 export function doorNotices(body, seen = null, { first = false } = {}) {
   const classification = body?.classification ?? null;
@@ -221,7 +236,11 @@ export function doorNotices(body, seen = null, { first = false } = {}) {
   for (const s of open) {
     if (!seen?.services?.includes(s.url)) notices.push(`service ${s.service_id} is open: ${s.url}`);
   }
-  return { notices, seen: { classification, hold, services: open.map((s) => s.url) } };
+  const notLanded = Array.isArray(body?.not_landed) ? body.not_landed.filter((f) => typeof f?.path === "string") : [];
+  for (const f of notLanded) {
+    if (!seen?.notLanded?.includes(f.path)) notices.push(`not in your checkout: ${f.path} (${f.why})`);
+  }
+  return { notices, seen: { classification, hold, services: open.map((s) => s.url), notLanded: notLanded.map((f) => f.path) } };
 }
 
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
@@ -233,13 +252,13 @@ export function keptLine(conflicts, log) {
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
- * newWork for new work or resume for a lease to resume), GET /session/work
- * (work: true) or GET /session.
+ * newWork for new work or resume for a lease to resume), GET /session/start
+ * (checkStart: true), GET /session/work (work: true) or GET /session.
  * Resolves { status, body }; rejects when the door cannot be reached or does
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+export function askSessionDoor(path, { start = false, checkStart = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
   const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
@@ -249,12 +268,13 @@ export function askSessionDoor(path, { start = false, work = false, newWork = fa
         // One connection per ask: a pooled one outlives a gateway restarted at the same path.
         agent: false,
         method: start ? "POST" : "GET",
-        path: start ? "/session/start" : work ? "/session/work" : "/session",
+        path: start || checkStart ? "/session/start" : work ? "/session/work" : "/session",
         ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
       },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
         res.on("end", () => {
           let body = null;
           try {
@@ -547,6 +567,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // The session's start (ensureSession), asked again on a later start; resolves
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
  *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
+ *   isEnding?: () => boolean, // shutdown has begun; the caller can retry on a new gateway
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   // The session's terminal (gateway/door_terminal.js), or null without one:
  *   // open() refuses with an error, or gives what runs the switched connection.
@@ -561,6 +582,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // why the turn runs ReadOnly without a row or a hold, for `classification`
+ *   unlanded?: () => { path: string, why: string }[], // for `not_landed`
  *   // The session's bearer for /mcp and model calls, in a start's answer only:
  *   // only the account that started the session gets one.
  *   sessionToken?: () => string|null,
@@ -580,6 +602,7 @@ export function createSessionDoor({
   config,
   identity,
   start,
+  isEnding = () => false,
   onBound = () => {},
   terminal = null,
   project = null,
@@ -589,9 +612,11 @@ export function createSessionDoor({
   hold = () => null,
   services = () => [],
   classification = () => null,
+  unlanded = () => [],
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  endsWithHarness = false,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -622,6 +647,7 @@ export function createSessionDoor({
     const held = hold();
     const note = classification();
     const open = services();
+    const notLanded = unlanded();
     const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
@@ -636,6 +662,8 @@ export function createSessionDoor({
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
       ...(open?.length ? { services: open } : {}),
+      ...(notLanded?.length ? { not_landed: notLanded } : {}),
+      ...(endsWithHarness ? { ends_with_harness: true } : {}),
     };
   }
 
@@ -816,21 +844,16 @@ export function createSessionDoor({
       if (peer?.uid !== startedBy.uid) return reply(200, { started: true, you });
       return reply(200, { started: true, ...sessionView(), you });
     }
-    if (req.method !== "POST") return reply(405, { error: "method_not_allowed" });
+    const checking = req.method === "GET";
+    if (!checking && req.method !== "POST") return reply(405, { error: "method_not_allowed" });
     if (body === null) return reply(413, { error: "body_too_large" });
-    const ask = startAsk(body);
+    const ask = checking ? {} : startAsk(body);
     if (ask.error) return reply(400, { error: ask.error });
     const why = refusalFor(peer, account);
-    if (why) {
-      const refused = { reason: why, peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
-      log(`session door refused uid ${refused.peer_uid ?? "?"} (pid ${refused.peer_pid ?? "?"}): ${why}`);
-      try {
-        record(refused);
-      } catch (e) {
-        log("session door record failed:", e.message || e);
-      }
-      return reply(403, { error: why });
-    }
+    if (why) return deny(why);
+    // This is a safe retry only before the request can bind or start work.
+    if (isEnding()) return reply(503, { error: "session_ending" });
+    if (checking) return reply(200, {});
     const sameWork = ask.resume && [identity.lineage.campaign_id, identity.lineage.lease_id].includes(ask.resume);
     if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });

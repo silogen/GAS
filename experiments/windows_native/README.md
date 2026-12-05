@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS session sandbox on Windows: feasibility measurements
 
 Can the GAS session microVM (one Linux VM per agent session, AXIS enforcing

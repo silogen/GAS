@@ -16,7 +16,11 @@
 # before it builds. Prints why and returns 2. Reads AXIS_REF (versions.env).
 pack_preflight() {
   local version="$1" repo="$2"
-  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "version $version is not vX.Y.Z"; return 2; }
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ || "$version" =~ ^nightly-[0-9a-f]{40}$ ]] \
+    || { echo "version $version is not vX.Y.Z or nightly-<commit>"; return 2; }
+  # A nightly is named for the commit it packs.
+  [[ ! "$version" =~ ^nightly- ]] || [ "${version#nightly-}" = "$(git -C "$repo" rev-parse HEAD)" ] \
+    || { echo "$version is not this tree's commit"; return 2; }
   [[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "AXIS_REF $AXIS_REF is not a commit: a release pins AXIS by commit"; return 2; }
   # The archive is the commit; the sandbox sources are also what microvm_inputs
   # hashes, so an untracked file there would make every install refuse.
