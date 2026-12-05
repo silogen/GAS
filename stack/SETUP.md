@@ -356,18 +356,22 @@ and without an approver it is refused. A lockfile (`requirements.txt`,
 `package-lock.json`) is read at the commit the work started at, the HEAD of
 the checkout `gas claude --project` brought in, never the workspace's copy; a
 work started from no git checkout installs by name only, and a tainted
-session, which may install only its lockfile, installs nothing there. The
-hop is on because the catalog names a registry (`GAS_REGISTRY_HOP=auto`, the
+session, which may install only its lockfile, installs nothing there.
+Resuming a work imported without a pin, such as one from before the desk
+upgrade, does not create a pin. To install from a lockfile in that case,
+import the checkout into a new work with `gas claude --new-work --project DIR`.
+
+The hop is on because the catalog names a registry (`GAS_REGISTRY_HOP=auto`, the
 default; the plan says which); the production catalog names none, so it is
 off there. `--env GAS_REGISTRY_HOP=on` or `off` forces it.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
-pinned); the operator re-runs the installer with another `--catalog`. An
-upgrade keeps the installed catalog, and a desk installed before the
-interactive catalog keeps the production one until `--catalog` says otherwise.
-So does a desk installed with an older interactive catalog, one with no
-registry rows: re-run the upgrade with `--catalog interactive` (and, with
-`--authority-manifest`, a manifest re-signed at a higher version for the new
-catalog) to install packages.
+pinned). An upgrade without `--catalog` keeps the installed catalog. Desks
+installed before interactive became the default stay on the production
+catalog; it and older interactive catalogs with no registry rows do not
+allow registry installs. A PyPI-only interactive catalog allows Python
+packages but has no npm route. To get both registries, re-run the upgrade
+with `--catalog interactive` and pass an authority manifest signed at a
+higher version for the new catalog with `--authority-manifest`.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
 (remote `origin`), so no hand-written catalog is needed; on an upgrade without
