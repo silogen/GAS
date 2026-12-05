@@ -103,10 +103,11 @@
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
-# --env GAS_DEVELOPER_SKILLS=on (on or off) gives the session microVM helper
+# --env GAS_DEVELOPER_SKILLS=on gives the session microVM helper
 # backend.developer_skills, so a launch that lists the developer's own skills
 # finds them packed at /skills/.developer. The default harness still lists
-# none (default_harness in service_env.sh).
+# none (default_harness in service_env.sh). With off or unset, preflight
+# refuses a retained custom harness launch that still lists developer skills.
 #
 # --catalog says what work runs without an approver. interactive
 # (catalog/interactive.catalog.json), the default of a fresh install, is the
@@ -782,11 +783,11 @@ elif [ -n "$LOCAL_MODEL" ]; then
 else
   say "no model loaded in Lemonade at $lemonade and no --env AXIS_SELECTOR_MODEL: the gateway will ask it for its default, Qwen3-Coder-30B-A3B-Instruct-GGUF (--env LEMON_MODEL=<id> names another)"
 fi
-# The gateway refuses to start without what its harness mode needs: ask it
-# now, whatever --profile, so a refusal changes nothing.
+# Check the planned harness and the helper setting together, whatever
+# --profile, before touching the installed services.
 harness_check="$(mktemp)"
 gateway_env "" "" "" > "$harness_check"
-if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check" "--helper-developer-skills=$(developer_skills_mode)")"; then
   rm -f "$harness_check"
   die "the gateway would refuse to start: ${reasons//$'\n'/; }"
 fi
