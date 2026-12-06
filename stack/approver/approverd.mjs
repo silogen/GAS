@@ -38,6 +38,7 @@ import { join } from "node:path";
 
 import { brokerApprovalRecorderFromEnv } from "../broker/client.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
+import { gasProfile } from "../shared/profile_env.js";
 import { SELF_APPROVE, startApprover } from "./server.js";
 
 const env = process.env;
@@ -47,6 +48,15 @@ if (gatewayUid && typeof process.getuid === "function" && process.getuid() === N
   console.error("[approver] refusing to run as the gateway's uid");
   process.exit(2);
 }
+
+let profile;
+try {
+  profile = gasProfile(env);
+} catch (e) {
+  console.error(`[approver] FAIL: ${e.message}`);
+  process.exit(2);
+}
+console.error(`[approver] profile=${profile}`);
 
 let readPeer = null;
 if (process.platform === "linux") {
@@ -74,7 +84,7 @@ if (!SELF_APPROVE.includes(selfApprove)) {
 
 let recordApproval;
 try {
-  recordApproval = brokerApprovalRecorderFromEnv(env, { production: String(env.GAS_PROFILE || "").trim() === "production" });
+  recordApproval = brokerApprovalRecorderFromEnv(env, { production: profile === "production" });
 } catch (e) {
   console.error(`[approver] FAIL: ${e.message}`);
   process.exit(2);

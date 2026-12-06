@@ -17,7 +17,7 @@ import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { harnessLaunchFromEnv } from "./harness_launch.js";
 import { HARNESS_TODO_TOOLS } from "./ingress.js";
-import { layaResolvable } from "./gas_profile.js";
+import { layaResolvable, removedSettingKeys, removedSettingsReasons } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
 
@@ -91,6 +91,61 @@ function kept(text) {
   }
 }
 
+test("renamed_env names GAS_SELECTOR for LEMON_CLASSIFY_MODE, and nothing for a current setting", { skip }, () => {
+  assert.equal(sh("renamed_env LEMON_CLASSIFY_MODE=llm").trim(), "GAS_SELECTOR");
+  assert.equal(sh("renamed_env GAS_SELECTOR=llm || echo none").trim(), "none");
+  assert.equal(sh("renamed_env LEMON_CLASSIFY=on || echo none").trim(), "none", "a removed setting is not a renamed one");
+});
+
+test("an upgrade keeps LEMON_CLASSIFY_MODE as GAS_SELECTOR, and --env refuses the old name", () => {
+  const text = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const rename = text.indexOf('if now="$(renamed_env "$kv")"; then');
+  const kept = text.indexOf('KEPT+=("$kv")');
+  assert.ok(rename > 0 && rename < kept, "a kept line is renamed before it is kept");
+  assert.match(text, /kv="\$now=\$\{kv#\*=\}" k="\$now"/);
+  assert.match(text, /DROPPED\+=\("\$k \(renamed \$now, which is set\)"\)/, "the old line goes when the new name is set too");
+  assert.match(text, /now="\$\(renamed_env "\$kv"\)" && die "--env \$\{kv%%=\*\} was renamed \$now: give --env \$now=\$\{kv#\*=\}"/);
+});
+
+function selectorUpgrade(t, text, { unset = [], extra = [] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-selector-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "gateway.env");
+  writeFileSync(file, text);
+  const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const plan = installer.match(/^NEW_ENV=[\s\S]*?(?=^from_env\(\))/m)?.[0];
+  assert.ok(plan, "run the actual installer's environment plan without installing services");
+  const output = sh(`
+    die(){ echo "$*" >&2; exit 2; }
+    OLD_GW=${q(file)} NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("../", import.meta.url)))}
+    UNSET=(${unset.map(q).join(" ")}) EXTRA_ENV=(${extra.map(q).join(" ")})
+    ${plan}
+    printf '%s\\n' "\${#EXTRA_ENV[@]}" "\${EXTRA_ENV[@]}"
+  `);
+  const [count, ...values] = output.slice(0, -1).split("\n");
+  assert.equal(values.length, Number(count));
+  return values;
+}
+
+test("the upgrade preserves an effective legacy selector when the current name is blank", { skip }, (t) => {
+  for (const blank of ["", " \t", "'  '", '" "', "\\ ", "\\\t"]) {
+    assert.deepEqual(selectorUpgrade(t, `GAS_SELECTOR=${blank}\n  LEMON_CLASSIFY_MODE \t= 'laya'\n`), ["GAS_SELECTOR= 'laya'"]);
+    assert.deepEqual(selectorUpgrade(t, `LEMON_CLASSIFY_MODE=laya\nGAS_SELECTOR=${blank}\n`), ["GAS_SELECTOR=laya"]);
+  }
+});
+
+test("a selector upgrade honors a set new value and explicit installer choices", { skip }, (t) => {
+  const old = "LEMON_CLASSIFY_MODE=laya\n";
+  assert.deepEqual(selectorUpgrade(t, ""), []);
+  assert.deepEqual(selectorUpgrade(t, "", { unset: ["GAS_SELECTOR"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old), ["GAS_SELECTOR=laya"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR=llm\n`), ["GAS_SELECTOR=llm"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR= \n`, { unset: ["LEMON_CLASSIFY_MODE"] }), ["GAS_SELECTOR= "]);
+  assert.deepEqual(selectorUpgrade(t, old, { extra: ["GAS_SELECTOR=keyword"] }), ["GAS_SELECTOR=keyword"]);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["LEMON_CLASSIFY_MODE"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["GAS_SELECTOR"] }), []);
+});
+
 test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
   const keys = sh("installer_keys").split("\n").filter(Boolean);
   for (const k of ["GAS_LAYOUT", "GAS_PROFILE", "AXIS_USER", "GATEWAY_DESK_USERS_FILE", "GATEWAY_PORT", "DEFENSECLAW_URL", "DEFENSECLAW_CONSULT", "GAS_POLICY_ENGINES", "APPROVER_GATEWAY_SOCKET", "AXIS_CATALOG", "GAS_MCP_SERVERS", "GATEWAY_CREDENTIAL_PROXY", "GAS_SIGNIN_SOCK", "HARNESS_IN_VM"]) {
@@ -152,6 +207,52 @@ test("a second re-run changes nothing: it writes the same settings and keeps the
   const second = generated({ extra: keep1 }).gatewayText;
   assert.deepEqual(envOf(second), envOf(withHand));
   assert.deepEqual(kept(second), keep1);
+});
+
+test("the upgrade drops retired settings and LAYA tells the operator what to choose", { skip }, () => {
+  const legacy = ["LEMON_CLASSIFY=off", "AXIS_TASK=Run tests", "AXIS_SELECTOR=laya", "AXIS_SUBAGENT_TASK=Inspect", "LAYA=1"];
+  const { gatewayText } = generated({ profile: "dev", extra: [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"] });
+  const env = envOf(gatewayText);
+  const lines = kept(gatewayText);
+  assert.deepEqual(lines, [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"]);
+  const dropped = sh(`for kv in ${lines.map(q).join(" ")}; do if removed_env "$kv"; then printf '%s\\n' "\${kv%%=*}"; fi; done`).trim().split("\n");
+  assert.deepEqual(dropped, legacy.map((kv) => kv.split("=")[0]));
+  const reasons = removedSettingsReasons(env);
+  assert.deepEqual(reasons.map((r) => r.split(" ")[0]), dropped, "startup and upgrade reject the same settings");
+  assert.deepEqual(sh('printf "%s\\n" "${REMOVED_ENV_KEYS[@]}"').trim().split("\n"), removedSettingKeys());
+  assert.match(sh("removed_env_notice LAYA=1"), /GAS_SELECTOR=laya/);
+  assert.match(reasons.find((r) => r.startsWith("LAYA ")) ?? "", /GAS_SELECTOR=laya/);
+});
+
+test("the environment preflight names settings startup no longer accepts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-retired-"));
+  try {
+    const file = join(dir, "gateway.env");
+    for (const profile of ["dev", "production"]) {
+      writeFileSync(file, `GAS_PROFILE=${profile}\n  LEMON_CLASSIFY \t= off\nAXIS_SUBAGENT_TASK=Investigate\n`);
+      const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /LEMON_CLASSIFY was removed/);
+      assert.match(r.stdout, /AXIS_SUBAGENT_TASK was removed/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("installer upgrades recognize whitespace around keys; new options require KEY=VALUE on one line", { skip }, () => {
+  const file = "  LAYA \t=1\n\tAXIS_SELECTOR_MODEL = Qwen3 \t\nLAYA=0\n";
+  const lines = kept(file);
+  assert.deepEqual(lines, ["LAYA=0", "AXIS_SELECTOR_MODEL= Qwen3 \t"]);
+  assert.equal(sh(`EXTRA_ENV=(${lines.map(q).join(" ")}); model="$(extra_env_value AXIS_SELECTOR_MODEL)"; model_id_ok "$model"; printf '%s' "$model"`), "Qwen3");
+  const legacy = kept("  LAYA \t=1\n");
+  assert.deepEqual(legacy, ["LAYA=1"]);
+  assert.equal(sh(`removed_env ${q(legacy[0])}; removed_env_notice ${q(legacy[0])}`).trim(),
+    "removed from GAS; set GAS_SELECTOR=laya to select LAYA");
+  for (const arg of [" KEY=value", "KEY =value", "KEY", "KEY=value\r", "KEY=value\nnext line"]) {
+    assert.equal(sh(`if env_assignment_ok ${q(arg)}; then echo accepted; else echo refused; fi`).trim(), "refused");
+  }
+  assert.equal(sh("env_assignment_ok 'KEY=some words=a value'; echo accepted").trim(), "accepted");
 });
 
 test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
@@ -850,14 +951,19 @@ echo "\${SELECTOR_PORT:-none} \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
   };
   assert.equal(ok({ listening: "999" }), "13305 999 listening");
   assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env");
+  assert.equal(ok({ listening: "999", extra: ['AXIS_SELECTOR_UID=" 999 "'] }), "13305 999 env");
   assert.equal(ok({ extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env", "given, with Lemonade stopped");
-  assert.equal(ok({ extra: ["LEMONADE_PORT=8000", "LEMON_CLASSIFY_MODE=llm"], profile: "dev" }), "8000 none", "dev llm with nothing listening");
+  assert.equal(ok({ extra: ['LEMONADE_PORT=" 8000 "', 'GAS_SELECTOR=" llm "'], profile: "dev" }), "8000 none", "dev llm with nothing listening");
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_URL='http://localhost:9000'"] }), "9000 999 listening");
+  assert.equal(ok({ listening: "999", extra: ["GAS_SELECTOR='  '"] }), "13305 999 listening", "blank uses the production default");
+  assert.equal(ok({ extra: ["GAS_SELECTOR=laya"] }), "none none", "production LAYA needs no listener");
   // A dev install whose gateway does not ask the llm selector checks nothing,
   // so Lemonade under the developer's own account (run_lemonade.sh) is fine.
   assert.equal(ok({ listening: "60000", profile: "dev" }), "none none");
   assert.equal(ok({ listening: "60000", extra: ["AXIS_SELECTOR_UID=60000"], profile: "dev" }), "none none");
-  assert.equal(ok({ listening: "60000", extra: ["LEMON_CLASSIFY_MODE=keyword"], profile: "dev" }), "none none");
-  refused({ listening: "60000", extra: ["LEMON_CLASSIFY_MODE=llm"], profile: "dev" }, /uid 60000 \(test\), a desk user/);
+  assert.equal(ok({ listening: "60000", extra: ["GAS_SELECTOR=keyword"], profile: "dev" }), "none none");
+  refused({ listening: "60000", extra: ["GAS_SELECTOR=llm"], profile: "dev" }, /uid 60000 \(test\), a desk user/);
+  refused({ listening: "999", extra: ["AXIS_SELECTOR_URL=https://localhost:9000"] }, /selector's URL must use http/);
   refused({}, /nothing listens on the selector's port 13305/);
   refused({ listening: "60000" }, /uid 60000 \(test\), a desk user/);
   refused({ listening: "999 60000" }, /more than one account/);
@@ -869,6 +975,7 @@ echo "\${SELECTOR_PORT:-none} \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
   for (const profile of ["production", "dev"]) {
     refused({ listening: "999", extra: ["AXIS_SELECTOR_UID="], profile }, /--env AXIS_SELECTOR_UID= is empty/);
     refused({ listening: "999", extra: ["AXIS_SELECTOR_UID=999", "AXIS_SELECTOR_UID="], profile }, /is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID='  '"], profile }, /is empty/);
   }
   assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=", "AXIS_SELECTOR_UID=999"] }), "13305 999 env", "a later value wins");
 });

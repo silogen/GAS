@@ -157,7 +157,7 @@ run_one() { # ARM REPEAT
   (cd "$STACK" && exec env AXIS_POLICY_DIR="$POLICY" AXIS_POLICY="$POLICY/axis-policy-readonly.yaml" \
     AUDIT_DB="$R/audit.db" AXIS_STATE_ROOT="$R/state" AXIS_USER=test AXIS_TENANT=t AXIS_SESSION="prompt-$arm-$n" \
     AXIS_CATALOG="$STACK/catalog/deskside.catalog.json" GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
-    LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GAS_POLICY_ENGINES=amd \
+    GAS_SELECTOR=keyword GAS_POLICY_ENGINES=amd \
     LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$FR_URL" FRONTIER_MODEL="$MODEL" \
     FRONTIER_AUTH_HEADER="$FR_HDR" FRONTIER_AUTH_KEY="$FR_KEY" FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
     HARNESS_IN_VM=0 PATH="$VENV/bin:$PATH" PYTHONPATH=src ${rec[@]+"${rec[@]}"} node gateway/unified_server.js) > "$R/gw.log" 2>&1 &

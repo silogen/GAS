@@ -123,8 +123,7 @@ async function withHelper(name, damage, setup, fn) {
     AXIS_SESSION: `reexport-${name}`,
     AXIS_USER: "probe",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
   };

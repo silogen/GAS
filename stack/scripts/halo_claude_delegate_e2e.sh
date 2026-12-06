@@ -23,6 +23,8 @@
 # Inference as in halo_claude_unified_e2e.sh: the AMD gateway in ANTHROPIC_*
 # (GW_ENV), forced frontier. CLAUDE_MODEL picks the model for both.
 set -uo pipefail
+# Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,7 +55,7 @@ MCP_TOKEN="tok-$(date +%s)-$$"
 # A port of its own, so a gateway already running on this box (13400) is left alone.
 PORT="${GATEWAY_PORT:-$(node -e 'const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')}"
 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
-LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
+GAS_SELECTOR="${CLASSIFY_MODE:-keyword}" \
 LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" \
 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" \
 FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \

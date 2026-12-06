@@ -101,8 +101,7 @@ async function withGateway(name, fn) {
     DEFENSECLAW_SESSION: "off",
     GAS_INGRESS: "off",
     GAS_LEASE_LIMITS: "off",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
   });
   const gw = createUnifiedGateway({ env });

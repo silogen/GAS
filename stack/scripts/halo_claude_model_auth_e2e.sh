@@ -41,6 +41,8 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_C
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,KillBash,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup"
 
 if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
+  # Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+  CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   UPSTREAM=(LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
     FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
     FRONTIER_AUTH_HEADER="${ANTHROPIC_CUSTOM_HEADERS%%:*}" FRONTIER_AUTH_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
@@ -65,7 +67,7 @@ env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u GAS_BROKER_SO
   -u AXIS_JEV_REPLAY -u AXIS_CONSULT_REPLAY \
   "${UPSTREAM[@]}" AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$D/state" AXIS_SESSION="model-auth" \
   GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_MODEL_AUTH=token GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
-  LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GAS_POLICY_ENGINES=none \
+  GAS_SELECTOR=keyword GAS_POLICY_ENGINES=none \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 50); do grep -q "unified daemon on" "$D/gw.log" 2>/dev/null && break; sleep 0.2; done

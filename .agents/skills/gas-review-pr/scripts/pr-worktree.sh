@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # pr-worktree.sh N [DIR]: a review worktree of pull request N merged onto the
 # current origin/main, for testing what would land. Run from any clone of the
 # repository. DIR defaults to $REVIEW_ROOT/rv-N, REVIEW_ROOT defaulting to the

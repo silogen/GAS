@@ -71,7 +71,7 @@ export function subagentTimeout(cfg, now = Date.now()) {
   return left >= MIN_SUBAGENT_MS ? Math.min(cfg.timeoutMs, left) : null;
 }
 
-// The parent session's own: its identity and lease, its launcher's task and
+// The parent session's own: its identity and lease, its launcher's
 // conversation, its listener and token, its session door, the outside MCP
 // servers it runs, and the terminal its developer attaches to. A subagent's
 // gateway with the door would wait for a start there that never comes, and
@@ -88,7 +88,6 @@ const PARENT_ONLY = [
   "AXIS_ENVELOPE",
   "AXIS_NEW_WORK",
   "AXIS_COMPLETE",
-  "AXIS_TASK",
   "GAS_HARNESS_CONVERSATION_ID",
   "GATEWAY_PORT",
   "GATEWAY_MCP_TOKEN",

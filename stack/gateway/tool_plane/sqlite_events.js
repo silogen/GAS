@@ -17,7 +17,8 @@
 //                         attestation.lease_limits_digest?,
 //                         harness_launch? { version, tools[], project_memory? }
 //                         (shared/harness_launch.js: what the launch opened of
-//                         the harness, as its launcher recorded it) }
+//                         the harness, as its launcher recorded it),
+//                         profile? (production | dev) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -122,7 +123,8 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `harness_launch`: what the launch opened of the harness
  *  (harnessLaunchFromEnv); omitted when it opened nothing.
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
- *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
+ *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise.
+ *  Optional `profile`: "production" or "dev", the GAS_PROFILE in force. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -136,6 +138,7 @@ export function buildSessionStart(identity, {
   defenseclaw_session,
   session_door,
   native_file_tools,
+  profile,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -180,6 +183,7 @@ export function buildSessionStart(identity, {
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
   if (native_file_tools) ev.native_file_tools = native_file_tools;
+  if (profile) ev.profile = profile;
   return ev;
 }
 

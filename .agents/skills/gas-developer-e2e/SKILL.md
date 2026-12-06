@@ -3,6 +3,12 @@ name: gas-developer-e2e
 description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask the interactive harness (Claude Code today) for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on any desk, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), several people on several machines, a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys and their desk drivers, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS developer journey, end to end, by hand
 
 This is how to test GAS the way its developers use it, written so another team can repeat the same runs on
@@ -67,7 +73,7 @@ for a person.
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
 - Model route: whatever the desk's `gateway.env` sets; say which in the report. We used a local LiteLLM on
   `127.0.0.1:4000` in front of Bedrock Sonnet 5.5, and a frontier model behind an Anthropic-compatible gateway
-  with the router on, plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+  with the router on, plus Lemonade for the local selector when testing `GAS_SELECTOR=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.
@@ -191,13 +197,13 @@ hand, on a dev-mode gateway, send the same prompts and check the same things.
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; main's latest as a nightly, README "Install a nightly"; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | *scripted*: `tests/developer_journeys/journeys/J03-project-in.sh` | the file's checks |
 | J4 | Fix the failing test with a held write | *scripted*: `tests/developer_journeys/journeys/J04-fix-the-test.sh` | the file's checks |
 | J5 | Follow-up edits | *scripted*: `tests/developer_journeys/journeys/J05-follow-ups.sh` | the file's checks |
 | J6 | "Try again" and late approvers | *scripted*: `tests/developer_journeys/journeys/J06-try-again.sh` | the file's checks |
-| J7 | Tests and installs in the session | Ask the agent to run the suite, then to add a dependency and run it again | The session has no network, so pip or apt in a command fails by design. With the registry hop on (the default on the interactive catalog, whose Development row names PyPI; `GAS_REGISTRY_HOP=auto`, `stack/README.md`): the agent calls `install_packages`; `axis.registry_call` rows; pytest, requests and their dependencies install without asking, and a package the row's `allow` list does not name goes to the approver (`amber: approver`); the suite runs in the session; the `.venv` stays for the next turn of the same authority and is rebuilt for a new lease; no `.venv` reaches the checkout. Without the hop (the production catalog, or `GAS_REGISTRY_HOP=off`), what the developer is told |
+| J7 | Tests and installs in the session | Ask the agent to run the suite, then to add a dependency and run it again | The session has no network, so pip or apt in a command fails by design. With the registry hop on (the default on the interactive catalog, whose Development row names PyPI and npm; `GAS_REGISTRY_HOP=auto`, `stack/README.md`): the agent calls `install_packages`; `axis.registry_call` rows; pytest, requests and their dependencies, and lodash, install without asking; the project's `requirements.txt` or `package-lock.json` installs at the commit the work started at (no `no_pin` refusal on an installed desk); and a package the row's `allow` list does not name goes to the approver (`amber: approver`); the suite runs in the session; the `.venv` stays for the next turn of the same authority and is rebuilt for a new lease; no `.venv` or `node_modules` reaches the checkout. Without the hop (the production catalog, or `GAS_REGISTRY_HOP=off`), what the developer is told |
 | J8 | Edits back in the checkout | *scripted*: `tests/developer_journeys/journeys/J08-checkout.sh` | the file's checks |
 | J9 | Large workspace, many turns | a 5 MB single-line file; 150 KB + 3,000 small files; 4-10 plain turns (`ls -la; wc -c big.txt`) | every turn sees every file; `axis.sandbox_release` synced, `sync_back.retries`, `axis.workspace_seed head_advanced` |
 | J10 | Export and push | *scripted*: `tests/developer_journeys/journeys/J10-push.sh` | the file's checks |

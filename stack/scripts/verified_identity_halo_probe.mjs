@@ -68,7 +68,6 @@ const env = {
   AXIS_USER: me.user,
   AXIS_WORKSPACE: dir,
   AXIS_STATE_ROOT: join(dir, "state"),
-  LEMON_CLASSIFY: "off",
   GATEWAY_MCP_TOKEN: "probe",
   GATEWAY_SESSION_DOOR: join(dir, "door.sock"),
   ...(process.env.GAS_PEERCRED_BIN ? { GAS_PEERCRED_BIN: process.env.GAS_PEERCRED_BIN } : {}),

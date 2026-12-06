@@ -314,31 +314,38 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install; it still requires the pair, because the
-broker stays production. Before anything changes, the installer also checks
+broker stays production. A fresh install without `--profile`, run at a
+terminal, asks which of the two to install (Enter is production) and asks
+again on any other answer; without a terminal it is production. An upgrade
+reads the installed `gateway.env` using the same profile rules as a launch:
+`production` or `dev`, ignoring surrounding whitespace, with an unset
+profile treated as `dev`. If the file cannot be read, uses syntax outside
+the installer's single-line format, or contains an invalid profile, pass
+`--profile production` or `--profile dev`. Before anything changes, the installer also checks
 the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
 **Who serves the selector.** Lemonade takes no key, so any local process on
-the selector's port would read every prompt and pick each turn's row. The
+the selector's port could otherwise see prompts and pick the turn's row. The
 installer records the uid listening on that port (from `/proc/net/tcp` and
 `tcp6`) as `AXIS_SELECTOR_UID`. The gateway asks the selector over a
 connection of its own, closed after the one request, and sends the prompt only
 once those tables show that uid owns the other end of that connection;
 otherwise the turn runs ReadOnly. Its model calls and Lemonade health probe to
-the same loopback port go the same way, so a squatter gets neither the
-conversation nor a "Lemonade up". A model upstream on another port or host is
-not checked. Start Lemonade (`systemctl start lemond`) before installing, or
+the same loopback port go the same way. Use a direct HTTP URL for the selector:
+its calls, model calls and the Lemonade health probe do not follow redirects
+while a uid is set. Start Lemonade (`systemctl start lemond`) before installing, or
 give `--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses an
 empty value, a uid with no account, GAS's own accounts, a desk user, and any
 login account (`UID_MIN` and up), so Lemonade needs its own system account, as
-its package sets up. A `--profile dev` install checks the port only with
-`--env LEMON_CLASSIFY_MODE=llm`.
+its package sets up. The uid is required for the production LLM selector.
+A `--profile dev` install checks the port only with `--env GAS_SELECTOR=llm`.
 
 **Which catalog.** The profile says which controls hold; the catalog says
-which work waits for an approver. Every installed desk runs the production
-profile, and the operator picks the catalog with `--catalog`:
+which work waits for an approver. An installed gateway defaults to the
+production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
@@ -358,22 +365,40 @@ Development waits for an approver; a turn asked for both gets the leading
 row's envelope and egress, so it either runs code with no `web_fetch`
 (Development leads) or fetches those pages and runs ReadOnly (Research leads),
 not both.
-Development also installs Python packages, through the registry hop: the
-agent calls `install_packages` (pip in a command has no network), and GAS
-fetches from PyPI alone, on the host, checks every file's sha256, and installs
-with the pip the row pins, in the session microVM with no network, into a
-`.venv` that never reaches the checkout. pytest, requests and their
-dependencies are on the row's green list (`allow`) and need no one; any other
-package, a source-only one or a `.pth` file goes to the approver (`--approver`,
-never the developer: `--self-approve` covers plans, held turns and pull
-requests, not packages), and without an approver it is refused. The hop is on because the catalog names a registry
-(`GAS_REGISTRY_HOP=auto`, the default; the plan says which); the production
-catalog names none, so it is off there. `--env GAS_REGISTRY_HOP=on` or `off`
-forces it.
+Development also installs packages, through the registry hop: the agent
+calls `install_packages` (pip or npm in a command has no network), and GAS
+fetches on the host, checks every file's hash, and installs in the session
+microVM with no network, Python packages from PyPI with the pip the row pins
+into a `.venv`, and npm packages from the npm registry with the Node the row
+pins into `node_modules`; neither reaches the checkout. pytest, requests and
+their dependencies, and lodash, are on the rows' green lists (`allow`) and
+need no one. Any other package, a source-only one, or a `.pth` file needs
+approval from the approver (`--approver`, never the developer:
+`--self-approve` covers plans, held turns and pull requests, not packages),
+and the install is refused without that approval. npm install scripts need
+separate approval; without it, otherwise permitted packages install with
+their scripts disabled.
+
+A lockfile (`requirements.txt` or `package-lock.json`) is read at the commit
+the work started at, the HEAD of the checkout `gas claude --project` brought
+in, never the workspace's copy. A work started from no git checkout installs
+by name only, and a tainted session, which may install only its lockfile,
+installs nothing there.
+Resuming a work imported without a pin, such as one from before the desk
+upgrade, does not create a pin. To install from a lockfile in that case,
+import the checkout into a new work with `gas claude --new-work --project DIR`.
+
+The hop is on because the catalog names a registry (`GAS_REGISTRY_HOP=auto`, the
+default; the plan says which); the production catalog names none, so it is
+off there. `--env GAS_REGISTRY_HOP=on` or `off` forces it.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
-pinned); the operator re-runs the installer with another `--catalog`. An
-upgrade keeps the installed catalog, and a desk installed before the
-interactive catalog keeps the production one until `--catalog` says otherwise.
+pinned). An upgrade without `--catalog` keeps the installed catalog. Desks
+installed before interactive became the default stay on the production
+catalog; it and older interactive catalogs with no registry rows do not
+allow registry installs. A PyPI-only interactive catalog allows Python
+packages but has no npm route. To get both registries, re-run the upgrade
+with `--catalog interactive` and pass an authority manifest signed at a
+higher version for the new catalog with `--authority-manifest`.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
 (remote `origin`), so no hand-written catalog is needed; on an upgrade without
@@ -784,16 +809,22 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`), and with `start --interactive` so does the bottom row of
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
-it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
+it (also in the window title while it waits for a decision). The agent is told
+too, once per file, in the result of its next GAS tool call, so it does not say
+those changes landed. That includes a deletion the first pull could not apply.
+The agent is also told about a file it made that the sandbox never
+brings back (a new `.envrc` or `.mcp.json`, a symlink), and the attached
+terminal says it as `not in your checkout`. If a later pull finds a regular
+replacement ready to copy, GAS drops the old skip notice and reports any
+checkout conflict separately. A virtualenv, `node_modules`,
+bytecode, `.git` and `.claude` stay in the session without a word, and so does
+an edit to such a file the work already had. Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
 sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
 reports it, instead of showing the host's older files as the agent's latest.
-With `LEMON_CLASSIFY=off`, where the catalog children `AXIS_TASK` minted run
-the calls, a pull brings the edits of the one child that may change files; when
-more than one may, a pull is refused (`work_ambiguous`), since none of them
-holds all of the work's edits. Resumed work keeps its
+Resumed work keeps its
 own files: `--project` with `--resume` (`gas claude --resume <root>
 --project DIR`) only brings edits out, into the checkout that started the
 work; another checkout is refused. `axis.project_in` and `axis.project_out` record
@@ -801,6 +832,16 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+When Claude Code exits while you are attached (`/exit`, Ctrl-D, or it ends on
+its own), the session ends with it: the gateway syncs the work back, records
+the session's end and exits, and systemd starts a new gateway, with a new
+session (the unit's `Restart=always`, and `GAS_SESSION_ENDS_WITH_HARNESS=on`
+with the install's harness on a terminal). The next `gas claude` waits briefly
+if the gateway is still restarting. `gas claude --new-work` starts new work
+and the `gas claude --resume <root>` command printed on exit goes back to the
+work you left (`gas work` lists it); neither needs root. A harness that exits
+while no terminal is attached does not end the session.
 
 Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
 `gas claude` says so, and by whom for a stop. That gateway takes no other

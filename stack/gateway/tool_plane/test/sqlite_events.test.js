@@ -196,6 +196,8 @@ test("buildSessionStart carries identity + policy", () => {
   assert.equal(typeof e.time, "number");
   assert.ok(!("gating_attested" in e), "omit gating_attested when harness did not probe");
   assert.ok(!("attestation" in e), "omit chokepoint when harness did not probe");
+  assert.ok(!("profile" in e), "omit profile when the caller did not give one");
+  assert.equal(buildSessionStart(id(), { platform: null, profile: "production" }).profile, "production");
 });
 
 test("buildSessionStart stamps platform snapshot on the session row (root join)", () => {

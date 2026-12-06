@@ -24,7 +24,13 @@ CHANNEL_DIR=/run/gas-channel
 KEPT_MARK="# Kept across re-runs: the --env settings, and lines added below this one."
 
 # $1: an env file; $2: a key. Its value as systemd reads it (the last line).
-env_last(){ sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
+env_last(){ sed -n "s/^[[:blank:]]*$2[[:blank:]]*=[[:blank:]]*//p" "$1" 2>/dev/null | tail -1; }
+
+# The installer writes one assignment per line. Reject ambiguous CLI keys
+# before checking which settings the operator is allowed to set.
+env_assignment_ok(){
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
 
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
@@ -49,6 +55,33 @@ reserved_env(){
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+# Settings GAS no longer reads (shared/gas_profile.js): the gateway refuses to
+# start while one is set. Tests keep this list in sync with startup validation.
+REMOVED_ENV_KEYS=(LEMON_CLASSIFY AXIS_TASK AXIS_SELECTOR AXIS_SUBAGENT_TASK LAYA)
+removed_env(){
+  case " ${REMOVED_ENV_KEYS[*]} " in
+    *" ${1%%=*} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A setting GAS reads under another name (shared/gas_profile.js
+# RENAMED_SETTINGS): prints the new name. The gateway refuses the old one.
+renamed_env(){
+  case "${1%%=*}" in
+    LEMON_CLASSIFY_MODE) echo GAS_SELECTOR ;;
+    *) return 1 ;;
+  esac
+}
+
+removed_env_notice(){
+  case "${1%%=*}" in
+    LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;
+    AXIS_SELECTOR) echo "removed from GAS; use GAS_SELECTOR to choose the classifier" ;;
+    *) echo "removed from GAS; each user turn is classified" ;;
   esac
 }
 
@@ -169,13 +202,15 @@ model_id_ok(){
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
 }
 
-# The value the last --env $1=... gives, or nothing.
+# The value the last --env $1=... gives, or nothing. Trim blank padding
+# outside the value, as systemd does; keep the contents within quotes.
 extra_env_value(){
   local kv v=""
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
   done
-  printf '%s' "$v"
+  v="${v#"${v%%[![:blank:]]*}"}"
+  printf '%s' "${v%"${v##*[![:blank:]]}"}"
 }
 
 # Whether some --env sets $1, even to nothing.
@@ -351,10 +386,12 @@ kept_env(){
   awk -v mark="$KEPT_MARK" -v owned="$(installer_keys | tr '\n' ' ')" -v servers="$ETC/mcp-servers.json" '
     BEGIN { n = split(owned, o, " "); for (i = 1; i <= n; i++) own[o[i]] = 1 }
     $0 == mark { below = 1; marked = 1; next }
-    /^[A-Za-z_][A-Za-z0-9_]*=/ {
-      k = substr($0, 1, index($0, "=") - 1)
+    /^[[:blank:]]*[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/ {
+      eq = index($0, "=")
+      k = substr($0, 1, eq - 1)
+      sub(/^[[:blank:]]+/, "", k); sub(/[[:blank:]]+$/, "", k)
       if (!(k in seen)) keys[++count] = k
-      seen[k]++; last[k] = $0
+      seen[k]++; last[k] = k substr($0, eq)
       if (below) mine[k] = 1
     }
     END {
@@ -377,24 +414,39 @@ lemonade_loaded_model(){
   if model_id_ok "$model"; then printf '%s' "$model"; fi
 }
 
-# The port the gateway's LLM selector asks, as llmSelectorConfig reads it:
+# Read these single-line settings the same way after an upgrade keeps their
+# quotes in EXTRA_ENV. Mode and uid callers also ignore padding inside quotes.
+selector_env_value(){
+  local v
+  v="$(extra_env_value "$1")"
+  case "$v" in \'*\'|\"*\") v="${v:1:${#v}-2}" ;; esac
+  if [ "${2:-}" = trim ]; then
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+  fi
+  printf '%s' "$v"
+}
+
+# The HTTP port the gateway's LLM selector asks, as llmSelectorConfig reads it:
 # --env AXIS_SELECTOR_URL, else LEMONADE_BASE_URL, else 127.0.0.1:LEMONADE_PORT.
 selector_port(){
   local url port
-  url="$(extra_env_value AXIS_SELECTOR_URL)"
-  url="${url:-$(extra_env_value LEMONADE_BASE_URL)}"
-  port="$(extra_env_value LEMONADE_PORT)"
-  url="${url:-http://127.0.0.1:${port:-13305}}"
-  "$NODE" -e 'const u = new URL(process.argv[1]); console.log(u.port || (u.protocol === "https:" ? 443 : 80))' "$url" 2>/dev/null
+  url="$(selector_env_value AXIS_SELECTOR_URL)"
+  url="${url:-$(selector_env_value LEMONADE_BASE_URL)}"
+  port="$(selector_env_value LEMONADE_PORT)"
+  "$NODE" -e '
+    const [url, port] = process.argv.slice(1);
+    const u = new URL(url || `http://127.0.0.1:${(port || "13305").trim()}`);
+    if (u.protocol !== "http:") process.exit(1);
+    console.log(u.port || 80);' "$url" "$port" 2>/dev/null
 }
 
-# Whether the gateway asks the LLM selector: --env LEMON_CLASSIFY_MODE=llm, or
+# Whether the gateway asks the LLM selector: --env GAS_SELECTOR=llm, or
 # none under the production profile, whose default it is (turn_classify.js).
 selector_is_llm(){
   local mode
-  mode="$(extra_env_value LEMON_CLASSIFY_MODE)"
-  mode="${mode//[[:space:]]/}"
-  [ "$mode" = llm ] || { [ -z "$mode" ] && [ "$PROFILE" != dev ]; }
+  mode="$(selector_env_value GAS_SELECTOR trim)"
+  [ "$mode" = llm ] || { [ -z "$mode" ] && [ "$PROFILE" = production ]; }
 }
 
 # The uids listening on TCP port $1, one per line, as the gateway reads them

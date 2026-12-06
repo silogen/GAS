@@ -21,9 +21,6 @@
 //      the client's project_landed.
 //   B. SANDBOX_SYNC unset: an edit still reaches the checkout mid-turn, because
 //      a pull syncs the head lease back first (GAS_PROJECT_SYNC_MS).
-//   C. LEMON_CLASSIFY=off with AXIS_TASK: no turn leases, the calls run on the
-//      catalog children. Investigation (ReadOnly) reads the checkout's files
-//      and Testing's edit reaches the checkout.
 //
 //   HELPER_BIN=<release/sandbox-helper> MICROVM_ARTIFACTS=<dir with firecracker,
 //     vmlinux, rootfs.ext4> node scripts/project_checkout_halo_probe.mjs
@@ -184,8 +181,7 @@ async function main() {
       AXIS_SESSION: `project-probe-${name}`,
       AXIS_USER: me,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY: "on",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",
       GATEWAY_SESSION_DOOR: join(run, `${name}.door`),
@@ -335,42 +331,6 @@ async function main() {
     check(arrivedB, "the edit reaches the checkout mid-turn, with no turn end", watchingB.err.slice(-300));
     await stop(watchingB.child);
     await b.gw.close();
-
-    console.log("\n== C. LEMON_CLASSIFY=off with AXIS_TASK: the catalog children work on the checkout");
-    const c = gateway("catalog", {
-      LEMON_CLASSIFY: "off",
-      AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-      AXIS_JEV_REPLAY: join(STACK, "demos/jev_broker_poster/jev.replay.json"),
-      AXIS_CATALOG: join(STACK, "catalog/deskside.catalog.json"),
-      SANDBOX_SYNC: "each",
-      GAS_PROJECT_SYNC_MS: "0",
-    });
-    await c.gw.door.listen();
-    const checkoutC = join(run, "checkout-c");
-    makeCheckout(checkoutC);
-    const startedC = await door(c.env, ["start", "--project", checkoutC]);
-    check(startedC.code === 0, "start --project", startedC.err.trim());
-    const minted = (c.gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
-    const investigation = minted.find((a) => a.label === "Investigation");
-    const testing = minted.find((a) => a.label === "Testing");
-    check(investigation && testing, "AXIS_TASK minted Investigation and Testing", JSON.stringify(minted.map((a) => [a.label, a.lease_id, a.envelope])));
-    if (investigation && testing) {
-      const watchingC = door(c.env, ["project", "watch", "--project", checkoutC, "--every", "300"], { background: true });
-      const tc1 = await c.gw.runTool("cat src/main.c", undefined, null, investigation.role_id);
-      check(
-        tc1.ran === true && tc1.event.lease_id === investigation.lease_id && out(tc1).trimEnd() === "int main(void) { return 0; }",
-        "Investigation reads the checkout's files in its own lease",
-        `${tc1.event?.lease_id} ${why(tc1)}`,
-      );
-      const tc2 = await c.gw.runTool("printf 'int main(void) { return 3; }\\n' > src/main.c && echo edited", undefined, null, testing.role_id);
-      check(tc2.ran === true && tc2.event.lease_id === testing.lease_id && /edited/.test(out(tc2)), "Testing edits in its own lease", `${tc2.event?.lease_id} ${why(tc2)}`);
-      const arrivedC = await waitFor(() => read(join(checkoutC, "src/main.c")) === "int main(void) { return 3; }\n", 20_000);
-      check(arrivedC, "Testing's edit reaches the checkout", watchingC.err.slice(-300));
-      const statusC = git(checkoutC, "status", "--porcelain").split("\n").filter(Boolean).sort();
-      check(JSON.stringify(statusC) === JSON.stringify(["?? .env", " M src/main.c"].sort()), "git status shows only that edit", JSON.stringify(statusC));
-      await stop(watchingC.child);
-    }
-    await c.gw.close();
   } finally {
     for (const c of children) await stop(c);
     for (const g of gateways) await g.close().catch(() => {});

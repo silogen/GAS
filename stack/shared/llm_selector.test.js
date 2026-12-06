@@ -277,7 +277,7 @@ test("a selector answered by another account is never sent the prompt: the real 
 
 test("a selector answered by AXIS_SELECTOR_UID's account is asked, through the real check", procNet, async () => {
   await withSelector(async ({ url, bodies }) => {
-    const env = { AXIS_SELECTOR_UID: String(process.getuid()), AXIS_SELECTOR_URL: url, AXIS_SELECTOR_CROSSCHECK: "off" };
+    const env = { AXIS_SELECTOR_UID: String(process.getuid()), AXIS_SELECTOR_URL: ` ${url} `, AXIS_SELECTOR_CROSSCHECK: "off" };
     const jev = await callLlmSelector({ catalog, state: "run the tests", env, fetchImpl: neverFetch });
     assert.equal(jev.questions.Testing.noul, 1);
     assert.equal(bodies.length, 1);

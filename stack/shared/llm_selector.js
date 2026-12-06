@@ -89,7 +89,7 @@ async function layaTop({ catalog, state, env, layaImpl }) {
 export function llmSelectorConfig(env = {}) {
   const port = String(env.LEMONADE_PORT || "13305").trim();
   return {
-    baseUrl: String(env.AXIS_SELECTOR_URL || env.LEMONADE_BASE_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, ""),
+    baseUrl: String(env.AXIS_SELECTOR_URL || env.LEMONADE_BASE_URL || `http://127.0.0.1:${port}`).trim().replace(/\/+$/, ""),
     path: String(env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions"),
     model: String(env.AXIS_SELECTOR_MODEL || env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF"),
   };

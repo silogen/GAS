@@ -4,8 +4,8 @@
 
 // SWE-bench is one work identity: one broker-allocated root per instance
 // workspace. instance_id names the task. It is not lease_id.
-// Does not mint file.read / web.search. Does not set AXIS_TASK (no catalog
-// children). Connector omits AXIS_LEASE_ID so the broker allocates.
+// Does not mint file.read / web.search. Connector omits AXIS_LEASE_ID so the
+// broker allocates.
 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,9 +55,6 @@ export function swebenchConnectorEnv({
 export function assertSwebenchOneLeaseEnv(env = {}) {
   if (env.AXIS_LEASE_ID) {
     throw new Error("SWE-bench env must not set AXIS_LEASE_ID (broker allocates)");
-  }
-  if (env.AXIS_TASK) {
-    throw new Error("SWE-bench env must not set AXIS_TASK (one lease, not catalog children)");
   }
   if (env.AXIS_PARENT_LEASE_ID) {
     throw new Error("SWE-bench env must not set AXIS_PARENT_LEASE_ID");
