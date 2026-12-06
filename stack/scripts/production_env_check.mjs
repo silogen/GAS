@@ -5,8 +5,9 @@
 
 // production_env_check.mjs <env file>: what GAS_PROFILE=production would refuse
 // in a gateway started with this systemd EnvironmentFile. Prints each reason on
-// its own line and exits 1 when there is one. install_service_accounts.sh asks
-// it before anything changes.
+// its own line and exits 1 when there is one, or when GAS_PROFILE is neither
+// production nor dev. install_service_accounts.sh asks it before anything
+// changes.
 
 import { readFileSync } from "node:fs";
 
@@ -19,6 +20,11 @@ if (!file) {
   process.exit(2);
 }
 const env = parseEnvFile(readFileSync(file, "utf8"));
-const reasons = [...removedSettingsReasons(env), ...productionGuard(env).reasons];
+const reasons = removedSettingsReasons(env);
+try {
+  reasons.push(...productionGuard(env).reasons);
+} catch (e) {
+  reasons.push(e.message);
+}
 for (const r of reasons) console.log(r);
 process.exit(reasons.length ? 1 : 0);

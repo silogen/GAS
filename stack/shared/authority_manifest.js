@@ -25,6 +25,8 @@ import { createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { gasProfile } from "./profile_env.js";
+
 export const MANIFEST_KIND = "gas.authority-manifest";
 export const ANCHORS_KIND = "gas.authority-anchors";
 export const SIGNED_PREFIX = "gas-authority-manifest/1\n";
@@ -288,7 +290,7 @@ function readAuthority(paths, env, floor) {
     }
   };
   if (!paths.anchors) refuse("anchors_unset", "GAS_AUTHORITY_ANCHORS is not set");
-  const anchors = parseAnchors(readAnchors(paths.anchors, String(env?.GAS_PROFILE || "").trim() === "production"));
+  const anchors = parseAnchors(readAnchors(paths.anchors, gasProfile(env) === "production"));
   const manifestBytes = read(paths.manifest, "manifest_unreadable");
   const signatureBytes = read(`${paths.manifest}.sig`, "signature_unreadable");
   return verifyAuthority({ manifestBytes, signatureBytes, anchors, floor });
@@ -304,7 +306,13 @@ const kept = new Map();
 export function loadAuthority(env = process.env, { floor = null } = {}) {
   const paths = configuredPaths(env);
   if (!paths.manifest) return { ok: false, configured: false, reason: "manifest_unset" };
-  const key = `${paths.manifest}\n${paths.anchors}\n${String(env?.GAS_PROFILE || "").trim()}`;
+  let profile;
+  try {
+    profile = gasProfile(env);
+  } catch (e) {
+    return { ok: false, configured: true, reason: "profile_invalid", error: e.message };
+  }
+  const key = `${paths.manifest}\n${paths.anchors}\n${profile}`;
   if (!floor && kept.has(key)) return kept.get(key);
   let result;
   try {

@@ -167,6 +167,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
+profile="$(node "$stack/scripts/profile_setting.mjs")" || exit 1
 
 export GATEWAY_PORT="${GATEWAY_PORT:-13400}"
 # Product default is Stage 3. Explicit 0 keeps the host-harness path.
@@ -186,7 +187,7 @@ export AXIS_POLICY_DIR="${AXIS_POLICY_DIR:-$stack/platforms/halo}"
 export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"
 
-if [ "${GAS_PROFILE:-}" = "production" ]; then
+if [ "$profile" = "production" ]; then
   export LEMON_CLASSIFY_MODE="${LEMON_CLASSIFY_MODE:-llm}"
   unset AXIS_JEV_REPLAY AXIS_CONSULT_REPLAY GATEWAY_APPROVER || true
 fi

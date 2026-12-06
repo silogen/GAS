@@ -314,15 +314,22 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install; it still requires the pair, because the
-broker stays production. Before anything changes, the installer also checks
+broker stays production. A fresh install without `--profile`, run at a
+terminal, asks which of the two to install (Enter is production) and asks
+again on any other answer; without a terminal it is production. An upgrade
+reads the installed `gateway.env` using the same profile rules as a launch:
+`production` or `dev`, ignoring surrounding whitespace, with an unset
+profile treated as `dev`. If the file cannot be read, uses syntax outside
+the installer's single-line format, or contains an invalid profile, pass
+`--profile production` or `--profile dev`. Before anything changes, the installer also checks
 the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
 **Which catalog.** The profile says which controls hold; the catalog says
-which work waits for an approver. Every installed desk runs the production
-profile, and the operator picks the catalog with `--catalog`:
+which work waits for an approver. An installed gateway defaults to the
+production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|

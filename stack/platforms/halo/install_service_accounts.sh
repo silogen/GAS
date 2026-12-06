@@ -70,7 +70,8 @@
 # (so not --no-defenseclaw) and --env AXIS_SELECTOR_MODEL=<the selector model>;
 # a --catalog is pinned when it is installed. --profile dev runs the
 # gateway with the development defaults instead, for a test install; the
-# broker stays production. --env goes to gateway.env, and a setting the broker
+# broker stays production. A fresh install without --profile, at a terminal,
+# asks which. --env goes to gateway.env, and a setting the broker
 # enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
 # LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
 # GAS_PROFILE: only --profile does, or a later line would turn the production
@@ -389,6 +390,13 @@ installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
   printf -v "$1" '%s' "$2"; FROM[$1]=installed
 }
+keep_profile(){ # PATH: the installed gateway.env, for an upgrade without --profile
+  [ -z "$PROFILE" ] || return 0
+  local value
+  value="$("$NODE" "$STACK/scripts/profile_setting.mjs" "$1")" \
+    || die "cannot keep the installed profile from $1: give --profile production|dev"
+  installed PROFILE "$value"
+}
 if [ "$MODE" = upgrade ]; then
   [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
   installed WITNESS_URL "$(env_last "$OLD_BROKER" LEDGER_WITNESS_URL)"
@@ -398,7 +406,6 @@ if [ "$MODE" = upgrade ]; then
   old_dc="$(env_last "$OLD_GW" DEFENSECLAW_URL)"
   [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
   if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
-  if [ "$(env_last "$OLD_GW" GAS_PROFILE)" = production ]; then installed PROFILE production; else installed PROFILE dev; fi
   if grep -qx 'Environment=CREDENTIAL_DESK_SECRETS=on' "$UNITS/gas-cred.service" 2>/dev/null; then installed DESK_SECRETS on; else installed DESK_SECRETS off; fi
   if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
     for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
@@ -408,7 +415,29 @@ if [ "$MODE" = upgrade ]; then
   fi
   installed SELF_APPROVE "$(sed -n 's/^Environment=APPROVER_SELF_APPROVE=//p' "$UNITS/gas-approver.service" 2>/dev/null | tail -1)"
 fi
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
+# A fresh install without --profile asks which one, when someone is at the
+# terminal. With no terminal (a script, CI) it is production, as before.
+choose_profile(){
+  local a
+  printf '%s\n' "" "Which profile should the gateway run? (--profile production|dev skips this question)" \
+    "  1) production  every call judged by DefenseClaw and the AMD rules; needs DefenseClaw and --env AXIS_SELECTOR_MODEL" \
+    "  2) dev         for a test install: DefenseClaw is not required, and replay and the keyword selector are allowed; the broker stays production" >&2
+  while :; do
+    printf 'profile [1]: ' >&2
+    IFS= read -r a || die "no profile chosen: give --profile production|dev"
+    case "$a" in
+      ""|1|production) PROFILE=production; break ;;
+      2|dev) PROFILE=dev; break ;;
+      *) echo "  1 (production) or 2 (dev)" >&2 ;;
+    esac
+  done
+  FROM[PROFILE]=asked
+}
+pick_profile(){ # --profile or the installed one, else the question at a terminal, else production
+  [ -n "$PROFILE" ] || [ ! -t 0 ] || [ ! -t 2 ] || choose_profile
+  : "${PROFILE:=production}"
+}
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
@@ -518,6 +547,8 @@ for f in ledger-key.auth ledger-key.pub.pem; do
 done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
+if [ "$MODE" = upgrade ]; then keep_profile "$OLD_GW"; fi
+pick_profile
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 refusal="$(extra_env_refusal)"
 [ -z "$refusal" ] || die "$refusal"
@@ -852,21 +883,27 @@ else
   plan "services" "${UNIT_LIST[*]}"
 fi
 [ -z "$PROMOTE" ] || plan "ledger" "moves $PROMOTE to the broker"
-# The broker is production on every install, including --profile dev, and it
-# reads the policies from the tree this copies and the catalog it will keep.
-# A file the manifest does not name is refused here, before anything changes.
+# The broker is production on every install, including --profile dev. Test
+# the files in that profile. Source anchors may live in the operator's home;
+# verify them in the same root-owned form that the broker will read.
+broker_authority_report(){
+  (
+    local staged
+    staged="$(mktemp -d /tmp/gas-authority-check.XXXXXX)" || exit 1
+    trap 'rm -rf -- "$staged"' EXIT
+    install -m 0644 "$ANCHORS_SRC" "$staged/anchors.json" || exit 1
+    export GAS_PROFILE=production GAS_AUTHORITY_MANIFEST="$MANIFEST_SRC" \
+      GAS_AUTHORITY_ANCHORS="$staged/anchors.json" AXIS_POLICY_DIR="$HALO_DIR"
+    if [ -n "$1" ]; then export AXIS_CATALOG="$1"; else unset AXIS_CATALOG; fi
+    "$NODE" "$STACK/scripts/verify_authority_manifest.mjs" 2>&1
+  )
+}
+# The broker reads policies from this tree and the catalog it will keep.
 authority_catalog=""
 if [ -n "$CATALOG" ]; then authority_catalog="$CATALOG"
 elif [ -s "$ETC/catalog.json" ]; then authority_catalog="$ETC/catalog.json"
 fi
-authority_report="$(
-  GAS_AUTHORITY_MANIFEST="$MANIFEST_SRC"
-  GAS_AUTHORITY_ANCHORS="$ANCHORS_SRC"
-  AXIS_POLICY_DIR="$HALO_DIR"
-  export GAS_AUTHORITY_MANIFEST GAS_AUTHORITY_ANCHORS AXIS_POLICY_DIR
-  if [ -n "$authority_catalog" ]; then AXIS_CATALOG="$authority_catalog"; export AXIS_CATALOG; else unset AXIS_CATALOG; fi
-  "$NODE" "$STACK/scripts/verify_authority_manifest.mjs" 2>&1
-)" || {
+authority_report="$(broker_authority_report "$authority_catalog")" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
   keep_pinned "$authority_catalog"

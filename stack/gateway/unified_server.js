@@ -179,6 +179,7 @@ import {
   assertPlatformReady,
   assertProductionReady,
   catalogPathFromEnv,
+  gasProfile,
   isProduction,
   loadPinnedCatalog,
 } from "../shared/gas_profile.js";
@@ -688,6 +689,7 @@ export function createUnifiedGateway({
         if (door) extra.session_door = { pid: door.startedBy().pid };
         else if (kernelUser) extra.session_door = { session: kernelUser.session };
         if (nativeBaseline) extra.native_file_tools = { mode: "staged", baseline_digest: nativeBaseline.digest, baseline_entries: nativeBaseline.entries.length };
+        extra.profile = gasProfile(env);
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         lineageSettled();
@@ -2549,7 +2551,7 @@ export function createUnifiedGateway({
     emitDurable({
       sqliteSink: sink,
       fallbackSink: fallback,
-      event: buildDeskMcpEvent(identity, { ...row, profile: isProduction(env) ? "production" : "dev" }),
+      event: buildDeskMcpEvent(identity, { ...row, profile: gasProfile(env) }),
     });
   deskApi = (ask) =>
     deskRequest(ask, {
@@ -3620,7 +3622,7 @@ export function createUnifiedGateway({
       }
       return {
         content: [{ type: "text", text: JSON.stringify({
-          ...identity.identityBlock(), turn: currentTurn, tool_calls: identity.seq,
+          ...identity.identityBlock(), profile: gasProfile(env), turn: currentTurn, tool_calls: identity.seq,
           held: identity.held
             ? { ...identity.held, since: new Date(Math.floor(identity.held.since) * 1000).toISOString(), note: describeHold(identity.held) }
             : null,
@@ -4138,6 +4140,12 @@ function findChannelPreload(env, bin) {
 
 if (invokedAsMain()) {
   try {
+    gasProfile(process.env);
+  } catch (e) {
+    console.error(`[gateway] FAIL: ${e.message}`);
+    process.exit(2);
+  }
+  try {
     assertPlatformReady(process.env);
   } catch (e) {
     console.error("[gateway]", e.message);
@@ -4273,7 +4281,7 @@ if (invokedAsMain()) {
         channelChild.on("exit", (code) => {
           if (code) console.error(`[gateway] axis-channel serve exited ${code}`);
         });
-        console.error(`[gateway] channel (no TCP) http=${httpSock} mint=${mintSock} admission=${gw.cfg.admission} layout=${layout.layout}`);
+        console.error(`[gateway] channel (no TCP) http=${httpSock} mint=${mintSock} admission=${gw.cfg.admission} layout=${layout.layout} profile=${gasProfile(process.env)}`);
         console.error(`[gateway] AXIS_CHANNEL_DIR=${dir}`);
         console.error(`[gateway] AXIS_CHANNEL_SOCK=${mintSock}`);
         console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
@@ -4301,7 +4309,7 @@ if (invokedAsMain()) {
       });
     } else if (pipe) {
       gw.httpServer.listen(pipe, () => {
-        console.error(`[gateway] unified daemon on ${pipe} (no TCP) admission=${gw.cfg.admission} layout=${layout.layout}`);
+        console.error(`[gateway] unified daemon on ${pipe} (no TCP) admission=${gw.cfg.admission} layout=${layout.layout} profile=${gasProfile(process.env)}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
         if (gw.cfg.modelAuth === "token") {
@@ -4319,7 +4327,7 @@ if (invokedAsMain()) {
       });
     } else {
       gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
-        console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission} layout=${layout.layout}`);
+        console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission} layout=${layout.layout} profile=${gasProfile(process.env)}`);
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
