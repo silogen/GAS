@@ -109,6 +109,37 @@ test("a subagent spawned with GAS_BROKER_SOCKET gets its lease from the broker, 
   assert.equal(admitted.receipt.lease_id, lease);
 });
 
+test("a removed setting refuses the connector and refuses a subagent launch before minting", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ExecuteLocal);
+  const auditDb = join(dir, "audit.db");
+  const env = {
+    GAS_LAYOUT: "user",
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: auditDb,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_WORKSPACE: dir,
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+    LEMON_CLASSIFY: "on",
+  };
+  const connector = join(SCRIPTS, "../gateway/tool_plane/server.js");
+  const direct = await run(process.execPath, [connector], env);
+  assert.equal(direct.code, 2, direct.stderr);
+  assert.match(direct.stderr, /LEMON_CLASSIFY was removed/);
+
+  const spawned = await run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", process.execPath, connector], env);
+  assert.equal(spawned.code, 2, spawned.stderr);
+  assert.match(spawned.stderr, /LEMON_CLASSIFY was removed/);
+  const db = b.db();
+  try {
+    assert.deepEqual(db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id = ?").all(turn), []);
+  } finally { db.close(); }
+  assert.equal(existsSync(auditDb), false, "refusal leaves no local ledger either");
+});
+
 test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
   const b = await startBroker(t);
   const dir = tempDir(t);

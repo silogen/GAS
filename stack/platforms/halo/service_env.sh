@@ -52,11 +52,20 @@ reserved_env(){
 }
 
 # Settings GAS no longer reads (shared/gas_profile.js): the gateway refuses to
-# start while one is set, so an upgrade drops one an older gateway.env kept.
+# start while one is set. Tests keep this list in sync with startup validation.
+REMOVED_ENV_KEYS=(LEMON_CLASSIFY AXIS_TASK AXIS_SELECTOR AXIS_SUBAGENT_TASK LAYA)
 removed_env(){
-  case "${1%%=*}" in
-    LEMON_CLASSIFY|AXIS_TASK|AXIS_SELECTOR) return 0 ;;
+  case " ${REMOVED_ENV_KEYS[*]} " in
+    *" ${1%%=*} "*) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+removed_env_notice(){
+  case "${1%%=*}" in
+    LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;
+    AXIS_SELECTOR) echo "removed from GAS; use GAS_SELECTOR to choose the classifier" ;;
+    *) echo "removed from GAS; each user turn is classified" ;;
   esac
 }
 

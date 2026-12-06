@@ -11,7 +11,7 @@
 import { readFileSync } from "node:fs";
 
 import { parseEnvFile } from "../shared/env_file.js";
-import { productionGuard } from "../shared/gas_profile.js";
+import { productionGuard, removedSettingsReasons } from "../shared/gas_profile.js";
 
 const [file] = process.argv.slice(2);
 if (!file) {
@@ -19,6 +19,6 @@ if (!file) {
   process.exit(2);
 }
 const env = parseEnvFile(readFileSync(file, "utf8"));
-const { ok, reasons } = productionGuard(env);
+const reasons = [...removedSettingsReasons(env), ...productionGuard(env).reasons];
 for (const r of reasons) console.log(r);
-process.exit(ok ? 0 : 1);
+process.exit(reasons.length ? 1 : 0);

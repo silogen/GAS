@@ -49,11 +49,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${AUDIT_DB:?set AUDIT_DB (shared ledger)}"
 : "${AXIS_PARENT_LEASE_ID:?set AXIS_PARENT_LEASE_ID (parent turn/root lease)}"
 : "${AXIS_ENVELOPE:?set AXIS_ENVELOPE (ReadOnly|ExecuteLocal|WriteCapable)}"
-if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
-  echo "[subagent] AXIS_SUBAGENT_TASK was removed: the sub-session classifies each of its own turns; unset it" >&2
-  exit 2
-fi
 
+# The minter validates retired launch settings before asking the broker.
 minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
 child="${minted%% *}"
 export AXIS_ENVELOPE="${minted#* }"

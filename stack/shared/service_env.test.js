@@ -17,7 +17,7 @@ import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { harnessLaunchFromEnv } from "./harness_launch.js";
 import { HARNESS_TODO_TOOLS } from "./ingress.js";
-import { layaResolvable } from "./gas_profile.js";
+import { layaResolvable, removedSettingKeys, removedSettingsReasons } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
 
@@ -152,6 +152,37 @@ test("a second re-run changes nothing: it writes the same settings and keeps the
   const second = generated({ extra: keep1 }).gatewayText;
   assert.deepEqual(envOf(second), envOf(withHand));
   assert.deepEqual(kept(second), keep1);
+});
+
+test("the upgrade drops retired settings and LAYA tells the operator what to choose", { skip }, () => {
+  const legacy = ["LEMON_CLASSIFY=off", "AXIS_TASK=Run tests", "AXIS_SELECTOR=laya", "AXIS_SUBAGENT_TASK=Inspect", "LAYA=1"];
+  const { gatewayText } = generated({ profile: "dev", extra: [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"] });
+  const env = envOf(gatewayText);
+  const lines = kept(gatewayText);
+  assert.deepEqual(lines, [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"]);
+  const dropped = sh(`for kv in ${lines.map(q).join(" ")}; do if removed_env "$kv"; then printf '%s\\n' "\${kv%%=*}"; fi; done`).trim().split("\n");
+  assert.deepEqual(dropped, legacy.map((kv) => kv.split("=")[0]));
+  const reasons = removedSettingsReasons(env);
+  assert.deepEqual(reasons.map((r) => r.split(" ")[0]), dropped, "startup and upgrade reject the same settings");
+  assert.deepEqual(sh('printf "%s\\n" "${REMOVED_ENV_KEYS[@]}"').trim().split("\n"), removedSettingKeys());
+  assert.match(sh("removed_env_notice LAYA=1"), /GAS_SELECTOR=laya/);
+  assert.match(reasons.find((r) => r.startsWith("LAYA ")) ?? "", /GAS_SELECTOR=laya/);
+});
+
+test("the environment preflight names settings startup no longer accepts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-retired-"));
+  try {
+    const file = join(dir, "gateway.env");
+    for (const profile of ["dev", "production"]) {
+      writeFileSync(file, `GAS_PROFILE=${profile}\nLEMON_CLASSIFY=off\nAXIS_SUBAGENT_TASK=Investigate\n`);
+      const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /LEMON_CLASSIFY was removed/);
+      assert.match(r.stdout, /AXIS_SUBAGENT_TASK was removed/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
