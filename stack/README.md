@@ -96,8 +96,15 @@ proxy proposes the turn envelope via an `llm.turn_classified` row the connector
 reads) instead of the in-process seam. For stdio MCP hosts talking to the unified
 daemon, [`gateway/mcp_stdio_bridge.js`](./gateway/mcp_stdio_bridge.js) adapts
 stdio ⇄ the daemon's HTTP `/mcp`. Both paths enforce the same per-lease envelope
-policies through AXIS. The rest of this document describes the planes; it applies
-to either the in-process daemon or the standalone entrypoints.
+policies through AXIS. The standalone connector gets one acting lease per
+classified turn, not catalog children. If you used fixed-task catalog roles
+with a stdio host, run the unified gateway and connect it through the bridge.
+
+In the unified gateway, a catalog child starts from a private copy of the
+project head. Only the turn's own lease advances that head, so put changes
+you want `gas project pull` to bring back on the turn lease. A child socket
+that cannot open is marked `channel_error: "lease_channel_unavailable"` in
+`session_info` on the main MCP endpoint; the other child sockets still open.
 
 ## The two-plane model
 

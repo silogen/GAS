@@ -225,10 +225,10 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 }
 
 /**
- * Seeds each turn lease's directory once, before its first call.
+ * Seeds a turn or catalog child's directory once, before its first call.
  *
  * @param {{ sink: object, stateRoot: string,
- *   executor?: { settle: (leaseId: string, o?: { reason?: string }) =>
+ *   executor?: { settle: (leaseId: string, o?: { reason?: string, keep?: boolean }) =>
  *     Promise<{ current: boolean, inSandbox: boolean, error?: string }> } | null,
  *   record?: (identity: object, seed: object) => void,
  *   log?: (...a: unknown[]) => void }} opts
@@ -244,8 +244,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
   // Lease → the lease its files were copied from, once its seed gave it the
   // work's files (the work-root when there was nothing to copy).
   const sources = new Map();
-  // Leases whose seed left them without the work's files, the session
-  // catalog children excepted: those try again on their next call.
+  // Leases whose seed left them without the work's files.
   const unseeded = new Set();
   const track = (target, seeding) => {
     seeded.set(target, seeding);
@@ -293,7 +292,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     return seedRecord;
   }
 
-  async function seed(identity, target, { takeHead = true } = {}) {
+  async function seed(identity, target, { takeHead = true, keepSource = false } = {}) {
     const row = get(target);
     // A root runs in its own directory, which outlives its sessions.
     if (!row?.parent_lease_id) return null;
@@ -316,7 +315,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       seedRecord.refused = refused;
     } else {
       let settled = executor
-        ? await executor.settle(head, { reason: "turn_end" })
+        ? await executor.settle(head, keepSource ? { reason: "catalog_snapshot", keep: true } : { reason: "turn_end" })
         : { current: true, inSandbox: false };
       // Until released, no host call of `head` starts and changes what is copied.
       const release = settled.release ?? (() => {});
@@ -445,12 +444,13 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       return unseeded.has(safeLeaseId(leaseId));
     },
     /** Seeds the call's lease once; every call of that lease waits for it.
-     *  Without `takeHead`, the work's head stays where it was. */
-    ensure(identity, { takeHead = true } = {}) {
+     *  Without `takeHead`, the work's head stays where it was.
+     *  With `keepSource`, sync the source without releasing its workspace. */
+    ensure(identity, { takeHead = true, keepSource = false } = {}) {
       const target = safeLeaseId(identity?.lineage?.lease_id);
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
-        track(target, seed(identity, target, { takeHead }).catch((e) => failed(identity, target, e)));
+        track(target, seed(identity, target, { takeHead, keepSource }).catch((e) => failed(identity, target, e)));
       }
       return seeded.get(target);
     },

@@ -621,7 +621,6 @@ async function withSelfPublish(selfApprove, fn) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `req-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "replay",
     GAS_POLICY_ENGINES: "none",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,

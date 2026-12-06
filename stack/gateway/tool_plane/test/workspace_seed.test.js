@@ -195,6 +195,42 @@ test("the head the sandbox ran is synced back before the copy; one that did not 
   }
 });
 
+test("a catalog child copies a current sandbox snapshot without releasing or replacing its turn", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const turn = t.mint("T1", root);
+    t.mint("C1", turn);
+    t.mint("C2", turn);
+    writeHead(t.stateRoot, root, turn);
+    t.write(turn, "notes.txt", "stale host copy\n");
+    const settles = [];
+    let synced = false;
+    const s = t.seeder({
+      settle: async (id, opts) => {
+        settles.push([id, opts.keep]);
+        if (!synced) return { current: false, inSandbox: true, error: "sync_failed" };
+        t.write(id, "notes.txt", "updated sandbox copy\n");
+        return { current: true, inSandbox: true };
+      },
+    });
+    const options = { takeHead: false, keepSource: true };
+    const refused = await s.ensure(t.call("C1"), options);
+    assert.match(unseededReason(refused), /^source_not_synced:/);
+    assert.equal(t.read("C1", "notes.txt"), null);
+    assert.equal(readHead(t.stateRoot, root), turn);
+
+    synced = true;
+    const copied = await s.ensure(t.call("C2"), options);
+    assert.equal(copied.source_synced, true);
+    assert.equal(t.read("C2", "notes.txt"), "updated sandbox copy\n");
+    assert.equal(readHead(t.stateRoot, root), turn);
+    assert.deepEqual(settles, [[turn, true], [turn, true]]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test("a head whose sandbox's files never came back stays the head after a restart, however its lease ended", async () => {
   const t = await setup();
   try {

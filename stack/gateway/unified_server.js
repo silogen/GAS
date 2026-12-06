@@ -12,7 +12,7 @@
 // the envelope to this daemon's IN-MEMORY seam (no ledger hop). The broker
 // mints that turn's child at classify — before route/upstream — so llm.request,
 // device samples, and axis.toolcall share one attributable lease. runTool mints
-// only if this turn has no child yet (classify off or failed).
+// only if this turn has no child yet (classification did not run).
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
@@ -27,7 +27,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, chownSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, chownSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -507,11 +507,13 @@ export function createUnifiedGateway({
     log,
     headKey: identity.presentedLeaseId,
   });
-  // A call on its turn's lease, or on a catalog child carried to a re-admitted
-  // turn, runs on the work's files.
+  // The turn owns the checkout head. Catalog children get private copies
+  // without moving the head or releasing the source's sandbox workspace.
   function seedCall(call, turnLease) {
     const lease = call.lineage.lease_id;
-    if ((turnLease && lease === turnLease) || seeder.tracks(lease)) return seeder.ensure(call, aside ? { takeHead: false } : undefined);
+    if (turnLease && lease === turnLease) return seeder.ensure(call, aside ? { takeHead: false } : undefined);
+    const child = turnLease && call.catalogAdmit?.authorities?.some((a) => a.mint && a.lease_id === lease);
+    if (child || seeder.tracks(lease)) return seeder.ensure(call, { takeHead: false, keepSource: true });
     return null;
   }
   const approver =
@@ -577,6 +579,7 @@ export function createUnifiedGateway({
   const keptTurns = new Set();
   // lease_id → its channel's server (bindLeaseChannels), one per catalog child in force.
   const leaseServers = new Map();
+  const leaseChannelFailures = new Set();
   let leaseChannelDir = null;
   let leaseChannelSync = Promise.resolve();
   // GAS_PLANNING=on serves the planning tools (gateway/planning.js);
@@ -806,8 +809,14 @@ export function createUnifiedGateway({
         ...(kept.length ? { kept } : {}),
       }),
     });
-    identity.turnLeaseId = null;
+    clearTurnLease();
     turnTrace = null;
+  }
+
+  function clearTurnLease() {
+    identity.turnLeaseId = null;
+    identity.catalogAdmit = null;
+    void syncLeaseChannels();
   }
 
   // Mint once per turn after the envelope is in memory. Classify path does this
@@ -996,9 +1005,7 @@ export function createUnifiedGateway({
     const timer = setTimeout(() => endAside(null), Math.max(0, grant.at + carryMs - Date.now()));
     timer.unref?.();
     aside = { lease_id: grant.lease_id, turn: lastMintedTurn, lineage, catalogAdmit: identity.catalogAdmit, trace: turnTrace, timer };
-    identity.turnLeaseId = null;
-    identity.catalogAdmit = null;
-    void syncLeaseChannels();
+    clearTurnLease();
     turnTrace = null;
     log(`turn ${aside.turn}: approved lease ${aside.lease_id} set aside while a turn that asks for less acts on its own`);
   }
@@ -1301,7 +1308,7 @@ export function createUnifiedGateway({
         endedHere.add(identity.turnLeaseId);
         retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
-        identity.turnLeaseId = null;
+        clearTurnLease();
         const r = mintTurnChild({
           sink,
           identity,
@@ -1522,7 +1529,7 @@ export function createUnifiedGateway({
     if (identity.turnLeaseId) {
       retire(identity.turnLeaseId);
       seeder.retired(identity.turnLeaseId);
-      identity.turnLeaseId = null;
+      clearTurnLease();
     }
     // The plan sets the envelope; what reaches outside stays what the user's
     // request matched in the catalog (its row and egress), and only for a
@@ -1633,7 +1640,7 @@ export function createUnifiedGateway({
       stoppedBy = { by: msg.approver ?? null, reason: msg.reason ?? null, at: Date.now() / 1000 };
     }
     killInFlight(revoked);
-    identity.turnLeaseId = null;
+    clearTurnLease();
     grant = null;
     clearTimeout(aside?.timer);
     aside = null;
@@ -1981,7 +1988,7 @@ export function createUnifiedGateway({
     const { kept } = retireTurnLease(identity.turnLeaseId);
     const keptFor = kept.length ? { kept } : {};
     seeder.retired(identity.turnLeaseId);
-    identity.turnLeaseId = null;
+    clearTurnLease();
     const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog, tools: authorityTools() });
     if (!r.minted) return { from, to: null, ...keptFor };
     identity.turnLeaseId = r.lease.lease_id;
@@ -2185,6 +2192,7 @@ export function createUnifiedGateway({
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
+    await leaseChannelSync;
     return cls;
   }
 
@@ -2800,7 +2808,16 @@ export function createUnifiedGateway({
     if (registryTool) await registryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
-    if (!channelLeaseId && out.event?.block_reason === "authority_changed" && readmitTurn()) out = await once();
+    if (out.event?.block_reason === "authority_changed") {
+      if (!channelLeaseId) {
+        if (readmitTurn()) out = await once();
+      } else if (identity.catalogAdmit?.authorities?.some((a) => a.mint && a.lease_id === channelLeaseId)) {
+        // Reconcile the current catalog, but never replay a channel-
+        // bound call or move it onto a different lease.
+        readmitTurn();
+        await leaseChannelSync;
+      }
+    }
     if (!channelLeaseId) out = await waitOnHold(out, once);
     return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
   }
@@ -2848,7 +2865,7 @@ export function createUnifiedGateway({
           : "not re-admitted"),
     );
     if (!r.minted) {
-      identity.turnLeaseId = null;
+      clearTurnLease();
       return false;
     }
     identity.turnLeaseId = r.lease.lease_id;
@@ -3592,6 +3609,11 @@ export function createUnifiedGateway({
     // refuses every other tool, and a plan is made with these.
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, { readOnlyHint: true }, async () => {
       await ensureSession();
+      const catalog = catalogSessionView(identity.catalogAdmit, (id) => sink.leases?.()?.get?.(id) ?? null, gatewayCatalog);
+      if (catalog && leaseChannelFailures.size) {
+        catalog.authorities = catalog.authorities.map((a) =>
+          leaseChannelFailures.has(a.lease_id) ? { ...a, channel_error: "lease_channel_unavailable" } : a);
+      }
       return {
         content: [{ type: "text", text: JSON.stringify({
           ...identity.identityBlock(), turn: currentTurn, tool_calls: identity.seq,
@@ -3599,11 +3621,7 @@ export function createUnifiedGateway({
             ? { ...identity.held, since: new Date(Math.floor(identity.held.since) * 1000).toISOString(), note: describeHold(identity.held) }
             : null,
           classification: identity.classification ? describeClassification(identity.classification) : null,
-          catalog: catalogSessionView(
-            identity.catalogAdmit,
-            (id) => sink.leases?.()?.get?.(id) ?? null,
-            gatewayCatalog,
-          ),
+          catalog,
           ingress: infProxy.ingressPosture,
         }, null, 2) }],
       };
@@ -3886,6 +3904,7 @@ export function createUnifiedGateway({
       const want = new Set(
         (identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id).map((a) => a.lease_id),
       );
+      for (const id of leaseChannelFailures) if (!want.has(id)) leaseChannelFailures.delete(id);
       for (const [leaseId, srv] of leaseServers) {
         if (want.has(leaseId)) continue;
         leaseServers.delete(leaseId);
@@ -3896,17 +3915,29 @@ export function createUnifiedGateway({
       for (const leaseId of want) {
         if (leaseServers.has(leaseId)) continue;
         const sock = leaseChannelSock(dir, leaseId);
-        try { unlinkSync(sock); } catch { /* absent */ }
-        const srv = createServer(createHttpHandler(leaseId));
-        await new Promise((resolve, reject) => {
-          srv.once("error", reject);
-          srv.listen(sock, () => {
-            try { chmodSync(sock, 0o600); } catch { /* best-effort */ }
-            resolve();
+        try {
+          const entry = lstatSync(sock, { throwIfNoEntry: false });
+          if (entry && !entry.isSocket()) throw new Error("channel path exists and is not a socket");
+          if (entry) unlinkSync(sock);
+          const srv = createServer(createHttpHandler(leaseId));
+          await new Promise((resolve, reject) => {
+            srv.once("error", reject);
+            srv.listen(sock, () => {
+              try {
+                chmodSync(sock, 0o600);
+                resolve();
+              } catch (e) {
+                srv.close(() => reject(e));
+              }
+            });
           });
-        });
-        leaseServers.set(leaseId, srv);
-        log(`lease channel ${leaseId} ${sock}`);
+          leaseServers.set(leaseId, srv);
+          leaseChannelFailures.delete(leaseId);
+          log(`lease channel ${leaseId} ${sock}`);
+        } catch (e) {
+          leaseChannelFailures.add(leaseId);
+          log(`lease channel ${leaseId} unavailable: ${e.message || e}`);
+        }
       }
     }).catch((e) => log(`lease channels: ${e.message || e}`));
     return leaseChannelSync;
@@ -3936,6 +3967,7 @@ export function createUnifiedGateway({
       try { srv.close(); } catch { /* best-effort */ }
     }
     leaseServers.clear();
+    leaseChannelFailures.clear();
     deviceSampler.stop();
     approver?.close();
     outsideClosed = true;
