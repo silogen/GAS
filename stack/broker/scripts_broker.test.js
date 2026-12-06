@@ -140,6 +140,27 @@ test("a removed setting refuses the connector and refuses a subagent launch befo
   assert.equal(existsSync(auditDb), false, "refusal leaves no local ledger either");
 });
 
+test("a sourced launcher propagates a refusal and preserves its caller's identity", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const dir = tempDir(t);
+  const result = await run("bash", ["-c", `
+    unset AXIS_SUBAGENT_TASK
+    AXIS_SUBAGENT_TASK=Inspect
+    if source "$1"; then status=0; else status=$?; fi
+    printf '%s\\n' "$status" "$AXIS_LEASE_ID" "$AXIS_SESSION" "$AXIS_ENVELOPE" "$GATEWAY_MCP_TOKEN"
+  `, "bash", join(SCRIPTS, "spawn_subagent_session.sh")], {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: "L-parent",
+    AXIS_LEASE_ID: "L-parent",
+    AXIS_SESSION: "s-parent",
+    AXIS_ENVELOPE: "ExecuteLocal",
+    GATEWAY_MCP_TOKEN: "parent-test-token",
+    GAS_BROKER_SOCKET: join(dir, "no-broker.sock"),
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /AXIS_SUBAGENT_TASK was removed/);
+  assert.equal(result.stdout, "2\nL-parent\ns-parent\nExecuteLocal\nparent-test-token\n");
+});
+
 test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
   const b = await startBroker(t);
   const dir = tempDir(t);

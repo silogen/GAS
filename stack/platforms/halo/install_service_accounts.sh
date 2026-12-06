@@ -412,6 +412,9 @@ fi
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
+for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+  env_assignment_ok "$kv" || die "--env requires KEY=VALUE on one line, with no whitespace around the key"
+done
 for k in ${UNSET[@]+"${UNSET[@]}"}; do
   [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--unset $k: give a setting's name"
 done

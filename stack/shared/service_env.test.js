@@ -174,7 +174,7 @@ test("the environment preflight names settings startup no longer accepts", () =>
   try {
     const file = join(dir, "gateway.env");
     for (const profile of ["dev", "production"]) {
-      writeFileSync(file, `GAS_PROFILE=${profile}\nLEMON_CLASSIFY=off\nAXIS_SUBAGENT_TASK=Investigate\n`);
+      writeFileSync(file, `GAS_PROFILE=${profile}\n  LEMON_CLASSIFY \t= off\nAXIS_SUBAGENT_TASK=Investigate\n`);
       const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
       assert.equal(r.status, 1, r.stdout + r.stderr);
       assert.match(r.stdout, /LEMON_CLASSIFY was removed/);
@@ -183,6 +183,19 @@ test("the environment preflight names settings startup no longer accepts", () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("installer upgrades recognize whitespace around keys; new options require KEY=VALUE on one line", { skip }, () => {
+  const file = "  LAYA \t=1\n\tAXIS_SELECTOR_MODEL =Qwen3\nLAYA=0\n";
+  assert.deepEqual(kept(file), ["LAYA=0", "AXIS_SELECTOR_MODEL=Qwen3"]);
+  const legacy = kept("  LAYA \t=1\n");
+  assert.deepEqual(legacy, ["LAYA=1"]);
+  assert.equal(sh(`removed_env ${q(legacy[0])}; removed_env_notice ${q(legacy[0])}`).trim(),
+    "removed from GAS; set GAS_SELECTOR=laya to select LAYA");
+  for (const arg of [" KEY=value", "KEY =value", "KEY", "KEY=value\r", "KEY=value\nnext line"]) {
+    assert.equal(sh(`if env_assignment_ok ${q(arg)}; then echo accepted; else echo refused; fi`).trim(), "refused");
+  }
+  assert.equal(sh("env_assignment_ok 'KEY=some words=a value'; echo accepted").trim(), "accepted");
 });
 
 test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
