@@ -15,7 +15,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { authorityFixture } from "../../shared/authority_test_support.js";
+
 const INSTALL = fileURLToPath(new URL("./install_service_accounts.sh", import.meta.url));
+const STACK = fileURLToPath(new URL("../../", import.meta.url));
 const skip = process.platform === "win32" ? "the installer is bash" : false;
 const text = readFileSync(INSTALL, "utf8");
 
@@ -31,7 +34,8 @@ function script(profile, call) {
     'die(){ echo "install_service_accounts: $*" >&2; exit 2; }',
     "declare -A FROM=()",
     `PROFILE=${JSON.stringify(profile)}`,
-    'OLD_GW="/etc/gas/gateway.env"',
+    `NODE=${JSON.stringify(process.execPath)}`,
+    `STACK=${JSON.stringify(STACK)}`,
     fn("installed"),
     fn("keep_profile"),
     fn("choose_profile"),
@@ -100,31 +104,92 @@ test("at a terminal without --profile the question is asked", { skip: skip || (!
   assert.match(r.stdout, /picked=dev asked/);
 });
 
-test("an upgrade keeps production, and dev or no GAS_PROFILE as dev", { skip }, () => {
-  for (const [installed, want] of [["production", "production"], ["dev", "dev"], ["", "dev"]]) {
-    const r = bash(script("", `keep_profile ${JSON.stringify(installed)}; echo "$PROFILE \${FROM[PROFILE]}"`));
+function keep(t, profile, text) {
+  const dir = mkdtempSync(join(tmpdir(), "installed-profile-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "gateway.env");
+  if (text !== null) writeFileSync(file, text);
+  return bash(script(profile, `keep_profile ${JSON.stringify(file)}; echo "$PROFILE \${FROM[PROFILE]-}"`));
+}
+
+test("an upgrade reads the effective profile from the installed environment file", { skip }, (t) => {
+  for (const [text, want] of [
+    ["GAS_PROFILE=production\n", "production"],
+    ["GAS_PROFILE=dev\n", "dev"],
+    ["AXIS_USER=developer\n", "dev"],
+    ["GAS_PROFILE=dev\n  GAS_PROFILE \t= 'production' \t\n", "production"],
+    ['GAS_PROFILE=" production "\n', "production"],
+  ]) {
+    const r = keep(t, "", text);
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout.trim(), `${want} installed`, `GAS_PROFILE=${JSON.stringify(installed)}`);
+    assert.equal(r.stdout.trim(), `${want} installed`, JSON.stringify(text));
   }
 });
 
-test("an upgrade stops on an installed GAS_PROFILE that is neither production nor dev", { skip }, () => {
+test("an upgrade stops on an installed GAS_PROFILE that is neither production nor dev", { skip }, (t) => {
   for (const installed of ["Production", "prod", "staging"]) {
-    const r = bash(script("", `keep_profile ${JSON.stringify(installed)}; echo "kept $PROFILE"`));
+    const r = keep(t, "", `GAS_PROFILE=${installed}\n`);
     assert.equal(r.status, 2, `GAS_PROFILE=${installed}: ${r.stdout}`);
     assert.equal(r.stdout, "");
-    assert.match(r.stderr, new RegExp(`GAS_PROFILE=${installed}, which is neither production nor dev: give --profile production\\|dev`));
+    assert.ok(r.stderr.includes(`GAS_PROFILE=${JSON.stringify(installed)} is not a profile`));
+    assert.match(r.stderr, /give --profile production\|dev/);
   }
 });
 
-test("an upgrade given --profile takes it over a bad installed GAS_PROFILE", { skip }, () => {
-  const r = bash(script("dev", 'keep_profile Production; echo "$PROFILE"'));
+test("an upgrade refuses if it cannot read the installed profile", { skip }, (t) => {
+  const r = keep(t, "", null);
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /cannot keep the installed profile/);
+});
+
+test("an upgrade needs an explicit profile for unsupported environment file syntax", { skip }, (t) => {
+  for (const text of [
+    "GAS_PROFILE=production\nGAS_NOTE='several\nlines'\n",
+    "GAS_PROFILE=production\nGAS_NOTE=line\\\ncontinued\n",
+    "GAS_PROFILE=produc\\tion\n",
+  ]) {
+    const r = keep(t, "", text);
+    assert.equal(r.status, 2, r.stderr);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /cannot determine profile.*syntax/);
+    assert.match(r.stderr, /give --profile production\|dev/);
+  }
+});
+
+test("an upgrade given --profile takes it over a bad installed GAS_PROFILE", { skip }, (t) => {
+  const r = keep(t, "dev", "GAS_PROFILE=Production\n");
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), "dev");
 });
 
+test("installer authority preflight stages the input anchors and ignores the caller's profile", { skip }, (t) => {
+  const f = authorityFixture(t);
+  const r = bash(script("dev", `
+    ${fn("broker_authority_report")}
+    export GAS_PROFILE=prod
+    REAL_NODE="$NODE" NODE=probe
+    MANIFEST_SRC=${JSON.stringify(f.manifest)}
+    ANCHORS_SRC=${JSON.stringify(f.anchorsPath)}
+    HALO_DIR=${JSON.stringify(f.policies)}
+    probe(){
+      [ "$GAS_PROFILE" = production ] || return 21
+      [ "$GAS_AUTHORITY_ANCHORS" != "$ANCHORS_SRC" ] || return 22
+      cmp -s "$GAS_AUTHORITY_ANCHORS" "$ANCHORS_SRC" || return 23
+      # On non-root CI, verify the signature and pins without the root-owner
+      # check; the installed helper runs as root and uses production above.
+      if [ "$(id -u)" -eq 0 ]; then "$REAL_NODE" "$@"; else GAS_PROFILE=dev "$REAL_NODE" "$@"; fi
+    }
+    broker_authority_report ${JSON.stringify(f.catalog)} || exit "$?"
+    printf 'caller=%s gateway=%s\\n' "$GAS_PROFILE" "$PROFILE"
+  `));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /\[authority\] OK authority manifest/);
+  assert.match(r.stdout, /caller=prod gateway=dev/);
+});
+
 test("the installer keeps the upgrade's profile first, and asks only after the required flags are checked", () => {
-  const keep = text.indexOf('keep_profile "$(env_last "$OLD_GW" GAS_PROFILE)"');
+  const keep = text.indexOf('then keep_profile "$OLD_GW"; fi');
   const pick = text.search(/^pick_profile$/m);
   const lastRequired = text.indexOf('die "--witness-pubkey');
   const checked = text.indexOf('case "$PROFILE" in production|dev)');

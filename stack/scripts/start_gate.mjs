@@ -89,7 +89,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   for (const l of g.passed) console.error(`[policy-digest] OK ${l}`);
   for (const l of g.problems) console.error(`[policy-digest] FATAL: ${l}`);
   if (!g.ok) {
-    console.error("[gateway] policies or catalog do not match their pins — refusing to start");
+    if (g.profile) console.error("[gateway] policies or catalog do not match their pins — refusing to start");
     process.exit(1);
   }
 }

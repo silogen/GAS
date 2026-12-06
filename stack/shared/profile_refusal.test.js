@@ -47,6 +47,7 @@ const SERVICES = [
     APPROVER_LOG: join(dir, "decisions.jsonl"),
   })],
   ["the standalone tool plane", ["gateway/tool_plane/server.js"], 2, (dir) => ({ AUDIT_DB: join(dir, "audit.db") })],
+  ["the standalone inference plane", ["gateway/inference_plane/server.js"], 2, (dir) => ({ AUDIT_DB: join(dir, "audit.db") })],
   ["the unified gateway", ["gateway/unified_server.js"], 2, (dir) => ({ AUDIT_DB: join(dir, "audit.db") })],
   ["the start gate", ["scripts/start_gate.mjs"], 1, () => ({})],
 ];
@@ -58,14 +59,36 @@ for (const [name, script, status, envFor] of SERVICES) {
     for (const value of BAD) {
       const r = start([process.execPath, ...script], { ...envFor(dir), GAS_PROFILE: value });
       assertRefused(r, value, status);
+      if (name === "the start gate") assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
     }
   });
 }
 
-test("the bash start gate refuses a GAS_PROFILE that is neither production nor dev", { skip: process.platform === "win32" && "the gate is bash" }, () => {
-  for (const value of BAD) {
-    const r = start(["bash", "-c", "source scripts/require_policy_digest.sh && require_catalog_digest"], { GAS_PROFILE: value });
-    assertRefused(r, value, 1);
-    assert.doesNotMatch(r.stderr, /SKIP/);
+test("the shell gates and launcher refuse an invalid profile before checking other settings", { skip: process.platform === "win32" && "the launchers use bash" }, () => {
+  for (const command of [
+    ["bash", "scripts/require_policy_digest.sh"],
+    ["bash", "-c", "source scripts/require_policy_digest.sh && require_catalog_digest"],
+    ["bash", "gateway/run_unified.sh"],
+  ]) {
+    for (const value of BAD) {
+      const r = start(command, { GAS_PROFILE: value });
+      assertRefused(r, value, 1);
+      assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
+    }
+  }
+});
+
+test("both start gates require a catalog pin for production even with whitespace padding", { skip: process.platform === "win32" && "one gate uses bash" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-profile-pin-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const command of [
+    [process.execPath, "scripts/start_gate.mjs"],
+    ["bash", "-c", "source scripts/require_policy_digest.sh && require_catalog_digest"],
+  ]) {
+    const r = start(command, { GAS_PROFILE: " \tproduction\n", AXIS_CATALOG_DIGEST: join(dir, "missing.digest") });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /profile=production/);
+    assert.match(r.stderr, /catalog pin missing/);
+    assert.doesNotMatch(r.stderr, /is not a profile/);
   }
 });

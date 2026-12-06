@@ -390,13 +390,12 @@ installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
   printf -v "$1" '%s' "$2"; FROM[$1]=installed
 }
-keep_profile(){ # VALUE: the GAS_PROFILE gateway.env has, for an upgrade not given --profile
+keep_profile(){ # PATH: the installed gateway.env, for an upgrade without --profile
   [ -z "$PROFILE" ] || return 0
-  case "$1" in
-    production) installed PROFILE production ;;
-    ""|dev) installed PROFILE dev ;;
-    *) die "$OLD_GW has GAS_PROFILE=$1, which is neither production nor dev: give --profile production|dev" ;;
-  esac
+  local value
+  value="$("$NODE" "$STACK/scripts/profile_setting.mjs" "$1")" \
+    || die "cannot keep the installed profile from $1: give --profile production|dev"
+  installed PROFILE "$value"
 }
 if [ "$MODE" = upgrade ]; then
   [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
@@ -407,7 +406,6 @@ if [ "$MODE" = upgrade ]; then
   old_dc="$(env_last "$OLD_GW" DEFENSECLAW_URL)"
   [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
   if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
-  keep_profile "$(env_last "$OLD_GW" GAS_PROFILE)"
   if grep -qx 'Environment=CREDENTIAL_DESK_SECRETS=on' "$UNITS/gas-cred.service" 2>/dev/null; then installed DESK_SECRETS on; else installed DESK_SECRETS off; fi
   if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
     for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
@@ -549,6 +547,7 @@ for f in ledger-key.auth ledger-key.pub.pem; do
 done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
+if [ "$MODE" = upgrade ]; then keep_profile "$OLD_GW"; fi
 pick_profile
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 refusal="$(extra_env_refusal)"
@@ -884,21 +883,27 @@ else
   plan "services" "${UNIT_LIST[*]}"
 fi
 [ -z "$PROMOTE" ] || plan "ledger" "moves $PROMOTE to the broker"
-# The broker is production on every install, including --profile dev, and it
-# reads the policies from the tree this copies and the catalog it will keep.
-# A file the manifest does not name is refused here, before anything changes.
+# The broker is production on every install, including --profile dev. Test
+# the files in that profile. Source anchors may live in the operator's home;
+# verify them in the same root-owned form that the broker will read.
+broker_authority_report(){
+  (
+    local staged
+    staged="$(mktemp -d /tmp/gas-authority-check.XXXXXX)" || exit 1
+    trap 'rm -rf -- "$staged"' EXIT
+    install -m 0644 "$ANCHORS_SRC" "$staged/anchors.json" || exit 1
+    export GAS_PROFILE=production GAS_AUTHORITY_MANIFEST="$MANIFEST_SRC" \
+      GAS_AUTHORITY_ANCHORS="$staged/anchors.json" AXIS_POLICY_DIR="$HALO_DIR"
+    if [ -n "$1" ]; then export AXIS_CATALOG="$1"; else unset AXIS_CATALOG; fi
+    "$NODE" "$STACK/scripts/verify_authority_manifest.mjs" 2>&1
+  )
+}
+# The broker reads policies from this tree and the catalog it will keep.
 authority_catalog=""
 if [ -n "$CATALOG" ]; then authority_catalog="$CATALOG"
 elif [ -s "$ETC/catalog.json" ]; then authority_catalog="$ETC/catalog.json"
 fi
-authority_report="$(
-  GAS_AUTHORITY_MANIFEST="$MANIFEST_SRC"
-  GAS_AUTHORITY_ANCHORS="$ANCHORS_SRC"
-  AXIS_POLICY_DIR="$HALO_DIR"
-  export GAS_AUTHORITY_MANIFEST GAS_AUTHORITY_ANCHORS AXIS_POLICY_DIR
-  if [ -n "$authority_catalog" ]; then AXIS_CATALOG="$authority_catalog"; export AXIS_CATALOG; else unset AXIS_CATALOG; fi
-  "$NODE" "$STACK/scripts/verify_authority_manifest.mjs" 2>&1
-)" || {
+authority_report="$(broker_authority_report "$authority_catalog")" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
   keep_pinned "$authority_catalog"
