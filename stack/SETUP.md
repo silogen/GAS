@@ -327,6 +327,22 @@ and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
+**Who serves the selector.** Lemonade takes no key, so any local process on
+the selector's port could otherwise see prompts and pick the turn's row. The
+installer records the uid listening on that port (from `/proc/net/tcp` and
+`tcp6`) as `AXIS_SELECTOR_UID`. The gateway asks the selector over a
+connection of its own, closed after the one request, and sends the prompt only
+once those tables show that uid owns the other end of that connection;
+otherwise the turn runs ReadOnly. Its model calls and Lemonade health probe to
+the same loopback port go the same way. Use a direct HTTP URL for the selector:
+its calls, model calls and the Lemonade health probe do not follow redirects
+while a uid is set. Start Lemonade (`systemctl start lemond`) before installing, or
+give `--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses an
+empty value, a uid with no account, GAS's own accounts, a desk user, and any
+login account (`UID_MIN` and up), so Lemonade needs its own system account, as
+its package sets up. The uid is required for the production LLM selector.
+A `--profile dev` install checks the port only with `--env GAS_SELECTOR=llm`.
+
 **Which catalog.** The profile says which controls hold; the catalog says
 which work waits for an approver. An installed gateway defaults to the
 production profile, and the operator picks the catalog with `--catalog`:

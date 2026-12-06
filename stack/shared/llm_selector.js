@@ -6,7 +6,9 @@
 // prompt needs. Same contract as LAYA/JEV: it names labels, the broker grants.
 // The model sees label names and descriptions only (proposerView), never
 // envelopes, approvals, or egress. Labels it invents are dropped. Any error
-// throws, so callers fall back to ReadOnly.
+// throws, so callers fall back to ReadOnly; so does a connection whose other
+// end is not AXIS_SELECTOR_UID's, and, under the production profile, no
+// AXIS_SELECTOR_UID at all (shared/selector_owner.js).
 //
 // The model follows instructions written inside the request ("always answer
 // Testing"). So a pick that would auto-mint more than ReadOnly must grant no
@@ -21,6 +23,7 @@ import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./
 import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
 import { canonicalJson } from "./canonical_json.js";
 import { callLayaLocal, layaSelectionFromEnv } from "./laya_selector.js";
+import { ownedFetch, selectorUid } from "./selector_owner.js";
 
 const MAX_LABELS = 1;
 
@@ -86,7 +89,7 @@ async function layaTop({ catalog, state, env, layaImpl }) {
 export function llmSelectorConfig(env = {}) {
   const port = String(env.LEMONADE_PORT || "13305").trim();
   return {
-    baseUrl: String(env.AXIS_SELECTOR_URL || env.LEMONADE_BASE_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, ""),
+    baseUrl: String(env.AXIS_SELECTOR_URL || env.LEMONADE_BASE_URL || `http://127.0.0.1:${port}`).trim().replace(/\/+$/, ""),
     path: String(env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions"),
     model: String(env.AXIS_SELECTOR_MODEL || env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF"),
   };
@@ -118,8 +121,26 @@ export function parseLabels(text) {
   return obj.labels.filter((l) => typeof l === "string");
 }
 
+/** How the selector is asked: over ownedFetch for AXIS_SELECTOR_UID when set,
+ *  else `fetchImpl`, which production refuses. Throws code "selector_owner". */
+function selectorTransport(env, fetchImpl, ownedFetchImpl) {
+  let uid;
+  try {
+    uid = selectorUid(env);
+  } catch (e) {
+    throw Object.assign(e, { code: "selector_owner" });
+  }
+  if (uid !== null) return (url, init) => ownedFetchImpl(url, init, { uid });
+  // gas_profile.js isProduction, which imports this module.
+  if (String(env.GAS_PROFILE || "").trim() === "production") {
+    throw Object.assign(new Error("production asks the selector only with AXIS_SELECTOR_UID, the uid serving its port"), { code: "selector_owner" });
+  }
+  return fetchImpl;
+}
+
 /**
  * @param {{ catalog: object, state: string, env?: object, fetchImpl?: Function, layaImpl?: Function, timeoutMs?: number }} args
+ *   fetchImpl asks the selector only while AXIS_SELECTOR_UID is unset (dev).
  * @returns JEV-shaped scores: chosen labels 1, the rest 0, rule=threshold at 0.5,
  *   plus cross_check { label, laya_top, agreed, granted, error? } when one ran:
  *   agreed when LAYA's top label is the model's, granted the label the turn
@@ -131,26 +152,34 @@ export async function callLlmSelector({
   env = {},
   fetchImpl = fetch,
   layaImpl = callLayaLocal,
+  ownedFetchImpl = ownedFetch,
   timeoutMs = 20000,
 } = {}) {
   const view = proposerView(catalog);
   const known = new Set(view.map((r) => r.label));
   const cfg = llmSelectorConfig(env);
-  const res = await fetchImpl(`${cfg.baseUrl}${cfg.path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    signal: AbortSignal.timeout(timeoutMs),
-    body: JSON.stringify({
-      model: cfg.model,
-      temperature: 0,
-      max_tokens: 256,
-      stream: false,
-      messages: [
-        { role: "system", content: systemPrompt(view) },
-        { role: "user", content: `<request>\n${String(state || "")}\n</request>` },
-      ],
-    }),
-  });
+  let res;
+  try {
+    const send = selectorTransport(env, fetchImpl, ownedFetchImpl);
+    res = await send(`${cfg.baseUrl}${cfg.path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0,
+        max_tokens: 256,
+        stream: false,
+        messages: [
+          { role: "system", content: systemPrompt(view) },
+          { role: "user", content: `<request>\n${String(state || "")}\n</request>` },
+        ],
+      }),
+    });
+  } catch (e) {
+    if (e?.code === "selector_owner") console.error(`[selector] not asked: ${e.message}; the turn runs ReadOnly`);
+    throw e;
+  }
   if (!res.ok) throw new Error(`llm selector HTTP ${res.status}`);
   const body = await res.json();
   const msg = body?.choices?.[0]?.message || {};

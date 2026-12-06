@@ -32,13 +32,13 @@ const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "", registryHop = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "", registryHop = "", selectorUid = "999" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)} SELECTOR_UID=${q(selectorUid)}
 REGISTRY_HOP=${q(registryHop)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
@@ -875,4 +875,107 @@ test("--env cannot move the gateway's channel or turn it off; only --harness cho
   );
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
+});
+
+test("the gateway is told who serves the selector's port, and the installer owns the line", { skip }, () => {
+  assert.equal(generated({ selectorUid: "999" }).gateway.AXIS_SELECTOR_UID, "999");
+  assert.equal(generated({ selectorUid: "" }).gateway.AXIS_SELECTOR_UID, undefined);
+  assert.match(sh("installer_keys"), /^AXIS_SELECTOR_UID$/m);
+});
+
+test("the selector's answers are not taken from a uid with no account, GAS's accounts, a desk user or a login account", { skip }, () => {
+  const why = (uid, passwd = "") =>
+    sh(`getent(){ [ -z ${q(passwd)} ] || echo ${q(passwd)}; }
+DESK_USERS=(alice)
+selector_uid_refusal ${q(uid)}`).trim();
+  assert.equal(why("999", "lemonade:x:999:999::/var/lib/lemonade:/usr/sbin/nologin"), "");
+  assert.equal(why("0", "root:x:0:0::/root:/bin/bash"), "");
+  assert.equal(why("777"), "uid 777, which has no account");
+  assert.match(why("990", "gas:x:990:990::/var/lib/gas:/usr/sbin/nologin"), /GAS's own accounts/);
+  assert.match(why("991", "gas-broker:x:991:991::/:/usr/sbin/nologin"), /GAS's own accounts/);
+  assert.match(why("998", "alice:x:998:998::/home/alice:/bin/bash"), /a desk user/);
+  assert.match(why("60000", "someone:x:60000:60000::/home/someone:/bin/bash"), /a login account/);
+  assert.match(why("lemonade"), /not a uid/);
+});
+
+test("listener_uids reads the port's listeners as the gateway does, root's too", { skip }, async () => {
+  const { createServer } = await import("node:net");
+  const server = createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const r = spawnSync("bash", ["-c", `set -euo pipefail
+. ${q(SERVICE_ENV)}
+NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("..", import.meta.url)))}
+listener_uids ${port}; echo end; listener_uids 1`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, `${process.getuid()}\nend\n`);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("the installer pins the account listening on the selector's port, and refuses what it must not trust", { skip }, () => {
+  const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const start = installer.indexOf("# The gateway takes the LLM selector's answers only from");
+  const end = installer.indexOf("\nfi\n", installer.indexOf('why="$(selector_uid_refusal'));
+  assert.ok(start > 0 && end > start, "the installer's selector block");
+  const block = installer.slice(start, end + 4);
+  const run = ({ listening = "", extra = [], profile = "production" }) =>
+    spawnSync(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+. ${q(SERVICE_ENV)}
+NODE=${q(process.execPath)}
+die(){ echo "$1" >&2; exit 1; }
+listener_uids(){ [ ${q(listening)} != unreadable ] || return 1; local u; for u in ${listening}; do echo "$u"; done; }
+getent(){ case "$2" in 999) echo "lemonade:x:999:999::/:/usr/sbin/nologin" ;; 60000) echo "test:x:60000:60000::/home/test:/bin/bash" ;; esac; }
+declare -A FROM=()
+PROFILE=${q(profile)} DESK_USERS=(test) EXTRA_ENV=(${extra.map(q).join(" ")})
+${block}
+echo "\${SELECTOR_PORT:-none} \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
+      ],
+      { encoding: "utf8" },
+    );
+  const ok = (args) => {
+    const r = run(args);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const refused = (args, pattern) => {
+    const r = run(args);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, pattern);
+  };
+  assert.equal(ok({ listening: "999" }), "13305 999 listening");
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env");
+  assert.equal(ok({ listening: "999", extra: ['AXIS_SELECTOR_UID=" 999 "'] }), "13305 999 env");
+  assert.equal(ok({ extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env", "given, with Lemonade stopped");
+  assert.equal(ok({ extra: ['LEMONADE_PORT=" 8000 "', 'GAS_SELECTOR=" llm "'], profile: "dev" }), "8000 none", "dev llm with nothing listening");
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_URL='http://localhost:9000'"] }), "9000 999 listening");
+  assert.equal(ok({ listening: "999", extra: ["GAS_SELECTOR='  '"] }), "13305 999 listening", "blank uses the production default");
+  assert.equal(ok({ extra: ["GAS_SELECTOR=laya"] }), "none none", "production LAYA needs no listener");
+  // A dev install whose gateway does not ask the llm selector checks nothing,
+  // so Lemonade under the developer's own account (run_lemonade.sh) is fine.
+  assert.equal(ok({ listening: "60000", profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["AXIS_SELECTOR_UID=60000"], profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["GAS_SELECTOR=keyword"], profile: "dev" }), "none none");
+  refused({ listening: "60000", extra: ["GAS_SELECTOR=llm"], profile: "dev" }, /uid 60000 \(test\), a desk user/);
+  refused({ listening: "999", extra: ["AXIS_SELECTOR_URL=https://localhost:9000"] }, /selector's URL must use http/);
+  refused({}, /nothing listens on the selector's port 13305/);
+  refused({ listening: "60000" }, /uid 60000 \(test\), a desk user/);
+  refused({ listening: "999 60000" }, /more than one account/);
+  refused({ listening: "60000", extra: ["AXIS_SELECTOR_UID=999"] }, /held by uid 60000, not --env AXIS_SELECTOR_UID=999/);
+  refused({ extra: ["AXIS_SELECTOR_UID=lemonade"] }, /not a uid/);
+  refused({ extra: ["AXIS_SELECTOR_UID=777"] }, /uid 777, which has no account/);
+  refused({ listening: "unreadable" }, /cannot read who listens on the selector's port 13305/);
+  // An empty value would be written after the installer's line and win.
+  for (const profile of ["production", "dev"]) {
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID="], profile }, /--env AXIS_SELECTOR_UID= is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID=999", "AXIS_SELECTOR_UID="], profile }, /is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID='  '"], profile }, /is empty/);
+  }
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=", "AXIS_SELECTOR_UID=999"] }), "13305 999 env", "a later value wins");
 });
