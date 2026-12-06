@@ -187,8 +187,8 @@ export AXIS_POLICY_DIR="${AXIS_POLICY_DIR:-$stack/platforms/halo}"
 export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"
 
+# The gateway applies its production selector default after validating names.
 if [ "$profile" = "production" ]; then
-  export GAS_SELECTOR="${GAS_SELECTOR:-llm}"
   unset AXIS_JEV_REPLAY AXIS_CONSULT_REPLAY GATEWAY_APPROVER || true
 fi
 
