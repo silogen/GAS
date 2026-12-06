@@ -449,20 +449,54 @@ for k in ${UNSET[@]+"${UNSET[@]}"}; do
 done
 NEW_ENV=(${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}) KEPT=() DROPPED=() OVERRIDES=()
 OWNED=" $(installer_keys | tr '\n' ' ') "
+OLD_KEPT="$(kept_env "$OLD_GW")"
+selector_source=none
+if grep -q '^LEMON_CLASSIFY_MODE=' <<< "$OLD_KEPT"; then
+  # Before the rename, only a nonblank GAS_SELECTOR overrode the old name.
+  [ -x "${NODE:-}" ] || die 'set NODE to Node 22: sudo NODE="$(command -v node)" bash ...'
+  selector_source="$("$NODE" --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const lines = readFileSync(0, "utf8").split("\n");
+    const set = (key) => {
+      const raw = lines.find((line) => line.startsWith(key + "="))?.slice(key.length + 1) ?? "";
+      // Quoted blanks and escaped unquoted whitespace are blank in systemd.
+      return !/^(["\x27])\s*\1$/.test(raw.trim()) && /\S/.test(raw.replace(/\\(\s)/g, "$1"));
+    };
+    console.log(set("GAS_SELECTOR") ? "current" : set("LEMON_CLASSIFY_MODE") ? "legacy" : "none");
+  ' <<< "$OLD_KEPT")" || die "cannot read the installed classifier setting from $OLD_GW"
+fi
 while IFS= read -r kv; do
+  [ -n "$kv" ] || continue
   k="${kv%%=*}"
+  renamed_from=""
+  if [ "$k:$selector_source" = GAS_SELECTOR:legacy ] && [[ " ${UNSET[*]-} " != *" LEMON_CLASSIFY_MODE "* ]]; then
+    continue # A blank assignment must not overwrite the value migrated below.
+  fi
   case " ${UNSET[*]-} " in *" $k "*) DROPPED+=("$k (--unset)"); continue ;; esac
   if removed_env "$kv"; then DROPPED+=("$k ($(removed_env_notice "$kv"))"); continue; fi
+  if now="$(renamed_env "$kv")"; then
+    case "$selector_source" in
+      current) DROPPED+=("$k (renamed $now, which is set)"); continue ;;
+      none) DROPPED+=("$k (renamed $now, but blank)"); continue ;;
+    esac
+    case " ${UNSET[*]-} " in *" $now "*) DROPPED+=("$now (--unset)" "$k (renamed $now)"); continue ;; esac
+    renamed_from="$k"
+    kv="$now=${kv#*=}" k="$now"
+  fi
   if reserved_env "$kv"; then
     case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
     continue
   fi
   replaced=0
   for n in ${NEW_ENV[@]+"${NEW_ENV[@]}"}; do [ "${n%%=*}" != "$k" ] || replaced=1; done
-  [ "$replaced" = 1 ] && continue
+  if [ "$replaced" = 1 ]; then
+    [ -z "$renamed_from" ] || DROPPED+=("$renamed_from (renamed $k, overridden by --env)")
+    continue
+  fi
+  [ -z "$renamed_from" ] || DROPPED+=("$renamed_from (renamed: kept as $k)")
   KEPT+=("$kv")
   case "$OWNED" in *" $k "*) OVERRIDES+=("$k") ;; esac
-done < <(kept_env "$OLD_GW")
+done <<< "$OLD_KEPT"
 for k in ${UNSET[@]+"${UNSET[@]}"}; do
   case " ${DROPPED[*]-} " in *" $k (--unset)"*) ;; *) DROPPED+=("$k (--unset: was not set)") ;; esac
 done
@@ -796,6 +830,7 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
   removed_env "$kv" && die "--env ${kv%%=*}: $(removed_env_notice "$kv")"
+  now="$(renamed_env "$kv")" && die "--env ${kv%%=*} was renamed $now: give --env $now=${kv#*=}"
 done
 # The local model the gateway asks Lemonade for (service_env.sh): --env
 # LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.

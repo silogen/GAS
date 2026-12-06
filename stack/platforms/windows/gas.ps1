@@ -808,7 +808,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:LEMON_UPSTREAM = $Lemonade
   # Node drops an upstream silent for 300 s; Qwen3 on a laptop can think longer.
   if (-not $env:UPSTREAM_TIMEOUT_MS) { $env:UPSTREAM_TIMEOUT_MS = "1200000" }
-  if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
+  if (-not $env:GAS_SELECTOR) { $env:GAS_SELECTOR = "keyword" }
   $env:SANDBOX_SOCKET = $HelperGwPipe
   $env:SANDBOX_PROFILE = "high_assurance"
   Remove-Item Env:GATEWAY_CHANNEL, Env:GATEWAY_PIPE, Env:HARNESS_TTY, Env:HARNESS_WAIT -ErrorAction SilentlyContinue

@@ -161,10 +161,10 @@ function consultReasons(env) {
   return reasons;
 }
 
-/** The turn classifier `env` names: GAS_SELECTOR, else its old name
- *  LEMON_CLASSIFY_MODE; "" when neither is set. */
+/** The turn classifier `env` names in GAS_SELECTOR; "" when it is unset.
+ *  Its old name, LEMON_CLASSIFY_MODE, is refused at start (RENAMED_SETTINGS). */
 export function selectorSetting(env = process.env) {
-  return String(env.GAS_SELECTOR || "").trim() || String(env.LEMON_CLASSIFY_MODE || "").trim();
+  return String(env.GAS_SELECTOR || "").trim();
 }
 
 /**
@@ -242,11 +242,25 @@ export function removedSettingKeys() {
   return Object.keys(REMOVED_SETTINGS);
 }
 
-/** @returns {string[]} one reason per removed setting `env` still sets. */
+// Settings GAS reads under another name. The old name is refused rather than
+// read, so no session runs on a value its operator meant for the other.
+export const RENAMED_SETTINGS = {
+  LEMON_CLASSIFY_MODE: "GAS_SELECTOR",
+};
+
+/** @returns {string[]} one reason per removed or renamed setting `env` still sets. */
 export function removedSettingsReasons(env = process.env) {
-  return Object.entries(REMOVED_SETTINGS)
-    .filter(([key]) => String(env[key] ?? "").trim() !== "")
-    .map(([key, why]) => `${key} was removed: ${why}; unset it`);
+  const set = (key) => String(env[key] ?? "").trim() !== "";
+  return [
+    ...Object.entries(REMOVED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, why]) => `${key} was removed: ${why}; unset it`),
+    ...Object.entries(RENAMED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, now]) => set(now)
+        ? `${key} was renamed ${now}: ${now} is already set; unset ${key}`
+        : `${key} was renamed ${now}: set ${now}=${String(env[key]).trim()} instead; unset it`),
+  ];
 }
 
 export function assertNoRemovedSettings(env = process.env) {

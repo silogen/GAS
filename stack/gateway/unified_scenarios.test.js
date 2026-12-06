@@ -35,7 +35,7 @@ async function withGateway(fn) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-scn",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {
@@ -134,7 +134,7 @@ test("unified: the same prompt sent twice mints one turn lease; another prompt m
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-scn-retry",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     LEMON_UPSTREAM: api.url,
     LEMON_TRANSLATE_LOCAL: "0",
     DEVICE_SAMPLE_INTERVAL_MS: "0",

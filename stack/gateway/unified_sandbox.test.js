@@ -60,7 +60,7 @@ async function withGateway(fn, extraEnv = {}, helperOpts = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-sbx",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
     ...extraEnv,
   };

@@ -200,7 +200,7 @@ try {
     copyFileSync(join(HALO, f), join(edited, f));
   }
   writeFileSync(join(edited, "axis-policy-execlocal.yaml"), `${readFileSync(join(HALO, "axis-policy-execlocal.yaml"), "utf8")}# edited\n`);
-  await withGateway("fallback", { AXIS_POLICY_DIR: edited, LEMON_CLASSIFY_MODE: "keyword" }, async ({ gw, env, workspace }) => {
+  await withGateway("fallback", { AXIS_POLICY_DIR: edited, GAS_SELECTOR: "keyword" }, async ({ gw, env, workspace }) => {
     await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
     const r = await gw.runTool("echo x > probe.txt; echo create=$?");
     check(r.event.envelope === ENVELOPE.ReadOnly, `the ExecuteLocal turn's lease is minted ReadOnly (${r.event.envelope})`);
@@ -220,7 +220,7 @@ try {
 }
 
 console.log("== ExecuteLocal turn (control)");
-await withGateway("execlocal", { LEMON_CLASSIFY_MODE: "keyword" }, async ({ gw, env, workspace }) => {
+await withGateway("execlocal", { GAS_SELECTOR: "keyword" }, async ({ gw, env, workspace }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("echo x > probe.txt; echo create=$?");
   check(r.event.envelope === ENVELOPE.ExecuteLocal, `the turn's lease is ExecuteLocal (${r.event.envelope})`);
@@ -245,7 +245,7 @@ console.log("== WriteCapable turn with an approver");
 const outside = join(homedir(), ".lease-policy-probe");
 await withGateway(
   "writecapable",
-  { LEMON_CLASSIFY_MODE: "keyword", GATEWAY_APPROVER: "lease-policy-probe" },
+  { GAS_SELECTOR: "keyword", GATEWAY_APPROVER: "lease-policy-probe" },
   async ({ gw, env, workspace }) => {
     await gw.classifyRequest(newTurn("fix the bug and apply the patch"));
     const r = await gw.runTool(`echo x > probe.txt; echo create=$?; echo x > "${outside}"; echo outside=$?`);
@@ -272,7 +272,7 @@ try {
   writeFileSync(join(catalogDir, "catalog.json"), JSON.stringify(catalog));
   for (const approver of ["lease-policy-probe", null]) {
     const extra = {
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       AXIS_CATALOG: join(catalogDir, "catalog.json"),
       ...(approver ? { GATEWAY_APPROVER: approver } : {}),
     };
@@ -404,7 +404,7 @@ try {
   const capsCommand = 'if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi';
   const runAs = async (name, catalogPath) => {
     let out = null;
-    await withGateway(name, { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: catalogPath }, async ({ gw, env }) => {
+    await withGateway(name, { GAS_SELECTOR: "keyword", AXIS_CATALOG: catalogPath }, async ({ gw, env }) => {
       await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
       const r = await gw.runTool(capsCommand);
       out = { r, lease: gw.sink.leases().get(r.event.lease_id), env };
@@ -512,7 +512,7 @@ check(
   survivors.length ? `and kills the ${survivors.length} processes that outlived their call` : "no process outlived its call",
 );
 
-await withGateway("limits-execlocal", { LEMON_CLASSIFY_MODE: "keyword" }, async ({ gw }) => {
+await withGateway("limits-execlocal", { GAS_SELECTOR: "keyword" }, async ({ gw }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("true");
   const dir = join(cgroups.root, `lease-${r.event.lease_id}`);
@@ -534,7 +534,7 @@ function catalogWithTestingLimits(limits) {
 }
 const rowSet = { tasks: 32, memory_mb: 512, cpus: 1 };
 const lowered = catalogWithTestingLimits(rowSet);
-await withGateway("limits-row", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: lowered.path }, async ({ gw }) => {
+await withGateway("limits-row", { GAS_SELECTOR: "keyword", AXIS_CATALOG: lowered.path }, async ({ gw }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("true");
   const dir = join(cgroups.root, `lease-${r.event.lease_id}`);
@@ -549,7 +549,7 @@ await withGateway("limits-row", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: 
 rmSync(lowered.dir, { recursive: true, force: true });
 
 const raised = catalogWithTestingLimits({ memory_mb: limitSets.get(ENVELOPE.ExecuteLocal).memory_mb + 1 });
-await withGateway("limits-row-over", { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: raised.path }, async ({ gw }) => {
+await withGateway("limits-row-over", { GAS_SELECTOR: "keyword", AXIS_CATALOG: raised.path }, async ({ gw }) => {
   await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
   const r = await gw.runTool("echo ran");
   const said = r.result?.stderr || JSON.stringify(r);
@@ -699,7 +699,7 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
     const shown = (r) => ["pids.max", "memory.max", "cpu.max"].map((f) => `${f} ${mark(stdoutOf(r), f)}`).join(", ");
     const hog = 'python3 -c "b = bytearray(400 * 1024 * 1024)"; echo exit=$?';
 
-    const viaMicrovm = { SANDBOX_SOCKET: sock, AXIS_POLICY_DIR: policies, LEMON_CLASSIFY_MODE: "keyword" };
+    const viaMicrovm = { SANDBOX_SOCKET: sock, AXIS_POLICY_DIR: policies, GAS_SELECTOR: "keyword" };
     await withGateway("microvm", viaMicrovm, async ({ gw, env }) => {
       // No turn classified yet: the root lease, under ReadOnly.
       const r = await gw.runTool(show);

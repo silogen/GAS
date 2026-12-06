@@ -73,7 +73,7 @@ for a person.
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
 - Model route: whatever the desk's `gateway.env` sets; say which in the report. We used a local LiteLLM on
   `127.0.0.1:4000` in front of Bedrock Sonnet 5.5, and a frontier model behind an Anthropic-compatible gateway
-  with the router on, plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+  with the router on, plus Lemonade for the local selector when testing `GAS_SELECTOR=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.

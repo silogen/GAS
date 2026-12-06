@@ -91,6 +91,61 @@ function kept(text) {
   }
 }
 
+test("renamed_env names GAS_SELECTOR for LEMON_CLASSIFY_MODE, and nothing for a current setting", { skip }, () => {
+  assert.equal(sh("renamed_env LEMON_CLASSIFY_MODE=llm").trim(), "GAS_SELECTOR");
+  assert.equal(sh("renamed_env GAS_SELECTOR=llm || echo none").trim(), "none");
+  assert.equal(sh("renamed_env LEMON_CLASSIFY=on || echo none").trim(), "none", "a removed setting is not a renamed one");
+});
+
+test("an upgrade keeps LEMON_CLASSIFY_MODE as GAS_SELECTOR, and --env refuses the old name", () => {
+  const text = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const rename = text.indexOf('if now="$(renamed_env "$kv")"; then');
+  const kept = text.indexOf('KEPT+=("$kv")');
+  assert.ok(rename > 0 && rename < kept, "a kept line is renamed before it is kept");
+  assert.match(text, /kv="\$now=\$\{kv#\*=\}" k="\$now"/);
+  assert.match(text, /DROPPED\+=\("\$k \(renamed \$now, which is set\)"\)/, "the old line goes when the new name is set too");
+  assert.match(text, /now="\$\(renamed_env "\$kv"\)" && die "--env \$\{kv%%=\*\} was renamed \$now: give --env \$now=\$\{kv#\*=\}"/);
+});
+
+function selectorUpgrade(t, text, { unset = [], extra = [] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-selector-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "gateway.env");
+  writeFileSync(file, text);
+  const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const plan = installer.match(/^NEW_ENV=[\s\S]*?(?=^from_env\(\))/m)?.[0];
+  assert.ok(plan, "run the actual installer's environment plan without installing services");
+  const output = sh(`
+    die(){ echo "$*" >&2; exit 2; }
+    OLD_GW=${q(file)} NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("../", import.meta.url)))}
+    UNSET=(${unset.map(q).join(" ")}) EXTRA_ENV=(${extra.map(q).join(" ")})
+    ${plan}
+    printf '%s\\n' "\${#EXTRA_ENV[@]}" "\${EXTRA_ENV[@]}"
+  `);
+  const [count, ...values] = output.slice(0, -1).split("\n");
+  assert.equal(values.length, Number(count));
+  return values;
+}
+
+test("the upgrade preserves an effective legacy selector when the current name is blank", { skip }, (t) => {
+  for (const blank of ["", " \t", "'  '", '" "', "\\ ", "\\\t"]) {
+    assert.deepEqual(selectorUpgrade(t, `GAS_SELECTOR=${blank}\n  LEMON_CLASSIFY_MODE \t= 'laya'\n`), ["GAS_SELECTOR= 'laya'"]);
+    assert.deepEqual(selectorUpgrade(t, `LEMON_CLASSIFY_MODE=laya\nGAS_SELECTOR=${blank}\n`), ["GAS_SELECTOR=laya"]);
+  }
+});
+
+test("a selector upgrade honors a set new value and explicit installer choices", { skip }, (t) => {
+  const old = "LEMON_CLASSIFY_MODE=laya\n";
+  assert.deepEqual(selectorUpgrade(t, ""), []);
+  assert.deepEqual(selectorUpgrade(t, "", { unset: ["GAS_SELECTOR"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old), ["GAS_SELECTOR=laya"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR=llm\n`), ["GAS_SELECTOR=llm"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR= \n`, { unset: ["LEMON_CLASSIFY_MODE"] }), ["GAS_SELECTOR= "]);
+  assert.deepEqual(selectorUpgrade(t, old, { extra: ["GAS_SELECTOR=keyword"] }), ["GAS_SELECTOR=keyword"]);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["LEMON_CLASSIFY_MODE"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["GAS_SELECTOR"] }), []);
+});
+
 test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
   const keys = sh("installer_keys").split("\n").filter(Boolean);
   for (const k of ["GAS_LAYOUT", "GAS_PROFILE", "AXIS_USER", "GATEWAY_DESK_USERS_FILE", "GATEWAY_PORT", "DEFENSECLAW_URL", "DEFENSECLAW_CONSULT", "GAS_POLICY_ENGINES", "APPROVER_GATEWAY_SOCKET", "AXIS_CATALOG", "GAS_MCP_SERVERS", "GATEWAY_CREDENTIAL_PROXY", "GAS_SIGNIN_SOCK", "HARNESS_IN_VM"]) {

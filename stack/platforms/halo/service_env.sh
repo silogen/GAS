@@ -67,6 +67,15 @@ removed_env(){
   esac
 }
 
+# A setting GAS reads under another name (shared/gas_profile.js
+# RENAMED_SETTINGS): prints the new name. The gateway refuses the old one.
+renamed_env(){
+  case "${1%%=*}" in
+    LEMON_CLASSIFY_MODE) echo GAS_SELECTOR ;;
+    *) return 1 ;;
+  esac
+}
+
 removed_env_notice(){
   case "${1%%=*}" in
     LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;

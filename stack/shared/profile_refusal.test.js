@@ -8,9 +8,9 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -76,6 +76,27 @@ test("the shell gates and launcher refuse an invalid profile before checking oth
       assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
     }
   }
+});
+
+test("the production launcher gives migration advice for the configured legacy classifier", { skip: process.platform === "win32" && "the launcher uses bash" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-launch-selector-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Only the AXIS load probe needs an installed binary. Run the real shell
+  // launcher, digest checks and gateway's startup validation.
+  writeFileSync(join(dir, "node"), `#!/bin/sh
+case "$1" in */probe_envelope_policies.mjs) exit 0 ;; esac
+exec "$REAL_NODE" "$@"
+`, { mode: 0o700 });
+  const r = start(["bash", "gateway/run_unified.sh"], {
+    PATH: `${dir}${delimiter}${process.env.PATH}`,
+    REAL_NODE: process.execPath,
+    GAS_PROFILE: "production",
+    HARNESS_IN_VM: "0",
+    AUDIT_DB: join(dir, "audit.db"),
+    LEMON_CLASSIFY_MODE: "laya",
+  });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: set GAS_SELECTOR=laya instead/);
 });
 
 test("both start gates require a catalog pin for production even with whitespace padding", { skip: process.platform === "win32" && "one gate uses bash" }, (t) => {
