@@ -14,6 +14,7 @@ import {
   assertProductionReady,
   assertSessionSeam,
   brokerProductionGuard,
+  gasProfile,
   isProduction,
   layaResolvable,
   loadPinnedCatalog,
@@ -49,6 +50,23 @@ test("dev profile is a no-op", () => {
   assert.equal(isProduction({}), false);
   assert.equal(productionGuard({}).ok, true);
   assert.doesNotThrow(() => assertProductionReady({}));
+});
+
+test("GAS_PROFILE is production or dev; unset is dev and any other value refuses", () => {
+  assert.equal(gasProfile({}), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "" }), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "dev" }), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "production" }), "production");
+  assert.equal(gasProfile({ GAS_PROFILE: " production\n" }), "production");
+  assert.equal(isProduction({ GAS_PROFILE: "dev" }), false);
+  for (const v of ["Production", "PRODUCTION", "prod", "prodution", "development", "test", "1"]) {
+    assert.throws(() => gasProfile({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => isProduction({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => productionGuard({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => assertProductionReady({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => brokerProductionGuard({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => sessionSeamReasons({ GAS_PROFILE: v }), /is not a profile/, v);
+  }
 });
 
 test("production refuses replay, keyword, self-approval, no policy check, ingress off, work taint off, model auth off, missing sandbox or broker", () => {

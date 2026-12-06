@@ -17,7 +17,8 @@
 //                         attestation.lease_limits_digest?,
 //                         harness_launch? { version, tools[], project_memory? }
 //                         (shared/harness_launch.js: what the launch opened of
-//                         the harness, as its launcher recorded it) }
+//                         the harness, as its launcher recorded it),
+//                         profile? (production | dev) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -122,7 +123,8 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `harness_launch`: what the launch opened of the harness
  *  (harnessLaunchFromEnv); omitted when it opened nothing.
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
- *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
+ *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise.
+ *  Optional `profile`: "production" or "dev", the GAS_PROFILE in force. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -136,6 +138,7 @@ export function buildSessionStart(identity, {
   defenseclaw_session,
   session_door,
   native_file_tools,
+  profile,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -180,6 +183,7 @@ export function buildSessionStart(identity, {
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
   if (native_file_tools) ev.native_file_tools = native_file_tools;
+  if (profile) ev.profile = profile;
   return ev;
 }
 
@@ -613,12 +617,32 @@ export function buildFetchEvent(identity, phase, record) {
   return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
 }
 
+/** axis.pull_request.intent, written once a pull request is approved and
+ *  before the credential proxy is asked to open it, and axis.pull_request,
+ *  how the call ended, refused ones included (gateway/pull_request.js).
+ *  Repo, base, head, the digest of what it says and the sizes of its title
+ *  and body, never their text; the approval; the number and URL opened. */
+export function buildPullRequestEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.pull_request.intent" : "axis.pull_request", identity, "pull_request", record);
+}
+
 /** axis.search.intent, written before a query leaves, and axis.search, how
  *  the call ended, refused ones included (gateway/web_search.js). The query
  *  redacted as a command is, with its digest; the results' links and the
  *  digest of their text, never the text. */
 export function buildSearchEvent(identity, phase, record) {
   return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record);
+}
+
+export const SERVICE_EVENTS = Object.freeze(["open", "traffic", "close"]);
+
+/** axis.service_open, axis.service_traffic and axis.service_close: one
+ *  service (gateway/service_tool.js), as opened, as counted (requests,
+ *  bytes, status classes) and as ended. The command redacted and the env's
+ *  names, never a path, header or body of its traffic. */
+export function buildServiceEvent(identity, kind, record) {
+  if (!SERVICE_EVENTS.includes(kind)) throw new Error(`unknown service event ${kind}`);
+  return outsideEvent(`axis.service_${kind}`, identity, "service", record);
 }
 
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);

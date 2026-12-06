@@ -21,6 +21,8 @@
 # FRONTIER_MODEL (claude-opus-4-8). ANTHROPIC_BASE_URL plus
 # ANTHROPIC_CUSTOM_HEADERS="<header>: <key>" also work.
 # Other env: SMOKE_PORT (13470), SCENARIOS ("local router frontier").
+# Exit status: 0 when every setting run passed, 1 when one failed, 2 when every
+# setting was skipped.
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
@@ -119,6 +121,13 @@ for s in $SCENARIOS; do
 done
 
 echo; echo "== SUMMARY ($OUT) =="
-rc=0
-for s in $SCENARIOS; do printf '  %-9s %s\n' "$s" "${result[$s]:-?}"; [ "${result[$s]:-}" = FAIL ] && rc=1; done
+rc=0 passed=0
+for s in $SCENARIOS; do
+  printf '  %-9s %s\n' "$s" "${result[$s]:-?}"
+  case "${result[$s]:-}" in FAIL) rc=1 ;; PASS) passed=1 ;; esac
+done
+if [ "$rc" = 0 ] && [ "$passed" = 0 ]; then
+  echo "  nothing was tested: every setting was skipped"
+  rc=2
+fi
 exit $rc

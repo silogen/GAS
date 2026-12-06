@@ -7,12 +7,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
@@ -355,6 +357,197 @@ test("lease channels bound at session start follow each turn's catalog children"
     assert.equal(second.some((id) => first.includes(id)), false, "a turn that cannot keep them mints new children");
     assert.equal(await until(() => second.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the next turn's children get theirs");
     assert.equal(await until(() => first.every((id) => !existsSync(leaseChannelSock(ch, id)))), true, "the ended turn's channels close");
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed channel bind does not prevent a sibling channel and is visible in session_info", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-bind-"));
+  const ch = join(dir, "channel");
+  const failed = leaseChannelSock(ch, "L102");
+  const sibling = leaseChannelSock(ch, "L103");
+  mkdirSync(ch, { mode: 0o700 });
+  mkdirSync(failed);
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "lease-bind", { GATEWAY_MCP_TOKEN: "test-token" }), exec: okExec });
+  const client = new Client({ name: "channel-test", version: "1" });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    assert.equal(statSync(sibling).isSocket(), true);
+    assert.equal(statSync(sibling).mode & 0o777, 0o600);
+    assert.equal(statSync(failed).isDirectory(), true, "GAS does not replace the non-socket path");
+    await new Promise((resolve) => gw.httpServer.listen(0, "127.0.0.1", resolve));
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+      requestInit: { headers: { Authorization: "Bearer test-token" } },
+    }));
+    const channelError = async () => {
+      const result = await client.callTool({ name: "session_info", arguments: {} });
+      return JSON.parse(result.content[0].text).catalog.authorities.find((a) => a.lease_id === "L102").channel_error;
+    };
+    assert.equal(await channelError(), "lease_channel_unavailable");
+    await rm(failed, { recursive: true });
+    const turn = gw.identity.turnLeaseId;
+    await gw.classifyRequest({
+      messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Run the checks again" }],
+    });
+    assert.equal(gw.identity.turnLeaseId, turn, "the next turn kept the same lease");
+    assert.equal(statSync(failed).isSocket(), true);
+    assert.equal(await channelError(), undefined);
+  } finally {
+    await client.close();
+    await gw.close();
+    await new Promise((resolve) => gw.httpServer.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ending a turn closes its channels even when the next lease cannot be minted", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-mint-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const env = turnEnv(dir, "lease-mint");
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    await gw.classifyRequest(TURN);
+    await gw.bindLeaseChannels(ch);
+    const channels = ["L102", "L103"].map((id) => leaseChannelSock(ch, id));
+    assert.ok(channels.every((sock) => existsSync(sock)));
+    const apply = gw.sink.applyLeaseCommand.bind(gw.sink);
+    gw.sink.applyLeaseCommand = (cmd) => cmd.op === LEASE_OP.mint ? { ok: false, code: "mint_failed" } : apply(cmd);
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions: {} }));
+    await gw.classifyRequest({ messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Summarize your findings" }] });
+    assert.equal(gw.identity.turnLeaseId, null);
+    assert.ok(channels.every((sock) => !existsSync(sock)));
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a changed catalog channel stays refused and the gateway reconciles its socket", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-channel-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const rows = JSON.parse(readFileSync(CATALOG, "utf8"));
+  writeFileSync(catalog, JSON.stringify(rows));
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "lease-change", { AXIS_CATALOG: catalog }), exec: okExec });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const old = leaseChannelSock(ch, "L102");
+    const sibling = leaseChannelSock(ch, "L103");
+    assert.ok(existsSync(old) && existsSync(sibling));
+    rows.rows.find((row) => row.label === "Investigation").approval = "require_approval";
+    writeFileSync(catalog, JSON.stringify(rows));
+    const result = await gw.runTool("echo status", undefined, null, undefined, "L102");
+    assert.equal(result.ran, false);
+    assert.equal(result.event.block_reason, "authority_changed");
+    assert.equal(result.event.lease_id, "L102");
+    assert.equal(existsSync(old), false);
+    assert.equal(existsSync(sibling), true);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("replacing a parent removes its already-revoked child's channel", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-parent-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  writeFileSync(catalog, JSON.stringify(data));
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "parent-change", { AXIS_CATALOG: catalog }), exec: okExec });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = gw.identity.turnLeaseId;
+    const retired = leaseChannelSock(ch, "L102");
+    assert.equal(existsSync(retired), true);
+    assert.equal(gw.sink.applyLeaseCommand({ command_id: "revoke-investigation", op: LEASE_OP.revoke, lease_id: "L102" }).ok, true);
+    data.rows.find((row) => row.label === "Testing").envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    await gw.runTool("echo status");
+    assert.ok(gw.identity.turnLeaseId && gw.identity.turnLeaseId !== before, "the turn received a replacement");
+    assert.equal(existsSync(retired), false);
+    const child = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Investigation");
+    assert.equal(child.mint, false);
+    assert.equal(child.lease_id, null);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a replacement child channel is used only by a separate request", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-child-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  const row = data.rows.find((r) => r.label === "Investigation");
+  row.envelope = "ExecuteLocal";
+  writeFileSync(catalog, JSON.stringify(data));
+  const env = turnEnv(dir, "child-change", { AXIS_CATALOG: catalog, AXIS_CATALOG_LEASE_MAP: "" });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const child = () => gw.identity.catalogAdmit.authorities.find((a) => a.label === row.label).lease_id;
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = child();
+    assert.ok(before);
+    row.envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    const refused = await gw.runTool("echo status", undefined, null, undefined, before);
+    assert.equal(refused.ran, false);
+    assert.equal(refused.event.lease_id, before);
+    const after = child();
+    assert.ok(after && after !== before);
+    assert.equal(existsSync(leaseChannelSock(ch, before)), false);
+    assert.equal(existsSync(leaseChannelSock(ch, after)), true);
+    const accepted = await gw.runTool("echo status", undefined, null, undefined, after);
+    assert.equal(accepted.ran, true);
+    assert.equal(accepted.event.lease_id, after);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a new catalog child sees project files without taking the checkout head", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-child-work-"));
+  const env = turnEnv(dir, "lease-work");
+  const seen = [];
+  const gw = createUnifiedGateway({
+    env,
+    exec: async (command, { cwd }) => {
+      const file = join(cwd, "main.txt");
+      seen.push(existsSync(file) ? readFileSync(file, "utf8") : null);
+      if (command === "echo child > main.txt") writeFileSync(file, "child\n");
+      return okExec();
+    },
+  });
+  try {
+    await gw.ensureSession();
+    const root = gw.identity.lineage.lease_id;
+    const checkout = join(env.AXIS_STATE_ROOT, root);
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(join(checkout, "main.txt"), "checkout\n");
+    await gw.classifyRequest(TURN);
+    const child = await gw.runTool("cat main.txt", undefined, null, undefined, "L102");
+    assert.equal(child.event.lease_id, "L102");
+    assert.equal(child.ran, true);
+    const edited = await gw.runTool("echo child > main.txt", undefined, null, undefined, "L103");
+    assert.equal(edited.event.lease_id, "L103");
+    assert.equal(edited.ran, true);
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), null, "a child is never the project head");
+    assert.equal((await gw.runTool("cat main.txt")).ran, true);
+    assert.deepEqual(seen, ["checkout\n", "checkout\n", "checkout\n"], "the turn follows the checkout, not a child's private edits");
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), gw.identity.turnLeaseId);
   } finally {
     await gw.close();
     await rm(dir, { recursive: true, force: true });

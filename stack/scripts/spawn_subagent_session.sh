@@ -42,53 +42,54 @@
 #     bash spawn_subagent_session.sh -- node gateway/tool_plane/server.js
 #   (or `source` it to export the env into the current shell)
 
-set -euo pipefail
-export GAS_LAYOUT="${GAS_LAYOUT:-user}"
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_gas_set_subagent_identity(){
+  local parent_token parent_session name
+  export GAS_LAYOUT="${GAS_LAYOUT:-user}" AXIS_LEASE_ID="$1" AXIS_ENVELOPE="$2" || return
+  # Name the parent session for DefenseClaw, and present the minted child as
+  # a lookup (never a mint).
+  parent_session="${AXIS_PARENT_SESSION:-${AXIS_SESSION:-}}"
+  unset AXIS_SESSION AXIS_PARENT_SESSION || return
+  if [ -n "$parent_session" ]; then
+    export AXIS_PARENT_SESSION="$parent_session" || return
+  fi
 
-: "${AUDIT_DB:?set AUDIT_DB (shared ledger)}"
-: "${AXIS_PARENT_LEASE_ID:?set AXIS_PARENT_LEASE_ID (parent turn/root lease)}"
-: "${AXIS_ENVELOPE:?set AXIS_ENVELOPE (ReadOnly|ExecuteLocal|WriteCapable)}"
-if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
-  echo "[subagent] AXIS_SUBAGENT_TASK was removed: the sub-session classifies each of its own turns; unset it" >&2
-  exit 2
-fi
-
-minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
-child="${minted%% *}"
-export AXIS_ENVELOPE="${minted#* }"
-
-# Fresh sub-session identity: do not inherit the parent's session id, but name it
-# as AXIS_PARENT_SESSION (the session whose turn AXIS_PARENT_LEASE_ID is, unless
-# the caller names another), which the sub-session tells DefenseClaw as
-# parent_session_id; and present the minted child as a lookup (never a mint).
-parent_session="${AXIS_PARENT_SESSION:-${AXIS_SESSION:-}}"
-unset AXIS_SESSION AXIS_PARENT_SESSION
-if [ -n "$parent_session" ]; then
-  export AXIS_PARENT_SESSION="$parent_session"
-fi
-export AXIS_LEASE_ID="$child"
-
-# A sub-session of its own has a token of its own: with its parent's, the
-# subagent's harness could drive the parent's model calls, and with them its
-# turns (gateway/model_auth.js). Every variable that holds the parent's token
-# (GATEWAY_MCP_TOKEN, a harness's ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY,
-# GAS_SUBAGENT_MCP_TOKEN) holds the new one instead. The sub-session's gateway
-# requires it, and a harness started here sends it as ANTHROPIC_AUTH_TOKEN.
-token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
-for parent_token in "${GATEWAY_MCP_TOKEN:-}" "${ANTHROPIC_AUTH_TOKEN:-}" "${GAS_SUBAGENT_MCP_TOKEN:-}"; do
-  [ -n "$parent_token" ] || continue
-  for name in $(compgen -e); do
-    if [ "${!name-}" = "$parent_token" ]; then export "$name=$token"; fi
+  # Give this sub-session its own token. Every exported alias of a parent
+  # token is replaced too, so no harness can use it for the parent's calls.
+  for parent_token in "${GATEWAY_MCP_TOKEN:-}" "${ANTHROPIC_AUTH_TOKEN:-}" "${GAS_SUBAGENT_MCP_TOKEN:-}"; do
+    [ -n "$parent_token" ] || continue
+    for name in $(compgen -e); do
+      if [ "${!name-}" = "$parent_token" ]; then export "$name=$3" || return; fi
+    done
   done
-done
-unset GATEWAY_MCP_TOKEN_FILE
-export GATEWAY_MCP_TOKEN="$token" ANTHROPIC_AUTH_TOKEN="$token"
+  unset GATEWAY_MCP_TOKEN_FILE || return
+  export GATEWAY_MCP_TOKEN="$3" ANTHROPIC_AUTH_TOKEN="$3"
+}
 
-echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID envelope=$AXIS_ENVELOPE" >&2
+_gas_spawn_subagent_session(){
+  local here minted child token name
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return
+  for name in AUDIT_DB AXIS_PARENT_LEASE_ID AXIS_ENVELOPE; do
+    if [ -z "${!name-}" ]; then
+      echo "[subagent] set $name before starting a sub-session" >&2
+      return 2
+    fi
+  done
 
-# If a command was passed after `--`, exec it under this sub-session env.
-if [ "$#" -gt 0 ]; then
-  [ "$1" = "--" ] && shift
-  exec "$@"
-fi
+  # A sourced caller may test the exit code in an if, where errexit does not
+  # stop the script. Check that the environment can change without altering
+  # the caller's shell or minting a lease for a launch that cannot start.
+  token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')" || return
+  (_gas_set_subagent_identity preview "$AXIS_ENVELOPE" "$token") || return
+  # When sourced, the old task may be a shell variable, not yet exported.
+  minted="$(GAS_LAYOUT="${GAS_LAYOUT:-user}" AXIS_SUBAGENT_TASK="${AXIS_SUBAGENT_TASK-}" \
+    node "$here/mint_child_lease.mjs" --with-envelope)" || return
+  child="${minted%% *}"
+  _gas_set_subagent_identity "$child" "${minted#* }" "$token" || return
+  echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID envelope=$AXIS_ENVELOPE" >&2
+  if [ "$#" -gt 0 ]; then
+    [ "$1" = "--" ] && shift
+    exec "$@"
+  fi
+}
+
+_gas_spawn_subagent_session "$@"

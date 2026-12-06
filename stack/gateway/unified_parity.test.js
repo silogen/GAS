@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
+import { createInferenceProxy } from "./inference_plane/server.js";
 import { createUnifiedGateway } from "./unified_server.js";
 
 const okExec = async () => ({
@@ -61,14 +62,15 @@ test("gating_attested=false is stamped when the door failed", async () => {
   });
 });
 
-test("a gateway that sets LEMON_CLASSIFY, AXIS_TASK or AXIS_SELECTOR does not start", async () => {
+test("a gateway that sets a retired fixed-task setting does not start", async () => {
   await withDir(async (dir) => {
-    for (const [key, value] of [["LEMON_CLASSIFY", "off"], ["AXIS_TASK", "Investigate a regression and run the tests"], ["AXIS_SELECTOR", "laya"]]) {
+    for (const [key, value] of [["LEMON_CLASSIFY", "off"], ["AXIS_TASK", "Investigate a regression and run the tests"], ["AXIS_SELECTOR", "laya"], ["AXIS_SUBAGENT_TASK", "run the tests"], ["LAYA", "1"]]) {
       const env = {
         AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_ENGINES: "none", AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: "removed", AXIS_USER: "test", [key]: value,
       };
       assert.throws(() => createUnifiedGateway({ env, exec: okExec }), new RegExp(`refused to start: ${key} was removed`));
+      assert.throws(() => createInferenceProxy({ env }), new RegExp(`refused to start: ${key} was removed`));
     }
   });
 });

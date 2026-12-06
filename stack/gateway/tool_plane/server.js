@@ -56,7 +56,7 @@ import { stripStandingIntentFlags } from "./disposition.js";
 import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { assertNoRemovedSettings, assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
+import { assertNoRemovedSettings, assertPlatformReady, gasProfile, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { leaseRows } from "../../shared/authority_epoch.js";
@@ -74,6 +74,14 @@ import {
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
+
+let profile;
+try {
+  profile = gasProfile(process.env);
+} catch (e) {
+  console.error(`[axis-mcp] ${e.message}`);
+  process.exit(2);
+}
 
 try {
   enforceLayout({ env: process.env, component: "axis-mcp", userOnly: true });
@@ -97,7 +105,7 @@ const sessionIds = sessionHarness({ env: process.env, auditDb: process.env.AUDIT
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
 const sink =
-  brokerLedgerFromEnv(process.env, { production: isProduction(process.env) }) ??
+  brokerLedgerFromEnv(process.env, { production: profile === "production" }) ??
   new SqliteEventSink({ dbPath: cfg.auditDb });
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
@@ -256,6 +264,7 @@ async function ensureSessionStarted() {
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
       const launch = harnessLaunchFromEnv(process.env);
       if (launch) extra.harness_launch = launch;
+      extra.profile = profile;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,
@@ -487,6 +496,7 @@ server.tool(
     await ensureSessionStarted();
     const body = {
       ...identity.identityBlock(),
+      profile,
       policy: { id: identity.policyId, source: identity.policySource },
       tool_calls: identity.seq,
       audit_db: cfg.auditDb,
@@ -505,7 +515,7 @@ async function main() {
   await server.connect(transport);
   log(
     `connected; session=${identity.session} axis=${cfg.axisBin} policies=${policyDir(process.env)} ` +
-      `audit_db=${cfg.auditDb} admission=${admission.label} ` +
+      `audit_db=${cfg.auditDb} admission=${admission.label} profile=${profile} ` +
       `lease_limits=${leaseCgroups ? leaseCgroups.root : "off"}`,
   );
 

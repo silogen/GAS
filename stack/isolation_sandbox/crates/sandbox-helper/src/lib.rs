@@ -18,6 +18,7 @@ mod harness_forward;
 mod helper;
 pub mod oci;
 pub mod server;
+mod service;
 mod skills;
 mod term_filter;
 mod terminal;

@@ -16,11 +16,15 @@ import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { gasProfile } from "./profile_env.js";
+
+export { gasProfile };
 
 const require = createRequire(import.meta.url);
 
+/** Throws on a GAS_PROFILE that is neither production nor dev (profile_env.js). */
 export function isProduction(env = process.env) {
-  return String(env.GAS_PROFILE || "").trim() === "production";
+  return gasProfile(env) === "production";
 }
 
 function flag(env, key) {
@@ -230,7 +234,13 @@ const REMOVED_SETTINGS = {
   LEMON_CLASSIFY: "every user turn is classified (GAS_SELECTOR picks the classifier)",
   AXIS_TASK: "a session's authority comes from its classified turns, not a launch task",
   AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
+  AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
+  LAYA: "set GAS_SELECTOR=laya to select LAYA",
 };
+
+export function removedSettingKeys() {
+  return Object.keys(REMOVED_SETTINGS);
+}
 
 // Settings GAS reads under another name. The old name is refused rather than
 // read, so no session runs on a value its operator meant for the other.
@@ -247,7 +257,9 @@ export function removedSettingsReasons(env = process.env) {
       .map(([key, why]) => `${key} was removed: ${why}; unset it`),
     ...Object.entries(RENAMED_SETTINGS)
       .filter(([key]) => set(key))
-      .map(([key, now]) => `${key} was renamed ${now}: set ${now}=${String(env[key]).trim()} instead; unset it`),
+      .map(([key, now]) => set(now)
+        ? `${key} was renamed ${now}: ${now} is already set; unset ${key}`
+        : `${key} was renamed ${now}: set ${now}=${String(env[key]).trim()} instead; unset it`),
   ];
 }
 

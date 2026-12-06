@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # GAS on native Windows
 
 Claude Code on Windows, running with every command it runs in a Linux
@@ -131,7 +137,7 @@ value), so another process on the machine cannot move the session's turns. The e
 `tool_gating.env.sh` sets for every launch reaches Claude Code in the VM and
 on the host alike, and `AXIS_WRAP_REQUIRED` stops `start`, as on Linux
 without a wrap: nothing wraps Claude Code in AXIS here. Set these before
-`start`; `claude` uses what `start` computed. `GAS_PROJECT_MEMORY`, `GAS_REGISTRY_HOP` and `GAS_SKILLS` are not on Windows yet: `start` stops when one is set. So does `GAS_DELEGATE=on` without `GAS_DELEGATE_HARNESS`: the default subagent harness is a bash script, which the gateway cannot run on Windows.
+`start`; `claude` uses what `start` computed. `GAS_PROJECT_MEMORY`, `GAS_REGISTRY_HOP` and `GAS_SKILLS` are not on Windows yet: `start` stops when one is set (`GAS_REGISTRY_HOP=on`; its default, `auto`, is off here, whatever the catalog names). So does `GAS_DELEGATE=on` without `GAS_DELEGATE_HARNESS`: the default subagent harness is a bash script, which the gateway cannot run on Windows.
 
 `gas.cmd uninstall` stops everything and deletes `%USERPROFILE%\.gas`
 (lease directories and the ledger included).
@@ -238,7 +244,10 @@ managed device; enterprise policy may forbid virtualization.
   prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build; the guest image is
-  `guest/build-rootfs.sh`'s build on Linux, attached by hand.
+  `guest/build-rootfs.sh`'s build on Linux, attached by hand. A GAS release
+  (`vX.Y.Z`, `.github/workflows/release.yml`) has no Windows archive of its
+  own: on Windows it is that tag's source, whose `artifacts.json` names the
+  `windows-v*` release `install` downloads.
 - **One release per clone.** The helper and guest speak the sandbox protocol
   of the commit that pins them in `artifacts.json`, so `start` refuses an
   installed release this clone does not pin; run `install` after pulling. A

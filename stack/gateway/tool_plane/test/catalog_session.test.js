@@ -86,6 +86,9 @@ test("LEMON_CLASSIFY, AXIS_TASK and AXIS_SELECTOR were removed: a start that set
 
 test("LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: a start that sets the old name is refused, naming the new", () => {
   assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: "  " }), [], "an empty value sets nothing");
+  assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: "keyword", GAS_SELECTOR: "laya" }), [
+    "LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: GAS_SELECTOR is already set; unset LEMON_CLASSIFY_MODE",
+  ]);
   for (const value of ["llm", "keyword", "laya"]) {
     assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: value }), [
       `LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: set GAS_SELECTOR=${value} instead; unset it`,

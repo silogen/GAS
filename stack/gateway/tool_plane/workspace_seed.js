@@ -225,10 +225,10 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 }
 
 /**
- * Seeds each turn lease's directory once, before its first call.
+ * Seeds a turn or catalog child's directory once, before its first call.
  *
  * @param {{ sink: object, stateRoot: string,
- *   executor?: { settle: (leaseId: string, o?: { reason?: string }) =>
+ *   executor?: { settle: (leaseId: string, o?: { reason?: string, keep?: boolean }) =>
  *     Promise<{ current: boolean, inSandbox: boolean, error?: string }> } | null,
  *   record?: (identity: object, seed: object) => void,
  *   log?: (...a: unknown[]) => void }} opts
@@ -241,16 +241,20 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
   const retired = new Set();
   const seeded = new Map();
-  // Lease → the lease its files were copied from, once its seed gave it the
-  // work's files (the work-root when there was nothing to copy).
-  const sources = new Map();
-  // Leases whose seed left them without the work's files, the session
-  // catalog children excepted: those try again on their next call.
+  // Review bases for leases that advanced the checkout. A private snapshot
+  // can copy an active turn; that turn can still change and is not a base.
+  const reviewBases = new Map();
+  // Leases whose seed left them without the work's files.
   const unseeded = new Set();
-  const track = (target, seeding) => {
+  const track = (target, seeding, { retryBusy = false } = {}) => {
     seeded.set(target, seeding);
     seeding.then((s) => {
-      if (unseededReason(s) && seeded.get(target) === seeding) unseeded.add(target);
+      if (seeded.get(target) !== seeding) return;
+      if (unseededReason(s)) unseeded.add(target);
+      else unseeded.delete(target);
+      // No files were copied from a busy source. The failed call is refused,
+      // but a later call to the same child can take a fresh snapshot.
+      if (retryBusy && s?.refused === "source_busy" && !s.carried) seeded.delete(target);
     });
     return seeding;
   };
@@ -293,7 +297,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     return seedRecord;
   }
 
-  async function seed(identity, target, { takeHead = true } = {}) {
+  async function seed(identity, target, { takeHead = true, keepSource = false } = {}) {
     const row = get(target);
     // A root runs in its own directory, which outlives its sessions.
     if (!row?.parent_lease_id) return null;
@@ -316,7 +320,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       seedRecord.refused = refused;
     } else {
       let settled = executor
-        ? await executor.settle(head, { reason: "turn_end" })
+        ? await executor.settle(head, keepSource ? { reason: "catalog_snapshot", keep: true } : { reason: "turn_end" })
         : { current: true, inSandbox: false };
       // Until released, no host call of `head` starts and changes what is copied.
       const release = settled.release ?? (() => {});
@@ -353,7 +357,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
-    else sources.set(target, head);
+    else if (seedRecord.head_advanced) reviewBases.set(target, head);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -391,7 +395,6 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       release();
     }
     if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
-    else sources.set(target, source);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -426,31 +429,38 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       const source = safeLeaseId(from);
       const target = safeLeaseId(to);
       if (!source || !target) return Promise.resolve(null);
-      if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
+      const before = seeded.get(source);
+      // A child that never received a workspace has no private work to
+      // carry. Its successor will seed from the checkout on its first call.
+      if (!before || unseeded.has(source)) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        const copy = before.then((s) => unseededReason(s)
+          ? seed(identity, target, { takeHead: false, keepSource: true })
+          : handover(identity, source, target));
+        track(target, copy.catch((e) => failed(identity, target, e)), { retryBusy: true });
+      }
       return seeded.get(target);
     },
-    /** The lease `leaseId`'s files were seeded from, or null before its seed
-     *  gave it the work's files (or when this seeder did not seed it). */
+    /** The checkout review base, or null for a private copy or unknown base. */
     sourceOf(leaseId) {
-      return sources.get(safeLeaseId(leaseId)) ?? null;
+      return reviewBases.get(safeLeaseId(leaseId)) ?? null;
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {
       return seeded.has(safeLeaseId(leaseId));
     },
-    /** True when `leaseId`'s seed left it without the work's files, so every
-     *  call on it is refused (workspace_not_seeded) and only a new lease,
-     *  seeded again, can run the work. */
+    /** True when the lease is still without its work files after a refusal. */
     refused(leaseId) {
       return unseeded.has(safeLeaseId(leaseId));
     },
     /** Seeds the call's lease once; every call of that lease waits for it.
-     *  Without `takeHead`, the work's head stays where it was. */
-    ensure(identity, { takeHead = true } = {}) {
+     *  Without `takeHead`, the work's head stays where it was.
+     *  With `keepSource`, sync the source without releasing its workspace. */
+    ensure(identity, { takeHead = true, keepSource = false } = {}) {
       const target = safeLeaseId(identity?.lineage?.lease_id);
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
-        track(target, seed(identity, target, { takeHead }).catch((e) => failed(identity, target, e)));
+        track(target, seed(identity, target, { takeHead, keepSource }).catch((e) => failed(identity, target, e)), { retryBusy: keepSource && !takeHead });
       }
       return seeded.get(target);
     },

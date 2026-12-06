@@ -81,6 +81,7 @@ test("a turn lease starts with the previous turn's files; inbox, tmp, .axis-tmp 
       assert.deepEqual(seed.skipped, ["link (symlink)"]);
     }
     assert.equal(readHead(t.stateRoot, root), "T2");
+    assert.equal(s.sourceOf("T2"), "T1", "a successor turn has a checkout review baseline");
     // Once per lease: a later call of T2 does not copy again.
     assert.equal(await s.ensure(t.call("T2")), seed);
     assert.equal(t.records.length, 2);
@@ -190,6 +191,99 @@ test("the head the sandbox ran is synced back before the copy; one that did not 
     assert.equal(busy.source_synced, null);
     assert.equal(readHead(t.stateRoot, root), "T4");
     assert.match(unseededReason(busy), /^source_busy: .*still running/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a catalog child copies a current sandbox snapshot without releasing or replacing its turn", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const turn = t.mint("T1", root);
+    t.mint("C1", turn);
+    t.mint("C2", turn);
+    writeHead(t.stateRoot, root, turn);
+    t.write(turn, "notes.txt", "stale host copy\n");
+    const settles = [];
+    let synced = false;
+    const s = t.seeder({
+      settle: async (id, opts) => {
+        settles.push([id, opts.keep]);
+        if (!synced) return { current: false, inSandbox: true, error: "sync_failed" };
+        t.write(id, "notes.txt", "updated sandbox copy\n");
+        return { current: true, inSandbox: true };
+      },
+    });
+    const options = { takeHead: false, keepSource: true };
+    const refused = await s.ensure(t.call("C1"), options);
+    assert.match(unseededReason(refused), /^source_not_synced:/);
+    assert.equal(t.read("C1", "notes.txt"), null);
+    assert.equal(readHead(t.stateRoot, root), turn);
+
+    synced = true;
+    const copied = await s.ensure(t.call("C2"), options);
+    assert.equal(copied.source_synced, true);
+    assert.equal(t.read("C2", "notes.txt"), "updated sandbox copy\n");
+    assert.equal(readHead(t.stateRoot, root), turn);
+    assert.equal(copied.source_lease_id, turn, "the seed audit still names the source");
+    assert.equal(s.sourceOf("C2"), null, "a live snapshot source is not a checkout review baseline");
+    assert.deepEqual(settles, [[turn, true], [turn, true]]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a child snapshot refuses a busy source but the next call can retry", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const turn = t.mint("T1", root);
+    const child = t.mint("C1", turn);
+    writeHead(t.stateRoot, root, turn);
+    t.write(turn, "notes.txt", "work\n");
+    let busy = true;
+    const s = t.seeder({
+      settle: async () => busy
+        ? { current: false, inSandbox: false, error: "source_busy" }
+        : { current: true, inSandbox: false },
+    });
+    const copy = () => s.ensure(t.call(child), { takeHead: false, keepSource: true });
+    assert.match(unseededReason(await copy()), /^source_busy:/);
+    assert.equal(t.read(child, "notes.txt"), null);
+    busy = false;
+    const copied = await copy();
+    assert.equal(unseededReason(copied), null);
+    assert.equal(s.refused(child), false);
+    assert.equal(t.read(child, "notes.txt"), "work\n");
+    assert.equal(readHead(t.stateRoot, root), turn);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a replacement child only carries work once its predecessor received a workspace", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const before = t.mint("T1", root);
+    const after = t.mint("T2", root);
+    t.mint("C1", before);
+    t.mint("C2", after);
+    t.mint("C3", after);
+    writeHead(t.stateRoot, root, after);
+    t.write(after, "notes.txt", "latest checkout\n");
+    const s = t.seeder();
+    assert.equal(await s.carry("C1", "C2", t.call("C2")), null);
+    assert.equal(s.tracks("C2"), false, "an unopened predecessor leaves no cached empty workspace");
+    const seed = await s.ensure(t.call("C2"), { takeHead: false, keepSource: true });
+    assert.equal(seed.source_lease_id, after);
+    assert.equal(t.read("C2", "notes.txt"), "latest checkout\n");
+    t.write("C2", "notes.txt", "private work\n");
+    const carried = await s.carry("C2", "C3", t.call("C3"));
+    assert.equal(carried.carried, true);
+    assert.equal(t.read("C3", "notes.txt"), "private work\n");
+    assert.equal(readHead(t.stateRoot, root), after);
   } finally {
     await t.cleanup();
   }

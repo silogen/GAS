@@ -12,14 +12,18 @@
 //! * [`terminal`]: an interactive harness's pty, runner -> helper -> one
 //!   attached client, in binary frames.
 //! * [`paths`]: the paths GAS never syncs, which both ends refuse.
+//! * [`service`]: a server in the sandbox, host -> runner -> its socket,
+//!   one connection at a time.
 
 pub mod control;
 pub mod framing;
 pub mod paths;
 pub mod runner;
+pub mod service;
 pub mod terminal;
 
 pub use control::*;
 pub use framing::{read_json_line, write_json_line};
 pub use runner::*;
+pub use service::*;
 pub use terminal::*;
