@@ -832,6 +832,7 @@ export function createUnifiedGateway({
       if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
+      void syncLeaseChannels();
       emitApproval("carried", {
         approval_id: from.approval_id,
         state: from.state,
@@ -850,6 +851,7 @@ export function createUnifiedGateway({
     if (same) {
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
+      void syncLeaseChannels();
       emitDurable({
         sqliteSink: sink,
         fallbackSink: fallback,
@@ -1759,9 +1761,8 @@ export function createUnifiedGateway({
   // its taint to later sessions on the work (shared/work_taint.js). Marked
   // before the call runs, so a call cut short still counts, and after a call
   // whose own result tainted the session (reportRun); a clear and a new taint
-  // start over. `base_lease_id` is the lease the call's lease was seeded
-  // from, whose directory no call writes again: what the approver's diff of
-  // the work's files starts from (work_changes.js). Null when not known.
+  // start over. `base_lease_id` is the checkout's prior head, not an active
+  // turn copied by a private child. Null falls back to the work root.
   function markWrote(envelope, leaseId) {
     if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
     identity.taint.wrote = { lease_id: leaseId ?? null, base_lease_id: seeder.sourceOf(leaseId), turn: currentTurn, at: Date.now() / 1000 };
@@ -2810,7 +2811,9 @@ export function createUnifiedGateway({
     let out = await once();
     if (out.event?.block_reason === "authority_changed") {
       if (!channelLeaseId) {
-        if (readmitTurn()) out = await once();
+        const retry = readmitTurn();
+        await leaseChannelSync;
+        if (retry) out = await once();
       } else if (identity.catalogAdmit?.authorities?.some((a) => a.mint && a.lease_id === channelLeaseId)) {
         // Reconcile the current catalog, but never replay a channel-
         // bound call or move it onto a different lease.
@@ -2877,9 +2880,10 @@ export function createUnifiedGateway({
       identity.catalogAdmit = {
         ...identity.catalogAdmit,
         authorities: identity.catalogAdmit.authorities.map((a) => {
-          if (to.has(a?.lease_id)) return { ...a, lease_id: to.get(a.lease_id) };
-          if (ended.has(a?.lease_id)) return { ...a, mint: false, lease_id: null, reason: `authority_${ended.get(a.lease_id)}` };
-          return a;
+          if (!a?.mint) return a;
+          const replacement = to.get(a.lease_id);
+          if (replacement) return { ...a, lease_id: replacement };
+          return { ...a, mint: false, lease_id: null, reason: `authority_${ended.get(a.lease_id) ?? "not_carried"}` };
         }),
       };
       void syncLeaseChannels();

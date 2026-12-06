@@ -388,7 +388,11 @@ test("a failed channel bind does not prevent a sibling channel and is visible in
     };
     assert.equal(await channelError(), "lease_channel_unavailable");
     await rm(failed, { recursive: true });
-    await gw.bindLeaseChannels(ch);
+    const turn = gw.identity.turnLeaseId;
+    await gw.classifyRequest({
+      messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Run the checks again" }],
+    });
+    assert.equal(gw.identity.turnLeaseId, turn, "the next turn kept the same lease");
     assert.equal(statSync(failed).isSocket(), true);
     assert.equal(await channelError(), undefined);
   } finally {
@@ -444,6 +448,70 @@ test("a changed catalog channel stays refused and the gateway reconciles its soc
     assert.equal(result.event.lease_id, "L102");
     assert.equal(existsSync(old), false);
     assert.equal(existsSync(sibling), true);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("replacing a parent removes its already-revoked child's channel", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-parent-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  writeFileSync(catalog, JSON.stringify(data));
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "parent-change", { AXIS_CATALOG: catalog }), exec: okExec });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = gw.identity.turnLeaseId;
+    const retired = leaseChannelSock(ch, "L102");
+    assert.equal(existsSync(retired), true);
+    assert.equal(gw.sink.applyLeaseCommand({ command_id: "revoke-investigation", op: LEASE_OP.revoke, lease_id: "L102" }).ok, true);
+    data.rows.find((row) => row.label === "Testing").envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    await gw.runTool("echo status");
+    assert.ok(gw.identity.turnLeaseId && gw.identity.turnLeaseId !== before, "the turn received a replacement");
+    assert.equal(existsSync(retired), false);
+    const child = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Investigation");
+    assert.equal(child.mint, false);
+    assert.equal(child.lease_id, null);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a replacement child channel is used only by a separate request", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-child-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  const row = data.rows.find((r) => r.label === "Investigation");
+  row.envelope = "ExecuteLocal";
+  writeFileSync(catalog, JSON.stringify(data));
+  const env = turnEnv(dir, "child-change", { AXIS_CATALOG: catalog, AXIS_CATALOG_LEASE_MAP: "" });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const child = () => gw.identity.catalogAdmit.authorities.find((a) => a.label === row.label).lease_id;
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = child();
+    assert.ok(before);
+    row.envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    const refused = await gw.runTool("echo status", undefined, null, undefined, before);
+    assert.equal(refused.ran, false);
+    assert.equal(refused.event.lease_id, before);
+    const after = child();
+    assert.ok(after && after !== before);
+    assert.equal(existsSync(leaseChannelSock(ch, before)), false);
+    assert.equal(existsSync(leaseChannelSock(ch, after)), true);
+    const accepted = await gw.runTool("echo status", undefined, null, undefined, after);
+    assert.equal(accepted.ran, true);
+    assert.equal(accepted.event.lease_id, after);
   } finally {
     await gw.close();
     await rm(dir, { recursive: true, force: true });

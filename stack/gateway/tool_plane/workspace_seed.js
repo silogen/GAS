@@ -241,15 +241,20 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
   const retired = new Set();
   const seeded = new Map();
-  // Lease → the lease its files were copied from, once its seed gave it the
-  // work's files (the work-root when there was nothing to copy).
-  const sources = new Map();
+  // Review bases for leases that advanced the checkout. A private snapshot
+  // can copy an active turn; that turn can still change and is not a base.
+  const reviewBases = new Map();
   // Leases whose seed left them without the work's files.
   const unseeded = new Set();
-  const track = (target, seeding) => {
+  const track = (target, seeding, { retryBusy = false } = {}) => {
     seeded.set(target, seeding);
     seeding.then((s) => {
-      if (unseededReason(s) && seeded.get(target) === seeding) unseeded.add(target);
+      if (seeded.get(target) !== seeding) return;
+      if (unseededReason(s)) unseeded.add(target);
+      else unseeded.delete(target);
+      // No files were copied from a busy source. The failed call is refused,
+      // but a later call to the same child can take a fresh snapshot.
+      if (retryBusy && s?.refused === "source_busy") seeded.delete(target);
     });
     return seeding;
   };
@@ -352,7 +357,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
-    else sources.set(target, head);
+    else if (seedRecord.head_advanced) reviewBases.set(target, head);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -390,7 +395,6 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       release();
     }
     if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
-    else sources.set(target, source);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -428,18 +432,15 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
       return seeded.get(target);
     },
-    /** The lease `leaseId`'s files were seeded from, or null before its seed
-     *  gave it the work's files (or when this seeder did not seed it). */
+    /** The checkout review base, or null for a private copy or unknown base. */
     sourceOf(leaseId) {
-      return sources.get(safeLeaseId(leaseId)) ?? null;
+      return reviewBases.get(safeLeaseId(leaseId)) ?? null;
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {
       return seeded.has(safeLeaseId(leaseId));
     },
-    /** True when `leaseId`'s seed left it without the work's files, so every
-     *  call on it is refused (workspace_not_seeded) and only a new lease,
-     *  seeded again, can run the work. */
+    /** True when the lease is still without its work files after a refusal. */
     refused(leaseId) {
       return unseeded.has(safeLeaseId(leaseId));
     },
@@ -450,7 +451,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       const target = safeLeaseId(identity?.lineage?.lease_id);
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
-        track(target, seed(identity, target, { takeHead, keepSource }).catch((e) => failed(identity, target, e)));
+        track(target, seed(identity, target, { takeHead, keepSource }).catch((e) => failed(identity, target, e)), { retryBusy: keepSource && !takeHead });
       }
       return seeded.get(target);
     },

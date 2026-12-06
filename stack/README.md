@@ -102,9 +102,11 @@ with a stdio host, run the unified gateway and connect it through the bridge.
 
 In the unified gateway, a catalog child starts from a private copy of the
 project head. Only the turn's own lease advances that head, so put changes
-you want `gas project pull` to bring back on the turn lease. A child socket
-that cannot open is marked `channel_error: "lease_channel_unavailable"` in
-`session_info` on the main MCP endpoint; the other child sockets still open.
+you want `gas project pull` to bring back on the turn lease. A busy checkout
+refuses the child's snapshot for that call; a later call can retry. A child
+socket that cannot open is marked `channel_error: "lease_channel_unavailable"`
+in `session_info` on the main MCP endpoint. Other child sockets still open,
+and the next turn that keeps the lease retries the failed bind.
 
 ## The two-plane model
 

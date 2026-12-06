@@ -81,6 +81,7 @@ test("a turn lease starts with the previous turn's files; inbox, tmp, .axis-tmp 
       assert.deepEqual(seed.skipped, ["link (symlink)"]);
     }
     assert.equal(readHead(t.stateRoot, root), "T2");
+    assert.equal(s.sourceOf("T2"), "T1", "a successor turn has a checkout review baseline");
     // Once per lease: a later call of T2 does not copy again.
     assert.equal(await s.ensure(t.call("T2")), seed);
     assert.equal(t.records.length, 2);
@@ -225,7 +226,37 @@ test("a catalog child copies a current sandbox snapshot without releasing or rep
     assert.equal(copied.source_synced, true);
     assert.equal(t.read("C2", "notes.txt"), "updated sandbox copy\n");
     assert.equal(readHead(t.stateRoot, root), turn);
+    assert.equal(copied.source_lease_id, turn, "the seed audit still names the source");
+    assert.equal(s.sourceOf("C2"), null, "a live snapshot source is not a checkout review baseline");
     assert.deepEqual(settles, [[turn, true], [turn, true]]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a child snapshot refuses a busy source but the next call can retry", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const turn = t.mint("T1", root);
+    const child = t.mint("C1", turn);
+    writeHead(t.stateRoot, root, turn);
+    t.write(turn, "notes.txt", "work\n");
+    let busy = true;
+    const s = t.seeder({
+      settle: async () => busy
+        ? { current: false, inSandbox: false, error: "source_busy" }
+        : { current: true, inSandbox: false },
+    });
+    const copy = () => s.ensure(t.call(child), { takeHead: false, keepSource: true });
+    assert.match(unseededReason(await copy()), /^source_busy:/);
+    assert.equal(t.read(child, "notes.txt"), null);
+    busy = false;
+    const copied = await copy();
+    assert.equal(unseededReason(copied), null);
+    assert.equal(s.refused(child), false);
+    assert.equal(t.read(child, "notes.txt"), "work\n");
+    assert.equal(readHead(t.stateRoot, root), turn);
   } finally {
     await t.cleanup();
   }
