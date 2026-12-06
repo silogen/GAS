@@ -23,7 +23,13 @@ CHANNEL_DIR=/run/gas-channel
 KEPT_MARK="# Kept across re-runs: the --env settings, and lines added below this one."
 
 # $1: an env file; $2: a key. Its value as systemd reads it (the last line).
-env_last(){ sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
+env_last(){ sed -n "s/^[[:blank:]]*$2[[:blank:]]*=[[:blank:]]*//p" "$1" 2>/dev/null | tail -1; }
+
+# The installer writes one assignment per line. Reject ambiguous CLI keys
+# before checking which settings the operator is allowed to set.
+env_assignment_ok(){
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
 
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
@@ -48,6 +54,24 @@ reserved_env(){
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+# Settings GAS no longer reads (shared/gas_profile.js): the gateway refuses to
+# start while one is set. Tests keep this list in sync with startup validation.
+REMOVED_ENV_KEYS=(LEMON_CLASSIFY AXIS_TASK AXIS_SELECTOR AXIS_SUBAGENT_TASK LAYA)
+removed_env(){
+  case " ${REMOVED_ENV_KEYS[*]} " in
+    *" ${1%%=*} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+removed_env_notice(){
+  case "${1%%=*}" in
+    LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;
+    AXIS_SELECTOR) echo "removed from GAS; use GAS_SELECTOR to choose the classifier" ;;
+    *) echo "removed from GAS; each user turn is classified" ;;
   esac
 }
 
@@ -168,13 +192,15 @@ model_id_ok(){
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
 }
 
-# The value the last --env $1=... gives, or nothing.
+# The value the last --env $1=... gives, or nothing. Trim blank padding
+# outside the value, as systemd does; keep the contents within quotes.
 extra_env_value(){
   local kv v=""
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
   done
-  printf '%s' "$v"
+  v="${v#"${v%%[![:blank:]]*}"}"
+  printf '%s' "${v%"${v##*[![:blank:]]}"}"
 }
 
 # Why the --env settings cannot go together, or nothing. GAS_HARNESS_TOOLS=
@@ -340,10 +366,12 @@ kept_env(){
   awk -v mark="$KEPT_MARK" -v owned="$(installer_keys | tr '\n' ' ')" -v servers="$ETC/mcp-servers.json" '
     BEGIN { n = split(owned, o, " "); for (i = 1; i <= n; i++) own[o[i]] = 1 }
     $0 == mark { below = 1; marked = 1; next }
-    /^[A-Za-z_][A-Za-z0-9_]*=/ {
-      k = substr($0, 1, index($0, "=") - 1)
+    /^[[:blank:]]*[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/ {
+      eq = index($0, "=")
+      k = substr($0, 1, eq - 1)
+      sub(/^[[:blank:]]+/, "", k); sub(/[[:blank:]]+$/, "", k)
       if (!(k in seen)) keys[++count] = k
-      seen[k]++; last[k] = $0
+      seen[k]++; last[k] = k substr($0, eq)
       if (below) mine[k] = 1
     }
     END {

@@ -32,7 +32,15 @@ import {
   normalizeEnvelope,
   verifyEnvelopePolicyDigest,
 } from "../shared/envelope_policy.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { isProduction, removedSettingsReasons } from "../shared/gas_profile.js";
+
+// The sub-session's connector refuses these settings too. Check them before
+// the broker commits a lease for a session that cannot start.
+const retired = removedSettingsReasons();
+if (retired.length) {
+  console.error(`mint_child_lease: refused to start: ${retired.join("; ")}`);
+  process.exit(2);
+}
 
 const parent = String(process.env.AXIS_PARENT_LEASE_ID || "").trim();
 const campaign = String(process.env.AXIS_CAMPAIGN_ID || "").trim() || parent;

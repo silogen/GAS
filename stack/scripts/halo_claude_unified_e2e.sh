@@ -9,6 +9,8 @@
 # each turn in memory and mints the per-turn child lease in the same process.
 # Proves the unified architecture end-to-end with the same per-turn claims.
 set -uo pipefail
+# Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,7 +42,7 @@ FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 MCP_TOKEN="tok-$(date +%s)-$$"   # bearer token for the hardened /mcp endpoint
 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 \
-GATEWAY_PORT=13400 LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
+GATEWAY_PORT=13400 LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
 LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" \
 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" \
 FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \

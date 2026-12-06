@@ -330,7 +330,6 @@ async function runSession({ task, arm, repeat, cfg, args }) {
     GATEWAY_MCP_TOKEN: mcpToken,
     GATEWAY_BIND: "127.0.0.1",
     GATEWAY_PORT: String(port),
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_FORCE_FRONTIER: "1",
     FRONTIER_UPSTREAM: cfg.frontier.upstream,

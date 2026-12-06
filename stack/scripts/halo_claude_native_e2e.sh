@@ -250,12 +250,15 @@ LEDGER=(python3 "$D/ledger.py" "$AUDIT_DB" "$AXIS_STATE_ROOT")
 
 echo "=== N2: Claude Code's own Write, Edit and rewind on its view, through the gateway ==="
 _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
+# The guest Claude asks for this model too (MODEL, tool_gating.env.sh): its
+# own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" MODEL="${MODEL:-$CLAUDE_MODEL}"
 # Keyword classification gives "run the build" a Testing turn (ExecuteLocal),
 # whose lease can write; the prompts name nothing Remediation's keywords
 # match (write, create, edit, change...), which an approver would hold, and
 # a turn that writes names nothing Investigation's match (read, cat, look...),
 # whose ReadOnly lease refuses every write.
-FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
+FRONT_ENV=(LEMON_CLASSIFY_MODE=keyword LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   FRONTIER_AUTH_HEADER="${_hdr%%:*}" FRONTIER_AUTH_KEY="${_hdr#*: }"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')

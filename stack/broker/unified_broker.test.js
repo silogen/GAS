@@ -61,7 +61,6 @@ test("the unified gateway admits through the broker process and never opens the 
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-broker",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
     AXIS_JEV_REPLAY: replay,
   };
   const contexts = [];
@@ -140,7 +139,6 @@ test("a subagent's gateway mints its turns under its own lease: never wider, and
     AXIS_PARENT_LEASE_ID: turn,
     AXIS_CAMPAIGN_ID: root,
     AXIS_ENVELOPE: "ReadOnly",
-    LEMON_CLASSIFY: "on",
     AXIS_JEV_REPLAY: replay,
   };
   const gw = createUnifiedGateway({ env, exec: async () => ok });
@@ -195,7 +193,6 @@ test("through a broker with an approver socket, an approved turn and its approve
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: `gw-approval-${records}`,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
         LEMON_CLASSIFY_MODE: "keyword",
         APPROVER_GATEWAY_SOCKET: sockets.gateway,
       },
@@ -259,7 +256,6 @@ test("through a broker with an approver socket, a pick the cross-check did not c
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-crosscheck",
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       APPROVER_GATEWAY_SOCKET: sockets.gateway,
@@ -306,7 +302,6 @@ test("through a broker with an approver socket, a plan-first turn on a row that 
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: `gw-plan-${records}-${needs}`,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
         LEMON_CLASSIFY_MODE: "keyword",
         GAS_PLANNING: "on",
         GAS_PLAN_FIRST: "on",
@@ -383,7 +378,6 @@ test("through a broker with an approver socket, the developer's own approval of 
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: session,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
         LEMON_CLASSIFY_MODE: "keyword",
         GAS_PLANNING: "on",
         GAS_PLAN_FIRST: "on",

@@ -912,17 +912,6 @@ from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
 files.
 
-A session with no turn leases (`LEMON_CLASSIFY=off`) records one for each
-catalog child its `AXIS_TASK` minted, at that child's first call:
-`source_lease_id` is the work's head, or the work-root when that head is
-another work's. `head_advanced` is true only for the one child whose envelope
-may change files, which holds the work's edits from then on; a ReadOnly child
-never takes the head. For the child that takes the head, a head that is no
-longer ACTIVE is refused (`source_lost`, `source_not_active`), as for a turn
-lease, and stays the head. A ReadOnly child is seeded from the work-root
-instead, so its `source_lease_id` is the work-root. A refused seed is recorded
-again at the child's next call, which tries again.
-
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
 A developer's checkout came into the work-root at the session door, or files
@@ -979,8 +968,9 @@ closed it) and `github_app_permission` (the installation lacks
 
 ### 3.10 `axis.catalog.admit`
 
-Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):
-which roles the selector proposed and what the broker minted for them.
+Turn admission of catalog roles (`tool_plane/catalog_session.js`): which roles
+the selector proposed for a user turn and what the broker minted for them under
+the turn's lease. A session is never admitted at its start.
 `parent_lease_id` (the lease the children hang off), `campaign_id`,
 `task_digest`, `task_source`, `jev_source`, `replay`, `live`, and
 `authorities`, one per role: `role_id`, `label`, `action`, `mint`, `lease_id`

@@ -182,7 +182,6 @@ async function runScenario(sc, { cfg, model }) {
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: env0.AXIS_STATE_ROOT || join(dir, "state"),
     AXIS_SESSION: `live-${sc.id}-${Date.now()}`,
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: env0.LEMON_CLASSIFY_MODE || "llm",
     GAS_POLICY_ENGINES: env0.GAS_POLICY_ENGINES || (env0.DEFENSECLAW_TOKEN_FILE ? "defenseclaw,amd" : "amd"),
     AXIS_POLICY: env0.AXIS_POLICY || join(STACK, "platforms/halo/axis-policy-readonly.yaml"),

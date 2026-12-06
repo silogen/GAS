@@ -171,8 +171,6 @@ export function productionGuard(env = process.env) {
     return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
   const reasons = [];
-  if (env.LEMON_CLASSIFY === "off") reasons.push("LEMON_CLASSIFY=off");
-
   const mode = selectorSetting(env) || "llm";
   if (mode === "keyword") reasons.push("keyword selector");
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
@@ -224,6 +222,32 @@ export function productionGuard(env = process.env) {
   if (pin.abort) reasons.push(`catalog pin ${pin.reason}`);
 
   return { ok: reasons.length === 0, reasons, selector: mode };
+}
+
+// Settings GAS no longer reads. Every user turn is classified, so a session
+// that names one is refused rather than run without what it asked for.
+const REMOVED_SETTINGS = {
+  LEMON_CLASSIFY: "every user turn is classified (GAS_SELECTOR picks the classifier)",
+  AXIS_TASK: "a session's authority comes from its classified turns, not a launch task",
+  AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
+  AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
+  LAYA: "set GAS_SELECTOR=laya to select LAYA",
+};
+
+export function removedSettingKeys() {
+  return Object.keys(REMOVED_SETTINGS);
+}
+
+/** @returns {string[]} one reason per removed setting `env` still sets. */
+export function removedSettingsReasons(env = process.env) {
+  return Object.entries(REMOVED_SETTINGS)
+    .filter(([key]) => String(env[key] ?? "").trim() !== "")
+    .map(([key, why]) => `${key} was removed: ${why}; unset it`);
+}
+
+export function assertNoRemovedSettings(env = process.env) {
+  const reasons = removedSettingsReasons(env);
+  if (reasons.length) throw new Error(`refused to start: ${reasons.join("; ")}`);
 }
 
 /**

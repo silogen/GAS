@@ -137,7 +137,6 @@ async function main() {
       AXIS_USER: "probe",
       AXIS_WORKSPACE: run,
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",

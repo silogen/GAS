@@ -10,6 +10,8 @@
 # lease per turn at the classified envelope. Proves: a new user prompt -> a new
 # lease + envelope + signed policy, enforced by real AXIS.
 set -uo pipefail
+# Claude asks for this model too: its own default is not the one FRONTIER_MODEL sends upstream.
+CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +46,7 @@ JSON
 # --- start the inference proxy: classify per turn (keyword), forward to gateway ---
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
-LEMON_PROXY_PORT=13399 LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword \
+LEMON_PROXY_PORT=13399 LEMON_CLASSIFY_MODE=keyword \
 LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" \
 FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}" \
 FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \

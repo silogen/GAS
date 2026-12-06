@@ -38,7 +38,6 @@ async function withGateway(fn) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {

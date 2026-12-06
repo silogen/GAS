@@ -41,7 +41,6 @@ async function withGateway(fn, { commands = [] } = {}) {
     AXIS_SESSION: "lineage-1",
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: api.url,
     LEMON_TRANSLATE_LOCAL: "0",

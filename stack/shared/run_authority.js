@@ -204,8 +204,8 @@ export function resolveRunAuthority({
   }
 
   // The turn lease was minted for this row too, with its envelope and egress,
-  // and it holds the work; the catalog child beside it is not seeded with the
-  // work. A claim for the turn's own row acts on the turn lease, as an
+  // and it holds the project head; the catalog child has its own files.
+  // A claim for the turn's own row acts on the turn lease, as an
   // unbound call does, while that child is still ACTIVE. Once it is revoked
   // the claim stays on the child, so the refusal is the child's.
   const child = typeof leaseGet === "function" ? leaseGet(minted.lease_id) : null;

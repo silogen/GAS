@@ -109,6 +109,80 @@ test("a subagent spawned with GAS_BROKER_SOCKET gets its lease from the broker, 
   assert.equal(admitted.receipt.lease_id, lease);
 });
 
+test("a removed setting refuses the connector and refuses a subagent launch before minting", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ExecuteLocal);
+  const auditDb = join(dir, "audit.db");
+  const env = {
+    GAS_LAYOUT: "user",
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: auditDb,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_WORKSPACE: dir,
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+    LEMON_CLASSIFY: "on",
+  };
+  const connector = join(SCRIPTS, "../gateway/tool_plane/server.js");
+  const direct = await run(process.execPath, [connector], env);
+  assert.equal(direct.code, 2, direct.stderr);
+  assert.match(direct.stderr, /LEMON_CLASSIFY was removed/);
+
+  const spawned = await run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", process.execPath, connector], env);
+  assert.equal(spawned.code, 2, spawned.stderr);
+  assert.match(spawned.stderr, /LEMON_CLASSIFY was removed/);
+  const db = b.db();
+  try {
+    assert.deepEqual(db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id = ?").all(turn), []);
+  } finally { db.close(); }
+  assert.equal(existsSync(auditDb), false, "refusal leaves no local ledger either");
+});
+
+test("a sourced launcher propagates a refusal and preserves its caller's identity", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const dir = tempDir(t);
+  const result = await run("bash", ["-c", `
+    unset AXIS_SUBAGENT_TASK
+    AXIS_SUBAGENT_TASK=Inspect
+    if source "$1"; then status=0; else status=$?; fi
+    printf '%s\\n' "$status" "$AXIS_LEASE_ID" "$AXIS_SESSION" "$AXIS_ENVELOPE" "$GATEWAY_MCP_TOKEN"
+  `, "bash", join(SCRIPTS, "spawn_subagent_session.sh")], {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: "L-parent",
+    AXIS_LEASE_ID: "L-parent",
+    AXIS_SESSION: "s-parent",
+    AXIS_ENVELOPE: "ExecuteLocal",
+    GATEWAY_MCP_TOKEN: "parent-test-token",
+    GAS_BROKER_SOCKET: join(dir, "no-broker.sock"),
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /AXIS_SUBAGENT_TASK was removed/);
+  assert.equal(result.stdout, "2\nL-parent\ns-parent\nExecuteLocal\nparent-test-token\n");
+});
+
+test("a sourced launcher refuses before minting if it cannot replace the parent's token", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const dir = tempDir(t);
+  const result = await run("bash", ["-c", `
+    readonly GATEWAY_MCP_TOKEN
+    node() {
+      if [ "$1" = -e ]; then command node "$@"; else echo "unexpected mint" >&2; return 2; fi
+    }
+    if source "$1"; then exit 99; fi
+    printf '%s\\n' "$AXIS_LEASE_ID" "$GATEWAY_MCP_TOKEN"
+  `, "bash", join(SCRIPTS, "spawn_subagent_session.sh")], {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: "L-parent",
+    AXIS_LEASE_ID: "L-parent",
+    AXIS_ENVELOPE: "ExecuteLocal",
+    GATEWAY_MCP_TOKEN: "parent-test-token",
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /GATEWAY_MCP_TOKEN: readonly/);
+  assert.doesNotMatch(result.stderr, /unexpected mint/);
+  assert.equal(result.stdout, "L-parent\nparent-test-token\n");
+});
+
 test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
   const b = await startBroker(t);
   const dir = tempDir(t);
