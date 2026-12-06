@@ -71,7 +71,7 @@ export function subagentTimeout(cfg, now = Date.now()) {
   return left >= MIN_SUBAGENT_MS ? Math.min(cfg.timeoutMs, left) : null;
 }
 
-// The parent session's own: its identity and lease, its launcher's task and
+// The parent session's own: its identity and lease, its launcher's
 // conversation, its listener and token, its session door, the outside MCP
 // servers it runs, and the terminal its developer attaches to. A subagent's
 // gateway with the door would wait for a start there that never comes, and
@@ -88,7 +88,6 @@ const PARENT_ONLY = [
   "AXIS_ENVELOPE",
   "AXIS_NEW_WORK",
   "AXIS_COMPLETE",
-  "AXIS_TASK",
   "GAS_HARNESS_CONVERSATION_ID",
   "GATEWAY_PORT",
   "GATEWAY_MCP_TOKEN",
@@ -129,13 +128,16 @@ export function subagentGatewayEnv(env, { session, parentSession, lease, parentL
 const HARNESS_KEEP = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "NVM_DIR", "SHELL", "TERM"];
 
 /** The env a subagent's harness runs with: where its gateway is, what it was
- *  asked, its level and whether its gateway offers delegate. None of the
- *  gateway's credentials. */
-export function harnessEnv(env, { baseUrl, mcpUrl, token, task, session, lease, depth = 1, canDelegate = false, model = null }) {
+ *  asked, its level, whether its gateway offers delegate, and whether it
+ *  serves the file tools and install_packages, so the harness's allow list
+ *  and GAS's prompt name what it serves. None of the gateway's credentials. */
+export function harnessEnv(env, { baseUrl, mcpUrl, token, task, session, lease, depth = 1, canDelegate = false, model = null, fileTools = false, installPackages = false }) {
   const out = {};
   for (const key of HARNESS_KEEP) if (env[key] !== undefined) out[key] = env[key];
   return {
     ...out,
+    GAS_FILE_TOOLS: fileTools ? "on" : "off",
+    GAS_REGISTRY_HOP: installPackages ? "on" : "off",
     GAS_SUBAGENT_BASE_URL: baseUrl,
     GAS_SUBAGENT_MCP_URL: mcpUrl,
     GAS_SUBAGENT_MCP_TOKEN: token,

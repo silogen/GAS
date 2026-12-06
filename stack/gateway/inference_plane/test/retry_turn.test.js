@@ -48,7 +48,6 @@ async function withProxy(fn) {
     env: {
       LEMON_UPSTREAM: local.url,
       LEMON_TRANSLATE_LOCAL: "0",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       LLM_SESSION: "retry-turn",
       AXIS_TRACE_STATE: join(dir, "trace.json"),

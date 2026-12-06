@@ -178,6 +178,11 @@ export class BrokerRemote {
     return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
   }
 
+  commitServiceStart({ identity, service_sha256 } = {}) {
+    const r = this.#write("commitServiceStart", { identity: identityToWire(identity), service_sha256 });
+    return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
+  }
+
   attachTerminal(args = {}) {
     return this.#write("terminal.attach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
   }
@@ -372,6 +377,10 @@ export class RemoteLedger {
 
   publishGrant(command_id) {
     return command_id ? this.call("grant.get", { command_id })?.result ?? null : null;
+  }
+
+  lastAppliedPush({ campaign_id, repo, ref } = {}) {
+    return campaign_id && repo && ref ? this.call("push.last", { campaign_id, repo, ref })?.result ?? null : null;
   }
 
   campaignPublishExport(campaign_id, repo = "") {

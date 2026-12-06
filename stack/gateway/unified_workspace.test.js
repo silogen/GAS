@@ -120,7 +120,6 @@ async function fixture(extra = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-work-1",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",

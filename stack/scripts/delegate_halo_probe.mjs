@@ -142,7 +142,6 @@ async function main() {
       AXIS_SESSION: "probe-parent",
       AXIS_USER: "probe",
       GAS_POLICY_ENGINES: "none",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       LEMON_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
       LEMON_TRANSLATE_LOCAL: "0",

@@ -42,9 +42,12 @@ ref="$(git -C "$ROUTER_REPO_DIR" rev-parse HEAD)"
 stamp="$ROUTER_REPO_DIR/bin/.built-$ref-loopback"
 
 # `make build` builds candle for CPU when nvcc is absent, then the Go router.
+# Its Go link and start_router.sh find the bindings' libraries in each
+# *-binding/target/release, so the build ignores any CARGO_TARGET_DIR
+# (env.sh sets one in a release).
 if [ ! -x "$ROUTER_REPO_DIR/bin/router" ] || [ ! -e "$stamp" ]; then
   say "building router $ROUTER_REF (Rust bindings + Go; 10-20 min on first build)"
-  ( cd "$ROUTER_REPO_DIR" && env -u CI make build )
+  ( cd "$ROUTER_REPO_DIR" && env -u CI -u CARGO_TARGET_DIR make build )
   rm -f "$ROUTER_REPO_DIR"/bin/.built-* && touch "$stamp"
 else say "router $ROUTER_REF present"; fi
 

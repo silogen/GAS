@@ -77,7 +77,7 @@ import {
   withNativeFileTools,
 } from "../../shared/ingress.js";
 import { toolNaming, userText } from "../../shared/harness_profile.js";
-import { assertSessionSeam, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
+import { assertNoRemovedSettings, assertSessionSeam, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { createReleaseGate, refusalMessage } from "../../shared/harness_release.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
@@ -210,6 +210,7 @@ export function createInferenceProxy({
   nativeSync = null,
   onNativeCalls = null,
 } = {}) {
+  assertNoRemovedSettings(env);
   assertSessionSeam(env);
   assertIngressReadable(env);
   const cfg = {
@@ -221,7 +222,6 @@ export function createInferenceProxy({
     forceFrontier: env.LEMON_FORCE_FRONTIER === "1",
     routerClassifyInput: env.LEMON_ROUTER_CLASSIFY_INPUT === "last_user" ? "last_user" : "full",
     routerClassifyTimeoutMs: Number(env.ROUTER_CLASSIFY_TIMEOUT_MS || 0) || undefined,
-    classifyEnabled: env.LEMON_CLASSIFY === "on",
     translateLocal: env.LEMON_TRANSLATE_LOCAL === "1",
     lemonadeOpenAIPath: env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions",
     localModel: env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF",
@@ -777,7 +777,7 @@ export function createInferenceProxy({
     // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
     // in-memory seam). Classify the LAST user message, not the full prompt (whose
     // harness boilerplate would drown out the user's ask). Fail-closed.
-    if (cfg.classifyEnabled && newTurn) {
+    if (newTurn) {
       try {
         const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });

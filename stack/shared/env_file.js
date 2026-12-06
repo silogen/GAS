@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-/** KEY=VALUE lines as systemd reads an EnvironmentFile install_service_accounts.sh
- *  writes: a later line wins, and a value wholly in single quotes is taken as
- *  it stands without them (HARNESS_ARGV, whose JSON has double quotes, which
- *  systemd would read as quoting). */
+/** Single-line assignments from the installer's EnvironmentFile. Ignore
+ *  whitespace around the key, let the last assignment win, and preserve
+ *  the contents of a single-quoted value (e.g. HARNESS_ARGV's JSON). */
 export function parseEnvFile(text) {
   const env = {};
   for (const line of String(text).split(/\r?\n/)) {
-    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    const m = line.match(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$/);
     if (!m) continue;
-    const quoted = m[2].match(/^'([^']*)'$/);
+    const quoted = m[2].match(/^[ \t]*'([^']*)'[ \t]*$/);
     env[m[1]] = quoted ? quoted[1] : m[2];
   }
   return env;

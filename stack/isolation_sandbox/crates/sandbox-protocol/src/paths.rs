@@ -7,8 +7,8 @@
 //! tools execute code: everything in a `.git` directory but objects, refs,
 //! logs, the index and HEAD-like files (so no hooks, config, `commondir` or
 //! modules), a `.git` file (a `gitdir:` redirect), direnv, agent or editor
-//! configs that start commands, the registry hop's virtual environments, and
-//! Python bytecode.
+//! configs that start commands, the registry hop's virtual environments,
+//! `node_modules` directories, and Python bytecode.
 
 use std::{
     ffi::OsStr,
@@ -55,6 +55,13 @@ fn is_virtual_env(part: &str) -> bool {
     part == ".venv" || part.starts_with(".venv-")
 }
 
+/// Installed JavaScript packages: host `node`, `npm test` and editors run
+/// their code (`.bin`, install output, `require` from the project), so what
+/// the sandbox installed or changed there never reaches the host.
+fn is_node_modules(part: &str) -> bool {
+    part == "node_modules"
+}
+
 /// A Python bytecode file (`*.pyc`, `*.pyo`; refused in `__pycache__` too):
 /// host Python runs an unchecked hash-based `.pyc` in place of the source
 /// beside it, whatever the source says, and a lone `mod.pyc` where no
@@ -82,7 +89,10 @@ pub fn is_refused_path(path: &Path) -> bool {
         return true;
     }
     parts.iter().any(|part| {
-        TOOL_CONFIG_DIRS.contains(&part.as_str()) || is_virtual_env(part) || part == "__pycache__"
+        TOOL_CONFIG_DIRS.contains(&part.as_str())
+            || is_virtual_env(part)
+            || is_node_modules(part)
+            || part == "__pycache__"
     })
         || parts
             .windows(2)

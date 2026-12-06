@@ -22,7 +22,7 @@ import { FACTS_COMMAND, FACTS_MARKER, INSTALLED_MARKER } from "../shared/registr
 import { fakeIndex, sha256Hex, wheel } from "../shared/registry/test_fixtures.js";
 import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
 import { harnessConfigDir } from "../shared/work_conversation.js";
-import { createRegistryTool, packageApprovalKey, restoreArgs } from "./registry_tool.js";
+import { createRegistryTool, ecosystemOf, packageApprovalKey, restoreArgs } from "./registry_tool.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
 import { SqliteEventSink } from "./tool_plane/sqlite_events.js";
 
@@ -186,6 +186,32 @@ test("no lease with a registry claim: refused, and recorded", async () => {
   );
 });
 
+test("a package-lock.json goes to the turn's npm registry claim, never the PyPI one", async () => {
+  assert.deepEqual(
+    [
+      { lockfile: "web/package-lock.json" },
+      { lockfile: "package-lock.json" },
+      { lockfile: "requirements.txt" },
+      { packages: ["requests"] },
+      { ecosystem: "npm", packages: ["is-odd"] },
+      { ecosystem: "pypi", lockfile: "package-lock.json" },
+      { ecosystem: "cargo", packages: ["serde"] },
+    ].map(ecosystemOf),
+    ["npm", "npm", "pypi", "pypi", "npm", "pypi", "unknown"],
+  );
+  await world(async ({ tool, rows, idx }) => {
+    assert.match(await tool.installPackages({ lockfile: "package-lock.json" }), /no lease this turn carries a registry route for npm/);
+    assert.match(await tool.installPackages({ ecosystem: "npm", packages: ["is-odd"] }), /no lease this turn carries a registry route for npm/);
+    assert.match(await tool.installPackages({ ecosystem: "cargo", packages: ["serde"] }), /no lease this turn carries a registry route for unknown/);
+    assert.deepEqual(rows().map((r) => [r.decision, r.reason, r.ecosystem]), [
+      ["refused", "no_registry_lease", "npm"],
+      ["refused", "no_registry_lease", "npm"],
+      ["refused", "no_registry_lease", "unknown"],
+    ]);
+    assert.deepEqual(idx.calls, []);
+  });
+});
+
 test("a tainted session installs the lockfile at the work's pinned commit, not the workspace's copy", async () => {
   await world(
     async ({ dir, env, tool, rows }) => {
@@ -216,6 +242,45 @@ test("a tainted session installs the lockfile at the work's pinned commit, not t
     },
     { tainted: true, scopes: ["lockfile"] },
   );
+});
+
+test("with no launcher (an installed desk), the work is pinned when its checkout comes in, and a later commit does not move the pin", async () => {
+  await world(
+    async ({ dir, tool, rows }) => {
+      const untainted = await tool.installPackages({ lockfile: "requirements.txt" });
+      assert.match(untainted, /no pinned commit/);
+      assert.doesNotMatch(untainted, /name the packages/, "a tainted session may not install by name");
+
+      const work = join(dir, "state", "root1");
+      mkdirSync(join(dir, "state", "outer"), { recursive: true });
+      execFileSync("git", ["-C", join(dir, "state"), "init", "-q"]);
+      mkdirSync(join(dir, "state", "plain"));
+      assert.equal(tool.pinStart("root1", join(dir, "state", "plain")).reason, "not_a_repository", "never the repository above it");
+
+      mkdirSync(work);
+      const git = (...args) => execFileSync("git", ["-C", work, ...args], { stdio: "pipe" }).toString().trim();
+      git("init", "-q");
+      git("config", "user.email", "t@example.com");
+      git("config", "user.name", "t");
+      writeFileSync(join(work, "requirements.txt"), `${LOCK}\n`);
+      git("add", "requirements.txt");
+      git("commit", "-q", "-m", "pin");
+      const commit = git("rev-parse", "HEAD");
+      assert.deepEqual(tool.pinStart("root1", work), { commit, pinned_by: "work_start" });
+
+      writeFileSync(join(work, "requirements.txt"), `evil==1.0 --hash=sha256:${"e".repeat(64)}\n`);
+      git("commit", "-q", "-am", "the sandbox's commit");
+      assert.deepEqual(tool.pinStart("root1", work), { commit, pinned_by: "work" }, "the first pin stays");
+
+      const text = await tool.installPackages({ lockfile: "requirements.txt" });
+      assert.match(text, /^installed into \.venv/, text);
+      assert.deepEqual(rows().filter((r) => r.stage === "done").pop().requested, ["requests==2.34.2", "idna==3.20", "certifi==2026.10.23"]);
+    },
+    { tainted: true, scopes: ["lockfile"] },
+  );
+  await world(async ({ tool }) => {
+    assert.match(await tool.installPackages({ lockfile: "requirements.txt" }), /no pinned commit .*; name the packages to install instead/);
+  });
 });
 
 test("the policy authority: no answer refuses; an alert holds the request for the approver", async () => {
@@ -473,6 +538,38 @@ test("restoreArgs: the names asked for, pinned to what was installed, with every
   );
   assert.equal(restoreArgs({ decision: "installed", kind: "lockfile", environment: ".venv" }), null, "a row that does not name its lockfile");
   assert.equal(restoreArgs({ decision: "refused", kind: "names" }), null);
+  assert.deepEqual(
+    restoreArgs({
+      decision: "installed",
+      ecosystem: "npm",
+      kind: "names",
+      requested: ["is-odd@^3", "@types/node@latest"],
+      npm: { top: ["is-odd@3.0.1", "@types/node@22.1.0"], files: [{ path: "node_modules/is-odd", version: "3.0.1", sha512: "x" }] },
+    }),
+    { ecosystem: "npm", packages: ["is-odd@3.0.1", "@types/node@22.1.0"], files: [{ path: "node_modules/is-odd", version: "3.0.1", sha512: "x" }] },
+    "npm: the top packages at the versions installed, and every file the call installed",
+  );
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["is-odd@3.0.1"] } }),
+    { ecosystem: "npm", packages: ["is-odd@3.0.1"], files: [] },
+    "a record with no files: the rebuild refuses it (restore_unpinned)",
+  );
+  assert.equal(restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["@types/node"] } }), null);
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "lockfile", lockfile: "web/package-lock.json", environment: null }),
+    { lockfile: "web/package-lock.json", environment: null },
+  );
+  const prebuilt = [{ name: "better-sqlite3", version: "12.11.1", file: "better-sqlite3-v12.11.1-node-v127-linux-x64.tar.gz", sha256: "a".repeat(64) }];
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "lockfile", lockfile: "package-lock.json", environment: null, npm: { prebuilt } }),
+    { lockfile: "package-lock.json", environment: null, prebuilt },
+    "the catalog's prebuilt binaries it used, which the rebuild must find the same",
+  );
+  assert.deepEqual(
+    restoreArgs({ decision: "installed", ecosystem: "npm", kind: "names", npm: { top: ["better-sqlite3@12.11.1"], files: [], prebuilt: [] } }),
+    { ecosystem: "npm", packages: ["better-sqlite3@12.11.1"], files: [], prebuilt: [] },
+    "none used is recorded too: a rebuild must then use none",
+  );
 });
 
 test("packageApprovalKey: the project at the names and consult stages, the version at the others; class, why and what required it always", () => {

@@ -12,7 +12,7 @@
 import { readFileSync } from "node:fs";
 
 import { parseEnvFile } from "../shared/env_file.js";
-import { productionGuard } from "../shared/gas_profile.js";
+import { productionGuard, removedSettingsReasons } from "../shared/gas_profile.js";
 
 const [file] = process.argv.slice(2);
 if (!file) {
@@ -20,11 +20,11 @@ if (!file) {
   process.exit(2);
 }
 const env = parseEnvFile(readFileSync(file, "utf8"));
-let result;
+const reasons = removedSettingsReasons(env);
 try {
-  result = productionGuard(env);
+  reasons.push(...productionGuard(env).reasons);
 } catch (e) {
-  result = { ok: false, reasons: [e.message] };
+  reasons.push(e.message);
 }
-for (const r of result.reasons) console.log(r);
-process.exit(result.ok ? 0 : 1);
+for (const r of reasons) console.log(r);
+process.exit(reasons.length ? 1 : 0);

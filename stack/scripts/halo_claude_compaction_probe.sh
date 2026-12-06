@@ -85,7 +85,7 @@ env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u AXIS_LEASE_ID
   AXIS_POLICY_DIR="$ROOTDIR/platforms/halo" AXIS_POLICY="$ROOTDIR/platforms/halo/axis-policy-readonly.yaml" \
   AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" \
   GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
-  LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
+  LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
   GAS_POLICY_ENGINES=amd GAS_INGRESS=on DEFENSECLAW_CONSULT=enforce \
   DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc-token" \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &

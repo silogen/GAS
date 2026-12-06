@@ -38,6 +38,10 @@ node scripts/jev_broker_poster.mjs
 node scripts/jev_broker_poster.mjs --live ./artifacts/jev-live
 ```
 
-Not D4. Not Act I. The connector now runs the same admit when `AXIS_TASK` is set
-(`deskside/jev-in-connector`). This poster still shows revoke(Testing) while
+Not D4. Not Act I. The gateways run the same admit for each classified user
+turn, under the turn's lease. This poster still shows revoke(Testing) while
 Investigation continues.
+
+`turn.jev.replay.json` is a replay for any user turn (it records no prompt):
+Testing scores highest, so the turn is ExecuteLocal and Investigation and
+Testing are minted under it. Development only.

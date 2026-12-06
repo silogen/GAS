@@ -36,8 +36,7 @@
 #   AXIS_CATALOG          catalog/deskside.catalog.json
 #   LEMON_UPSTREAM        http://127.0.0.1:13305   inference upstream (local Lemonade
 #                                          or an Anthropic-compatible gateway)
-#   LEMON_CLASSIFY        on               per-turn envelope classification
-#   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
+#   LEMON_CLASSIFY_MODE   (JEV)            each turn's classifier: keyword (dev), llm (production default), laya
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
@@ -80,6 +79,9 @@
 #                                          each down run's path (lease, verdict, receipt,
 #                                          AXIS under the turn's envelope); text only.
 #                                          off: not served
+#   GAS_REGISTRY_HOP      auto             on: serve install_packages (gateway/registry_tool.js);
+#                                          auto: on when AXIS_CATALOG has a registry row
+#                                          (scripts/registry_hop_setting.mjs, resolved here)
 #   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
 #                                          lease minted under the turn (gateway/subagent.js)
 #   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer
@@ -183,10 +185,8 @@ esac
 export AXIS_POLICY_DIR="${AXIS_POLICY_DIR:-$stack/platforms/halo}"
 export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"
-export LEMON_CLASSIFY="${LEMON_CLASSIFY:-on}"
 
 if [ "${GAS_PROFILE:-}" = "production" ]; then
-  export LEMON_CLASSIFY=on
   export LEMON_CLASSIFY_MODE="${LEMON_CLASSIFY_MODE:-llm}"
   unset AXIS_JEV_REPLAY AXIS_CONSULT_REPLAY GATEWAY_APPROVER || true
 fi
@@ -201,6 +201,11 @@ if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
 fi
 # The AXIS that enforces them must load every envelope policy, and each must contain.
 require_envelope_policies_load || { echo "[gateway] the installed AXIS does not load or contain every envelope policy — refusing to start" >&2; exit 1; }
+# auto, the default, becomes on or off here, from the catalog just pinned, so
+# the gateway and the harness launches it starts read the same value.
+GAS_REGISTRY_HOP="$(node "$stack/scripts/registry_hop_setting.mjs")" \
+  || { echo "[gateway] GAS_REGISTRY_HOP is on, off or auto — refusing to start" >&2; exit 1; }
+export GAS_REGISTRY_HOP
 
 echo "[gateway] unified daemon on :$GATEWAY_PORT (inference + /mcp), policies=$AXIS_POLICY_DIR"
 exec node "$here/unified_server.js"

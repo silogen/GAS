@@ -16,7 +16,7 @@ import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 import { SEARCH_AUDIENCE, normalizeSearchEgress } from "./web_search.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
-function parseRepositoryId(value) {
+export function parseRepositoryId(value) {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
     return value;
@@ -91,7 +91,8 @@ function assertRowLimits(row, version) {
 export const APPROVER_RULES = Object.freeze(["self", "approvers"]);
 
 /** Egress whose purpose is an effect outside the host. A row that holds such
- *  work for approval is never its requester's to approve (publishRow). */
+ *  work for approval is its requester's to approve only when all of it is a
+ *  push to a repository the row names (publishRow, pushesOnlyToNamedRepo). */
 const EFFECT_AUDIENCES = new Set(["github", "mail"]);
 
 export function catalogSchemaVersion(catalog) {
@@ -106,6 +107,22 @@ export function publishRow(row) {
 /** Whether `egress` (a request's, as the approver is shown it) makes an effect outside the host. */
 export function egressLeavesHost(egress) {
   return Array.isArray(egress) && egress.some((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience));
+}
+
+/** Whether every item of `egress` that leaves the host is a github push, and
+ *  there is at least one. */
+export function pushesOnly(egress) {
+  if (!egressLeavesHost(egress)) return false;
+  return egress.filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience)).every((e) => e?.audience === "github");
+}
+
+/** Whether every item of `egress` that leaves the host is a github push naming
+ *  its repo, remote, ref and repository_id, and there is at least one. */
+export function pushesOnlyToNamedRepo(egress) {
+  if (!pushesOnly(egress)) return false;
+  return egress
+    .filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience))
+    .every((e) => Boolean(e.repo && e.remote && e.ref) && e.repository_id != null);
 }
 
 /** A row's approver rule: "self", "approvers", or null when the row has none. */
@@ -141,8 +158,11 @@ function assertRowApprover(row, version) {
   if (unknown) throw new Error(`catalog ${row.label}: ${unknown} is not a row field`);
   if (!Object.hasOwn(row, "approver")) return;
   if (!APPROVER_RULES.includes(row.approver)) throw new Error(`catalog ${row.label} approver must be self|approvers`);
-  if (row.approver === "self" && publishRow(row)) {
-    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, so its approver cannot be self`);
+  // A push row may say self before it names its repository (the shipped
+  // interactive catalog, which the installer pins); until it does, the
+  // approver and the broker keep its push an approver's (pushesOnlyToNamedRepo).
+  if (row.approver === "self" && publishRow(row) && !pushesOnly(normalizeEgress(row.egress))) {
+    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, and not all of it is a push, so its approver cannot be self`);
   }
 }
 
@@ -205,7 +225,8 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
-  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.refs || dest.repository_id);
+  // `refs` is a pattern, not a dest: a row may carry it before its repo is pinned.
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
   }
@@ -259,7 +280,15 @@ const REGISTRY_FIELDS = new Set([
   "amber",
   "allow_pth",
   "limits",
+  "lock_hashes",
+  "allow_scripts",
+  "prebuilt",
 ]);
+// The Node release an npm row pins comes from here, and the row must name it.
+const NODE_HOST = "nodejs.org";
+const NODE_PLATFORMS = ["linux-x64", "linux-arm64"];
+const NPM_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+const isNpmName = (n) => typeof n === "string" && n.length <= 214 && NPM_NAME.test(n);
 const REGISTRY_LIMITS = Object.freeze({ max_bytes: 64 * 1024 * 1024, timeout_ms: 60_000 });
 const REGISTRY_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?$/;
 
@@ -301,13 +330,31 @@ function registryInstaller(value, slot) {
   return { name: "pip", version, sha256 };
 }
 
-function registryNames(value, slot, field) {
+/** An npm row's installer: a Node release (its npm with it) by exact version, and the sha256 of its tarball per sandbox platform. */
+function nodeInstaller(value, slot) {
+  const fields = Object.keys(value && typeof value === "object" ? value : {});
+  const version = String(value?.version || "").trim();
+  const sha = value?.sha256 && typeof value.sha256 === "object" && !Array.isArray(value.sha256) ? value.sha256 : null;
+  const platforms = Object.keys(sha ?? {});
+  if (
+    value?.name !== "node" ||
+    !/^\d+\.\d+\.\d+$/.test(version) ||
+    !platforms.length ||
+    platforms.some((p) => !NODE_PLATFORMS.includes(p) || !/^[0-9a-f]{64}$/.test(String(sha[p]).trim().toLowerCase())) ||
+    fields.some((k) => !["name", "version", "sha256"].includes(k))
+  ) {
+    throw new Error(`catalog registry installer must pin node by exact version and the sha256 of its ${NODE_PLATFORMS.join(" or ")} tarball (${slot})`);
+  }
+  return { name: "node", version, sha256: Object.fromEntries(platforms.sort().map((p) => [p, String(sha[p]).trim().toLowerCase()])) };
+}
+
+function registryNames(value, slot, field, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return [];
   if (!Array.isArray(value)) throw new Error(`catalog registry ${field} must be a list (${slot})`);
   for (const n of value) {
-    if (!isValidName(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
+    if (!valid(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
   }
-  return [...new Set(value.map(normalizeName))];
+  return [...new Set(value.map(normalize))];
 }
 
 function registryAllow(value, slot) {
@@ -340,7 +387,7 @@ function registryLimit(value, fallback, what, slot) {
   return value;
 }
 
-function registryLimits(value, slot) {
+function registryLimits(value, slot, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return { ...REGISTRY_LIMITS, packages: {} };
   const only = (obj, keys, what) => {
     if (!obj || typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).some((k) => !keys.includes(k))) {
@@ -352,9 +399,9 @@ function registryLimits(value, slot) {
   const timeout_ms = registryLimit(value.timeout_ms, REGISTRY_LIMITS.timeout_ms, "limits.timeout_ms", slot);
   const packages = {};
   for (const [name, limit] of Object.entries(value.packages ?? {})) {
-    if (!isValidName(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
+    if (!valid(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
     only(limit, ["max_bytes", "timeout_ms"], `limits.packages.${name}`);
-    packages[normalizeName(name)] = {
+    packages[normalize(name)] = {
       max_bytes: registryLimit(limit.max_bytes, max_bytes, `limits.packages.${name}.max_bytes`, slot),
       timeout_ms: registryLimit(limit.timeout_ms, timeout_ms, `limits.packages.${name}.timeout_ms`, slot),
     };
@@ -367,11 +414,15 @@ function normalizeRegistry(item, scopes) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) throw new Error("catalog registry slot required");
   const unknown = Object.keys(item).find((k) => !REGISTRY_FIELDS.has(k));
   if (unknown) throw new Error(`catalog registry ${unknown} is not a registry field (${slot})`);
-  if (item.ecosystem !== "pypi") throw new Error(`catalog registry ecosystem must be pypi (${slot})`);
+  if (item.ecosystem !== "pypi" && item.ecosystem !== "npm") throw new Error(`catalog registry ecosystem must be pypi or npm (${slot})`);
   const index = registryIndex(item.index, slot);
   if (item.file_hosts != null && !Array.isArray(item.file_hosts)) throw new Error(`catalog registry file_hosts must be a list (${slot})`);
   const amber = item.amber ?? "approver";
   if (amber !== "approver" && amber !== "refuse") throw new Error(`catalog registry amber is approver or refuse (${slot})`);
+  if (item.ecosystem === "npm") return normalizeNpmRegistry(item, scopes, { slot, index, amber });
+  for (const k of ["lock_hashes", "allow_scripts", "prebuilt"]) {
+    if (item[k] != null) throw new Error(`catalog registry ${k} is for an npm row (${slot})`);
+  }
   return {
     audience: "registry",
     scopes,
@@ -384,6 +435,105 @@ function normalizeRegistry(item, scopes) {
     amber,
     allow_pth: registryNames(item.allow_pth, slot, "allow_pth"),
     limits: registryLimits(item.limits, slot),
+  };
+}
+
+/**
+ * An npm row installs a work's package-lock.json, or packages by name.
+ * `allow`: the names that install without asking, by name or as a
+ * dependency of one (npm names, no versions: npm picks them, and each is
+ * checked against the sha512 the index publishes). `lock_hashes`: strict
+ * (every package pinned by the lockfile's sha512) or registry (with none, the
+ * sha512 the index publishes). `allow_scripts`: the packages whose install
+ * scripts run without asking.
+ */
+function npmAllowNames(value, slot) {
+  if (!Array.isArray(value)) return value;
+  return value.map((e) => {
+    if (typeof e === "string") return e;
+    // A normalized row again.
+    if (e && Object.keys(e).every((k) => ["name", "key", "versions"].includes(k)) && !e.versions && (e.key ?? e.name) === e.name) return e.name;
+    throw new Error(`catalog registry allow of an npm row names packages, with no versions (${slot})`);
+  });
+}
+
+// Node's module ABI by major release (node-abi's abi_registry.json): what a
+// prebuilt binary for the node runtime is built against.
+const NODE_ABI = { 18: 108, 20: 115, 22: 127, 24: 137, 25: 141, 26: 147 };
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `prebuilt`: binaries that a package's install script fetches with
+ * prebuild-install, each pinned by its release URL and sha256, for the
+ * platform and the pinned Node's ABI (or a Node-API version) its file name
+ * says. The hop fetches one only for a package of that version whose install
+ * script runs, and puts it where prebuild-install looks before it downloads.
+ */
+function npmPrebuilt(value, slot, { file_hosts, node }) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error(`catalog registry prebuilt must be a list (${slot})`);
+  const abi = NODE_ABI[Number(node.version.split(".")[0])];
+  const seen = new Set();
+  return value.map((e) => {
+    const fields = Object.keys(e && typeof e === "object" && !Array.isArray(e) ? e : {});
+    if (!fields.length || fields.some((k) => !["name", "version", "platform", "url", "sha256"].includes(k))) {
+      throw new Error(`catalog registry prebuilt entries have name, version, platform, url and sha256 only (${slot})`);
+    }
+    const { name, version, platform } = e;
+    const sha256 = String(e.sha256 ?? "").trim().toLowerCase();
+    if (!isNpmName(name)) throw new Error(`catalog registry prebuilt names something that is not a package (${slot})`);
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(version))) throw new Error(`catalog registry prebuilt ${name} needs an exact version (${slot})`);
+    if (!NODE_PLATFORMS.includes(platform)) throw new Error(`catalog registry prebuilt ${name} platform is ${NODE_PLATFORMS.join(" or ")} (${slot})`);
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`catalog registry prebuilt ${name} needs the sha256 of its file (${slot})`);
+    let url;
+    try {
+      url = new URL(String(e.url ?? ""));
+    } catch {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL (${slot})`);
+    }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL, without credentials, query or fragment (${slot})`);
+    }
+    if (!file_hosts.includes(url.host)) throw new Error(`catalog registry prebuilt ${name} comes from ${url.host}, which file_hosts does not name (${slot})`);
+    const file = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+    const arch = platform.slice("linux-".length);
+    const m = new RegExp(`^${escapeRe(name.replace(/^@[^/]+\//, ""))}-v${escapeRe(version)}-(node|napi)-v(\\d+)-linux-${arch}\\.tar\\.gz$`).exec(file);
+    if (!m) throw new Error(`catalog registry prebuilt ${name}: ${file} is not the file prebuild-install looks for, ${name.replace(/^@[^/]+\//, "")}-v${version}-node-v<abi>-linux-${arch}.tar.gz (${slot})`);
+    if (m[1] === "node" && Number(m[2]) !== abi) {
+      throw new Error(`catalog registry prebuilt ${name}: ${file} is for Node ABI ${m[2]}, and node ${node.version} is ${abi ?? "an ABI this catalog does not know"} (${slot})`);
+    }
+    const key = `${name}@${version} ${platform}`;
+    if (seen.has(key)) throw new Error(`catalog registry prebuilt names ${key} twice (${slot})`);
+    seen.add(key);
+    return { name, version, platform, url: url.href, sha256 };
+  });
+}
+
+function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
+  if (item.allow_pth != null && !(Array.isArray(item.allow_pth) && item.allow_pth.length === 0)) {
+    throw new Error(`catalog registry allow_pth is not taken by an npm row (${slot})`);
+  }
+  const lock_hashes = item.lock_hashes ?? "strict";
+  if (lock_hashes !== "strict" && lock_hashes !== "registry") throw new Error(`catalog registry lock_hashes is strict or registry (${slot})`);
+  const file_hosts = [...new Set([new URL(index).host, ...(item.file_hosts ?? []).map((h) => registryHost(h, slot))])];
+  if (!file_hosts.includes(NODE_HOST)) throw new Error(`catalog registry file_hosts must name ${NODE_HOST}, where the pinned node comes from (${slot})`);
+  const names = { valid: isNpmName, normalize: (n) => n };
+  const installer = nodeInstaller(item.installer, slot);
+  return {
+    audience: "registry",
+    scopes,
+    slot,
+    ecosystem: "npm",
+    index,
+    file_hosts,
+    installer,
+    allow: registryNames(npmAllowNames(item.allow, slot), slot, "allow", names).map((name) => ({ name, key: name, versions: "" })),
+    amber,
+    allow_pth: [],
+    lock_hashes,
+    allow_scripts: registryNames(item.allow_scripts, slot, "allow_scripts", names),
+    prebuilt: npmPrebuilt(item.prebuilt, slot, { file_hosts, node: installer }),
+    limits: registryLimits(item.limits, slot, names),
   };
 }
 
@@ -412,6 +562,9 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (scopes.includes("repo.pull_request") && audience !== "github") {
+      throw new Error(`catalog repo.pull_request is a github scope, not ${audience}`);
+    }
     if (audience === "file") {
       const slot = String(item?.slot || "").trim();
       const dest_root = String(item?.dest_root || "").trim();
@@ -478,6 +631,14 @@ export function normalizeEgress(raw) {
     }
     if (audience === SEARCH_AUDIENCE) {
       out.push({ audience, scopes, ...normalizeSearchEgress(item) });
+      continue;
+    }
+    // Services: servers the turn leaves running in its sandbox, which only
+    // the session's owner reaches. Nothing leaves the sandbox through them.
+    if (audience === "services") {
+      const unknown = Object.keys(item).find((k) => k !== "audience" && k !== "scopes");
+      if (unknown) throw new Error(`catalog services egress takes no ${unknown}`);
+      out.push({ audience, scopes });
       continue;
     }
     const dest = audience === "github" ? githubDestFields(item) : {};

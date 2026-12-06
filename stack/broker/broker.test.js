@@ -28,6 +28,7 @@ import {
   commitCatalogChildren,
   commitHarnessStart,
   commitLineageStart,
+  commitServiceStart,
   commitPolicyProbe,
   commitPublishExport,
   commitPublishGrant,
@@ -41,7 +42,7 @@ import {
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
 import { parseStamp, toolId } from "../shared/authority_epoch.js";
-import { execArgv, execDigest, harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { execArgv, execDigest, harnessDigest, serviceDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
@@ -50,6 +51,7 @@ const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
 const EXEC_LOCAL = digestFile(policyPathForEnvelope(ENVELOPE.ExecuteLocal, {}));
 const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
 const FILES = [{ audience: "file", slot: "publish-files", dest_root: "/var/gas/files", scopes: ["file.write"] }];
+const SERVICES = [{ audience: "services", scopes: [] }];
 
 // The broker mints from its own catalog. These roles name no AXIS capability,
 // so each lease runs its envelope's own policy.
@@ -65,6 +67,7 @@ writeFileSync(
       role(0, "Build", ENVELOPE.ExecuteLocal, "allow", []),
       role(1, "Ship", ENVELOPE.WriteCapable, "require_approval", GITHUB),
       role(2, "ShipFiles", ENVELOPE.WriteCapable, "require_approval", FILES),
+      role(3, "Serve", ENVELOPE.ExecuteLocal, "allow", SERVICES),
     ],
   }),
 );
@@ -459,6 +462,64 @@ test("a harness receipt starts one harness, for its session and digest, while it
   db.close();
 });
 
+test("a service receipt starts one service, from a lease with the catalog's services egress, for its digest and an entitled policy", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-service");
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const digest = serviceDigest({ serviceId: "web", argv: ["python3", "-m", "http.server"], env: { PORT_HINT: "8000" } });
+  assert.equal(digest, "sha256:e8e1c62195aec40cc73994245e3f62e655010e6fdfaeba109a66bacbaf9b4088", "what the helper's service_digest gives");
+  assert.equal(commitServiceStart(sink, { identity, service_sha256: digest }).reason, "no_services_egress", "the work-root has none");
+  const build = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} });
+  identity.bindLease(build.lease);
+  assert.equal(commitServiceStart(sink, { identity, service_sha256: digest }).reason, "no_services_egress", "nor a row without services");
+
+  const serve = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Serve", egress: SERVICES, env: {} });
+  assert.equal(serve.minted, true, serve.reason);
+  identity.bindLease(serve.lease);
+  const lease_id = serve.lease.lease_id;
+  const issued = commitServiceStart(sink, { identity, service_sha256: digest });
+  assert.equal(issued.ok, true, issued.reason);
+  assert.match(issued.command_id, /^service:s-service:/);
+  const ask = (over = {}) =>
+    b.helper({ op: "service.redeem", command_id: issued.command_id, session: "s-service", lease_id, policy_sha256: EXEC_LOCAL, service_sha256: digest, ...over });
+
+  assert.equal((await ask({ session: "s-other" })).error, "wrong_session");
+  assert.equal((await ask({ lease_id: root })).error, "wrong_lease");
+  assert.equal((await ask({ service_sha256: serviceDigest({ serviceId: "web", argv: ["sh"] }) })).error, "service_mismatch");
+  assert.equal((await ask({ policy_sha256: "sha256:" + "c".repeat(64) })).error, "policy_not_entitled");
+  assert.equal((await ask({ policy_sha256: undefined })).error, "policy_unpinned");
+  // A service receipt is neither a run nor a harness receipt, nor either of them a service one.
+  const asRun = { op: "receipt.redeem", command_id: issued.command_id, session: "s-service", lease_id, policy_sha256: EXEC_LOCAL };
+  assert.equal((await b.helper(asRun)).error, "invalid_receipt");
+  const asHarness = { op: "harness.redeem", command_id: issued.command_id, session: "s-service", harness_sha256: digest };
+  assert.equal((await b.helper(asHarness)).error, "invalid_receipt");
+  assert.equal((await ask({ command_id: admit(sink, identity, 0).receipt.command_id })).error, "invalid_receipt");
+  assert.equal((await b.gateway({ op: "service.redeem" })).error, "op_not_allowed");
+  assert.equal((await b.helper({ op: "commitServiceStart" })).error, "op_not_allowed");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.service.redeemed", time: 1 } })).error, "broker_event");
+
+  const first = await ask();
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.lease_id, lease_id);
+  assert.equal((await ask()).error, "receipt_spent");
+
+  // Revoked: an unspent receipt is refused, and no new one is issued.
+  const pending = commitServiceStart(sink, { identity, service_sha256: digest });
+  assert.equal(pending.ok, true);
+  retireLeaseCone(sink, root);
+  assert.equal((await ask({ command_id: pending.command_id })).error, "lease_not_active");
+  assert.equal(commitServiceStart(sink, { identity, service_sha256: digest }).ok, false);
+
+  const db = b.db();
+  const rows = db.prepare("SELECT event, data FROM events WHERE event LIKE 'axis.service.%' ORDER BY id").all();
+  assert.deepEqual(rows.map((r) => r.event), ["axis.service.intent", "axis.service.redeemed", "axis.service.intent"]);
+  const redeemed = JSON.parse(rows[1].data);
+  assert.deepEqual([redeemed.lease_id, redeemed.policy_digest, redeemed.service_sha256], [lease_id, EXEC_LOCAL, digest]);
+  db.close();
+});
+
 test("a terminal attaches only for the session's kernel-named owner while the work's root lives, and both ends are recorded", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
@@ -661,11 +722,45 @@ test("a push that landed carried its export: the next fetch has none", async (t)
     }).ok,
     true,
   );
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), null, "an unspent grant");
   assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
   assert.equal(
     (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
     "no_export",
   );
+  // open_pull_request's head commit when the call names none.
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "main" }), "c".repeat(40));
+  assert.equal(sink.lastAppliedPush({ campaign_id: "C-other", repo: "amd/foo", ref: "main" }), null);
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/foo", ref: "agent/other" }), null);
+  assert.equal(sink.lastAppliedPush({ campaign_id: root, repo: "amd/bar", ref: "main" }), null);
+  for (const ask of [b.helper, b.proxy]) {
+    assert.equal((await ask({ op: "push.last", campaign_id: root, repo: "amd/foo", ref: "main" })).error, "op_not_allowed");
+  }
+});
+
+test("a push that did not land is no pull request's head commit", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const { root, writer, publisher, pub, paths } = publishSetup(sink, "s-stale-head");
+  assert.equal(
+    commitPublishGrant(sink, {
+      command_id: pub.command_id,
+      publish_lease_id: publisher.lease_id,
+      writer_lease_id: writer.lease_id,
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: paths,
+      commit_sha: "d".repeat(40),
+      precondition: "0".repeat(40),
+    }).ok,
+    true,
+  );
+  const last = () => b.gateway({ op: "push.last", campaign_id: root, repo: "amd/foo", ref: "main" });
+  assert.deepEqual([(await last()).ok, (await last()).result], [true, null], "an unspent grant");
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "stale" }).ok, true);
+  assert.deepEqual([(await last()).ok, (await last()).result], [true, null], "a stale push");
 });
 
 test("the file hop's apply needs a matching, live file grant", async (t) => {

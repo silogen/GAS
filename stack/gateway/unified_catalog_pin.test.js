@@ -19,7 +19,6 @@ import { loadCatalogFile } from "../shared/catalog.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CATALOG = join(HERE, "../catalog/deskside.catalog.json");
-const JEV_REPLAY = join(HERE, "../demos/jev_broker_poster/jev.replay.json");
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -58,7 +57,7 @@ async function withGateway(extraEnv, fn) {
 
 test("unified: a row removed after start grants the next turn nothing of it", async () => {
   await withGateway(
-    { AXIS_SESSION: "uni-cat-pin-turn", LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" },
+    { AXIS_SESSION: "uni-cat-pin-turn", LEMON_CLASSIFY_MODE: "keyword" },
     async ({ gw, catalogPath }) => {
       await dropInvestigation(catalogPath);
       await gw.classifyRequest(newTurn("investigate the logs"));
@@ -72,31 +71,6 @@ test("unified: a row removed after start grants the next turn nothing of it", as
       const call = await gw.runTool("ls", undefined, null, 0);
       assert.equal(call.ran, true);
       assert.equal(call.event.lease_id, gw.identity.turnLeaseId);
-    },
-  );
-});
-
-test("unified: a row removed after start is not minted at session admission, and the other ordinals stay", async () => {
-  await withGateway(
-    {
-      AXIS_SESSION: "uni-cat-pin-task",
-      AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-      AXIS_JEV_REPLAY: JEV_REPLAY,
-      AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-      LEMON_CLASSIFY: "off",
-    },
-    async ({ gw, catalogPath }) => {
-      await dropInvestigation(catalogPath);
-      await gw.ensureSession();
-      const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
-      assert.deepEqual(
-        minted.map((a) => `${a.role_id}:${a.label}:${a.lease_id}`).sort(),
-        ["1:Testing:L103"],
-      );
-      const call = await gw.runTool("ls", undefined, null, 1);
-      assert.equal(call.event.lease_id, "L103", "Testing keeps the ordinal the run tool described");
-      const gone = await gw.runTool("ls", undefined, null, 0);
-      assert.notEqual(gone.event?.lease_id, "L102");
     },
   );
 });

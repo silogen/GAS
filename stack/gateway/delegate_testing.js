@@ -124,7 +124,6 @@ export async function withDelegation(fn, { env: extra = {}, exec = echoExec, des
     AXIS_SESSION: "parent",
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: up.url,
     LEMON_TRANSLATE_LOCAL: "0",

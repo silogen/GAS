@@ -17,6 +17,8 @@
 // lease the broker no longer confirms live closes the terminal, as the
 // gateway closing does. At the end the broker records axis.terminal.detach:
 // the bytes each way, the helper's filter's drops by kind, and why it ended.
+// A terminal that ended because the harness exited is then told to
+// `onHarnessEnded`, which may end the session (unified_server.js).
 
 import { attachTerminal as attachHelperTerminal, encodeDecoded, FrameReader } from "../isolation_sandbox/client/terminal.js";
 import { attachTerminal, checkTerminal, detachTerminal } from "./tool_plane/broker.js";
@@ -37,6 +39,7 @@ const NOTICE = {
  *   log?: (...args: unknown[]) => void,
  *   checkMs?: number,
  *   attachHelper?: typeof attachHelperTerminal, // tests replace the helper
+ *   onHarnessEnded?: (ended: { lease_id: string, sandbox_id: string }) => void, // after the detach is recorded
  * }} opts
  */
 export function createDoorTerminal({
@@ -47,6 +50,7 @@ export function createDoorTerminal({
   log = () => {},
   checkMs = TERMINAL_CHECK_MS,
   attachHelper = attachHelperTerminal,
+  onHarnessEnded = () => {},
 }) {
   const attached = new Set();
   let closing = false;
@@ -88,6 +92,13 @@ export function createDoorTerminal({
         if (!out?.ok) log(`door terminal: its detach was not recorded: ${out?.reason ?? "?"}`);
         log(`door terminal ${sandbox_id} closed: ${ended} (${bytesOut} bytes out, ${bytesIn} in)`);
         resolve();
+        if (ended === "harness_ended") {
+          try {
+            onHarnessEnded({ lease_id: lease.lease_id, sandbox_id });
+          } catch (e) {
+            log(`door terminal ${sandbox_id}: onHarnessEnded: ${e.message || e}`);
+          }
+        }
       };
       const toPerson = (frames) => {
         for (const frame of frames) {

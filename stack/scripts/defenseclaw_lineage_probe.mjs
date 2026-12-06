@@ -135,7 +135,6 @@ function armEnv(mode, { url, tokenFile }, dir, session, upstream) {
     DEFENSECLAW_TIMEOUT_MS: String(timeoutMs),
     GAS_INGRESS: "on",
     GAS_LEASE_LIMITS: "off",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: upstream,
     FRONTIER_UPSTREAM: upstream,

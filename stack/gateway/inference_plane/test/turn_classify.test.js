@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classifierUnset, classifyTurn, isTimeout, readOnlyWhy } from "../turn_classify.js";
+import { classifierUnset, classifyTurn, isTimeout, namesNoNewWork, readOnlyWhy } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
@@ -104,9 +104,11 @@ test("no classifier set: the turn fails closed to ReadOnly and says it was unset
   assert.equal(classifierUnset({}), true);
   assert.equal(classifierUnset({ LEMON_CLASSIFY_MODE: "  " }), true, "blank is unset");
   assert.equal(classifierUnset({ JEV_LIVE: "0", AXIS_JEV_REPLAY: " " }), true);
+  assert.equal(classifierUnset({ GAS_SELECTOR: "  " }), true, "blank is unset");
   for (const env of [
     { LEMON_CLASSIFY_MODE: "keyword" },
     { LEMON_CLASSIFY_MODE: "llm" },
+    { GAS_SELECTOR: "keyword" },
     { AXIS_JEV_REPLAY: "/nonexistent/jev.replay.json" },
     { JEV_LIVE: "1" },
     { AXIS_JEV_LIVE: "true" },
@@ -132,6 +134,14 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   const fix = await classifyTurn("apply the fix and patch the file", env);
   assert.equal(fix.envelope, "WriteCapable");
   assert.equal(fix.approval, "require_approval");
+});
+
+test("GAS_SELECTOR picks the classifier, and wins over its old name LEMON_CLASSIFY_MODE", async () => {
+  const prompt = "run the pytest suite and verify the build";
+  const named = await classifyTurn(prompt, { GAS_SELECTOR: "keyword" });
+  assert.deepEqual([named.envelope, named.category, named.source], ["ExecuteLocal", "Testing", "keyword"]);
+  const both = await classifyTurn(prompt, { GAS_SELECTOR: "keyword", LEMON_CLASSIFY_MODE: "replay" });
+  assert.equal(both.source, "keyword");
 });
 
 test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {
@@ -231,6 +241,64 @@ test("with the llm selector, a pick the cross-check does not confirm is held for
   } finally {
     __setLayaLoaderForTests(null);
   }
+});
+
+test("a follow-up that names no new work is a continuation; one that names any is not, and a failed classifier marks none", async () => {
+  for (const text of [
+    "The approver has approved it, please try again.",
+    "try again",
+    "Retry",
+    "ok, continue",
+    "go ahead",
+    "it's approved now, please proceed",
+    "keep going",
+    "carry on",
+    "the approval was granted, you can resume",
+  ]) {
+    assert.equal(namesNoNewWork(text), true, text);
+  }
+  for (const text of [
+    "",
+    "yes",
+    "thanks",
+    "push it now",
+    "try again and push it",
+    "don't try again",
+    "do not continue",
+    "continue with deleting the branch",
+    "bob approved it, try again",
+    "try the fix again",
+    `${"please ".repeat(20)}try again`,
+  ]) {
+    assert.equal(namesNoNewWork(text), false, text);
+  }
+  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  assert.equal((await classifyTurn("The approver has approved it, please try again.", env)).continuation, true);
+  assert.equal((await classifyTurn("apply the fix and patch the file", env)).continuation, false);
+  assert.equal((await classifyTurn("try again", {})).continuation, false, "fail closed");
+  const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+  assert.equal(buildTurnClassified(identity, { turn: 1 }, { continuation: true }).continuation, true);
+  assert.equal("continuation" in buildTurnClassified(identity, { turn: 1 }, { continuation: false }), false);
+});
+
+test("a retry matches a complete request, not a task reference or a status question", async () => {
+  for (const text of [
+    "Continue #123",
+    "Could you continue #123?",
+    "Retry 2",
+    "Continue 日本語",
+    "Continue this?",
+    "Has the approver approved it?",
+    "The approver has approved it. Please continue?",
+  ]) {
+    assert.equal(namesNoNewWork(text), false, text);
+  }
+  assert.equal(namesNoNewWork("The approver has approved it. Please continue!"), true);
+  assert.equal(namesNoNewWork("  Okay,  please continue. "), true);
+  assert.equal(namesNoNewWork("Could you try again?"), true);
+  assert.equal(namesNoNewWork("It’s been approved."), true);
+  const { continuation } = await classifyTurn("Continue. <!-- issue 123 -->", { LEMON_CLASSIFY_MODE: "keyword" });
+  assert.equal(continuation, false, "the selector's visible text is not the whole request");
 });
 
 test("buildTurnClassified never carries prompt text; carries envelope + turn", () => {

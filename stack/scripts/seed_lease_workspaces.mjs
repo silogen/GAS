@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
 // Copy a file into every lease's workspace as the broker mints the lease, until
 // killed. For scripts/halo_claude_ingress_e2e.sh: the agent's commands run in
 // the acting lease's own directory under AXIS_STATE_ROOT, and the AXIS policies

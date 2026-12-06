@@ -44,7 +44,8 @@ import { startCredentialProxy } from "../shared/credential_proxy.js";
 import { defaultCatalogPath, githubCatalogDest, loadCatalogFile } from "../shared/catalog.js";
 import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { credentialProxyLayoutProblems, enforceLayout } from "../shared/gas_layout.js";
-import { GithubAppMinter, readGithubAppConfig, scrubStandingGithubEnv } from "../shared/github_app_token.js";
+import { GithubAppMinter, PULL_REQUESTS_WRITE, readGithubAppConfig, scrubStandingGithubEnv } from "../shared/github_app_token.js";
+import { catalogGrantsPullRequests } from "../shared/pull_request.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { personServersFromEnv } from "../shared/person_auth.js";
 import { PersonSignin, PersonTokenStore } from "../shared/person_signin.js";
@@ -94,11 +95,13 @@ if (appNamed || (!personServers.length && !deskSecrets)) {
   const app = readGithubAppConfig(process.env);
   if (!app.ok) fail("github_app_config");
   let dest;
+  let pullRequests = false;
   try {
     const path = process.env.CATALOG_PATH || defaultCatalogPath();
     const catalog = loadPinnedCatalog(process.env, { path, log: (...a) => console.error("credential proxy:", ...a) });
     if (!catalog) throw new Error("catalog did not load");
     dest = githubCatalogDest(catalog);
+    pullRequests = catalogGrantsPullRequests(catalog);
   } catch {
     fail("catalog");
   }
@@ -112,6 +115,17 @@ if (appNamed || (!personServers.length && !deskSecrets)) {
   });
   minted = await minter.mint();
   if (!minted.ok) fail(minted.detail ? `${minted.reason}: GitHub answered ${minted.detail}` : minted.reason);
+  if (pullRequests) {
+    // Pushes still work without it, so this warns rather than refusing to start.
+    const perms = await minter.missingPermissions(PULL_REQUESTS_WRITE);
+    if (!perms.ok) console.error(`credential proxy: could not read the GitHub App installation's permissions (${perms.reason})`);
+    else if (perms.missing.length) {
+      console.error(
+        `credential proxy: the catalog grants pull requests, but the GitHub App installation lacks ${perms.missing.join(", ")}: ` +
+          "open_pull_request will fail until the App asks for it and the installation accepts it",
+      );
+    }
+  }
 }
 
 let person = null;

@@ -81,7 +81,6 @@ test("a subagent of a tainted session is held to the taint cap, though its own g
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: up.url,
     LEMON_TRANSLATE_LOCAL: "0",

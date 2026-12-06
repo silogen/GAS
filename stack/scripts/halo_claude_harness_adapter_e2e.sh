@@ -196,7 +196,7 @@ for mode in minimal native gas; do
       [ "$chars" -gt 3000 ] && pass "prompt-native: Claude Code's own prompt ($chars characters)" || fail "prompt-native: only $chars characters"
       ;;
     gas)
-      GAS_TEXT="$(cd "$D/prompt-gas/work" && node "$STACK/scripts/harness_launch.mjs" prompt --cwd "$(pwd -P)" --date "$TODAY")"
+      GAS_TEXT="$(cd "$D/prompt-gas/work" && node "$STACK/scripts/harness_launch.mjs" prompt --cwd "$(pwd -P)" --date "$TODAY" --mcp-config "$D/prompt-gas/mcp.json")"
       export GAS_TEXT
       [ "$(q "$s" 's.system.some((t) => t.includes(process.env.GAS_TEXT))')" = true ] \
         && pass "prompt-gas: GAS's prompt is in the system prompt, byte for byte ($chars characters in all)" \
@@ -418,7 +418,7 @@ vjob() {
     AXIS_POLICY_DIR="$STACK/platforms/halo" AXIS_POLICY="$STACK/platforms/halo/axis-policy-readonly.yaml"
     AXIS_CATALOG="$STACK/catalog/deskside.catalog.json" AXIS_SESSION="adapter-$name" AXIS_TENANT=t AXIS_USER="e2e-$name"
     GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$gwport" GAS_POLICY_ENGINES=amd
-    LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
+    LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
     "${DC_ENV[@]}"
     HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 SANDBOX_SOCKET="$V/helper/helper.sock" SANDBOX_PROFILE=high_assurance SANDBOX_PREWARM=1
     AXIS_CHANNEL_DIR="$V/channel" AXIS_CHANNEL_BIN="$VBIN/axis-channel" HARNESS_ARGV="$(cat "$J/harness_argv.json")")

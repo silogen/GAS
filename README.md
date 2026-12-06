@@ -84,6 +84,7 @@ How the components fit together is in the
 ## Install
 
 Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
+Install a release to use GAS; install from a clone to change it.
 
 On Windows (no WSL), see [`stack/platforms/windows/`](./stack/platforms/windows/README.md):
 `gas.cmd install`, then `gas.cmd start` and `gas.cmd claude`. Every command
@@ -93,11 +94,74 @@ What the box needs first:
 
 | Need | For | If missing |
 |------|-----|------------|
-| git, curl, python3 with venv, gcc, make, pkg-config | the build | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
-| outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
+| git, curl, python3 with venv, gcc, make, pkg-config | the install (gcc builds an npm addon, from a release too) | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
+| [`gh`](https://cli.github.com), signed in | a release, while the repository is private | `gh auth login` |
+| outbound HTTPS to GitHub, npm, Hugging Face, and crates.io from a clone | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
-| `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
+
+### Install a release
+
+```bash
+v=$(gh release view -R silogen/GAS --json tagName -q .tagName) &&   # the latest release; or v=vX.Y.Z
+gh release download "$v" -R silogen/GAS -p get-gas.sh -p "gas-$v.sigstore.json" &&
+if [ "$v" = v0.1.0 ]; then proof=(--limit 1000); else proof=(--bundle "gas-$v.sigstore.json"); fi &&   # v0.1.0 has none
+gh attestation verify get-gas.sh -R silogen/GAS "${proof[@]}" --signer-workflow silogen/GAS/.github/workflows/release.yml \
+  --source-ref "refs/tags/$v" --deny-self-hosted-runners &&
+bash get-gas.sh --version "$v" &&
+cd "gas-$v" && source stack/platforms/halo/env.sh && bash stack/platforms/halo/smoke.sh
+```
+
+A release (`gas-<version>-linux-x86_64.tar.gz`, built by
+`.github/workflows/release.yml` for Ubuntu 24.04) brings AXIS, the sandbox
+helper and the session microVM's kernel, rootfs and Firecracker built in CI:
+no Rust, no docker or podman, no kernel build, and no unit tests: `release.yml`
+ran them on the release's commit before packing it. `get-gas.sh` is checked
+first, against the provenance `release.yml` signed for it with that tag: it
+is what checks the rest. It then checks the
+archive against the release's `SHA256SUMS` and its build provenance
+(`gh attestation verify`: signed by `release.yml` for that tag on a
+GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
+`install.sh` (arguments after `--` go to it, `install.sh` options below).
+`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM, and
+`gas-<version>.sigstore.json` the signed provenance of every file in
+`SHA256SUMS`: both checks read it, so they do not depend on what GitHub still
+lists. v0.1.0 has no such file. Its checks look up GitHub's attestations
+instead, at most the newest 1000 for a file, and every release run of an
+unchanged `get-gas.sh` adds one.
+While the repository is private it downloads with `gh`, signed in. The
+semantic router still builds from source and needs Rust: without it the
+install skips the router and says so. To change GAS itself, install from a
+clone. To try a commit as a release, `bash stack/platforms/halo/build_release.sh
+v0.0.0-dev <dir>` in a clone with no uncommitted changes builds and packs it as
+`release.yml` does (Rust and docker or podman; it builds under
+`~/.cache/gas-release`), and `bash stack/platforms/halo/get-gas.sh --from <dir>
+--version v0.0.0-dev` installs it, checked against its `SHA256SUMS` only (it
+has no provenance). On Windows, a release is its tag's source and
+`gas.cmd install`.
+
+### Install a nightly
+
+A nightly is main's latest commit, built and checked as a release is, every day
+at 06:00 UTC when main has changed: a prerelease named `nightly-<commit>`. It is
+for trying what main has now; the commands above never pick one. A nightly is
+kept for 30 days after it is published, so a pin on one keeps working that
+long; pin a `vX.Y.Z` release for longer.
+
+```bash
+v=$(gh release list -R silogen/GAS --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt \
+  -q '[.[] | select(.isPrerelease and (.isDraft | not) and (.tagName | test("^nightly-[0-9a-f]{40}$")))] | sort_by(.publishedAt) | last | .tagName // empty') &&
+gh release download "$v" -R silogen/GAS -p get-gas.sh -p "gas-$v.sigstore.json" &&
+gh attestation verify get-gas.sh -R silogen/GAS --bundle "gas-$v.sigstore.json" --signer-workflow silogen/GAS/.github/workflows/release.yml \
+  --source-ref refs/heads/main --source-digest "${v#nightly-}" --deny-self-hosted-runners &&
+bash get-gas.sh --version "$v"
+```
+
+`get-gas.sh` checks a nightly's archive as it does a release's, against the
+provenance `release.yml` signed for main at that commit. A nightly's own
+`get-gas.sh` also takes `--nightly` and picks the newest one itself; the
+`get-gas.sh` of v0.1.0 does not know that option.
 
 ### Install with your coding agent
 
@@ -107,8 +171,11 @@ itself connected to GAS.
 
 ```text
 Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
-this machine. Clone it if it is not here yet, then read the "Install" section of
-its README.md and stack/SETUP.md, and follow them.
+this machine. Read the "Install" section of its README.md and stack/SETUP.md,
+and follow them. Use its latest release: download get-gas.sh, check it with
+gh attestation verify as "Install a release" shows, run it with --no-install,
+and work in the gas-<version> directory it unpacks. Install from a clone instead
+only if I want to change GAS or there is no release.
 - First run ./install.sh --check and tell me what is installed and what is missing.
 - Ask me one question at a time, e.g. which optional components I want
   (semantic router, DefenseClaw, session microVM).
@@ -125,7 +192,9 @@ its README.md and stack/SETUP.md, and follow them.
   explain its result.
 ```
 
-### Install in your terminal
+### Install from a clone
+
+To change GAS, or to run a commit that is not a release:
 
 ```bash
 git clone https://github.com/silogen/GAS.git && cd GAS
@@ -174,7 +243,9 @@ shell sources `env.sh`. Versions are pinned in
 (Rust is rustup stable).
 
 AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
-to follow `main` instead. 0.4.0 is the first release with the
+to follow `main` instead. A GAS release carries AXIS's own nightly build of
+that commit, checked against the sha256 `versions.env` pins for it
+(`AXIS_NIGHTLY_SHA256`), and refuses another `AXIS_REF`. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after
 [ROCm/axis#98](https://github.com/ROCm/axis/pull/98) keeps a call away from host
@@ -188,12 +259,13 @@ What each step of the install does, and how to set it up by hand, is in
 ## Run it
 
 Every command below assumes a shell that has sourced
-`stack/platforms/halo/env.sh`, from the repo root.
+`stack/platforms/halo/env.sh`, from the repo root (in a release, `gas-<version>`).
 
 **Check the gateway end to end.** `smoke.sh` starts the unified gateway once
 per setting, sends a governed `run` through AXIS and an inference call, and
 checks the ledger rows they leave. A setting whose dependency is missing is
-skipped, not failed.
+skipped, not failed; when every setting is skipped, nothing was tested and it
+exits 2.
 
 ```bash
 bash stack/platforms/halo/smoke.sh
@@ -225,8 +297,8 @@ and `FRONTIER_AUTH_HEADER` to its header (e.g. `Ocp-Apim-Subscription-Key`).
 A frontier pick with no frontier key is served by Lemonade and recorded as
 `tier=local`.
 
-**Run the gateway yourself.** From a checkout, with the harness in the
-session microVM (the default), after `npm ci` in `stack/` and
+**Run the gateway yourself.** With the harness in the session microVM (the
+default), from a release, or from a checkout after `npm ci` in `stack/` and
 `install_microvm.sh`:
 
 ```bash

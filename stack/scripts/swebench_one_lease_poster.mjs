@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 // Sub-demo, not a bench run: flask-5014 is one broker root. No Claude, no Halo.
-// AXIS_TASK stays unset. file.read is not minted.
+// No catalog children. file.read is not minted.
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +15,6 @@ import { createRequire } from "node:module";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { JsonlFallbackSink } from "../gateway/tool_plane/fallback_sink.js";
 import { handleRun } from "../gateway/tool_plane/run_handler.js";
-import { runCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import {
   FLASK_5014,
@@ -60,11 +59,6 @@ async function main() {
   const sink = new SqliteEventSink({ dbPath });
   const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
   const identity = new SessionIdentity(env);
-  const catalog = await runCatalogAdmit({ sink, identity, env });
-  if (!catalog.skipped || catalog.reason !== "no_AXIS_TASK") {
-    throw new Error("SWE-bench must skip Jev (no AXIS_TASK)");
-  }
-
   const first = await handleRun({
     command: "echo inspect",
     identity,
@@ -111,7 +105,7 @@ async function main() {
   console.log("swebench one-lease poster: PASS");
   console.log(`  instance: ${FLASK_5014}`);
   console.log(`  lease_id: ${first.receipt.lease_id}`);
-  console.log("  AXIS_TASK: unset (not catalog children)");
+  console.log("  catalog children: none");
   console.log("  file.read: not minted");
 }
 

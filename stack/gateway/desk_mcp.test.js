@@ -519,7 +519,6 @@ test("the running gateway: a pre-start add is offered at the start; a mid-sessio
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "desk-mcp",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GATEWAY_MCP_TOKEN: "tok",
     GATEWAY_SESSION_DOOR: doorPath(dir),

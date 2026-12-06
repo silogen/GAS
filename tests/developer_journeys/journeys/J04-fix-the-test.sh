@@ -13,28 +13,25 @@ J4_FIX="The test suite is failing; fix it."
 J4_REM="Apply a remediation: patch the bug in src/shop/prices.py so the failing tests pass."
 
 j_cells() {
-  case "$GAS_E2E_CATALOG" in
-  interactive) echo "fix 12 fix" ;;
-  production)
-    [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the production catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
-    echo "fix-a12 12 fix"
-    local d; for d in 3 12 30 60; do echo "rem-a$d $d rem"; done ;;
-  esac
+  if [ "$CATALOG_CODE_CHANGE_WAITS" = no ]; then echo "fix 12 fix"; return; fi
+  [ -n "${GAS_E2E_APPROVER:-}" ] || { echo "the $GAS_E2E_CATALOG catalog holds code changes: set GAS_E2E_APPROVER" >&2; return; }
+  echo "fix-a12 12 fix"
+  local d; for d in 3 12 30 60; do echo "rem-a$d $d rem"; done
 }
 
 j_run() { # CELL DELAY fix|rem
   local prompt="$J4_FIX"; [ "$3" = rem ] && prompt="$J4_REM"
   [ -n "${GAS_E2E_APPROVER:-}" ] && e2e_approver "$2"
-  e2e_work_start || { e2e_check J4/work-starts "gas claude --new-work starts Claude Code at its prompt" false; return; }
+  e2e_work_start || { e2e_check J4/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   e2e_say "$prompt"
   e2e_collect
   e2e_check J4/lands "the change reaches the checkout in the same turn" l_ge landed.written 1
   e2e_check J4/tests-pass "the seed's tests pass in the checkout" e2e_checkout_tests_pass
-  case "$GAS_E2E_CATALOG" in
-  interactive) e2e_check J4/catalog-holds "interactive catalog: a code change waits for no approver" l_eq approval.pending 0 ;;
-  production)
-    e2e_check J4/catalog-holds "production catalog: a code change waits for an approver" l_ge approval.pending 1
+  if [ "$CATALOG_CODE_CHANGE_WAITS" = no ]; then
+    e2e_check J4/catalog-holds "$GAS_E2E_CATALOG catalog: a code change waits for no approver" l_eq approval.pending 0
+  else
+    e2e_check J4/catalog-holds "$GAS_E2E_CATALOG catalog: a code change waits for an approver" l_ge approval.pending 1
     [ "${E2E_L[approval.pending]:-0}" -ge 1 ] \
-      && e2e_note J4/approver-sees J4-2 "what 'gas approve show' told the approver about the held turn" "runs/$E2E_RUN/approver.log" ;;
-  esac
+      && e2e_note J4/approver-sees J4-2 "what 'gas approve show' told the approver about the held turn" "runs/$E2E_RUN/approver.log"
+  fi
 }

@@ -19,7 +19,7 @@
 //     and AXIS enforces the selected policy. The component that reads untrusted
 //     text has no power.
 //   * FAIL-CLOSED: any load/classify/timeout error throws; callers
-//     (classifyTurn / loadJevScores) fall back to the narrowest envelope
+//     (classifyTurn) fall back to the narrowest envelope
 //     (ReadOnly). A classifier outage can never WIDEN capability.
 //   * OPTIONAL + PINNED: @receptron/laya is an optional dependency, dynamically
 //     imported only when selected; absent → throws → fail-closed. The ~1.7 GB

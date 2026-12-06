@@ -68,7 +68,6 @@ async function withApprover(
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `appr-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
     GAS_POLICY_ENGINES: "none",
@@ -898,6 +897,110 @@ test("while pending, a \"try again\" keeps the hold, and the approval applies to
   });
 });
 
+test("approved Remediation, a follow-up that names no new work carries it whatever row the selector picks, and gets no push from that row", async () => {
+  const scoreAs = (env, scores) => {
+    const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+    const questions = Object.fromEntries(rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  };
+  const classified = (env) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT data FROM events WHERE event = 'llm.turn_classified' ORDER BY id").all().map((r) => JSON.parse(r.data));
+    } finally {
+      db.close();
+    }
+  };
+  await withApprover(
+    async ({ gw, env, approver, admin, approvalRows }) => {
+      const first = await gw.classifyRequest(newTurn("apply a remediation: patch the bug in prices.py"));
+      const held = await approveOnly(approver, admin);
+      assert.equal(held.category, "Remediation");
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      scoreAs(env, { Publish: 0.99 });
+      const next = await gw.classifyRequest(newTurn("The approver has approved it, please try again."));
+      assert.equal(next.envelope, "WriteCapable");
+      const after = await gw.runTool("echo again");
+      assert.equal(after.event.envelope, "WriteCapable");
+      assert.equal(after.event.lease_id, approved.event.lease_id);
+      assert.equal(approver.pending.size, 0, "no new approval");
+      const [carried] = carriedRows(approvalRows);
+      assert.deepEqual(
+        [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.category],
+        [held.approval_id, "approved", first.turn, next.turn, "Remediation"],
+      );
+      const proposal = classified(env).at(-1);
+      assert.deepEqual([proposal.category, proposal.continuation], ["Publish", true], "the ledger keeps what the selector picked");
+      const push = await gw.runTool(PUSH_OTHER_REF);
+      assert.notEqual(push.event.block_reason, "publish_mismatch", "Remediation's approval releases no push");
+      assert.equal(publishAuthority(gw), undefined);
+
+      await gw.classifyRequest(newTurn("push it to main"));
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal((await admin({ op: "list" })).pending[0].category, "Publish", "new work asks again");
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Remediation: 0.99 } }) },
+  );
+});
+
+test("a fresh prompt confirmation holds a retry on its own lease", async (t) => {
+  for (const previous of ["automatic", "approved"]) {
+    await t.test(`after an ${previous} Testing lease`, async () => {
+      let action = previous === "automatic" ? "allow" : "confirm";
+      const consult = createServer((req, res) => {
+        req.resume();
+        if (req.method !== "POST" || req.url !== "/api/v1/inspect/tool") return res.writeHead(404).end();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ action, raw_action: action, severity: "MEDIUM", mode: "action" }));
+      });
+      await new Promise((resolve) => consult.listen(0, "127.0.0.1", resolve));
+      try {
+        await withApprover(
+          async ({ gw, approver, admin, approvalRows }) => {
+            await gw.classifyRequest(newTurn("run the unit tests"));
+            const oldApproval = previous === "approved" ? await approveOnly(approver, admin) : null;
+            await gw.approvalsSettled();
+            const oldLease = gw.identity.turnLeaseId;
+            assert.equal(gw.identity.lineage.envelope, "ExecuteLocal");
+
+            action = "confirm";
+            const { turn } = await gw.classifyRequest(newTurn("Please try again."));
+            assert.equal(gw.turnState.get(gw.identity.session, turn).consult.class, "confirm");
+            assert.equal(gw.identity.lineage.envelope, "ReadOnly");
+            assert.notEqual(gw.identity.turnLeaseId, oldLease);
+            assert.deepEqual(carriedRows(approvalRows), []);
+            await waitFor(() => approver.pending.size === 1);
+            const [held] = (await admin({ op: "list" })).pending;
+            assert.equal(held.turn, turn);
+            assert.equal(held.category, "Testing");
+            assert.deepEqual(held.held_by, ["confirm"]);
+            assert.notEqual(held.approval_id, oldApproval?.approval_id);
+            await admin({ op: "deny", approval_id: held.approval_id });
+            await gw.approvalsSettled();
+          },
+          {
+            prepare: async (dir) => {
+              const tokenFile = join(dir, "consult-token");
+              await writeFile(tokenFile, randomUUID(), { mode: 0o600 });
+              return { ...(await publishSetup(dir, { scores: { Testing: 0.99 } })), DEFENSECLAW_TOKEN_FILE: tokenFile };
+            },
+            env: {
+              DEFENSECLAW_CONSULT: "enforce",
+              DEFENSECLAW_SESSION: "off",
+              DEFENSECLAW_URL: `http://127.0.0.1:${consult.address().port}`,
+            },
+          },
+        );
+      } finally {
+        await new Promise((resolve) => consult.close(resolve));
+      }
+    });
+  }
+});
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
@@ -1192,7 +1295,6 @@ test("with no approver service, a held turn's failed call says it needs one and 
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: `noappr-${randomUUID().slice(0, 8)}`,
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       GAS_POLICY_ENGINES: "none",
     },

@@ -9,7 +9,8 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write.
 
-import { egressHasAudience } from "../shared/catalog.js";
+import { egressHasAudience, pushRefsAllow } from "../shared/catalog.js";
+import { pullRequestDest } from "../shared/pull_request.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
   ENVELOPE,
@@ -26,6 +27,10 @@ export const DEFAULT_RECEIPT_TTL_S = 900;
 
 /** Command ids of harness receipts (commitHarnessStart). A run receipt never has this prefix. */
 export const HARNESS_RECEIPT_PREFIX = "harness:";
+/** Command ids of service receipts (commitServiceStart). Neither a run nor a harness receipt has it. */
+export const SERVICE_RECEIPT_PREFIX = "service:";
+/** The catalog egress a lease needs to run a service in its sandbox. */
+export const SERVICES_AUDIENCE = "services";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const MAX_LINEAGE_DEPTH = 32;
@@ -99,7 +104,9 @@ export function redeemReceipt(
   const lid = safeLeaseId(lease_id);
   const digest = String(policy_sha256 || "").toLowerCase();
   const argv = String(argv_sha256 || "").toLowerCase();
-  if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX)) return refuse("invalid_receipt");
+  if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX) || cid.startsWith(SERVICE_RECEIPT_PREFIX)) {
+    return refuse("invalid_receipt");
+  }
   if (!DIGEST.test(digest)) return refuse("policy_unpinned");
   const out = sink.runInWriteTx(() => {
     const handle = sink.receiptHandle(cid);
@@ -173,6 +180,60 @@ export function redeemHarness(
       harness_sha256: digest,
     });
     return { ok: true, reason: null, lease_id: handle.lease_id };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
+/**
+ * The helper's redeem, right before start_service. A service receipt
+ * (commitServiceStart) must exist, be unspent and fresh, belong to the
+ * sandbox's session, name the lease the service serves, and carry the digest
+ * of what the helper is about to start (broker.rs `service_digest`). That
+ * lease's chain must still be ACTIVE at the epoch the receipt was issued at,
+ * it must still hold the catalog's `services` egress, and the policy the
+ * service runs under must be one it is entitled to. Spending it and the
+ * axis.service.redeemed event are one write.
+ */
+export function redeemService(
+  sink,
+  { command_id, session, lease_id, policy_sha256, service_sha256 } = {},
+  { env = process.env, ttlS = DEFAULT_RECEIPT_TTL_S, now = Date.now() / 1000 } = {},
+) {
+  const cid = typeof command_id === "string" ? command_id : "";
+  const sid = typeof session === "string" ? session : "";
+  const lid = safeLeaseId(lease_id);
+  const policy = String(policy_sha256 || "").toLowerCase();
+  const digest = String(service_sha256 || "").toLowerCase();
+  if (!cid.startsWith(SERVICE_RECEIPT_PREFIX) || !sid || !lid || !DIGEST.test(digest)) return refuse("invalid_receipt");
+  if (!DIGEST.test(policy)) return refuse("policy_unpinned");
+  const out = sink.runInWriteTx(() => {
+    const handle = sink.receiptHandle(cid);
+    if (!handle) return refuse("unknown_receipt");
+    if (handle.session !== sid) return refuse("wrong_session");
+    if (handle.redeemed_at != null) return refuse("receipt_spent");
+    if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
+    if (handle.lease_id !== lid) return refuse("wrong_lease");
+    if (handle.fingerprint !== digest) return refuse("service_mismatch");
+    const live = liveLease(sink, lid);
+    if (!live.ok) return refuse(live.reason);
+    if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
+    if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refuse("no_services_egress");
+    if (!entitledPolicyDigests(live.row, env).has(policy)) return refuse("policy_not_entitled");
+    if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: policy, at: now })) {
+      return refuse("receipt_spent");
+    }
+    sink.insertEvent({
+      event: "axis.service.redeemed",
+      time: now,
+      identity: { session: sid },
+      command_id: cid,
+      handle_id: handle.handle_id,
+      lease_id: lid,
+      lease_epoch: handle.lease_epoch,
+      policy_digest: policy,
+      service_sha256: digest,
+    });
+    return { ok: true, reason: null, lease_id: lid, policy_digest: policy };
   });
   return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
 }
@@ -265,8 +326,11 @@ export function detachTerminal(sink, { session, lease_id, uid, sandbox_id, bytes
  *   push: the grant for command_id exists, is unspent and unexpired, and its
  *     publish and writer leases are ACTIVE. The scope returned is what the
  *     push must be: repo, ref, old tip and new commit.
+ *   pull_request: checkPullRequest.
  */
-export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { now = Date.now() / 1000 } = {}) {
+export function checkTicket(sink, msg = {}, { now = Date.now() / 1000 } = {}) {
+  const { purpose, command_id, campaign_id } = msg;
+  if (purpose === "pull_request") return checkPullRequest(sink, msg, { now });
   const cid = typeof command_id === "string" ? command_id : "";
   if (!cid) return refuse("invalid_scope");
   if (purpose === "fetch") {
@@ -309,6 +373,43 @@ export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { n
     };
   }
   return refuse("invalid_scope");
+}
+
+/**
+ * The credential proxy's question before it opens a pull request: approval
+ * `approval_id` approved exactly this one (repo, base, head, head commit and the digest
+ * of what it says), is unexpired and unspent, and the lease it was asked
+ * under is ACTIVE and holds a github item that grants pull requests into
+ * that base from that head. A yes spends the approval.
+ */
+export function checkPullRequest(sink, { approval_id, repo, base, head, head_sha, digest } = {}, { now = Date.now() / 1000 } = {}) {
+  const id = typeof approval_id === "string" ? approval_id : "";
+  if (!id) return refuse("invalid_scope");
+  const rec = sink.approval(id);
+  if (!rec?.pull_request) return refuse("unknown_pull_request_approval");
+  if (rec.used_at) return refuse("approval_used");
+  if (now > rec.expires_at) return refuse("approval_expired");
+  const pr = rec.pull_request;
+  if (pr.repo !== repo || pr.base !== base || pr.head !== head || pr.head_sha !== head_sha || pr.digest !== digest) {
+    return refuse("not_what_was_approved");
+  }
+  const held = liveLease(sink, rec.held_lease_id);
+  if (!held.ok) return refuse(held.reason);
+  const dest = pullRequestDest((held.row.egress ?? []).find((item) => item?.audience === "github"));
+  if (!dest.ok) return refuse(dest.reason);
+  if (!namesMatch(dest.repo, repo) || dest.base !== base || !pushRefsAllow(dest.refs, head) || head === base) {
+    return refuse("outside_the_grant");
+  }
+  if (typeof sink.spendApprovalOnPullRequest !== "function" || !sink.spendApprovalOnPullRequest(id, now)) return refuse("approval_used");
+  return {
+    ok: true,
+    reason: null,
+    scope: { purpose: "pull_request", approval_id: id, repo: dest.repo, repository_id: dest.repository_id, base, head, head_sha, digest },
+  };
+}
+
+function namesMatch(a, b) {
+  return String(a).toLowerCase() === String(b).toLowerCase();
 }
 
 /**

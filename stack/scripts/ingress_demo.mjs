@@ -93,7 +93,6 @@ async function session(name, { approver: withApprover = false, env: extra = {} }
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `ingress-${name}-${Date.now()}`,
-    LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
     LEMON_TRANSLATE_LOCAL: "0",

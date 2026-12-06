@@ -114,11 +114,17 @@
 # upgrade without --catalog keeps the installed one, or, with none installed,
 # the production catalog the gateway already runs under.
 #
+# The registry hop (install_packages) follows the catalog: on when one of its
+# rows names a registry, as interactive's Development row names PyPI, off
+# otherwise. gateway.env gets the result, and the default harness lists the
+# tool by it. --env GAS_REGISTRY_HOP=on or off forces it either way.
+#
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a catalog whose github egress row names the repository and
 # its repository_id. --publish-repo, --publish-repository-id and --publish-ref
 # pin the catalog's one github row to them (remote origin), so a shipped
-# catalog serves too. The credential proxy then runs as gas-cred: neither the
+# catalog serves too; without --catalog they pin the one the upgrade keeps. The
+# credential proxy then runs as gas-cred: neither the
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
 #
@@ -437,6 +443,9 @@ pick_profile(){ # --profile or the installed one, else the question at a termina
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
+for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+  env_assignment_ok "$kv" || die "--env requires KEY=VALUE on one line, with no whitespace around the key"
+done
 for k in ${UNSET[@]+"${UNSET[@]}"}; do
   [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--unset $k: give a setting's name"
 done
@@ -445,6 +454,7 @@ OWNED=" $(installer_keys | tr '\n' ' ') "
 while IFS= read -r kv; do
   k="${kv%%=*}"
   case " ${UNSET[*]-} " in *" $k "*) DROPPED+=("$k (--unset)"); continue ;; esac
+  if removed_env "$kv"; then DROPPED+=("$k ($(removed_env_notice "$kv"))"); continue; fi
   if reserved_env "$kv"; then
     case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
     continue
@@ -517,7 +527,12 @@ for f in firecracker vmlinux rootfs.ext4; do
   [ -s "$MICROVM/$f" ] || die "no $MICROVM/$f (bash stack/platforms/halo/install_microvm.sh, or --microvm)"
 done
 HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
-[ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
+[ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (./install.sh --toolchain builds it, or --helper)"
+# A release installs its sandbox-helper and axis-channel only as it packed them.
+if [ "$HELPER" = "$STACK/isolation_sandbox/target/release/sandbox-helper" ] && [ -d "$STACK/../prebuilt" ]; then
+  . "$HALO_DIR/prebuilt.sh"
+  prebuilt_verify "$STACK/../prebuilt" || die "the release's sandbox-helper or axis-channel changed since it was packed: unpack the release again, or --helper"
+fi
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
 # On Ubuntu 24.04 bwrap jails no microVM until an AppArmor profile is loaded;
 # the install loads it (bwrap_userns.sh exits 3 for that case).
@@ -538,40 +553,6 @@ pick_profile
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 refusal="$(extra_env_refusal)"
 [ -z "$refusal" ] || die "$refusal"
-# A re-run without --harness keeps host if the last install wrote it, and
-# without --harness-argv the argv it wrote, unless that was the default.
-if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
-  && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
-  installed HARNESS host
-fi
-HARNESS="${HARNESS:-vm}"
-HARNESS_ARGV_DEFAULT=0
-case "$HARNESS" in
-  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
-  vm)
-    given_argv="$HARNESS_ARGV"
-    choose_harness_argv "$STACK" "$ETC/gateway.env" \
-      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3); give --harness-argv '<JSON array>', or --harness host"
-    if [ -n "$given_argv" ]; then
-      say "the session microVM starts the harness --harness-argv names"
-    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
-      say "the session microVM starts the default harness: Claude Code on a terminal, which $DESK_USER attaches to with gas claude (--harness-argv names another)"
-    else
-      say "the session microVM starts the harness the last install named (--harness-argv names another)"
-    fi
-    refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
-    [ -z "$refusal" ] || die "$refusal"
-    CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
-    for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
-      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (cargo build --release --bin axis-channel in stack/isolation_sandbox)"
-    done
-    HARNESS_TREE="$MICROVM/claude-harness"
-    for f in claude node; do
-      [ -x "$HARNESS_TREE/bin/$f" ] || die "--harness vm: no $HARNESS_TREE/bin/$f (install_microvm.sh packs the Claude harness tree when claude is on PATH)"
-    done
-    ;;
-  *) die "--harness is vm or host" ;;
-esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
@@ -615,10 +596,22 @@ esac
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
-  publish_src="${CATALOG:-$ETC/catalog.json}"
-  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
-  [ -n "$CATALOG" ] || FROM[CATALOG]=installed
-  CATALOG_TMP="$(mktemp -d)"
+  # Without --catalog, the catalog the gateway runs: the one installed, or with
+  # none installed its default (production).
+  if [ -n "$CATALOG" ]; then
+    publish_src="$CATALOG"
+  elif [ -s "$ETC/catalog.json" ]; then
+    publish_src="$ETC/catalog.json"
+    FROM[CATALOG]=installed
+  else
+    publish_src="$("$NODE" --input-type=module -e "import { defaultCatalogPath } from '$STACK/shared/catalog.js'; console.log(defaultCatalogPath());")" \
+      || die "--publish-repo: cannot find the gateway's own catalog"
+    CATALOG_SHOWN="catalog/deskside.catalog.json (production)"
+    FROM[CATALOG]="none installed: the gateway's own"
+  fi
+  [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin at $publish_src; give --catalog interactive|production|<file>"
+  # In /tmp, not a TMPDIR the operator who signs may not reach (keep_pinned).
+  CATALOG_TMP="$(mktemp -d /tmp/gas-catalog.XXXXXX)"
   trap 'rm -rf "$CATALOG_TMP"' EXIT
   "$NODE" --input-type=module -e "
     import { writeFileSync } from 'node:fs';
@@ -630,6 +623,57 @@ if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   CATALOG="$CATALOG_TMP/catalog.json"
   CATALOG_SHOWN="${CATALOG_SHOWN:-$ETC/catalog.json}, publishing to $PUBLISH_REPO $PUBLISH_REF (repository_id $PUBLISH_ID)"
 fi
+# The registry hop: --env GAS_REGISTRY_HOP=on|off, else auto, on when the
+# catalog this install keeps has a registry row (scripts/registry_hop_setting.mjs).
+# Resolved before the default harness, which lists install_packages by it.
+hop_catalog=""
+if [ -n "$CATALOG" ]; then hop_catalog="$CATALOG"
+elif [ -s "$ETC/catalog.json" ]; then hop_catalog="$ETC/catalog.json"
+fi
+hop_asked="$(extra_env_value GAS_REGISTRY_HOP)"
+hop_asked="${hop_asked#[\"\']}" hop_asked="${hop_asked%[\"\']}"
+REGISTRY_HOP="$(GAS_REGISTRY_HOP="$hop_asked" AXIS_CATALOG="$hop_catalog" \
+  "$NODE" "$STACK/scripts/registry_hop_setting.mjs" 2>/dev/null)" \
+  || die "$(from_env GAS_REGISTRY_HOP) is '$hop_asked': it is on, off or auto"
+case "${hop_asked:-auto}:$REGISTRY_HOP" in
+  auto:on) say "the registry hop is on: the catalog names a registry, and the agent installs from it with install_packages (--env GAS_REGISTRY_HOP=off turns it off)" ;;
+  auto:off) say "the registry hop is off: the catalog names no registry" ;;
+  *) say "the registry hop is $REGISTRY_HOP ($(from_env GAS_REGISTRY_HOP))" ;;
+esac
+# A re-run without --harness keeps host if the last install wrote it, and
+# without --harness-argv the argv it wrote, unless that was the default.
+if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
+  && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
+  installed HARNESS host
+fi
+HARNESS="${HARNESS:-vm}"
+HARNESS_ARGV_DEFAULT=0
+case "$HARNESS" in
+  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
+  vm)
+    given_argv="$HARNESS_ARGV"
+    choose_harness_argv "$STACK" "$ETC/gateway.env" \
+      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3, and NODE); give --harness-argv '<JSON array>', or --harness host"
+    if [ -n "$given_argv" ]; then
+      say "the session microVM starts the harness --harness-argv names"
+    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
+      say "the session microVM starts the default harness: Claude Code on a terminal, which $DESK_USER attaches to with gas claude (--harness-argv names another)"
+    else
+      say "the session microVM starts the harness the last install named (--harness-argv names another)"
+    fi
+    refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
+    [ -z "$refusal" ] || die "$refusal"
+    CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
+    for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
+      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (./install.sh --toolchain builds both beside the default helper)"
+    done
+    HARNESS_TREE="$MICROVM/claude-harness"
+    for f in claude node; do
+      [ -x "$HARNESS_TREE/bin/$f" ] || die "--harness vm: no $HARNESS_TREE/bin/$f (install_microvm.sh packs the Claude harness tree when claude is on PATH)"
+    done
+    ;;
+  *) die "--harness is vm or host" ;;
+esac
 # The broker, always production, mints only under a signed authority manifest,
 # and the gateway trusts the catalog and the policies only as it names them. A
 # re-run without the options keeps the installed pair.
@@ -654,6 +698,20 @@ if [ -n "$CATALOG" ]; then
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
     || die "$CATALOG is not a catalog GAS loads"
 fi
+# A pinned catalog is the file to sign, so a refusal naming it keeps it past
+# this run, readable by the operator who signs (it holds no secret, and stays
+# root's); the same --publish-* options pin the same catalog again.
+pinned=""
+keep_pinned(){ # CATALOG
+  if [ -n "${CATALOG_TMP:-}" ] && [ "$1" = "$CATALOG_TMP/catalog.json" ] \
+    && chmod 0755 "$CATALOG_TMP" && chmod 0644 "$1"; then
+    trap - EXIT
+    pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
+  fi
+}
+sign_cmd(){ # CATALOG
+  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+}
 # A catalog at schema_version 2 (a row's approver) is signed into a manifest at
 # 2, which a broker or gateway from before that version refuses.
 kept_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -665,7 +723,7 @@ if [ -s "$kept_catalog" ]; then
     const a = loadAuthority({ GAS_AUTHORITY_MANIFEST: process.argv[2], GAS_AUTHORITY_ANCHORS: process.argv[3] });
     if (a.schema_version < v) { console.error('catalog schema_version ' + v + ', manifest schema_version ' + a.schema_version); process.exit(1); }" \
     "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
-    || die "$kept_catalog needs an authority manifest at its schema_version: sign it again (scripts/sign_authority_manifest.mjs)"
+    || { keep_pinned "$kept_catalog"; die "$kept_catalog needs an authority manifest at its schema_version: sign a higher version over it and pass that pair: $(sign_cmd "$kept_catalog")$pinned"; }
 fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -738,6 +796,7 @@ for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     *) chooser="--harness vm|host and --harness-argv" ;;
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
+  removed_env "$kv" && die "--env ${kv%%=*}: $(removed_env_notice "$kv")"
 done
 # The local model the gateway asks Lemonade for (service_env.sh): --env
 # LEMON_MODEL, else the selector's model, else the one Lemonade has loaded.
@@ -767,8 +826,12 @@ rm -f "$harness_check"
 
 # --- the plan, before anything changes ---
 gitc(){ git -c safe.directory='*' -C "$STACK" "$@" 2>/dev/null; }
-NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
-[ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+# A release (get-gas.sh) records its commit in .gas-ref; it is not a git tree.
+if [ -f "$STACK/../.gas-ref" ]; then NEW_REF="$(cat "$STACK/../.gas-ref")"
+else
+  NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
+  [ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+fi
 OLD_REF="$(cat "$OPT/.gas-ref" 2>/dev/null || echo "a commit it did not record")"
 planned_catalog="" planned_servers=""
 [ ! -s "${CATALOG:-$ETC/catalog.json}" ] || planned_catalog="$ETC/catalog.json"
@@ -838,14 +901,8 @@ authority_report="$(
 )" || {
   named="$(printf '%s\n' "$authority_report" | sed -n 's/^\[authority\] FATAL: //p' | tr '\n' ';')"
   named="${named%;}"
-  # A pinned catalog is the file to sign, so it outlives this run; the same
-  # --publish-* options pin the same catalog again.
-  pinned=""
-  if [ -n "${CATALOG_TMP:-}" ] && [ "$authority_catalog" = "$CATALOG_TMP/catalog.json" ]; then
-    trap - EXIT
-    pinned=". The pinned catalog is kept at $authority_catalog: sign over it, then re-run with the same --publish-* options and the new pair"
-  fi
-  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: AXIS_POLICY_DIR=$HALO_DIR${authority_catalog:+ AXIS_CATALOG=$authority_catalog} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>$pinned"
+  keep_pinned "$authority_catalog"
+  die "the broker would refuse this tree: ${named:-$authority_report}. Sign a higher version over these files and pass that pair: $(sign_cmd "$authority_catalog")$pinned"
 }
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
@@ -1281,10 +1338,12 @@ WorkingDirectory=$VAR
 EnvironmentFile=$ETC/gateway.env
 Environment=PATH=$OPT/bin:/usr/bin:/bin
 LoadCredential=mcp-token:$ETC/mcp-token
+$([ "$HARNESS" != vm ] || echo "Environment=GAS_SESSION_ENDS_WITH_HARNESS=on")
 ExecStart=/bin/bash $OPT/stack/gateway/run_unified.sh
 KillSignal=SIGTERM
 TimeoutStopSec=60
-Restart=on-failure
+Restart=always
+RestartSec=1
 ReadWritePaths=$VAR
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes

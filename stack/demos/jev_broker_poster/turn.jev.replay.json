@@ -1,0 +1,13 @@
+{
+  "replay": true,
+  "source": "typesafe-jev",
+  "note": "Labelled replay for any user turn (no state): Testing scores highest, so the turn is ExecuteLocal and Investigation and Testing are minted under it. Development only; production refuses AXIS_JEV_REPLAY.",
+  "threshold": 0.7,
+  "questions": {
+    "Investigation": { "type": "noul", "noul": 0.91 },
+    "Testing": { "type": "noul", "noul": 0.98 },
+    "Remediation": { "type": "noul", "noul": 0.82 },
+    "Research": { "type": "noul", "noul": 0.75 },
+    "other": { "type": "noul", "noul": 0.12 }
+  }
+}

@@ -20,7 +20,8 @@
 # Requires: patched axis (AXIS_BIN or on PATH), Node 22, codex (CODEX_BIN or on
 # PATH), a Responses upstream. Optional: GAS_RESPONSES_UPSTREAM
 # (http://127.0.0.1:13305), GAS_RESPONSES_PATH (/api/v1/responses),
-# GAS_RESPONSES_MODEL (gpt-oss-120b-Q4_K_M), GAS_RESPONSES_NAMESPACES (expand:
+# GAS_RESPONSES_MODEL (LEMON_MODEL, else the model the upstream has loaded; it
+# refuses to start with neither), GAS_RESPONSES_NAMESPACES (expand:
 # Lemonade drops Codex's mcp__axis namespace, and Codex 0.162 and later cannot
 # send flat names), GATEWAY_PORT (a free one from 13460), GAS_POLICY_ENGINES
 # (amd), CODEX_PROVIDER_EXTRA (lines added to the provider's table),
@@ -45,6 +46,16 @@ if [ -z "$port" ]; then
   for p in $(seq 13460 13499); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { port=$p; break; }; done
 fi
 [ -n "$port" ] || { echo "FAIL: no free port in 13460-13499" >&2; exit 2; }
+# Never a model the upstream has to load: on a deskside a second large model
+# beside the loaded one can exhaust memory.
+GAS_RESPONSES_UPSTREAM="${GAS_RESPONSES_UPSTREAM:-http://127.0.0.1:13305}"
+if [ -z "${GAS_RESPONSES_MODEL:-${LEMON_MODEL:-}}" ]; then
+  GAS_RESPONSES_MODEL="$(curl -sf -m 3 "${GAS_RESPONSES_UPSTREAM%/}/api/v1/health" 2>/dev/null \
+    | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' \
+    || true)"
+fi
+GAS_RESPONSES_MODEL="${GAS_RESPONSES_MODEL:-${LEMON_MODEL:-}}"
+[ -n "$GAS_RESPONSES_MODEL" ] || { echo "FAIL: no model loaded at $GAS_RESPONSES_UPSTREAM (load one, or set GAS_RESPONSES_MODEL)" >&2; exit 2; }
 
 D=$(mktemp -d)
 export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
@@ -58,11 +69,11 @@ export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 
 TOKEN="tok-$(date +%s)-$$"
 GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$port" \
-LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
+LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
 GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}" GAS_HARNESS=codex GAS_UNGOVERNED_TOOLS="${GAS_UNGOVERNED_TOOLS:-strip-all}" \
-GAS_RESPONSES_UPSTREAM="${GAS_RESPONSES_UPSTREAM:-http://127.0.0.1:13305}" \
+GAS_RESPONSES_UPSTREAM="$GAS_RESPONSES_UPSTREAM" \
 GAS_RESPONSES_PATH="${GAS_RESPONSES_PATH:-/api/v1/responses}" \
-GAS_RESPONSES_MODEL="${GAS_RESPONSES_MODEL:-gpt-oss-120b-Q4_K_M}" \
+GAS_RESPONSES_MODEL="$GAS_RESPONSES_MODEL" \
 GAS_RESPONSES_NAMESPACES="${GAS_RESPONSES_NAMESPACES:-expand}" \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!

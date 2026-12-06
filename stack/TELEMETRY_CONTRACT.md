@@ -913,17 +913,6 @@ from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
 files.
 
-A session with no turn leases (`LEMON_CLASSIFY=off`) records one for each
-catalog child its `AXIS_TASK` minted, at that child's first call:
-`source_lease_id` is the work's head, or the work-root when that head is
-another work's. `head_advanced` is true only for the one child whose envelope
-may change files, which holds the work's edits from then on; a ReadOnly child
-never takes the head. For the child that takes the head, a head that is no
-longer ACTIVE is refused (`source_lost`, `source_not_active`), as for a turn
-lease, and stays the head. A ReadOnly child is seeded from the work-root
-instead, so its `source_lease_id` is the work-root. A refused seed is recorded
-again at the child's next call, which tries again.
-
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
 A developer's checkout came into the work-root at the session door, or files
@@ -945,12 +934,44 @@ file was left as it was), `reasons` (a count per conflict reason:
 `written_digest`, `removed_digest`, `kept_digest` (sha256 of the sorted
 names, with each written file's hash and each conflict's reason; null for an
 empty list). Sent for each pull that wrote, removed, or found a conflict not
-reported before. Lineage fields of the session. Never names or content.
+reported before. Lineage fields of the session. Never names or content. The
+receipt's `kept_paths` (each newly kept file's `path` and `reason`, at most
+`kept` of them) is not recorded: the gateway tells the agent those files did
+not land in its next tool result. It accepts only the reasons above and paths
+eligible to leave the work that were offered by a manifest or received in the
+initial checkout import. On resume, the gateway can recover the initial paths
+from the original work tree when it is still available.
+
+### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
+
+`open_pull_request` (`gateway/pull_request.js`). Each pull request is held
+for the approver (`axis.approval.pending` and `decided`, kind
+`pull_request`, with `pull_request` `repo`, `base`, `head`, `head_sha`,
+`digest`; the approver is shown the title, body and commit whole, and
+approves by `digest`, which binds the commit too).
+`axis.pull_request.intent` is written once it is approved, before the
+credential proxy is asked to open it; `axis.pull_request`, how the call
+ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
+the github item), `repo`, `base`, `head`, `head_sha`, `head_sha_from` (`call`, or `last_push`: the session's last push to that branch that landed), `digest`, `title_chars`,
+`body_chars`, `approval` (`approval_id`, `decision`, `approver`,
+`approver_role`), `decision` (`approved` on the intent; `opened` \|
+`refused` \| `failed`), and `reason` (a refusal: `no_grant`,
+`not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
+`no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`, `not_pushed`,
+`bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
+`no_proxy`; a failure: the proxy's or the broker's reason, among them
+`head_moved` (the branch was not at `head_sha`, so nothing was opened),
+`head_moved_after_open` (GitHub opened it at another commit and the proxy
+closed it) and `github_app_permission` (the installation lacks
+`pull_requests: write`)), with `status` and `detail`
+(GitHub's status and message, credential shapes masked) on `failed`, and
+`number` and `url` on `opened`; `latency_ms`. Never the title or body.
 
 ### 3.10 `axis.catalog.admit`
 
-Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):
-which roles the selector proposed and what the broker minted for them.
+Turn admission of catalog roles (`tool_plane/catalog_session.js`): which roles
+the selector proposed for a user turn and what the broker minted for them under
+the turn's lease. A session is never admitted at its start.
 `parent_lease_id` (the lease the children hang off), `campaign_id`,
 `task_digest`, `task_source`, `jev_source`, `replay`, `live`, and
 `authorities`, one per role: `role_id`, `label`, `action`, `mint`, `lease_id`
@@ -1078,13 +1099,19 @@ gateway hears of it, in the broker's own rows (§3.14):
   `approver_source`, `approver_role` (`requester` \| `approver`; an approver
   that sends none is `approver`), `expires_at`; `identity.session`. The
   broker checks a `requester` record against the catalog it holds, whatever
-  the approver decided, and refuses one for a publish row
-  (`requester_publish`), for a row that says `approvers`, a held turn whose
+  the approver decided, and refuses one for a publish row unless the row
+  says `self` and all its work leaving the host is a push to a repository
+  it names (`requester_publish`), for a row that says `approvers`, a held turn whose
   row says nothing, or a plan a `require_approval` row covers without
   `approver: self` (`requester_not_allowed`), or with no catalog
-  (`requester_no_catalog`); the approval is then not recorded.
-- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
-  `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
+  (`requester_no_catalog`); the approval is then not recorded. A pull
+  request's approval (§3.9.5) adds `pull_request` (`repo`, `base`, `head`,
+  `digest`); one without them is `invalid_pull_request`, and a `requester`
+  one stands only on a row that says `self` and names its repository
+  (`requester_publish`). It never mints a turn (`approval_other_kind`).
+- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted,
+  or for a pull request the lease it was asked under), `use` (`turn` \|
+  `catalog_child` \| `pull_request`), and the `label` of a catalog child.
 
 A turn lease asked for with an approval the broker does not hold, or holds
 for another session, category, parent, or a narrower envelope, or that has
@@ -1106,7 +1133,9 @@ sandbox was kept with the lease's work in it. `lease_id`, `sandbox`
 Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
-  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`. Kind
+  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`.
+  Purpose `pull_request` carries `approval_id` (`broker/checks.js`
+  checkPullRequest; a yes spends it). Kind
   `person` is the credential proxy asking before it hands a session a
   person's token for one request (`broker/checks.js` checkPersonLease):
   `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
@@ -1160,6 +1189,16 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.harness.redeemed`:** the helper redeemed that receipt, once, right
   before starting the harness. `identity.session`, `command_id`, `handle_id`,
   `lease_id`, `lease_epoch`, `harness_sha256`.
+- **`axis.service.intent`:** the broker issued a receipt to start one service
+  in the session's sandbox, from the lease the session is bound to, which
+  holds the catalog's `services` egress. `identity`, `command_id`,
+  `handle_id`, `lease_id`, `campaign_id`, `lease_epoch`, `service_sha256`
+  (the digest of the service's id, argv and env).
+- **`axis.service.redeemed`:** the helper redeemed that receipt, once, right
+  before starting the service, with the lease still live and still holding
+  `services`. `identity.session`, `command_id`, `handle_id`, `lease_id`,
+  `lease_epoch`, `policy_digest` (the policy the service runs under, one the
+  lease is entitled to), `service_sha256`.
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
@@ -1381,7 +1420,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 |--------|---------|---------|
 | `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
-| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
+| `packages` | `registry` (the catalog row's slot), `stage` (`names`, `consult`, `resolved`, `quarantine`, and for npm `scripts`), `packages` (each `name`, `class`, `why`, `required_by`), `taint` | `stage`, `decision` (`approved`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
 inherited by the turn's catalog children), and every call under it cites it
@@ -1418,6 +1457,37 @@ installed), and:
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
   `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
   `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
+- For an npm row (`shared/registry/npm_hop.js`), the `done` row has
+  `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it
+  installed), `environment` null and `resolved` empty, and in their place
+  `npm`: `packages` (tarballs planned), `skipped`, `pinned_by_lockfile`,
+  `pinned_by_index` (each `name@version` pinned to the index's sha512),
+  `amber`, `scripts` (`allowed`, `approved`, `off`), `prebuilt` (each
+  binary of the row's `prebuilt` delivered for an install script: `name`,
+  `version`, `file`, `sha256`), `lockfile_sha256`,
+  `pinned_sha256` (the copy `npm ci` read), `pinned_changed`, `metadata`
+  (each document URL the host fetched for npm) and `rounds`; `delivered` is
+  `tarballs`, `node` and, when any, `prebuilt` (how many), `installed` is `installed` and `unexpected`, and
+  `installer` is Node's `name`, `version`, `filename`, `sha256`. Its reasons
+  include `lockfile_hash_missing`, `lockfile_credentialed_registry`,
+  `lockfile_url_host`, `lockfile_git`, `lockfile_not_enough`,
+  `tainted_index_pin` and `installer_platform`; its receipt carries `npm`,
+  `installer` and `into`. An npm install by name has `kind` `names`,
+  `requested` (each `name@range` the model asked for), `into`
+  `node_modules`, and in `npm` also `top` (each requested package's
+  `name@version`, as npm resolved it), `documents` (metadata documents
+  fetched), `resolve_rounds` and `files` (each `path` of the lockfile the
+  host built, its `version`, `sha512`, and `inBundle`, `optional`, `dev`,
+  `peer` when set: what a rebuild takes, exactly, with no resolve);
+  `pinned_by_lockfile` is 0 and `pinned_by_index` lists every package. Its
+  reasons also include `resolve_failed`, `resolve_unverified` (npm chose
+  what no document the host fetched publishes, a version outside the range
+  that asks for it, or a package the request does not reach),
+  `resolve_too_large`,
+  `index_hash_missing`, and for a rebuild `restore_unpinned`,
+  `restore_changed` and `restore_file_gone`; its
+  receipt, recorded before any tarball and after the metadata documents
+  only, carries `kind` `names`, `requested`, `installer` and `into`.
 
 A rebuild writes the same rows with `restore: true` on both. Sync-back never
 brings a `.venv` to the host, so when a turn's lease comes into the sandbox
@@ -1431,8 +1501,9 @@ the model asked for, pinned to the versions installed, and takes exactly the
 files that row's `resolved` names, by version and sha256; or the same
 lockfile; under the leases the turn holds now, with every check again. An
 index that no longer serves one of those files for the sandbox is refused as
-`restore_file_gone`, a set that resolves to other packages as
-`restore_changed`, and a row whose `resolved` does not name each file as
+`restore_file_gone`, a set that resolves to other packages, or an npm
+install whose catalog now gives other prebuilt binaries than its `prebuilt`
+names, as `restore_changed`, and a row whose `resolved` does not name each file as
 `restore_unpinned`; nothing is installed. Nobody is asked:
 what needs the approver takes the work's earlier approval of exactly that
 request (an `axis.approval.decided` `approved` for a packages request of the
@@ -1444,6 +1515,35 @@ install (no registry claim, or `ReadOnly`) gets no rebuild and no row.
 The install itself is an ordinary `run` under the turn's lease, with its own
 `axis.toolcall` row. Carries the §10 lineage fields of the session's lease.
 Names, versions and sha256s; never a file.
+
+### 3.10.1 `axis.service_open`, `axis.service_traffic`, `axis.service_close` (unified gateway, `GAS_SERVICE_PORTS=on`)
+
+One service `open_service` opened (`gateway/service_tool.js`). Each row's
+`service` carries `service_id` and `lease_id` (the turn's lease it runs
+from), and:
+
+- `axis.service_open`, once it listens and its port is open, before the
+  owner is given the link: `lease_epoch`, `command_redacted`, `env_keys`
+  (names only), `service_sha256` (the digest the broker's receipt is for,
+  `axis.service.intent`), `command_id` (that receipt), `approval_id` and
+  `approver` (its `axis.approval.decided`, `kind` `service`),
+  `policy_digest`, `uid` (the service's, in the sandbox), `host_port` and
+  `owner_uid`. A service whose open the ledger does not take is stopped.
+- `axis.service_traffic`, at most once a minute while its counts change,
+  and once more as it closes (`last: true`): `requests` (forwarded),
+  `refused` (no token, another Host, an upgrade, too large), `failed` (the
+  service did not answer, or an answer passed the limit), `bytes_in`,
+  `bytes_out` and `status` (by class, `2xx`, `4xx`, ...). Counts since it
+  opened.
+- `axis.service_close`: `reason` (`closed`, `lease_ended`: no longer live
+  at the epoch it opened under, `lease_released:<why>`: its lease left the
+  sandbox, as at a turn's end, `tainted`, `idle`, `gateway_closing`),
+  `stopped` (the helper stopped it), `opened_at`, `duration_s` and the
+  counts.
+
+Its approval is `axis.approval.pending` and `axis.approval.decided` with
+`kind` `service`, `service_id`, `lease_id`, `command` (redacted) and
+`env_keys` (§3.12). Never the link, its token, a path, a header or a body.
 
 ---
 
@@ -1895,7 +1995,15 @@ checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
 same label), `granted` (the label the turn got, null when it was not
 confirmed: the turn is then held for an approver, `approval`
 `require_approval`) and, when LAYA failed, `error`: the code or name of LAYA's error
-(such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
+(such as `ERR_MODULE_NOT_FOUND`), never its message. `continuation: true`
+when the whole prompt matches a retry or approval notice ("try again",
+"the approver has approved it"). Task references and status questions do
+not match. The flag is omitted when the prompt does not match or when the
+selector failed. The row still records the selector's proposal. When the
+gateway can use the previous turn's classification, `axis.approval.carried`
+(§3.12) records actual approval reuse. A veto or confirmation from the
+current prompt check takes precedence; a confirmation never reuses a prior
+approval or lease on that turn. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9). A prompt whose system prompt and messages are those of the
 request that opened the current turn is a retry: it continues that turn and is
