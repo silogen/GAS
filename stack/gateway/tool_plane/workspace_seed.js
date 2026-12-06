@@ -254,7 +254,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       else unseeded.delete(target);
       // No files were copied from a busy source. The failed call is refused,
       // but a later call to the same child can take a fresh snapshot.
-      if (retryBusy && s?.refused === "source_busy") seeded.delete(target);
+      if (retryBusy && s?.refused === "source_busy" && !s.carried) seeded.delete(target);
     });
     return seeding;
   };
@@ -429,7 +429,16 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       const source = safeLeaseId(from);
       const target = safeLeaseId(to);
       if (!source || !target) return Promise.resolve(null);
-      if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
+      const before = seeded.get(source);
+      // A child that never received a workspace has no private work to
+      // carry. Its successor will seed from the checkout on its first call.
+      if (!before || unseeded.has(source)) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        const copy = before.then((s) => unseededReason(s)
+          ? seed(identity, target, { takeHead: false, keepSource: true })
+          : handover(identity, source, target));
+        track(target, copy.catch((e) => failed(identity, target, e)), { retryBusy: true });
+      }
       return seeded.get(target);
     },
     /** The checkout review base, or null for a private copy or unknown base. */

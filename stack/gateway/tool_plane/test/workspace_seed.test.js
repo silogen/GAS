@@ -262,6 +262,33 @@ test("a child snapshot refuses a busy source but the next call can retry", async
   }
 });
 
+test("a replacement child only carries work once its predecessor received a workspace", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    const before = t.mint("T1", root);
+    const after = t.mint("T2", root);
+    t.mint("C1", before);
+    t.mint("C2", after);
+    t.mint("C3", after);
+    writeHead(t.stateRoot, root, after);
+    t.write(after, "notes.txt", "latest checkout\n");
+    const s = t.seeder();
+    assert.equal(await s.carry("C1", "C2", t.call("C2")), null);
+    assert.equal(s.tracks("C2"), false, "an unopened predecessor leaves no cached empty workspace");
+    const seed = await s.ensure(t.call("C2"), { takeHead: false, keepSource: true });
+    assert.equal(seed.source_lease_id, after);
+    assert.equal(t.read("C2", "notes.txt"), "latest checkout\n");
+    t.write("C2", "notes.txt", "private work\n");
+    const carried = await s.carry("C2", "C3", t.call("C3"));
+    assert.equal(carried.carried, true);
+    assert.equal(t.read("C3", "notes.txt"), "private work\n");
+    assert.equal(readHead(t.stateRoot, root), after);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test("a head whose sandbox's files never came back stays the head after a restart, however its lease ended", async () => {
   const t = await setup();
   try {
