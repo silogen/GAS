@@ -161,6 +161,28 @@ test("a sourced launcher propagates a refusal and preserves its caller's identit
   assert.equal(result.stdout, "2\nL-parent\ns-parent\nExecuteLocal\nparent-test-token\n");
 });
 
+test("a sourced launcher refuses before minting if it cannot replace the parent's token", { skip: process.platform === "win32" && "runs the launcher under bash" }, async (t) => {
+  const dir = tempDir(t);
+  const result = await run("bash", ["-c", `
+    readonly GATEWAY_MCP_TOKEN
+    node() {
+      if [ "$1" = -e ]; then command node "$@"; else echo "unexpected mint" >&2; return 2; fi
+    }
+    if source "$1"; then exit 99; fi
+    printf '%s\\n' "$AXIS_LEASE_ID" "$GATEWAY_MCP_TOKEN"
+  `, "bash", join(SCRIPTS, "spawn_subagent_session.sh")], {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: "L-parent",
+    AXIS_LEASE_ID: "L-parent",
+    AXIS_ENVELOPE: "ExecuteLocal",
+    GATEWAY_MCP_TOKEN: "parent-test-token",
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /GATEWAY_MCP_TOKEN: readonly/);
+  assert.doesNotMatch(result.stderr, /unexpected mint/);
+  assert.equal(result.stdout, "L-parent\nparent-test-token\n");
+});
+
 test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
   const b = await startBroker(t);
   const dir = tempDir(t);

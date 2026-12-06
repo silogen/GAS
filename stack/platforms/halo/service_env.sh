@@ -192,13 +192,15 @@ model_id_ok(){
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
 }
 
-# The value the last --env $1=... gives, or nothing.
+# The value the last --env $1=... gives, or nothing. Trim blank padding
+# outside the value, as systemd does; keep the contents within quotes.
 extra_env_value(){
   local kv v=""
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
   done
-  printf '%s' "$v"
+  v="${v#"${v%%[![:blank:]]*}"}"
+  printf '%s' "${v%"${v##*[![:blank:]]}"}"
 }
 
 # Why the --env settings cannot go together, or nothing. GAS_HARNESS_TOOLS=

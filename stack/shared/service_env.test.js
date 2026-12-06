@@ -186,8 +186,10 @@ test("the environment preflight names settings startup no longer accepts", () =>
 });
 
 test("installer upgrades recognize whitespace around keys; new options require KEY=VALUE on one line", { skip }, () => {
-  const file = "  LAYA \t=1\n\tAXIS_SELECTOR_MODEL =Qwen3\nLAYA=0\n";
-  assert.deepEqual(kept(file), ["LAYA=0", "AXIS_SELECTOR_MODEL=Qwen3"]);
+  const file = "  LAYA \t=1\n\tAXIS_SELECTOR_MODEL = Qwen3 \t\nLAYA=0\n";
+  const lines = kept(file);
+  assert.deepEqual(lines, ["LAYA=0", "AXIS_SELECTOR_MODEL= Qwen3 \t"]);
+  assert.equal(sh(`EXTRA_ENV=(${lines.map(q).join(" ")}); model="$(extra_env_value AXIS_SELECTOR_MODEL)"; model_id_ok "$model"; printf '%s' "$model"`), "Qwen3");
   const legacy = kept("  LAYA \t=1\n");
   assert.deepEqual(legacy, ["LAYA=1"]);
   assert.equal(sh(`removed_env ${q(legacy[0])}; removed_env_notice ${q(legacy[0])}`).trim(),
