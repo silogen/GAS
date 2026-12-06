@@ -8,7 +8,8 @@
 //! [`RunnerRequest`]s sequentially. [`RunnerResponse::ExportReady`] is followed
 //! by `bytes` of a tar archive, and so is [`RunnerRequest::Import`]. A harness
 //! started with a `tty` has its terminal on a second connection
-//! ([`crate::terminal`]).
+//! ([`crate::terminal`]); a service is reached on connections the host opens
+//! ([`crate::service`]).
 
 use std::collections::BTreeMap;
 
@@ -240,6 +241,31 @@ pub enum RunnerRequest {
         scan_id: u64,
         paths: Vec<String>,
     },
+    /// Start `argv` as a service ([`crate::service`]): from `lease`, a
+    /// directory directly in the workspace, as a service uid of its own,
+    /// under `policy` (never the baked one), detached. Answered once its
+    /// socket is there, or refused, with the service stopped, when it is not
+    /// within `ready_ms`.
+    StartService {
+        version: u16,
+        request_id: String,
+        service_id: String,
+        lease: String,
+        argv: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        policy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<CallLimits>,
+        ready_ms: u64,
+    },
+    /// Stop a service: every process of its uid. A service that already
+    /// ended is reported as it was, and forgotten.
+    StopService {
+        version: u16,
+        request_id: String,
+        service_id: String,
+    },
 }
 
 /// A changed path's bytes for the commit's check, base64.
@@ -315,7 +341,9 @@ impl RunnerRequest {
             | Self::ViewScan { version, .. }
             | Self::ViewCopyBack { version, .. }
             | Self::ViewApply { version, .. }
-            | Self::ViewRead { version, .. } => *version,
+            | Self::ViewRead { version, .. }
+            | Self::StartService { version, .. }
+            | Self::StopService { version, .. } => *version,
         }
     }
 
@@ -331,7 +359,9 @@ impl RunnerRequest {
             | Self::ViewScan { request_id, .. }
             | Self::ViewCopyBack { request_id, .. }
             | Self::ViewApply { request_id, .. }
-            | Self::ViewRead { request_id, .. } => request_id,
+            | Self::ViewRead { request_id, .. }
+            | Self::StartService { request_id, .. }
+            | Self::StopService { request_id, .. } => request_id,
         }
     }
 }
@@ -506,6 +536,16 @@ pub enum RunnerResponse {
         request_id: String,
         files: Vec<ViewBytes>,
     },
+    ServiceStarted {
+        version: u16,
+        request_id: String,
+        service: crate::ServiceReport,
+    },
+    ServiceStopped {
+        version: u16,
+        request_id: String,
+        service: crate::ServiceReport,
+    },
     Error {
         version: u16,
         request_id: String,
@@ -527,6 +567,8 @@ impl RunnerResponse {
             | Self::ViewCopiedBack { request_id, .. }
             | Self::ViewApplied { request_id, .. }
             | Self::ViewBytesRead { request_id, .. }
+            | Self::ServiceStarted { request_id, .. }
+            | Self::ServiceStopped { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }
@@ -738,6 +780,41 @@ mod tests {
         assert_eq!(json.matches("\"before\"").count(), 1, "a created file has no before: {json}");
         assert_eq!(serde_json::from_str::<RunnerResponse>(&json).unwrap(), response);
         assert_eq!(response.request_id(), "r2");
+    }
+
+    #[test]
+    fn a_service_start_names_its_lease_and_policy_and_a_stop_its_id() {
+        let start = r#"{"operation":"start_service","version":2,"request_id":"r1","service_id":"web","lease":"L1",
+            "argv":["uvicorn","app:app","--uds","x"],"policy":"version: 1\n","ready_ms":30000}"#;
+        let RunnerRequest::StartService { service_id, lease, env, limits, ready_ms, .. } = serde_json::from_str(start).unwrap() else {
+            panic!("expected start_service");
+        };
+        assert_eq!((service_id.as_str(), lease.as_str(), ready_ms), ("web", "L1", 30_000));
+        assert!(env.is_empty() && limits.is_none());
+        let no_policy = start.replace(r#""policy":"version: 1\n","#, "");
+        assert!(serde_json::from_str::<RunnerRequest>(&no_policy).is_err(), "a service never runs under the baked policy");
+        let uid = start.replace(r#""ready_ms":30000"#, r#""ready_ms":30000,"uid":0"#);
+        assert!(serde_json::from_str::<RunnerRequest>(&uid).is_err(), "the runner picks the uid");
+
+        let stop: RunnerRequest =
+            serde_json::from_str(r#"{"operation":"stop_service","version":2,"request_id":"r2","service_id":"web"}"#).unwrap();
+        assert_eq!((stop.request_id(), stop.version()), ("r2", 2));
+
+        let stopped = RunnerResponse::ServiceStopped {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: "r2".into(),
+            service: crate::ServiceReport {
+                service_id: "web".into(),
+                lease: "L1".into(),
+                uid: crate::GUEST_SERVICE_UID_BASE,
+                pid: 42,
+                running: false,
+                log_tail: "bye\n".into(),
+            },
+        };
+        let json = serde_json::to_string(&stopped).unwrap();
+        assert!(json.contains(r#""status":"service_stopped""#), "{json}");
+        assert_eq!(serde_json::from_str::<RunnerResponse>(&json).unwrap(), stopped);
     }
 
     #[test]

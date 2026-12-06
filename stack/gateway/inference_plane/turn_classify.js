@@ -110,13 +110,34 @@ function scoresDigest(jev) {
   }
 }
 
+// Match complete phrases. Unrecognized text (including task references and
+// status questions) must go through ordinary classification.
+const RETRY_ACTION = /(?:try (?:it )?again|retry|continue|proceed|resume|go ahead|go on|keep going|carry on)(?: now)?(?: please)?/;
+const RETRY_PHRASE = new RegExp(
+  `^(?:(?:please|you can) )?${RETRY_ACTION.source}$|^(?:can|could) you (?:please )?${RETRY_ACTION.source}\\??$`,
+);
+const APPROVAL_NOTICE = /^(?:approved|(?:the )?approver (?:has )?approved it|(?:the )?approval (?:has been |was |is )?granted|it(?:'s(?: been)?| is| has been| was) approved)(?: now)?$/;
+const ACKNOWLEDGMENT = /^(?:ok(?:ay)?|yes|sure|thanks|thank you)[,.!]? /;
+
+/** Does the developer's message name no new work ("try again", "the approver has approved it")? */
+export function namesNoNewWork(text) {
+  const prompt = String(text || "").trim().toLowerCase().replace(/’/g, "'").replace(/\s+/g, " ")
+    .replace(/[.!]$/, "").replace(ACKNOWLEDGMENT, "");
+  if (RETRY_PHRASE.test(prompt) || APPROVAL_NOTICE.test(prompt)) return true;
+  const separator = /[,.!] /.exec(prompt);
+  return separator !== null && APPROVAL_NOTICE.test(prompt.slice(0, separator.index)) &&
+    RETRY_PHRASE.test(prompt.slice(separator.index + separator[0].length));
+}
+
 /**
  * Classify one user turn's prompt into a single envelope proposal.
  * `catalog` is the gateway's startup copy; null fails closed. Omitted, the
  * file at AXIS_CATALOG is read on every call. trace and lineage are the
  * turn's, for the DefenseClaw consult on the prompt.
- * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
- *   Fail-closed to ReadOnly on any error.
+ * @returns {Promise<{envelope, category, approval, egress, scores_digest, source, continuation}>}
+ *   Fail-closed to ReadOnly on any error. continuation: the whole prompt
+ *   matches a retry or approval notice, and may inherit the previous turn's
+ *   classification if the prompt check doesn't veto it or require confirmation.
  */
 export async function classifyTurn(
   promptText,
@@ -139,6 +160,7 @@ export async function classifyTurn(
     decisions: [],
     task_digest: null,
     task_source: "chat",
+    continuation: false,
   };
   try {
     const prompt = String(promptText || "").trim();
@@ -174,6 +196,7 @@ export async function classifyTurn(
       task_source: "chat",
       consult: consultSummary(verdict),
       hidden_chars: hidden,
+      continuation: namesNoNewWork(prompt),
     };
   } catch (err) {
     return { ...failClosed, timed_out: isTimeout(err), unset: classifierUnset(env) };

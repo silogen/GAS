@@ -13,7 +13,8 @@
 # with bubblewrap (BWRAP, default /usr/bin/bwrap); JAIL=0 turns that off.
 #
 # Needs /dev/kvm read/write (user in the kvm group). Produce the artifacts with
-# guest/fetch-firecracker.sh and guest/build-rootfs.sh. Then STRESS_ROUNDS
+# guest/fetch-firecracker.sh and guest/build-rootfs.sh. It builds sandbox-helper
+# with cargo, unless HELPER_BIN_DIR names a directory with one built. Then STRESS_ROUNDS
 # (default 10) round trips of a 5 MiB file and 3000 small ones are synced back
 # and compared byte for byte (sync_back_stress.mjs), as the helper does them
 # and as the gateway under its own account does (`--tree-bin`).
@@ -31,9 +32,14 @@ for f in firecracker vmlinux rootfs.ext4; do
   [ -f "$ARTIFACTS/$f" ] || { echo "missing $ARTIFACTS/$f" >&2; exit 1; }
 done
 
-cargo build --release --manifest-path "$ROOT/Cargo.toml" --bin sandbox-helper >&2
-BIN="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
+if [ -n "${HELPER_BIN_DIR:-}" ]; then
+  BIN="$HELPER_BIN_DIR"
+  [ -x "$BIN/sandbox-helper" ] || { echo "missing $BIN/sandbox-helper" >&2; exit 1; }
+else
+  cargo build --release --manifest-path "$ROOT/Cargo.toml" --bin sandbox-helper >&2
+  BIN="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
+fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/sbx-fc.XXXXXX")"
 helper_pid=""

@@ -57,6 +57,9 @@ hostname session-sandbox
 export SANDBOX_RUNNER_TRANSPORT=vsock:2:10240
 export SANDBOX_RUNNER_TOOL_USER=10001:10001
 export SANDBOX_RUNNER_HARNESS_USER=10000:10000
+# GUEST_SERVICE_UID_BASE:GUEST_SERVICE_GID: a service runs as 10100 plus its
+# slot, in group 10100, which alone may pass into a lease it reads.
+export SANDBOX_RUNNER_SERVICE_USER=10100:10100
 export SANDBOX_RUNNER_HARNESS_HOME=/home/harness
 export SANDBOX_RUNNER_HARNESS_ROOT=/harness
 export SANDBOX_RUNNER_CANARY=/var/lib/session-sandbox/canary

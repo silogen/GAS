@@ -27,7 +27,7 @@ const GATING = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "t
 
 // What every launch allows from the gateway besides its openings: run, and
 // web_fetch and the file tools that tool_gating.env.sh always adds.
-const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__open_pull_request,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 // A bash that does not see this process's environment (WSL's, on Windows) cannot run these.
 const bash = spawnSync("bash", ["-c", 'echo "$GAS_BASH_PROBE"'], { encoding: "utf8", env: { ...process.env, GAS_BASH_PROBE: "ok" } });
 const haveBash = bash.status === 0 && bash.stdout.trim() === "ok";
@@ -35,6 +35,7 @@ const skip = !haveBash && "no bash";
 
 const PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+const FILE_TOOL_NAMES = { read: "mcp__axis__read", write: "mcp__axis__write", edit: "mcp__axis__edit", glob: "mcp__axis__glob", grep: "mcp__axis__grep" };
 
 function gating(script, env = {}) {
   return spawnSync("bash", ["-c", `source "$GATING"; ${script}`], {
@@ -292,8 +293,28 @@ test("the guest launch passes GAS's prompt for the guest's own directory, the re
     assert.deepEqual(g.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", tools === "none" ? "" : TODO]);
     assert.ok(!g.argv.includes("--bare"), tools);
     const text = after(g.argv, "--system-prompt");
-    assert.equal(text, gasSystemPrompt({ cwd: "/work", date: localDate(), runTool: "mcp__axis__run" }), "the guest's directory, not the host's");
+    assert.equal(text, gasSystemPrompt({ cwd: "/work", date: localDate(), runTool: "mcp__axis__run", fileTools: FILE_TOOL_NAMES }), "the guest's directory, not the host's");
     assert.deepEqual(g.launch.prompt, { mode: "gas", version: GAS_PROMPT_VERSION, sha256: sha256(text), bytes: Buffer.byteLength(text, "utf8") });
+  }
+});
+
+test("the guest's prompt names install_packages with the registry hop, and run alone with the file tools off; each is what the guest is allowed", { skip }, () => {
+  const at = { cwd: "/work", date: localDate() };
+  const install = process.platform === "win32" ? null : "mcp__axis__install_packages";
+  for (const [env, want] of [
+    [{ GAS_FILE_TOOLS: "off" }, gasSystemPrompt(at)],
+    [{ GAS_FILE_TOOLS: "off", GAS_REGISTRY_HOP: "on" }, gasSystemPrompt({ ...at, installTool: install })],
+    [{ GAS_REGISTRY_HOP: "on" }, gasSystemPrompt({ ...at, fileTools: FILE_TOOL_NAMES, installTool: install })],
+  ]) {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "gas", HARNESS_CWD: "/work", ...env });
+    assert.equal(r.status, 0, r.stderr);
+    const g = guest(r.stdout);
+    const text = after(g.argv, "--system-prompt");
+    assert.equal(text, want, JSON.stringify(env));
+    const allowed = after(g.argv, "--allowedTools").split(",");
+    const named = [...new Set(text.match(/mcp__axis__\w+/g))];
+    assert.deepEqual(named.filter((t) => !allowed.includes(t)), [], `named but not allowed: ${JSON.stringify(env)}`);
+    assert.equal(g.launch.prompt.sha256, sha256(text));
   }
 });
 

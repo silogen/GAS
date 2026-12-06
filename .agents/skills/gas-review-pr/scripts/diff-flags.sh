@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # diff-flags.sh [BASE]: the added lines of BASE...HEAD (default origin/main)
 # that can weaken a check or hide a failure - `|| true`, `continue-on-error`,
 # `set +e`, a new `if:`, skipped or focused tests, a lowered threshold - and

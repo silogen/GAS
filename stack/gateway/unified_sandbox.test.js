@@ -9,7 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,13 +22,14 @@ import { defaultCatalogPath } from "../shared/catalog.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { workspacePath } from "../shared/state_namespace.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
 const NATIVE = join(HALO, "axis-policy-native.yaml");
 const LIMITS = loadLeaseLimits(HALO).limits;
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 
-function fakeHelper() {
+function fakeHelper({ skipped = [] } = {}) {
   const calls = [];
   const create = async (opts) => {
     calls.push({ op: "create", ...opts });
@@ -42,7 +43,7 @@ function fakeHelper() {
       },
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", path, keep });
-        return { files: 0, bytes: 0, skipped: [] };
+        return { files: 0, bytes: 0, skipped };
       },
       close: async () => calls.push({ op: "destroy" }),
     };
@@ -50,7 +51,7 @@ function fakeHelper() {
   return { create, calls };
 }
 
-async function withGateway(fn, extraEnv = {}) {
+async function withGateway(fn, extraEnv = {}, helperOpts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-sbx-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
@@ -63,7 +64,7 @@ async function withGateway(fn, extraEnv = {}) {
     SANDBOX_SOCKET: join(dir, "helper.sock"),
     ...extraEnv,
   };
-  const helper = fakeHelper();
+  const helper = fakeHelper(helperOpts);
   const gw = createUnifiedGateway({ env, createSandbox: helper.create });
   try {
     await fn({ gw, env, helper });
@@ -122,6 +123,73 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
       { l: b.event.lease_id, r: "session_end", s: 1 },
     ]);
     assert.equal(started.d, digestFile(join(HALO, "lease-limits.yaml")));
+  });
+});
+
+test("unified + sandbox: what a sync-back left in the session is told in the next tool result, once, and not what GAS keeps there by design", async () => {
+  await withGateway(
+    async ({ gw }) => {
+      await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+      const first = await gw.runTool("ls -la");
+      assert.doesNotMatch(first.mcpText, /not in the developer's checkout/, "nothing synced back yet");
+      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+      const next = await gw.runTool("pytest -q");
+      assert.match(next.mcpText, /\[GAS: not in the developer's checkout; tell them, and do not say these changes landed:\n- \.envrc: GAS never brings it out of the session\n- docs\/latest: it is a link, and GAS brings back regular files only\]\n$/);
+      assert.doesNotMatch(next.mcpText, /\.venv|node_modules|\.claude/);
+      const again = await gw.runTool("pytest -q");
+      assert.doesNotMatch(again.mcpText, /not in the developer's checkout/, "told once");
+    },
+    {},
+    { skipped: [".envrc (refused)", ".venv/lib/site.py (refused)", "node_modules/x/index.js (refused)", ".claude/settings.local.json (refused)", "docs/latest (symlink)"] },
+  );
+});
+
+test("unified + sandbox: the outgoing manifest retires a skip when it offers a regular replacement", async () => {
+  const skipped = ["latest.txt (symlink)", ".envrc (refused)"];
+  await withGateway(
+    async ({ gw, env, helper }) => {
+      await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+      await gw.runTool("ls -la");
+      const first = await gw.projectDoor.manifest();
+      assert.equal(Object.hasOwn(first.files, "latest.txt"), false);
+      assert.ok(helper.calls.some((c) => c.op === "sync_back"), "the first pull saw the skipped paths");
+
+      skipped.shift();
+      const dir = workspacePath(env.AXIS_STATE_ROOT, first.lease_id);
+      await writeFile(join(dir, "latest.txt"), "regular replacement\n");
+      const next = await gw.projectDoor.manifest();
+      assert.ok(next.files["latest.txt"], "a pull can now fetch the replacement");
+
+      const { mcpText } = await gw.runTool("ls -la");
+      assert.match(mcpText, /- \.envrc:/, "a different skip is still reported");
+      assert.doesNotMatch(mcpText, /latest\.txt/, "the obsolete skip is no longer reported");
+    },
+    { GAS_PROJECT_SYNC_MS: "1" },
+    { skipped },
+  );
+});
+
+test("unified + sandbox: a file a pull kept as the developer's is told in the next tool result, once", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+    await gw.runTool("ls -la");
+    const head = await gw.projectDoor.manifest();
+    const dir = workspacePath(env.AXIS_STATE_ROOT, head.lease_id);
+    await mkdir(join(dir, "src"), { recursive: true });
+    await writeFile(join(dir, "src/prices.py"), "agent fix\n");
+    assert.ok((await gw.projectDoor.manifest()).files["src/prices.py"]);
+    gw.projectDoor.landed({
+      root: head.root,
+      lease_id: head.lease_id,
+      written: 0,
+      removed: 0,
+      kept: 1,
+      reasons: { changed_in_checkout: 1 },
+      kept_paths: [{ path: "src/prices.py", reason: "changed_in_checkout" }],
+    });
+    const next = await gw.runTool("pytest -q");
+    assert.match(next.mcpText, /- src\/prices\.py: the developer changed it in their checkout, so your change was not applied\]\n$/);
+    assert.doesNotMatch((await gw.runTool("pytest -q")).mcpText, /src\/prices\.py/, "told once");
   });
 });
 

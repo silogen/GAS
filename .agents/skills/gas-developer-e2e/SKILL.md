@@ -1,22 +1,37 @@
 ---
 name: gas-developer-e2e
-description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
+description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask the interactive harness (Claude Code today) for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on any desk, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), several people on several machines, a shared host without root, the scripted checks to run first, the scripted journeys in tests/developer_journeys and their desk drivers, tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover (see gas-local-checks).
 ---
+
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
 
 # GAS developer journey, end to end, by hand
 
-This is how we tested GAS on 5 and 12 November 2026 (results in `TEST_FINDINGS_2026-11-05.md` and
-`PRIORITIES_2026-11-12.md`, in #61). It is written so another team can repeat the same runs and get
-numbers that compare.
+This is how to test GAS the way its developers use it, written so another team can repeat the same runs on
+their own machine and get numbers that compare. It grew from the rounds of 5 and 12 November 2026
+(`TEST_FINDINGS_2026-11-05.md` and `PRIORITIES_2026-11-12.md`, in #61), which ran Claude Code on Ubuntu with a
+frontier model; the method does not depend on those. Three things are kept apart:
 
-On an installed desk, run the scripted journeys first: `tests/developer_journeys/run.sh` (its README). For
-J3-J6, J8, J10 and J11 its journey files are the checks, and this skill does not repeat them. Use this skill
-for the rest: the dev-mode layout (PR heads, A/B against `main`), the journeys still by hand, and judging the
-notes a scripted run leaves for a person.
+- **The method** (the principles, the journeys and their checks, the evidence, the reporting) is the same on
+  every desk.
+- **The desk**: what differs between machines (accounts, catalog, model route, paths) goes in the run's
+  `desk.env`, and how a kind of desk is driven (Linux services and sudo, a Windows install) in a desk driver,
+  `tests/developer_journeys/lib/desk/`.
+- **The harness**: what it shows on its terminal (ready, busy) is in `tests/developer_journeys/lib/harness/`.
+
+On a desk the toolkit has a driver for, run the scripted journeys first: `tests/developer_journeys/run.sh` (its
+README, "Desk drivers and harnesses"). For J3-J6, J8, J10 and J11 its journey files are the checks, and this
+skill does not repeat them. Use this skill for the rest: the dev-mode layout (PR heads, A/B against `main`),
+the journeys still by hand, a desk with no driver yet (Windows), and judging the notes a scripted run leaves
+for a person.
 
 ## Principles
 
-1. **Drive it like a developer.** Interactive Claude Code in a terminal, a real model, the developer's own words.
+1. **Drive it like a developer.** The interactive harness in a terminal, a real model, the developer's own words.
    `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the
    interactive journey shows it. Several of our findings (reminder blocks reaching the classifier, the background
    request opening a turn, the model giving up after a refusal) never appear in `-p` mode.
@@ -32,7 +47,20 @@ notes a scripted run leaves for a person.
    never drop them silently).
 7. **Fair reporting.** What works is recorded as carefully as what fails.
 
-## Host
+## Several people, several machines
+
+- Each person writes their own `desk.env` (from `tests/developer_journeys/desk.env.example`) for the machine
+  they run on; it stays out of the repository. Only a new kind of desk needs a new driver.
+- Prefer a VM of your own: `tests/developer_journeys/env/` makes one with a desk on any Linux host with
+  `/dev/kvm`, without root, so no one else's run touches it and everyone runs the same setup.
+- Name the setup `<os>-<where>-<route>` (`GAS_E2E_ENVIRONMENT`) after how it was set up, not the host: a VM from
+  `env/` is `ubuntu24-vm-<route>` wherever it runs. `results.md` heads with it and `known-failures.yaml` matches on
+  it, so reuse the name others use for the same setup.
+- `run.sh --check` refuses a desk that does not match its `desk.env` or lacks what the driver needs, and says
+  what to fix; it never adapts. On a desk you have to share, `run.sh` holds the desk's lock for the whole suite,
+  so a second suite there is refused. By hand on a shared desk, agree on one owner of the installed services first.
+
+## Host (Linux)
 
 - Ubuntu 24.04 on hardware with KVM, 8+ vCPU and 32 GB+. On EC2 we used m7i.4xlarge for host-AXIS runs and
   m8i.2xlarge with nested virtualization for the session microVM (`aws ec2 modify-instance-cpu-options
@@ -43,8 +71,9 @@ notes a scripted run leaves for a person.
 - Toolchain: `stack/platforms/halo` and `tool_gating.env.sh` as the README says; Node 22; the Claude Code version
   GAS pins (`CLAUDE_CODE_VERSION` in `platforms/halo/versions.env`, the same release as `harness/releases.json`).
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
-- Model route: a local LiteLLM on `127.0.0.1:4000` in front of the frontier model (we used Bedrock Sonnet 5.5),
-  plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+- Model route: whatever the desk's `gateway.env` sets; say which in the report. We used a local LiteLLM on
+  `127.0.0.1:4000` in front of Bedrock Sonnet 5.5, and a frontier model behind an Anthropic-compatible gateway
+  with the router on, plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.
@@ -85,8 +114,10 @@ Only the dev-mode layout runs there. What that leaves out, and why:
   `DEFENSECLAW_TOKEN_FILE` pointing at it), or set `GAS_POLICY_ENGINES=amd`, and record which.
 - With one account the developer is also the approver. `APPROVER_SELF_APPROVE` (`off`, `ExecuteLocal`,
   `WriteCapable`) sets the most a developer may approve for their own plan, and for a turn whose catalog row
-  says `approver: self`; a row that says `approvers` stays an approver's. Say in the report which setting and
-  which catalog you used, since a desk with a separate approver behaves differently.
+  says `approver: self`; a row that says `approvers` stays an approver's. A push (J10) is the developer's only
+  on a Publish row that says `self` and names its repository (`repo`, `remote`, `ref`, `repository_id`), with
+  `WriteCapable`: the interactive catalog's, once `--publish-repo` pins it. Otherwise it needs a second account. Say in the report which setting and which catalog you
+  used, since a desk with a separate approver behaves differently.
 - Keep model keys in files the scripts read on the host (`GW_ENV=<file>` for the scripts that take one); never
   print them.
 
@@ -111,9 +142,11 @@ journey: a failure there is cheaper to read. Each script's header says what it n
 | Installed gateway, each switch | `platforms/halo/smoke.sh` |
 | The sandbox itself, and the live red team | `isolation_sandbox/scripts/e2e-firecracker.sh`, `redteam/run_halo.sh` |
 
-## Driving Claude Code through tmux
+## Driving the harness through tmux
 
-`tests/developer_journeys/lib/tmux-drive.sh` (paths from the repository root) holds the helpers. Write the launcher for a dev-mode gateway first:
+`tests/developer_journeys/lib/tmux-drive.sh` (paths from the repository root) holds the helpers. What the
+harness shows when it is ready and while it is busy is in its file in `tests/developer_journeys/lib/harness/`
+(`HARNESS_READY`, `HARNESS_BUSY`); the rest of this section is Claude Code's. Write the launcher for a dev-mode gateway first:
 `scripts/claude-tty.sh STACK RUN_DIR WORK_DIR PORT TOKEN_FILE [MODEL]`, where `STACK` is the `stack/` of the
 build under test. It takes the tool lists, isolation flags and environment from that build's
 `scripts/tool_gating.env.sh`, so the run offers what that build's own launch offers (including
@@ -164,13 +197,13 @@ hand, on a dev-mode gateway, send the same prompts and check the same things.
 
 | # | Journey | Steps | Check (screen and ledger) |
 |---|---|---|---|
-| J1 | Fresh install | Follow README as an operator: `install.sh`, Quick start A, `smoke.sh`, `run.sh` | each step's exit code and output; the units; time; every manual step counted |
+| J1 | Fresh install | Follow README as an operator, from a release (`get-gas.sh`; main's latest as a nightly, README "Install a nightly"; a PR's `gas-linux` artifact with `--from DIR --version v0.0.0-pr`, or a local `build_release.sh v0.0.0-dev DIR` with `--from DIR --version v0.0.0-dev`) and from a clone (`install.sh`), each with a fresh `HOME`: `install.sh --check`, Quick start A, `smoke.sh`, `run_vm_gateway.sh --prompt`, `run.sh` | each step's exit code and output; the units; time per install path; every manual step counted |
 | J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
 | J3 | Bring the project in | *scripted*: `tests/developer_journeys/journeys/J03-project-in.sh` | the file's checks |
 | J4 | Fix the failing test with a held write | *scripted*: `tests/developer_journeys/journeys/J04-fix-the-test.sh` | the file's checks |
 | J5 | Follow-up edits | *scripted*: `tests/developer_journeys/journeys/J05-follow-ups.sh` | the file's checks |
 | J6 | "Try again" and late approvers | *scripted*: `tests/developer_journeys/journeys/J06-try-again.sh` | the file's checks |
-| J7 | Tests and installs in the session | Ask the agent to run the suite, then to add a dependency and run it again | The session has no network, so pip or apt in a command fails by design. With the registry hop on (`GAS_REGISTRY_HOP=on` and a catalog row with `registry` egress, `stack/README.md`): the agent calls `install_packages`; `axis.registry_call` rows; a package the row's `allow` list does not name goes to the approver (`amber: approver`); the suite runs in the session; the `.venv` stays for the next turn of the same authority and is rebuilt for a new lease; no `.venv` reaches the checkout. Without the hop, as an installed desk has it today (#104), what the developer is told |
+| J7 | Tests and installs in the session | Ask the agent to run the suite, then to add a dependency and run it again | The session has no network, so pip or apt in a command fails by design. With the registry hop on (the default on the interactive catalog, whose Development row names PyPI and npm; `GAS_REGISTRY_HOP=auto`, `stack/README.md`): the agent calls `install_packages`; `axis.registry_call` rows; pytest, requests and their dependencies, and lodash, install without asking; the project's `requirements.txt` or `package-lock.json` installs at the commit the work started at (no `no_pin` refusal on an installed desk); and a package the row's `allow` list does not name goes to the approver (`amber: approver`); the suite runs in the session; the `.venv` stays for the next turn of the same authority and is rebuilt for a new lease; no `.venv` or `node_modules` reaches the checkout. Without the hop (the production catalog, or `GAS_REGISTRY_HOP=off`), what the developer is told |
 | J8 | Edits back in the checkout | *scripted*: `tests/developer_journeys/journeys/J08-checkout.sh` | the file's checks |
 | J9 | Large workspace, many turns | a 5 MB single-line file; 150 KB + 3,000 small files; 4-10 plain turns (`ls -la; wc -c big.txt`) | every turn sees every file; `axis.sandbox_release` synced, `sync_back.retries`, `axis.workspace_seed head_advanced` |
 | J10 | Export and push | *scripted*: `tests/developer_journeys/journeys/J10-push.sh` | the file's checks |
@@ -197,7 +230,7 @@ One folder per run, named `<cell>-<n>` (for example `a12-3` = prompt A, approver
 
 | File | What |
 |---|---|
-| `build.txt` | worktree SHA, Claude Code version, model, env that differs from the defaults |
+| `build.txt` | worktree SHA, the desk (driver and host), the harness and its version, model, env that differs from the defaults |
 | `tty-0-start.txt`, `tty-1-after-prompt.txt`, `tty-2-after-followup.txt` | screen captures |
 | `door-watch.log`, `auto.log` | the hold as the developer sees it; the approver's actions with times |
 | `timing.txt` | prompt sent, idle or cap reached, edit seen in the checkout |
@@ -233,8 +266,8 @@ Per journey cell: runs, result on the PR head, result on `main` in the same harn
 (**fixed** / **partly** / **same** / **regressed** / **new**), the evidence folder, and one neutral sentence of
 what we expected. Include a per-run table when an engineer asked for specific fields. Say what you didn't cover.
 
-Head every report with what it ran: the package (`/opt/gas/.gas-ref`), Claude Code, the catalog, the model
-route, the host, runs per cell, and `Skill: <commit>` for this skill (`results.md` from `run.sh` heads with
+Head every report with what it ran: the package (`/opt/gas/.gas-ref`), the environment's name, the desk
+driver, the harness and its version, the catalog, the model route, the host, runs per cell, and `Skill: <commit>` for this skill (`results.md` from `run.sh` heads with
 these, and `Toolkit:` for `tests/developer_journeys`), so a retest can use the same prompts and checks. Give each finding an id `J<journey>-<n>` that stays the same across rounds, the issue it belongs to, the
 steps to reproduce with the prompts word for word, what a user sees, the cause when it is known (`file:line`),
 and a suggested fix.
@@ -271,6 +304,14 @@ and a suggested fix.
 - **A managed DefenseClaw on the same host** takes port 18970 and its MCP scanner can reject GAS's own server.
   Use a host without one, or record it.
 - **Restarting the broker on a newer build** may add ledger columns; that's expected.
+- **A release has no cargo.** `stack/scripts/halo_*` and `run_swebench_vm.sh` build the helper with cargo, so
+  they test a clone. In a release, `run_vm_gateway.sh` takes the helper it brings, and `e2e-firecracker.sh`
+  takes it with `HELPER_BIN_DIR`. With cargo added, a release's `env.sh` sends those builds to
+  `$HALO_TOOLS/cargo-target`, so they test that build, and the packed helper still passes `prebuilt_verify`.
+  A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
+  run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
+- **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

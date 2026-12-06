@@ -196,7 +196,7 @@ for mode in minimal native gas; do
       [ "$chars" -gt 3000 ] && pass "prompt-native: Claude Code's own prompt ($chars characters)" || fail "prompt-native: only $chars characters"
       ;;
     gas)
-      GAS_TEXT="$(cd "$D/prompt-gas/work" && node "$STACK/scripts/harness_launch.mjs" prompt --cwd "$(pwd -P)" --date "$TODAY")"
+      GAS_TEXT="$(cd "$D/prompt-gas/work" && node "$STACK/scripts/harness_launch.mjs" prompt --cwd "$(pwd -P)" --date "$TODAY" --mcp-config "$D/prompt-gas/mcp.json")"
       export GAS_TEXT
       [ "$(q "$s" 's.system.some((t) => t.includes(process.env.GAS_TEXT))')" = true ] \
         && pass "prompt-gas: GAS's prompt is in the system prompt, byte for byte ($chars characters in all)" \

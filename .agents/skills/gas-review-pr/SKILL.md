@@ -4,6 +4,12 @@ description: Review or re-check a silogen/GAS pull request - its state, new comm
 compatibility: gh signed in to silogen/GAS, git, bash, Node 22 (npm ci); Linux or WSL.
 ---
 
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Reviewing a GAS pull request
 
 The scripts save the repeated typing; the judgement stays yours. Skip what the PR does not need,

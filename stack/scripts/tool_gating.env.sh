@@ -32,6 +32,12 @@ case ",$AXIS_ALLOWED_TOOLS," in
   *,mcp__axis__web_fetch,*) ;;
   *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
 esac
+# And open_pull_request wherever a catalog row grants repo.pull_request
+# (gateway/pull_request.js); each one waits for the approver.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__open_pull_request,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__open_pull_request" ;;
+esac
 
 # Also the gateway's file tools, each a governed call like run
 # (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified
@@ -120,6 +126,10 @@ AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 # gateway installs packages; the harness only asks.
 # shellcheck disable=SC2034
 AXIS_REGISTRY_GATEWAY_TOOLS="mcp__axis__install_packages"
+# Services (GAS_SERVICE_PORTS=on, the gateway's setting): the gateway starts
+# and stops them; the harness only asks.
+# shellcheck disable=SC2034
+AXIS_SERVICE_GATEWAY_TOOLS="mcp__axis__open_service,mcp__axis__close_service"
 
 # Whether this launch plans through GAS.
 axis_planning_on() {
@@ -174,6 +184,7 @@ axis_harness_tools() {
   add="$AXIS_HARNESS_TOOLS"
   axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
   [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
+  [ "${GAS_SERVICE_PORTS:-off}" = on ] && add="$add,$AXIS_SERVICE_GATEWAY_TOOLS"
   local t
   for t in ${add//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in
@@ -197,12 +208,14 @@ axis_harness_prompt() {
 }
 
 # GAS's prompt for a launch here: the planned file (GAS_SYSTEM_PROMPT_FILE), or
-# the same text from harness_launch.mjs for a probe that has no plan.
+# the same text from harness_launch.mjs for a probe that has no plan. A launch
+# through an MCP config sets AXIS_MCP_CONFIG to it, so the prompt names the
+# tools that server serves (the stdio connector: run alone).
 axis_gas_prompt() {
   if [ -n "${GAS_SYSTEM_PROMPT_FILE:-}" ]; then
     cat "$GAS_SYSTEM_PROMPT_FILE"
   else
-    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)"
+    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)" ${AXIS_MCP_CONFIG:+--mcp-config "$AXIS_MCP_CONFIG"}
   fi
 }
 

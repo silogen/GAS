@@ -14,8 +14,8 @@ E2E_LIB="$E2E_HOME/lib"
 usage() {
   cat <<'EOF'
 Usage:
-  run.sh --desk FILE [--only J4,J5] [--runs N] [--results DIR]
-  run.sh --desk FILE --check
+  run.sh --desk FILE [--only J4,J5] [--runs N] [--results DIR] [--require-all]
+  run.sh --desk FILE --check [--require-all]
   run.sh --list
 
 Options:
@@ -25,6 +25,8 @@ Options:
   --runs N        Runs per cell (default 3)
   --results DIR   Where the evidence goes (default ./gas-e2e-results/<time>)
   --check         Check the desk against the contract, run nothing
+  --require-all   Stop before any journey runs when one, or a cell of one,
+                  would not run on this desk (no approver, no test repository)
   --list          List the journeys and what each checks
 
 Exit status: 0 every check passed or is a known failure, 1 a check failed,
@@ -35,7 +37,7 @@ EOF
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
-desk="" only="" runs=3 results="" check_only="" list_only=""
+desk="" only="" runs=3 results="" check_only="" list_only="" require_all=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --desk) desk="${2:?--desk requires a value}"; shift 2 ;;
@@ -43,6 +45,7 @@ while [ "$#" -gt 0 ]; do
   --runs) runs="${2:?--runs requires a value}"; shift 2 ;;
   --results) results="${2:?--results requires a value}"; shift 2 ;;
   --check) check_only=1; shift ;;
+  --require-all) require_all=1; shift ;;
   --list) list_only=1; shift ;;
   -h | --help) usage; exit 0 ;;
   *) die "unknown argument: $1 (see --help)" ;;
@@ -91,49 +94,82 @@ while IFS= read -r line || [ -n "$line" ]; do
   k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
   [ -n "${!k+x}" ] || export "$k=$v"
 done < "$desk"
-: "${GAS_E2E_LEDGER:=/var/lib/gas-broker/audit.db}" "${GAS_E2E_STACK:=/opt/gas/stack}"
-export GAS_E2E_LEDGER GAS_E2E_STACK
 for k in GAS_E2E_ENVIRONMENT GAS_E2E_DESK_USER GAS_E2E_CATALOG GAS_E2E_MODEL_ROUTE; do
   [ -n "${!k:-}" ] || die "$desk: $k is required"
 done
-case "$GAS_E2E_CATALOG" in interactive | production) ;; *) die "GAS_E2E_CATALOG must be interactive or production" ;; esac
+[[ "$GAS_E2E_ENVIRONMENT" =~ ^[a-z0-9]+-[a-z0-9]+-[a-z0-9]+$ ]] \
+  || die "GAS_E2E_ENVIRONMENT must be <os>-<where>-<route>, such as ubuntu24-vm-router (README.md, The environment contract): $GAS_E2E_ENVIRONMENT"
 case "$GAS_E2E_MODEL_ROUTE" in local | router | frontier) ;; *) die "GAS_E2E_MODEL_ROUTE must be local, router or frontier" ;; esac
+
+# The desk driver and the harness file the contract names (README.md, "Desk
+# drivers" and "Harnesses"). One that is missing, or a driver without every
+# function, stops the run before anything touches the desk.
+: "${GAS_E2E_PLATFORM:=linux}" "${GAS_E2E_HARNESS:=claude-code}"
+for k in GAS_E2E_PLATFORM GAS_E2E_HARNESS; do
+  [[ "${!k}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$k must be a name like linux or claude-code: ${!k}"
+done
+[ -f "$E2E_LIB/desk/$GAS_E2E_PLATFORM.sh" ] || die "no desk driver for GAS_E2E_PLATFORM=$GAS_E2E_PLATFORM (lib/desk/$GAS_E2E_PLATFORM.sh)"
+[ -f "$E2E_LIB/harness/$GAS_E2E_HARNESS.sh" ] || die "no harness file for GAS_E2E_HARNESS=$GAS_E2E_HARNESS (lib/harness/$GAS_E2E_HARNESS.sh)"
+# shellcheck disable=SC2034  # read by journey.sh
+HARNESS_ID="" HARNESS_NAME="" HARNESS_READY="" HARNESS_BUSY=""
+# shellcheck disable=SC1090
+source "$E2E_LIB/desk/$GAS_E2E_PLATFORM.sh"
+# shellcheck disable=SC1090
+source "$E2E_LIB/harness/$GAS_E2E_HARNESS.sh"
+for fn in desk_as_dev desk_as_approver desk_dev_home desk_tmux desk_terminal desk_harness_command desk_approve_wrapper \
+  desk_session_owner desk_gateway_restart desk_session_idle desk_ledger desk_catalog desk_gateway_value desk_gateway_set \
+  desk_preflight desk_lock desk_describe desk_end_suite; do
+  declare -F "$fn" > /dev/null || die "lib/desk/$GAS_E2E_PLATFORM.sh does not define $fn"
+done
+for k in HARNESS_ID HARNESS_NAME HARNESS_READY HARNESS_BUSY; do
+  [ -n "${!k}" ] || die "lib/harness/$GAS_E2E_HARNESS.sh does not set $k"
+done
+export GAS_E2E_LEDGER GAS_E2E_STACK GAS_E2E_PLATFORM GAS_E2E_HARNESS
+
+# The catalog's profile: what its docs promise (README.md, "Catalogs"). Only
+# the profile sets these, so the environment cannot fill one it lacks.
+profile="catalogs/$GAS_E2E_CATALOG.env"
+[[ "$GAS_E2E_CATALOG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ -f "$E2E_HOME/$profile" ] \
+  || die "no profile for GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile)"
+profile_keys=" CATALOG_SHIPPED CATALOG_CODE_CHANGE_WAITS CATALOG_WRITE_ROW CATALOG_WRITE_LABEL CATALOG_PUSH_ROW CATALOG_PUSH_LABEL CATALOG_PULL_REQUESTS "
+for k in $profile_keys; do printf -v "$k" '%s' ""; done
+while IFS= read -r line || [ -n "$line" ]; do
+  [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+  [[ "$line" =~ ^(CATALOG_[A-Z_]+)=(.*)$ ]] || die "$profile: not a CATALOG_KEY=VALUE line: $line"
+  k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
+  [[ "$profile_keys" == *" $k "* ]] || die "$profile: unknown key $k"
+  printf -v "$k" '%s' "$v"
+done < "$E2E_HOME/$profile"
+[[ "$CATALOG_SHIPPED" =~ ^[a-z0-9][a-z0-9.-]*\.json$ ]] || die "$profile: CATALOG_SHIPPED must name a file in \$GAS_E2E_STACK/catalog/"
+for k in CATALOG_CODE_CHANGE_WAITS CATALOG_PULL_REQUESTS; do
+  case "${!k}" in yes | no) ;; *) die "$profile: $k must be yes or no" ;; esac
+done
+for k in CATALOG_WRITE_ROW CATALOG_PUSH_ROW; do [[ "${!k}" =~ ^[0-9]+$ ]] || die "$profile: $k must be a row's role_id"; done
+for k in CATALOG_WRITE_LABEL CATALOG_PUSH_LABEL; do [[ "${!k}" =~ ^[A-Za-z][A-Za-z\ ]*$ ]] || die "$profile: $k must be a row's label"; done
 
 # The desk matches the contract, or nothing runs.
 preflight() {
-  local c want have owner f=/etc/gas/gateway.env
-  for c in python3 tmux git tar setsid sha256sum; do
-    command -v "$c" > /dev/null || die "$c is not installed"
-  done
-  sudo -n true 2> /dev/null || die "the journeys restart the gateway and read the ledger with sudo: run 'sudo -v' first, or use an operator account with passwordless sudo"
-  id "$GAS_E2E_DESK_USER" > /dev/null 2>&1 || die "no account $GAS_E2E_DESK_USER (GAS_E2E_DESK_USER)"
-  # Output is captured before matching: grep -q under pipefail would fail the pipe.
-  status="$(sudo -n -iu "$GAS_E2E_DESK_USER" gas status 2> /dev/null)" \
-    || die "'gas status' fails as $GAS_E2E_DESK_USER: is the desk installed with --desk-user $GAS_E2E_DESK_USER?"
-  owner="$(printf '%s\n' "$status" | python3 "$E2E_LIB/session_owner.py")" \
-    || die "'gas status' as $GAS_E2E_DESK_USER shows no session: is $GAS_E2E_DESK_USER in gas-session?"
-  case "$owner" in
-  - | "$GAS_E2E_DESK_USER") ;;
-  *) die "another account's session is live on this desk; the journeys restart the gateway and would end it" ;;
-  esac
-  if [ -n "${GAS_E2E_APPROVER:-}" ]; then
-    sudo -n -iu "$GAS_E2E_APPROVER" gas approve list > /dev/null 2>&1 || die "'gas approve list' fails as $GAS_E2E_APPROVER (GAS_E2E_APPROVER): is it in the gas-approvers group?"
-  fi
-  case "$GAS_E2E_CATALOG" in interactive) want=interactive.catalog.json ;; production) want=deskside.catalog.json ;; esac
-  have="$(sudo -n cat /etc/gas/catalog.json | python3 "$E2E_LIB/catalog_check.py" - "$GAS_E2E_STACK/catalog/$want" ${GAS_E2E_PUSH_REPO:+"$GAS_E2E_PUSH_REPO"})" \
-    || die "/etc/gas/catalog.json is not $GAS_E2E_STACK/catalog/$want (GAS_E2E_CATALOG=$GAS_E2E_CATALOG): $have"
-  val() { sudo -n grep -E "^$1=" "$f" | tail -1 | cut -d= -f2-; }
+  local have
+  # First: a suite already running changes the gateway's settings and
+  # restarts it, so a check taken under it would fail for that reason.
+  desk_lock || die "cannot hold the desk for this suite"
+  desk_preflight
+  desk_harness_command PROJECT > /dev/null || die "GAS_E2E_HARNESS=$GAS_E2E_HARNESS: this desk cannot start it"
+  have="$(desk_catalog | python3 "$E2E_LIB/catalog_check.py" - "$GAS_E2E_STACK/catalog/$CATALOG_SHIPPED" \
+    "$CATALOG_WRITE_ROW:$CATALOG_WRITE_LABEL" "$CATALOG_PUSH_ROW:$CATALOG_PUSH_LABEL" ${GAS_E2E_PUSH_REPO:+"$GAS_E2E_PUSH_REPO"})" \
+    || die "the installed catalog does not fit GAS_E2E_CATALOG=$GAS_E2E_CATALOG ($profile, $GAS_E2E_STACK/catalog/$CATALOG_SHIPPED): $have"
   case "$GAS_E2E_MODEL_ROUTE" in
-  router) [ "$(val LEMON_ROUTER)" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but $f has no LEMON_ROUTER=on" ;;
-  frontier) [ "$(val LEMON_FORCE_FRONTIER)" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but $f has no LEMON_FORCE_FRONTIER=1" ;;
-  local) [ "$(val LEMON_ROUTER)" != on ] && [ "$(val LEMON_FORCE_FRONTIER)" != 1 ] || die "GAS_E2E_MODEL_ROUTE=local, but $f turns the router or the frontier on" ;;
+  router) [ "$(desk_gateway_value LEMON_ROUTER)" = on ] || die "GAS_E2E_MODEL_ROUTE=router, but the gateway's settings have no LEMON_ROUTER=on" ;;
+  frontier) [ "$(desk_gateway_value LEMON_FORCE_FRONTIER)" = 1 ] || die "GAS_E2E_MODEL_ROUTE=frontier, but the gateway's settings have no LEMON_FORCE_FRONTIER=1" ;;
+  local) [ "$(desk_gateway_value LEMON_ROUTER)" != on ] && [ "$(desk_gateway_value LEMON_FORCE_FRONTIER)" != 1 ] \
+    || die "GAS_E2E_MODEL_ROUTE=local, but the gateway's settings turn the router or the frontier on" ;;
   esac
   if [ "$GAS_E2E_MODEL_ROUTE" != local ]; then
-    sudo -n grep -qE '^FRONTIER_UPSTREAM=.' "$f" || die "GAS_E2E_MODEL_ROUTE=$GAS_E2E_MODEL_ROUTE, but $f has no FRONTIER_UPSTREAM"
+    [ -n "$(desk_gateway_value FRONTIER_UPSTREAM)" ] || die "GAS_E2E_MODEL_ROUTE=$GAS_E2E_MODEL_ROUTE, but the gateway's settings have no FRONTIER_UPSTREAM"
   fi
-  sudo -n python3 "$E2E_LIB/ledger.py" --since "$(date +%s)" --summary "$GAS_E2E_LEDGER" > /dev/null \
+  desk_ledger --since "$(date +%s)" --summary > /dev/null \
     || die "cannot read the ledger $GAS_E2E_LEDGER (GAS_E2E_LEDGER)"
-  echo "desk ok: $GAS_E2E_ENVIRONMENT, $GAS_E2E_CATALOG catalog, $GAS_E2E_MODEL_ROUTE route, desk user $GAS_E2E_DESK_USER, approver ${GAS_E2E_APPROVER:-none}"
+  echo "desk ok: $GAS_E2E_ENVIRONMENT, $GAS_E2E_PLATFORM desk, $HARNESS_NAME, $GAS_E2E_CATALOG catalog, $GAS_E2E_MODEL_ROUTE route, desk user $GAS_E2E_DESK_USER, approver ${GAS_E2E_APPROVER:-none}"
 }
 # The desk's clock against the Date header of GitHub's /rate_limit (the root's
 # is cached), the least of three reads, each taken before its request: a late
@@ -152,10 +188,34 @@ github_clock() {
   [ -n "$least" ] || { echo "unknown (api.github.com did not answer)"; return; }
   printf 'desk %+d s against api.github.com\n' "$least"
 }
+# A journey's processes do not need the desk's lock: run.sh holds it.
+close_lock() { if [ -n "${E2E_LOCK_FD:-}" ]; then exec {E2E_LOCK_FD}<&-; fi; }
+# The cells a journey runs on this desk, and in WHY_FILE why any is left out.
+# Fails with 3 only when the journey has nothing to check under this catalog
+# (j_applies, README.md, "Adding a journey"), and with 1 when j_cells fails.
+journey_cells() { # FILE WHY_FILE
+  # shellcheck disable=SC1090,SC1091
+  ( close_lock; source "$E2E_LIB/journey.sh"; source "$1"
+    if declare -F j_applies > /dev/null && ! j_applies; then exit 3; fi
+    j_cells || exit 1 ) 2> "$2"
+}
+
 preflight
 if [ -n "${GAS_E2E_PUSH_REPO:-}" ]; then
   clock="$(github_clock)"
   [[ "$clock" =~ ^desk\ \+[1-9] ]] && echo "warning: $clock: J10 and J11's push will fail to mint the App token (J10-1); sync the clock (chrony) first" >&2
+fi
+if [ -n "$require_all" ]; then
+  why_file="$(mktemp)"
+  while read -r f; do
+    IFS=$'\t' read -r id _ _ < <(journey_meta "$f") || exit 2
+    rc=0; cells="$(journey_cells "$f" "$why_file")" || rc=$?
+    [ "$rc" -eq 3 ] && continue
+    [ "$rc" -eq 0 ] && [ -n "$cells" ] && [ ! -s "$why_file" ] \
+      || { r="$(tr '\n' ' ' < "$why_file")"; rm -f "$why_file"; [ "$rc" -eq 0 ] || r="j_cells failed ($rc): $r"
+        die "--require-all: $id would not run in full on this desk: ${r:-it has no cells}"; }
+  done < <(journey_files)
+  rm -f "$why_file"
 fi
 [ -n "$check_only" ] && exit 0
 
@@ -165,8 +225,7 @@ E2E_TMUX="gas-e2e-$E2E_SUITE"
 export E2E_HOME E2E_LIB E2E_SUITE E2E_RESULTS E2E_TMUX
 : > "$E2E_RESULTS/checks.tsv"
 bash "$E2E_LIB/seed.sh" "$E2E_RESULTS/seed.tgz"
-printf '#!/bin/sh\nexec sudo -n -iu %q gas approve "$@"\n' "${GAS_E2E_APPROVER:-nobody}" > "$E2E_RESULTS/approve-as"
-chmod 0755 "$E2E_RESULTS/approve-as"
+desk_approve_wrapper "$E2E_RESULTS/approve-as"
 
 # The commit that last changed PATH (from the toolkit's directory), +changes when
 # it differs from it; unknown outside a git checkout.
@@ -179,28 +238,57 @@ rev_of() {
 # What was tested, for results.md.
 {
   echo "environment=$GAS_E2E_ENVIRONMENT"
-  echo "package=$(cat "$GAS_E2E_STACK/../.gas-ref" 2> /dev/null || echo unknown)"
-  echo "claude_code=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["harnesses"]["claude-code"]["pinned"], "(pinned)")' "$GAS_E2E_STACK/harness/releases.json" 2> /dev/null || echo unknown)"
+  echo "platform=$GAS_E2E_PLATFORM"
+  echo "harness=$HARNESS_NAME $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["harnesses"][sys.argv[2]]["pinned"], "(pinned)")' "$GAS_E2E_STACK/harness/releases.json" "$HARNESS_ID" 2> /dev/null || echo unknown)"
   echo "catalog=$GAS_E2E_CATALOG"
   echo "route=$GAS_E2E_MODEL_ROUTE"
   echo "toolkit=$(rev_of .)"
   echo "skill=${GAS_E2E_SKILL_REV:-$(rev_of ../../.agents/skills/gas-developer-e2e)}"
-  echo "host=$(. /etc/os-release && echo "$PRETTY_NAME"), kernel $(uname -r), $(nproc) cpu"
+  desk_describe
   echo "started=$E2E_SUITE"
   echo "runs=$runs"
   [ -z "${GAS_E2E_PUSH_REPO:-}" ] || echo "github_clock=$(github_clock)"
 } > "$E2E_RESULTS/build.txt"
 
+# A signal to run.sh alone would release the lock while the journey still
+# runs, before it puts the desk's settings back. Pass it on as TERM to the
+# journey's process group, so the command it is running stops too (sudo
+# passes TERM on), wait for its cleanup and the suite's, and only then exit,
+# which releases the lock.
+journey_pid=""
+stop_suite() { # SIGNAL
+  trap '' TERM INT HUP
+  echo "run.sh: $1: stopping the journey; the desk stays locked until it has cleaned up" >&2
+  if [ -n "$journey_pid" ]; then
+    # Under set -e, a journey that has just exited (kill fails) or that TERM
+    # ended (wait returns 143) would skip desk_end_suite.
+    # One already putting the desk back is left to finish (journey.sh, e2e_cleanup).
+    [ -e "$E2E_RESULTS/cleaning" ] || kill -TERM -- "-$journey_pid" 2> /dev/null || true
+    while kill -0 "$journey_pid" 2> /dev/null; do wait "$journey_pid" 2> /dev/null || true; done
+  fi
+  desk_end_suite
+  exit $((128 + $(kill -l "$1")))
+}
+trap 'stop_suite TERM' TERM
+trap 'stop_suite INT' INT
+trap 'stop_suite HUP' HUP
+
 blocked=0
 while read -r f; do
   IFS=$'\t' read -r id _ _ < <(journey_meta "$f") || exit 2
-  # shellcheck disable=SC1090,SC1091
-  cells="$( ( source "$E2E_LIB/journey.sh"; source "$f"; j_cells ) 2> "$E2E_RESULTS/$id.cells.err" )" || true
-  if [ -z "$cells" ]; then
-    printf '%s\t%s\t\t\t%s\tnot-run\t%s\t\t\n' "-" "$id" "$id" "$(tr '\n' ' ' < "$E2E_RESULTS/$id.cells.err")" >> "$E2E_RESULTS/checks.tsv"
-    echo "$id: not run: $(cat "$E2E_RESULTS/$id.cells.err")" >&2
+  rc=0; cells="$(journey_cells "$f" "$E2E_RESULTS/$id.cells.err")" || rc=$?
+  left_out="$(tr '\n' ' ' < "$E2E_RESULTS/$id.cells.err")"
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+    blocked=1
+    printf '%s\t%s\t\t\t%s\tblocked\t%s\t\t\n' "$id" "$id" "$id" "j_cells failed ($rc): $left_out" >> "$E2E_RESULTS/checks.tsv"
+    echo "$id: j_cells failed ($rc): $left_out" >&2
     continue
   fi
+  if [ -z "$cells" ] || [ -n "$left_out" ]; then
+    printf '%s\t%s\t\t\t%s\tnot-run\t%s\t\t\n' "-" "$id" "$id" "${left_out:-it has no cells}" >> "$E2E_RESULTS/checks.tsv"
+    echo "$id: ${cells:+in part }not run: ${left_out:-it has no cells}" >&2
+  fi
+  [ -n "$cells" ] || continue
   while read -r cell args; do
     for n in $(seq 1 "$runs"); do
       if [ -s "$E2E_RESULTS/desk-dirty" ]; then
@@ -210,7 +298,12 @@ while read -r f; do
         break 3
       fi
       rc=0
+      # Its own process group (job control on for this one job), which
+      # stop_suite signals as a whole.
+      rm -f "$E2E_RESULTS/cleaning"
+      set -m
       (
+        close_lock
         # shellcheck disable=SC1091
         source "$E2E_LIB/journey.sh"
         # shellcheck disable=SC1091
@@ -218,12 +311,19 @@ while read -r f; do
         # shellcheck disable=SC1090
         source "$f"
         set +e
+        # Bash runs a TERM trap once the command in the foreground has ended,
+        # so the cleanup never runs beside it.
+        trap 'exit 143' TERM
         trap 'e2e_cleanup' EXIT
         e2e_begin "$cell" "$n"
         # shellcheck disable=SC2086
         j_run "$cell" $args
         e2e_end
-      ) < /dev/null || rc=$?
+      ) < /dev/null &
+      journey_pid=$!
+      set +m
+      wait "$journey_pid" || rc=$?
+      journey_pid=""
       if [ "$rc" -eq 2 ]; then
         blocked=1
         why="$(head -1 "$E2E_RESULTS/runs/$id-$cell-$n/blocked.txt" 2> /dev/null | tr '\t' ' ')"
@@ -233,10 +333,7 @@ while read -r f; do
   done <<< "$cells"
 done < <(journey_files)
 
-sudo -n -u "$GAS_E2E_DESK_USER" tmux -L "$E2E_TMUX" kill-server 2> /dev/null || true
-if [ -z "${GAS_E2E_KEEP:-}" ]; then
-  sudo -n -iu "$GAS_E2E_DESK_USER" bash -c "rm -rf ~/gas-e2e/$E2E_SUITE" || true
-fi
+desk_end_suite
 
 rc=0
 python3 "$E2E_LIB/report.py" "$E2E_RESULTS" "$E2E_HOME/known-failures.yaml" || rc=$?

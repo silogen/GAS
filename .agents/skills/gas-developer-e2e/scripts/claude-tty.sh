@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # claude-tty.sh GAS_STACK_DIR RUN_DIR WORK_DIR GATEWAY_PORT MCP_TOKEN_FILE [MODEL]
 # Writes a launcher RUN_DIR/claude-tty.run for an interactive Claude Code against a dev-mode GAS gateway:
 # a pre-seeded config dir (no first-run dialogs; say so in the run notes), GAS's MCP endpoint only, and the

@@ -75,7 +75,7 @@ run() { # MODE N
   fi
   # The launcher's own isolation flags for that mode, in the run's work directory.
   pushd "$d/work" > /dev/null || return 2
-  CLAUDE_HOOK=$hook axis_isolation_flags
+  CLAUDE_HOOK=$hook AXIS_MCP_CONFIG="$d/mcp.json" axis_isolation_flags
   popd > /dev/null || return 2
   local flags=("${AXIS_ISOLATION[@]}")
   local script=()

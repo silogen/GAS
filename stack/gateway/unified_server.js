@@ -53,6 +53,7 @@ import {
   buildOutsideEgressEvent,
   buildDeskMcpEvent,
   buildFetchEvent,
+  buildPullRequestEvent,
   buildSessionDoorRefused,
   buildSearchEvent,
   buildSubagentEvent,
@@ -63,6 +64,7 @@ import {
   buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
 import { changesPages, listedFiles, screenChanges } from "./work_changes.js";
 import { createDoorTerminal } from "./door_terminal.js";
@@ -98,9 +100,12 @@ import {
 import { checkDeskServer, createDeskStore, deskRequest, dnsLookupAll, parseOrigins, pinnedFetch } from "./desk_mcp.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
+import { CLOSE_SERVICE_DESCRIPTION, OPEN_SERVICE_DESCRIPTION, createServiceTool, servicePortsOn } from "./service_tool.js";
 import { createWebFetch } from "./web_fetch.js";
+import { OPEN_PULL_REQUEST_TOOL, createPullRequestTool } from "./pull_request.js";
+import { grantsPullRequests } from "../shared/pull_request.js";
 import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
-import { credentialTicketSock, deskHeadersHttp, personTokenHttp } from "../shared/credential_proxy.js";
+import { credentialTicketSock, deskHeadersHttp, openPullRequestHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
@@ -181,7 +186,7 @@ import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
-import { approverRuleFor, catalogRoleHelp } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
 import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -292,6 +297,7 @@ export function createUnifiedGateway({
   deskLookup = null,
   settleParent = null,
   startGate = true,
+  onHarnessEnded = null,
 } = {}) {
   if (startGate) {
     const nativeReasons = nativeFileToolsStartReasons(env);
@@ -463,6 +469,9 @@ export function createUnifiedGateway({
     nativeBaseline = loadNativeBaseline(nativeBaselinePath(catalogPath), { catalogSource: gatewayCatalog.source, required: isProduction(env) });
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
+  // What did not reach the developer's checkout: the model's next tool result
+  // and the session door say it.
+  const landing = createLandingNotes();
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -471,11 +480,13 @@ export function createUnifiedGateway({
     log,
     onRelease: (released) => {
       registryTool?.released(released.leaseId);
+      serviceTool?.released(released.leaseId, released.reason);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
     },
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
     onViewCopyBack: (copied) => nativeView?.copied(copied),
+    onSynced: ({ dir, skipped }) => landing.skipped(skipped, dir),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
     harnessToken: cfg.mcpToken,
     modelAuth: cfg.modelAuth,
@@ -597,6 +608,7 @@ export function createUnifiedGateway({
   // What the launcher opened of the harness (shared/harness_launch.js).
   const harnessLaunch = harnessLaunchFromEnv(env);
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  let serviceTool = null; // GAS_SERVICE_PORTS (service_tool.js), set below
   // With a door, the bearer for /mcp and model calls once the session is bound:
   // minted then, and handed only to the account the kernel named at the door.
   // The pinned token stops being one, so another desk user who can read it
@@ -804,7 +816,9 @@ export function createUnifiedGateway({
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
     if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
-    const from = carryTo(turn);
+    // A previous approval or lease is not a decision on this prompt's check.
+    const needsConfirmation = turnState.get(identity.session, turn)?.consult?.class === "confirm";
+    const from = needsConfirmation ? null : carryTo(turn);
     if (from) {
       if (aside && from.lease_id === aside.lease_id) takeAside(turn);
       lastMintedTurn = turn;
@@ -823,7 +837,7 @@ export function createUnifiedGateway({
     }
     if (!asksLess(turn)) endAside(turn);
     else if (identity.turnLeaseId === grant.lease_id) setAside();
-    const same = keepTo(turn);
+    const same = needsConfirmation ? null : keepTo(turn);
     if (same) {
       lastMintedTurn = turn;
       turnTrace = infProxy.traceState.ensure();
@@ -1666,6 +1680,25 @@ export function createUnifiedGateway({
     return null;
   }
 
+  // The github item granting pull requests that this turn holds
+  // (gateway/pull_request.js), with its lease's catalog row: a catalog
+  // child's label, else the one row that grants pull requests.
+  function pullRequestGrant() {
+    const leases = sink.leases?.();
+    const held = [{ lease_id: identity.turnLeaseId, label: null }, ...(identity.catalogAdmit?.authorities ?? [])];
+    const granting = (gatewayCatalog?.rows ?? []).filter((r) => (r.egress ?? []).some(grantsPullRequests));
+    for (const a of held) {
+      const lease = a?.lease_id ? leases?.get?.(a.lease_id) : null;
+      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
+      const item = (lease.egress ?? []).find(grantsPullRequests);
+      if (!item) continue;
+      const row = a.label ? granting.find((r) => r.label === a.label) : granting.length === 1 ? granting[0] : null;
+      if (!row) continue;
+      return { lease_id: a.lease_id, item, envelope: lease.envelope, egress: lease.egress ?? [], label: row.label, approver_rule: rowApprover(row) };
+    }
+    return null;
+  }
+
   // The search item this turn holds (gateway/web_search.js): on its lease, or
   // on one of its catalog children, while that lease is active.
   function searchGrant() {
@@ -2139,7 +2172,8 @@ export function createUnifiedGateway({
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
   // turn child so lineageOf / device ticks during this request see the new lease.
-  async function recordTurn(_session, turn, cls) {
+  async function recordTurn(_session, turn, proposed) {
+    const cls = followUp(turn, proposed);
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
     // A turn that runs ReadOnly though no catalog row made it so has no hold
@@ -2151,6 +2185,22 @@ export function createUnifiedGateway({
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
+    return cls;
+  }
+
+  // A follow-up that names no new work ("try again", "the approver has
+  // approved it") asks for what the turn before it asked for, whatever row the
+  // selector picked for it alone. carryTo and keepTo then decide, as for any
+  // turn, whether that turn's approval or lease still holds. A prompt the
+  // consult vetoed or held for confirmation, or one that follows no
+  // classified turn, keeps its own classification.
+  function followUp(turn, cls) {
+    if (!cls?.continuation || cls.source === "fail_closed" || cls.category === "consult_veto" || currentTurn === turn) return cls;
+    if (cls.consult?.class === "confirm") return cls;
+    const last = turnState.get(identity.session, currentTurn);
+    if (!last || last.source === "fail_closed") return cls;
+    log(`turn ${turn}: names no new work; asks for turn ${currentTurn}'s ${last.envelope} (${last.category || "?"}), not the selector's ${cls.envelope} (${cls.category || "?"})`);
+    return { ...last, task_digest: cls.task_digest, consult: cls.consult, hidden_chars: cls.hidden_chars, continuation: true, follows_turn: currentTurn };
   }
 
   // The FULL inference pipeline (router/frontier/lemonade/gpu/telemetry). On a
@@ -2309,15 +2359,25 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
+        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
+        onOffered: (files) => landing.offered(files),
+        onKept: (kept) => landing.kept(kept),
       })
     : null;
   if (doorConfig) {
+    const onTerminal = Boolean(sandboxing.executor?.harnessLaunch?.tty);
+    // One gateway is one session, and its work is bound for good: with the
+    // harness gone, a new session is a new gateway, which the installed unit
+    // (Restart=always) starts once this one exits.
+    const endsWithHarness = onTerminal && envFlagOn(env.GAS_SESSION_ENDS_WITH_HARNESS) && typeof onHarnessEnded === "function";
     door = createSessionDoor({
       ...sessionDoor,
       config: doorConfig,
       identity,
       env,
       log,
+      endsWithHarness,
+      isEnding: () => closing,
       deskMcp: (ask) => deskApi(ask),
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
@@ -2337,20 +2397,27 @@ export function createUnifiedGateway({
       },
       // The harness's terminal reaches its person only through the door,
       // each attach checked by the broker against the work's lease.
-      terminal: sandboxing.executor?.harnessLaunch?.tty
+      terminal: onTerminal
         ? createDoorTerminal({
             sink,
             identity,
             terminalSandbox: () => sandboxing.executor.terminalSandbox(),
             socketPath: sandboxing.executor.socketPath,
             log,
+            onHarnessEnded: (ended) => {
+              if (!endsWithHarness) return;
+              log(`the harness on ${ended.sandbox_id} exited: the session ends (GAS_SESSION_ENDS_WITH_HARNESS=on), work ${ended.lease_id} stays resumable`);
+              onHarnessEnded(ended);
+            },
           })
         : null,
       project: projectDoor,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       hold: holdView,
+      services: () => serviceTool?.view() ?? [],
       classification: () => (identity.classification ? describeClassification(identity.classification) : null),
+      unlanded: () => landing.unlanded(),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
       sessionToken: () => sessionToken,
       // As a start would offer it to `who`: the kernel's uid and its account, in this session's tenant.
@@ -2506,6 +2573,27 @@ export function createUnifiedGateway({
     onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
   });
+  // open_pull_request (gateway/pull_request.js): offered when a catalog row grants pull requests.
+  const pullRequests = createPullRequestTool({
+    catalog: gatewayCatalog,
+    approver,
+    grantOf: pullRequestGrant,
+    approvalContext: () => ({
+      session: identity.session,
+      turn: currentTurn,
+      requester: requester(),
+      taint: taintSummary(identity.taint),
+    }),
+    emit: (record, phase = "result") =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildPullRequestEvent(identity, phase, record) }),
+    onApproval: emitApproval,
+    open: credentialTicketSock(sessionEnv) ? (ask) => openPullRequestHttp(credentialTicketSock(sessionEnv), ask) : null,
+    lastPush: ({ repo, ref }) =>
+      identity.lineageBound && typeof sink?.lastAppliedPush === "function"
+        ? sink.lastAppliedPush({ campaign_id: identity.lineage.campaign_id, repo, ref })
+        : null,
+    log,
+  });
   const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
   // With a session door they start once its user is bound there (ensureSession):
   // none is launched or connected to, and no tool list is screened or recorded,
@@ -2568,7 +2656,12 @@ export function createUnifiedGateway({
   }
 
   // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
+  // auto is resolved to on or off before start (run_unified.sh); one that
+  // reaches here unresolved serves nothing, as the launches were planned off.
   let registryTool = null;
+  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "auto") {
+    log("GAS_REGISTRY_HOP=auto was not resolved before start (gateway/run_unified.sh does): install_packages is not offered");
+  }
   if (registryHopOn(env)) {
     if (process.platform === "win32") {
       log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
@@ -2590,6 +2683,46 @@ export function createUnifiedGateway({
         runTool,
         fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
         fetchImpl: registryFetch,
+        log,
+      });
+    }
+  }
+
+  // GAS_SERVICE_PORTS=on serves open_service and close_service (gateway/service_tool.js).
+  if (servicePortsOn(env)) {
+    if (!sandboxing.executor) {
+      log("GAS_SERVICE_PORTS=on needs the session sandbox (SANDBOX_SOCKET): open_service is not offered");
+    } else {
+      serviceTool = createServiceTool({
+        env,
+        sink,
+        fallback,
+        identity,
+        stateRoot,
+        executor: () => sandboxing.executor,
+        approver,
+        emitApproval,
+        requester,
+        taintSummary,
+        isTainted,
+        ownerKnown: () => Boolean(door?.isBound()) && identity.userSource === "kernel",
+        currentTurn: () => currentTurn,
+        // The turn's lease as a run call would have it: the session, the turn's lease, its seeded directory.
+        prepare: async () => {
+          await ensureSession();
+          await awaitChecks();
+          if (!identity.lineageBound) startLineage();
+          mintTurnIfNeeded(currentTurn);
+          const call = identity.forCall();
+          if (!call.turnLeaseId || call.lineage.lease_id !== call.turnLeaseId) return { reason: "no_turn_lease" };
+          const unseeded = unseededReason(await seedCall(call, call.turnLeaseId));
+          if (unseeded) return { reason: unseeded };
+          const sel = selectPolicyForLease(call.lineage, env);
+          call.lineage.policy_digest = sel.policyDigest;
+          const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
+          const limits = leaseLimitsFor(env, sel.envelope, { rows: leaseRows(sink.leases?.(), catalogNow, call.lineage.lease_id) });
+          return { call, policyPath: sel.policy, policyVerified: sel.verified === true, limits: limits.values };
+        },
         log,
       });
     }
@@ -2622,8 +2755,8 @@ export function createUnifiedGateway({
     const info = extractRequest(reqBody);
     const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { catalog: gatewayCatalog, lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
-    await recordTurn(identity.session, classifyCounter, cls);
-    return { classified: true, turn: classifyCounter, envelope: cls.envelope };
+    const recorded = await recordTurn(identity.session, classifyCounter, cls);
+    return { classified: true, turn: classifyCounter, envelope: recorded.envelope };
   }
 
   // Tool plane: child is usually already minted at classify. Fallback mint
@@ -2668,7 +2801,8 @@ export function createUnifiedGateway({
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (!channelLeaseId && out.event?.block_reason === "authority_changed" && readmitTurn()) out = await once();
-    return channelLeaseId ? out : waitOnHold(out, once);
+    if (!channelLeaseId) out = await waitOnHold(out, once);
+    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
   }
 
   // The writer revoked a lease of this turn because it no longer fit what is
@@ -2922,6 +3056,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
+          installTool: registryTool && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -3183,6 +3318,8 @@ export function createUnifiedGateway({
           depth,
           canDelegate: delegation.enabled && depth < delegation.limits.depth,
           model: env.GAS_DELEGATE_MODEL || null,
+          fileTools: Boolean(sub.cfg.fileTools),
+          installPackages: Boolean(sub.installPackages),
         }),
         timeoutMs,
         maxChars: delegation.answerChars,
@@ -3390,6 +3527,25 @@ export function createUnifiedGateway({
         },
       );
     }
+    if (serviceTool) {
+      mcp.tool(
+        "open_service",
+        OPEN_SERVICE_DESCRIPTION,
+        {
+          service_id: z.string().describe("A name for it: a-z, 0-9 and -, at most 64."),
+          command: z.string().describe("What starts the server, run with bash -c from the workspace; it listens on $GAS_SERVICE_SOCKET."),
+          env: z.record(z.string()).optional().describe("Environment variables for it (names A-Z, 0-9, _; not GAS_)."),
+          ready_s: z.number().int().optional().describe("How long to wait for it to listen, 1 to 120 seconds (30 by default)."),
+        },
+        async (args) => ({ content: [{ type: "text", text: await serviceTool.openService(args) }] }),
+      );
+      mcp.tool(
+        "close_service",
+        CLOSE_SERVICE_DESCRIPTION,
+        { service_id: z.string() },
+        async (args) => ({ content: [{ type: "text", text: await serviceTool.closeService(args) }] }),
+      );
+    }
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
         mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
@@ -3533,6 +3689,33 @@ export function createUnifiedGateway({
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });
+        },
+      );
+    }
+    if (pullRequests.offered) {
+      mcp.tool(
+        OPEN_PULL_REQUEST_TOOL,
+        "Open a pull request on the repository this work's catalog names, from a branch you pushed under its " +
+          "branch pattern (such as agent/fix-42) into the branch it names. Push the branch first. Each pull request " +
+          "waits for the developer or an approver, who sees its title, body and commit whole; GAS opens it only once " +
+          "approved, and only while the branch is still at that commit.",
+        {
+          head: z.string().describe("The branch you pushed, under the row's pattern, such as agent/fix-42."),
+          head_sha: z
+            .string()
+            .optional()
+            .describe(
+              "Omit it: GAS takes the commit its last push to that branch in this session put there. Given, the commit GAS's push result names (not git rev-parse HEAD: GAS pushes a commit of its own).",
+            ),
+          title: z.string().describe("One line, at most 256 characters."),
+          body: z.string().optional().describe("The description, in Markdown."),
+          base: z.string().optional().describe("The branch to merge into. Omit it: only the branch the row names is allowed."),
+        },
+        async ({ head, head_sha, title, body, base }, extra) => {
+          await ensureSession();
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return pullRequests.call({ head, head_sha, title, body: body ?? "", base }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
         },
       );
     }
@@ -3745,6 +3928,7 @@ export function createUnifiedGateway({
     for (const leaseId of keptTurns) retire(leaseId);
     keptTurns.clear();
     exported.clear();
+    await serviceTool?.close().catch((e) => log("services close:", e.message || e));
     await door?.close().catch((e) => log("session door close:", e.message || e));
     leaseChannelDir = null;
     await leaseChannelSync;
@@ -3974,14 +4158,17 @@ if (invokedAsMain()) {
   let gw;
   try {
     layout = enforceLayout({ env: process.env, component: "gateway" });
-    gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
+    gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups, onHarnessEnded: () => shutdown() });
   } catch (e) {
     console.error(e.message || e);
     process.exit(2);
   }
   gw.sink.emit({ event: "axis.gateway.layout", time: Date.now() / 1000, ...layout });
   let channelChild = null;
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try { channelChild?.kill("SIGTERM"); } catch { /* best-effort */ }
     gw.close().finally(() => process.exit(0));
   };

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # pr-snapshot.sh N [OWNER/REPO]: one read-only view of a pull request for a
 # review round: state, commits, reviews (and whether mine is on the head),
 # unresolved threads, recent comments, and failing checks with the step that

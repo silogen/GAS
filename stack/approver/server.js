@@ -41,6 +41,10 @@
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
+//   -> {op:"request", approval:{approval_id, kind:"service", session, turn, service_id, command, env, lease_id}}
+//      a server open_service starts, which opens a page in the session owner's
+//      browser (gateway/service_tool.js). The command and env are shown whole
+//      or refused; this log keeps the env's names, not its values.
 //      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
@@ -112,13 +116,16 @@ import net from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
-import { APPROVER_RULES, egressLeavesHost } from "../shared/catalog.js";
+import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shared/catalog.js";
 import { accountForUid } from "../shared/identity_utils.js";
+import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request"]);
+const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
+const SERVICE_ENV = 16;
 const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
 const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -130,14 +137,17 @@ export const SELF_APPROVE = Object.freeze(["off", "ExecuteLocal", "WriteCapable"
 const RANK = Object.freeze({ ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 });
 
 export const SELF_REFUSALS = Object.freeze({
-  not_a_plan: "only a plan, or a held turn whose catalog row says approver: self, is yours to approve; everything else needs an approver",
-  self_approve_off: "this host does not let a developer approve their own plans (APPROVER_SELF_APPROVE=off)",
+  not_a_plan:
+    "only a plan, or a held turn or pull request whose catalog row says approver: self, is yours to approve; everything else needs an approver",
+  self_approve_off:
+    "this host does not let a developer approve their own plans, pushes or pull requests (APPROVER_SELF_APPROVE=off); an approver decides them",
   row_approvers: "the catalog row says what it holds and plans is an approver's (approver: approvers)",
   beyond_limit: "the plan needs more than a developer may approve here (APPROVER_SELF_APPROVE)",
   beyond_request: "the plan needs more than your request was classified as",
   held: "your request was held for an approver, so its plan is theirs to decide",
   floor_hold: "something other than its catalog row held it (such as a DefenseClaw confirm), so it is an approver's",
-  floor_publish: "it is held work that leaves this host (a push, a mail), so someone other than you approves it",
+  floor_publish:
+    "it is held work that leaves this host (a push, a mail), and not all of it is a push to a repository its catalog row names, so someone other than you approves it",
   tainted: "the session has seen untrusted content, so its plan needs an approver",
 });
 
@@ -151,13 +161,14 @@ const heldByRow = (a) => Array.isArray(a.held_by) && a.held_by.length > 0 && a.h
  * turn, or null. The admin's limit is the ceiling and the row's approver rule
  * (approver_rule, from the catalog) narrows it. A held turn is theirs only on
  * a row that says self; a held plan only there too, and only when the row
- * itself held it. Work held that leaves the host, and a tainted session,
- * stay an approver's whatever the row says.
+ * itself held it. Work held that leaves the host, unless all of it is a push
+ * to a repository the row names and the whole list was shown, and a tainted
+ * session, stay an approver's whatever the row says.
  */
 export function selfApprovable(approval, limit) {
   const kind = approval?.kind;
   const rule = approval?.approver_rule ?? null;
-  if (kind !== "plan" && !(kind === "turn" && rule === "self")) return "not_a_plan";
+  if (kind !== "plan" && !((kind === "turn" || kind === "pull_request") && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
   if (rule !== null && rule !== "self") return "row_approvers";
   const wants = kind === "plan" ? approval.needs : approval.envelope;
@@ -167,10 +178,10 @@ export function selfApprovable(approval, limit) {
     const asked = Object.hasOwn(RANK, approval.classified) ? RANK[approval.classified] : -1;
     if (needs > asked) return "beyond_request";
   }
-  if (kind === "turn" || approval.held !== false) {
+  if (kind === "turn" || kind === "pull_request" || approval.held !== false) {
     if (rule !== "self") return "held";
     if (!heldByRow(approval)) return "floor_hold";
-    if (egressLeavesHost(approval.egress)) return "floor_publish";
+    if (egressLeavesHost(approval.egress) && (approval.egress_clipped || !pushesOnlyToNamedRepo(approval.egress))) return "floor_publish";
   }
   if (approval.taint && !approval.taint.cleared) return "tainted";
   return null;
@@ -312,7 +323,20 @@ const changed = (c) => Boolean(c?.digest) && c.counts.added + c.counts.modified 
 // What may clear a taint, and so is shown the work's changed files under it.
 const CLEARS_ON_CHANGES = new Set(["turn", "plan"]);
 
-const KIND_NAME = { command: "a held command", web_fetch: "a held fetch" };
+const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request" };
+
+// What a developer may approve for their own session, within selfApprovable.
+const SELF_KINDS = new Set(["turn", "plan", "pull_request"]);
+
+/** A pull request as the gateway sent it, with the digest checked here, or null. */
+function pullRequestOf(pr) {
+  if (!pr || typeof pr !== "object") return null;
+  const fields = { repo: str(pr.repo, 200), base: str(pr.base, 200), head: str(pr.head, 200), head_sha: pr.head_sha, title: pr.title, body: pr.body ?? "" };
+  if (!fields.repo || !fields.base || !fields.head || !isHeadSha(fields.head_sha) || pullRequestTextRefusal(fields)) return null;
+  if (fields.repo !== pr.repo || fields.base !== pr.base || fields.head !== pr.head) return null;
+  if (pr.digest !== pullRequestDigest(fields)) return null;
+  return { ...fields, digest: pr.digest };
+}
 
 function requesterOf(r) {
   if (!r || typeof r !== "object") return null;
@@ -324,7 +348,12 @@ const MIN_CLEAR_REASON = 8;
 // What only the broker's record of the approval mints: a held turn, and a
 // plan, whatever it needs: the broker asks for an approver whenever the
 // turn's catalog row needs approval, even for an ExecuteLocal plan.
-const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan";
+// A pull request too: the credential proxy opens it only on that record.
+const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
+
+// What approving a plan or a pull request takes (plan_digest on the wire):
+// the digest of all of it, which only show gives.
+const digestOf = (a) => (a?.kind === "plan" ? a.plan_digest : a?.kind === "pull_request" ? a.pull_request?.digest : null);
 
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
@@ -597,6 +626,17 @@ export async function startApprover({
         envelope: p.approval.kind === "plan" ? p.approval.needs : p.approval.envelope,
         category: p.approval.category,
         labels: p.approval.labels,
+        ...(p.approval.kind === "pull_request"
+          ? {
+              pull_request: {
+                repo: p.approval.pull_request.repo,
+                base: p.approval.pull_request.base,
+                head: p.approval.pull_request.head,
+                head_sha: p.approval.pull_request.head_sha,
+                digest: p.approval.pull_request.digest,
+              },
+            }
+          : {}),
         approver: who.name,
         approver_uid: who.uid,
         approver_source: who.source,
@@ -630,6 +670,11 @@ export async function startApprover({
       const lines = approval.changes.diff.split("\n");
       const diff = lines.length > LISTED_DIFF_LINES ? `${lines.slice(0, LISTED_DIFF_LINES).join("\n")}\n` : approval.changes.diff;
       listed = { ...listed, changes: { ...approval.changes, digest: undefined, diff, diff_clipped: diff !== approval.changes.diff } };
+    }
+    if (approval.kind === "pull_request") {
+      const { digest: _digest, ...pr } = approval.pull_request;
+      if (pr.body.length > LISTED_PLAN_CHARS) Object.assign(pr, { body: pr.body.slice(0, LISTED_PLAN_CHARS), body_clipped: true });
+      return { ...listed, pull_request: pr };
     }
     if (approval.kind !== "plan") return listed;
     listed = { ...listed, plan_digest: undefined };
@@ -721,6 +766,12 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "a plan approval needs the whole plan and the sha256 digest of its text" });
       return;
     }
+    // A pull request is shown whole too: repo, base, head, title and body,
+    // under the digest pullRequestDigest gives them, computed here.
+    if (kind === "pull_request" && !pullRequestOf(a.pull_request)) {
+      send(socket, { type: "error", approval_id: id, error: "a pull request approval needs its repo, base, head, head commit, title, body and their digest" });
+      return;
+    }
     if (kind === "question" && !str(a.question, 2000)) {
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
       return;
@@ -737,6 +788,22 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: `a packages approval needs its stage and the whole list, at most ${MAX_PACKAGES}` });
       return;
     }
+    // A service is shown whole: its id, command and every env entry, or it is refused.
+    const serviceEnv = kind === "service" && a.env && typeof a.env === "object" && !Array.isArray(a.env) ? Object.entries(a.env) : [];
+    if (
+      kind === "service" &&
+      (typeof a.service_id !== "string" ||
+        !SERVICE_ID_RE.test(a.service_id) ||
+        typeof a.command !== "string" ||
+        !a.command ||
+        a.command.length > COMMAND_CHARS ||
+        (a.env != null && (typeof a.env !== "object" || Array.isArray(a.env))) ||
+        serviceEnv.length > SERVICE_ENV ||
+        serviceEnv.some(([k, v]) => !/^[A-Z_][A-Z0-9_]{0,63}$/.test(k) || typeof v !== "string" || v.length > 1024))
+    ) {
+      send(socket, { type: "error", approval_id: id, error: `a service approval needs its id, its whole command (at most ${COMMAND_CHARS} characters) and its env whole` });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -747,12 +814,16 @@ export async function startApprover({
       labels: strs(a.labels),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
+      ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
       ...(CLEARS_ON_CHANGES.has(kind) && a.changes
         ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
         : {}),
-      ...(kind === "turn" || kind === "plan" ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) } : {}),
+      ...(kind === "turn" || kind === "plan" || kind === "pull_request"
+        ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) }
+        : {}),
+      ...(kind === "pull_request" ? { pull_request: pullRequestOf(a.pull_request) } : {}),
       ...(kind === "command"
         ? {
             command: a.command,
@@ -794,6 +865,14 @@ export async function startApprover({
             lease_id: str(a.lease_id, 64),
           }
         : {}),
+      ...(kind === "service"
+        ? {
+            service_id: a.service_id,
+            command: a.command,
+            env: Object.fromEntries(serviceEnv),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
       ...(kind === "search"
         ? {
             query: str(a.query, 512),
@@ -829,7 +908,11 @@ export async function startApprover({
           }
         : {}),
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
-      ...(kind === "turn" || kind === "plan" ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
+      ...(kind === "service" ? { env: undefined, env_keys: Object.keys(approval.env).sort() } : {}),
+      ...(kind === "pull_request"
+        ? { pull_request: { ...approval.pull_request, title: undefined, body: undefined, body_chars: approval.pull_request.body.length } }
+        : {}),
+      ...(SELF_KINDS.has(kind) ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
     tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
@@ -866,10 +949,10 @@ export async function startApprover({
         if (who.error) return send(socket, { type: "error", error: who.error });
         const id = str(msg.approval_id, 128);
         const plan = pending.get(id)?.approval;
-        if (msg.op === "approve" && plan?.kind === "plan" && str(msg.plan_digest, 80) !== plan.plan_digest) {
+        if (msg.op === "approve" && digestOf(plan) && str(msg.plan_digest, 80) !== digestOf(plan)) {
           return send(socket, {
             type: "error",
-            error: `a plan is approved by the digest of its whole text, which show gives: gas-approve show ${id}`,
+            error: `${plan.kind === "plan" ? "a plan is approved by the digest of its whole text" : "a pull request is approved by the digest of all it says"}, which show gives: gas-approve show ${id}`,
           });
         }
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
@@ -937,15 +1020,17 @@ export async function startApprover({
     return { name: lookupAccount(peer.uid)?.name ?? `uid ${peer.uid}`, uid: peer.uid, source: "kernel", role: "requester" };
   }
 
-  // A plan, a question, or a held turn whose row says approver: self, from a
-  // session the kernel named as this caller's.
+  // A plan, a question, or a held turn or pull request whose row says
+  // approver: self, from a session the kernel named as this caller's.
   const yours = (approval, who) =>
-    (approval.kind === "plan" || approval.kind === "question" || (approval.kind === "turn" && approval.approver_rule === "self")) &&
+    (approval.kind === "plan" ||
+      approval.kind === "question" ||
+      ((approval.kind === "turn" || approval.kind === "pull_request") && approval.approver_rule === "self")) &&
     approval.requester?.source === "kernel" &&
     approval.requester.uid === who.uid;
 
   const withVerdict = (shown, approval) =>
-    approval.kind === "plan" || approval.kind === "turn" ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
+    SELF_KINDS.has(approval.kind) ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
 
   function onRequesterRequest(socket, msg, peer) {
     const who = requesterOfPeer(peer);
@@ -970,8 +1055,9 @@ export async function startApprover({
       case "approve":
         if (!own) return send(socket, unknown);
         if (msg.clear_taint) return send(socket, { type: "error", error: "clearing a taint is an approver's decision, not the requester's" });
-        if (own.approval.kind === "plan" && str(msg.plan_digest, 80) !== own.approval.plan_digest) {
-          return send(socket, { type: "error", error: `a plan is approved by the digest of its whole text, which show gives: gas-ask show ${id}` });
+        if (digestOf(own.approval) && str(msg.plan_digest, 80) !== digestOf(own.approval)) {
+          const what = own.approval.kind === "plan" ? "a plan is approved by the digest of its whole text" : "a pull request is approved by the digest of all it says";
+          return send(socket, { type: "error", error: `${what}, which show gives: gas-ask show ${id}` });
         }
         // As an approver's: the broker mints the plan only on its record.
         approve(id, who, str(msg.reason), null, null).then((out) => send(socket, out));

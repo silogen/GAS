@@ -203,7 +203,9 @@ const TERMINAL_NEXT = {
   no_terminal:
     "this gateway starts no harness on a terminal (HARNESS_TTY), or not yet: an install without --harness-argv starts Claude Code on one",
   terminal_in_use: "another terminal is attached to it; its detach key there (Ctrl-], or GAS_DETACH_KEY's) detaches it",
-  terminal_unavailable: "the sandbox helper has no terminal for it, as when the harness has exited (journalctl -u gas-gateway)",
+  terminal_unavailable:
+    "the sandbox helper has no terminal for it, as when the harness has exited while detached; " +
+    "an installed gateway ends its session only when the harness exits while attached (journalctl -u gas-gateway)",
   session_has_no_work: "start it with --new-work, or --resume LEASE",
   lease_not_active: ENDED,
   parent_not_active: ENDED,
@@ -285,12 +287,37 @@ if (cmd === "work") {
 }
 
 const detach = interactive ? detachKeyOrExit("[session-door]") : null;
+// A gateway whose harness exited is replaced by a new one (GAS_SESSION_ENDS_WITH_HARNESS);
+// the old door may still be answering while the gateway shuts down.
+const RESTART_WAIT_MS = 30_000;
+const starting = cmd === "start";
 let answer;
-try {
-  answer = await askSessionDoor(door, { start: cmd === "start", newWork, resume });
-} catch (e) {
-  console.error(`[session-door] ${door}: ${e.message || e}`);
-  process.exit(2);
+const waitUntil = Date.now() + RESTART_WAIT_MS;
+let waiting = false;
+for (;;) {
+  let checking = starting;
+  try {
+    if (checking) {
+      // Only a read-only check can be retried if the old listener resets the
+      // socket. After a POST reset, work might already have been created.
+      answer = await askSessionDoor(door, { checkStart: true, timeoutMs: Math.max(1, waitUntil - Date.now()) });
+      checking = false;
+    }
+    // Older gateways do not have the readiness check.
+    if (!starting || answer.status === 200 || answer.status === 405) {
+      answer = await askSessionDoor(door, { start: starting, newWork, resume });
+    }
+    if (!starting || answer.status !== 503 || answer.body?.error !== "session_ending" || Date.now() >= waitUntil) break;
+  } catch (e) {
+    const retryable = ["ENOENT", "ECONNREFUSED"].includes(e.code) || (checking && ["ECONNRESET", "EPIPE"].includes(e.code));
+    if (!starting || !retryable || Date.now() >= waitUntil) {
+      console.error(`[session-door] ${door}: ${e.message || e}`);
+      process.exit(2);
+    }
+  }
+  if (!waiting) console.error("[session-door] waiting for the gateway to be ready for a new session");
+  waiting = true;
+  await new Promise((r) => setTimeout(r, 500));
 }
 const { token, ...shown } = answer.body ?? {};
 if (!quiet || answer.status !== 200) console.log(JSON.stringify(shown, null, 2));
@@ -424,7 +451,11 @@ if (interactive) {
     console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}${next ? `; ${next}` : ""}`);
     process.exit(e.status ? 1 : 2);
   }
-  screen = runTerminal(attached, { label: "[session-door]", detach });
+  const root = answer.body?.campaign_id;
+  const exitNote = answer.body?.ends_with_harness
+    ? `the session has ended with it; gas claude --new-work starts new work${root ? `, gas claude --resume ${root} goes back to this one` : ""}`
+    : null;
+  screen = runTerminal(attached, { label: "[session-door]", detach, exitNote });
   if (unsaid) screen.notify(unsaid);
   followHold();
 }

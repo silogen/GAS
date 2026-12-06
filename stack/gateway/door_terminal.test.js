@@ -286,3 +286,36 @@ test("the person sends keys and sizes only: any other frame ends the attach", as
   assert.equal(sink.calls.at(-1)[1].reason, "client_left");
   person.destroy();
 });
+
+test("the harness exiting is told to onHarnessEnded once, after the detach is recorded; a person leaving or a forged exit is not", async () => {
+  const ends = [];
+  const attachOnce = async (finishIt) => {
+    const sink = fakeLedger();
+    const helper = await fakeHelper();
+    const term = createDoorTerminal({
+      sink,
+      identity,
+      terminalSandbox: async () => SANDBOX,
+      socketPath: "/s",
+      attachHelper: helper.attach,
+      onHarnessEnded: (ended) => ends.push({ ended, recorded: sink.calls.at(-1)?.[0] }),
+    });
+    const opened = await term.open({ peer: { uid: 1001 }, size: { rows: 24, cols: 80 } });
+    const [person, doorSide] = await pair();
+    const running = opened.run(doorSide, Buffer.alloc(0));
+    await readAnswer(person, { who: "gateway" });
+    await finishIt({ helper, person });
+    await running;
+    person.destroy();
+  };
+
+  await attachOnce(async ({ helper }) => {
+    helper.send({ kind: "exit", code: 0 });
+    helper.close();
+  });
+  assert.deepEqual(ends, [{ ended: { lease_id: "L-root", sandbox_id: SANDBOX }, recorded: "detach" }]);
+
+  await attachOnce(async ({ person }) => person.end());
+  await attachOnce(async ({ person }) => person.write(encodeDecoded({ kind: "exit", code: 0 })));
+  assert.equal(ends.length, 1, "only the helper's exit frame is the harness ending");
+});

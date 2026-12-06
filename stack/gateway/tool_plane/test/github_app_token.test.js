@@ -66,7 +66,8 @@ test("mint path does not GET /repositories or keep a name cache", () => {
   const src = readFileSync(new URL("../../../shared/github_app_token.js", import.meta.url), "utf8");
   assert.doesNotMatch(src, /\/repositories\//);
   assert.doesNotMatch(src, /nameCache/);
-  assert.match(src, /permissions: \{ contents: "write" \}/);
+  assert.match(src, /const CONTENTS_WRITE = Object\.freeze\(\{ contents: "write" \}\)/);
+  assert.match(src, /permissions = CONTENTS_WRITE,/, "a push token asks for contents:write unless told otherwise");
 });
 
 test("parseRepositoryId rejects zero, floats, and non-digits", () => {
