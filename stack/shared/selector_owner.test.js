@@ -55,23 +55,42 @@ test("the other end of a connection is the socket whose ends are its ends swappe
   assert.throws(() => peerUid(conn, { read: tables({ "/proc/net/tcp": [LEMONADE_V4, ours] }) }), /not in the TCP tables/);
 });
 
+test("peerUid retries a changing TCP snapshot once and refuses a persistent ambiguity", () => {
+  const conn = { localAddress: "127.0.0.1", localPort: 40000, remoteAddress: "127.0.0.1", remotePort: 13305 };
+  const peer = row("0100007F:33F9", "0100007F:9C40", "01", 999);
+  const ambiguous = tables({ "/proc/net/tcp": [peer, peer] });
+  const stable = tables({ "/proc/net/tcp": [peer] });
+  let reads = 0;
+  assert.equal(peerUid(conn, { read: (file) => (file === "/proc/net/tcp" && ++reads === 1 ? ambiguous : stable)(file) }), 999);
+  assert.equal(reads, 2);
+  reads = 0;
+  assert.throws(() => peerUid(conn, { read: (file) => {
+    if (file === "/proc/net/tcp") reads += 1;
+    return ambiguous(file);
+  } }), /more than one socket/);
+  assert.equal(reads, 2);
+});
+
 test("AXIS_SELECTOR_UID: unset is null, a value that is not a uid is an error", () => {
   assert.equal(selectorUid({}), null);
   assert.equal(selectorUid({ AXIS_SELECTOR_UID: " 0 " }), 0);
-  for (const bad of ["lemonade", "-1", "9 9", "1e3"]) {
+  assert.equal(selectorUid({ AXIS_SELECTOR_UID: "4294967294" }), 4294967294);
+  for (const bad of ["lemonade", "-1", "9 9", "1e3", "4294967295", "9007199254740993"]) {
     assert.throws(() => selectorUid({ AXIS_SELECTOR_UID: bad }), /is not a uid/);
   }
 });
 
 /** An HTTP server on 127.0.0.1 run by this process's account. */
-async function withServer(fn) {
+async function withServer(fn, respond = (_req, res, seen) => {
+  res.writeHead(200, { "content-type": "application/json", "x-seen": String(seen.requests.length) });
+  res.end(JSON.stringify({ ok: true }));
+}) {
   const seen = { requests: [], connections: 0, closed: 0 };
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (d) => (body += d)).on("end", () => {
       seen.requests.push({ method: req.method, url: req.url, headers: req.headers, body });
-      res.writeHead(200, { "content-type": "application/json", "x-seen": String(seen.requests.length) });
-      res.end(JSON.stringify({ ok: true }));
+      respond(req, res, seen);
     });
   });
   server.on("connection", (s) => {
@@ -152,7 +171,57 @@ test("ownedFetch sends nothing to an end another account owns", procNet, async (
 test("ownedFetch refuses https and a missing uid, and stops on its signal", async () => {
   await assert.rejects(() => ownedFetch("https://127.0.0.1:1/", {}, { uid: 0 }), /http only/);
   await assert.rejects(() => ownedFetch("http://127.0.0.1:1/", {}, {}), /no uid/);
-  await assert.rejects(() => ownedFetch("http://127.0.0.1:1/", { signal: AbortSignal.abort() }, { uid: 0 }), /abort/i);
+  await assert.rejects(
+    () => ownedFetch("http://127.0.0.1:1/", { signal: AbortSignal.abort() }, { uid: 0, connect: () => assert.fail("already aborted") }),
+    { name: "AbortError" },
+  );
+});
+
+test("ownedFetch times out a silent upstream before headers and during a body", procNet, async () => {
+  await withServer(async ({ url }) => {
+    const signal = AbortSignal.timeout(2000);
+    const fetchOwned = (path) => ownedFetch(`${url}${path}`, { signal }, { uid: process.getuid(), timeoutMs: 100 });
+    await assert.rejects(fetchOwned("/headers"), /upstream idle timeout/);
+    const response = await fetchOwned("/body");
+    await assert.rejects(response.text());
+    assert.equal(signal.aborted, false, "the socket timeout, not the test watchdog, ended the body");
+  }, (req, res) => {
+    if (req.url === "/body") res.write("part of a reply");
+  });
+});
+
+test("ownedFetch can leave the idle timer disabled and rejects a disconnected upstream", procNet, async () => {
+  await withServer(async ({ url }) => {
+    const init = { signal: AbortSignal.timeout(2000) };
+    const opts = { uid: process.getuid(), timeoutMs: 0 };
+    assert.equal(await (await ownedFetch(url, init, opts)).text(), "ok");
+    await assert.rejects(ownedFetch(`${url}/close`, init, opts), /socket hang up|closed before/);
+  }, (req, res) => {
+    if (req.url === "/close") req.socket.destroy();
+    else setTimeout(() => res.end("ok"), 30);
+  });
+});
+
+test("ownedFetch does not count consumer backpressure as upstream idle time", procNet, async () => {
+  const body = "x".repeat(512 * 1024);
+  await withServer(async ({ url }) => {
+    const res = await ownedFetch(url, {}, { uid: process.getuid(), timeoutMs: 200 });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal((await res.text()).length, body.length);
+  }, (_req, res) => res.end(body));
+});
+
+test("ownedFetch rejects unsupported content encoding and does not follow redirects", procNet, async () => {
+  await withServer(async ({ url, seen }) => {
+    const opts = { uid: process.getuid() };
+    await assert.rejects(ownedFetch(`${url}/encoding`, {}, opts), /unsupported content encoding/);
+    await assert.rejects(ownedFetch(`${url}/moved`, {}, opts), /redirect/);
+    assert.equal((await ownedFetch(`${url}/moved`, { redirect: "manual" }, opts)).status, 302);
+    assert.deepEqual(seen.requests.map(({ url: path }) => path), ["/encoding", "/moved", "/moved"]);
+  }, (req, res) => {
+    if (req.url === "/encoding") res.writeHead(200, { "content-encoding": "gzip" }).end();
+    else res.writeHead(302, { location: "/next" }).end();
+  });
 });
 
 test("selectorPortFetch checks calls to the selector's loopback port only, and only with AXIS_SELECTOR_UID set", procNet, async () => {
@@ -174,4 +243,21 @@ test("selectorPortFetch checks calls to the selector's loopback port only, and o
     assert.equal(fallback.at(-1), `${url}/y`, "unset: not checked");
     await assert.rejects(() => selectorPortFetch({ AXIS_SELECTOR_UID: "x" }, url, viaFallback)(`${url}/z`), /is not a uid/);
   });
+});
+
+test("selectorPortFetch blocks automatic redirects while an owner is pinned", async () => {
+  const calls = [];
+  const fallback = async (url, init) => calls.push({ url, init });
+  const selector = "http://127.0.0.1:13305";
+  const target = "https://upstream.example/v1/messages";
+  const send = selectorPortFetch({ AXIS_SELECTOR_UID: "999" }, selector, fallback);
+  await send(target, { method: "POST" });
+  await send(target, { redirect: "manual" });
+  await selectorPortFetch({}, selector, fallback)(target);
+  assert.deepEqual(calls, [
+    { url: target, init: { method: "POST", redirect: "error" } },
+    { url: target, init: { redirect: "manual" } },
+    { url: target, init: undefined },
+  ]);
+  await assert.rejects(send("https://[::ffff:127.0.0.1]:13305/"), /http only/);
 });

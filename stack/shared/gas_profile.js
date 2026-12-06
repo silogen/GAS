@@ -17,6 +17,7 @@ import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 import { gasProfile } from "./profile_env.js";
+import { selectorUid } from "./selector_owner.js";
 
 export { gasProfile };
 
@@ -116,11 +117,16 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function llmSelectorReasons(env) {
   const reasons = [];
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
-  const host = loopbackHost(llmSelectorConfig(env).baseUrl);
+  const { baseUrl } = llmSelectorConfig(env);
+  const host = loopbackHost(baseUrl);
   if (!LOOPBACK_HOSTS.has(host)) reasons.push(`llm selector URL must be loopback; got ${host || "invalid"}`);
+  else if (new URL(baseUrl).protocol !== "http:") reasons.push("llm selector URL must use http for the owner check");
   // Loopback is not who answers: the selector is asked only while its port is this uid's.
-  if (!/^\d+$/.test(String(env.AXIS_SELECTOR_UID ?? "").trim())) {
-    reasons.push("llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port");
+  const needUid = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
+  try {
+    if (selectorUid(env) === null) reasons.push(needUid);
+  } catch {
+    reasons.push(needUid);
   }
   if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
   else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");

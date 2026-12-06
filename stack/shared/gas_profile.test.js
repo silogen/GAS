@@ -182,13 +182,16 @@ test("production allows llm only with a pinned model, a loopback URL, its port's
   const remote = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_URL: "https://llm.example.com" });
   assert.ok(remote.reasons.includes("llm selector URL must be loopback; got llm.example.com"));
 
+  const https = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_URL: "https://localhost:9000" });
+  assert.ok(https.reasons.includes("llm selector URL must use http for the owner check"));
+
   const OWNER = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
-  for (const uid of [undefined, "", "lemonade", "-1"]) {
+  for (const uid of [undefined, "", "lemonade", "-1", "4294967295", "9007199254740993"]) {
     const unowned = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: uid });
     assert.ok(unowned.reasons.includes(OWNER), `AXIS_SELECTOR_UID=${uid}`);
   }
   assert.equal(productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: "0" }).reasons.includes(OWNER), false);
-  assert.equal(productionGuard({ GAS_PROFILE: "dev", LEMON_CLASSIFY_MODE: "llm" }).ok, true, "dev asks without the check");
+  assert.equal(productionGuard({ GAS_PROFILE: "dev", GAS_SELECTOR: "llm" }).ok, true, "dev asks without the check");
 });
 
 test("production defaults to the llm selector and refuses it without a pinned model", () => {

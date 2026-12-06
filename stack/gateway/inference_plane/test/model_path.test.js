@@ -26,6 +26,10 @@ function recorder(reply) {
       const entry = { path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null };
       seen.push(entry);
       const answer = typeof reply === "function" ? reply(entry) : null;
+      if (answer?.disconnect) {
+        res.writeHead(200, { "content-type": answer.contentType });
+        return res.write("partial reply", () => res.socket.end());
+      }
       res.writeHead(answer?.status ?? 200, { "content-type": "application/json" });
       res.end(JSON.stringify(answer?.body ?? {
         type: "message",
@@ -58,8 +62,8 @@ async function productionConsult() {
   };
 }
 
-async function withModelPath(envOrFn, fn, { frontierReply } = {}) {
-  const local = await recorder();
+async function withModelPath(envOrFn, fn, { frontierReply, localReply } = {}) {
+  const local = await recorder(localReply);
   const frontier = await recorder(frontierReply);
   const env = typeof envOrFn === "function" ? envOrFn(local) : envOrFn;
   const consult = env.GAS_PROFILE === "production" ? await productionConsult() : null;
@@ -106,7 +110,10 @@ async function withModelPath(envOrFn, fn, { frontierReply } = {}) {
         (res) => {
           let text = "";
           res.on("data", (c) => (text += c));
-          res.on("end", () => setImmediate(() => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null })));
+          res.on("end", () => setImmediate(() => resolve({
+            status: res.statusCode,
+            body: res.headers["content-type"] === "text/event-stream" ? text : text ? JSON.parse(text) : null,
+          })));
         },
       );
       req.on("error", reject);
@@ -621,4 +628,22 @@ test("a local model on the selector's port gets the conversation only while AXIS
     assert.equal(local.seen.length, 1);
     assert.equal(local.seen[0].body.messages[0].content, "secret plan");
   });
+});
+
+test("a disconnected UID-checked model is not reported as a successful translated reply", { skip: process.platform !== "linux" && "reads /proc/net/tcp" }, async () => {
+  const body = { model: "m", messages: [{ role: "user", content: "hello" }] };
+  await withModelPath(
+    ({ url }) => ({ AXIS_SELECTOR_URL: url, AXIS_SELECTOR_UID: String(process.getuid()), LEMON_TRANSLATE_LOCAL: "1" }),
+    async ({ post, requests }) => {
+      const json = await post(body);
+      assert.equal(json.status, 502);
+      assert.equal(json.body.type, "error");
+      const sse = await post({ ...body, stream: true });
+      assert.equal(sse.status, 200, "SSE headers were already sent");
+      assert.match(sse.body, /^event: error$/m);
+      assert.doesNotMatch(sse.body, /message_stop|end_turn/);
+      assert.deepEqual(requests().map((e) => e.decision), ["unknown", "unknown"]);
+    },
+    { localReply: ({ body: req }) => ({ disconnect: true, contentType: req.stream ? "text/event-stream" : "application/json" }) },
+  );
 });
