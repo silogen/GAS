@@ -211,6 +211,7 @@ import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPo
 import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
+import { liveLease } from "../broker/checks.js";
 import {
   ensureLeaseWorkspace,
   stateRootFromAuditDb,
@@ -3364,9 +3365,14 @@ export function createUnifiedGateway({
       await sub.close().catch((e) => log(`delegate: closing ${session}: ${e.message || e}`));
     }
     const answer = String(ran?.stdout ?? "").trim();
+    // The poll above samples once a second and only the sub-agent's own row:
+    // a revoke of it or of any lease above it after its last poll must still
+    // stop its changes reaching this turn.
     const outcome =
       ran?.code === 0 && !ran.timedOut && !ran.aborted
-        ? "answered"
+        ? liveLease(sink, lease).ok
+          ? "answered"
+          : "revoked"
         : ran?.aborted === "lease_revoked"
           ? "revoked"
           : ran?.aborted === "cancelled"
