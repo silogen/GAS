@@ -47,9 +47,9 @@
 //
 // GAS_DESK_MCP_ORIGINS: comma- or space-separated entries, each `host`,
 // `host:port` or `*.domain[:port]`. The scheme is always https; the port is
-// 443 unless the entry names one. `*.amd.com` matches one or more labels
-// under amd.com, on label boundaries, and not amd.com itself. Hosts are
-// compared lowercased, as punycode, without a trailing dot. An IP address
+// 443 unless the entry names one. `*.example.com` matches one or more labels
+// under example.com, on label boundaries, and not example.com itself. Hosts
+// are compared lowercased, as punycode, without a trailing dot. An IP address
 // matches only when listed exactly.
 //
 // Every add, remove and refusal is an axis.desk_mcp row.

@@ -40,7 +40,7 @@ const TOKEN = readFileSync(process.env.TOKEN_FILE, "utf8").trim();
 const ISSUE = 1;
 // A branch of its own per run, so a rerun never needs a force push.
 const REF = `gas/issue-${ISSUE}-${new Date().toISOString().slice(5, 16).replace(/[-T:]/g, "")}`;
-const APPROVER = "alice@amd.com";
+const APPROVER = "alice@example.com";
 const FILE = "logdates/dates.py";
 const TESTS = "python3 -m unittest discover -s tests";
 

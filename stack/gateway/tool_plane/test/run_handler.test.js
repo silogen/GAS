@@ -1051,7 +1051,7 @@ function pushFromPub(dir, sink, stateRoot, seq, destFetch) {
     fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-pub.jsonl") }),
     env: publishEnv(dir),
     stateRoot,
-    approver: "alice@amd.com",
+    approver: "alice@example.com",
     exec: noExec,
     destFetch,
     egressForward: async () => ({ code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" }),
@@ -1071,7 +1071,7 @@ test("handleRun: a second turn's export pushes in the same session, on top of th
     const first = await pushFromPub(dir, sink, stateRoot, 0, destFetchPlanted(repo, destTip));
     assert.equal(first.ran, true, first.mcpText);
     const firstGrant = sink.publishGrant(first.receipt.command_id);
-    assert.equal(firstGrant.named_approver, "alice@amd.com");
+    assert.equal(firstGrant.named_approver, "alice@example.com");
 
     assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST2", "second.txt")).ran, true);
     const second = await pushFromPub(dir, sink, stateRoot, 1, destFetchPlanted(repo, firstGrant.commit_sha));
@@ -1080,7 +1080,7 @@ test("handleRun: a second turn's export pushes in the same session, on top of th
     assert.equal(grant.writer_lease_id, "L-TEST2");
     assert.deepEqual(grant.manifest.map((m) => m.path), ["second.txt"]);
     assert.equal(grant.precondition, firstGrant.commit_sha);
-    assert.equal(grant.named_approver, "alice@amd.com");
+    assert.equal(grant.named_approver, "alice@example.com");
     const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" });
     assert.deepEqual(tree.trim().split("\n").sort(), ["first.txt", "old.txt", "second.txt"]);
 
