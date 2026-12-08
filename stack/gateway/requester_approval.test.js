@@ -85,6 +85,9 @@ test("selfApprovable: a row's approver narrows the admin's limit; a held turn is
     [{ ...turn, held_by: ["envelope"] }, "ExecuteLocal"],
     [{ ...turn, taint: { cleared: true } }, "ExecuteLocal"],
     [{ ...turn, egress: [{ audience: "web" }] }, "ExecuteLocal"],
+    // A held release is approved on its exact change, by its digest: the developer's, tainted or not.
+    [{ kind: "release", taint: { cleared: false } }, "off"],
+    [{ kind: "release", approver_rule: "approvers" }, "ReadOnly"],
   ]) {
     assert.equal(selfApprovable(approval, limit), null, JSON.stringify(approval));
   }
@@ -173,7 +176,7 @@ async function withRequester(fn, { selfApprove = "ExecuteLocal", timeoutS = 30 }
       peer.uid = OTHER;
       return requestOnce(sockets.admin, msg);
     };
-    await fn({ approver, submit, plan, as, decisions, sockets, log, admin, peer });
+    await fn({ approver, submit, plan, as, decisions, sockets, log, admin, peer, gateway });
   } finally {
     gateway.destroy();
     await approver.close();
@@ -181,9 +184,9 @@ async function withRequester(fn, { selfApprove = "ExecuteLocal", timeoutS = 30 }
   }
 }
 
-test("a held release is never its developer's to approve: not on the requester socket, and not as an approver either", async () => {
+test("the developer reads their session's held release whole and approves it by its digest, tainted or not, whatever the limit; not on the admin socket", async () => {
   await withRequester(
-    async ({ submit, as, decisions, approver, sockets, peer, admin }) => {
+    async ({ submit, as, decisions, approver, sockets, peer, gateway, log }) => {
       const changes = {
         digest: digest("the changes"),
         counts: { added: 1, modified: 0, deleted: 0 },
@@ -193,22 +196,67 @@ test("a held release is never its developer's to approve: not on the requester s
         clipped: false,
         advice: null,
       };
-      await submit({ approval_id: "r1", kind: "release", release: { staging_id: "s1-a", by: "developer", marked: true }, changes });
+      const taint = { taint_id: "t-web", sources: ["web"] };
+      await submit({ approval_id: "r1", kind: "release", release: { staging_id: "s1-a", by: "agent", marked: true }, changes, taint });
+      const page = { approval_id: "r1", path: "a.txt", change: "added", before: null, after: 2, shown: "diff", advice: null, pages: 1 };
+      send(gateway, { op: "changes_page", ...page, page: 1, text: "+x\n" });
+      await waitFor(() => approver.pending.get("r1").pages.size === 1);
+
+      assert.deepEqual((await as(OTHER)({ op: "list" })).pending, [], "not another developer's");
+      assert.match((await as(OTHER)({ op: "show", approval_id: "r1" })).error, /not your session's/);
+      assert.match((await as(OTHER)({ op: "files", approval_id: "r1" })).error, /not your session's/);
       const dev = as(DEV);
-      assert.deepEqual((await dev({ op: "list" })).pending, [], "not listed to its developer");
-      for (const op of ["show", "approve"]) {
-        assert.match((await dev({ op, approval_id: "r1", plan_digest: changes.digest })).error, /not your session's/, op);
-      }
+      const [listed] = (await dev({ op: "list" })).pending;
+      assert.deepEqual([listed.approval_id, listed.self_approvable, listed.changes.digest], ["r1", true, undefined], "listed, with no digest");
+      assert.equal((await dev({ op: "show", approval_id: "r1" })).approval.changes.digest, changes.digest);
+      assert.deepEqual((await dev({ op: "files", approval_id: "r1" })).pending.map((f) => [f.path, f.pages, f.received]), [["a.txt", 1, 1]]);
+      assert.equal((await dev({ op: "page", approval_id: "r1", path: "a.txt", page: 1 })).text, "+x\n");
+      assert.match((await dev({ op: "approve", approval_id: "r1" })).error, /a held release is approved by the digest of its changes, which show gives: gas-ask show r1/);
+      assert.match((await dev({ op: "approve", approval_id: "r1", clear_taint: { reason: "x" }, plan_digest: changes.digest })).error, /clearing a taint is an approver's decision/);
+
       peer.uid = DEV;
-      const self = await requestOnce(sockets.admin, { op: "approve", approval_id: "r1", plan_digest: changes.digest });
-      assert.match(self.error, /\(self_approval\)/);
+      const asApprover = await requestOnce(sockets.admin, { op: "approve", approval_id: "r1", plan_digest: changes.digest });
+      assert.match(asApprover.error, /\(self_approval\)/, "the developer's own account is not their approver");
       assert.equal(approver.pending.size, 1);
-      assert.deepEqual(await admin({ op: "approve", approval_id: "r1", plan_digest: changes.digest }), { type: "ok", approver: "carol" });
+
+      assert.deepEqual(await dev({ op: "approve", approval_id: "r1", plan_digest: changes.digest }), { type: "ok", approver: "alice" });
       await waitFor(() => decisions.has("r1"));
-      assert.deepEqual([decisions.get("r1").decision, decisions.get("r1").approver_role], ["approved", "approver"]);
+      const d = decisions.get("r1");
+      assert.deepEqual([d.decision, d.approver, d.approver_uid, d.approver_role], ["approved", "alice", DEV, "requester"]);
+      const logged = log().find((e) => e.type === "decision" && e.approval_id === "r1");
+      assert.deepEqual([logged.kind, logged.staging_id, logged.approver_role], ["release", "s1-a", "requester"]);
     },
-    { selfApprove: "WriteCapable" },
+    { selfApprove: "off" },
   );
+});
+
+test("gas-ask prints a held release with its digest and pages its files", async () => {
+  await withRequester(async ({ submit, sockets, gateway, peer, approver }) => {
+    const digestOf = digest("the changes");
+    const changes = {
+      digest: digestOf,
+      counts: { added: 0, modified: 1, deleted: 0 },
+      files: [{ path: "src/a.js", change: "modified", before: 2, after: 4, shown: "diff", advice: null }],
+      files_total: 1,
+      diff: "--- a/src/a.js\n+++ b/src/a.js\n-a\n+dev\n",
+      clipped: false,
+      advice: null,
+    };
+    await submit({ approval_id: "r1", kind: "release", release: { staging_id: "s1-a", by: "agent", marked: true }, changes });
+    send(gateway, { op: "changes_page", approval_id: "r1", path: "src/a.js", change: "modified", before: 2, after: 4, shown: "diff", advice: null, page: 1, pages: 1, text: "-a\n+dev\n" });
+    await waitFor(() => approver.pending.get("r1").pages.size === 1);
+    peer.uid = DEV;
+    const ask = (...args) => run(GAS_ASK, args, { APPROVER_REQUESTER_SOCKET: sockets.requester });
+    const list = await ask("list");
+    assert.match(list.stdout, /r1 {2}turn=1 release of staging s1-a by the agent/);
+    assert.match(list.stdout, /read it whole, with the digest approving it takes: gas-ask show r1/);
+    const show = await ask("show", "r1");
+    assert.match(show.stdout, /\| \+dev/);
+    assert.ok(show.stdout.includes(`approve this release with: gas-ask approve r1 ${digestOf}`), show.stdout);
+    assert.match((await ask("files", "r1")).stdout, /src\/a\.js .* 1 page\(s\)/);
+    assert.match((await ask("show", "r1", "src/a.js")).stdout, /end of src\/a\.js/);
+    assert.match((await ask("approve", "r1", digestOf)).stdout, /approved r1 as alice/);
+  });
 });
 
 test("the developer approves a low-risk plan of their own session, by its digest, and the decision names their role", async () => {

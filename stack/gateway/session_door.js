@@ -80,7 +80,7 @@
 //                         generation }], diverged_count, stagings: [{ id,
 //                         session, turn, parked, open_here, base_generation,
 //                         files, tainted, release: { approval_id, state, by,
-//                         decided_by, decided_at } | null }], backups: [{ id,
+//                         decided_by, decided_role, decided_at } | null }], backups: [{ id,
 //                         kind, lease_id, staging_id, turn, files, tainted, at }] }.
 //                         diverged: the files a pull kept your version of.
 //   POST /session/project/staging/release  {"id": ...}: that staging onto the

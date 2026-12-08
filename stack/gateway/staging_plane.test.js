@@ -324,7 +324,7 @@ async function markedWorld(t) {
 test("a marked staging's release waits for the approver, shown its diff; approved, it lands and the agent is told", async (t) => {
   const w = await markedWorld(t);
   const text = await w.plane.release();
-  assert.match(text, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 1 file\(s\) waits for an approver \(approval [0-9a-f-]+\)/);
+  assert.match(text, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 1 file\(s\) waits for the developer or an approver \(approval [0-9a-f-]+\), who is shown its changes\. .*Do not change this staging while it waits/);
   assert.equal(w.plane.head("w1").generation, 0, "nothing lands while it waits");
   assert.equal(w.asked.length, 1);
   const { ask, decide } = w.asked[0];
@@ -348,6 +348,16 @@ test("a marked staging's release waits for the approver, shown its diff; approve
   const told = w.plane.tell("result");
   assert.match(told, /^result\n\[staging\] the approver alice approved release [0-9a-f-]+: 1 file\(s\) are now the work's head \(generation 1\)/);
   assert.equal(w.plane.tell("next"), "next", "told once");
+});
+
+test("a held release the developer approves lands, and the agent is told it was the developer", async (t) => {
+  const w = await markedWorld(t);
+  await w.plane.release();
+  const r = w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "requester", decided_at: 5 });
+  assert.equal(r.outcome, "released");
+  assert.match(w.plane.tell(""), /\[staging\] the developer alice approved release [0-9a-f-]+: 1 file\(s\) are now the work's head/);
+  const rel = w.events.filter(([k]) => k === "release").at(-1)[1];
+  assert.deepEqual([rel.approved_by, rel.approved_role], ["alice", "requester"]);
 });
 
 test("a held release that is denied, or whose staging changed after it was shown, lands nothing", async (t) => {
@@ -377,7 +387,7 @@ test("a held release that is denied, or whose staging changed after it was shown
   assert.equal(w.asked[2].decide({ decision: "approved" }).outcome, "superseded");
   assert.equal(w.plane.head("w1").generation, 0);
   assert.equal(w.asked[3].decide({ decision: "expired" }).outcome, "expired");
-  assert.match(w.plane.tell(""), /no approver decided release .* in time/);
+  assert.match(w.plane.tell(""), /nobody decided release .* in time/);
 });
 
 test("while the session is tainted, an unmarked staging's release goes to the approver too", async (t) => {
