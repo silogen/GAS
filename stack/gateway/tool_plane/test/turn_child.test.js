@@ -93,6 +93,37 @@ test("a catalog child carries its decision's AXIS capabilities and the composed 
   });
 });
 
+test("a sibling stands under the turn lease's parent at its own row's envelope; WriteCapable only beside a WriteCapable turn lease", async () => {
+  await withRoot(({ sink, identity, root }) => {
+    const turn = commitTurnChild(sink, { identity, envelope: "ReadOnly", approval: "allow" });
+    assert.equal(turn.minted, true);
+    const turnLease = turn.lease.lease_id;
+    const [testing, remediation] = commitCatalogChildren(sink, {
+      parent_lease_id: root,
+      turn_lease_id: turnLease,
+      decisions: [
+        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: [] },
+        { label: "Remediation", mint: true, envelope: "WriteCapable", egress: [], axis: [] },
+      ],
+      env: {},
+    });
+    assert.equal(testing.mint, true);
+    const lease = sink.leases().get(testing.lease_id);
+    assert.equal(lease.parent_lease_id, root, "beside the turn lease, not under it");
+    assert.equal(lease.envelope, "ExecuteLocal", "wider than the ReadOnly turn lease");
+    assert.equal(remediation.mint && sink.leases().get(remediation.lease_id)?.envelope === "WriteCapable", false, "WriteCapable needs a WriteCapable turn lease");
+
+    const [stranger] = commitCatalogChildren(sink, {
+      parent_lease_id: turnLease,
+      turn_lease_id: turnLease,
+      decisions: [{ label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: [] }],
+      env: {},
+    });
+    assert.equal(stranger.mint, false);
+    assert.equal(stranger.reason, "not_a_sibling", "a sibling's parent is the turn lease's parent");
+  });
+});
+
 test("a classified turn's egress is read back from the ledger and lands on the minted child", async () => {
   const github = [{ audience: "github", scopes: ["repo.push"] }];
   await withRoot(({ sink, identity }) => {
