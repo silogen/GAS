@@ -8,8 +8,8 @@
 // scores every row once, and each rule in shared/multi_row_support.js is
 // applied to those same answers, as <style>:<rule>. "today" is the selector
 // as the gateway runs it (GAS_SELECTOR=llm) on the same prompts: every row the
-// model names, the turn led by the narrowest that mints, and rows that need
-// approval reaching the approver only when none mints; the anchored rule
+// model names, the turn led by the narrowest, and rows that need approval
+// reaching the approver only when the turn's own row needs it; the anchored rule
 // grants only its rows. Prints counts, not percentages. Does not mint.
 //
 //   node scripts/selector_multi_eval.mjs [all|tune|heldout]

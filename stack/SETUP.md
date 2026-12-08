@@ -406,10 +406,12 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
 With `GAS_SELECTOR=llm` a turn gets every row the model names. The turn's
-lease is the narrowest of them that mints without approval, and the others
-are its siblings, each at its own row's envelope. A row that needs approval named beside one that mints is held, and
-no approver is asked in that turn: ask for it in a turn of its own. When no row
-named mints, the turn is held and the approver is shown every row it needs,
+lease is the narrowest of them, and the others are its siblings, each at its
+own row's envelope. A row that needs approval is held, and an approver is asked
+only when the turn's own row needs one: in the shipped catalogs the rows that
+need approval are the widest, so one named beside a row that mints is held with
+no approver asked, and is asked for in a turn of its own. When no row named
+mints, the turn is held and the approver is shown every row it needs,
 at most 8; a turn that needs more is held without asking.
 `node scripts/selector_multi_eval.mjs` measures it (`rule=today`) against
 rules that back each auto-minted row with LAYA, on the interactive catalog,
