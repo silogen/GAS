@@ -445,6 +445,21 @@ that asks more than the platform gives that row's envelope is refused
 row with `authority_boundary: false` gets no lease of its own as one more of
 a turn's labels, so there its limits apply only when it is the turn's row.
 
+Every row, at any `schema_version`, says whether its leases' changes to the
+project's files may become part of the project: `"project": "publish"` on a
+row whose work is changing the project (the shipped catalogs' Remediation and
+Development), `"project": "local"` on every other, Publish included (it pushes
+what the project holds, and changes no file). The field is checked and is part
+of what a lease is granted under; nothing routes by it yet. A ReadOnly row
+cannot be `publish`, and a catalog with a row that does not say is refused, by the
+installer before it changes anything and by the gateway and the broker at
+start. An upgrade that keeps an installed catalog from before the field stops
+there: give `--catalog interactive|production` again, or your catalog with
+each row's `project` added. Changing a row from `publish` to `local` takes effect at once,
+the other way once a writer loads the file. The gateway and the broker list,
+at start, any two rows the routing order cannot compare (the same envelope and
+`project`, and egress or capabilities neither of which holds the other's).
+
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
 every value it is not given from the install (the desk user, the ledger key

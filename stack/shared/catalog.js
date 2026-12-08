@@ -37,10 +37,15 @@ function catalogFullName(value) {
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** A row's `project`: whether what its leases change in the project's files
+ *  may become part of the project (`publish`) or is undone after each call
+ *  (`local`). Every row says which; a ReadOnly row cannot publish. */
+export const PROJECT_MODES = Object.freeze(["local", "publish"]);
+
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`
  *  and `limits`, and refuses a row field it does not know. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis", "limits"]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "project", "egress", "axis", "limits"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
 export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
@@ -919,6 +924,12 @@ export function assertCatalog(catalog) {
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
+    if (!PROJECT_MODES.includes(row.project)) {
+      throw new Error(`catalog ${row.label} project must be local|publish`);
+    }
+    if (row.project === "publish" && row.envelope === "ReadOnly") {
+      throw new Error(`catalog ${row.label} is ReadOnly, so its project cannot be publish`);
+    }
     row.egress = normalizeEgress(row.egress);
     assertRowApprover(row, version);
     assertRowLimits(row, version);
@@ -958,6 +969,63 @@ export function assertCatalog(catalog) {
     }
   }
   return catalog;
+}
+
+const ROUTING_ENVELOPES = ["ReadOnly", "ExecuteLocal", "WriteCapable"];
+
+function compareRanks(a, b) {
+  if (a < 0 || b < 0) return null;
+  return Math.sign(a - b);
+}
+
+// -1, 0 or 1 when one set of items holds the other (or they are equal); null
+// when neither does. Items are equal when their normalized forms are.
+function compareSets(a, b) {
+  const x = new Set(a.map((i) => JSON.stringify(i)));
+  const y = new Set(b.map((i) => JSON.stringify(i)));
+  const xInY = [...x].every((i) => y.has(i));
+  const yInX = [...y].every((i) => x.has(i));
+  if (xInY && yInX) return 0;
+  if (xInY) return -1;
+  if (yInX) return 1;
+  return null;
+}
+
+/**
+ * The order an unnamed call is routed by, between two rows' grants: envelope
+ * (ReadOnly < ExecuteLocal < WriteCapable), then project (local < publish),
+ * then egress, then AXIS capabilities (a set held in the other is smaller).
+ * The first dimension that differs decides. -1 when `a` is less privileged,
+ * 1 when `b` is, 0 when they grant the same, null when the first dimension
+ * that differs is two sets neither of which holds the other, or an envelope
+ * the order does not know.
+ */
+export function compareGrants(a, b) {
+  const dims = [
+    () => compareRanks(ROUTING_ENVELOPES.indexOf(a?.envelope), ROUTING_ENVELOPES.indexOf(b?.envelope)),
+    () => compareRanks(PROJECT_MODES.indexOf(a?.project), PROJECT_MODES.indexOf(b?.project)),
+    () => compareSets(normalizeEgress(a?.egress), normalizeEgress(b?.egress)),
+    () => compareSets(normalizeAxis(a?.axis), normalizeAxis(b?.axis)),
+  ];
+  for (const dim of dims) {
+    const c = dim();
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+/** The pairs of a loaded catalog's rows that compareGrants cannot order, as
+ *  [label, label] in catalog order. An unnamed call between two such leases
+ *  of one turn names a row instead of being routed. */
+export function incomparableRows(catalog) {
+  const rows = Array.isArray(catalog?.rows) ? catalog.rows : [];
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      if (compareGrants(rows[i], rows[j]) === null) out.push([rows[i].label, rows[j].label]);
+    }
+  }
+  return out;
 }
 
 /** What Jev may see. No envelope, no authority_boundary, no approval. */

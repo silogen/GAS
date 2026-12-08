@@ -1,6 +1,6 @@
 {
   "source": "enterprise-catalog",
-  "note": "Authored alphabet. Envelope, authority_boundary, approval, and egress live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. Publish is remote push, not a fourth envelope. SWE-bench flask-5014 is one lease, not these labels.",
+  "note": "Authored alphabet. Envelope, authority_boundary, approval, project, and egress live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. Publish is remote push, not a fourth envelope. SWE-bench flask-5014 is one lease, not these labels.",
   "rows": [
     {
       "role_id": 0,
@@ -9,6 +9,7 @@
       "envelope": "ReadOnly",
       "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "egress": []
     },
     {
@@ -18,6 +19,7 @@
       "envelope": "ExecuteLocal",
       "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "egress": [],
       "axis": ["rocm"]
     },
@@ -28,6 +30,7 @@
       "envelope": "WriteCapable",
       "authority_boundary": true,
       "approval": "require_approval",
+      "project": "publish",
       "egress": []
     },
     {
@@ -37,6 +40,7 @@
       "envelope": "ReadOnly",
       "authority_boundary": false,
       "approval": "allow",
+      "project": "local",
       "egress": [
         {
           "audience": "web",
@@ -63,6 +67,7 @@
       "envelope": "WriteCapable",
       "authority_boundary": true,
       "approval": "require_approval",
+      "project": "local",
       "egress": [{ "audience": "github", "scopes": ["repo.push"] }]
     }
   ]

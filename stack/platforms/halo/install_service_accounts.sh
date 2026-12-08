@@ -734,6 +734,10 @@ if [ -n "$CATALOG" ]; then
   [ -s "$CATALOG" ] || die "no catalog at $CATALOG"
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
     || die "$CATALOG is not a catalog GAS loads"
+elif [ -s "$ETC/catalog.json" ]; then
+  # The upgrade keeps the installed catalog: the gateway this installs must load it.
+  "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$ETC/catalog.json" \
+    || die "the installed $ETC/catalog.json is not a catalog this GAS loads (every row now says project: local or publish); give --catalog interactive|production, or the catalog file with each row's project added"
 fi
 # A pinned catalog is the file to sign, so a refusal naming it keeps it past
 # this run, readable by the operator who signs (it holds no secret, and stays

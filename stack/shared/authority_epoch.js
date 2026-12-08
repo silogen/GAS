@@ -154,6 +154,7 @@ function rowGrant(row) {
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
     authority_boundary: row?.authority_boundary === true,
+    ...(row?.project === "publish" ? { project: "publish" } : {}),
     ...(approver ? { approver } : {}),
     ...(limits ? { limits } : {}),
   };
@@ -271,6 +272,7 @@ export function overlapCatalogs(a, b) {
         axis: common(mine.axis, other.axis),
         approval: mine.approval === "require_approval" || other.approval === "require_approval" ? "require_approval" : row.approval,
         authority_boundary: mine.authority_boundary && other.authority_boundary,
+        project: mine.project && other.project ? "publish" : "local",
       };
     });
   return { ...a, rows };

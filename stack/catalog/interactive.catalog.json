@@ -10,6 +10,7 @@
       "envelope": "ReadOnly",
       "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "approver": "self",
       "egress": []
     },
@@ -20,6 +21,7 @@
       "envelope": "ExecuteLocal",
       "authority_boundary": true,
       "approval": "allow",
+      "project": "publish",
       "approver": "self",
       "egress": [
         {
@@ -74,6 +76,7 @@
       "envelope": "ReadOnly",
       "authority_boundary": false,
       "approval": "allow",
+      "project": "local",
       "approver": "self",
       "egress": [
         {
@@ -101,6 +104,7 @@
       "envelope": "WriteCapable",
       "authority_boundary": true,
       "approval": "require_approval",
+      "project": "local",
       "approver": "self",
       "egress": [{ "audience": "github", "scopes": ["repo.push", "repo.pull_request"], "refs": "agent/*" }]
     }
