@@ -51,7 +51,7 @@ const historyOf = (ledger) => (root) =>
 
 async function world(
   fn,
-  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS } = {},
+  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS, route = null } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "registry-tool-"));
   try {
@@ -124,6 +124,7 @@ async function world(
       emitApproval: (kind, approval) => events.push({ event: `axis.approval.${kind}`, identity: { session }, approval }),
       fetchImpl: idx.fetch,
       fresh: (id) => !inSandbox.has(id),
+      ...(route ? { route: (itemOf) => route(itemOf, leases) } : {}),
       runTool: async (command, _exec, _harness, _authority, leaseId) => {
         await gateway();
         runs.push({ command, leaseId, turnLeaseId: identity.turnLeaseId });
@@ -183,6 +184,42 @@ test("no lease with a registry claim: refused, and recorded", async () => {
       assert.deepEqual(rows().map((r) => [r.decision, r.reason]), [["refused", "no_registry_lease"]]);
     },
     { leases: [["L-dep", { lease_id: "L-dep", state: "REVOKED", egress: [] }]] },
+  );
+});
+
+test("with the gateway's routing, the claim comes from the lease it routes to, recorded with how it was chosen", async () => {
+  const asked = [];
+  await world(
+    async ({ tool, rows }) => {
+      assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed into \.venv/);
+      const done = rows().find((r) => r.stage === "done");
+      assert.deepEqual([done.decision, done.lease_id, done.turn_lease_id], ["installed", "L-dep", "L-turn"]);
+      assert.deepEqual(done.route, { by: "routed", label: "Dependencies" });
+      assert.deepEqual(asked, ["L-turn", "L-test", "L-dep"], "every lease of the turn is offered to the router");
+    },
+    {
+      route: (itemOf, leases) => {
+        asked.length = 0;
+        let pick = null;
+        for (const id of ["L-turn", "L-test", "L-dep"]) {
+          asked.push(id);
+          const item = itemOf({ lease_id: id, lease: leases.get(id) });
+          if (item && !pick) pick = { lease_id: id, item, route: { by: "routed", label: "Dependencies" } };
+        }
+        return pick;
+      },
+    },
+  );
+});
+
+test("with the gateway's routing, two leases with registry claims neither below the other: refused before anything is fetched", async () => {
+  await world(
+    async ({ tool, rows, idx }) => {
+      assert.match(await tool.installPackages({ packages: ["requests"] }), /none is the least privileged/);
+      assert.deepEqual(rows().map((r) => [r.decision, r.reason]), [["refused", "name_a_row"]]);
+      assert.deepEqual(idx.calls, []);
+    },
+    { route: () => ({ refused: "name_a_row", labels: ["A", "B"] }) },
   );
 });
 

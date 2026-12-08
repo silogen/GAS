@@ -449,13 +449,23 @@ minted under the same parent (the lease the session presented, else the work
 root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
-records it as held. A call that names no row acts on the turn's lease, as do
-`web_fetch` and `web_search`. Two take their grant from any of the turn's
-leases, siblings included, until calls are routed by row: `install_packages`
-fetches under the registry claim of the first of them that holds one, and
-installs into the turn's own lease; a pull request goes out under the
-`github` item of the first that holds one, recorded with that lease and its
-row. Siblings get the turn's caps. In a tainted session one over the taint
+records it as held. A call names a row with `authority`, by its `role_id` or
+its exact label. A `run` or file call that names none acts on the turn's
+lease; one that names a row the turn does not hold acts on the turn's lease
+too, and `axis.lineage.authority_mismatch` records why. `web_fetch`,
+`web_search`, `open_pull_request` and `install_packages` that name no row are
+routed: to the least privileged of the turn's leases whose row allows the call
+(by envelope, then `project`, local before publish, then egress, then AXIS
+capabilities), the turn's own when two grant the same. So a Development turn
+fetches documentation on its Research sibling's `ReadOnly` lease, and what the
+page brings in is screened, and taints, as it would on the turn's. Two leases
+neither of which is below the other are not chosen between: the call is
+refused with `name_a_row` and names one. A fetch, search or pull request that
+names a row the turn does not hold, or whose lease does not allow it, is
+refused (`row_not_held`); one that names no row of the catalog is refused
+(`unknown_row`). An install still lands in the turn's own lease. Each record
+says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
+Siblings get the turn's caps. In a tainted session one over the taint
 cap ends and its row is admitted again under it, even when the turn's own
 lease was within the cap. With `GAS_PLAN_FIRST` a sibling is no wider than
 the turn's lease may be: `ReadOnly` with no egress until a plan is approved,

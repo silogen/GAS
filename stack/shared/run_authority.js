@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Catalog role_id on `run` is a claim. The broker maps it to a minted child.
-// The model is PIP; this module is PDP. Never throws. Never stores the claim
-// as the acting lease. A string label is not a lookup.
+// A catalog row named on `run` (its role_id, or exactly its label) is a
+// claim. It maps to the lease the turn holds for that row. The model is PIP;
+// this module is PDP. Never throws. Never stores the claim as the acting lease.
 
 import { catalogByRoleId } from "./catalog.js";
 import { ENVELOPE_RANK } from "./catalog_admit.js";
@@ -120,6 +120,36 @@ function failClosed({ claimed, reason, fallback, leaseGet }) {
   };
 }
 
+// A claim that is exactly a row's label names that row.
+function rowByLabel(catalog, raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  return (catalog?.rows ?? []).find((r) => r?.label === raw) ?? null;
+}
+
+/** The row of `catalog` a claim names, by its exact label or its role_id;
+ *  null when it names none. */
+export function namedRow(catalog, raw) {
+  const byLabel = rowByLabel(catalog, raw);
+  if (byLabel) return byLabel;
+  const parsed = parseRoleId(raw);
+  if (!parsed.ok) return null;
+  try {
+    return catalogByRoleId(catalog).get(parsed.claimed) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** How a resolved call came to its lease, as the ledger records it: the row
+ *  it named, the turn's own lease when it named none, or the fallback for
+ *  a claim that did not hold, with why. */
+export function routeOfResolved(resolved) {
+  const why = resolved?.mismatch?.reason ?? null;
+  if (resolved?.reason === "no_catalog_session" || why === AUTHORITY_MISMATCH_REASON.omitted) return { by: "turn" };
+  if (why) return { by: "fallback", reason: why };
+  return { by: "named", reason: resolved?.reason ?? null };
+}
+
 function holdReason(row) {
   if (!row) return AUTHORITY_MISMATCH_REASON.unknown_catalog_row;
   if (row.approval === "require_approval") return AUTHORITY_MISMATCH_REASON.catalog_require_approval;
@@ -169,16 +199,19 @@ export function resolveRunAuthority({
         policy_digest: fallbackLease.policy_digest ?? null,
       }
     : narrowestActiveMinted(authorities, leaseGet);
-  const parsed = parseRoleId(claimedRaw);
+  const named = rowByLabel(catalog, claimedRaw);
+  const parsed = named ? { ok: true, claimed: named.label, reason: null } : parseRoleId(claimedRaw);
   if (!parsed.ok) {
     return failClosed({ claimed: parsed.claimed, reason: parsed.reason, fallback, leaseGet });
   }
 
-  let row = null;
-  try {
-    row = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
-  } catch {
-    row = null;
+  let row = named;
+  if (!row) {
+    try {
+      row = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
+    } catch {
+      row = null;
+    }
   }
   if (!row) {
     return failClosed({

@@ -321,6 +321,7 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   if (native) ev.native = native;
+  if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
   // the ReadOnly policy they ran under. policy_digest_reason says why a call

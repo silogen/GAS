@@ -16,6 +16,8 @@ import {
   parseRoleId,
   resolveRunAuthority,
   catalogSessionView,
+  namedRow,
+  routeOfResolved,
 } from "./run_authority.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -81,7 +83,7 @@ test("honored Testing ordinal binds L103 even when revoked", async () => {
   assert.equal(out.lease.state, LEASE_STATE.DRAINING);
 });
 
-test("string label fail-closes to narrowest ACTIVE minted, not root", async () => {
+test("a row's exact label names it, as its role_id does", async () => {
   const { catalog, catalogAdmit } = await fixtures();
   const out = resolveRunAuthority({
     claimedRaw: "Testing",
@@ -90,9 +92,47 @@ test("string label fail-closes to narrowest ACTIVE minted, not root", async () =
     leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
   });
   assert.equal(out.bind, true);
-  assert.equal(out.derived_lease_id, "L102");
-  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_integer);
-  assert.equal(out.derived_role_id, 0);
+  assert.equal(out.mismatch, null);
+  assert.equal(out.derived_lease_id, "L103");
+  assert.equal(out.reason, "catalog_allow");
+});
+
+test("a string that is not a row's exact label fail-closes to narrowest ACTIVE minted, not root", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  for (const claimedRaw of ["testing", " Testing", "L103"]) {
+    const out = resolveRunAuthority({
+      claimedRaw,
+      catalog,
+      catalogAdmit,
+      leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+    });
+    assert.equal(out.bind, true);
+    assert.equal(out.derived_lease_id, "L102");
+    assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_integer);
+    assert.equal(out.derived_role_id, 0);
+  }
+});
+
+test("routeOfResolved: named, the turn's own when none is named, or the fallback with why", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const leaseGet = leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE);
+  const turn = { lease_id: "TURN-1", envelope: "ExecuteLocal", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1 };
+  const route = (claimedRaw, extra = {}) =>
+    routeOfResolved(resolveRunAuthority({ claimedRaw, catalog, catalogAdmit, leaseGet, fallbackLease: turn, ...extra }));
+  assert.deepEqual(route("Testing"), { by: "named", reason: "catalog_allow" });
+  assert.deepEqual(route(1), { by: "named", reason: "catalog_allow" });
+  assert.deepEqual(route(undefined), { by: "turn" });
+  assert.deepEqual(route(99), { by: "fallback", reason: AUTHORITY_MISMATCH_REASON.out_of_range });
+  assert.deepEqual(route("nope"), { by: "fallback", reason: AUTHORITY_MISMATCH_REASON.not_integer });
+  assert.deepEqual(route(1, { catalogAdmit: null }), { by: "turn" });
+});
+
+test("namedRow: a row by its exact label or its role_id, else none", async () => {
+  const { catalog } = await fixtures();
+  assert.equal(namedRow(catalog, "Testing").label, "Testing");
+  assert.equal(namedRow(catalog, 1).label, "Testing");
+  assert.equal(namedRow(catalog, "1").label, "Testing");
+  for (const raw of ["testing", 99, "L103", undefined, null, ""]) assert.equal(namedRow(catalog, raw), null, String(raw));
 });
 
 test("Remediation ordinal is held: fail-closed, not minted", async () => {

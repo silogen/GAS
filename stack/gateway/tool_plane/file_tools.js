@@ -909,8 +909,8 @@ const authorityArg = (roleHelp) =>
     .union([z.number(), z.string()])
     .optional()
     .describe(
-      `As for run: leave it out to act with this turn's own authority, or give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
-        "to act as that role. Not a label and not a lease id.",
+      `As for run: leave it out to act with this turn's own authority, or give a catalog row's role_id ordinal or its exact label (${roleHelp || "authored catalog"}) ` +
+        "to act as that row. Not a lease id.",
     );
 
 const pathArg = (what) =>
