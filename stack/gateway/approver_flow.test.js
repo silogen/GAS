@@ -229,7 +229,7 @@ test("the approver refuses a request whose labels it cannot show whole, rather t
     assert.match((await ask([""])).error, /labels are shown whole/);
     assert.equal(approver.pending.size, 0);
     assert.equal((await ask(rows(8))).type, "queued");
-    assert.deepEqual([...approver.pending.values()][0].labels, rows(8));
+    assert.deepEqual([...approver.pending.values()][0].approval.labels, rows(8));
   });
 });
 
