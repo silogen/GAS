@@ -551,6 +551,13 @@ export function createUnifiedGateway({
     const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
     return c ? { project: c.grant.project, envelope: c.lease.envelope ?? null, label: c.label } : null;
   }
+  // The labels of this turn's writers of a publish row.
+  function stagingPublishRows() {
+    if (!identity.turnLeaseId) return [];
+    return routeCandidates()
+      .filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly" && c.grant.project !== "local" && c.label)
+      .map((c) => c.label);
+  }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
@@ -3443,7 +3450,10 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (staging && !spec.stagingApply && out.ran === true) {
-          const note = await staging.afterCall(out.event?.lease_id ?? call.lineage.lease_id);
+          const note = await staging.afterCall(
+            out.event?.lease_id ?? call.lineage.lease_id,
+            call.route?.by === "routed" || call.route?.by === "turn" ? { unnamed: true, publish: stagingPublishRows() } : {},
+          );
           if (note && typeof out.mcpText === "string") out = { ...out, mcpText: out.mcpText + note };
         }
         if (dcSession?.pairing) {

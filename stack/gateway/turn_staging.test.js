@@ -246,6 +246,18 @@ test("host AXIS: a later turn carries on the unreleased staging, and release lan
   }, { sandbox: false });
 });
 
+test("host AXIS: an unnamed run that changes the work's files on the local row is told to make them under the publish row", async () => {
+  await world(async ({ gw, call, events }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
+    const out = await call("run", { command: "write a.txt from sed" });
+    assert.equal(events("axis.toolcall").at(-1).lease_id, leaseOf(gw, "Testing"));
+    assert.match(out, /\[staging\] GAS ran this under Testing, a local row, and it changed 1 file\(s\) of the work: a\.txt\. .*make them again with authority "Development"\./);
+    assert.doesNotMatch(await call("run", { command: "write a.txt named", authority: "Testing" }), /\[staging\]/, "a call that names its row is not told");
+    assert.match(await call("release"), /^released: 1 file/);
+  }, { sandbox: false });
+});
+
 test("flag off: no release tool, no staging events, and the head pointer moves as before", async () => {
   await world(async ({ gw, client, call, events }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));

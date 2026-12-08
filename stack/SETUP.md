@@ -498,7 +498,8 @@ turn with siblings, an unnamed `run` goes to the least privileged writer of a
 `local` row, a read to the least privileged lease, and an unnamed write or
 edit to the turn's one writer of a `publish` row, so the change is kept (with
 two or more it is refused with `name_a_row`); when the turn's own lease is its
-only writer, calls stay on it.
+only writer, calls stay on it. An unnamed call that changes the work's files
+on a `local` row is told they are not kept, and under which row to make them.
 Siblings get the turn's caps. In a tainted session one over the taint
 cap ends and its row is admitted again under it, even when the turn's own
 lease was within the cap. With `GAS_PLAN_FIRST` a sibling is no wider than

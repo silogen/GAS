@@ -340,9 +340,12 @@ export function createStagingPlane({
   }
 
   /** After a call that ran on `leaseId`: a publish lease's changes commit
-   *  into the staging. Returns what the model is told, or null. */
-  async function afterCall(leaseId) {
-    const note = await committed(leaseId);
+   *  into the staging. A call that named no row (`unnamed`) and changed the
+   *  work's files on a local lease is told they are not kept, and which of
+   *  `publish` (the turn's publish rows) keeps them. Returns what the model
+   *  is told, or null. */
+  async function afterCall(leaseId, { unnamed = false, publish = [] } = {}) {
+    const note = (await committed(leaseId)) ?? (unnamed ? await notKept(leaseId, publish) : null);
     const parked = parkedNote;
     parkedNote = null;
     return note || parked ? `${note ?? ""}${parked ?? ""}` : null;
@@ -381,6 +384,32 @@ export function createStagingPlane({
       log(`staging: commit of ${leaseId} failed: ${e.message || e}`);
       emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: "commit_failed" });
       return `\n[staging] this call's changes did not commit: ${e.message || e}.\n`;
+    }
+  }
+
+  async function notKept(leaseId, publish) {
+    const work = workRoot();
+    const info = work ? leaseInfo(leaseId) : null;
+    if (!info || info.project !== "local" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+    const cur = current.get(work);
+    const tracked = cur ? storeOf(work).tracked(leaseId, cur.id) : null;
+    if (!tracked) return null;
+    try {
+      if (!(await synced(leaseId)).ok) return null;
+      const after = await scanSelected(workspacePath(stateRoot, leaseId), cacheOf(leaseId));
+      const changed = changedPaths(tracked.files, after).filter((rel) => Object.hasOwn(tracked.files, rel));
+      if (!changed.length) return null;
+      const row = info.label ?? "this lease's row";
+      const keep = publish.length
+        ? `To keep them, make them again with authority ${publish.map((l) => `"${l}"`).join(" or ")}.`
+        : "This turn holds no publish row, so they cannot reach the developer from this turn; tell the developer if they should.";
+      return (
+        `\n[staging] GAS ran this under ${row}, a local row, and it changed ${changed.length} file(s) of the work: ${list(changed)}. ` +
+        `A local row's changes stay in its own copy and never reach the developer. ${keep}\n`
+      );
+    } catch (e) {
+      log(`staging: checking ${leaseId}'s changes failed: ${e.message || e}`);
+      return null;
     }
   }
 

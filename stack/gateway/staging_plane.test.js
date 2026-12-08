@@ -88,6 +88,26 @@ test("the head comes from the first lease's copy; a local lease's change never c
   assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
 });
 
+test("an unnamed call that changed the work's files on a local lease is told they are not kept, and under which row to make them", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("T");
+  w.write("T", "new.txt", "scratch\n");
+  assert.equal(await w.plane.afterCall("T", { unnamed: true, publish: ["Development"] }), null, "a file the work does not hold is the call's own output");
+  w.write("T", "a.txt", "fixed with sed\n");
+  assert.equal(await w.plane.afterCall("T"), null, "a call that named its row chose it");
+  assert.equal(
+    await w.plane.afterCall("T", { unnamed: true, publish: ["Development"] }),
+    "\n[staging] GAS ran this under Testing, a local row, and it changed 1 file(s) of the work: a.txt. " +
+      'A local row\'s changes stay in its own copy and never reach the developer. To keep them, make them again with authority "Development".\n',
+  );
+  assert.match(await w.plane.afterCall("T", { unnamed: true, publish: [] }), /This turn holds no publish row, so they cannot reach the developer from this turn/);
+  assert.equal(await w.plane.afterCall("D", { unnamed: true, publish: ["Development"] }), null, "a publish lease's call commits or says why");
+  assert.deepEqual(w.events.filter(([k]) => k === "commit"), [], "nothing of the local lease committed");
+});
+
 test("a live lease is brought up through its inbox; an apply that fails refuses the call", async (t) => {
   const live = new Set(["T"]);
   let code = 0;
