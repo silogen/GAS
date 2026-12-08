@@ -18,6 +18,8 @@ import {
   createSessionDoor,
   fetchProjectFiles,
   projectManifest,
+  projectStaging,
+  projectStagingAction,
   reportProjectLanded,
   sendProject,
   sessionDoorFromEnv,
@@ -28,6 +30,7 @@ import { createProjectDoor } from "./project_door.js";
 import { bringIn, pull, watch } from "./project_client.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 import { writeHead } from "./tool_plane/workspace_seed.js";
+import { fileFacts } from "../shared/project_tree.js";
 
 const ACCOUNTS = { 990: "gas", 1001: "alice", 1002: "bob" };
 const lookupAccount = (uid) => (ACCOUNTS[uid] ? { name: ACCOUNTS[uid], uid } : null);
@@ -38,7 +41,7 @@ const put = (root, rel, text) => {
   writeFileSync(join(root, rel), text);
 };
 
-async function withProject(t, fn, { executor = null, env = {}, outTainted, onOffered, onKept, onReceived } = {}) {
+async function withProject(t, fn, { executor = null, env = {}, outTainted, onOffered, onKept, onReceived, stagedHead = null, staging = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "project-door-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -63,7 +66,8 @@ async function withProject(t, fn, { executor = null, env = {}, outTainted, onOff
         Object.assign(this, { user: who.user, uid: who.uid, userSource: "kernel" });
       },
     };
-    const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outTainted, onOffered, onKept, onReceived });
+    const project = createProjectDoor({ stateRoot, identity, executor, record: (d, m) => recorded.push([d, m]), env, outTainted, onOffered, onKept, onReceived, stagedHead });
+    if (staging) project.staging = staging;
     door = createSessionDoor({
       config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
       identity,
@@ -424,6 +428,52 @@ test("a git config file the checkout's config includes from inside it is never w
     assert.deepEqual(r.conflicts.map((c) => `${c.path} ${c.reason}`).sort(), ["later.gitconfig git_config", "team.gitconfig git_config"]);
     assert.equal(readFileSync(join(checkout, "team.gitconfig"), "utf8"), "[user]\n\tname = me\n");
     assert.equal(existsSync(join(checkout, "later.gitconfig")), false);
+  });
+});
+
+test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after it, and the staging routes answer only the session's account", async (t) => {
+  let head = null;
+  const asked = [];
+  const staging = {
+    status: () => ({ root: ROOT, generation: head?.generation ?? null, stagings: [{ id: "s1", parked: true, files: ["a.txt"] }] }),
+    release: (id) => (asked.push(["release", id]), id === "s1" ? { outcome: "released", generation: 2, files: ["a.txt"], text: "released" } : { outcome: "no_staging" }),
+    discard: (id) => (asked.push(["discard", id]), { outcome: "discarded", files: [] }),
+  };
+  await withProject(
+    t,
+    async ({ dir, stateRoot, checkout, door, clientEnv, as }) => {
+      put(checkout, "a.txt", "a\n");
+      await askSessionDoor(door, { start: true });
+      await bringIn(door, checkout, { env: clientEnv });
+      // The agent's lease changed a.txt, but only the head's tree is pulled.
+      const lease = turn(stateRoot, ROOT, "L-turn-1");
+      put(lease, "a.txt", "unreleased\n");
+      const tree = join(dir, "head-tree");
+      put(tree, "a.txt", "released\n");
+      put(tree, "new.txt", "new\n");
+      head = { dir: tree, generation: 1, files: { "a.txt": fileFacts(join(tree, "a.txt")), "new.txt": fileFacts(join(tree, "new.txt")) } };
+      const manifest = await projectManifest(door);
+      assert.deepEqual([manifest.lease_id, manifest.generation, Object.keys(manifest.files).sort()], [ROOT, 1, ["a.txt", "new.txt"]]);
+      const r = await pull(door, checkout, { env: clientEnv });
+      assert.deepEqual(r.written.sort(), ["a.txt", "new.txt"]);
+      assert.equal(readFileSync(join(checkout, "a.txt"), "utf8"), "released\n");
+      await assert.rejects(sendProject(door, checkout, ["a.txt"]), (e) => e.code === "work_started");
+
+      assert.equal((await projectStaging(door)).generation, 1);
+      assert.equal((await projectStagingAction(door, "release", "s1")).outcome, "released");
+      await assert.rejects(projectStagingAction(door, "release", "s9"), (e) => e.status === 404 && e.code === "no_staging");
+      await assert.rejects(projectStagingAction(door, "discard", "../x"), (e) => e.status === 400 && e.code === "bad_body");
+      assert.equal((await projectStagingAction(door, "discard", "s1")).outcome, "discarded");
+      as(1002);
+      await assert.rejects(projectStaging(door), (e) => e.status === 403 && e.code === "session_belongs_to_another_user");
+      await assert.rejects(projectStagingAction(door, "release", "s1"), (e) => e.status === 403);
+      assert.deepEqual(asked, [["release", "s1"], ["release", "s9"], ["discard", "s1"]]);
+    },
+    { stagedHead: () => head, staging },
+  );
+  await withProject(t, async ({ door }) => {
+    await askSessionDoor(door, { start: true });
+    await assert.rejects(projectStaging(door), (e) => e.status === 409 && e.code === "staging_off");
   });
 });
 

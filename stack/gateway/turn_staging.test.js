@@ -1,0 +1,250 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// GAS_TURN_STAGING=on through the unified gateway (gateway/staging_plane.js):
+// a publish row's calls commit to the turn's staging, the turn's other leases
+// are brought up to it before their calls (on the host, or through their
+// inbox and the apply program in the sandbox), and only release moves the
+// head the developer pulls. The helper is faked with a filesystem of its
+// own; the apply program runs under the local python.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
+
+const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+const PYTHON_BIN = ["python3", "python"].find((p) => spawnSync(p, ["-c", "print(1)"], { encoding: "utf8" }).stdout?.trim() === "1") ?? null;
+
+/** `write FILE TEXT`, `read FILE`, and the apply program, in `cwd`. */
+function run(command, cwd) {
+  const cmd = command.replace(/^(ulimit [^;]*; )+/, "");
+  const done = (code, stdout, stderr = "") => ({ code, stdout, stderr, stdoutRaw: stdout, stderrRaw: stderr, timedOut: false });
+  const program = /^\S*python3 -I -S -B -c '([\s\S]*)' (\S+)$/.exec(cmd);
+  if (program) {
+    if (!PYTHON_BIN) return done(127, "", "no python here");
+    const r = spawnSync(PYTHON_BIN, ["-I", "-S", "-B", "-c", program[1], program[2]], { cwd, encoding: "utf8" });
+    return done(r.status ?? 1, r.stdout ?? "", r.stderr ?? "");
+  }
+  const [verb, file, ...rest] = cmd.split(" ");
+  const path = join(cwd, file);
+  if (verb === "write") {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${rest.join(" ")}\n`);
+    return done(0, "");
+  }
+  if (verb === "read") return existsSync(path) ? done(0, readFileSync(path, "utf8")) : done(1, "", `${file}: missing`);
+  return done(127, "", `unknown command ${verb}`);
+}
+
+/** A session-sandbox helper whose sandboxes keep their own copy of each lease. */
+function emulatedHelper(stateRoot) {
+  const disks = mkdtempSync(join(tmpdir(), "staging-vm-"));
+  const calls = [];
+  let n = 0;
+  const create = async () => {
+    const id = `sbx-${++n}`;
+    const disk = join(disks, id);
+    mkdirSync(disk);
+    return {
+      handle: { sandbox_id: id },
+      // The microVM backend's name, so a high_assurance default (Windows) takes it too.
+      bindInfo: () => ({ sandbox_id: id, backend: "openvmm", assurance: "high", boot_ms: 1, enforcing: true }),
+      importPath: async (path) => {
+        calls.push({ op: "import", path });
+        cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true });
+      },
+      exec: async ({ command, cwd }) => {
+        calls.push({ op: "exec", cwd, command });
+        return run(command, join(disk, cwd));
+      },
+      syncBack: async ({ path, keep }) => {
+        calls.push({ op: "sync_back", path });
+        const host = join(stateRoot, path);
+        const fresh = `${host}.sync`;
+        cpSync(join(disk, path), fresh, { recursive: true });
+        for (const k of keep) {
+          rmSync(join(fresh, k), { recursive: true, force: true });
+          if (existsSync(join(host, k))) cpSync(join(host, k), join(fresh, k), { recursive: true });
+        }
+        rmSync(host, { recursive: true, force: true });
+        renameSync(fresh, host);
+        return { files: 1, bytes: 0, skipped: [] };
+      },
+      close: async () => rmSync(disk, { recursive: true, force: true }),
+    };
+  };
+  return { create, calls, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
+}
+
+const CATALOG = {
+  source: "test",
+  rows: [
+    { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+    { role_id: 1, label: "Testing", description: "Run the tests.", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [] },
+    { role_id: 2, label: "Development", description: "Change the code.", envelope: "ExecuteLocal", project: "publish", approval: "allow", egress: [] },
+  ],
+};
+
+async function world(fn, { staging = true, sandbox = true, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
+  const catalogPath = join(dir, "catalog.json");
+  await writeFile(catalogPath, JSON.stringify(CATALOG));
+  const jev = join(dir, "jev.json");
+  await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "uni-staging-1",
+    AXIS_USER: "alice",
+    AXIS_CATALOG: catalogPath,
+    GAS_SELECTOR: "",
+    AXIS_JEV_REPLAY: jev,
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GPU_TELEMETRY: "off",
+    GATEWAY_MCP_TOKEN: "test-token",
+    ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+    ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
+  };
+  const helper = emulatedHelper(env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env, ...(sandbox ? { createSandbox: helper.create } : { exec: async (command, ctx = {}) => run(command, ctx.cwd) }) });
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  const client = new Client({ name: "staging-test", version: "0.1.0" });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+      requestInit: { headers: { Authorization: "Bearer test-token" } },
+    }),
+  );
+  const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).content.map((b) => b.text).join("");
+  const events = (name) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(name).map((r) => JSON.parse(r.data));
+    } finally {
+      db.close();
+    }
+  };
+  const headFile = (rel) => {
+    const root = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
+    const path = join(`${env.AXIS_STATE_ROOT}.staging`, root, "head", "tree", rel);
+    return existsSync(path) ? readFileSync(path, "utf8") : null;
+  };
+  try {
+    await fn({ gw, client, call, events, headFile, helper, env });
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise((r) => gw.httpServer.close(r));
+    await gw.close();
+    helper.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const leaseOf = (gw, label) => gw.identity.catalogAdmit.authorities.find((a) => a.label === label)?.lease_id;
+
+test("the apply program is one single-quoted argument", () => {
+  assert.equal(STAGING_APPLY_SCRIPT.includes("'"), false);
+  const spec = stagingApplySpec("inbox/staging/x-1", { writes: [], deletes: [] });
+  assert.equal(spec.command.split("'").length, 3);
+  assert.equal(spec.stagingApply, true);
+  assert.equal(spec.admission.command, "gas staging apply inbox/staging/x-1");
+});
+
+test("sandbox: a publish row's change commits, an unnamed run goes to the local row and gets it through its inbox, and only release moves the head", { skip: !PYTHON_BIN && "no python" }, async () => {
+  await world(async ({ gw, client, call, events, headFile, helper }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    const tools = (await client.listTools()).tools.map((t) => t.name);
+    assert.ok(tools.includes("release") && tools.includes("adopt"));
+    const dev = leaseOf(gw, "Development");
+    const testing = leaseOf(gw, "Testing");
+    assert.ok(dev && testing && dev !== testing);
+    // Testing's lease is live in the sandbox from here on.
+    assert.match(await call("run", { command: "read src/a.txt" }), /\[exit 1\]/);
+    assert.equal(events("axis.toolcall").at(-1).lease_id, testing);
+
+    const wrote = await call("run", { command: "write src/a.txt from dev", authority: "Development" });
+    assert.match(wrote, /\[staging\] committed 1 file\(s\) to this turn's staging/);
+    assert.equal(headFile("src/a.txt"), null, "not on the head before a release");
+
+    const read = await call("run", { command: "read src/a.txt" });
+    // A catalog row's result comes back as digests.
+    assert.ok(read.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the local row's lease was brought up to the staging");
+    const ran = events("axis.toolcall").at(-1);
+    assert.equal(ran.lease_id, testing);
+    assert.deepEqual(ran.route, { by: "routed", label: "Testing" });
+    const up = events("axis.staging.bring_up").find((e) => e.lease_id === testing && e.writes === 1);
+    assert.equal(up.via, "inbox");
+    assert.ok(helper.calls.some((c) => c.op === "exec" && / -I -S -B -c '.*' inbox\/staging\/\S+$/s.test(c.command)));
+    const apply = events("axis.toolcall").find((e) => e.attributes["tool.name"] === "staging_apply");
+    assert.equal(apply?.lease_id, testing, "the apply program ran as a call of that lease, on the ledger");
+
+    assert.match(await call("run", { command: "write scratch.txt local only" }), /^(?![\s\S]*\[staging\])/, "a local row's change does not commit");
+
+    const released = await call("release");
+    assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
+    assert.equal(headFile("src/a.txt"), "from dev\n");
+    assert.equal(headFile("scratch.txt"), null);
+    assert.match(await call("release"), /^nothing_to_release/);
+
+    assert.equal(events("axis.staging.head").length, 1);
+    assert.deepEqual(events("axis.staging.commit").map((e) => [e.lease_id, e.files]), [[dev, 1]]);
+    const rel = events("axis.staging.release");
+    assert.deepEqual(rel.map((e) => [e.outcome, e.generation, e.by]), [["released", 1, "agent"], ["nothing_to_release", 1, "agent"]]);
+    assert.doesNotMatch(JSON.stringify(events("axis.staging.commit")), /src\/a\.txt/, "digests, never names");
+  });
+});
+
+test("an unnamed write beside a publish sibling or the turn's own publish row is refused until it names a row", async () => {
+  await world(async ({ gw, client, call }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    const tools = (await client.listTools()).tools.map((t) => t.name);
+    if (tools.includes("write")) {
+      const refused = await call("write", { file_path: "a.txt", content: "x" });
+      assert.match(refused, /^\[blocked\] name_a_row: .*\(Development, Testing\)|^\[blocked\] name_a_row: .*\(Testing, Development\)/);
+    }
+  }, { sandbox: false });
+});
+
+test("host AXIS: a later turn parks the unreleased staging, adopt takes it on, and release lands it", async () => {
+  await world(async ({ gw, call, events, headFile }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
+    await gw.classifyRequest(newTurn("now fix the other bug and run the tests"));
+    await call("run", { command: "read a.txt" });
+    const [park] = events("axis.staging.park");
+    assert.equal(park.reason, "turn_end");
+    assert.equal(park.files, 1);
+    assert.match(await call("release"), /^nothing_to_release/, "the new turn's own staging holds nothing");
+    const adopted = await call("adopt");
+    assert.match(adopted, /^adopted: staging \S+ from turn \d+ is this turn's, with 1 unreleased file\(s\): a\.txt/);
+    assert.match(await call("release"), /^released: 1 file/);
+    assert.equal(headFile("a.txt"), "one\n");
+    assert.match(await call("adopt"), /^adopt_refused: this work has no parked staging/);
+  }, { sandbox: false });
+});
+
+test("flag off: no release tool, no staging events, and the head pointer moves as before", async () => {
+  await world(async ({ gw, client, call, events }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    const tools = (await client.listTools()).tools.map((t) => t.name);
+    assert.equal(tools.includes("release"), false);
+    assert.equal(tools.includes("adopt"), false);
+    const out = await call("run", { command: "write a.txt one", authority: "Development" });
+    assert.doesNotMatch(out, /\[staging\]/);
+    for (const kind of ["head", "bring_up", "commit"]) assert.equal(events(`axis.staging.${kind}`).length, 0);
+  }, { staging: false, sandbox: false });
+});

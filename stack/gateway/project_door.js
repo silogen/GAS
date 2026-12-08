@@ -37,7 +37,11 @@
 //                    Only paths the work offered or took in initially count.
 //
 // The head is the lease the work's next turn would be seeded from
-// (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
+// (tool_plane/workspace_seed.js): the head pointer, else the work-root.
+// With GAS_TURN_STAGING=on, once the work has a staged head (`stagedHead`,
+// gateway/staging_plane.js), it is that head's tree, which only a release
+// moves: the manifest names the work-root as its lease_id and adds the head's
+// generation, and a receive is refused (work_started). Each
 // receive, send and receipt is recorded (axis.project_in, axis.project_out,
 // axis.project_landed) with counts and digests of names, sizes and hashes,
 // never content.
@@ -89,7 +93,8 @@ export class ProjectRefused extends Error {
  *   outTainted?: () => string | null,
  *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
  *   onKept?: (kept: { path: string, reason: string }[]) => void,
- *   onReceived?: (work: string, dir: string) => void }} opts
+ *   onReceived?: (work: string, dir: string) => void,
+ *   stagedHead?: ((work: string) => { dir: string, generation: number, files: Record<string, { sha256: string, size: number, exec: boolean }> } | null) | null }} opts
  */
 export function createProjectDoor({
   stateRoot,
@@ -103,6 +108,7 @@ export function createProjectDoor({
   now = Date.now,
   outTainted = () => null,
   onReceived = () => {},
+  stagedHead = null,
 }) {
   const root = resolve(stateRoot);
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
@@ -147,7 +153,7 @@ export function createProjectDoor({
 
   async function receive(readable) {
     const work = need();
-    if (headOf(work) !== work || executor?.holds?.(work)) throw new ProjectRefused("work_started", "a turn of this work already started from its files");
+    if (headOf(work) !== work || executor?.holds?.(work) || stagedHead?.(work)) throw new ProjectRefused("work_started", "a turn of this work already started from its files");
     const dir = workspacePath(root, work);
     if (!holdsNoWork(dir)) throw new ProjectRefused("work_not_empty", "the work already has files");
     const staging = join(`${root}.project`, `${work}-${randomBytes(4).toString("hex")}`);
@@ -256,6 +262,16 @@ export function createProjectDoor({
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
     const work = needOut();
+    const staged = stagedHead?.(work);
+    if (staged) {
+      await recoverImport(work);
+      const files = Object.fromEntries(Object.entries(staged.files).filter(([rel]) => mayLeaveWork(rel)));
+      const paths = offered.get(work) ?? new Set();
+      for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+      offered.set(work, paths);
+      onOffered(files);
+      return { root: work, lease_id: work, generation: staged.generation, files };
+    }
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
     if (lease !== work) await recoverImport(work);
@@ -297,9 +313,10 @@ export function createProjectDoor({
 
   async function send(paths, out) {
     const work = needOut();
-    const lease = headOf(work);
-    const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p));
-    const sent = await writeFrames(out, workspacePath(root, lease), rels);
+    const staged = stagedHead?.(work);
+    const lease = staged ? work : headOf(work);
+    const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p) && (!staged || Object.hasOwn(staged.files, p)));
+    const sent = await writeFrames(out, staged ? staged.dir : workspacePath(root, lease), rels);
     if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
     return sent;
   }

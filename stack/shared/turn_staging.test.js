@@ -1,0 +1,210 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+
+import { changedPaths, createStagingStore, safeTarget, scanSelected, selected } from "./turn_staging.js";
+
+function world(t) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-staging-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lease = (name, files = {}) => {
+    const d = join(dir, "state", name);
+    mkdirSync(d, { recursive: true });
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(d, rel)), { recursive: true });
+      writeFileSync(join(d, rel), text);
+    }
+    return d;
+  };
+  const store = createStagingStore({ root: join(dir, "state.staging"), work: "w1" });
+  return { dir, lease, store };
+}
+
+const write = (d, rel, text) => {
+  mkdirSync(dirname(join(d, rel)), { recursive: true });
+  writeFileSync(join(d, rel), text);
+};
+
+test("selected: work files only, never the lease's own outputs, credentials or .gas-* names", () => {
+  for (const rel of ["src/a.js", "README.md", "build.gradle", "docs/build/x.md"]) assert.equal(selected(rel), true, rel);
+  for (const rel of [
+    "inbox/x", "tmp/y", ".axis-tmp/z", "node_modules/p/index.js", "a/node_modules/p.js", ".venv/bin/python",
+    ".venv-test/lib/x.py", "pkg/__pycache__/m.pyc", "build/out.o", "dist/app.js", ".gas-backup/f", "src/.gas-x/y",
+    ".env", ".ssh/id_rsa", "key.pem", ".git/config",
+  ]) {
+    assert.equal(selected(rel), false, rel);
+  }
+  assert.equal(selected("node_modules", true), false);
+  assert.equal(selected(".git", true), false);
+  assert.equal(selected("src", true), true);
+});
+
+test("head from a lease's copy, staging from the head, commit, then release moves the generation", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "one\n", "src/b.js": "b\n", "node_modules/x.js": "dep\n" });
+  const head = store.initHead(l1);
+  assert.equal(head.generation, 0);
+  assert.deepEqual(Object.keys(head.files).sort(), ["a.txt", "src/b.js"]);
+  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "one\n");
+
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  assert.deepEqual(changedPaths(have, st.files), []);
+  write(l1, "a.txt", "two\n");
+  write(l1, "src/c.js", "c\n");
+  rmSync(join(l1, "src/b.js"));
+  const after = await scanSelected(l1);
+  const c = store.commit(st.id, { lease: "l1", dir: l1, have, now: after });
+  assert.deepEqual(c.committed, ["a.txt", "src/b.js", "src/c.js"]);
+  assert.deepEqual(store.changes(store.get(st.id)), ["a.txt", "src/b.js", "src/c.js"]);
+  assert.deepEqual(store.tracked("l1", st.id).files, after);
+
+  const r = store.release(st.id);
+  assert.equal(r.outcome, "released");
+  assert.equal(r.generation, 1);
+  assert.equal(store.head().generation, 1);
+  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "two\n");
+  assert.equal(existsSync(join(store.headTree, "src/b.js")), false);
+  assert.equal(store.release(st.id).outcome, "nothing_to_release");
+});
+
+test("a commit over a path the staging changed since the lease's copy is refused whole, and its versions are kept", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "one\n", "b.txt": "b\n" });
+  const l2 = lease("l2", { "a.txt": "one\n", "b.txt": "b\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have1 = await scanSelected(l1);
+  const have2 = await scanSelected(l2);
+  write(l1, "a.txt", "from l1\n");
+  assert.deepEqual(store.commit(st.id, { lease: "l1", dir: l1, have: have1, now: await scanSelected(l1) }).committed, ["a.txt"]);
+  write(l2, "a.txt", "from l2\n");
+  write(l2, "b.txt", "b2\n");
+  const refused = store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) });
+  assert.deepEqual(refused.refused, ["a.txt"]);
+  assert.equal(refused.reason, "changed_in_staging");
+  assert.match(refused.saved, /^r/);
+  const s = store.get(st.id);
+  assert.equal(readFileSync(store.objectPath(s.files["a.txt"].sha256), "utf8"), "from l1\n");
+  assert.deepEqual(store.changes(s), ["a.txt"]);
+  // The same change as the staging's is no conflict.
+  write(l2, "a.txt", "from l1\n");
+  assert.deepEqual(store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) }).committed, ["a.txt", "b.txt"]);
+});
+
+test("release after the head moved: other paths come in (stale_base), the same path is a conflict", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  const l2 = lease("l2", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(l1);
+  const s1 = store.open({ session: "s1", turn: 1 });
+  const s2 = store.open({ session: "s2", turn: 1 });
+  const h1 = await scanSelected(l1);
+  const h2 = await scanSelected(l2);
+  write(l1, "a.txt", "a1\n");
+  store.commit(s1.id, { lease: "l1", dir: l1, have: h1, now: await scanSelected(l1) });
+  write(l2, "b.txt", "b2\n");
+  store.commit(s2.id, { lease: "l2", dir: l2, have: h2, now: await scanSelected(l2) });
+  assert.equal(store.release(s1.id).outcome, "released");
+
+  const stale = store.release(s2.id);
+  assert.equal(stale.outcome, "stale_base");
+  assert.deepEqual(stale.files, ["a.txt"]);
+  const rebased = store.get(s2.id);
+  assert.equal(rebased.base_generation, 1);
+  assert.equal(readFileSync(store.objectPath(rebased.files["a.txt"].sha256), "utf8"), "a1\n");
+  const again = store.release(s2.id);
+  assert.equal(again.outcome, "released");
+  assert.equal(again.generation, 2);
+  assert.equal(readFileSync(join(store.headTree, "b.txt"), "utf8"), "b2\n");
+  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "a1\n");
+
+  const s3 = store.open({ session: "s3", turn: 1 });
+  const s4 = store.open({ session: "s4", turn: 1 });
+  const l3 = lease("l3");
+  store.applyTo(l3, store.bringUpPlan(s3, {}));
+  const l4 = lease("l4");
+  store.applyTo(l4, store.bringUpPlan(s4, {}));
+  const h3 = await scanSelected(l3);
+  const h4 = await scanSelected(l4);
+  write(l3, "a.txt", "three\n");
+  store.commit(s3.id, { lease: "l3", dir: l3, have: h3, now: await scanSelected(l3) });
+  write(l4, "a.txt", "four\n");
+  store.commit(s4.id, { lease: "l4", dir: l4, have: h4, now: await scanSelected(l4) });
+  assert.equal(store.release(s3.id).outcome, "released");
+  const conflict = store.release(s4.id);
+  assert.equal(conflict.outcome, "conflict");
+  assert.deepEqual(conflict.files, ["a.txt"]);
+  assert.equal(store.head().generation, 3);
+  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "three\n");
+  assert.equal(store.get(s4.id).base_generation, 2);
+});
+
+test("a tainted staging is not released", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "x\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1), taint: { reason: "web_fetch" } });
+  const r = store.release(st.id);
+  assert.equal(r.outcome, "tainted");
+  assert.equal(store.head().generation, 0);
+});
+
+test("park, adopt and discard", async (t) => {
+  const { lease, store } = world(t);
+  store.initHead(lease("l1", { "a.txt": "a\n" }));
+  const st = store.open({ session: "s", turn: 1 });
+  assert.equal(store.adopt(st.id, { session: "s", turn: 2 }).refused, "not_parked");
+  assert.equal(store.park(st.id).parked, true);
+  assert.throws(() => store.commit(st.id, { lease: "l1", dir: "x", have: {}, now: {} }), /no open staging/);
+  const a = store.adopt(st.id, { session: "s2", turn: 4 });
+  assert.equal(a.state.parked, false);
+  assert.equal(a.state.turn, 4);
+  assert.equal(store.discard(st.id).id, st.id);
+  assert.equal(store.get(st.id), null);
+  assert.equal(store.adopt(st.id, { session: "s", turn: 5 }).refused, "no_staging");
+  assert.throws(() => store.get("../x"), /not a staging id/);
+});
+
+test("bring-up writes and removes what the staging changed, and never writes through a link", async (t) => {
+  const { lease, store, dir } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "gone.txt": "g\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "new\n");
+  write(l1, "d/e.txt", "e\n");
+  rmSync(join(l1, "gone.txt"));
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+
+  const l2 = lease("l2", { "a.txt": "a\n", "gone.txt": "g\n", "mine.txt": "local\n" });
+  const plan = store.bringUpPlan(store.get(st.id), await scanSelected(l2));
+  assert.deepEqual(plan.writes.map((w) => w.path), ["a.txt", "d/e.txt"]);
+  assert.deepEqual(plan.deletes, ["gone.txt", "mine.txt"]);
+  store.applyTo(l2, { writes: plan.writes, deletes: ["gone.txt"] });
+  assert.equal(readFileSync(join(l2, "a.txt"), "utf8"), "new\n");
+  assert.equal(readFileSync(join(l2, "d/e.txt"), "utf8"), "e\n");
+  assert.equal(existsSync(join(l2, "gone.txt")), false);
+
+  const outside = join(dir, "outside");
+  mkdirSync(outside);
+  const l3 = lease("l3");
+  try {
+    symlinkSync(outside, join(l3, "d"), "dir");
+  } catch {
+    t.skip("no symlinks here");
+    return;
+  }
+  assert.throws(() => store.applyTo(l3, { writes: plan.writes.filter((w) => w.path === "d/e.txt"), deletes: [] }), /not a directory/);
+  assert.equal(existsSync(join(outside, "e.txt")), false);
+  assert.throws(() => safeTarget(l3, "../x"), /not a relative path/);
+});

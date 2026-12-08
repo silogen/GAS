@@ -13,6 +13,8 @@
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
 //   node scripts/session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]          the agent's edits into DIR
+//   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation and each turn's staging
+//   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head, or set aside
 //
 // status and watch show the hold as the gateway keeps it, not as the model
 // tells it: what the turn asked for, since when, how many calls wait for the
@@ -63,7 +65,16 @@ import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSy
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { askSessionDoor, doorNotices, holdLine, holdTitle, keptLine, openDoorTerminal } from "../gateway/session_door.js";
+import {
+  askSessionDoor,
+  doorNotices,
+  holdLine,
+  holdTitle,
+  keptLine,
+  openDoorTerminal,
+  projectStaging,
+  projectStagingAction,
+} from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
@@ -82,6 +93,8 @@ const projectArg = valueOf("--project");
 const tokenFileArg = valueOf("--token-file");
 const every = valueOf("--every");
 const projectCmd = cmd === "project" ? rest[0] : null;
+const stagingCmd = ["status", "release", "discard"].includes(projectCmd);
+const stagingId = projectCmd === "release" || projectCmd === "discard" ? String(rest[1] ?? "") : null;
 const isDir = (p) => {
   try {
     return statSync(p).isDirectory();
@@ -104,13 +117,15 @@ if (
   tokenFileArg === "" ||
   (cmd !== "start" && tokenFileArg !== null) ||
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
-  (cmd === "project" && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
+  (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
+  (stagingCmd && projectArg !== null) ||
+  (stagingId !== null && !/^[0-9a-z][0-9a-z-]{0,63}$/.test(stagingId)) ||
   (every !== null && !(Number(every) >= 100)) ||
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
     "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
-      "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+      "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
 }
@@ -126,6 +141,18 @@ const pulled = (r) =>
     ...r.conflicts.map((c) => `[session-door] project: ${c.path} kept yours (${c.reason})`),
     ...(r.receipt && r.receipt !== "recorded" ? [`[session-door] project: the ledger did not take this pull's receipt: ${r.receipt}`] : []),
   ].join("\n");
+
+if (stagingCmd) {
+  try {
+    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId);
+    if (r.text) console.error(`[session-door] project: ${r.text}`);
+    console.log(JSON.stringify(r));
+    process.exit(projectCmd === "release" && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
+  } catch (e) {
+    console.error(`[session-door] project ${projectCmd}: ${e.message || e}`);
+    process.exit(e.status ? 1 : 2);
+  }
+}
 
 if (cmd === "project") {
   if (projectCmd === "pull") {

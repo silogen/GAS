@@ -62,7 +62,10 @@ import {
   buildModelAuthDenied,
   buildProjectLanded,
   buildProjectTransfer,
+  buildStagingEvent,
 } from "./tool_plane/sqlite_events.js";
+import { STAGING_INSTRUCTIONS, createStagingPlane } from "./staging_plane.js";
+import { stagingOn } from "../shared/turn_staging.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createLandingNotes } from "./landing_notes.js";
 import { createProjectDoor } from "./project_door.js";
@@ -215,6 +218,7 @@ import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_v
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
   ensureLeaseWorkspace,
+  safeLeaseId,
   stateRootFromAuditDb,
   tmpPath,
   workspacePath,
@@ -522,6 +526,30 @@ export function createUnifiedGateway({
     const child = turnLease && call.catalogAdmit?.authorities?.some((a) => a.mint && a.lease_id === lease);
     if (child || seeder.tracks(lease)) return seeder.ensure(call, { takeHead: false, keepSource: true });
     return null;
+  }
+  // GAS_TURN_STAGING=on: the turn's leases share a staging, and a release
+  // moves the work's head (gateway/staging_plane.js). The apply program
+  // runs as a call of the lease it brings up, on that lease's channel.
+  const staging =
+    stateRoot && stagingOn(env)
+      ? createStagingPlane({
+          stateRoot,
+          session: identity.session,
+          workRoot: () => (identity.lineageBound ? safeLeaseId(identity.lineage?.campaign_id || identity.lineage?.lease_id) : null),
+          currentTurn: () => currentTurn,
+          executor: sandboxing.executor,
+          leaseInfo: stagingLeaseInfo,
+          taint: () => (isTainted() ? taintSummary(identity.taint) : null),
+          runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
+          record: (kind, fields) =>
+            emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildStagingEvent(identity, kind, fields) }),
+          log,
+        })
+      : null;
+  // A lease of this turn, as staging needs it: its row's project, envelope and label.
+  function stagingLeaseInfo(leaseId) {
+    const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
+    return c ? { project: c.grant.project, envelope: c.lease.envelope ?? null, label: c.label } : null;
   }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
@@ -925,6 +953,11 @@ export function createUnifiedGateway({
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
+    try {
+      staging?.turnStarted(turn);
+    } catch (e) {
+      log(`staging: parking at turn ${turn} failed: ${e.message || e}`);
+    }
     if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
     // A previous approval or lease is not a decision on this prompt's check.
     const needsConfirmation = turnState.get(identity.session, turn)?.consult?.class === "confirm";
@@ -1885,6 +1918,50 @@ export function createUnifiedGateway({
     return routeTool(itemOf, authority);
   }
 
+  // GAS_TURN_STAGING=on, a turn with siblings: the lease an unnamed run or
+  // file call acts on. A read: the least privileged lease. A run: the least
+  // privileged writer of a `local` row, else the turn's own lease when it is
+  // the only writer. A write: the turn's own lease when it is the only
+  // writer, else the least privileged local writer; with a sibling of a
+  // `publish` row among the writers it is refused, so the call names a row.
+  // Null: as without staging. { refused, labels } or { pick }.
+  function stagingRoute(kind) {
+    const all = routeCandidates();
+    if (all.length <= 1) return null;
+    const writers = all.filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly");
+    const local = writers.filter((c) => c.grant.project === "local");
+    const publish = writers.filter((c) => c.grant.project !== "local");
+    const name = () => ({ refused: "name_a_row", labels: writers.map((c) => c.label).filter(Boolean) });
+    const onlyTurn = writers.length === 1 && writers[0].turn;
+    if (kind === "read") return leastPrivileged(all);
+    if (!writers.length || onlyTurn) return kind === "run" && local.length ? leastPrivileged(local) : null;
+    if (kind === "run") return local.length ? leastPrivileged(local) : name();
+    return publish.length ? name() : leastPrivileged(local);
+  }
+
+  // An unnamed run or file call on the session's own server, routed
+  // (stagingRoute): null to run as asked, { text } for a refusal, else
+  // { authority, route }.
+  async function stagedCallRoute(kind, authority, channelLeaseId) {
+    if (!staging || channelLeaseId || !(authority === undefined || authority === null || authority === "")) return null;
+    await ensureSession();
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    const r = stagingRoute(kind);
+    if (!r) return null;
+    if (r.refused) {
+      const rows = r.labels.length ? ` (${r.labels.join(", ")})` : "";
+      return {
+        text:
+          `[blocked] name_a_row: this turn holds more than one row this call could act under${rows}. ` +
+          "Give authority as the row to use: a local row's changes stay in its own copy; a publish row's commit to this turn's staging, " +
+          "which reaches the developer when you call release.\n",
+      };
+    }
+    if (r.pick.turn) return { authority: undefined, route: { by: "turn", label: r.pick.label } };
+    return { authority: r.pick.label, route: { by: "routed", label: r.pick.label } };
+  }
+
   // The web item a fetch acts under (gateway/web_fetch.js), routed: one that
   // lists the URL within its own limits (and trusts the page, in a tainted
   // session) if a lease holds one, else any, which refuses the URL.
@@ -2608,8 +2685,16 @@ export function createUnifiedGateway({
         onReceived: (work, dir) => registryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => landing.kept(kept),
+        stagedHead: staging ? (work) => staging.head(work) : null,
       })
     : null;
+  if (projectDoor && staging) {
+    projectDoor.staging = {
+      status: () => staging.status(),
+      release: (id) => staging.releaseById(id),
+      discard: (id) => staging.discard(id),
+    };
+  }
   if (doorConfig) {
     const onTerminal = Boolean(sandboxing.executor?.harnessLaunch?.tty);
     // One gateway is one session, and its work is bound for good: with the
@@ -3029,15 +3114,15 @@ export function createUnifiedGateway({
   // Arguments the tool cannot take are refused before anything is asked or run.
   // A read that stops at a file with other names in the workspace goes down it
   // once more, with each name judged as a read of its own.
-  async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+  async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined, route = null) {
     const call = compileFileCall(name, args);
     if (!call.ok) return { ran: false, mcpText: call.text, event: null };
-    const out = await runGoverned(call, execImpl, harness, authority, channelLeaseId);
+    const out = await runGoverned({ ...call, route }, execImpl, harness, authority, channelLeaseId);
     const names = alsoNamed(out);
     if (!names) return out;
     const named = compileFileCall(name, args, { alsoNamed: names });
     if (!named.ok) return { ...out, mcpText: named.text };
-    return runGoverned(named, execImpl, harness, authority, channelLeaseId);
+    return runGoverned({ ...named, route }, execImpl, harness, authority, channelLeaseId);
   }
 
   // `spec` is a run call ({ command }) or a compiled file call, which also
@@ -3248,7 +3333,12 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        const unseeded = unseededReason(await seedCall(call, turnLease));
+        if (spec.route && call.route?.by === "named") call.route = spec.route;
+        let unseeded = unseededReason(await seedCall(call, turnLease));
+        if (staging && !spec.stagingApply && !unseeded) {
+          const up = await staging.beforeCall(call.lineage.lease_id);
+          if (up?.refused) unseeded = `${up.refused}: ${up.why}`;
+        }
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.
@@ -3349,6 +3439,10 @@ export function createUnifiedGateway({
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
           if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
           await leaseCgroups?.release(out.event.lease_id);
+        }
+        if (staging && !spec.stagingApply && out.ran === true) {
+          const note = await staging.afterCall(out.event?.lease_id ?? call.lineage.lease_id);
+          if (note && typeof out.mcpText === "string") out = { ...out, mcpText: out.mcpText + note };
         }
         if (dcSession?.pairing) {
           out = await reportRun(out, {
@@ -3741,7 +3835,7 @@ export function createUnifiedGateway({
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
-    const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
+    const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" }, staging && !channelLeaseId ? { instructions: STAGING_INSTRUCTIONS } : undefined);
     const gasToolNames = [];
     const register = mcp.tool.bind(mcp);
     mcp.tool = (name, ...rest) => {
@@ -3773,20 +3867,48 @@ export function createUnifiedGateway({
           ),
       },
       async ({ command, authority }, extra) => {
+        const routed = await stagedCallRoute("run", authority, channelLeaseId);
+        if (routed?.text) return { content: [{ type: "text", text: routed.text }] };
         // Claude Code stamps each call with the id its PreToolUse hook also sees.
-        const out = await runTool(
-          command,
+        const out = await runGoverned(
+          { command, route: routed?.route ?? null },
           exec,
           {
             client: clientOf(mcp),
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
           },
-          authority,
+          routed ? routed.authority : authority,
           channelLeaseId,
         );
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (staging && !channelLeaseId) {
+      mcp.tool(
+        "release",
+        "Give the developer this turn's file changes: what publish rows committed to this turn's staging becomes the work's head, " +
+          "which the developer pulls. Call it before your final answer when you changed files they should get, and report its outcome: " +
+          "released, nothing_to_release, stale_base (the head moved on; its changes came into the staging: check again, then release again) " +
+          "or conflict (the same files changed on the head; nothing was released).",
+        {},
+        async () => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          return { content: [{ type: "text", text: staging.release() }] };
+        },
+      );
+      mcp.tool(
+        "adopt",
+        "Take on the staging an earlier turn left unreleased (parked) as this turn's, so you can finish and release it: " +
+          "the latest, or the one `id` names. Refused while this turn's own staging holds changes.",
+        { id: z.string().optional().describe("A parked staging's id; omit it for the latest.") },
+        async ({ id }) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          return { content: [{ type: "text", text: staging.adopt(id ?? null) }] };
+        },
+      );
+    }
     if (registryTool) {
       mcp.tool(
         "install_packages",
@@ -3831,6 +3953,8 @@ export function createUnifiedGateway({
     if (cfg.fileTools) {
       for (const def of fileToolDefinitions(roleHelp)) {
         mcp.tool(def.name, def.description, def.shape, { readOnlyHint: def.readOnly }, async ({ authority, ...args }, extra) => {
+          const routed = await stagedCallRoute(def.readOnly ? "read" : "write", authority, channelLeaseId);
+          if (routed?.text) return { content: [{ type: "text", text: routed.text }] };
           const out = await runFileTool(
             def.name,
             args,
@@ -3839,8 +3963,9 @@ export function createUnifiedGateway({
               client: clientOf(mcp),
               toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             },
-            authority,
+            routed ? routed.authority : authority,
             channelLeaseId,
+            routed?.route ?? null,
           );
           return { content: [{ type: "text", text: out.mcpText }] };
         });
@@ -4232,6 +4357,11 @@ export function createUnifiedGateway({
     for (const leaseId of keptTurns) retire(leaseId);
     keptTurns.clear();
     exported.clear();
+    try {
+      staging?.sessionEnding();
+    } catch (e) {
+      log("staging: parking at the session's end failed:", e.message || e);
+    }
     await serviceTool?.close().catch((e) => log("services close:", e.message || e));
     await door?.close().catch((e) => log("session door close:", e.message || e));
     leaseChannelDir = null;

@@ -1,0 +1,182 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+
+import { createStagingPlane } from "./staging_plane.js";
+
+function world(t, { leases = {}, live = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }) } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stateRoot = join(dir, "state");
+  const write = (lease, rel, text) => {
+    const p = join(stateRoot, lease, rel);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, text);
+  };
+  const events = [];
+  const released = [];
+  const applied = [];
+  let tainted = null;
+  let turn = 1;
+  const executor = {
+    holds: (id) => live.has(id),
+    fresh: (id) => !live.has(id),
+    syncLease: async (id) => sync(id),
+    release: async (id, opts) => {
+      released.push([id, opts.reason]);
+      live.delete(id);
+    },
+  };
+  const plane = createStagingPlane({
+    stateRoot,
+    session: "s1",
+    workRoot: () => "w1",
+    currentTurn: () => turn,
+    executor,
+    leaseInfo: (id) => leases[id] ?? null,
+    taint: () => tainted,
+    runApply: async (id, spec) => {
+      applied.push([id, spec]);
+      return apply(id, spec);
+    },
+    record: (kind, fields) => events.push([kind, fields]),
+  });
+  return {
+    plane,
+    stateRoot,
+    write,
+    read: (lease, rel) => (existsSync(join(stateRoot, lease, rel)) ? readFileSync(join(stateRoot, lease, rel), "utf8") : null),
+    events,
+    released,
+    applied,
+    live,
+    taint: (t) => (tainted = t),
+    nextTurn: () => (turn += 1),
+  };
+}
+
+const DEV = { project: "publish", envelope: "ExecuteLocal", label: "Development" };
+const TEST = { project: "local", envelope: "ExecuteLocal", label: "Testing" };
+const READ = { project: "local", envelope: "ReadOnly", label: "Investigation" };
+
+test("a lease that is not one of the turn's has no part in staging", async (t) => {
+  const w = world(t);
+  assert.equal(await w.plane.beforeCall("other"), null);
+  assert.equal(await w.plane.afterCall("other"), null);
+  assert.deepEqual(w.events, []);
+});
+
+test("the head comes from the first lease's copy; a local lease's change never commits", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  w.write("D", "a.txt", "a\n");
+  assert.equal(await w.plane.beforeCall("D"), null);
+  assert.equal(w.events[0][0], "head");
+  w.write("T", "a.txt", "a\n");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  w.write("T", "a.txt", "local\n");
+  assert.equal(await w.plane.afterCall("T"), null);
+  w.write("D", "a.txt", "dev\n");
+  assert.match(await w.plane.afterCall("D"), /committed 1 file/);
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(w.read("T", "a.txt"), "dev\n", "the staging's version replaces the local one it changed");
+  assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
+});
+
+test("a live lease is brought up through its inbox; an apply that fails refuses the call", async (t) => {
+  const live = new Set(["T"]);
+  let code = 0;
+  const w = world(t, { leases: { D: DEV, T: TEST }, live, apply: async () => ({ ran: true, result: { code } }) });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("T");
+  w.write("D", "a.txt", "dev\n");
+  w.write("D", "gone.txt", "x\n");
+  await w.plane.afterCall("D");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  const [[lease, spec]] = w.applied;
+  assert.equal(lease, "T");
+  const rel = spec.command.split(" ").at(-1);
+  const manifest = JSON.parse(readFileSync(join(w.stateRoot, "T", rel, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.writes.map((x) => x.path), ["a.txt", "gone.txt"]);
+  assert.equal(readFileSync(join(w.stateRoot, "T", rel, "files", manifest.writes[0].object), "utf8"), "dev\n");
+  assert.equal(w.read("T", "a.txt"), "a\n", "a live lease's host copy is never written");
+
+  rmSync(join(w.stateRoot, "D", "gone.txt"));
+  await w.plane.afterCall("D");
+  code = 2;
+  const refused = await w.plane.beforeCall("T");
+  assert.equal(refused.refused, "staging_not_brought_up");
+  assert.match(refused.why, /the apply program exited 2/);
+  assert.equal(w.events.at(-1)[0], "bring_up");
+  assert.match(w.events.at(-1)[1].refused, /exited 2/);
+  assert.equal(readdirSync(join(w.stateRoot, "T", "inbox", "staging")).length, 1, "one staging directory in the inbox at a time");
+});
+
+test("a live ReadOnly lease leaves the sandbox and is written on the host", async (t) => {
+  const live = new Set(["R"]);
+  const w = world(t, { leases: { D: DEV, R: READ }, live });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("R", "a.txt", "a\n");
+  await w.plane.beforeCall("R");
+  live.add("R");
+  w.write("D", "a.txt", "dev\n");
+  await w.plane.afterCall("D");
+  assert.equal(await w.plane.beforeCall("R"), null);
+  assert.deepEqual(w.released, [["R", "staging"]]);
+  assert.equal(w.read("R", "a.txt"), "dev\n");
+  assert.equal(w.applied.length, 0);
+});
+
+test("a commit whose sync-back fails is refused and said", async (t) => {
+  const live = new Set();
+  let ok = true;
+  const w = world(t, { leases: { D: DEV }, live, sync: () => (ok ? { ok: true } : { ok: false, reason: "export_escape" }) });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  live.add("D");
+  ok = false;
+  assert.match(await w.plane.afterCall("D"), /did not commit: .*\(export_escape\)/);
+  assert.deepEqual(w.events.at(-1), ["commit_refused", { lease_id: "D", staging_id: w.events.at(-1)[1].staging_id, reason: "not_synced" }]);
+});
+
+test("release is refused while the session is tainted, and a staging changed under taint stays refused", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.taint({ reasons: ["web_fetch"] });
+  w.write("D", "a.txt", "dev\n");
+  assert.match(await w.plane.afterCall("D"), /committed 1 file/);
+  assert.match(w.plane.release(), /^release_refused: the session read outside content/);
+  w.taint(null);
+  assert.match(w.plane.release(), /^release_refused: this staging was changed after the session read outside content/);
+  assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => f.reason), ["session_tainted", "tainted"]);
+  assert.equal(w.events.find(([k]) => k === "commit")[1].tainted, true);
+});
+
+test("the developer's status, release and discard", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  assert.equal(w.plane.status().generation, null);
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "dev\n");
+  await w.plane.afterCall("D");
+  w.nextTurn();
+  w.plane.turnStarted(2);
+  const [parked] = w.plane.status().stagings;
+  assert.deepEqual([parked.parked, parked.files, parked.open_here], [true, ["a.txt"], false]);
+  assert.equal(w.plane.releaseById("nope").outcome, "no_staging");
+  const r = w.plane.releaseById(parked.id);
+  assert.deepEqual([r.outcome, r.generation], ["released", 1]);
+  assert.equal(w.events.find(([k]) => k === "release")[1].by, "developer");
+  assert.equal(w.plane.head("w1").generation, 1);
+  assert.equal(w.plane.discard(parked.id).outcome, "discarded");
+  assert.deepEqual(w.plane.status().stagings, []);
+});
