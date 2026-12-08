@@ -80,11 +80,17 @@
 //   GET  /session/project/staging  with GAS_TURN_STAGING=on, the work's head
 //                         generation and its stagings (gateway/staging_plane.js):
 //                         { root, generation, stagings: [{ id, session, turn,
-//                         parked, open_here, base_generation, files, tainted }] }.
+//                         parked, open_here, base_generation, files, tainted }],
+//                         backups: [{ id, kind, lease_id, staging_id, turn, files,
+//                         tainted, at }] }.
 //   POST /session/project/staging/release  {"id": ...}: that staging onto the
 //                         head, as the release tool would (outcome, files, text).
 //   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
-//                         409 staging_off without GAS_TURN_STAGING=on; 404 no_staging.
+//   POST /session/project/staging/export   {"id": ...}: that backup's files
+//                         ({ path, exec, sha256, content (base64) } or
+//                         { path, deleted }); 413 too_large past 32 MiB.
+//                         409 staging_off without GAS_TURN_STAGING=on; 404
+//                         no_staging, no_backup.
 //                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
@@ -126,10 +132,10 @@
 // one answers on, a door its gateway left behind, it replaces. close() removes
 // the path only while it is still this door's socket.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -138,6 +144,7 @@ import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { readFrames, writeFrames } from "../shared/project_tree.js";
+import { safeTarget } from "../shared/turn_staging.js";
 
 const MAX_BODY = 1024;
 const DESK_BODY = 32 * 1024;
@@ -497,16 +504,34 @@ export function projectStaging(path) {
   return projectRequest(path, { method: "GET", route: "/session/project/staging", onResponse: jsonOf });
 }
 
-/** Releases (`action` "release") or discards ("discard") staging `id`. */
+/** Releases (`action` "release") or discards ("discard") staging `id`, or
+ *  exports ("export") backup `id`. */
 export function projectStagingAction(path, action, id) {
   const body = JSON.stringify({ id });
   return projectRequest(path, {
     method: "POST",
-    route: `/session/project/staging/${action === "discard" ? "discard" : "release"}`,
+    route: `/session/project/staging/${action === "discard" || action === "export" ? action : "release"}`,
     type: "application/json",
     send: (req) => req.end(body),
     onResponse: jsonOf,
   });
+}
+
+/** Writes an exported backup's files below `into` (created if missing):
+ *  each new, never through a link, each checked against its sha256. The
+ *  removed ones are not written. Returns the paths written. */
+export function writeBackup(into, files) {
+  mkdirSync(into, { recursive: true, mode: 0o755 });
+  const written = [];
+  for (const f of files) {
+    if (f.deleted) continue;
+    const bytes = Buffer.from(String(f.content ?? ""), "base64");
+    if (createHash("sha256").update(bytes).digest("hex") !== f.sha256) throw new Error(`${f.path}: content does not match its sha256`);
+    const target = safeTarget(into, f.path);
+    writeFileSync(target, bytes, { flag: "wx", mode: f.exec ? 0o755 : 0o644 });
+    written.push(f.path);
+  }
+  return written;
 }
 
 /** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not both. */
@@ -749,6 +774,7 @@ export function createSessionDoor({
     "/session/project/staging": "GET",
     "/session/project/staging/release": "POST",
     "/session/project/staging/discard": "POST",
+    "/session/project/staging/export": "POST",
   };
 
   async function handleStaging(req, url, reply) {
@@ -770,13 +796,18 @@ export function createSessionDoor({
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
     let r;
     try {
-      r = url.endsWith("/release") ? project.staging.release(id) : project.staging.discard(id);
+      if (url.endsWith("/release")) r = project.staging.release(id);
+      else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
+      else r = project.staging.discard(id);
     } catch (e) {
       log(`session ${identity.session}: project ${url} failed: ${e.message || e}`);
       return reply(409, { error: "staging_busy", detail: e.message || String(e) });
     }
     if (r.outcome === "no_work") return reply(409, { error: "no_work", detail: "the session has no work yet" });
     if (r.outcome === "no_staging") return reply(404, { error: "no_staging", detail: `no staging ${id}` });
+    if (r.outcome === "no_backup") return reply(404, { error: "no_backup", detail: `no backup ${id}` });
+    if (r.outcome === "too_large") return reply(413, { error: "too_large", detail: `backup ${id} holds ${r.bytes} bytes or more` });
+    if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
     return reply(200, r);
   }
 

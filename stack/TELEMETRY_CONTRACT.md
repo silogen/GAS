@@ -983,9 +983,28 @@ of the sorted paths), never names or content.
   true` when the session was tainted, which marks the staging.
 - `axis.staging.commit_refused`: it did not: `lease_id`, `staging_id`,
   `reason` (`changed_in_staging`: a path changed in the staging since the
-  lease's copy was brought up, with `files`, `digest` and `saved`, the id under
-  which the lease's versions are kept; `changed_during_commit`; `not_synced`:
-  the lease's files did not come back from the sandbox; `commit_failed`).
+  lease's copy was brought up, with `files`, `digest` and `saved`, the id of
+  the backup that keeps the lease's versions; `changed_during_commit`;
+  `not_synced`: the lease's files did not come back from the sandbox;
+  `commit_failed`).
+- `axis.staging.undo`: a call on a lease of a `local` row changed files its
+  copy was brought up to, and they were written back to those versions:
+  `lease_id`, `staging_id`, `backup` (the id that keeps the lease's
+  versions), `files`, `digest`, `via` (`host` or `inbox`, as for a bring-up),
+  and `tainted: true` when the session was tainted, which the backup keeps.
+  `refused` instead of `via` when they were not written back yet (they are
+  before that lease's next call): why, `not_synced` (the call's files did
+  not come back from the sandbox; no backup yet) or `undo_failed`.
+- `axis.staging.restore`: the `restore` tool put a backup into the turn's
+  staging: `staging_id`, `backup`, `kind` (`undo` or `refused_commit`),
+  `lease_id` (the lease of the `publish` row it was restored under),
+  `files`, `digest`, and `tainted: true` when the staging is marked by it.
+- `axis.staging.restore_refused`: `staging_id`, `backup`, `kind`,
+  `lease_id`, `reason` (`changed_in_staging`: the staging changed one of its
+  files since the backup, with `files` and `digest`; `missing_content`;
+  `no_staging`). A restore refused for its row (`not_a_publish_row`,
+  `row_not_held`, `no_publish_row`, `name_a_row`, `unknown_row`) or an
+  unknown backup is in the tool result only.
 - `axis.staging.release`: a release that moved the head or did not need to:
   `staging_id`, `by` (`agent`, the `release` tool, or `developer`, the
   session door), `outcome` (`released`, `nothing_to_release`, or `stale_base`:
@@ -1005,6 +1024,8 @@ of the sorted paths), never names or content.
   `staging_id`, `from_session`, `from_turn`, `files`, `digest`.
 - `axis.staging.discard`: the developer set a staging aside at the session
   door: `staging_id`, `by`, `files`, `digest`.
+- `axis.staging.export`: the developer took a backup's files at the session
+  door: `backup`, `kind`, `by` (`developer`), `files`, `digest`.
 
 With `GAS_TURN_STAGING=on`, an unnamed `run` or file call in a turn with
 siblings is routed as `route` on `axis.toolcall` says (`by: "routed"` and the

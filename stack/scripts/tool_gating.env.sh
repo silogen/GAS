@@ -65,11 +65,11 @@ if [ -n "${GAS_WEBSEARCH_KEY_FILE:-}" ]; then
   esac
 fi
 
-# GAS_TURN_STAGING=on: the gateway serves release and adopt
+# GAS_TURN_STAGING=on: the gateway serves release, adopt and restore
 # (gateway/staging_plane.js); without release a turn's changes never reach
 # the head the developer pulls.
 if [ "${GAS_TURN_STAGING:-off}" = on ]; then
-  for _t in mcp__axis__release mcp__axis__adopt; do
+  for _t in mcp__axis__release mcp__axis__adopt mcp__axis__restore; do
     case ",$AXIS_ALLOWED_TOOLS," in
       *",$_t,"*) ;;
       *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$_t" ;;

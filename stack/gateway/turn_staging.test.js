@@ -195,7 +195,13 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     const apply = events("axis.toolcall").find((e) => e.attributes["tool.name"] === "staging_apply");
     assert.equal(apply?.lease_id, testing, "the apply program ran as a call of that lease, on the ledger");
 
-    assert.match(await call("run", { command: "write scratch.txt local only" }), /^(?![\s\S]*\[staging\])/, "a local row's change does not commit");
+    assert.match(await call("run", { command: "write scratch.txt local only" }), /^(?![\s\S]*\[staging\])/, "a local row's new file stays in its lease");
+    const undone = await call("run", { command: "write src/a.txt from testing" });
+    assert.match(undone, /\[staging\] this call ran under a local row \(Testing\): its changes to 1 of the work's file\(s\) were undone \(src\/a\.txt\)/);
+    assert.equal(events("axis.staging.undo").at(-1).via, "inbox");
+    assert.equal(events("axis.staging.undo").at(-1).lease_id, testing);
+    const reread = await call("run", { command: "read src/a.txt" });
+    assert.ok(reread.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the undo wrote the staging's version back in the sandbox");
 
     const released = await call("release");
     assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
@@ -261,15 +267,26 @@ test("host AXIS: once the work is revoked, the agent's release is refused and th
   }, { sandbox: false });
 });
 
-test("host AXIS: an unnamed run that changes the work's files on the local row is told to make them under the publish row", async () => {
-  await world(async ({ gw, call, events }) => {
+test("host AXIS: a local row's write is undone and kept; restore puts it in under the publish row, and release lands it", async () => {
+  await world(async ({ gw, call, events, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
-    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
-    const out = await call("run", { command: "write a.txt from sed" });
-    assert.equal(events("axis.toolcall").at(-1).lease_id, leaseOf(gw, "Testing"));
-    assert.match(out, /\[staging\] GAS ran this under Testing, a local row, and it changed 1 file\(s\) of the work: a\.txt\. .*make them again with authority "Development"\./);
-    assert.doesNotMatch(await call("run", { command: "write a.txt named", authority: "Testing" }), /\[staging\]/, "a call that names its row is not told");
+    const dev = leaseOf(gw, "Development");
+    await call("run", { command: "write a.txt base", authority: "Development" });
     assert.match(await call("release"), /^released: 1 file/);
+    const out = await call("run", { command: "write a.txt from testing", authority: "Testing" });
+    assert.match(out, /were undone \(a\.txt\)/);
+    const id = /backup (b[0-9a-z-]+)/.exec(out)[1];
+    assert.match(out, new RegExp(`restore\\(backup="${id}", authority="Development"\\)`));
+    assert.equal(events("axis.staging.undo").at(-1).via, "host");
+
+    assert.match(await call("restore", { backup: id, authority: "Testing" }), /^restore_refused: not_a_publish_row/);
+    assert.match(await call("restore", { backup: id, authority: "Nope" }), /^restore_refused: unknown_row/);
+    assert.match(await call("restore", { backup: "bnone" }), /^restore_refused: no backup bnone/);
+    assert.match(await call("restore", { backup: id }), /^restored: backup \S+ is in this turn's staging under Development: 1 file\(s\): a\.txt/);
+    assert.match(await call("release"), /^released: 1 file\(s\) are now the work's head \(generation 2\)/);
+    assert.equal(headFile("a.txt"), "from testing\n");
+    assert.equal(events("axis.staging.restore").at(-1).lease_id, dev);
+    assert.doesNotMatch(JSON.stringify(events("axis.staging.undo")), /a\.txt/, "digests, never names");
   }, { sandbox: false });
 });
 
@@ -279,6 +296,7 @@ test("flag off: no release tool, no staging events, and the head pointer moves a
     const tools = (await client.listTools()).tools.map((t) => t.name);
     assert.equal(tools.includes("release"), false);
     assert.equal(tools.includes("adopt"), false);
+    assert.equal(tools.includes("restore"), false);
     const out = await call("run", { command: "write a.txt one", authority: "Development" });
     assert.doesNotMatch(out, /\[staging\]/);
     for (const kind of ["head", "bring_up", "commit"]) assert.equal(events(`axis.staging.${kind}`).length, 0);

@@ -666,7 +666,7 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   assert.ok(!flag(defaultArgv(["GAS_FILE_TOOLS=off"]), "--allowedTools").includes("mcp__axis__read"), "--env GAS_FILE_TOOLS=off: as the gateway serves");
   assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
   assert.ok(!flag(argv, "--allowedTools").includes("mcp__axis__release"));
-  for (const t of ["mcp__axis__release", "mcp__axis__adopt"]) {
+  for (const t of ["mcp__axis__release", "mcp__axis__adopt", "mcp__axis__restore"]) {
     assert.ok(flag(defaultArgv(["GAS_TURN_STAGING=on"]), "--allowedTools").includes(t), `--env GAS_TURN_STAGING=on: ${t}`);
   }
   assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");

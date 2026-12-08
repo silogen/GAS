@@ -479,7 +479,14 @@ says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
 With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
 staging copy of the work. A call on a lease of a `publish` row commits what it
 changed into the staging; a path the staging changed since that lease's copy
-was brought up refuses the commit, and the lease's versions are kept. Before
+was brought up refuses the commit, and the lease's versions are kept as a
+backup. A call on a lease of a `local` row has its changes to the staging's
+files written back after it, and kept as a backup; files it made that the
+staging does not hold (test output, a scratch file) stay in that lease. The
+agent's `restore` puts a backup into the staging under a `publish` row of the
+turn, unless the staging changed one of its files since, and
+`session_door.mjs project backup ID --into DIR` writes one into a new
+directory for the developer. Before
 each call, a lease is brought up to the staging: on the host, or, while it is
 live in the sandbox, through its `inbox/staging/` and a fixed program run as a
 call of that lease. Dependencies, caches, build output (`node_modules`,

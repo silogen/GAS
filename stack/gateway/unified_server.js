@@ -541,6 +541,7 @@ export function createUnifiedGateway({
           executor: sandboxing.executor,
           leaseInfo: stagingLeaseInfo,
           taint: () => (isTainted() ? taintSummary(identity.taint) : null),
+          publishRows: () => publishWriters().map((c) => c.label).filter(Boolean),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
           record: (kind, fields) =>
@@ -552,13 +553,6 @@ export function createUnifiedGateway({
   function stagingLeaseInfo(leaseId) {
     const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
     return c ? { project: c.grant.project, envelope: c.lease.envelope ?? null, label: c.label } : null;
-  }
-  // The labels of this turn's writers of a publish row.
-  function stagingPublishRows() {
-    if (!identity.turnLeaseId) return [];
-    return routeCandidates()
-      .filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly" && c.grant.project !== "local" && c.label)
-      .map((c) => c.label);
   }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
@@ -1950,6 +1944,24 @@ export function createUnifiedGateway({
     return publish.length ? name() : leastPrivileged(local);
   }
 
+  // The turn's leases of a `publish` row that may write.
+  function publishWriters() {
+    return routeCandidates().filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly" && c.grant.project !== "local");
+  }
+
+  // The lease a restore commits under: the publish row it names, else the
+  // turn's only one. { pick } or { refused, labels? }.
+  function restoreLease(authority) {
+    const omitted = authority === undefined || authority === null || authority === "";
+    const row = omitted ? null : namedRow(gatewayCatalog, authority);
+    if (!omitted && !row) return { refused: "unknown_row" };
+    if (row && row.project === "local") return { refused: "not_a_publish_row" };
+    const fit = publishWriters().filter((c) => !row || c.label === row.label);
+    if (!fit.length) return { refused: row ? "row_not_held" : "no_publish_row" };
+    if (fit.length > 1) return { refused: "name_a_row", labels: fit.map((c) => c.label).filter(Boolean) };
+    return { pick: fit[0] };
+  }
+
   // An unnamed run or file call on the session's own server, routed
   // (stagingRoute): null to run as asked, { text } for a refusal, else
   // { authority, route }.
@@ -2704,6 +2716,7 @@ export function createUnifiedGateway({
       status: () => staging.status(),
       release: (id) => staging.releaseById(id),
       discard: (id) => staging.discard(id),
+      exportBackup: (id) => staging.exportBackup(id),
     };
   }
   if (doorConfig) {
@@ -3452,10 +3465,7 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (staging && !spec.stagingApply && out.ran === true) {
-          const note = await staging.afterCall(
-            out.event?.lease_id ?? call.lineage.lease_id,
-            call.route?.by === "routed" || call.route?.by === "turn" ? { unnamed: true, publish: stagingPublishRows() } : {},
-          );
+          const note = await staging.afterCall(out.event?.lease_id ?? call.lineage.lease_id);
           if (note && typeof out.mcpText === "string") out = { ...out, mcpText: out.mcpText + note };
         }
         if (dcSession?.pairing) {
@@ -3922,6 +3932,33 @@ export function createUnifiedGateway({
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
           return { content: [{ type: "text", text: staging.adopt(id ?? null, identity.turnLeaseId ?? null) }] };
+        },
+      );
+      mcp.tool(
+        "restore",
+        "Put a backup GAS kept into this turn's staging, under a publish row: the changes a local row's call made (undone after it) " +
+          "or a refused commit's versions. Refused when the staging changed one of its files since the backup. " +
+          "Your leases get the files at their next call; call release to give them to the developer.",
+        {
+          backup: z.string().describe("The backup's id, as a call's result gave it."),
+          authority: z.string().optional().describe("The publish row to restore under; omit it when this turn holds one."),
+        },
+        async ({ backup, authority }) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          const r = restoreLease(authority);
+          if (r.refused) {
+            const rows = r.labels?.length ? ` (${r.labels.join(", ")})` : "";
+            const why = {
+              unknown_row: `${authority} is not a row of the catalog`,
+              not_a_publish_row: `${authority} is a local row; its changes never reach the project`,
+              row_not_held: `this turn holds no lease of ${authority}`,
+              no_publish_row: "this turn holds no publish row",
+              name_a_row: `this turn holds more than one publish row${rows}; give authority`,
+            }[r.refused];
+            return { content: [{ type: "text", text: `restore_refused: ${r.refused}: ${why}.` }] };
+          }
+          return { content: [{ type: "text", text: staging.restore(backup, { lease_id: r.pick.lease_id, label: r.pick.label }) }] };
         },
       );
     }

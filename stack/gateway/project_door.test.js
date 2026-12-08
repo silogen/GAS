@@ -9,6 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import {
   reportProjectLanded,
   sendProject,
   sessionDoorFromEnv,
+  writeBackup,
 } from "./session_door.js";
 import { openRepository } from "../shared/project_memory.js";
 import { createLandingNotes } from "./landing_notes.js";
@@ -438,6 +440,21 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
     status: () => ({ root: ROOT, generation: head?.generation ?? null, stagings: [{ id: "s1", parked: true, files: ["a.txt"] }] }),
     release: (id) => (asked.push(["release", id]), id === "s1" ? { outcome: "released", generation: 2, files: ["a.txt"], text: "released" } : { outcome: "no_staging" }),
     discard: (id) => (asked.push(["discard", id]), { outcome: "discarded", files: [] }),
+    exportBackup: (id) => {
+      asked.push(["export", id]);
+      if (id === "bbig") return { outcome: "too_large", bytes: 40 << 20 };
+      if (id !== "b1") return { outcome: "no_backup" };
+      const content = Buffer.from("kept\n");
+      return {
+        outcome: "exported",
+        id,
+        kind: "undo",
+        files: [
+          { path: "src/a.txt", exec: false, sha256: createHash("sha256").update(content).digest("hex"), content: content.toString("base64") },
+          { path: "gone.txt", deleted: true },
+        ],
+      };
+    },
   };
   await withProject(
     t,
@@ -498,10 +515,23 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
       await assert.rejects(projectStagingAction(door, "release", "s9"), (e) => e.status === 404 && e.code === "no_staging");
       await assert.rejects(projectStagingAction(door, "discard", "../x"), (e) => e.status === 400 && e.code === "bad_body");
       assert.equal((await projectStagingAction(door, "discard", "s1")).outcome, "discarded");
+
+      const x = await projectStagingAction(door, "export", "b1");
+      const into = join(dir, "backup-b1");
+      assert.deepEqual(writeBackup(into, x.files), ["src/a.txt"]);
+      assert.equal(readFileSync(join(into, "src/a.txt"), "utf8"), "kept\n");
+      assert.equal(existsSync(join(into, "gone.txt")), false);
+      assert.throws(() => writeBackup(into, x.files), /EEXIST/, "never over a file");
+      assert.throws(() => writeBackup(join(dir, "bad"), [{ ...x.files[0], content: Buffer.from("other\n").toString("base64") }]), /does not match its sha256/);
+      assert.throws(() => writeBackup(join(dir, "bad"), [{ ...x.files[0], path: "../escape.txt" }]), /not a relative path/);
+      assert.equal(existsSync(join(dir, "escape.txt")), false);
+      await assert.rejects(projectStagingAction(door, "export", "b9"), (e) => e.status === 404 && e.code === "no_backup");
+      await assert.rejects(projectStagingAction(door, "export", "bbig"), (e) => e.status === 413 && e.code === "too_large");
       as(1002);
       await assert.rejects(projectStaging(door), (e) => e.status === 403 && e.code === "session_belongs_to_another_user");
       await assert.rejects(projectStagingAction(door, "release", "s1"), (e) => e.status === 403);
-      assert.deepEqual(asked, [["release", "s1"], ["release", "s9"], ["discard", "s1"]]);
+      await assert.rejects(projectStagingAction(door, "export", "b1"), (e) => e.status === 403);
+      assert.deepEqual(asked, [["release", "s1"], ["release", "s9"], ["discard", "s1"], ["export", "b1"], ["export", "b9"], ["export", "bbig"]]);
     },
     { stagedHead: () => head, staging },
   );

@@ -95,13 +95,91 @@ test("a commit over a path the staging changed since the lease's copy is refused
   const refused = store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) });
   assert.deepEqual(refused.refused, ["a.txt"]);
   assert.equal(refused.reason, "changed_in_staging");
-  assert.match(refused.saved, /^r/);
+  assert.match(refused.saved, /^b/);
+  const kept = store.getBackup(refused.saved);
+  assert.equal(kept.kind, "refused_commit");
+  assert.equal(kept.lease_id, "l2");
+  assert.deepEqual(Object.keys(kept.files).sort(), ["a.txt", "b.txt"]);
+  assert.equal(readFileSync(store.objectPath(kept.files["a.txt"].sha256), "utf8"), "from l2\n");
+  assert.equal(readFileSync(store.objectPath(kept.base["a.txt"].sha256), "utf8"), "from l1\n");
   const s = store.get(st.id);
   assert.equal(readFileSync(store.objectPath(s.files["a.txt"].sha256), "utf8"), "from l1\n");
   assert.deepEqual(store.changes(s), ["a.txt"]);
   // The same change as the staging's is no conflict.
   write(l2, "a.txt", "from l1\n");
   assert.deepEqual(store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) }).committed, ["a.txt", "b.txt"]);
+});
+
+test("undo: a local lease's changes to the staging's files are written back and kept; its own new files stay", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "local edit\n");
+  rmSync(join(l1, "b.txt"));
+  write(l1, "coverage/out.json", "{}\n");
+  const after = await scanSelected(l1);
+  const plan = store.undoPlan(have, after);
+  assert.deepEqual(plan.writes.map((w) => w.path), ["a.txt", "b.txt"]);
+  assert.deepEqual(plan.deletes, []);
+
+  const b = store.backupLease(st.id, { lease: "l1", dir: l1, paths: plan.writes.map((w) => w.path) });
+  assert.equal(b.kind, "undo");
+  assert.equal(readFileSync(store.objectPath(b.files["a.txt"].sha256), "utf8"), "local edit\n");
+  assert.equal(b.files["b.txt"], null);
+  assert.equal(b.tainted, null);
+  store.applyTo(l1, plan);
+  assert.equal(readFileSync(join(l1, "a.txt"), "utf8"), "a\n");
+  assert.equal(readFileSync(join(l1, "b.txt"), "utf8"), "b\n");
+  assert.equal(readFileSync(join(l1, "coverage/out.json"), "utf8"), "{}\n");
+  assert.deepEqual(changedPaths(have, await scanSelected(l1)), ["coverage/out.json"]);
+  assert.deepEqual(store.backups().map((x) => x.id), [b.id]);
+  assert.equal(store.getBackup("../x"), null);
+});
+
+test("restore: a backup's versions into the staging where it still holds them, carrying the backup's taint", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "kept\n");
+  rmSync(join(l1, "b.txt"));
+  const b = store.backupLease(st.id, { lease: "l1", dir: l1, paths: ["a.txt", "b.txt"] });
+  store.applyTo(l1, store.undoPlan(have, await scanSelected(l1)));
+
+  const r = store.restore(st.id, b.id, { lease: "dev" });
+  assert.deepEqual(r.restored, ["a.txt", "b.txt"]);
+  assert.equal(r.tainted, false);
+  const s = store.get(st.id);
+  assert.equal(readFileSync(store.objectPath(s.files["a.txt"].sha256), "utf8"), "kept\n");
+  assert.equal(s.files["b.txt"], undefined);
+  assert.deepEqual(store.restore(st.id, b.id, { lease: "dev" }).restored, []);
+  assert.equal(store.restore(st.id, "bnone", { lease: "dev" }).refused, "no_backup");
+
+  // A path the staging changed since, to something else, refuses the whole restore.
+  const st2 = store.open({ session: "s", turn: 2 });
+  const l2 = lease("l2", { "a.txt": "a\n", "b.txt": "b\n" });
+  const have2 = await scanSelected(l2);
+  write(l2, "a.txt", "other\n");
+  store.commit(st2.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) });
+  const moved = store.restore(st2.id, b.id, { lease: "dev" });
+  assert.equal(moved.refused, "changed_in_staging");
+  assert.deepEqual(moved.files, ["a.txt"]);
+  assert.equal(readFileSync(store.objectPath(store.get(st2.id).files["a.txt"].sha256), "utf8"), "other\n");
+
+  // A backup taken under taint marks the staging it is restored into.
+  const st3 = store.open({ session: "s", turn: 3 });
+  const l3 = lease("l3", { "a.txt": "a\n", "b.txt": "b\n" });
+  write(l3, "a.txt", "tainted edit\n");
+  const tb = store.backupLease(st3.id, { lease: "l3", dir: l3, paths: ["a.txt"], taint: { reason: "web_fetch" } });
+  assert.deepEqual(tb.tainted, { reason: "web_fetch" });
+  const tr = store.restore(st3.id, tb.id, { lease: "dev" });
+  assert.equal(tr.tainted, true);
+  assert.equal(store.release(st3.id).outcome, "tainted");
+  store.park(st3.id);
+  assert.equal(store.restore(st3.id, tb.id, { lease: "dev" }).refused, "no_staging");
 });
 
 test("release after the head moved: other paths come in (stale_base), the same path is a conflict", async (t) => {

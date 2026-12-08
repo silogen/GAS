@@ -277,14 +277,14 @@ test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only the g
   assert.deepEqual(r.stdout.trim().split("\n"), [SERVED, "--bare"]);
 });
 
-test("tool_gating.env.sh: GAS_TURN_STAGING=on allows release and adopt, which the gateway then serves", { skip: !haveBash && "no bash" }, () => {
+test("tool_gating.env.sh: GAS_TURN_STAGING=on allows release, adopt and restore, which the gateway then serves", { skip: !haveBash && "no bash" }, () => {
   const probe = 'printf "%s\\n" "$AXIS_ALLOWED_TOOLS"';
   const off = gating(probe);
   assert.equal(off.status, 0, off.stderr);
   assert.equal(off.stdout.trim(), SERVED);
   const on = gating(probe, { GAS_TURN_STAGING: "on" });
   assert.equal(on.status, 0, on.stderr);
-  assert.equal(on.stdout.trim(), `${SERVED},mcp__axis__release,mcp__axis__adopt`);
+  assert.equal(on.stdout.trim(), `${SERVED},mcp__axis__release,mcp__axis__adopt,mcp__axis__restore`);
   const again = gating(probe, { GAS_TURN_STAGING: "on", AXIS_ALLOWED_TOOLS: "mcp__axis__run,mcp__axis__release" });
   assert.equal(again.stdout.trim().split(",").filter((t) => t === "mcp__axis__release").length, 1, "listed once");
 });

@@ -464,7 +464,21 @@ export function buildWorkspaceSeed(identity, seed) {
  *  staging released onto the head or refused (release, release_refused),
  *  parked, adopted or discarded. Counts, generations and digests of paths,
  *  never names or content. */
-export const STAGING_EVENTS = Object.freeze(["head", "bring_up", "commit", "commit_refused", "release", "release_refused", "park", "adopt", "discard"]);
+export const STAGING_EVENTS = Object.freeze([
+  "head",
+  "bring_up",
+  "commit",
+  "commit_refused",
+  "undo",
+  "restore",
+  "restore_refused",
+  "release",
+  "release_refused",
+  "park",
+  "adopt",
+  "discard",
+  "export",
+]);
 export function buildStagingEvent(identity, kind, fields) {
   if (!STAGING_EVENTS.includes(kind)) throw new Error(`not a staging event: ${kind}`);
   const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
