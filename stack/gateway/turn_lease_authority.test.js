@@ -292,13 +292,14 @@ test("a turn that ends sets its unused siblings aside, and names them in axis.tu
 });
 
 test("a set-aside sibling ends when GAS_LEASE_ASIDE_S passes", async () => {
-  await withReplay({ GAS_LEASE_ASIDE_S: "0.05" }, async ({ gw, turn, state, ask }) => {
+  // Long enough that a loaded machine still sees the sibling set aside, not yet ended.
+  await withReplay({ GAS_LEASE_ASIDE_S: "1" }, async ({ gw, turn, state, ask }) => {
     await turn("investigate the bug and run the tests");
     const testing = rowOf(gw, "Testing").lease_id;
     await ask(LEAD_ONLY);
     await turn("just read the logs");
     assert.equal(state(testing), "ACTIVE");
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 1500));
     assert.equal(state(testing), "DRAINING");
     await ask(BOTH);
     await turn("now run the tests again");
