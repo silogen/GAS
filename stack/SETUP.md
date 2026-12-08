@@ -118,7 +118,11 @@ connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/
 **DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. Keep `$DEFENSECLAW_HOME` on local
+disk: on an NFS home its audit store is slow enough that DefenseClaw misses
+GAS's 2000 ms limit and the connector refuses every command (the README's
+DefenseClaw paragraph names a directory that passes the permission check).
+The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;

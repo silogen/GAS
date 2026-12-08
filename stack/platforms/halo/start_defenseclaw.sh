@@ -47,6 +47,7 @@ set -uo pipefail
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HALO_DIR/env.sh"
 source "$HALO_DIR/versions.env"
+source "$HALO_DIR/netfs.sh"
 DC_PORT="${DC_PORT:-18970}"
 DC_GUARDRAIL_PORT="${DC_GUARDRAIL_PORT:-$((DC_PORT + 1))}"
 DC_RULE_PACK="${DC_RULE_PACK:-amd}"
@@ -140,9 +141,14 @@ PY
 }
 
 # DefenseClaw refuses a data directory with any group- or other-writable
-# ancestor not owned by root.
+# ancestor not owned by root. A directory on a network filesystem passes that
+# check but not the next one: DefenseClaw keeps its audit store in it, and
+# when that is slow DefenseClaw answers after GAS's limit
+# (DEFENSECLAW_TIMEOUT_MS, 2000 ms), and GAS refuses every command. That is a
+# warning, not a refusal: GAS does not enforce where the directory is, and a
+# fast NFS server works.
 check_perms(){ # read-only
-  local d
+  local d fs
   if [ -d "$DEFENSECLAW_HOME" ]; then d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
   else d="$(dirname "$DEFENSECLAW_HOME")"; while [ ! -d "$d" ]; do d="$(dirname "$d")"; done; d="$(cd "$d" && pwd -P)"; fi
   while [ "$d" != / ]; do
@@ -151,6 +157,10 @@ check_perms(){ # read-only
     fi
     d="$(dirname "$d")"
   done
+  if fs="$(netfs_type "$DEFENSECLAW_HOME")"; then
+    echo "warning: DEFENSECLAW_HOME ($DEFENSECLAW_HOME) is on a network filesystem ($fs). DefenseClaw's audit store is slow there, and when DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000 ms) GAS refuses every command. Put it on local disk, for example DEFENSECLAW_HOME=/var/tmp/\$USER-defenseclaw (the permission check skips directories root owns, like /var/tmp)." >&2
+  fi
+  return 0
 }
 preflight(){
   umask 077
@@ -285,7 +295,13 @@ if [ "${1:-}" = "--smoke" ]; then
   echo "  git push --force origin main -> ${force:-<no answer>}  (AMD pack, held when DC_HILT=true)"
   want_force=alert; [ "$DC_HILT" = true ] && want_force=confirm
   [ "$safe" = allow ] && [ "$key" = block ] && [ "$ledger" = block ] && [ "$force" = "$want_force" ] \
-    || { echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2; exit 1; }
+    || {
+      echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2
+      if [ -z "$safe" ] || [ -z "$key" ] || [ -z "$ledger" ] || [ -z "$force" ]; then
+        echo "  at least one call got no answer (it timed out or was refused; log: $LOG). A DEFENSECLAW_HOME on a network filesystem is a common cause: see --check-perms." >&2
+      fi
+      exit 1
+    }
   echo "  DEFENSECLAW OK"; exit 0
 fi
 

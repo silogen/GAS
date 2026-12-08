@@ -41,6 +41,16 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 mkdir -p "$OUT"
 
+# docker builds the kernel and rootfs in containers that bind-mount this tree.
+# A docker daemon that runs as root usually cannot read an NFS home (root is
+# mapped to nobody), and the build stops with "mkdir ...: permission denied".
+# Rootless podman reads it as the user. A warning, not a refusal: an export
+# that does not squash root works.
+source "$HALO_DIR/netfs.sh"
+if [ -z "$GAS_PREBUILT" ] && ! docker --version 2>/dev/null | grep -qi podman && fs="$(netfs_type "$SBX")"; then
+  say "warning: this checkout is on a network filesystem ($fs). docker's daemon usually cannot bind-mount it, and the kernel build then stops with 'mkdir ...: permission denied'. If it does, clone to local disk (for example /scratch/\$USER) and run ./install.sh again."
+fi
+
 # The rootfs Containerfile names its base by short name (ubuntu:24.04). Docker
 # finds it on Docker Hub; podman only through a search registry, and stock
 # Ubuntu 24.04 configures none. Then these builds, and only they, get docker.io.

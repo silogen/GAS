@@ -311,7 +311,9 @@ and a suggested fix.
   A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
   run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
-  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home, if that
+  is local disk. On an NFS home DefenseClaw's audit store is too slow and the gateway refuses every command:
+  use a directory under a root-owned local path, such as `/var/tmp/$USER-defenseclaw`.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

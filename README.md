@@ -99,6 +99,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, npm, Hugging Face, and crates.io from a clone | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| a clone on local disk, not an NFS home (docker only) | the microVM build from a clone | clone under `/scratch/$USER` or another local path; docker's daemon usually cannot bind-mount an NFS home, and `install.sh` warns when it sees one |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install a release
@@ -341,6 +342,14 @@ Claude Code hook records its verdict next to each tool call (see the
 DefenseClaw refuses a data directory with a group- or other-writable parent,
 `$HOME` included: `chmod go-w ~`, or set `DEFENSECLAW_HOME` elsewhere.
 `install.sh` checks this, and skips DefenseClaw if it fails.
+Keep `DEFENSECLAW_HOME` on local disk, not on a network filesystem such as an
+NFS home: DefenseClaw keeps its audit store there, and when that is slow
+DefenseClaw answers after GAS's limit (`DEFENSECLAW_TIMEOUT_MS`, 2000 ms), and
+GAS refuses every command. `start_defenseclaw.sh` warns when it sees NFS or
+SMB. If `$HOME` is on NFS and `/scratch` is group-writable, a directory under
+a root-owned local path passes the permission check, for example
+`DEFENSECLAW_HOME=/var/tmp/$USER-defenseclaw`; the check skips directories root
+owns, so nobody has to loosen a shared one.
 
 **Session microVM.** `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/isolation_sandbox/scripts/e2e-firecracker.sh`
 boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
