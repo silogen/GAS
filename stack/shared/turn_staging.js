@@ -15,7 +15,13 @@
 // objects/. A publish lease commits into it after each call, path by path:
 // a path commits only while the staging still holds what that lease's copy
 // was brought up to (its tracked version), else the commit is refused whole
-// and the lease's versions are kept under refused/.
+// and the lease's versions are kept as a backup.
+//
+// A local lease's changes to the staging's files are undone after each call
+// (undoPlan) and kept as a backup; files the staging does not hold stay in
+// the lease. A backup records the staging's versions when it was taken
+// (base); restore puts its versions into a staging only where that staging
+// still holds them, and carries the backup's taint into it.
 //
 // Release: nothing changed gives nothing_to_release. Head still at the base
 // generation: the staging's changes land, the generation goes up. Head moved
@@ -31,7 +37,7 @@
 //   <root>/<work>/head/state.json, head/tree/   the head
 //   <root>/<work>/turns/<id>.json               each staging
 //   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
-//   <root>/<work>/refused/<id>.json             a refused commit's versions
+//   <root>/<work>/backups/<id>.json             a refused commit's or an undone call's versions
 //   <root>/<work>/objects/<xx>/<sha256>         content
 // A lock directory serializes releases between gateways sharing the work.
 
@@ -189,6 +195,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return join(base, "turns", `${id}.json`);
   };
   const leasePath = (lease) => join(base, "leases", `${lease}.json`);
+  const backupPath = (id) => {
+    if (!ID.test(String(id))) throw new Error(`not a backup id: ${id}`);
+    return join(base, "backups", `${id}.json`);
+  };
   const objectPath = (sha) => {
     if (!SHA.test(String(sha))) throw new Error(`not a sha256: ${sha}`);
     return join(base, "objects", sha.slice(0, 2), sha);
@@ -398,8 +408,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return t;
   }
 
-  function track(lease, stagingId, files) {
-    writeJson(leasePath(lease), { lease_id: lease, staging_id: stagingId, files, at: now() });
+  /** `unsynced`: a local lease's call whose files did not come back, so
+   *  what it changed is not known yet. */
+  function track(lease, stagingId, files, { unsynced = false } = {}) {
+    writeJson(leasePath(lease), { lease_id: lease, staging_id: stagingId, files, at: now(), ...(unsynced ? { unsynced: true } : {}) });
   }
 
   /** What bringing a copy at `have` up to the staging writes and removes. */
@@ -411,6 +423,87 @@ export function createStagingStore({ root, work, now = Date.now }) {
       else deletes.push(rel);
     }
     return { writes, deletes };
+  }
+
+  /** What undoing a local lease's call writes: each file of `have` (what
+   *  its copy was brought up to) that `now` changed or removed. Files `have`
+   *  does not hold are the lease's own and stay. */
+  function undoPlan(have, now) {
+    const writes = [];
+    for (const rel of Object.keys(have).sort()) if (!sameFile(have[rel], now[rel])) writes.push({ path: rel, ...have[rel] });
+    return { writes, deletes: [] };
+  }
+
+  /** A backup of `files` ({ rel: entry | null }, null for a removed file),
+   *  with the versions `state` held of them then. */
+  function saveBackup(kind, state, { lease, files, taint = null }) {
+    const id = `b${now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    const record = {
+      id,
+      kind,
+      work,
+      staging_id: state.id,
+      session: state.session,
+      turn: state.turn,
+      lease_id: lease,
+      files,
+      base: Object.fromEntries(Object.keys(files).map((rel) => [rel, state.files[rel] ?? null])),
+      tainted: state.tainted ?? taint ?? null,
+      at: now(),
+    };
+    writeJson(backupPath(id), record);
+    return record;
+  }
+
+  /** A backup of what a local lease's call left at `paths` below `dir`,
+   *  before they are undone. */
+  function backupLease(id, { lease, dir, paths, taint = null }) {
+    const state = get(id);
+    if (!state) throw new Error(`no staging ${id}`);
+    const files = {};
+    for (const rel of paths) files[rel] = putFile(join(dir, rel));
+    return saveBackup("undo", state, { lease, files, taint });
+  }
+
+  function getBackup(id) {
+    return ID.test(String(id)) ? readJson(backupPath(id)) : null;
+  }
+
+  function backups() {
+    let names = [];
+    try {
+      names = readdirSync(join(base, "backups")).filter((n) => n.endsWith(".json"));
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    return names.map((n) => readJson(join(base, "backups", n))).filter(Boolean).sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * A backup's versions into the open staging `id`, under `lease`. Refused
+   * whole (changed_in_staging) when the staging changed one of its files
+   * since the backup, to something other than the backup's version. The
+   * staging takes the backup's taint, or `taint`.
+   */
+  function restore(id, backupId, { lease, taint = null }) {
+    const state = get(id);
+    if (!state || state.parked) return { refused: "no_staging" };
+    const b = getBackup(backupId);
+    if (!b) return { refused: "no_backup" };
+    const paths = Object.keys(b.files).sort();
+    const moved = paths.filter((rel) => !sameFile(state.files[rel], b.base[rel]) && !sameFile(state.files[rel], b.files[rel]));
+    if (moved.length) return { refused: "changed_in_staging", files: moved };
+    for (const rel of paths) if (b.files[rel] && !hasObject(b.files[rel].sha256)) return { refused: "missing_content", files: [rel] };
+    const files = { ...state.files };
+    for (const rel of paths) {
+      if (b.files[rel]) files[rel] = b.files[rel];
+      else delete files[rel];
+    }
+    const restored = paths.filter((rel) => !sameFile(state.files[rel], files[rel]));
+    if (!restored.length) return { restored, tainted: Boolean(state.tainted) };
+    const tainted = state.tainted ?? b.tainted ?? taint ?? null;
+    save({ ...state, files, commits: state.commits + 1, tainted });
+    return { restored, tainted: Boolean(tainted) };
   }
 
   /** Writes the plan into `dir` (a lease's copy the gateway may write). */
@@ -441,9 +534,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
       stored[rel] = { ...f, exec: after[rel].exec };
     }
     if (conflicts.length) {
-      const saved = `r${now().toString(36)}-${randomBytes(3).toString("hex")}`;
-      writeJson(join(base, "refused", `${saved}.json`), { id: saved, staging_id: id, lease_id: lease, paths, files: stored, at: now() });
-      return { refused: conflicts, saved, reason: "changed_in_staging" };
+      const files = Object.fromEntries(paths.map((rel) => [rel, stored[rel] ?? null]));
+      const saved = saveBackup("refused_commit", state, { lease, files, taint });
+      return { refused: conflicts, saved: saved.id, reason: "changed_in_staging" };
     }
     const files = { ...state.files };
     for (const rel of paths) {
@@ -525,8 +618,13 @@ export function createStagingStore({ root, work, now = Date.now }) {
     tracked,
     track,
     bringUpPlan,
+    undoPlan,
     applyTo,
     commit,
+    backupLease,
+    getBackup,
+    backups,
+    restore,
     release,
     park,
     adopt,

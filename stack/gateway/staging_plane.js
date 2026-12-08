@@ -22,15 +22,23 @@
 // staging (turn_staging.js commit). The model is told what committed, or
 // which files were refused and why.
 //
+// After each call on a lease of a `local` row, its copy is synced back and
+// what it changed in the files it was brought up to is written back to
+// those versions, the same way as a bring-up; its versions are kept as a
+// backup. Files it made that the staging does not hold stay in the lease.
+// `restore` puts a backup into the turn's staging under a publish row; the
+// developer exports one at the session door.
+//
 // A new turn parks the previous turn's staging when it holds changes no
 // release took; so does the session's end. `adopt` takes a parked staging
 // on; the developer releases or discards one at the session door.
 //
 // Each step is recorded: axis.staging.{head, bring_up, commit,
-// commit_refused, release, release_refused, park, adopt, discard}, with
-// counts and digests of paths, never names or content.
+// commit_refused, undo, restore, restore_refused, release, release_refused,
+// park, adopt, discard, export}, with counts and digests of paths, never
+// names or content.
 
-import { copyFileSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { workspacePath } from "../shared/state_namespace.js";
@@ -124,6 +132,9 @@ const RELEASE_TEXT = {
     "Nothing was released; tell the developer.",
 };
 
+/** The most a backup export at the session door carries. */
+const EXPORT_MAX_BYTES = 32 * 1024 * 1024;
+
 function list(files, max = 10) {
   const shown = files.slice(0, max).join(", ");
   return files.length > max ? `${shown} and ${files.length - max} more` : shown;
@@ -133,7 +144,8 @@ export const STAGING_INSTRUCTIONS =
   "GAS keeps this turn's file changes in a staging copy. Changes made under a publish row commit to it after each call. " +
   "They reach the developer only when you call release. Before your final answer, if you changed files the developer " +
   "should get, call release and report what it returned (released, nothing_to_release, stale_base or conflict). " +
-  "If a call says a commit was refused, say so too.";
+  "If a call says a commit was refused, say so too. Changes made under a local row are undone after each call; " +
+  "GAS keeps them as a backup, and restore puts one into the staging under a publish row.";
 
 /**
  * @param {{
@@ -144,6 +156,7 @@ export const STAGING_INSTRUCTIONS =
  *   executor?: { holds?: Function, fresh?: Function, syncLease?: Function, release?: Function } | null,
  *   leaseInfo: (leaseId: string) => ({ project: "local"|"publish", envelope: string|null, label: string|null } | null),
  *   taint?: () => object | null,
+ *   publishRows?: () => string[],
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
@@ -157,6 +170,7 @@ export function createStagingPlane({
   executor = null,
   leaseInfo,
   taint = () => null,
+  publishRows = () => [],
   runApply,
   record = () => {},
   log = () => {},
@@ -243,6 +257,32 @@ export function createStagingPlane({
     return `inbox/staging/${name}`;
   }
 
+  /** Writes `plan` into the lease's copy: on the host when the sandbox does
+   *  not hold it, else through its inbox and the apply program. A live
+   *  ReadOnly lease leaves the sandbox first. Returns { via } or { why }. */
+  async function writePlan(leaseId, info, store, dir, plan) {
+    let via = "host";
+    if (executor && executor.fresh && !executor.fresh(leaseId)) {
+      if ((info.envelope ?? "ReadOnly") === "ReadOnly") {
+        await executor.release(leaseId, { reason: "staging" });
+        if (!executor.fresh(leaseId)) return { why: "the lease did not leave the sandbox" };
+      } else {
+        via = "inbox";
+      }
+    }
+    if (via === "host") {
+      store.applyTo(dir, plan);
+      return { via };
+    }
+    const rel = writeInbox(store, dir, plan);
+    const out = await runApply(leaseId, stagingApplySpec(rel, plan));
+    if (!out?.ran || out.result?.code !== 0) {
+      const why = out?.ran ? `the apply program exited ${out.result?.code}` : String(out?.mcpText || "the apply program did not run").trim();
+      return { why: why.slice(0, 300) };
+    }
+    return { via };
+  }
+
   /**
    * Brings `leaseId` up to its turn's staging. Null when it was brought up
    * or has no part in it; { refused, why } when the call must not run.
@@ -266,6 +306,13 @@ export function createStagingPlane({
         emit("head", { lease_id: leaseId, generation: head.generation, files: Object.keys(head.files).length, digest: pathsDigest(Object.keys(head.files)) });
       }
       const state = openStaging(store);
+      const was = store.tracked(leaseId, state.id);
+      if (was?.unsynced) {
+        const s = await synced(leaseId);
+        if (!s.ok) return refuse(s.reason || "sync_failed");
+        const u = await undoLocal(leaseId, info, store, state.id, was.files, dir);
+        if (u.why) return refuse(u.why);
+      }
       let have = store.tracked(leaseId)?.files ?? null;
       if (!have) {
         const s = await synced(leaseId);
@@ -277,25 +324,9 @@ export function createStagingPlane({
         if (store.tracked(leaseId)?.staging_id !== state.id) store.track(leaseId, state.id, have);
         return null;
       }
-      let via = "host";
-      if (executor && executor.fresh && !executor.fresh(leaseId)) {
-        if ((info.envelope ?? "ReadOnly") === "ReadOnly") {
-          await executor.release(leaseId, { reason: "staging" });
-          if (!executor.fresh(leaseId)) return refuse("the lease did not leave the sandbox");
-        } else {
-          via = "inbox";
-        }
-      }
-      if (via === "host") {
-        store.applyTo(dir, plan);
-      } else {
-        const rel = writeInbox(store, dir, plan);
-        const out = await runApply(leaseId, stagingApplySpec(rel, plan));
-        if (!out?.ran || out.result?.code !== 0) {
-          const why = out?.ran ? `the apply program exited ${out.result?.code}` : String(out?.mcpText || "the apply program did not run").trim();
-          return refuse(why.slice(0, 300));
-        }
-      }
+      const w = await writePlan(leaseId, info, store, dir, plan);
+      if (w.why) return refuse(w.why);
+      const via = w.via;
       const next = { ...have };
       for (const w of plan.writes) next[w.path] = { sha256: w.sha256, size: w.size, exec: w.exec };
       for (const rel of plan.deletes) delete next[rel];
@@ -315,16 +346,96 @@ export function createStagingPlane({
     }
   }
 
+  /** Undoes what a local lease's call changed in the files its copy was
+   *  brought up to (`have`), keeping its versions as a backup. Files `have`
+   *  does not hold stay. When the copy cannot be written, it is tracked as
+   *  it is, so its next bring-up writes them back. Returns { paths, backup,
+   *  via } or, when they are not undone yet, { paths, backup, why }. */
+  async function undoLocal(leaseId, info, store, stagingId, have, dir) {
+    const after = await scanSelected(dir, cacheOf(leaseId));
+    const plan = store.undoPlan(have, after);
+    const paths = plan.writes.map((w) => w.path);
+    if (!paths.length) {
+      store.track(leaseId, stagingId, have);
+      return { paths };
+    }
+    const t = taint();
+    const backup = store.backupLease(stagingId, { lease: leaseId, dir, paths, taint: t });
+    let w;
+    try {
+      w = await writePlan(leaseId, info, store, dir, plan);
+    } catch (e) {
+      w = { why: e.message || String(e) };
+    }
+    const fields = { lease_id: leaseId, staging_id: stagingId, backup: backup.id, files: paths.length, digest: pathsDigest(paths), ...(t ? { tainted: true } : {}) };
+    if (w.why) {
+      const left = { ...have };
+      for (const rel of paths) {
+        if (after[rel]) left[rel] = after[rel];
+        else delete left[rel];
+      }
+      store.track(leaseId, stagingId, left);
+      emit("undo", { ...fields, refused: w.why });
+      return { paths, backup, why: w.why };
+    }
+    store.track(leaseId, stagingId, have);
+    emit("undo", { ...fields, via: w.via });
+    return { paths, backup, via: w.via };
+  }
+
+  const restoreHint = (id) => {
+    const rows = publishRows();
+    return rows.length
+      ? `restore(backup="${id}", authority="${rows[0]}") puts them into this turn's staging`
+      : "restore puts them into a turn's staging under a publish row, which this turn does not hold";
+  };
+
+  /** After a local lease's call: its changes to the work's files are undone. */
+  async function afterLocalCall(leaseId, info, store, cur, tracked) {
+    const dir = workspacePath(stateRoot, leaseId);
+    const s = await synced(leaseId);
+    if (!s.ok) {
+      store.track(leaseId, cur.id, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: cur.id, refused: "not_synced" });
+      return (
+        `\n[staging] this call ran under a local row, and its files did not come back from the sandbox (${s.reason || "sync_failed"}): ` +
+        "what it changed in the work's files is undone before this lease's next call.\n"
+      );
+    }
+    try {
+      const u = await undoLocal(leaseId, info, store, cur.id, tracked.files, dir);
+      if (!u.paths.length) return null;
+      const label = info.label ? ` (${info.label})` : "";
+      if (u.why) {
+        return (
+          `\n[staging] this call ran under a local row${label}; its changes to ${u.paths.length} of the work's file(s) (${list(u.paths)}) ` +
+          `could not be undone now (${u.why}) and are undone before this lease's next call. GAS keeps them as backup ${u.backup.id}; ${restoreHint(u.backup.id)}.\n`
+        );
+      }
+      return (
+        `\n[staging] this call ran under a local row${label}: its changes to ${u.paths.length} of the work's file(s) were undone (${list(u.paths)}). ` +
+        `GAS keeps them as backup ${u.backup.id}; ${restoreHint(u.backup.id)}. New files it made stay in this lease.\n`
+      );
+    } catch (e) {
+      log(`staging: undo on ${leaseId} failed: ${e.message || e}`);
+      store.track(leaseId, cur.id, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: cur.id, refused: "undo_failed" });
+      return `\n[staging] this call ran under a local row, and undoing its changes failed (${e.message || e}); they are undone before this lease's next call.\n`;
+    }
+  }
+
   /** After a call that ran on `leaseId`: a publish lease's changes commit
-   *  into the staging. Returns the line the model is told, or null. */
+   *  into the staging; a local lease's are undone. Returns the line the
+   *  model is told, or null. */
   async function afterCall(leaseId) {
     const work = workRoot();
     const info = work ? leaseInfo(leaseId) : null;
-    if (!info || info.project !== "publish" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+    if (!info || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
     const store = storeOf(work);
     const cur = current.get(work);
     const tracked = cur ? store.tracked(leaseId, cur.id) : null;
-    if (!tracked) return null;
+    if (!tracked || tracked.unsynced) return null;
+    if (info.project === "local") return afterLocalCall(leaseId, info, store, cur, tracked);
     const dir = workspacePath(stateRoot, leaseId);
     const s = await synced(leaseId);
     if (!s.ok) {
@@ -343,7 +454,8 @@ export function createStagingPlane({
       emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: r.reason, files: r.refused.length, digest: pathsDigest(r.refused), saved: r.saved ?? null });
       return (
         `\n[staging] this call's changes did not commit (${r.reason}): ${list(r.refused)} changed in this turn's staging since this lease's copy was brought up. ` +
-        "This lease's versions are kept by GAS; its next call brings the staging's versions in.\n"
+        `GAS keeps this lease's versions as backup ${r.saved}; ${restoreHint(r.saved)} where it still holds what it held then. ` +
+        "This lease's next call brings the staging's versions in.\n"
       );
     } catch (e) {
       log(`staging: commit of ${leaseId} failed: ${e.message || e}`);
@@ -422,6 +534,58 @@ export function createStagingPlane({
     return `adopted: staging ${pick.id} from turn ${pick.turn} is this turn's, with ${changed.length} unreleased file(s): ${list(changed)}. Your leases get them at their next call.`;
   }
 
+  /** The restore tool: backup `id`'s versions into this turn's staging,
+   *  under `pick` ({ lease_id, label }), a publish row's lease of the turn. */
+  function restore(id, pick) {
+    const work = workRoot();
+    if (!work) return "restore_refused: the session has no work yet.";
+    const store = storeOf(work);
+    const b = store.getBackup(id);
+    if (!b) return `restore_refused: no backup ${id} of this work.`;
+    if (!store.head()) return "restore_refused: this work has no staging yet.";
+    const state = openStaging(store);
+    const r = store.restore(state.id, id, { lease: pick.lease_id, taint: taint() });
+    const base = { staging_id: state.id, backup: id, kind: b.kind, lease_id: pick.lease_id };
+    if (r.refused) {
+      emit("restore_refused", { ...base, reason: r.refused, files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) });
+      if (r.refused === "changed_in_staging") {
+        return `restore_refused: changed_in_staging: ${list(r.files)} changed in this turn's staging since the backup; nothing was restored.`;
+      }
+      return `restore_refused: ${r.refused}.`;
+    }
+    if (!r.restored.length) return `restored: this turn's staging already holds backup ${id}; nothing changed.`;
+    emit("restore", { ...base, files: r.restored.length, digest: pathsDigest(r.restored), ...(r.tainted ? { tainted: true } : {}) });
+    return (
+      `restored: backup ${id} is in this turn's staging under ${pick.label ?? "the publish row"}: ${r.restored.length} file(s): ${list(r.restored)}. ` +
+      "Your leases get them at their next call; call release to give them to the developer." +
+      (r.tainted ? " This staging holds content from after the session read outside content, so it is not released." : "")
+    );
+  }
+
+  /** For the session door: one backup's files, for the developer to keep. */
+  function exportBackup(id, maxBytes = EXPORT_MAX_BYTES) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const store = storeOf(work);
+    const b = store.getBackup(id);
+    if (!b) return { outcome: "no_backup" };
+    const files = [];
+    let total = 0;
+    for (const rel of Object.keys(b.files).sort()) {
+      const f = b.files[rel];
+      if (!f) {
+        files.push({ path: rel, deleted: true });
+        continue;
+      }
+      total += f.size;
+      if (total > maxBytes) return { outcome: "too_large", bytes: total };
+      if (!store.hasObject(f.sha256)) return { outcome: "missing_content", path: rel };
+      files.push({ path: rel, exec: Boolean(f.exec), sha256: f.sha256, content: readFileSync(store.objectPath(f.sha256)).toString("base64") });
+    }
+    emit("export", { backup: id, kind: b.kind, by: "developer", files: files.length, digest: pathsDigest(files.map((f) => f.path)) });
+    return { outcome: "exported", id, kind: b.kind, lease_id: b.lease_id, staging_id: b.staging_id, files };
+  }
+
   /** For the session door: the head and every staging of the work. */
   function status() {
     const work = workRoot();
@@ -442,6 +606,16 @@ export function createStagingPlane({
         files: store.changes(s),
         tainted: Boolean(s.tainted),
         created_at: s.created_at,
+      })),
+      backups: store.backups().map((b) => ({
+        id: b.id,
+        kind: b.kind,
+        lease_id: b.lease_id,
+        staging_id: b.staging_id,
+        turn: b.turn,
+        files: Object.keys(b.files).sort(),
+        tainted: Boolean(b.tainted),
+        at: b.at,
       })),
     };
   }
@@ -477,5 +651,5 @@ export function createStagingPlane({
     return h ? { dir: store.headTree, generation: h.generation, files: h.files } : null;
   }
 
-  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, status, releaseById, discard, head };
+  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, restore, status, releaseById, discard, exportBackup, head };
 }

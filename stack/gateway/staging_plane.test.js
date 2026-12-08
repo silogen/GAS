@@ -41,6 +41,7 @@ function world(t, { leases = {}, live = new Set(), sync = () => ({ ok: true }), 
     executor,
     leaseInfo: (id) => leases[id] ?? null,
     taint: () => tainted,
+    publishRows: () => Object.values(leases).filter((l) => l.project === "publish" && l.envelope !== "ReadOnly").map((l) => l.label),
     runApply: async (id, spec) => {
       applied.push([id, spec]);
       return apply(id, spec);
@@ -80,12 +81,140 @@ test("the head comes from the first lease's copy; a local lease's change never c
   w.write("T", "a.txt", "a\n");
   assert.equal(await w.plane.beforeCall("T"), null);
   w.write("T", "a.txt", "local\n");
-  assert.equal(await w.plane.afterCall("T"), null);
+  assert.match(await w.plane.afterCall("T"), /local row \(Testing\): its changes to 1 of the work's file\(s\) were undone \(a\.txt\)/);
+  assert.equal(w.read("T", "a.txt"), "a\n");
   w.write("D", "a.txt", "dev\n");
   assert.match(await w.plane.afterCall("D"), /committed 1 file/);
   assert.equal(await w.plane.beforeCall("T"), null);
-  assert.equal(w.read("T", "a.txt"), "dev\n", "the staging's version replaces the local one it changed");
+  assert.equal(w.read("T", "a.txt"), "dev\n");
   assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
+  assert.equal(w.plane.release().split(":")[0], "released");
+  assert.equal(readFileSync(join(w.plane.head("w1").dir, "a.txt"), "utf8"), "dev\n");
+});
+
+test("undo: a local call's changes to the staging's files are written back and kept as a backup; its new files stay", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  w.write("T", "a.txt", "a\n");
+  w.write("T", "b.txt", "b\n");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(await w.plane.afterCall("T"), null, "a call that changed nothing says nothing");
+  w.write("T", "a.txt", "edited\n");
+  rmSync(join(w.stateRoot, "T", "b.txt"));
+  w.write("T", "coverage/lcov.info", "TN:\n");
+  const note = await w.plane.afterCall("T");
+  assert.match(note, /were undone \(a\.txt, b\.txt\)/);
+  const id = /backup (b[0-9a-z-]+)/.exec(note)[1];
+  assert.match(note, new RegExp(`restore\\(backup="${id}", authority="Development"\\)`));
+  assert.match(note, /New files it made stay in this lease/);
+  assert.equal(w.read("T", "a.txt"), "a\n");
+  assert.equal(w.read("T", "b.txt"), "b\n");
+  assert.equal(w.read("T", "coverage/lcov.info"), "TN:\n");
+  const undo = w.events.find(([k]) => k === "undo")[1];
+  assert.deepEqual([undo.lease_id, undo.backup, undo.via, undo.files], ["T", id, "host", 2]);
+  assert.match(undo.digest, /^sha256:/);
+  const [b] = w.plane.status().backups;
+  assert.deepEqual([b.id, b.kind, b.lease_id, b.files, b.tainted], [id, "undo", "T", ["a.txt", "b.txt"], false]);
+  assert.equal(w.plane.status().stagings[0].files.length, 0, "the staging holds no change");
+  assert.equal(await w.plane.afterCall("T"), null, "its own new files are not undone again");
+});
+
+test("undo of a live local lease goes through its inbox; one that cannot be written is undone at its next call", async (t) => {
+  const live = new Set(["T"]);
+  let code = 0;
+  const w = world(t, { leases: { D: DEV, T: TEST }, live, apply: async () => ({ ran: true, result: { code } }) });
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "edited\n");
+  assert.match(await w.plane.afterCall("T"), /were undone \(a\.txt\)/);
+  const [[lease, spec]] = w.applied;
+  assert.equal(lease, "T");
+  const rel = spec.command.split(" ").at(-1);
+  const manifest = JSON.parse(readFileSync(join(w.stateRoot, "T", rel, "manifest.json"), "utf8"));
+  assert.deepEqual([manifest.writes.map((x) => x.path), manifest.deletes], [["a.txt"], []]);
+  assert.equal(readFileSync(join(w.stateRoot, "T", rel, "files", manifest.writes[0].object), "utf8"), "a\n");
+  assert.equal(w.events.find(([k]) => k === "undo")[1].via, "inbox");
+
+  w.write("T", "a.txt", "again\n");
+  code = 3;
+  assert.match(await w.plane.afterCall("T"), /could not be undone now \(the apply program exited 3\) and are undone before this lease's next call/);
+  code = 0;
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(w.applied.length, 3, "the next bring-up writes it back");
+  assert.equal(w.events.filter(([k]) => k === "backup" || k === "undo").length, 2);
+});
+
+test("a local call whose files did not come back is undone before that lease's next call", async (t) => {
+  const live = new Set();
+  let ok = true;
+  const w = world(t, { leases: { D: DEV, T: TEST }, live, sync: () => (ok ? { ok: true } : { ok: false, reason: "export_escape" }) });
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("T");
+  live.add("T");
+  ok = false;
+  w.write("T", "a.txt", "edited\n");
+  assert.match(await w.plane.afterCall("T"), /did not come back from the sandbox \(export_escape\): what it changed .* is undone before this lease's next call/);
+  assert.equal(w.events.at(-1)[1].refused, "not_synced");
+  assert.equal((await w.plane.beforeCall("T")).refused, "staging_not_brought_up", "still not synced: the call does not run");
+  ok = true;
+  live.delete("T");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(w.read("T", "a.txt"), "a\n");
+  assert.equal(w.plane.status().backups.length, 1);
+});
+
+test("restore: a backup into this turn's staging under a publish row, refused where the staging moved, carrying taint", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  const dev = { lease_id: "D", label: "Development" };
+  assert.equal(w.plane.restore("bnone", dev), "restore_refused: no backup bnone of this work.");
+  w.write("D", "a.txt", "a\n");
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "from testing\n");
+  const id = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
+  assert.match(w.plane.restore(id, dev), /^restored: backup .* under Development: 1 file\(s\): a\.txt/);
+  assert.equal(w.plane.restore(id, dev), `restored: this turn's staging already holds backup ${id}; nothing changed.`);
+  assert.equal(await w.plane.beforeCall("D"), null);
+  assert.equal(w.read("D", "a.txt"), "from testing\n");
+  assert.match(w.plane.release(), /^released: 1 file/);
+  assert.equal(w.events.find(([k]) => k === "restore")[1].lease_id, "D");
+
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "second edit\n");
+  const id2 = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "dev moved on\n");
+  await w.plane.afterCall("D");
+  assert.equal(w.plane.restore(id2, dev), "restore_refused: changed_in_staging: a.txt changed in this turn's staging since the backup; nothing was restored.");
+  assert.equal(w.events.at(-1)[0], "restore_refused");
+  assert.match(w.plane.release(), /^released/);
+
+  w.taint({ reasons: ["web_fetch"] });
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "tainted edit\n");
+  const id3 = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
+  w.taint(null);
+  assert.match(w.plane.restore(id3, dev), /is not released\.$/);
+  assert.equal(w.events.at(-1)[1].tainted, true);
+  assert.match(w.plane.release(), /^release_refused: this staging was changed after the session read outside content/);
+  assert.equal(w.plane.status().backups.find((b) => b.id === id3).tainted, true);
+});
+
+test("the developer exports a backup: its files, the removed ones named, and a size limit", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  assert.equal(w.plane.exportBackup("bnone").outcome, "no_backup");
+  w.write("T", "a.txt", "a\n");
+  w.write("T", "run.sh", "#!/bin/sh\n");
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "kept\n");
+  rmSync(join(w.stateRoot, "T", "run.sh"));
+  const id = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
+  const x = w.plane.exportBackup(id);
+  assert.equal(x.outcome, "exported");
+  assert.deepEqual(x.files.map((f) => [f.path, f.deleted ?? false]), [["a.txt", false], ["run.sh", true]]);
+  assert.equal(Buffer.from(x.files[0].content, "base64").toString("utf8"), "kept\n");
+  assert.equal(w.events.at(-1)[0], "export");
+  assert.equal(w.plane.exportBackup(id, 2).outcome, "too_large");
 });
 
 test("a live lease is brought up through its inbox; an apply that fails refuses the call", async (t) => {
