@@ -544,6 +544,7 @@ export function createUnifiedGateway({
           publishRows: () => publishWriters().map((c) => c.label).filter(Boolean),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
+          askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
           record: (kind, fields) =>
             emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildStagingEvent(identity, kind, fields) }),
           log,
@@ -1953,8 +1954,9 @@ export function createUnifiedGateway({
   // turn's only one. { pick } or { refused, labels? }.
   function restoreLease(authority) {
     const omitted = authority === undefined || authority === null || authority === "";
-    const row = omitted ? null : namedRow(gatewayCatalog, authority);
-    if (!omitted && !row) return { refused: "unknown_row" };
+    const claim = omitted ? null : claimedRow(gatewayCatalog, authority);
+    const row = claim?.row ?? null;
+    if (!omitted && !row) return { refused: claim.reason === AUTHORITY_MISMATCH_REASON.ambiguous_row ? "ambiguous_row" : "unknown_row" };
     if (row && row.project === "local") return { refused: "not_a_publish_row" };
     const fit = publishWriters().filter((c) => !row || c.label === row.label);
     if (!fit.length) return { refused: row ? "row_not_held" : "no_publish_row" };
@@ -2163,6 +2165,66 @@ export function createUnifiedGateway({
         : { base_lease_id: c.base_lease_id, head_lease_id: c.head_lease_id, digest: c.digest, counts: c.counts, clipped: c.clipped }),
       advice: c.advice ? { ...c.advice, flagged: c.advice.flagged.length } : null,
     };
+
+  // A held release (staging_plane.js askRelease): its approver is shown the
+  // staging's changes to the head it started from, each file's whole diff as
+  // pages, with DefenseClaw's advice, and approves them by their digest
+  // (approver/server.js). The decision is applied when it comes (`apply`)
+  // and recorded with what came of it. Null without an approver.
+  async function requestReleaseApproval(ask, apply) {
+    if (!approver) return null;
+    const { added, entries, ...shown } = ask.changes;
+    const advice = await screenChanges(added, { consult: changesConsult, env });
+    const { files: _perFile, ...overall } = advice ?? {};
+    const approval = {
+      approval_id: ask.approval_id,
+      kind: "release",
+      session: identity.session,
+      turn: currentTurn,
+      release: {
+        staging_id: ask.staging_id,
+        by: ask.by,
+        from_session: ask.session,
+        from_turn: ask.turn,
+        base_generation: ask.base_generation,
+        generation: ask.generation,
+        marked: ask.marked,
+      },
+      requester: requester(),
+      taint: isTainted() ? taintSummary(identity.taint) : (ask.mark ?? null),
+      changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes) });
+    log(`staging ${ask.staging_id}: release approval ${approval.approval_id} requested (${entries.length} file(s), by ${ask.by})`);
+    const settled = approver
+      .request(approval, { pages: changesPages(entries, advice) })
+      .then((d) => {
+        const r = apply(d);
+        emitApproval("decided", {
+          approval_id: approval.approval_id,
+          kind: "release",
+          turn: approval.turn,
+          staging_id: ask.staging_id,
+          decision: d.decision,
+          outcome: r.outcome,
+          generation: r.generation ?? null,
+          approver: d.approver ?? null,
+          approver_uid: d.approver_uid ?? null,
+          approver_source: d.approver_source ?? null,
+          approver_role: d.approver_role ?? null,
+          reason: d.reason ?? null,
+          latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+          changes_digest: approval.changes.digest,
+          advice_class: approval.changes.advice?.class ?? null,
+        });
+        log(`staging ${ask.staging_id}: release approval ${approval.approval_id} ${d.decision}: ${r.outcome}`);
+      })
+      .catch((e) => log(`release approval ${approval.approval_id}: ${e.message || e}`));
+    approvalsInFlight.add(settled);
+    settled.finally(() => approvalsInFlight.delete(settled));
+    return { approval_id: approval.approval_id };
+  }
 
   // Taint belongs to the work (PLANNED_ROUTES.md, "Provenance across
   // sessions"): a session that binds to a work another session left tainted
@@ -2707,7 +2769,10 @@ export function createUnifiedGateway({
         outTainted: pullTainted,
         onReceived: (work, dir) => registryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
-        onKept: (kept) => landing.kept(kept),
+        onKept: (kept) => {
+          landing.kept(kept);
+          staging?.kept(kept);
+        },
         stagedHead: staging ? (work) => staging.head(work) : null,
       })
     : null;
@@ -3169,7 +3234,7 @@ export function createUnifiedGateway({
       }
     }
     if (!channelLeaseId) out = await waitOnHold(out, once);
-    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
+    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(staging ? staging.tell(out.mcpText) : out.mcpText) } : out;
   }
 
   // The writer revoked a lease of this turn because it no longer fit what is
@@ -3912,14 +3977,15 @@ export function createUnifiedGateway({
         "release",
         "Give the developer this turn's file changes: what publish rows committed to this turn's staging becomes the work's head, " +
           "which the developer pulls. Call it before your final answer when you changed files they should get, and report its outcome: " +
-          "released, nothing_to_release, stale_base (the head moved on; its changes came into the staging: check again, then release again) " +
-          "or conflict (the same files changed on the head; nothing was released).",
+          "released, nothing_to_release, stale_base (the head moved on; its changes came into the staging: check again, then release again), " +
+          "conflict (the same files changed on the head; nothing was released) or awaiting_approval (the session read outside content, " +
+          "so an approver decides; nothing is released yet, and a later tool result says how it was decided).",
         {},
         async () => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return { content: [{ type: "text", text: staging.release(identity.turnLeaseId ?? null) }] };
+          return { content: [{ type: "text", text: staging.tell(await staging.release(identity.turnLeaseId ?? null)) }] };
         },
       );
       mcp.tool(

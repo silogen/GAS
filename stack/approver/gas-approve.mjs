@@ -15,6 +15,7 @@
 //   gas-approve show <approval_id> <file> [page]   one changed file's whole diff, page by page
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
+//   gas-approve approve <approval_id> <changes digest>   a held release: its changes' digest show printed
 //   gas-approve approve <approval_id> [<digest>] [<changes digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints; on a held
@@ -78,6 +79,18 @@ function printProposal(p, { whole = false } = {}) {
     printRequester(p.requester);
     if (whole) console.log(`    approve this pull request with: gas-approve approve ${p.approval_id} ${pr.digest}`);
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
+    return true;
+  }
+  if (p.kind === "release") {
+    const r = p.release;
+    const by = r.by === "developer" ? "the developer" : "the agent";
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} release of staging ${r.staging_id} by ${by} waiting ${age(p.requested_at)}`);
+    console.log(
+      `    onto the work's head at generation ${r.generation ?? "?"} (started from ${r.base_generation ?? "?"}); ` +
+        (r.marked ? "the staging was changed while its session had read outside content" : "its session has read outside content"),
+    );
+    printRequester(p.requester);
+    printChanges(p.changes, p.approval_id, { whole, release: true });
     return true;
   }
   if (p.kind === "packages") {
@@ -146,8 +159,23 @@ const fileLine = (f) =>
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
-function printChanges(c, id, { whole = false, planDigest = null } = {}) {
+function printChanges(c, id, { whole = false, planDigest = null, release = false } = {}) {
   if (!c) return;
+  if (release) {
+    const n = c.counts;
+    console.log(`    it changes the head by: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
+    for (const f of c.files) console.log(`      ${fileLine(f)}`);
+    const total = n.added + n.modified + n.deleted;
+    if (total > c.files.length) console.log(`      (${total - c.files.length} more: gas-approve files ${id})`);
+    if (c.diff) console.log(indent(c.diff.replace(/\n$/, ""), Infinity));
+    if (c.clipped) console.log(`    (the diff stops here; every file whole, page by page: gas-approve files ${id})`);
+    else if (c.diff_clipped) console.log(`    (more of the diff: gas-approve show ${id})`);
+    console.log(`    every changed file with DefenseClaw's verdict on it: gas-approve files ${id}`);
+    console.log(`    ${adviceLine(c.advice)}; advice only`);
+    if (c.digest && whole) console.log(`    approve this release with: gas-approve approve ${id} ${c.digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${id}`);
+    return;
+  }
   if (c.error) {
     console.log(`    the work's files changed under the taint, and were not compared: ${shown(c.error)}`);
     console.log("    so this request cannot clear the taint: approve or deny it without --clear-taint");

@@ -79,12 +79,18 @@
 //                         and the files it kept, for the model.
 //   GET  /session/project/staging  with GAS_TURN_STAGING=on, the work's head
 //                         generation and its stagings (gateway/staging_plane.js):
-//                         { root, generation, stagings: [{ id, session, turn,
-//                         parked, open_here, base_generation, files, tainted }],
-//                         backups: [{ id, kind, lease_id, staging_id, turn, files,
-//                         tainted, at }] }.
+//                         { root, generation, diverged: [{ path, reason,
+//                         generation }], diverged_count, stagings: [{ id,
+//                         session, turn, parked, open_here, base_generation,
+//                         files, tainted, release: { approval_id, state, by,
+//                         decided_by, decided_at } | null }], backups: [{ id,
+//                         kind, lease_id, staging_id, turn, files, tainted, at }] }.
+//                         diverged: the files a pull kept your version of.
 //   POST /session/project/staging/release  {"id": ...}: that staging onto the
-//                         head, as the release tool would (outcome, files, text).
+//                         head, as the release tool would (outcome, files, text);
+//                         a marked one, or any while the session is tainted,
+//                         answers awaiting_approval (approval_id) and waits for
+//                         an approver.
 //   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
 //   POST /session/project/staging/export   {"id": ...}: that backup's files
 //                         ({ path, exec, sha256, content (base64) } or
@@ -796,7 +802,7 @@ export function createSessionDoor({
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
     let r;
     try {
-      if (url.endsWith("/release")) r = project.staging.release(id);
+      if (url.endsWith("/release")) r = await project.staging.release(id);
       else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
       else r = project.staging.discard(id);
     } catch (e) {

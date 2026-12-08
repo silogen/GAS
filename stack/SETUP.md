@@ -495,20 +495,29 @@ call of that lease. Dependencies, caches, build output (`node_modules`,
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
-agent checks and releases again) or `conflict` (nothing lands). Each release
+agent checks and releases again) or `conflict` (nothing lands). A staging
+committed to while the session was tainted is marked, and keeps the mark when
+parked and adopted; its release, and any release while the session is
+tainted, answers `awaiting_approval` and goes to the approver (`gas-approve
+list`), who is shown its changes to the head file by file and approves them
+with the digest `gas-approve show` gives. Approved, they land if the staging
+still holds exactly them (else `approval_stale`), on the head as it is then
+unless one of their files changed there too (`conflict`), and the mark
+clears; denied, the staging is kept, still marked. The agent's next tool
+result says how its release was decided. Without an approver
+(`APPROVER_GATEWAY_SOCKET`), such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
 meanwhile. The agent releases and adopts only while its turn's lease is
 live; after the turn or session ended the developer can still release, but
 once the work is revoked (an approver's stop) its staging can only be
-discarded (`lease_revoked`). While the
-session is tainted no release lands, the agent's or the developer's, until an
-approver clears the taint; a staging changed under taint can only be
-discarded for now, and the refusal says so to both. A staging
-stays open for the rest of its session, so the next turn carries on what the
+discarded (`lease_revoked`), even if an approval of its release lands later.
+A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and
-`project status` and `project discard ID` show and set aside stagings. In a
+`project status` and `project discard ID` show and set aside stagings;
+`project status` also lists each file a pull kept your version of
+(diverged), until the head's version of it changes. In a
 turn with siblings, an unnamed `run` goes to the least privileged writer of a
 `local` row, a read to the least privileged lease, and an unnamed write or
 edit to the turn's one writer of a `publish` row, so the change is kept (with

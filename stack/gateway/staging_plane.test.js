@@ -10,7 +10,7 @@ import test from "node:test";
 
 import { createStagingPlane } from "./staging_plane.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }) } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -22,6 +22,8 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
   const events = [];
   const released = [];
   const applied = [];
+  // What the approver was asked, each with the decision's `apply`.
+  const asked = [];
   let tainted = null;
   let turn = 1;
   const executor = {
@@ -47,6 +49,12 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       return apply(id, spec);
     },
     leaseLive: (id) => !dead.has(id),
+    askRelease: approver
+      ? async (ask, decide) => {
+          asked.push({ ask, decide });
+          return { approval_id: ask.approval_id };
+        }
+      : null,
     record: (kind, fields) => events.push([kind, fields]),
   });
   return {
@@ -58,11 +66,18 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     events,
     released,
     applied,
+    asked,
     live,
     taint: (t) => (tainted = t),
     nextTurn: () => (turn += 1),
   };
 }
+
+/** What a pull of the plane's head (`head`, from `plane.head(work)`) reads at `rel`, or null. */
+const headText = (head, rel) => {
+  const f = head?.files[rel];
+  return f ? readFileSync(head.objectPath(f.sha256), "utf8") : null;
+};
 
 const DEV = { project: "publish", envelope: "ExecuteLocal", label: "Development" };
 const TEST = { project: "local", envelope: "ExecuteLocal", label: "Testing" };
@@ -90,8 +105,16 @@ test("the head comes from the first lease's copy; a local lease's change never c
   assert.equal(await w.plane.beforeCall("T"), null);
   assert.equal(w.read("T", "a.txt"), "dev\n");
   assert.deepEqual(w.events.filter(([k]) => k === "bring_up").map(([, f]) => [f.lease_id, f.via, f.writes]), [["T", "host", 1]]);
-  assert.equal(w.plane.release().split(":")[0], "released");
-  assert.equal(readFileSync(join(w.plane.head("w1").dir, "a.txt"), "utf8"), "dev\n");
+  assert.equal((await w.plane.release("D")).split(":")[0], "released");
+  assert.equal(headText(w.plane.head("w1"), "a.txt"), "dev\n");
+  const commit = w.events.find(([k]) => k === "commit")[1];
+  assert.match(commit.commit_id, /^c/);
+  assert.equal(commit.replaces.listed.length, 1);
+  assert.match(commit.replaces.listed[0].path, /^sha256:/);
+  assert.equal(commit.replaces.listed[0].commit, null, "it replaced what the head started with");
+  const rel = w.events.find(([k]) => k === "release")[1];
+  assert.deepEqual(rel.attribution.listed.map((a) => a.commit), [commit.commit_id], "each released file names the commit that wrote it");
+  assert.doesNotMatch(JSON.stringify(w.events), /a\.txt/, "digests, never names");
 });
 
 test("undo: a local call's changes to the staging's files are written back and kept as a backup; its new files stay", async (t) => {
@@ -178,7 +201,7 @@ test("restore: a backup into this turn's staging under a publish row, refused wh
   assert.equal(w.plane.restore(id, dev), `restored: this turn's staging already holds backup ${id}; nothing changed.`);
   assert.equal(await w.plane.beforeCall("D"), null);
   assert.equal(w.read("D", "a.txt"), "from testing\n");
-  assert.match(w.plane.release(), /^released: 1 file/);
+  assert.match(await w.plane.release("D"), /^released: 1 file/);
   assert.equal(w.events.find(([k]) => k === "restore")[1].lease_id, "D");
 
   await w.plane.beforeCall("T");
@@ -189,16 +212,17 @@ test("restore: a backup into this turn's staging under a publish row, refused wh
   await w.plane.afterCall("D");
   assert.equal(w.plane.restore(id2, dev), "restore_refused: changed_in_staging: a.txt changed in this turn's staging since the backup; nothing was restored.");
   assert.equal(w.events.at(-1)[0], "restore_refused");
-  assert.match(w.plane.release(), /^released/);
+  assert.match(await w.plane.release("D"), /^released/);
 
   w.taint({ reasons: ["web_fetch"] });
   await w.plane.beforeCall("T");
   w.write("T", "a.txt", "tainted edit\n");
   const id3 = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
   w.taint(null);
-  assert.match(w.plane.restore(id3, dev), /is not released\.$/);
+  assert.match(w.plane.restore(id3, dev), /so its release needs an approver\.$/);
   assert.equal(w.events.at(-1)[1].tainted, true);
-  assert.match(w.plane.release(), /^release_refused: this staging was changed after the session read outside content/);
+  assert.match(w.events.at(-1)[1].commit_id, /^c/);
+  assert.match(await w.plane.release("D"), /^release_refused: this staging was changed while the session had read outside content, so this release needs an approver, and this gateway has none/);
   assert.equal(w.plane.status().backups.find((b) => b.id === id3).tainted, true);
 });
 
@@ -278,32 +302,134 @@ test("a commit whose sync-back fails is refused and said", async (t) => {
   assert.deepEqual(w.events.at(-1), ["commit_refused", { lease_id: "D", staging_id: w.events.at(-1)[1].staging_id, reason: "not_synced" }]);
 });
 
-test("release is refused while the session is tainted, and a staging changed under taint stays refused", async (t) => {
+test("without an approver, a release while the session is tainted, or of a marked staging, is refused", async (t) => {
   const w = world(t, { leases: { D: DEV } });
   w.write("D", "a.txt", "a\n");
   await w.plane.beforeCall("D");
   w.taint({ reasons: ["web_fetch"] });
   w.write("D", "a.txt", "dev\n");
   assert.match(await w.plane.afterCall("D"), /committed 1 file/);
-  const agent = w.plane.release("D");
-  assert.match(agent, /^release_refused: the session read outside content/);
-  assert.match(agent, /no release lands, the agent's or at the session door\. An approver's clear of the taint lifts that .* Do not call release again unless the developer says the taint was cleared/);
-  const [{ id }] = w.plane.status().stagings;
-  const door = w.plane.releaseById(id);
-  assert.equal(door.outcome, "session_tainted");
-  assert.doesNotMatch(door.text, /Do not call release/, "the developer is not told what the agent is");
+  assert.match(await w.plane.release("D"), /^release_refused: this staging was changed while the session had read outside content, so this release needs an approver, and this gateway has none/);
   w.taint(null);
-  const after = w.plane.release("D");
-  assert.match(after, /^release_refused: this staging was changed after the session read outside content/);
-  assert.match(after, /no release of this staging can land, the agent's or at the session door\. Do not call release again/);
-  assert.match(w.plane.releaseById(id).text, /Discarding it \(session_door\.mjs project discard ID\) is the only way to clear it\.$/);
+  assert.match(await w.plane.release("D"), /^release_refused: this staging was changed while the session/, "the mark stays with the content");
+  const [{ id }] = w.plane.status().stagings;
+  assert.equal((await w.plane.releaseById(id)).outcome, "no_approver", "the session door needs the approver too");
   assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => [f.reason, f.by]), [
-    ["session_tainted", "agent"],
-    ["session_tainted", "developer"],
-    ["tainted", "agent"],
-    ["tainted", "developer"],
+    ["no_approver", "agent"],
+    ["no_approver", "agent"],
+    ["no_approver", "developer"],
   ]);
   assert.equal(w.events.find(([k]) => k === "commit")[1].tainted, true);
+  assert.equal(w.plane.head("w1").generation, 0);
+});
+
+// A world whose staging holds one change to a.txt, committed under taint.
+async function markedWorld(t) {
+  const w = world(t, { leases: { D: DEV }, approver: true });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.taint({ taint_id: "t1", reasons: ["web_fetch"] });
+  w.write("D", "a.txt", "dev\n");
+  await w.plane.afterCall("D");
+  w.taint(null);
+  return w;
+}
+
+test("a marked staging's release waits for the approver, shown its diff; approved, it lands and the agent is told", async (t) => {
+  const w = await markedWorld(t);
+  const text = await w.plane.release("D");
+  assert.match(text, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 1 file\(s\) waits for an approver \(approval [0-9a-f-]+\)/);
+  assert.equal(w.plane.head("w1").generation, 0, "nothing lands while it waits");
+  assert.equal(w.asked.length, 1);
+  const { ask, decide } = w.asked[0];
+  assert.deepEqual([ask.by, ask.marked, ask.mark.taint_id, ask.base_generation, ask.generation], ["agent", true, "t1", 0, 0]);
+  assert.match(ask.changes.digest, /^sha256:/);
+  assert.deepEqual(ask.changes.counts, { added: 0, modified: 1, deleted: 0 });
+  assert.match(ask.changes.entries[0].body, /-a\n\+dev\n/, "the approver reads each file's diff");
+  assert.match(await w.plane.release("D"), new RegExp(`approval ${ask.approval_id}`), "asked again unchanged: the same approval");
+  assert.equal(w.asked.length, 1);
+  const held = w.events.find(([k]) => k === "release_held")[1];
+  assert.deepEqual([held.approval_id, held.changes_digest, held.marked], [ask.approval_id, ask.changes.digest, true]);
+  assert.equal(w.plane.status().stagings[0].release.state, "pending");
+
+  const r = decide({ decision: "approved", approver: "alice", decided_at: 5 });
+  assert.deepEqual([r.outcome, r.generation], ["released", 1]);
+  assert.equal(headText(w.plane.head("w1"), "a.txt"), "dev\n");
+  const rel = w.events.filter(([k]) => k === "release").at(-1)[1];
+  assert.deepEqual([rel.approval_id, rel.approved_by, rel.changes_digest, rel.cleared_mark], [ask.approval_id, "alice", ask.changes.digest, true]);
+  const [s] = w.plane.status().stagings;
+  assert.deepEqual([s.tainted, s.release.state, s.release.decided_by], [false, "released", "alice"]);
+  const told = w.plane.tell("result");
+  assert.match(told, /^result\n\[staging\] the approver alice approved release [0-9a-f-]+: 1 file\(s\) are now the work's head \(generation 1\)/);
+  assert.equal(w.plane.tell("next"), "next", "told once");
+});
+
+test("a held release that is denied, or whose staging changed after it was shown, lands nothing", async (t) => {
+  const w = await markedWorld(t);
+  await w.plane.release("D");
+  w.asked[0].decide({ decision: "denied", approver: "bob" });
+  assert.match(w.plane.tell(""), /the approver bob denied release .*: nothing was released, and the staging is kept/);
+  const [s] = w.plane.status().stagings;
+  assert.deepEqual([s.tainted, s.release.state, s.files], [true, "denied", ["a.txt"]], "kept, still marked");
+  assert.equal(w.events.filter(([k]) => k === "release_refused").at(-1)[1].reason, "denied");
+
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 2, "denied: a new release asks again");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "changed after\n");
+  await w.plane.afterCall("D");
+  assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice" }).outcome, "approval_stale");
+  assert.match(w.plane.tell(""), /changed after the approver was shown it \(approval_stale\): nothing was released\. Call release again/);
+  assert.equal(w.plane.head("w1").generation, 0);
+
+  await w.plane.release("D");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "and again\n");
+  await w.plane.afterCall("D");
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 4, "changed since: a new approval replaces the pending one");
+  assert.equal(w.asked[2].decide({ decision: "approved" }).outcome, "superseded");
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.equal(w.asked[3].decide({ decision: "expired" }).outcome, "expired");
+  assert.match(w.plane.tell(""), /no approver decided release .* in time/);
+});
+
+test("while the session is tainted, an unmarked staging's release goes to the approver too", async (t) => {
+  const w = world(t, { leases: { D: DEV }, approver: true });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "clean\n");
+  await w.plane.afterCall("D");
+  w.taint({ reasons: ["web_fetch"] });
+  assert.match(await w.plane.release("D"), /^awaiting_approval: the session read outside content, so this release/);
+  assert.equal(w.asked[0].ask.marked, false);
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice" }).outcome, "released");
+});
+
+test("the developer's release of a marked staging goes to the approver, and the agent is not told", async (t) => {
+  const w = await markedWorld(t);
+  w.nextTurn();
+  w.plane.turnStarted(2);
+  const [parked] = w.plane.status().stagings;
+  const r = await w.plane.releaseById(parked.id);
+  assert.equal(r.outcome, "awaiting_approval");
+  assert.match(r.text, /^awaiting_approval:/);
+  assert.equal(w.asked[0].ask.by, "developer");
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice" }).outcome, "released");
+  assert.equal(w.plane.tell("x"), "x");
+  assert.equal(w.plane.head("w1").generation, 1);
+});
+
+test("a pull's kept files are listed as diverged until the head's version changes", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.plane.kept([{ path: "a.txt", reason: "changed_in_checkout" }]);
+  assert.deepEqual([w.plane.status().diverged, w.plane.status().diverged_count], [[{ path: "a.txt", reason: "changed_in_checkout", generation: 0 }], 1]);
+  w.write("D", "a.txt", "dev\n");
+  await w.plane.afterCall("D");
+  await w.plane.release("D");
+  assert.equal(w.plane.status().diverged_count, 0);
 });
 
 test("a later turn of the session carries on the unreleased staging; only the session's end parks it", async (t) => {
@@ -319,7 +445,7 @@ test("a later turn of the session carries on the unreleased staging; only the se
   w.write("D2", "a.txt", "a\n");
   assert.equal(await w.plane.beforeCall("D2"), null);
   assert.equal(w.read("D2", "a.txt"), "turn one\n", "the next turn's lease starts from the earlier turn's change");
-  assert.match(w.plane.release("D"), /^released: 1 file/);
+  assert.match(await w.plane.release("D"), /^released: 1 file/);
   assert.deepEqual(w.events.filter(([k]) => k === "park"), []);
   w.write("D2", "a.txt", "turn two\n");
   await w.plane.afterCall("D2");
@@ -350,10 +476,11 @@ test("a later session's first call, and its release with nothing to release, say
   const told = await next.afterCall("D");
   assert.match(told, new RegExp(`\\[staging\\] an earlier session left staging ${parked.id} unreleased, with 1 file\\(s\\): a\\.txt\\. Call adopt`));
   assert.equal(await next.afterCall("D"), null, "told once");
-  assert.match(next.release("D"), new RegExp(`^nothing_to_release: .* But an earlier session left staging ${parked.id}`));
+  assert.match(await next.release("D"), new RegExp(`^nothing_to_release: .* But an earlier session left staging ${parked.id}`));
   assert.match(next.adopt(null, "D"), /^adopted: /);
-  assert.match(next.release("D"), /^released: 1 file/);
+  assert.match(await next.release("D"), /^released: 1 file/);
 });
+
 
 test("the agent releases and adopts only while its turn's lease is live; the developer releases after the turn, never after the work is revoked", async (t) => {
   const w = world(t, { leases: { D: DEV } });
@@ -362,21 +489,21 @@ test("the agent releases and adopts only while its turn's lease is live; the dev
   w.write("D", "a.txt", "dev\n");
   await w.plane.afterCall("D");
   w.dead.add("D");
-  const ended = w.plane.release("D");
+  const ended = await w.plane.release("D");
   assert.match(ended, /^release_refused: lease_revoked: this turn's lease is no longer live/);
   assert.match(ended, /the developer can release or discard it at the session door/);
-  assert.match(w.plane.release(null), /^release_refused: lease_revoked/, "no turn lease at all");
+  assert.match(await w.plane.release(null), /^release_refused: lease_revoked/, "no turn lease at all");
   assert.match(w.plane.adopt(null, "D"), /^adopt_refused: lease_revoked/);
   assert.equal(w.plane.head("w1").generation, 0, "nothing landed");
   const [open] = w.plane.status().stagings;
   assert.deepEqual(open.files, ["a.txt"], "the staging is kept");
 
   w.dead.add("w1");
-  const stopped = w.plane.releaseById(open.id);
+  const stopped = await w.plane.releaseById(open.id);
   assert.deepEqual([stopped.outcome, stopped.not_live], ["lease_revoked", "work"]);
   assert.match(stopped.text, /the work's authority ended .* Discarding it .* is the only way to clear it\.$/);
   w.dead.delete("w1");
-  const recovered = w.plane.releaseById(open.id);
+  const recovered = await w.plane.releaseById(open.id);
   assert.deepEqual([recovered.outcome, recovered.generation], ["released", 1], "the developer's release needs the work live, not the turn's lease");
   assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => [f.by, f.reason, f.not_live]), [
     ["agent", "lease_revoked", "turn"],
@@ -402,7 +529,7 @@ test("without a way to check leases, nothing is released or adopted", async (t) 
     runApply: async () => ({ ran: true, result: { code: 0 } }),
   });
   assert.match(next.adopt(null, "D"), /^adopt_refused: lease_revoked/);
-  assert.equal(next.releaseById(parked.id).outcome, "lease_revoked");
+  assert.equal((await next.releaseById(parked.id)).outcome, "lease_revoked");
 });
 
 test("the developer's status, release and discard", async (t) => {
@@ -415,8 +542,8 @@ test("the developer's status, release and discard", async (t) => {
   w.plane.sessionEnding();
   const [parked] = w.plane.status().stagings;
   assert.deepEqual([parked.parked, parked.files, parked.open_here], [true, ["a.txt"], false]);
-  assert.equal(w.plane.releaseById("nope").outcome, "no_staging");
-  const r = w.plane.releaseById(parked.id);
+  assert.equal((await w.plane.releaseById("nope")).outcome, "no_staging");
+  const r = await w.plane.releaseById(parked.id);
   assert.deepEqual([r.outcome, r.generation], ["released", 1]);
   assert.equal(w.events.find(([k]) => k === "release")[1].by, "developer");
   assert.equal(w.plane.head("w1").generation, 1);
