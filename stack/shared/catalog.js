@@ -1067,7 +1067,7 @@ export function catalogByLabel(catalog) {
   return new Map(catalog.rows.map((row) => [row.label, row]));
 }
 
-/** Ordinal → row. The model-facing PIP argument is this integer, not a label. */
+/** Ordinal → row. The model-facing PIP argument is this integer or the row's exact label. */
 export function catalogByRoleId(catalog) {
   assertCatalog(catalog);
   return new Map(catalog.rows.map((row) => [row.role_id, row]));

@@ -451,9 +451,9 @@ work there (`new_work`, this start's `AXIS_NEW_WORK`) mints without an offer.
 ### 3.3.2 `axis.lineage.authority_mismatch`
 
 The model-facing `run.authority` argument is a **claim**: an integer
-`role_id` into the authored catalog. The broker maps it to a minted child
-lease. When the claim is missing, not an integer, out of range, a string
-label, or names a row that was not minted, the acting lease is the call's
+`role_id` into the authored catalog, or a row's exact label. The broker maps
+it to a minted child lease. When the claim is missing, neither an integer nor
+a row's exact label, out of range, or names a row that was not minted, the acting lease is the call's
 turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
 child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
 is always the derived lease. An in-range ordinal that maps to a minted
@@ -471,12 +471,15 @@ its rows as the copy the model was shown.
   "campaign_id": "<derived-root-lease-id>",
   "lease_id": "<process-holder-lease-id>",
   "seq": 3,
-  "claimed_role_id": "Testing",
+  "claimed_role_id": "testing",
   "derived_role_id": 0,
   "derived_lease_id": "<investigation-child>",
   "reason": "not_integer"
 }
 ```
+
+(`not_integer`: the claim is neither an integer nor a row's exact label;
+`Testing` itself names that row.)
 
 `reason` is one of: `omitted`, `not_integer`, `out_of_range`,
 `unknown_catalog_row`, `not_minted`, `catalog_require_approval`,
@@ -809,11 +812,17 @@ later `start` reads the body this session already fetched and writes
 `fetch` carries `tool_use_id` (the harness's id for the call; its result's
 `llm.ingress` row has the same id), `tainted` (the session was tainted at the
 call), `lease_id` and `host` (the lease whose `web` item allowed the fetch,
-and the host of the URL), `url_redacted` (the URL's first 512 characters,
+and the host of the URL), `route` once a lease was chosen (`by`: `named`,
+the row the call gave as `authority`; `routed`, the least privileged lease
+of the turn that holds the item, here a sibling's; `turn`, that lease being
+the turn's own; and `label`, its row), `url_redacted` (the URL's first 512 characters,
 redacted as a command is, §4 `command`; decoded first where its escapes
 hide something redaction masks), `url_digest`, `url_chars`,
 `decision` (`admitted` on the intent; `sent` \| `refused` \| `failed`),
-`reasons` (`no_fetch`, `empty`, `too_long`, `control_chars`, `not_a_url`,
+`reasons` (`no_fetch`, `name_a_row` (two leases of the turn hold the item
+and neither is below the other), `unknown_row`, `row_not_held` (the row
+named is not in the catalog; the turn holds no lease for it with the
+item), `empty`, `too_long`, `control_chars`, `not_a_url`,
 `credentials`, `credential`, `not_https`, `ip_address`, `encoded_path`, `not_text`,
 `not_listed`, `tainted`, `session_limit`, `data_rule`, `rules_unreachable`,
 `no_approver`, `not_approved` refuse it, the last two after what held it:
@@ -837,7 +846,8 @@ network said; the model is told only GAS's own wording). Never the page.
 ```json
 {
   "event": "axis.fetch",
-  "fetch": { "tool_use_id": "toolu_01Ab", "tainted": false, "lease_id": "6f1c…", "host": "docs.python.org",
+  "fetch": { "tool_use_id": "toolu_01Ab", "tainted": false, "lease_id": "6f1c…", "route": { "by": "routed", "label": "Research" },
+             "host": "docs.python.org",
              "url_redacted": "https://docs.python.org/3/library/asyncio.html", "url_digest": "sha256:…", "url_chars": 48,
              "decision": "sent", "reasons": [], "rule_ids": [], "consult": { "class": "clean", "policy_digest": "sha256:…" },
              "trusted": true, "content_type": "text/html", "hops": [], "result_digest": "sha256:…", "result_chars": 1842,
@@ -853,10 +863,12 @@ the call ended, refused calls included, so a query that left has both.
 `search` carries `tool_use_id` (the harness's id for the call; its result's
 `llm.ingress` row has the same id), `tainted` (the session was tainted at the
 call), `lease_id` and `provider` (the lease whose `search` item allowed the
-search, and the host it names), `query_redacted` (the query's first 512
+search, and the host it names), `route` (as on `axis.fetch`, §3.9.1),
+`query_redacted` (the query's first 512
 characters, redacted as a command is, §4 `command`), `query_digest`,
 `query_chars`, `decision` (`admitted` on the intent; `sent` \| `refused` \|
-`failed`), `reasons` (`no_search`, `empty`, `too_long`, `control_chars`,
+`failed`), `reasons` (`no_search`, `name_a_row`, `unknown_row`,
+`row_not_held` (as on `axis.fetch`), `empty`, `too_long`, `control_chars`,
 `url`, `credential`, `session_limit`, `data_rule`, `rules_unreachable`, `no_approver`,
 `not_approved` refuse it, the last two after what held it: `confirm`, `row`,
 `tainted`; `lease_changed` refuses one whose lease ended, or whose turn moved
@@ -952,10 +964,11 @@ approves by `digest`, which binds the commit too).
 `axis.pull_request.intent` is written once it is approved, before the
 credential proxy is asked to open it; `axis.pull_request`, how the call
 ended. `pull_request` carries `tool_use_id`, `lease_id` (the lease holding
-the github item), `repo`, `base`, `head`, `head_sha`, `head_sha_from` (`call`, or `last_push`: the session's last push to that branch that landed), `digest`, `title_chars`,
+the github item), `route` (as on `axis.fetch`, §3.9.1), `repo`, `base`, `head`, `head_sha`, `head_sha_from` (`call`, or `last_push`: the session's last push to that branch that landed), `digest`, `title_chars`,
 `body_chars`, `approval` (`approval_id`, `decision`, `approver`,
 `approver_role`), `decision` (`approved` on the intent; `opened` \|
-`refused` \| `failed`), and `reason` (a refusal: `no_grant`,
+`refused` \| `failed`), and `reason` (a refusal: `no_grant`, `name_a_row`,
+`unknown_row`, `row_not_held` (as on `axis.fetch`),
 `not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
 `no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`, `not_pushed`,
 `bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
@@ -1453,9 +1466,10 @@ the answer; the approver's own log keeps the same digests.
 One `install_packages` call (`gateway/registry_tool.js`,
 `shared/registry/hop.js`) writes a row with `stage` `receipt` before anything
 is fetched, and one with `stage` `done` whatever came of it. `registry`
-carries `stage`, `lease_id` (the turn's lease whose registry claim it
-fetched under), `turn_lease_id` (the turn's own lease, where it delivered and
-installed), and:
+carries `stage`, `lease_id` (the lease of the turn whose registry claim it
+fetched under: the least privileged that holds one), `route` (as on
+`axis.fetch`, §3.9.1), `turn_lease_id` (the turn's own lease, where it
+delivered and installed), and:
 
 - `receipt`: `receipt` (its id), `kind` (`names` \| `lockfile`), `resolved`,
   `installer`, `environment`.
@@ -1474,7 +1488,8 @@ installed), and:
   `installed_incomplete`, when pip's report leaves out a delivered package \|
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
-  `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
+  `no_pin`, `no_registry_lease`, `name_a_row` (two leases hold a claim for
+  the ecosystem and neither is below the other), `read_only_turn`, `restore_needs_approval`,
   `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
 - For an npm row (`shared/registry/npm_hop.js`), the `done` row has
   `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it
@@ -1576,6 +1591,17 @@ Its approval is `axis.approval.pending` and `axis.approval.decided` with
 
 `attributes."tool.name"` is `run`, or the file tool's name (`read`, `write`,
 `edit`, `glob`, `grep`).
+
+### `route`
+
+How a `run` or file call came to its lease (`shared/run_authority.js`
+`routeOfResolved`).
+
+| Value | Meaning |
+|-------|---------|
+| `{ "by": "turn" }` | It named no row, or the session has no catalog: the turn's own lease |
+| `{ "by": "named", "reason": "catalog_allow" \| "turn_row" }` | It named a row the turn holds, by `role_id` or exact label: that row's lease, or the turn's own for the turn's row |
+| `{ "by": "fallback", "reason": … }` | It named a row it could not act as; `reason` is the `axis.lineage.authority_mismatch` reason, and the call ran on the turn's lease |
 
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`

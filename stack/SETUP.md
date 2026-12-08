@@ -449,8 +449,23 @@ minted under the same parent (the lease the session presented, else the work
 root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
-records it as held. A call that names no row acts on the turn's lease, as do
-`web_fetch` and `web_search`. Siblings end with their turn, except that with
+records it as held. A call names a row with `authority`, by its `role_id` or
+its exact label. A `run` or file call that names none acts on the turn's
+lease; one that names a row the turn does not hold acts on the turn's lease
+too, and `axis.lineage.authority_mismatch` records why. `web_fetch`,
+`web_search`, `open_pull_request` and `install_packages` that name no row are
+routed: to the least privileged of the turn's leases whose row allows the call
+(by envelope, then `project`, local before publish, then egress, then AXIS
+capabilities), the turn's own when two grant the same. So a Development turn
+fetches documentation on its Research sibling's `ReadOnly` lease, and what the
+page brings in is screened, and taints, as it would on the turn's. Two leases
+neither of which is below the other are not chosen between: the call is
+refused with `name_a_row` and names one. A fetch, search or pull request that
+names a row the turn does not hold, or whose lease does not allow it, is
+refused (`row_not_held`); one that names no row of the catalog is refused
+(`unknown_row`). An install still lands in the turn's own lease. Each record
+says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
+Siblings end with their turn, except that with
 `GAS_TURN_LEASE=authority` (the default) a sibling the next turn does not ask
 for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
 (900 s by default; `0` ends it with its turn), and a later turn that asks for

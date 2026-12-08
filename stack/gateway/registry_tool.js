@@ -144,6 +144,7 @@ export function createRegistryTool({
   requester = () => null,
   runTool,
   fresh = () => false,
+  route = null,
   fetchImpl = undefined,
   log = () => {},
 }) {
@@ -201,15 +202,26 @@ export function createRegistryTool({
   const live = (lease) =>
     Boolean(lease) && lease.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
 
-  /** A live lease of this turn with a registry claim for `ecosystem` (the turn's own, or one of its catalog leases): { leaseId, claim }, or null. */
+  const claimOf = (lease, ecosystem) =>
+    (Array.isArray(lease?.egress) ? lease.egress : []).find(
+      (e) => e?.audience === "registry" && (ecosystem === null || (e.ecosystem ?? "pypi") === ecosystem),
+    );
+
+  /** A live lease of this turn with a registry claim for `ecosystem` (the
+   *  turn's own, or one of its catalog leases), the least privileged when
+   *  `route` is given (shared/route.js): { leaseId, claim, route }, null, or
+   *  { refused } when no lease is below the others. */
   function registryLease(ecosystem = null) {
+    if (route) {
+      const r = route((c) => (live(c.lease) ? claimOf(c.lease, ecosystem) : null));
+      if (!r || r.refused) return r;
+      return { leaseId: r.lease_id, claim: r.item, route: r.route };
+    }
     const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id)];
     for (const id of ids) {
       const lease = id ? sink.leases?.()?.get?.(id) : null;
       if (!live(lease)) continue;
-      const claim = (Array.isArray(lease.egress) ? lease.egress : []).find(
-        (e) => e?.audience === "registry" && (ecosystem === null || (e.ecosystem ?? "pypi") === ecosystem),
-      );
+      const claim = claimOf(lease, ecosystem);
       if (claim) return { leaseId: id, claim };
     }
     return null;
@@ -382,6 +394,10 @@ export function createRegistryTool({
     const mark = restore ? { restore: true } : {};
     const ecosystem = ecosystemOf(args);
     const found = registryLease(ecosystem);
+    if (found?.refused) {
+      record({ stage: "done", ...mark, decision: "refused", reason: found.refused, ecosystem, tainted: Boolean(isTainted()) });
+      return { text: `[blocked] install_packages refused: more than one lease of this turn carries a registry route for ${ecosystem} and none is the least privileged\n`, record: null };
+    }
     if (!found) {
       record({ stage: "done", ...mark, decision: "refused", reason: "no_registry_lease", ecosystem, tainted: Boolean(isTainted()) });
       return { text: `[blocked] install_packages refused: no lease this turn carries a registry route for ${ecosystem} (the catalog's ${ecosystem} registry row was not admitted for this request)\n`, record: null };
@@ -395,7 +411,7 @@ export function createRegistryTool({
       return { text, record: null };
     }
     const registry = found.claim;
-    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...mark };
+    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...(found.route ? { route: found.route } : {}), ...mark };
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
     const { fetcher, index, quarantine } = toolsFor(registry);
     const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
@@ -443,7 +459,8 @@ export function createRegistryTool({
     if (!leaseId || tried.has(leaseId) || !fresh(leaseId)) return null;
     tried.add(leaseId);
     // A turn that cannot install has nothing to rebuild into.
-    if (!registryLease() || !turnLease().leaseId) return null;
+    const found = registryLease();
+    if (!found || found.refused || !turnLease().leaseId) return null;
     restoring = inHop
       .run(true, async () => {
         for (const args of [...installs.values()]) await hop(args, harness, { restore: true });
