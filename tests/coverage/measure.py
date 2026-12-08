@@ -16,6 +16,11 @@ import tomllib
 from pathlib import Path
 
 
+# Files that are not product code (see "Exclusions" in README.md); the JavaScript
+# runner reads the same list.
+EXCLUDED = json.loads(Path(__file__).with_name("exclusions.json").read_text())["files"]
+
+
 def run(command, cwd, log, **env):
     with log.open("w") as stream:
         result = subprocess.run(command, cwd=cwd, env={**os.environ, **env}, stdout=stream, stderr=subprocess.STDOUT)
@@ -34,6 +39,8 @@ def rust_lcov(report, workspace):
             continue
         parts = path.relative_to(workspace).parts
         if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src" or path.suffix != ".rs":
+            continue
+        if (Path("stack/isolation_sandbox") / path.relative_to(workspace)).as_posix() in EXCLUDED:
             continue
         for metric, keys in [("lines", ("LH", "LF")), ("branches", ("BRH", "BRF"))]:
             areas[parts[1]][metric] = [n + int(fields.get(k, 0)) for n, k in zip(areas[parts[1]][metric], keys)]
@@ -116,6 +123,8 @@ def main():
             raise ValueError(f"{name}: invalid counts {row}")
         percent = row["combined_percent"] = 100 * hit / total
         print(f"{name:32} lines {lines[0]}/{lines[1]}, branches {branches[0]}/{branches[1]}: {percent:.2f}%")
+    for name in sorted(EXCLUDED):
+        print(f"excluded: {name}" + ("" if (checkout / name).is_file() else " (not in this checkout)"))
     for status in statuses:
         print(f"{status['suite']}: test exit {status['exit']}" + (f" ({status['signal']})" if status.get("signal") else ""))
     (out / "coverage.json").write_text(json.dumps({"checkout": str(checkout), "areas": areas, "tests": statuses}, indent=2) + "\n")
