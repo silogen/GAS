@@ -278,7 +278,7 @@ test("sandbox: after an approval, the next session resumes the work from the app
   }
 });
 
-test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its child", async () => {
+test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its sibling", async () => {
   const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
@@ -287,8 +287,12 @@ test("sandbox: a call that names its turn's own authority acts on the turn's wor
     const wrote = await gw.runTool("write notes.txt hello from the turn");
     const turnLease = wrote.event.lease_id;
     const minted = Object.fromEntries((gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => [a.label, a]));
-    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted beside the turn lease");
-    assert.notEqual(minted.Testing.lease_id, turnLease);
+    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted");
+    assert.equal(minted.Testing.lease_id, turnLease, "the turn's own row is the turn lease");
+    assert.equal(minted.Testing.turn_row, true);
+    assert.notEqual(minted.Investigation.lease_id, turnLease);
+    const leases = gw.sink.leases();
+    assert.equal(leases.get(minted.Investigation.lease_id).parent_lease_id, leases.get(turnLease).parent_lease_id, "the sibling stands beside the turn lease");
 
     const own = await gw.runTool("read notes.txt", undefined, null, minted.Testing.role_id);
     assert.deepEqual([own.event.lease_id, own.result.stdout], [turnLease, "hello from the turn\n"]);
