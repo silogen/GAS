@@ -498,9 +498,11 @@ moves only when the agent calls `release` (or the developer runs
 agent checks and releases again) or `conflict` (nothing lands). A staging
 committed to while the session was tainted is marked, and keeps the mark when
 parked and adopted; its release, and any release while the session is
-tainted, answers `awaiting_approval` and goes to the approver (`gas-approve
-list`), who is shown its changes to the head file by file and approves them
-with the digest `gas-approve show` gives. Approved, they land if the staging
+tainted, answers `awaiting_approval` and goes to the approver service. The
+session's developer (`gas-ask list`, on the requester socket) or an approver
+(`gas-approve list`) is shown its changes to the head file by file and
+approves them with the digest `show` gives; the developer may, whatever
+`APPROVER_SELF_APPROVE` says. Approved, they land if the staging
 still holds exactly them (else `approval_stale`), on the head as it is then
 unless one of their files changed there too (`conflict`), and the mark
 clears; denied, the staging is kept, still marked. The agent's next tool

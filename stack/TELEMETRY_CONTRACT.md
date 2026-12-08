@@ -1017,9 +1017,10 @@ started with, at most 200, `unlisted` counting the rest.
   session door), `outcome` (`released`, `nothing_to_release`, or `stale_base`:
   the head had moved on and its changes came into the staging), `generation`,
   `files`, `digest`; released, `attribution` (per path, the commit that wrote
-  it). One an approver approved also carries `approval_id`, `approved_by`,
-  `changes_digest` (what they were shown) and `cleared_mark: true` when it
-  cleared the staging's mark.
+  it). One that was approved also carries `approval_id`, `approved_by`,
+  `approved_role` (`requester`: the session's developer, on the requester
+  socket; `approver`), `changes_digest` (what they were shown) and
+  `cleared_mark: true` when it cleared the staging's mark.
 - `axis.staging.release_held`: a release of a marked staging (one committed
   to while the session was tainted), or any release while the session is
   tainted, went to the approver instead (`axis.approval.pending` with `kind`

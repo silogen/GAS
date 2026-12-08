@@ -322,7 +322,7 @@ test("host AXIS: a staging changed under taint is released only once an approver
     gw.identity.taint = null;
 
     const held = await call("release");
-    assert.match(held, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 2 file\(s\) waits for an approver \(approval (\S+)\)/);
+    assert.match(held, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 2 file\(s\) waits for the developer or an approver \(approval (\S+)\)/);
     const id = /approval ([0-9a-f-]+)\)/.exec(held)[1];
     assert.equal(headFile("b.txt"), null);
     assert.match(await call("release"), new RegExp(`approval ${id}`), "the same approval while it waits");

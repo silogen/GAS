@@ -37,9 +37,10 @@
 //
 // A marked staging's release, or any release while the session is tainted,
 // goes to the approver (`askRelease`), by the agent or the developer alike:
-// the release answers awaiting_approval at once, and the approver is shown
-// the staging's changes to the head it started from (work_changes.js
-// manifestChanges), approved by their digest. The decision applies when it
+// the release answers awaiting_approval at once, and the approver service
+// shows the staging's changes to the head it started from (work_changes.js
+// manifestChanges) to the session's developer (gas-ask) and its approvers,
+// approved by their digest. The decision applies when it
 // arrives: approved, the changes land if the staging still holds exactly
 // them (turn_staging.js release); denied or expired, the staging is kept,
 // still marked. The agent's next tool result says how its release went
@@ -141,9 +142,9 @@ const RELEASE_TEXT = {
     `conflict: ${list(r.files)} changed both in this turn's staging and on the head since (generation ${r.generation}). ` +
     "Nothing was released, and the staging is kept. Tell the developer which files conflict; they can discard it at the session door.",
   awaiting_approval: (r) =>
-    `awaiting_approval: ${heldWhy(r)}, so this release of ${r.files.length} file(s) waits for an approver (approval ${r.approval_id}), ` +
-    "who is shown its changes. Nothing is in the developer's project yet: tell them it waits for approval. " +
-    "A later tool result says how it was decided.",
+    `awaiting_approval: ${heldWhy(r)}, so this release of ${r.files.length} file(s) waits for the developer or an approver (approval ${r.approval_id}), ` +
+    `who is shown its changes. Nothing is in the developer's project yet: tell them it waits for their approval (gas-ask show ${r.approval_id}). ` +
+    "Do not change this staging while it waits: a change makes the approval stale. A later tool result says how it was decided.",
   no_approver: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and this gateway has none. Nothing was released; tell the developer.`,
   changes_unread: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and its changes could not be compared for them (${r.why}). Nothing was released.`,
   missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
@@ -158,17 +159,19 @@ const RELEASE_TEXT = {
         "the developer can release or discard it at the session door. Do not call release again: tell the developer.",
 };
 
+const decider = (e) => `${e.decided_role === "requester" ? "the developer" : "the approver"} ${e.decided_by ?? "?"}`;
+
 const heldWhy = (r) =>
   r.marked ? "this staging was changed while the session had read outside content" : "the session read outside content";
 
 /** What the agent is told once its held release is decided. */
 const DECIDED_TEXT = {
   released: (r, e) =>
-    `the approver ${e.decided_by ?? "?"} approved release ${e.approval_id}: ${r.files.length} file(s) are now the work's head (generation ${r.generation}). ` +
+    `${decider(e)} approved release ${e.approval_id}: ${r.files.length} file(s) are now the work's head (generation ${r.generation}). ` +
     "Tell the developer they can pull them.",
   denied: (r, e) =>
-    `the approver ${e.decided_by ?? "?"} denied release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
-  expired: (r, e) => `no approver decided release ${e.approval_id} in time: nothing was released, and the staging is kept. Tell the developer.`,
+    `${decider(e)} denied release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
+  expired: (r, e) => `nobody decided release ${e.approval_id} in time: nothing was released, and the staging is kept. Tell the developer.`,
   unavailable: (r, e) =>
     `the approver could not be reached for release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
   approval_stale: (r, e) =>
@@ -265,7 +268,7 @@ export function createStagingPlane({
   const toldParked = new Set();
   let parkedNote = null;
   // Each staging's latest held release, by staging id: { approval_id, set,
-  // digest, by, state, decided_by, decided_at, at }.
+  // digest, by, state, decided_by, decided_role, decided_at, at }.
   const asks = new Map();
   // What the agent has not been told yet of its held releases.
   const notes = [];
@@ -627,7 +630,9 @@ export function createStagingPlane({
       ...(r.files ? { digest: pathsDigest(r.files) } : {}),
       ...(r.attribution ? { attribution: byCommit(r.attribution) } : {}),
       ...(r.not_live ? { not_live: r.not_live } : {}),
-      ...(approval ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, changes_digest: approval.digest } : {}),
+      ...(approval
+        ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
+        : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
     };
     if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });
@@ -719,6 +724,7 @@ export function createStagingPlane({
    *  staging still holds exactly what was shown. Returns the outcome. */
   function decided(store, id, entry, d) {
     entry.decided_by = d?.approver ?? null;
+    entry.decided_role = d?.approver_role ?? null;
     entry.decided_at = d?.decided_at ?? Date.now() / 1000;
     if (asks.get(id) !== entry) {
       entry.state = "superseded";
@@ -875,7 +881,7 @@ export function createStagingPlane({
           files: store.changes(s),
           tainted: Boolean(s.tainted),
           created_at: s.created_at,
-          release: a ? { approval_id: a.approval_id, state: a.state, by: a.by, decided_by: a.decided_by, decided_at: a.decided_at } : null,
+          release: a ? { approval_id: a.approval_id, state: a.state, by: a.by, decided_by: a.decided_by, decided_role: a.decided_role ?? null, decided_at: a.decided_at } : null,
         };
       }),
       backups: store.backups().map((b) => ({
