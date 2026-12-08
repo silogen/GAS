@@ -116,14 +116,19 @@ const RELEASE_TEXT = {
   conflict: (r) =>
     `conflict: ${list(r.files)} changed both in this turn's staging and on the head since (generation ${r.generation}). ` +
     "Nothing was released, and the staging is kept. Tell the developer which files conflict; they can discard it at the session door.",
-  tainted: () =>
+  tainted: (r, by) =>
     "release_refused: this staging was changed after the session read outside content, so it needs an approver, " +
-    "which this version of GAS cannot ask. Nothing was released; tell the developer.",
+    "which this version of GAS cannot ask. Nothing was released, and no release of this staging can land, the agent's or at the session door. " +
+    (by === "developer"
+      ? "Discarding it (session_door.mjs project discard ID) is the only way to clear it."
+      : "Do not call release again: tell the developer which files it holds, and that discarding it at the session door is their only option."),
   missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
   no_staging: () => "nothing_to_release: this turn has no staging.",
-  session_tainted: () =>
+  session_tainted: (r, by) =>
     "release_refused: the session read outside content, so a release needs an approver, which this version of GAS cannot ask. " +
-    "Nothing was released; tell the developer.",
+    "Nothing was released, and while the session is tainted no release lands, the agent's or at the session door. " +
+    "An approver's clear of the taint lifts that for a staging no change reached under taint; one changed under taint can only be discarded. " +
+    (by === "developer" ? "" : "Do not call release again unless the developer says the taint was cleared: tell them."),
 };
 
 function list(files, max = 10) {
@@ -463,7 +468,7 @@ export function createStagingPlane({
     if (!cur) return RELEASE_TEXT.no_staging();
     const store = storeOf(work);
     const r = releaseOutcome(store, cur.id, "agent");
-    const text = (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r);
+    const text = (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "agent");
     const parked = r.outcome === "nothing_to_release" ? parkedOf(store) : [];
     return parked.length ? `${text} But ${parkedText(store, parked)}` : text;
   }
@@ -521,7 +526,7 @@ export function createStagingPlane({
     const store = storeOf(work);
     if (!store.get(id)) return { outcome: "no_staging" };
     const r = releaseOutcome(store, id, "developer");
-    return { ...r, text: (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r) };
+    return { ...r, text: (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "developer").trim() };
   }
 
   /** The developer's discard of a staging at the session door. */

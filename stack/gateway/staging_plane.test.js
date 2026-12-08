@@ -174,10 +174,24 @@ test("release is refused while the session is tainted, and a staging changed und
   w.taint({ reasons: ["web_fetch"] });
   w.write("D", "a.txt", "dev\n");
   assert.match(await w.plane.afterCall("D"), /committed 1 file/);
-  assert.match(w.plane.release(), /^release_refused: the session read outside content/);
+  const agent = w.plane.release();
+  assert.match(agent, /^release_refused: the session read outside content/);
+  assert.match(agent, /no release lands, the agent's or at the session door\. An approver's clear of the taint lifts that .* Do not call release again unless the developer says the taint was cleared/);
+  const [{ id }] = w.plane.status().stagings;
+  const door = w.plane.releaseById(id);
+  assert.equal(door.outcome, "session_tainted");
+  assert.doesNotMatch(door.text, /Do not call release/, "the developer is not told what the agent is");
   w.taint(null);
-  assert.match(w.plane.release(), /^release_refused: this staging was changed after the session read outside content/);
-  assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => f.reason), ["session_tainted", "tainted"]);
+  const after = w.plane.release();
+  assert.match(after, /^release_refused: this staging was changed after the session read outside content/);
+  assert.match(after, /no release of this staging can land, the agent's or at the session door\. Do not call release again/);
+  assert.match(w.plane.releaseById(id).text, /Discarding it \(session_door\.mjs project discard ID\) is the only way to clear it\.$/);
+  assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => [f.reason, f.by]), [
+    ["session_tainted", "agent"],
+    ["session_tainted", "developer"],
+    ["tainted", "agent"],
+    ["tainted", "developer"],
+  ]);
   assert.equal(w.events.find(([k]) => k === "commit")[1].tainted, true);
 });
 

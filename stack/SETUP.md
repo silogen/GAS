@@ -488,8 +488,10 @@ call of that lease. Dependencies, caches, build output (`node_modules`,
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
-agent checks and releases again) or `conflict` (nothing lands). A tainted
-session, or a staging changed under taint, cannot release yet. A staging
+agent checks and releases again) or `conflict` (nothing lands). While the
+session is tainted no release lands, the agent's or the developer's, until an
+approver clears the taint; a staging changed under taint can only be
+discarded for now, and the refusal says so to both. A staging
 stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and
