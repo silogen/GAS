@@ -59,7 +59,7 @@ const CATALOG_DIR = mkdtempSync(join(tmpdir(), "gas-broker-catalog-"));
 after(() => rmSync(CATALOG_DIR, { recursive: true, force: true }));
 const CATALOG = join(CATALOG_DIR, "catalog.json");
 const role = (role_id, label, envelope, approval, egress) =>
-  ({ role_id, label, description: label, envelope, authority_boundary: true, project: "local", approval, egress });
+  ({ role_id, label, description: label, envelope, project: "local", approval, egress });
 writeFileSync(
   CATALOG,
   JSON.stringify({
@@ -861,7 +861,7 @@ test("the broker mints from its own catalog; the gateway's proposal can only nar
   assert.deepEqual([ship.mint, ship.reason], [false, "catalog_require_approval"]);
 });
 
-const SHIP = { label: "Ship", action: "mint", mint: true, reason: "approved", envelope: ENVELOPE.WriteCapable, egress: GITHUB, authority_boundary: true };
+const SHIP = { label: "Ship", action: "mint", mint: true, reason: "approved", envelope: ENVELOPE.WriteCapable, egress: GITHUB };
 
 function approvalFor(session, held, over = {}) {
   return {

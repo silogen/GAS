@@ -91,7 +91,6 @@ const decision = (row) => ({
   envelope: row.envelope,
   egress: row.egress ?? [],
   axis: row.axis ?? [],
-  authority_boundary: true,
   project: "local",
 });
 
@@ -172,7 +171,6 @@ test("a lease fits while its row grants what it holds; widening or another row's
     reason: "axis_narrowed",
     changed: { field: "axis", granted: ["rocm"], current: [] },
   });
-  assert.equal(fits(rows((r) => (r.label === "Testing" ? { ...r, authority_boundary: false } : null))).reason, "no_authority_boundary");
   const needsApproval = rows((r) => (r.label === "Testing" ? { ...r, approval: "require_approval" } : null));
   assert.equal(fits(needsApproval).reason, "approval_required");
   assert.equal(fits(needsApproval, testing, { ...child, approved: true }).ok, true, "minted on an approval, it holds");
@@ -202,14 +200,13 @@ test("a row's approver is part of what an approval is asked under, and the overl
   assert.notEqual(self.id, none.id);
   assert.notEqual(self.id, approvers.id, "self to approvers: a pending approval is asked again");
   assert.notEqual(approvers.id, none.id);
-  // A row without a rule digests as it did before rows had one, so an upgrade changes no approval's authority_id.
+  // A row without a rule digests as it did before rows had one.
   const r = loaded.rows.find((x) => x.label === "Testing");
   const before = {
     envelope: r.envelope,
     egress: r.egress,
     axis: [...r.axis].sort(),
     approval: r.approval,
-    authority_boundary: r.authority_boundary,
   };
   assert.equal(none.row, `sha256:${createHash("sha256").update(JSON.stringify(before)).digest("hex")}`);
 

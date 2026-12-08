@@ -47,7 +47,7 @@ export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`
  *  and `limits`, and refuses a row field it does not know. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "project", "egress", "axis", "limits"]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
 export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
@@ -920,8 +920,8 @@ export function assertCatalog(catalog) {
     if (!row.envelope) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
-    if (typeof row.authority_boundary !== "boolean") {
-      throw new Error(`catalog ${row.label} needs authority_boundary`);
+    if (Object.hasOwn(row, "authority_boundary")) {
+      throw new Error(`catalog ${row.label} has authority_boundary, which GAS no longer reads: every row a turn needs gets a lease of its own; remove the field`);
     }
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
@@ -1030,7 +1030,7 @@ export function incomparableRows(catalog) {
   return out;
 }
 
-/** What Jev may see. No envelope, no authority_boundary, no approval. */
+/** What Jev may see. No envelope, no project, no approval. */
 export function proposerView(catalog) {
   assertCatalog(catalog);
   return catalog.rows.map((row) => ({

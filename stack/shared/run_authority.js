@@ -17,7 +17,6 @@ export const AUTHORITY_MISMATCH_REASON = {
   unknown_catalog_row: "unknown_catalog_row",
   not_minted: "not_minted",
   catalog_require_approval: "catalog_require_approval",
-  folded: "folded",
   none_active: "none_active",
 };
 
@@ -124,7 +123,6 @@ function failClosed({ claimed, reason, fallback, leaseGet }) {
 function holdReason(row) {
   if (!row) return AUTHORITY_MISMATCH_REASON.unknown_catalog_row;
   if (row.approval === "require_approval") return AUTHORITY_MISMATCH_REASON.catalog_require_approval;
-  if (row.authority_boundary !== true) return AUTHORITY_MISMATCH_REASON.folded;
   return AUTHORITY_MISMATCH_REASON.not_minted;
 }
 
