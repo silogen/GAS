@@ -405,11 +405,16 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
-A turn gets one row today. Selecting several, each auto-minted row backed by
-LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
-on the interactive catalog, and with
-`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
-requests need several such rows.
+With `GAS_SELECTOR=llm` a turn gets every row the model names. The turn's
+lease is the narrowest of them that mints without approval, and the others
+are its siblings, each at its own row's envelope. A row that needs approval named beside one that mints is held, and
+no approver is asked in that turn: ask for it in a turn of its own. When no row
+named mints, the turn is held and the approver is shown every row it needs,
+at most 8; a turn that needs more is held without asking.
+`node scripts/selector_multi_eval.mjs` measures it (`rule=today`) against
+rules that back each auto-minted row with LAYA, on the interactive catalog,
+and with `SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer
+catalog whose requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an

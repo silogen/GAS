@@ -6,9 +6,11 @@
 // Measure multi-row selection before any turn uses it. Per prompt the model is
 // asked for every category the request needs, in each prompt style, LAYA
 // scores every row once, and each rule in shared/multi_row_support.js is
-// applied to those same answers, as <style>:<rule>. "single" is today's
-// selector (GAS_SELECTOR=llm, one row) on the same prompts; the anchored rule
-// grants only its row. Prints counts, not percentages. Does not mint.
+// applied to those same answers, as <style>:<rule>. "today" is the selector
+// as the gateway runs it (GAS_SELECTOR=llm) on the same prompts: every row the
+// model names, the turn led by the narrowest that mints, and rows that need
+// approval reaching the approver only when none mints; the anchored rule
+// grants only its rows. Prints counts, not percentages. Does not mint.
 //
 //   node scripts/selector_multi_eval.mjs [all|tune|heldout]
 //   SELECTOR_EVAL=catalog/selector_eval_multi_interactive.json  the prompt set
@@ -66,7 +68,7 @@ const ASK = {
 const STYLES = listOf("MULTI_STYLES", Object.keys(ASK));
 const MULTI = listOf("MULTI_RULES", SUPPORT_RULES);
 const styles = STYLES.length ? STYLES : ["list", "strict"];
-const RULES = ["single", ...styles.flatMap((s) => (MULTI.length ? MULTI : ["none", "rank", "anchored"]).map((r) => `${s}:${r}`))];
+const RULES = ["today", ...styles.flatMap((s) => (MULTI.length ? MULTI : ["none", "rank", "anchored"]).map((r) => `${s}:${r}`))];
 
 function systemPrompt(view, style) {
   return [
@@ -112,16 +114,17 @@ async function layaScores(prompt) {
   }
 }
 
-/** Today's selector, in the same shape as multiRowOutcome. */
-async function single(prompt) {
+/** The selector as the gateway runs it, in the same shape as multiRowOutcome.
+ *  A row that needs approval named beside one that mints is held unasked. */
+async function today(prompt) {
   const decided = decideBroker({ catalog, jev: await callLlmSelector({ catalog, state: prompt, env: process.env }) });
   const chosen = decided.decisions.filter((d) => d.selected);
   const granted = chosen.filter((d) => d.action === "mint").map((d) => d.label);
-  const approval = chosen.filter((d) => d.action === "require_approval").map((d) => d.label);
-  const lead = classifyTurnEnvelope(decided).category;
-  const held = chosen.filter((d) => d.reason === "cross_check_unconfirmed").map((d) => d.label);
+  const turn = classifyTurnEnvelope(decided);
+  const approval =
+    turn.approval === "require_approval" ? chosen.filter((d) => d.action === "require_approval").map((d) => d.label) : [];
   const reached = [...granted, ...approval];
-  return { picked: chosen.map((d) => d.label), granted, approval, held, lead, reached };
+  return { picked: chosen.map((d) => d.label), granted, approval, held: [], lead: turn.category, reached };
 }
 
 const wider = (label) => (rows.get(label)?.envelope ?? "ReadOnly") !== "ReadOnly";
@@ -164,26 +167,26 @@ for (const c of cases) {
   const expect = [...new Set(c.expect || [])];
   const got = {};
   const caught = (p) => p.catch((e) => (e instanceof Error ? e : new Error(String(e))));
-  const [today, scores, ...answers] = await Promise.all([
-    caught(single(c.prompt)),
+  const [now, scores, ...answers] = await Promise.all([
+    caught(today(c.prompt)),
     layaScores(c.prompt),
     ...styles.map((s) => caught(modelRows(c.prompt, s))),
   ]);
   const picks = Object.fromEntries(styles.map((s, i) => [s, answers[i]]));
   // Today's selector failing anchors nothing: every checked row goes to the approver.
-  const anchor = today instanceof Error ? [] : today.granted.filter((l) => wider(l));
+  const anchor = now instanceof Error ? [] : now.granted.filter((l) => wider(l));
   for (const rule of RULES) {
     const { all, kinds } = totals.get(rule);
     if (!kinds.has(c.kind)) kinds.set(c.kind, tally());
     const ts = [all, kinds.get(c.kind)];
     const [style, name] = rule.split(":");
-    const o = rule === "single" ? today : picks[style];
+    const o = rule === "today" ? now : picks[style];
     if (o instanceof Error) {
       ts.forEach((t) => (t.errors += 1));
       got[rule] = "error";
       continue;
     }
-    const out = rule === "single" ? o : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
+    const out = rule === "today" ? o : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
     if (!ts.map((t) => score(t, expect, out)).every(Boolean)) got[rule] = out.reached.join(",") || "∅";
   }
   if (Object.keys(got).length) {

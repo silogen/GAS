@@ -168,6 +168,57 @@ test("with the llm selector, an edit request runs as the row the model named say
   }
 });
 
+/** A selector endpoint that names `labels` for every request, for fn's port. */
+async function withLlmSelector(labels, fn) {
+  const selector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels }) } }] }));
+    });
+  });
+  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
+  try {
+    return await fn(selector.address().port);
+  } finally {
+    await new Promise((r) => selector.close(r));
+  }
+}
+
+test("with the llm selector, a row that needs approval named beside one that mints is held in that turn, and no approver is asked", async () => {
+  await withLlmSelector(["Testing", "Remediation"], (port) =>
+    withApprover(async ({ gw, approver, approvalRows }) => {
+      await gw.classifyRequest(newTurn("run the tests, then patch the production file"));
+      assert.equal((await gw.runTool("echo now")).event.envelope, "ExecuteLocal");
+      const authorities = gw.identity.catalogAdmit?.authorities ?? [];
+      const remediation = authorities.find((a) => a.label === "Remediation");
+      assert.deepEqual([remediation?.mint, remediation?.reason], [false, "catalog_require_approval"]);
+      await gw.approvalsSettled();
+      assert.equal(approver.pending.size, 0);
+      assert.deepEqual(approvalRows(), []);
+      assert.equal(gw.identity.held ?? null, null);
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: defaultCatalogPath() } }),
+  );
+});
+
+test("with the llm selector, a turn of two rows that need approval asks for both at once, and approved mints both", async () => {
+  await withLlmSelector(["Remediation", "Publish"], (port) =>
+    withApprover(async ({ gw, approver, admin }) => {
+      await gw.classifyRequest(newTurn("patch the production file and push the fix"));
+      assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.envelope, "WriteCapable");
+      assert.deepEqual([...held.labels].sort(), ["Publish", "Remediation"]);
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+      const minted = (gw.identity.catalogAdmit?.authorities ?? []).filter((a) => a.mint).map((a) => a.label);
+      for (const label of ["Remediation", "Publish"]) assert.ok(minted.includes(label), `${label} is minted: ${minted}`);
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: defaultCatalogPath() } }),
+  );
+});
+
 test("the approver refuses a request whose labels it cannot show whole, rather than cut them", async () => {
   await withApprover(async ({ sockets, approver }) => {
     const ask = (labels) =>
@@ -193,17 +244,8 @@ test("with the llm selector, a turn with more rows that need approval than an ap
   }
   const catalogPath = join(dir, "catalog.json");
   writeFileSync(catalogPath, JSON.stringify(catalog));
-  const selector = createServer((req, res) => {
-    req.resume();
-    req.on("end", () => {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels: named }) } }] }));
-    });
-  });
-  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
   try {
-    const env = { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`, AXIS_CATALOG: catalogPath };
-    await withApprover(async ({ gw, approver, approvalRows }) => {
+    await withLlmSelector(named, (port) => withApprover(async ({ gw, approver, approvalRows }) => {
       await gw.classifyRequest(newTurn("push the branch to every remote"));
       const out = await gw.runTool("touch notes.md", deniedWrite);
       assert.equal(out.event.envelope, "ReadOnly");
@@ -213,9 +255,8 @@ test("with the llm selector, a turn with more rows that need approval than an ap
       await gw.approvalsSettled();
       assert.equal(approver.pending.size, 0);
       assert.deepEqual(approvalRows(), []);
-    }, { env });
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: catalogPath } }));
   } finally {
-    await new Promise((r) => selector.close(r));
     await rm(dir, { recursive: true, force: true });
   }
 });
