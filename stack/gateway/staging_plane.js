@@ -369,7 +369,8 @@ export function createStagingPlane({
       const r = store.commit(cur.id, { lease: leaseId, dir, have: tracked.files, now: after, taint: t });
       if (r.committed) {
         emit("commit", { lease_id: leaseId, staging_id: cur.id, files: r.committed.length, digest: pathsDigest(r.committed), ...(t ? { tainted: true } : {}) });
-        return `\n[staging] committed ${r.committed.length} file(s) to this turn's staging. Call release before your final answer to give them to the developer.\n`;
+        const under = info.label ? ` under ${info.label}` : "";
+        return `\n[staging] committed ${r.committed.length} file(s)${under} to this turn's staging. Call release before your final answer to give them to the developer.\n`;
       }
       emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: r.reason, files: r.refused.length, digest: pathsDigest(r.refused), saved: r.saved ?? null });
       return (

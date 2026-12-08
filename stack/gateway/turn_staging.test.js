@@ -98,10 +98,10 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const catalogPath = join(dir, "catalog.json");
-  await writeFile(catalogPath, JSON.stringify(CATALOG));
+  await writeFile(catalogPath, JSON.stringify(catalog));
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
   const env = {
@@ -177,7 +177,7 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     assert.equal(events("axis.toolcall").at(-1).lease_id, testing);
 
     const wrote = await call("run", { command: "write src/a.txt from dev", authority: "Development" });
-    assert.match(wrote, /\[staging\] committed 1 file\(s\) to this turn's staging/);
+    assert.match(wrote, /\[staging\] committed 1 file\(s\) under Development to this turn's staging/);
     assert.equal(headFile("src/a.txt"), null, "not on the head before a release");
 
     const read = await call("run", { command: "read src/a.txt" });
@@ -208,15 +208,26 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
   });
 });
 
-test("an unnamed write beside a publish sibling or the turn's own publish row is refused until it names a row", async () => {
-  await world(async ({ gw, client, call }) => {
+test("an unnamed write goes to the turn's one publish writer and commits; with two it is refused until it names a row", { skip: process.platform === "win32" && "the file tools' program needs Linux" }, async () => {
+  await world(async ({ gw, client, call, events }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
     const tools = (await client.listTools()).tools.map((t) => t.name);
-    if (tools.includes("write")) {
-      const refused = await call("write", { file_path: "a.txt", content: "x" });
-      assert.match(refused, /^\[blocked\] name_a_row: .*\(Development, Testing\)|^\[blocked\] name_a_row: .*\(Testing, Development\)/);
-    }
+    if (!tools.includes("write")) return;
+    const wrote = await call("write", { file_path: "a.txt", content: "x" });
+    assert.match(wrote, /\[staging\] committed 1 file\(s\) under Development to this turn's staging/);
+    assert.equal(events("axis.toolcall").at(-1).lease_id, leaseOf(gw, "Development"));
   }, { sandbox: false });
+
+  const PACKAGING = { role_id: 3, label: "Packaging", description: "Change the packaging.", envelope: "ExecuteLocal", project: "publish", approval: "allow", egress: [] };
+  await world(async ({ gw, client, call }) => {
+    await gw.classifyRequest(newTurn("fix the bug, repackage it and run the tests"));
+    const tools = (await client.listTools()).tools.map((t) => t.name);
+    if (!tools.includes("write")) return;
+    assert.ok(leaseOf(gw, "Packaging") && leaseOf(gw, "Development"));
+    const refused = await call("write", { file_path: "a.txt", content: "x" });
+    assert.match(refused, /^\[blocked\] name_a_row: /);
+    for (const label of ["Development", "Packaging", "Testing"]) assert.ok(refused.includes(label), label);
+  }, { sandbox: false, catalog: { ...CATALOG, rows: [...CATALOG.rows, PACKAGING] }, noul: { Investigation: 0.1, Testing: 0.9, Development: 0.95, Packaging: 0.9 } });
 });
 
 test("host AXIS: a later turn carries on the unreleased staging, and release lands both turns' changes", async () => {

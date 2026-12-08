@@ -1922,8 +1922,9 @@ export function createUnifiedGateway({
   // file call acts on. A read: the least privileged lease. A run: the least
   // privileged writer of a `local` row, else the turn's own lease when it is
   // the only writer. A write: the turn's own lease when it is the only
-  // writer, else the least privileged local writer; with a sibling of a
-  // `publish` row among the writers it is refused, so the call names a row.
+  // writer, else the one writer of a `publish` row, whose change is kept;
+  // with more than one it is refused, so the call names a row; with none,
+  // the least privileged local writer.
   // Null: as without staging. { refused, labels } or { pick }.
   function stagingRoute(kind) {
     const all = routeCandidates();
@@ -1936,6 +1937,7 @@ export function createUnifiedGateway({
     if (kind === "read") return leastPrivileged(all);
     if (!writers.length || onlyTurn) return kind === "run" && local.length ? leastPrivileged(local) : null;
     if (kind === "run") return local.length ? leastPrivileged(local) : name();
+    if (publish.length === 1) return { pick: publish[0] };
     return publish.length ? name() : leastPrivileged(local);
   }
 
