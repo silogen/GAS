@@ -161,6 +161,54 @@ test("release is refused while the session is tainted, and a staging changed und
   assert.equal(w.events.find(([k]) => k === "commit")[1].tainted, true);
 });
 
+test("a later turn of the session carries on the unreleased staging; only the session's end parks it", async (t) => {
+  const w = world(t, { leases: { D: DEV, D2: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "turn one\n");
+  assert.match(await w.plane.afterCall("D"), /committed 1 file/);
+  w.nextTurn();
+  w.plane.turnStarted(2);
+  const [open] = w.plane.status().stagings;
+  assert.deepEqual([open.parked, open.open_here, open.turn, open.files], [false, true, 2, ["a.txt"]]);
+  w.write("D2", "a.txt", "a\n");
+  assert.equal(await w.plane.beforeCall("D2"), null);
+  assert.equal(w.read("D2", "a.txt"), "turn one\n", "the next turn's lease starts from the earlier turn's change");
+  assert.match(w.plane.release(), /^released: 1 file/);
+  assert.deepEqual(w.events.filter(([k]) => k === "park"), []);
+  w.write("D2", "a.txt", "turn two\n");
+  await w.plane.afterCall("D2");
+  w.plane.sessionEnding();
+  assert.deepEqual(w.events.filter(([k]) => k === "park").map(([, f]) => [f.reason, f.turn, f.files]), [["session_end", 2, 1]]);
+});
+
+test("a later session's first call, and its release with nothing to release, say a staging is parked", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "left\n");
+  await w.plane.afterCall("D");
+  w.plane.sessionEnding();
+  const [parked] = w.plane.status().stagings;
+
+  const next = createStagingPlane({
+    stateRoot: w.stateRoot,
+    session: "s2",
+    workRoot: () => "w1",
+    currentTurn: () => 1,
+    leaseInfo: (id) => (id === "D" ? DEV : null),
+    runApply: async () => ({ ran: true, result: { code: 0 } }),
+  });
+  assert.equal(await next.beforeCall("D"), null);
+  assert.equal(w.read("D", "a.txt"), "a\n", "a new session starts from the head");
+  const told = await next.afterCall("D");
+  assert.match(told, new RegExp(`\\[staging\\] an earlier session left staging ${parked.id} unreleased, with 1 file\\(s\\): a\\.txt\\. Call adopt`));
+  assert.equal(await next.afterCall("D"), null, "told once");
+  assert.match(next.release(), new RegExp(`^nothing_to_release: .* But an earlier session left staging ${parked.id}`));
+  assert.match(next.adopt(), /^adopted: /);
+  assert.match(next.release(), /^released: 1 file/);
+});
+
 test("the developer's status, release and discard", async (t) => {
   const w = world(t, { leases: { D: DEV } });
   assert.equal(w.plane.status().generation, null);
@@ -168,8 +216,7 @@ test("the developer's status, release and discard", async (t) => {
   await w.plane.beforeCall("D");
   w.write("D", "a.txt", "dev\n");
   await w.plane.afterCall("D");
-  w.nextTurn();
-  w.plane.turnStarted(2);
+  w.plane.sessionEnding();
   const [parked] = w.plane.status().stagings;
   assert.deepEqual([parked.parked, parked.files, parked.open_here], [true, ["a.txt"], false]);
   assert.equal(w.plane.releaseById("nope").outcome, "no_staging");

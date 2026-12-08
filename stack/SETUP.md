@@ -489,8 +489,10 @@ moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
 agent checks and releases again) or `conflict` (nothing lands). A tainted
-session, or a staging changed under taint, cannot release yet. A turn that
-ends with unreleased changes parks its staging; `adopt` takes it on, and
+session, or a staging changed under taint, cannot release yet. A staging
+stays open for the rest of its session, so the next turn carries on what the
+last one left unreleased. A session that ends with unreleased changes parks
+its staging; the next session's first call says so, `adopt` takes it on, and
 `project status` and `project discard ID` show and set aside stagings. In a
 turn with siblings, an unnamed `run` goes to the least privileged writer of a
 `local` row, a read to the least privileged lease, and an unnamed write or

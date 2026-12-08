@@ -219,20 +219,18 @@ test("an unnamed write beside a publish sibling or the turn's own publish row is
   }, { sandbox: false });
 });
 
-test("host AXIS: a later turn parks the unreleased staging, adopt takes it on, and release lands it", async () => {
+test("host AXIS: a later turn carries on the unreleased staging, and release lands both turns' changes", async () => {
   await world(async ({ gw, call, events, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
     assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
     await gw.classifyRequest(newTurn("now fix the other bug and run the tests"));
-    await call("run", { command: "read a.txt" });
-    const [park] = events("axis.staging.park");
-    assert.equal(park.reason, "turn_end");
-    assert.equal(park.files, 1);
-    assert.match(await call("release"), /^nothing_to_release/, "the new turn's own staging holds nothing");
-    const adopted = await call("adopt");
-    assert.match(adopted, /^adopted: staging \S+ from turn \d+ is this turn's, with 1 unreleased file\(s\): a\.txt/);
-    assert.match(await call("release"), /^released: 1 file/);
+    const read = await call("run", { command: "read a.txt", authority: "Development" });
+    assert.match(read, /^one\n/, "the next turn reads the earlier turn's change");
+    assert.match(await call("run", { command: "write b.txt two", authority: "Development" }), /committed 1 file/);
+    assert.deepEqual(events("axis.staging.park"), []);
+    assert.match(await call("release"), /^released: 2 file\(s\)/);
     assert.equal(headFile("a.txt"), "one\n");
+    assert.equal(headFile("b.txt"), "two\n");
     assert.match(await call("adopt"), /^adopt_refused: this work has no parked staging/);
   }, { sandbox: false });
 });

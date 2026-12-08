@@ -956,7 +956,7 @@ export function createUnifiedGateway({
     try {
       staging?.turnStarted(turn);
     } catch (e) {
-      log(`staging: parking at turn ${turn} failed: ${e.message || e}`);
+      log(`staging: carrying the staging into turn ${turn} failed: ${e.message || e}`);
     }
     if (aside && aside.lease_id !== grant?.lease_id) endAside(turn);
     // A previous approval or lease is not a decision on this prompt's check.
@@ -3899,7 +3899,7 @@ export function createUnifiedGateway({
       );
       mcp.tool(
         "adopt",
-        "Take on the staging an earlier turn left unreleased (parked) as this turn's, so you can finish and release it: " +
+        "Take on the staging an earlier session left unreleased (parked) as this turn's, so you can finish and release it: " +
           "the latest, or the one `id` names. Refused while this turn's own staging holds changes.",
         { id: z.string().optional().describe("A parked staging's id; omit it for the latest.") },
         async ({ id }) => {

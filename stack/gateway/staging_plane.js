@@ -22,9 +22,11 @@
 // staging (turn_staging.js commit). The model is told what committed, or
 // which files were refused and why.
 //
-// A new turn parks the previous turn's staging when it holds changes no
-// release took; so does the session's end. `adopt` takes a parked staging
-// on; the developer releases or discards one at the session door.
+// A staging stays open for the rest of its session: a later turn carries on
+// what an earlier one left unreleased. The session's end parks it when it
+// holds changes no release took. `adopt` takes a parked staging on, and the
+// first call of a session that finds one says so; the developer releases or
+// discards one at the session door.
 //
 // Each step is recorded: axis.staging.{head, bring_up, commit,
 // commit_refused, release, release_refused, park, adopt, discard}, with
@@ -133,7 +135,7 @@ export const STAGING_INSTRUCTIONS =
   "GAS keeps this turn's file changes in a staging copy. Changes made under a publish row commit to it after each call. " +
   "They reach the developer only when you call release. Before your final answer, if you changed files the developer " +
   "should get, call release and report what it returned (released, nothing_to_release, stale_base or conflict). " +
-  "If a call says a commit was refused, say so too.";
+  "If a call says a commit was refused, say so too. What you leave unreleased carries on into your next turn in this session.";
 
 /**
  * @param {{
@@ -166,6 +168,10 @@ export function createStagingPlane({
   const caches = new Map();
   // The open staging of this session, by work: { id, turn }.
   const current = new Map();
+  // Works whose parked stagings this session has told the model about, and
+  // the line it is told at its next call.
+  const toldParked = new Set();
+  let parkedNote = null;
   let applied = 0;
 
   function storeOf(work) {
@@ -202,7 +208,25 @@ export function createStagingPlane({
     if (state && !state.parked) return state;
     const opened = store.open({ session, turn });
     current.set(store.work, { id: opened.id, turn });
+    if (!toldParked.has(store.work)) {
+      toldParked.add(store.work);
+      const parked = parkedOf(store);
+      if (parked.length) parkedNote = `\n[staging] ${parkedText(store, parked)}\n`;
+    }
     return opened;
+  }
+
+  const parkedOf = (store) => store.list().filter((s) => s.parked);
+
+  function parkedText(store, parked) {
+    const latest = parked.at(-1);
+    const files = store.changes(latest);
+    const more = parked.length > 1 ? ` (the latest of ${parked.length})` : "";
+    return (
+      `an earlier session left staging ${latest.id}${more} unreleased, with ${files.length} file(s): ${list(files)}. ` +
+      "Call adopt to take it on before this turn changes files (adopt is refused once this turn's staging holds changes), " +
+      "or tell the developer, who can release or discard it at the session door."
+    );
   }
 
   async function synced(leaseId) {
@@ -316,8 +340,15 @@ export function createStagingPlane({
   }
 
   /** After a call that ran on `leaseId`: a publish lease's changes commit
-   *  into the staging. Returns the line the model is told, or null. */
+   *  into the staging. Returns what the model is told, or null. */
   async function afterCall(leaseId) {
+    const note = await committed(leaseId);
+    const parked = parkedNote;
+    parkedNote = null;
+    return note || parked ? `${note ?? ""}${parked ?? ""}` : null;
+  }
+
+  async function committed(leaseId) {
     const work = workRoot();
     const info = work ? leaseInfo(leaseId) : null;
     if (!info || info.project !== "publish" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
@@ -370,9 +401,13 @@ export function createStagingPlane({
     log(`staging: ${state.id} parked (${reason}): ${changed.length} unreleased file(s)`);
   }
 
-  /** A new turn parks the previous turn's staging. */
+  /** A new turn carries on the session's open staging. */
   function turnStarted(turn) {
-    for (const [work, cur] of [...current]) if (cur.turn !== turn) park(work, "turn_end");
+    for (const [work, cur] of [...current]) {
+      if (cur.turn === turn) continue;
+      if (storeOf(work).carry(cur.id, { turn })) cur.turn = turn;
+      else current.delete(work);
+    }
   }
 
   function sessionEnding() {
@@ -396,8 +431,11 @@ export function createStagingPlane({
     const work = workRoot();
     const cur = work ? current.get(work) : null;
     if (!cur) return RELEASE_TEXT.no_staging();
-    const r = releaseOutcome(storeOf(work), cur.id, "agent");
-    return (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r);
+    const store = storeOf(work);
+    const r = releaseOutcome(store, cur.id, "agent");
+    const text = (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r);
+    const parked = r.outcome === "nothing_to_release" ? parkedOf(store) : [];
+    return parked.length ? `${text} But ${parkedText(store, parked)}` : text;
   }
 
   /** The adopt tool: a parked staging (the latest, or `id`) becomes this turn's. */

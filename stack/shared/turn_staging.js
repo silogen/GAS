@@ -496,6 +496,13 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return save({ ...state, parked: true, parked_at: now() });
   }
 
+  /** An open staging, carried on by a later `turn` of its session. */
+  function carry(id, { turn }) {
+    const state = get(id);
+    if (!state || state.parked) return null;
+    return save({ ...state, turn });
+  }
+
   /** A parked staging, taken on by `turn` of `session`. */
   function adopt(id, { session, turn }) {
     const state = get(id);
@@ -529,6 +536,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     commit,
     release,
     park,
+    carry,
     adopt,
     discard,
     objectPath,
