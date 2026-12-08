@@ -1,8 +1,8 @@
 # GAS coverage baseline
 
-`baseline.json` records the Linux VM measurements at `a86240fa`, before adding
-the HALO smoke-client tests. Every pair is `[covered, total]`. To calculate the
-percentages from the recorded counts:
+`baseline.json` is a historical snapshot from the Linux VM, not an input to
+live coverage measurement. Every pair is `[covered, total]`. To recalculate
+the percentages in that snapshot:
 
 ```sh
 python3 tests/coverage/summarize.py
@@ -28,18 +28,28 @@ never reach contributes zero hits, not zero lines or branches.
 - **Python:** `logdates`, measured with `pytest-cov` in branch mode and source
   restricted to the `logdates` package.
 
-Go, shell, C, PowerShell and other Python scripts are outside this baseline.
-The calculator summarizes captured counts; it does not collect coverage or
-enforce a CI floor. Coverage describes execution, not whether assertions pass.
+Go, shell, C, PowerShell and other Python scripts were outside this baseline.
+Only `stack/platforms` has a live rerun command here; the other areas still
+show their historical readings. No CI floor is enforced.
 
-## First milestone: at least 30% in the measured scope
+## Rerun the platforms measurement
 
-The only area below 30% at baseline was `stack/platforms` (113/480, 23.5%).
-The platforms suite with the two new HALO smoke-client tests covered 204/480
-(42.5%) with the same denominator. `remeasured` stores that result separately
-from the baseline. The other areas retain their original readings; the lowest
-remaining score in the measured scope is `axis-channel` at 37.5%.
+Use Linux, Node 22.15 or newer in the 22.x series, and `stack/` dependencies
+from `npm ci`. Install `istanbul-lib-instrument@6.0.3` in a separate npm
+directory, then pass that directory to the runner:
 
-Both new tests passed on Linux with Node 22. The platforms rerun reported
-73 passed, 1 pre-existing installer failure (`gh` unavailable on the VM),
-and 1 pre-existing health-check skip. No CI workflow or threshold was changed.
+```sh
+node tests/coverage/measure-platforms.mjs /path/to/istanbul-install
+```
+
+The runner instruments the full `platforms` source inventory, runs the test
+suite, and saves raw counters and `coverage.json` under
+`artifacts/platforms-coverage-*/`. The report includes separate line and
+branch counts and the test exit status. Test failures remain failures.
+To reproduce the baseline, run the same script from this branch with a
+second argument pointing to a checkout of `a86240fa` with dependencies installed.
+
+`platforms` was the only measured area below 30% (113/480, 23.5%). With the
+new smoke-client tests it reached 204/480 (42.5%) on the same VM. Both new
+tests passed; the broader run had one pre-existing installer failure (`gh`
+unavailable) and one pre-existing health-check skip.
