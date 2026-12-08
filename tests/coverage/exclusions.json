@@ -1,0 +1,8 @@
+{
+  "files": {
+    "stack/platforms/halo/smoke_client.mjs": "only stack/platforms/halo/smoke.sh runs it",
+    "stack/platforms/windows/isolation_check.mjs": "only the e2e mode of stack/platforms/windows/gas.ps1 runs it",
+    "stack/isolation_sandbox/crates/axis-channel/src/terminal_probe.rs": "only stack/scripts/halo_claude_terminal_e2e.sh runs it (axis-channel terminal-probe)",
+    "stack/isolation_sandbox/crates/axis-channel/src/harness_attack.rs": "reached only through axis-channel harness-probe attack|call|completions, which only stack/scripts/halo_harness_ab.sh and the e2e scripts run"
+  }
+}

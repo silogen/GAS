@@ -284,6 +284,9 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<std::fs::File> {
 }
 
 #[cfg(test)]
+mod proxy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

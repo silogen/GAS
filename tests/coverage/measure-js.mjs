@@ -16,6 +16,7 @@ const write = (file, value) => writeFileSync(file, JSON.stringify(value));
 const run = process.env.GAS_COVERAGE_JS;
 const stackGroups = ["gateway", "shared", "broker", "witness", "mcp_launcher", "platforms"];
 const client = "isolation_sandbox/client";
+const excluded = new Set(Object.keys(read(join(import.meta.dirname, "exclusions.json")).files));
 
 if (run) {
   const paths = read(join(run, "paths.json"));
@@ -72,8 +73,8 @@ if (run) {
         const name = relative(root, path);
         const testDir = /(^|\/)(test|tests|testing|fixtures|node_modules)\//.test(name);
         const helper = /(?:\.test\.|test_support\.|test_fixtures\.|delegate_testing\.|admission\/(?:fixtures|conformance)\.)/;
-        const haloSmokeHelper = group === "platforms" && name === "halo/smoke_client.mjs";
-        if (!entry.isFile() || !/\.[cm]?js$/.test(path) || testDir || helper.test(name) || haloSmokeHelper) continue;
+        const listed = excluded.has(relative(checkout, path).replaceAll("\\", "/"));
+        if (!entry.isFile() || !/\.[cm]?js$/.test(path) || testDir || helper.test(name) || listed) continue;
         const i = createInstrumenter({
           coverageVariable: "__gasUnitCoverage", coverageGlobalScope: "globalThis", coverageGlobalScopeFunc: false,
         });
