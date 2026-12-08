@@ -1,55 +1,36 @@
-# GAS coverage baseline
+# GAS unit coverage
 
-`baseline.json` is a historical snapshot from the Linux VM, not an input to
-live coverage measurement. Every pair is `[covered, total]`. To recalculate
-the percentages in that snapshot:
+Run this from the coverage branch to measure either checkout with the same
+tools. The runner does not read a saved baseline. Use clean checkouts and the
+same Linux environment for comparisons:
 
 ```sh
-python3 tests/coverage/summarize.py
+python3 tests/coverage/measure.py --istanbul "$TOOLS" --checkout "$BASE"
+python3 tests/coverage/measure.py --istanbul "$TOOLS" --checkout "$CANDIDATE"
 ```
+
+For the original baseline, `$BASE` is a checkout of `a86240fa`. Omit
+`--checkout` to measure the checkout that contains the script.
+
+Prerequisites: Node 22.15+ (tested with 22.23.3) and `npm ci` in each
+checkout's `stack/`; `npm install --prefix "$TOOLS" istanbul-lib-instrument@6.0.3`
+in a separate tools directory; Python 3.11+ with `pytest` and `pytest-cov`;
+and Rust with `llvm-tools-preview` and `cargo-llvm-cov` (tested with rustc
+1.100.1 and cargo-llvm-cov 0.9.4). The default Rust toolchain is `stable`;
+use `--rust-toolchain` to select an installed version and run
+`cargo fetch --locked` in its workspace beforehand if needed (the runner
+builds offline). Rust branch instrumentation is unstable.
 
 Combined coverage is `(covered executable lines + covered branch outcomes) /
-(all executable lines + all branch outcomes)`. We use the source's coverage
-counts, not physical line counts, and do not average the separate percentages.
-Test files and test-only helpers are excluded; executable source that the tests
-never reach contributes zero hits, not zero lines or branches.
+(all executable lines + all branch outcomes)`. The scope is six `stack/`
+JavaScript components and the separate sandbox client, four Rust crates'
+Linux `src/` files, and the Python `logdates` package. Test-only code is
+excluded. Unloaded JavaScript is instrumented at zero hits; Rust inline test
+items are excluded in a scratch copy. Go, shell, C, PowerShell, and other
+Python and JavaScript sources are outside the measurement.
 
-## What was measured
-
-- **JavaScript:** Existing Node 22.23.3 test suites, instrumented with Istanbul
-  6.0.3. The six `stack/` component directories shown in the data are a
-  breakdown of one npm package; the sandbox client is a separate package.
-  The source inventory included files never loaded by the tests, with zero
-  hits. This does not measure other JavaScript files under `stack/`.
-- **Rust:** Four Linux Cargo crates, measured with LLVM line and branch coverage
-  on rustc 1.100.1. Test-only modules and helpers were excluded from
-  instrumentation. These exploratory runs used the compiler's unstable branch
-  instrumentation, not CI's pinned Rust 1.98.1.
-- **Python:** `logdates`, measured with `pytest-cov` in branch mode and source
-  restricted to the `logdates` package.
-
-Go, shell, C, PowerShell and other Python scripts were outside this baseline.
-Only `stack/platforms` has a live rerun command here; the other areas still
-show their historical readings. No CI floor is enforced.
-
-## Rerun the platforms measurement
-
-Use Linux, Node 22.15 or newer in the 22.x series, and `stack/` dependencies
-from `npm ci`. Install `istanbul-lib-instrument@6.0.3` in a separate npm
-directory, then pass that directory to the runner:
-
-```sh
-node tests/coverage/measure-platforms.mjs /path/to/istanbul-install
-```
-
-The runner instruments the full `platforms` source inventory, runs the test
-suite, and saves raw counters and `coverage.json` under
-`artifacts/platforms-coverage-*/`. The report includes separate line and
-branch counts and the test exit status. Test failures remain failures.
-To reproduce the baseline, run the same script from this branch with a
-second argument pointing to a checkout of `a86240fa` with dependencies installed.
-
-`platforms` was the only measured area below 30% (113/480, 23.5%). With the
-new smoke-client tests it reached 204/480 (42.5%) on the same VM. Both new
-tests passed; the broader run had one pre-existing installer failure (`gh`
-unavailable) and one pre-existing health-check skip.
+Each run saves fresh counters, per-file reports, and test logs under
+`artifacts/unit-coverage-*/`. `coverage.json` records per-area counts and test
+exit codes. Failing tests remain a nonzero exit even when a report is produced.
+Different environments can change which tests run or skip; compare the test
+logs as well as the percentages. No CI floor is enforced.
