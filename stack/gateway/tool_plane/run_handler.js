@@ -153,6 +153,7 @@ export function describeHold(held) {
   }
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
+    too_many_rows: "which needs more rows approved than an approver is shown at once (ask for them in separate turns)",
     denied: "and the approver denied it",
     expired: "and its approval expired with no decision",
   }[held.state];

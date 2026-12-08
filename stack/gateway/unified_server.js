@@ -114,6 +114,7 @@ import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLimits } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
+import { APPROVAL_LABELS, labelsWhole } from "../approver/protocol.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
@@ -261,8 +262,12 @@ function heldByCrossCheck(cls) {
   return { why: "cross_check", other: cls.cross_check?.laya_top ?? null, failed: Boolean(cls.cross_check?.error) };
 }
 
-function approvedDecisions(decisions, approval_id) {
-  return decisions.map((d) => (APPROVABLE.has(d.reason) ? { ...d, action: "mint", mint: true, reason: "approved", approval_id } : d));
+/** The held decisions approval `approval_id` releases: only those whose label
+ *  it named (`labels`, what the approver was shown); any other stays held. */
+function approvedDecisions(decisions, approval_id, labels) {
+  return decisions.map((d) =>
+    APPROVABLE.has(d.reason) && labels.includes(d.label) ? { ...d, action: "mint", mint: true, reason: "approved", approval_id } : d,
+  );
 }
 
 /**
@@ -1361,13 +1366,19 @@ export function createUnifiedGateway({
       holdTurn(turn, cls, "no_approver");
       return;
     }
+    const labels = (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label);
+    if (!labelsWhole(labels)) {
+      log(`turn ${turn}: ${labels.length} rows need approval, more than an approver is shown at once (${APPROVAL_LABELS}); the turn stays held`);
+      holdTurn(turn, cls, "too_many_rows");
+      return;
+    }
     const approval = {
       approval_id: randomUUID(),
       session: identity.session,
       turn,
       envelope: cls.envelope,
       category: cls.category ?? null,
-      labels: (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label),
+      labels,
       egress: cls.egress ?? [],
       held_lease_id: heldLeaseId,
       requester: requester(),
@@ -1529,7 +1540,7 @@ export function createUnifiedGateway({
           cleared = clearTaint(approval, d);
           superseded.set(approval.held_lease_id, leaseId);
           seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
-          admitTurnCatalog(cls, approvedDecisions(cls.decisions || [], approval.approval_id), r, { approved: true });
+          admitTurnCatalog(cls, approvedDecisions(cls.decisions || [], approval.approval_id, approval.labels), r, { approved: true });
           rememberApproved(approval, leaseId, d.approver);
           grant = {
             approval_id: approval.approval_id,

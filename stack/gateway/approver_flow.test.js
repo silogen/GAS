@@ -168,6 +168,58 @@ test("with the llm selector, an edit request runs as the row the model named say
   }
 });
 
+test("the approver refuses a request whose labels it cannot show whole, rather than cut them", async () => {
+  await withApprover(async ({ sockets, approver }) => {
+    const ask = (labels) =>
+      requestOnce(sockets.gateway, { op: "request", approval: { approval_id: randomUUID(), session: "s", turn: 1, envelope: "WriteCapable", labels } });
+    const rows = (n) => Array.from({ length: n }, (_, i) => `Row${i}`);
+    assert.match((await ask(rows(9))).error, /labels are shown whole: at most 8, each at most 64 characters/);
+    assert.match((await ask(["x".repeat(65)])).error, /labels are shown whole/);
+    assert.match((await ask([""])).error, /labels are shown whole/);
+    assert.equal(approver.pending.size, 0);
+    assert.equal((await ask(rows(8))).type, "queued");
+    assert.deepEqual([...approver.pending.values()][0].labels, rows(8));
+  });
+});
+
+test("with the llm selector, a turn with more rows that need approval than an approver is shown is held, never asked in part", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "many-rows-"));
+  const catalog = JSON.parse(readFileSync(shippedCatalogPath("interactive"), "utf8"));
+  const publish = catalog.rows.find((r) => r.label === "Publish");
+  const named = ["Publish"];
+  for (let i = 2; i <= 9; i++) {
+    catalog.rows.push({ ...publish, role_id: catalog.rows.length, label: `Publish${i}` });
+    named.push(`Publish${i}`);
+  }
+  const catalogPath = join(dir, "catalog.json");
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  const selector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels: named }) } }] }));
+    });
+  });
+  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
+  try {
+    const env = { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`, AXIS_CATALOG: catalogPath };
+    await withApprover(async ({ gw, approver, approvalRows }) => {
+      await gw.classifyRequest(newTurn("push the branch to every remote"));
+      const out = await gw.runTool("touch notes.md", deniedWrite);
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.match(out.mcpText, /which needs more rows approved than an approver is shown at once \(ask for them in separate turns\): the turn stays ReadOnly\]$/);
+      assert.equal(gw.identity.held.state, "too_many_rows");
+      assert.match(holdLine(gw.identity.held), /which needs more rows approved than an approver is shown at once: the turn stays ReadOnly/);
+      await gw.approvalsSettled();
+      assert.equal(approver.pending.size, 0);
+      assert.deepEqual(approvalRows(), []);
+    }, { env });
+  } finally {
+    await new Promise((r) => selector.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("with a broker to record in, a turn is approved only once the broker recorded it; a held command is not recorded", async () => {
   const records = [];
   let brokerUp = false;
