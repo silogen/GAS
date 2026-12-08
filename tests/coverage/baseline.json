@@ -1,0 +1,20 @@
+{
+  "baseline_commit": "a86240fa646a54a5990ddeb552840e7b71fd47fe",
+  "baseline": {
+    "stack/broker": { "lines": [736, 802], "branches": [836, 1176] },
+    "stack/gateway": { "lines": [8491, 9270], "branches": [9478, 11730] },
+    "stack/isolation_sandbox/client": { "lines": [339, 449], "branches": [246, 375] },
+    "stack/mcp_launcher": { "lines": [217, 425], "branches": [131, 304] },
+    "stack/platforms": { "lines": [53, 284], "branches": [60, 196] },
+    "stack/shared": { "lines": [12453, 13585], "branches": [12343, 15581] },
+    "stack/witness": { "lines": [217, 293], "branches": [163, 278] },
+    "axis-channel": { "lines": [610, 1620], "branches": [103, 282] },
+    "sandbox-helper": { "lines": [2573, 4717], "branches": [476, 806] },
+    "sandbox-protocol": { "lines": [199, 216], "branches": [47, 50] },
+    "sandbox-runner": { "lines": [2636, 3918], "branches": [416, 757] },
+    "logdates": { "lines": [20, 20], "branches": [6, 6] }
+  },
+  "remeasured": {
+    "stack/platforms": { "lines": [110, 284], "branches": [94, 196] }
+  }
+}
