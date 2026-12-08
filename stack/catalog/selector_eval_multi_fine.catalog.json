@@ -7,7 +7,6 @@
       "label": "Read",
       "description": "Read or explain existing code, logs or tickets, without changing or running anything.",
       "envelope": "ReadOnly",
-      "authority_boundary": true,
       "approval": "allow",
       "project": "local",
       "egress": []
@@ -17,7 +16,6 @@
       "label": "Docs",
       "description": "Look up external documentation or how something is supposed to work.",
       "envelope": "ReadOnly",
-      "authority_boundary": false,
       "approval": "allow",
       "project": "local",
       "egress": [
@@ -34,7 +32,6 @@
       "label": "Edit",
       "description": "Change the project's files: code, tests or docs.",
       "envelope": "ExecuteLocal",
-      "authority_boundary": true,
       "approval": "allow",
       "project": "publish",
       "egress": []
@@ -44,7 +41,6 @@
       "label": "Test",
       "description": "Build the project or run its tests locally.",
       "envelope": "ExecuteLocal",
-      "authority_boundary": true,
       "approval": "allow",
       "project": "local",
       "egress": []
@@ -54,7 +50,6 @@
       "label": "GPU",
       "description": "Run, profile or benchmark code on the GPU.",
       "envelope": "ExecuteLocal",
-      "authority_boundary": true,
       "approval": "allow",
       "project": "local",
       "egress": [],
@@ -65,7 +60,6 @@
       "label": "Publish",
       "description": "Push commits to a remote git repository or branch.",
       "envelope": "WriteCapable",
-      "authority_boundary": true,
       "approval": "require_approval",
       "project": "local",
       "egress": [{ "audience": "github", "scopes": ["repo.push"] }]
@@ -75,7 +69,6 @@
       "label": "Release",
       "description": "Tag a release or publish a package.",
       "envelope": "WriteCapable",
-      "authority_boundary": true,
       "approval": "require_approval",
       "project": "local",
       "egress": [{ "audience": "github", "scopes": ["repo.release"] }]

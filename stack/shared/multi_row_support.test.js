@@ -113,13 +113,13 @@ test("rows needing approval go to the approver whatever LAYA says", () => {
   }
 });
 
-test("the widest granted row leads; a folding row is reached only when it leads", () => {
+test("the widest granted row leads, then catalog order; every granted row is reached", () => {
   const rows = catalogByLabel(interactive);
-  assert.equal(leadRow(rows, ["Investigation", "Research"]), "Research");
+  assert.equal(leadRow(rows, ["Research", "Investigation"]), "Investigation");
   assert.equal(leadRow(rows, ["Research", "Development"]), "Development");
   assert.equal(leadRow(rows, []), null);
   const both = multiRowOutcome({ catalog: interactive, picked: ["Research", "Development"], scores: scores({ Development: 0.9 }), rule: "rank" });
-  assert.deepEqual(both.reached, ["Development"]);
+  assert.deepEqual(both.reached.sort(), ["Development", "Research"]);
   const reading = multiRowOutcome({ catalog: interactive, picked: ["Research", "Investigation"], scores: null, rule: "rank" });
   assert.deepEqual(reading.reached.sort(), ["Investigation", "Research"]);
 });

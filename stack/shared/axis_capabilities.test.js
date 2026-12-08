@@ -32,7 +32,7 @@ const DEFS = capabilityDefinitions({
 });
 
 function row(over) {
-  return { role_id: 0, label: "Testing", description: "d", envelope: "ExecuteLocal", authority_boundary: true, project: "local", approval: "allow", egress: [], ...over };
+  return { role_id: 0, label: "Testing", description: "d", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [], ...over };
 }
 
 test("a capability may add only read-only paths and devices under /dev", () => {

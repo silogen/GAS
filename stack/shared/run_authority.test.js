@@ -50,7 +50,6 @@ test("assertCatalog requires dense role_id ordinals", () => {
             label: "Investigation",
             description: "x",
             envelope: "ReadOnly",
-            authority_boundary: true,
             project: "local",
             approval: "allow",
           },
@@ -233,7 +232,8 @@ test("minted decisions carry authored role_id", async () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));
   const broker = decideBroker({ catalog, jev });
-  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing");
+  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing,Research");
   assert.equal(broker.decisions.find((d) => d.label === "Investigation").role_id, 0);
   assert.equal(broker.decisions.find((d) => d.label === "Testing").role_id, 1);
+  assert.equal(broker.decisions.find((d) => d.label === "Research").role_id, 3);
 });

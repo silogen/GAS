@@ -153,7 +153,6 @@ function rowGrant(row) {
     egress: safeList(normalizeEgress, row?.egress),
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
-    authority_boundary: row?.authority_boundary === true,
     ...(row?.project === "publish" ? { project: "publish" } : {}),
     ...(approver ? { approver } : {}),
     ...(limits ? { limits } : {}),
@@ -216,7 +215,7 @@ function egressWithin(items, granted) {
  * the lease above it. A null catalog (none loaded) checks nothing. Not ok,
  * `changed` names the field that no longer fits, what the lease holds
  * (`granted`) and what the row grants now (`current`).
- * @returns {{ ok: boolean, reason: null|"row_removed"|"no_authority_boundary"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
+ * @returns {{ ok: boolean, reason: null|"row_removed"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
  *   changed?: { field: string, granted: unknown, current: unknown } }}
  */
 export function leaseFits(lease, stamp, catalog) {
@@ -225,7 +224,6 @@ export function leaseFits(lease, stamp, catalog) {
   const row = rowsByLabel(catalog).get(stamp.label);
   if (!row) return unfit("row_removed", "row", stamp.label, null);
   const g = rowGrant(row);
-  if (stamp.kind === STAMP_KIND.child && !g.authority_boundary) return unfit("no_authority_boundary", "authority_boundary", true, false);
   if (g.approval === "require_approval" && !stamp.approved) return unfit("approval_required", "approval", "allow", g.approval);
   const envelope = lease.envelope ?? "ReadOnly";
   if (!envelopeWithin(g.envelope, envelope)) return unfit("envelope_narrowed", "envelope", envelope, g.envelope);
@@ -271,7 +269,6 @@ export function overlapCatalogs(a, b) {
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),
         approval: mine.approval === "require_approval" || other.approval === "require_approval" ? "require_approval" : row.approval,
-        authority_boundary: mine.authority_boundary && other.authority_boundary,
         project: mine.project && other.project ? "publish" : "local",
       };
     });

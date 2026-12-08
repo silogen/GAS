@@ -17,7 +17,6 @@ const row = (extra = {}) => ({
   label: "Development",
   description: "d",
   envelope: "ExecuteLocal",
-  authority_boundary: true,
   approval: "allow",
   project: "publish",
   egress: [],
@@ -31,6 +30,15 @@ test("every row says its project, local or publish, at any schema version", () =
   const { project: _project, ...without } = row();
   for (const catalog of [rows(without), { rows: [without] }, rows(row({ project: "yes" })), rows(row({ project: null }))]) {
     assert.throws(() => assertCatalog(catalog), /catalog Development project must be local\|publish/);
+  }
+});
+
+test("a row with authority_boundary is refused: every row a turn needs gets a lease of its own", () => {
+  for (const authority_boundary of [true, false]) {
+    assert.throws(() => assertCatalog(rows(row({ authority_boundary }))), /catalog Development has authority_boundary, which GAS no longer reads/);
+  }
+  for (const name of ["production", "interactive"]) {
+    assert.equal(loadCatalogFile(shippedCatalogPath(name)).rows.some((r) => "authority_boundary" in r), false, name);
   }
 });
 

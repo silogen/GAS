@@ -51,7 +51,6 @@ function catalogFor(to = "alice@example.com") {
         role_id: 0,
         description: "Send an approved notice.",
         envelope: "WriteCapable",
-        authority_boundary: true,
         project: "local",
         approval: "require_approval",
         egress: [{ audience: "mail", slot: "ops-notice", from: "gas@example.com", to, scopes: ["mail.send"] }],

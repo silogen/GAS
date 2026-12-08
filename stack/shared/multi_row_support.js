@@ -9,8 +9,8 @@
 // The model names every row a request needs. A row that would auto-mint more
 // than ReadOnly is granted only when LAYA backs it; one LAYA does not back is
 // sent to the approver instead. Rows that need approval go to the approver,
-// and ReadOnly rows and rows that fold into the turn are not checked, as for
-// one row today (shared/llm_selector.js).
+// and ReadOnly rows are not checked, as for one row today
+// (shared/llm_selector.js).
 
 import { catalogByLabel } from "./catalog.js";
 import { DEFAULT_TOP_FLOOR, ENVELOPE_RANK } from "./catalog_admit.js";
@@ -61,8 +61,7 @@ export function layaBacks({ rule, label, picked, rows, scores, anchor = [], floo
   throw new Error(`unknown support rule ${rule}`);
 }
 
-/** The row that leads a turn among `granted`: the widest envelope; on a tie a
- *  row that folds into the turn, whose egress only the turn can carry, then
+/** The row that leads a turn among `granted`: the widest envelope, then
  *  catalog order. Null for none. */
 export function leadRow(rows, granted) {
   const order = [...rows.keys()];
@@ -75,12 +74,7 @@ export function leadRow(rows, granted) {
       continue;
     }
     const b = rows.get(best);
-    const fold = (r) => (r.authority_boundary === true ? 0 : 1);
-    if (
-      rankOf(row) > rankOf(b) ||
-      (rankOf(row) === rankOf(b) && fold(row) > fold(b)) ||
-      (rankOf(row) === rankOf(b) && fold(row) === fold(b) && order.indexOf(label) < order.indexOf(best))
-    ) {
+    if (rankOf(row) > rankOf(b) || (rankOf(row) === rankOf(b) && order.indexOf(label) < order.indexOf(best))) {
       best = label;
     }
   }
@@ -91,7 +85,7 @@ export function leadRow(rows, granted) {
  * What a turn gets for the rows the model `picked` under `rule`: rows granted
  * without a person, rows sent to the approver (`held` the subset the
  * cross-check sent), the row leading the turn, and `reached`, the rows the
- * turn can use or asks for. A folding row is reached only when it leads.
+ * turn can use or asks for: every row granted gets a lease of its own.
  */
 export function multiRowOutcome({ catalog, picked, scores, rule, anchor, floor, relative }) {
   const rows = catalogByLabel(catalog);
@@ -106,6 +100,6 @@ export function multiRowOutcome({ catalog, picked, scores, rule, anchor, floor, 
     else granted.push(label);
   }
   const lead = leadRow(rows, granted);
-  const reached = [...granted.filter((l) => rows.get(l).authority_boundary === true || l === lead), ...approval, ...held];
+  const reached = [...granted, ...approval, ...held];
   return { picked: set, granted, approval: [...approval, ...held], held, lead, reached };
 }
