@@ -21,8 +21,11 @@ import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
 import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
+import { startApprover } from "../approver/server.js";
+import { requestOnce } from "../approver/protocol.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -98,8 +101,14 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, approver = false, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
+  const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
+  const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
+  const approverService = approver
+    ? await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl") })
+    : null;
+  const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(CATALOG));
   const jev = join(dir, "jev.json");
@@ -119,6 +128,7 @@ async function world(fn, { staging = true, sandbox = true, noul = { Investigatio
     GATEWAY_MCP_TOKEN: "test-token",
     ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
+    ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
   };
   const helper = emulatedHelper(env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env, ...(sandbox ? { createSandbox: helper.create } : { exec: async (command, ctx = {}) => run(command, ctx.cwd) }) });
@@ -144,11 +154,12 @@ async function world(fn, { staging = true, sandbox = true, noul = { Investigatio
     return existsSync(path) ? readFileSync(path, "utf8") : null;
   };
   try {
-    await fn({ gw, client, call, events, headFile, helper, env });
+    await fn({ gw, client, call, events, headFile, helper, env, admin });
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
+    await approverService?.close();
     helper.cleanup();
     await rm(dir, { recursive: true, force: true });
   }
@@ -263,6 +274,70 @@ test("host AXIS: a local row's write is undone and kept; restore puts it in unde
     assert.equal(headFile("a.txt"), "from testing\n");
     assert.equal(events("axis.staging.restore").at(-1).lease_id, dev);
     assert.doesNotMatch(JSON.stringify(events("axis.staging.undo")), /a\.txt/, "digests, never names");
+  }, { sandbox: false });
+});
+
+const TAINT = {
+  taint_id: "t-web",
+  generation: 1,
+  since_turn: 1,
+  reasons: ["outside_source"],
+  tools: ["web_fetch"],
+  rule_ids: [],
+  digests: [],
+  evidence: [],
+  cleared: null,
+};
+
+test("host AXIS: a staging changed under taint is released only once an approver approves its diff by digest; the agent is told", async () => {
+  await world(async ({ gw, call, events, headFile, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt clean", authority: "Development" }), /committed 1 file/);
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    gw.identity.taint = null;
+
+    const held = await call("release");
+    assert.match(held, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 2 file\(s\) waits for an approver \(approval (\S+)\)/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(held)[1];
+    assert.equal(headFile("b.txt"), null);
+    assert.match(await call("release"), new RegExp(`approval ${id}`), "the same approval while it waits");
+
+    const listed = (await admin({ op: "list" })).pending.find((p) => p.approval_id === id);
+    assert.deepEqual([listed.kind, listed.release.marked, listed.release.by, listed.changes.digest], ["release", true, "agent", undefined], "a list gives no digest");
+    assert.equal(listed.taint.taint_id, "t-web", "the approver is shown where the mark came from");
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual(shown.changes.counts, { added: 2, modified: 0, deleted: 0 });
+    assert.match(shown.changes.diff, /\+from the page/);
+    const files = (await admin({ op: "files", approval_id: id })).pending;
+    assert.deepEqual(files.map((f) => f.path), ["a.txt", "b.txt"]);
+    assert.match((await admin({ op: "approve", approval_id: id })).error, /a held release is approved by the digest of its changes/);
+    assert.match((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest, clear_taint: { reason: "read the page, it is fine" } })).error, /this is a held release/);
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+
+    assert.equal(headFile("b.txt"), "from the page\n");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the approver bob approved release \S+: 2 file\(s\) are now the work's head \(generation 1\)/);
+    const pending = events("axis.approval.pending").find((e) => e.approval.approval_id === id).approval;
+    assert.equal(pending.kind, "release");
+    assert.equal(pending.changes.files, undefined, "the ledger keeps digests and counts");
+    assert.doesNotMatch(JSON.stringify(pending), /b\.txt/);
+    const decided = events("axis.approval.decided").find((e) => e.approval.approval_id === id).approval;
+    assert.deepEqual([decided.kind, decided.outcome, decided.generation, decided.changes_digest], ["release", "released", 1, shown.changes.digest]);
+    const rel = events("axis.staging.release").at(-1);
+    assert.deepEqual([rel.approval_id, rel.approved_by, rel.cleared_mark, rel.attribution.listed.length], [id, "bob", true, 2]);
+    assert.equal(events("axis.staging.release_held").length, 1);
+    assert.deepEqual(new Set(rel.attribution.listed.map((a) => a.commit)), new Set(events("axis.staging.commit").map((e) => e.commit_id)));
+  }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: without an approver, a release while the session is tainted is refused", async () => {
+  await world(async ({ gw, call, headFile }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("release"), /^release_refused: the session read outside content, so this release needs an approver, and this gateway has none/);
+    assert.equal(headFile("a.txt"), null);
   }, { sandbox: false });
 });
 

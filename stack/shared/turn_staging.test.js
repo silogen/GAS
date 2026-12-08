@@ -171,7 +171,10 @@ test("restore: a backup's versions into the staging where it still holds them, c
   assert.deepEqual(tb.tainted, { reason: "web_fetch" });
   const tr = store.restore(st3.id, tb.id, { lease: "dev" });
   assert.equal(tr.tainted, true);
-  assert.equal(store.release(st3.id).outcome, "tainted");
+  assert.match(tr.commit_id, /^c/);
+  assert.deepEqual(tr.replaced, [{ path: "a.txt", commit: null }]);
+  assert.equal(store.get(st3.id).wrote["a.txt"], tr.commit_id);
+  assert.equal(store.release(st3.id).outcome, "needs_approval");
   store.park(st3.id);
   assert.equal(store.restore(st3.id, tb.id, { lease: "dev" }).refused, "no_staging");
 });
@@ -224,17 +227,103 @@ test("release after the head moved: other paths come in (stale_base), the same p
   assert.equal(store.get(s4.id).base_generation, 2);
 });
 
-test("a tainted staging is not released", async (t) => {
+test("a marked staging, or any while the session is tainted, needs approval; approved, it lands only as shown and the mark clears", async (t) => {
   const { lease, store } = world(t);
-  const l1 = lease("l1", { "a.txt": "a\n" });
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
   store.initHead(l1);
   const st = store.open({ session: "s", turn: 1 });
   const have = await scanSelected(l1);
   write(l1, "a.txt", "x\n");
   store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1), taint: { reason: "web_fetch" } });
   const r = store.release(st.id);
-  assert.equal(r.outcome, "tainted");
+  assert.deepEqual([r.outcome, r.files, r.marked], ["needs_approval", ["a.txt"], true]);
   assert.equal(store.head().generation, 0);
+  const shown = store.releaseChanges(store.get(st.id));
+  assert.deepEqual(Object.keys(shown), ["a.txt"]);
+  assert.equal(shown["a.txt"].before.sha256, store.head().files["a.txt"].sha256);
+
+  // The staging changed after it was shown: the approval lands nothing.
+  const have2 = await scanSelected(l1);
+  write(l1, "b.txt", "later\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have: have2, now: await scanSelected(l1) });
+  assert.equal(store.release(st.id, { approved: shown }).outcome, "approval_stale");
+  assert.equal(store.head().generation, 0);
+  const again = store.releaseChanges(store.get(st.id));
+  const landed = store.release(st.id, { approved: again });
+  assert.deepEqual([landed.outcome, landed.generation, landed.files, landed.cleared_mark], ["released", 1, ["a.txt", "b.txt"], true]);
+  assert.equal(store.get(st.id).tainted, null, "an approved landing clears the mark");
+  assert.equal(store.head().released.approved, true);
+
+  // Unmarked, while the session is tainted.
+  const st2 = store.open({ session: "s", turn: 2 });
+  const l2 = lease("l2", { "a.txt": "x\n", "b.txt": "later\n" });
+  const h2 = await scanSelected(l2);
+  write(l2, "a.txt", "clean edit\n");
+  store.commit(st2.id, { lease: "l2", dir: l2, have: h2, now: await scanSelected(l2) });
+  assert.deepEqual([store.release(st2.id, { taint: { reason: "web_fetch" } }).outcome, store.release(st2.id, { taint: { reason: "web_fetch" } }).marked], ["needs_approval", false]);
+  assert.equal(store.release(st2.id).outcome, "released", "the session's taint gone, an unmarked staging releases");
+});
+
+test("an approved release after the head moved lands on the head as it is now, unless a path changed there too", async (t) => {
+  const { lease, store } = world(t);
+  const base = { "a.txt": "a\n", "b.txt": "b\n" };
+  store.initHead(lease("l0", base));
+  const s1 = store.open({ session: "s1", turn: 1 });
+  const s2 = store.open({ session: "s2", turn: 1 });
+  const s3 = store.open({ session: "s3", turn: 1 });
+  const edit = async (st, name, rel, text, taint = null) => {
+    const l = lease(name, base);
+    const have = await scanSelected(l);
+    write(l, rel, text);
+    return store.commit(st.id, { lease: name, dir: l, have, now: await scanSelected(l), taint });
+  };
+  const c1 = await edit(s1, "l1", "a.txt", "marked\n", { reason: "web_fetch" });
+  assert.equal(store.release(s1.id).outcome, "needs_approval");
+  const shown1 = store.releaseChanges(store.get(s1.id));
+  await edit(s3, "l3", "a.txt", "mine too\n", { reason: "web_fetch" });
+  assert.equal(store.release(s3.id).outcome, "needs_approval");
+  const shown3 = store.releaseChanges(store.get(s3.id));
+  const c2 = await edit(s2, "l2", "b.txt", "other\n");
+  assert.equal(store.release(s2.id).outcome, "released");
+
+  const r = store.release(s1.id, { approved: shown1 });
+  assert.deepEqual([r.outcome, r.generation, r.files], ["released", 2, ["a.txt"]]);
+  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "marked\n");
+  assert.equal(readFileSync(join(store.headTree, "b.txt"), "utf8"), "other\n", "the head's own change stays");
+  assert.deepEqual(r.attribution, [{ path: "a.txt", commit: c1.commit_id }]);
+  assert.deepEqual(store.head().wrote, { "b.txt": c2.commit_id, "a.txt": c1.commit_id });
+
+  const conflict = store.release(s3.id, { approved: shown3 });
+  assert.deepEqual([conflict.outcome, conflict.files], ["conflict", ["a.txt"]]);
+  assert.equal(store.head().generation, 2);
+
+  // A later staging starts from the head's attribution; its commit names what it replaces.
+  const s4 = store.open({ session: "s4", turn: 2 });
+  const l4 = lease("l4");
+  store.applyTo(l4, store.bringUpPlan(s4, {}));
+  const h4 = await scanSelected(l4);
+  write(l4, "a.txt", "fourth\n");
+  const c4 = store.commit(s4.id, { lease: "l4", dir: l4, have: h4, now: await scanSelected(l4) });
+  assert.deepEqual(c4.replaced, [{ path: "a.txt", commit: c1.commit_id }]);
+});
+
+test("diverged: a pull's kept paths, until the head's version of them changes", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(l1);
+  store.markDiverged([{ path: "a.txt", reason: "changed_in_checkout" }, { path: ".env", reason: "exists_in_checkout" }]);
+  assert.deepEqual(store.diverged().map((d) => [d.path, d.reason, d.generation]), [["a.txt", "changed_in_checkout", 0]]);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "b.txt", "b2\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  store.release(st.id);
+  assert.equal(store.diverged().length, 1, "another path's release leaves it diverged");
+  const have2 = await scanSelected(l1);
+  write(l1, "a.txt", "a2\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have: have2, now: await scanSelected(l1) });
+  store.release(st.id);
+  assert.deepEqual(store.diverged(), [], "the head's version changed: the next pull says again");
 });
 
 test("park, adopt and discard", async (t) => {

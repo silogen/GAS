@@ -484,10 +484,21 @@ call of that lease. Dependencies, caches, build output (`node_modules`,
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
-agent checks and releases again) or `conflict` (nothing lands). A tainted
-session, or a staging changed under taint, cannot release yet. A turn that
+agent checks and releases again) or `conflict` (nothing lands). A staging
+committed to while the session was tainted is marked, and keeps the mark when
+parked and adopted; its release, and any release while the session is
+tainted, answers `awaiting_approval` and goes to the approver (`gas-approve
+list`), who is shown its changes to the head file by file and approves them
+with the digest `gas-approve show` gives. Approved, they land if the staging
+still holds exactly them (else `approval_stale`), on the head as it is then
+unless one of their files changed there too (`conflict`), and the mark
+clears; denied, the staging is kept, still marked. The agent's next tool
+result says how its release was decided. Without an approver
+(`APPROVER_GATEWAY_SOCKET`), such a release is refused. A turn that
 ends with unreleased changes parks its staging; `adopt` takes it on, and
-`project status` and `project discard ID` show and set aside stagings. In a
+`project status` and `project discard ID` show and set aside stagings;
+`project status` also lists each file a pull kept your version of
+(diverged), until the head's version of it changes. In a
 turn with siblings, an unnamed `run` goes to the least privileged writer of a
 `local` row, a read to the least privileged lease, and an unnamed write or
 edit beside a `publish` sibling is refused with `name_a_row`; when the turn's

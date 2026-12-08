@@ -13,8 +13,8 @@
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
 //   node scripts/session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]          the agent's edits into DIR
-//   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation and each turn's staging
-//   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head, or set aside
+//   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation, each turn's staging, the files a pull kept yours of
+//   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head (a marked one waits for an approver), or set aside
 //   node scripts/session_door.mjs project backup ID --into DIR [--door PATH]                          that backup's files into DIR, a new or empty directory
 //
 // A backup is what GAS kept of a local row's call it undid, or of a commit
@@ -188,6 +188,7 @@ if (stagingCmd) {
   try {
     const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId);
     if (r.text) console.error(`[session-door] project: ${r.text}`);
+    for (const d of r.diverged ?? []) console.error(`[session-door] project: ${d.path} diverged: a pull kept yours (${d.reason})`);
     console.log(JSON.stringify(r));
     process.exit(projectCmd === "release" && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
   } catch (e) {

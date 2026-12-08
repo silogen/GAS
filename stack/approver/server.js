@@ -38,6 +38,14 @@
 //      A turn and a plan also carry approver_rule (self | approvers | null, the
 //      catalog rows' approver) and held_by (row, envelope, confirm, other: what
 //      held the turn), which decide whether their requester may approve them.
+//   -> {op:"request", approval:{approval_id, kind:"release", session, turn, release:{staging_id, by,
+//       from_session, from_turn, base_generation, generation, marked}, changes, requester, taint}}
+//      GAS_TURN_STAGING=on: a staging's release onto the work's head, held
+//      because the staging is marked or the session is tainted
+//      (gateway/staging_plane.js). changes is the staging's changes to the
+//      head it started from, at least one file, with their pages after it,
+//      as for a held turn; approving it takes their digest. Never the
+//      requester's to approve, and it clears no taint.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
@@ -76,7 +84,8 @@
 //   -> {op:"approve", approval_id, approver?, plan_digest?, changes_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok", clear_taint?:{cleared, why}} | {type:"error", error}
 //      A plan needs plan_digest, the one show gave: what is approved is the
-//      text shown whole. A clear on a held turn whose changes list a file
+//      text shown whole. A held release needs its changes' digest there, the
+//      same way. A clear on a held turn whose changes list a file
 //      needs changes_digest, the one show gave, the same way. An approve that
 //      clears a taint is answered once the gateway says whether it cleared it.
 //   -> {op:"deny", approval_id, approver?, reason?}
@@ -123,7 +132,7 @@ import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release"]);
 const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
 const SERVICE_ENV = 16;
 const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
@@ -322,8 +331,10 @@ const changed = (c) => Boolean(c?.digest) && c.counts.added + c.counts.modified 
 
 // What may clear a taint, and so is shown the work's changed files under it.
 const CLEARS_ON_CHANGES = new Set(["turn", "plan"]);
+// What is shown changed files: those, and a held release, which is approved on them.
+const SHOWS_CHANGES = new Set([...CLEARS_ON_CHANGES, "release"]);
 
-const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request" };
+const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request", release: "a held release" };
 
 // What a developer may approve for their own session, within selfApprovable.
 const SELF_KINDS = new Set(["turn", "plan", "pull_request"]);
@@ -351,9 +362,32 @@ const MIN_CLEAR_REASON = 8;
 // A pull request too: the credential proxy opens it only on that record.
 const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.kind === "pull_request";
 
-// What approving a plan or a pull request takes (plan_digest on the wire):
-// the digest of all of it, which only show gives.
-const digestOf = (a) => (a?.kind === "plan" ? a.plan_digest : a?.kind === "pull_request" ? a.pull_request?.digest : null);
+// What approving a plan, a pull request or a held release takes (plan_digest
+// on the wire): the digest of all of it, which only show gives; a release's
+// is its changes'.
+const digestOf = (a) =>
+  a?.kind === "plan" ? a.plan_digest : a?.kind === "pull_request" ? a.pull_request?.digest : a?.kind === "release" ? a.changes?.digest : null;
+
+const APPROVED_BY_DIGEST = {
+  plan: "a plan is approved by the digest of its whole text",
+  pull_request: "a pull request is approved by the digest of all it says",
+  release: "a held release is approved by the digest of its changes",
+};
+
+/** A held release's own fields (gateway/staging_plane.js), or null. */
+function releaseOf(r) {
+  if (!r || typeof r !== "object" || !/^[0-9a-z][0-9a-z-]{0,63}$/.test(r.staging_id ?? "")) return null;
+  const gen = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
+  return {
+    staging_id: r.staging_id,
+    by: r.by === "developer" ? "developer" : "agent",
+    from_session: str(r.from_session, 128),
+    from_turn: Number.isInteger(r.from_turn) ? r.from_turn : null,
+    base_generation: gen(r.base_generation),
+    generation: gen(r.generation),
+    marked: r.marked === true,
+  };
+}
 
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
@@ -525,6 +559,7 @@ export async function startApprover({
       kind: p.approval.kind,
       envelope: p.approval.envelope,
       ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
+      ...(p.approval.kind === "release" ? { staging_id: p.approval.release.staging_id } : {}),
       ...(p.approval.changes
         ? { changes_digest: p.approval.changes.digest ?? null, advice_class: p.approval.changes.advice?.class ?? null }
         : {}),
@@ -772,6 +807,11 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "a pull request approval needs its repo, base, head, head commit, title, body and their digest" });
       return;
     }
+    // A held release is approved on its changes, so it comes with them, readable and not empty.
+    if (kind === "release" && (!releaseOf(a.release) || !changed(changesOf(a.changes)))) {
+      send(socket, { type: "error", approval_id: id, error: "a release approval needs its staging and its changes, with their digest" });
+      return;
+    }
     if (kind === "question" && !str(a.question, 2000)) {
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
       return;
@@ -817,9 +857,10 @@ export async function startApprover({
       ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
-      ...(CLEARS_ON_CHANGES.has(kind) && a.changes
+      ...(SHOWS_CHANGES.has(kind) && a.changes
         ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
         : {}),
+      ...(kind === "release" ? { release: releaseOf(a.release) } : {}),
       ...(kind === "turn" || kind === "plan" || kind === "pull_request"
         ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) }
         : {}),
@@ -950,10 +991,7 @@ export async function startApprover({
         const id = str(msg.approval_id, 128);
         const plan = pending.get(id)?.approval;
         if (msg.op === "approve" && digestOf(plan) && str(msg.plan_digest, 80) !== digestOf(plan)) {
-          return send(socket, {
-            type: "error",
-            error: `${plan.kind === "plan" ? "a plan is approved by the digest of its whole text" : "a pull request is approved by the digest of all it says"}, which show gives: gas-approve show ${id}`,
-          });
+          return send(socket, { type: "error", error: `${APPROVED_BY_DIGEST[plan.kind]}, which show gives: gas-approve show ${id}` });
         }
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
         // A clear answers the changes to the work's files shown whole: like a

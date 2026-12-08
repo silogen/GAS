@@ -387,6 +387,58 @@ test("a held turn's pages are kept only from its own connection, in order, withi
   });
 });
 
+test("a held release comes with its staging and its changes, is approved by their digest, and gas-approve says how", async () => {
+  await withApprover(async ({ sockets, approver, admin, logPath }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const heard = [];
+    readLines(socket, (m) => heard.push(m));
+    await new Promise((r) => socket.on("connect", r));
+    const digest = `sha256:${"b".repeat(64)}`;
+    const changes = {
+      digest,
+      counts: { added: 0, modified: 1, deleted: 0 },
+      files: [{ path: "src/a.js", change: "modified", before: 2, after: 4, shown: "diff", advice: null }],
+      files_total: 1,
+      diff: "--- a/src/a.js\n+++ b/src/a.js\n-a\n+dev\n",
+      clipped: false,
+      advice: null,
+    };
+    const release = { staging_id: "s1-abc", by: "agent", from_session: "s", from_turn: 2, base_generation: 0, generation: 1, marked: true };
+    const ask = (approval) => send(socket, { op: "request", approval: { session: "s", turn: 3, kind: "release", ...approval } });
+    ask({ approval_id: "r0", release });
+    ask({ approval_id: "r1", release, changes: { ...changes, counts: { added: 0, modified: 0, deleted: 0 }, files: [] } });
+    ask({ approval_id: "r2", release: { ...release, staging_id: "../x" }, changes });
+    ask({ approval_id: "r3", release, changes, requester: { uid: 1000, user: "alice", source: "kernel" } });
+    await waitFor(() => heard.length === 4);
+    assert.deepEqual(
+      heard.filter((m) => m.type === "error").map((m) => m.approval_id),
+      ["r0", "r1", "r2"],
+      "no changes, none changed, or no readable staging: refused",
+    );
+    assert.deepEqual([...approver.pending.keys()], ["r3"]);
+
+    const list = await gasApprove(sockets, "list");
+    assert.match(list.stdout, /r3 {2}session=s turn=3 release of staging s1-abc by the agent/);
+    assert.match(list.stdout, /the staging was changed while its session had read outside content/);
+    assert.match(list.stdout, /read it whole, with the digest approving it takes: gas-approve show r3/);
+    assert.doesNotMatch(list.stdout, /sha256:b{64}/, "a list gives no digest");
+    const show = await gasApprove(sockets, "show", "r3");
+    assert.match(show.stdout, /it changes the head by: 0 added, 1 modified, 0 deleted/);
+    assert.match(show.stdout, /\| \+dev/);
+    assert.ok(show.stdout.includes(`approve this release with: gas-approve approve r3 ${digest}`), show.stdout);
+
+    assert.match((await gasApprove(sockets, "approve", "r3")).stderr, /a held release is approved by the digest of its changes, which show gives/);
+    assert.match((await gasApprove(sockets, "approve", "r3", `sha256:${"c".repeat(64)}`)).stderr, /by the digest of its changes/);
+    assert.equal((await gasApprove(sockets, "approve", "r3", digest)).code, 0);
+    await waitFor(() => heard.some((m) => m.type === "decision"));
+    assert.equal(heard.find((m) => m.type === "decision").decision, "approved");
+    const logged = approverLog(logPath).find((l) => l.type === "decision" && l.approval_id === "r3");
+    assert.deepEqual([logged.kind, logged.staging_id, logged.changes_digest], ["release", "s1-abc", digest]);
+    assert.equal(approverLog(logPath).find((l) => l.type === "pending").changes.diff, undefined, "the log keeps no diff");
+    socket.destroy();
+  });
+});
+
 test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
   await withApprover(
     async ({ approver, admin, gw, sockets }) => {

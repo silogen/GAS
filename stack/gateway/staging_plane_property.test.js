@@ -81,7 +81,7 @@ async function run(t, seed, ops) {
   for (const l of Object.keys(LEASES)) for (const rel of FILES) write(l, rel, `${rel}\n`);
   for (const op of ops) {
     if (op.release) {
-      plane.release();
+      await plane.release();
       continue;
     }
     assert.equal(await plane.beforeCall(op.lease), null);
@@ -96,7 +96,7 @@ async function run(t, seed, ops) {
       for (const rel of Object.keys(tracked)) assert.ok(sameFile(tracked[rel], now[rel]), `seed ${seed}: T's ${rel} was not undone`);
     }
   }
-  plane.release();
+  await plane.release();
   return Object.fromEntries(Object.entries(plane.head("w1").files).map(([rel, f]) => [rel, f.sha256]));
 }
 

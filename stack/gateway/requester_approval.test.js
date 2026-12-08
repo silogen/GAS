@@ -181,6 +181,36 @@ async function withRequester(fn, { selfApprove = "ExecuteLocal", timeoutS = 30 }
   }
 }
 
+test("a held release is never its developer's to approve: not on the requester socket, and not as an approver either", async () => {
+  await withRequester(
+    async ({ submit, as, decisions, approver, sockets, peer, admin }) => {
+      const changes = {
+        digest: digest("the changes"),
+        counts: { added: 1, modified: 0, deleted: 0 },
+        files: [{ path: "a.txt", change: "added", before: null, after: 2, shown: "diff", advice: null }],
+        files_total: 1,
+        diff: "--- /dev/null\n+++ b/a.txt\n+x\n",
+        clipped: false,
+        advice: null,
+      };
+      await submit({ approval_id: "r1", kind: "release", release: { staging_id: "s1-a", by: "developer", marked: true }, changes });
+      const dev = as(DEV);
+      assert.deepEqual((await dev({ op: "list" })).pending, [], "not listed to its developer");
+      for (const op of ["show", "approve"]) {
+        assert.match((await dev({ op, approval_id: "r1", plan_digest: changes.digest })).error, /not your session's/, op);
+      }
+      peer.uid = DEV;
+      const self = await requestOnce(sockets.admin, { op: "approve", approval_id: "r1", plan_digest: changes.digest });
+      assert.match(self.error, /\(self_approval\)/);
+      assert.equal(approver.pending.size, 1);
+      assert.deepEqual(await admin({ op: "approve", approval_id: "r1", plan_digest: changes.digest }), { type: "ok", approver: "carol" });
+      await waitFor(() => decisions.has("r1"));
+      assert.deepEqual([decisions.get("r1").decision, decisions.get("r1").approver_role], ["approved", "approver"]);
+    },
+    { selfApprove: "WriteCapable" },
+  );
+});
+
 test("the developer approves a low-risk plan of their own session, by its digest, and the decision names their role", async () => {
   await withRequester(async ({ plan, as, decisions, approver, log }) => {
     const dev = as(DEV);
