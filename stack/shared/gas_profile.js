@@ -12,7 +12,7 @@ import { authorityConfigured, authorityDigest, loadAuthority } from "./authority
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
 import { catalogSchemaVersion, defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
-import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
+import { llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
@@ -113,7 +113,7 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-/** The prompt must stay on-box, the model must be the one that was measured, and LAYA must be there to cross-check. */
+/** The prompt must stay on-box, and the model must be the one that was measured. */
 function llmSelectorReasons(env) {
   const reasons = [];
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
@@ -128,8 +128,6 @@ function llmSelectorReasons(env) {
   } catch {
     reasons.push(needUid);
   }
-  if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
-  else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");
   return reasons;
 }
 
@@ -246,6 +244,7 @@ const REMOVED_SETTINGS = {
   AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
   AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
   LAYA: "set GAS_SELECTOR=laya to select LAYA",
+  AXIS_SELECTOR_CROSSCHECK: "the llm selector no longer cross-checks its pick; the catalog's approval rows bound what a prompt can reach",
 };
 
 export function removedSettingKeys() {
