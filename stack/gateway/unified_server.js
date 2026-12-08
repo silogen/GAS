@@ -282,6 +282,9 @@ function approvedDecisions(decisions, approval_id) {
  * host is checked with, (host) => [{ address, family }] (gateway/desk_mcp.js).
  * `startGate: false` skips GAS_NATIVE_FILE_TOOLS=staged's start checks
  * (nativeFileToolsStartReasons), for a test whose helper is faked.
+ * `outsideRows` says whether a catalog that scopes outside tools by row
+ * refuses a call the turn's rows do not name: in production only, unless a
+ * test says otherwise.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -299,6 +302,7 @@ export function createUnifiedGateway({
   settleParent = null,
   startGate = true,
   onHarnessEnded = null,
+  outsideRows = isProduction(env),
 } = {}) {
   if (startGate) {
     const nativeReasons = nativeFileToolsStartReasons(env);
@@ -565,12 +569,13 @@ export function createUnifiedGateway({
     return currentAuthority(sink, { label: label ?? null, tools: authorityTools() })?.id ?? null;
   }
   // An outside tool offered after the turn's lease was granted is not under
-  // that grant: the turn is admitted again with it first (readmitTurn). Where
-  // the catalog in force scopes outside tools by row, the turn's row must name
-  // the tool too; admitting the turn again would not change its row.
+  // that grant: the turn is admitted again with it first (readmitTurn). In
+  // production, where the catalog in force scopes outside tools by row, the
+  // turn's row must name the tool too; admitting the turn again would not
+  // change its row.
   function outsideGranted(offered, tool) {
     const catalogNow = sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog;
-    if (!rowsGrantTool(catalogNow, leaseRows(sink.leases?.(), catalogNow, identity.turnLeaseId), offered)) return "not_in_row";
+    if (outsideRows && !rowsGrantTool(catalogNow, leaseRows(sink.leases?.(), catalogNow, identity.turnLeaseId), offered)) return "not_in_row";
     const id = toolId(offered, tool);
     const covers = () => {
       const g = leaseStamp(identity.turnLeaseId);

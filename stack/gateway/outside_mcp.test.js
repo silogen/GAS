@@ -74,7 +74,7 @@ async function withOutside(fn, opts = {}) {
 
 // These run the stand-in beside the gateway ("contain": false); the contained
 // path is tested below with a stand-in launcher, and on Halo with the real one.
-async function runOutside(fn, { tools, changeAfter = 0, trusted = false, contain = false, env: extra = {}, router: withRouter = false }, held) {
+async function runOutside(fn, { tools, changeAfter = 0, trusted = false, contain = false, env: extra = {}, router: withRouter = false, gw: gwOpts = {} }, held) {
   const { dir } = held;
   const dc = (held.dc = await startFakeDefenseClaw({ mode: "enforce" }));
   const tokenFile = join(dir, "dc.token");
@@ -117,7 +117,7 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, contain
     ...(router ? { GAS_ROUTER_CHECKS: "on", SEMANTIC_ROUTER_URL: router.url } : {}),
     ...extra,
   };
-  const gw = (held.gw = createUnifiedGateway({ env, exec: okExec }));
+  const gw = (held.gw = createUnifiedGateway({ env, exec: okExec, ...gwOpts }));
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
   await gw.outsideReady();
@@ -659,7 +659,7 @@ test("a tool the session's authority does not cover is refused, recorded, and ne
   await outside.close();
 });
 
-test("a catalog that scopes outside tools by row: a turn calls only what its row names, a turn on no row calls none, and nothing else is sent", async () => {
+test("in production, a catalog that scopes outside tools by row: a turn calls only what its row names, a turn on no row calls none, and nothing else is sent; off production the rows refuse nothing", async () => {
   const catalogDir = await mkdtemp(join(tmpdir(), "outside-rows-"));
   const catalogPath = join(catalogDir, "rows.catalog.json");
   const row = (role_id, label, tools) => ({ role_id, label, description: label, envelope: "ReadOnly", authority_boundary: true, approval: "allow", egress: [], tools });
@@ -686,6 +686,17 @@ test("a catalog that scopes outside tools by row: a turn calls only what its row
           ["refused", ["not_in_row"]],
           ["refused", ["not_in_row"]],
         ]);
+      },
+      { env: { AXIS_CATALOG: catalogPath }, gw: { outsideRows: true } },
+    );
+    await withOutside(
+      async ({ call, received, rows, post }) => {
+        await post(turn("research the background"));
+        assert.equal((await call("qa__ask", { question: "on Research" })).isError, false);
+        await post(turn("hello there"));
+        assert.equal((await call("qa__ask", { question: "on no row" })).isError, false);
+        assert.deepEqual(received().map((r) => r.question), ["on Research", "on no row"]);
+        assert.deepEqual(rows("axis.outside_call").map(({ call: c }) => c.decision), ["sent", "sent"]);
       },
       { env: { AXIS_CATALOG: catalogPath } },
     );
