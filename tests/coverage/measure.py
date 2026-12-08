@@ -114,8 +114,8 @@ def main():
         hit, total = lines[0] + branches[0], lines[1] + branches[1]
         if not total or any(not 0 <= a <= b for a, b in (lines, branches)):
             raise ValueError(f"{name}: invalid counts {row}")
-        row["combined_percent"] = 100 * hit / total
-        print(f"{name:32} lines {lines[0]}/{lines[1]}, branches {branches[0]}/{branches[1]}: {100 * hit / total:.1f}%")
+        percent = row["combined_percent"] = 100 * hit / total
+        print(f"{name:32} lines {lines[0]}/{lines[1]}, branches {branches[0]}/{branches[1]}: {percent:.2f}%")
     for status in statuses:
         print(f"{status['suite']}: test exit {status['exit']}" + (f" ({status['signal']})" if status.get("signal") else ""))
     (out / "coverage.json").write_text(json.dumps({"checkout": str(checkout), "areas": areas, "tests": statuses}, indent=2) + "\n")

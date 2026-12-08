@@ -69,9 +69,11 @@ if (run) {
       const root = join(stack, group);
       for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
         const path = join(entry.parentPath, entry.name);
-        const testDir = /(^|\/)(test|tests|testing|fixtures|node_modules)\//.test(relative(root, path));
+        const name = relative(root, path);
+        const testDir = /(^|\/)(test|tests|testing|fixtures|node_modules)\//.test(name);
         const helper = /(?:\.test\.|test_support\.|test_fixtures\.|delegate_testing\.|admission\/(?:fixtures|conformance)\.)/;
-        if (!entry.isFile() || !/\.[cm]?js$/.test(path) || testDir || helper.test(relative(root, path))) continue;
+        const haloSmokeHelper = group === "platforms" && name === "halo/smoke_client.mjs";
+        if (!entry.isFile() || !/\.[cm]?js$/.test(path) || testDir || helper.test(name) || haloSmokeHelper) continue;
         const i = createInstrumenter({
           coverageVariable: "__gasUnitCoverage", coverageGlobalScope: "globalThis", coverageGlobalScopeFunc: false,
         });

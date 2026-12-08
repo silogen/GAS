@@ -24,10 +24,12 @@ builds offline). Rust branch instrumentation is unstable.
 Combined coverage is `(covered executable lines + covered branch outcomes) /
 (all executable lines + all branch outcomes)`. The scope is six `stack/`
 JavaScript components and the separate sandbox client, four Rust crates'
-Linux `src/` files, and the Python `logdates` package. Test-only code is
-excluded. Unloaded JavaScript is instrumented at zero hits; Rust inline test
-items are excluded in a scratch copy. Go, shell, C, PowerShell, and other
-Python and JavaScript sources are outside the measurement.
+Linux `src/` files, and the Python `logdates` package. Test files and fixtures
+are excluded, as is `stack/platforms/halo/smoke_client.mjs`: its tests still
+run, but testing the HALO smoke harness does not add to platform coverage.
+Unloaded JavaScript is instrumented at zero hits; Rust inline test items are
+excluded in a scratch copy. Go, shell, C, PowerShell, and other Python and
+JavaScript sources are outside the measurement.
 
 Each run saves fresh counters, per-file reports, and test logs under
 `artifacts/unit-coverage-*/`. `coverage.json` records per-area counts and test
