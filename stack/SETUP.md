@@ -465,6 +465,26 @@ names a row the turn does not hold, or whose lease does not allow it, is
 refused (`row_not_held`); one that names no row of the catalog is refused
 (`unknown_row`). An install still lands in the turn's own lease. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
+With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
+staging copy of the work. A call on a lease of a `publish` row commits what it
+changed into the staging; a path the staging changed since that lease's copy
+was brought up refuses the commit, and the lease's versions are kept. Before
+each call, a lease is brought up to the staging: on the host, or, while it is
+live in the sandbox, through its `inbox/staging/` and a fixed program run as a
+call of that lease. Dependencies, caches, build output (`node_modules`,
+`.venv*`, `__pycache__`, top-level `build` and `dist`), credential names and
+`.gas-*` names stay in each lease. The developer pulls the work's head, which
+moves only when the agent calls `release` (or the developer runs
+`session_door.mjs project release ID`): `released`, `nothing_to_release`,
+`stale_base` (the head moved on; its changes came into the staging, and the
+agent checks and releases again) or `conflict` (nothing lands). A tainted
+session, or a staging changed under taint, cannot release yet. A turn that
+ends with unreleased changes parks its staging; `adopt` takes it on, and
+`project status` and `project discard ID` show and set aside stagings. In a
+turn with siblings, an unnamed `run` goes to the least privileged writer of a
+`local` row, a read to the least privileged lease, and an unnamed write or
+edit beside a `publish` sibling is refused with `name_a_row`; when the turn's
+own lease is its only writer, calls stay on it.
 Siblings end with their turn, except that with
 `GAS_TURN_LEASE=authority` (the default) a sibling the next turn does not ask
 for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`

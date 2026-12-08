@@ -1,0 +1,481 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// GAS_TURN_STAGING=on: a turn's leases share one staging copy of the work
+// (shared/turn_staging.js), and only a release moves the work's head.
+//
+// Before each call on a lease of the turn, the lease is brought up to the
+// staging: what the staging changed since the lease's copy was last brought
+// up is written into it. A lease the host holds (host AXIS, or one whose next
+// call brings its directory in from the host's copy) is written on the host.
+// One live in the session's sandbox gets the files and a manifest in its
+// inbox/staging/<n>/, the gateway's own part of the lease, and a fixed
+// program (STAGING_APPLY_SCRIPT, python3 in isolated mode) runs there as a
+// call of that lease, as the file tools' program does. A ReadOnly lease
+// cannot run it: it leaves the sandbox (synced back), is written on the
+// host, and comes in again at its call. A lease that cannot be brought up
+// does not run the call (staging_not_brought_up).
+//
+// After each call on a lease of a `publish` row (a lease with no row counts
+// as publish), its copy is synced back and what it changed commits into the
+// staging (turn_staging.js commit). The model is told what committed, or
+// which files were refused and why.
+//
+// A new turn parks the previous turn's staging when it holds changes no
+// release took; so does the session's end. `adopt` takes a parked staging
+// on; the developer releases or discards one at the session door.
+//
+// Each step is recorded: axis.staging.{head, bring_up, commit,
+// commit_refused, release, release_refused, park, adopt, discard}, with
+// counts and digests of paths, never names or content.
+
+import { copyFileSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { workspacePath } from "../shared/state_namespace.js";
+import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
+import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
+
+// It must hold no single quote: it is passed in one.
+export const STAGING_APPLY_SCRIPT = `import json,os,re,sys
+d=sys.argv[1]
+if not re.fullmatch("inbox/staging/[0-9a-z-]+",d):
+    sys.exit("gas staging apply: not a staging directory")
+root=os.getcwd()
+with open(os.path.join(d,"manifest.json"),"rb") as f:
+    m=json.load(f)
+def target(p):
+    parts=p.split("/")
+    if not p or p.startswith("/") or chr(92) in p or chr(0) in p or any(x in ("",".","..") for x in parts):
+        sys.exit("gas staging apply: not a relative path: "+p)
+    cur=root
+    for x in parts[:-1]:
+        cur=os.path.join(cur,x)
+        if os.path.islink(cur) or (os.path.lexists(cur) and not os.path.isdir(cur)):
+            sys.exit("gas staging apply: a parent is not a directory: "+p)
+        if not os.path.lexists(cur):
+            os.mkdir(cur)
+    return os.path.join(cur,parts[-1])
+n=0
+for p in m["deletes"]:
+    t=target(p)
+    if os.path.lexists(t) and (os.path.islink(t) or not os.path.isdir(t)):
+        os.unlink(t)
+        n+=1
+for w in m["writes"]:
+    o=w["object"]
+    if not re.fullmatch("[0-9a-f]{64}",o):
+        sys.exit("gas staging apply: not an object name")
+    t=target(w["path"])
+    if os.path.isdir(t) and not os.path.islink(t):
+        try:
+            os.rmdir(t)
+        except OSError:
+            sys.exit("gas staging apply: a directory is in the way: "+w["path"])
+    tmp=t+".gas-apply"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o644)
+    with open(os.path.join(d,"files",o),"rb") as src, os.fdopen(fd,"wb") as dst:
+        while True:
+            b=src.read(1048576)
+            if not b:
+                break
+            dst.write(b)
+    os.chmod(tmp,0o755 if w["exec"] else 0o644)
+    os.replace(tmp,t)
+    n+=1
+print(json.dumps({"applied":n}))
+`;
+
+/** The run call that applies inbox/staging/<n> in the lease's directory. */
+export function stagingApplySpec(dirRel, plan) {
+  const command = `${PYTHON} -I -S -B -c '${STAGING_APPLY_SCRIPT}' ${dirRel}`;
+  if (Buffer.byteLength(command, "utf8") > COMMAND_MAX_BYTES) throw new Error("the apply program does not fit in one command");
+  const shell = `gas staging apply ${dirRel}`;
+  return {
+    command,
+    tool: "staging_apply",
+    shell,
+    argvRedacted: ["gas", "staging", "apply", dirRel, `writes=${plan.writes.length}`, `deletes=${plan.deletes.length}`],
+    admission: { tool: "staging_apply", input: { dir: dirRel, writes: plan.writes.length, deletes: plan.deletes.length }, command: shell },
+    stagingApply: true,
+  };
+}
+
+const RELEASE_TEXT = {
+  released: (r) =>
+    `released: ${r.files.length} file(s) are now the work's head (generation ${r.generation}). The developer can pull them.`,
+  nothing_to_release: () => "nothing_to_release: this turn's staging holds no change the head lacks.",
+  stale_base: (r) =>
+    `stale_base: the head moved on (generation ${r.generation}) since this turn's staging started: ${list(r.files)} came in from it. ` +
+    "Your leases get them at their next call. Check your work again (run the tests), then call release again.",
+  conflict: (r) =>
+    `conflict: ${list(r.files)} changed both in this turn's staging and on the head since (generation ${r.generation}). ` +
+    "Nothing was released, and the staging is kept. Tell the developer which files conflict; they can discard it at the session door.",
+  tainted: () =>
+    "release_refused: this staging was changed after the session read outside content, so it needs an approver, " +
+    "which this version of GAS cannot ask. Nothing was released; tell the developer.",
+  missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
+  no_staging: () => "nothing_to_release: this turn has no staging.",
+  session_tainted: () =>
+    "release_refused: the session read outside content, so a release needs an approver, which this version of GAS cannot ask. " +
+    "Nothing was released; tell the developer.",
+};
+
+function list(files, max = 10) {
+  const shown = files.slice(0, max).join(", ");
+  return files.length > max ? `${shown} and ${files.length - max} more` : shown;
+}
+
+export const STAGING_INSTRUCTIONS =
+  "GAS keeps this turn's file changes in a staging copy. Changes made under a publish row commit to it after each call. " +
+  "They reach the developer only when you call release. Before your final answer, if you changed files the developer " +
+  "should get, call release and report what it returned (released, nothing_to_release, stale_base or conflict). " +
+  "If a call says a commit was refused, say so too.";
+
+/**
+ * @param {{
+ *   stateRoot: string,
+ *   session: string,
+ *   workRoot: () => string | null,
+ *   currentTurn: () => number,
+ *   executor?: { holds?: Function, fresh?: Function, syncLease?: Function, release?: Function } | null,
+ *   leaseInfo: (leaseId: string) => ({ project: "local"|"publish", envelope: string|null, label: string|null } | null),
+ *   taint?: () => object | null,
+ *   runApply: (leaseId: string, spec: object) => Promise<object>,
+ *   record?: (kind: string, fields: object) => void,
+ *   log?: (...a: unknown[]) => void,
+ * }} opts
+ */
+export function createStagingPlane({
+  stateRoot,
+  session,
+  workRoot,
+  currentTurn,
+  executor = null,
+  leaseInfo,
+  taint = () => null,
+  runApply,
+  record = () => {},
+  log = () => {},
+}) {
+  const root = `${stateRoot}.staging`;
+  const stores = new Map();
+  const caches = new Map();
+  // The open staging of this session, by work: { id, turn }.
+  const current = new Map();
+  let applied = 0;
+
+  function storeOf(work) {
+    let s = stores.get(work);
+    if (!s) {
+      s = createStagingStore({ root, work });
+      stores.set(work, s);
+    }
+    return s;
+  }
+
+  const cacheOf = (leaseId) => {
+    let c = caches.get(leaseId);
+    if (!c) {
+      c = new Map();
+      caches.set(leaseId, c);
+    }
+    return c;
+  };
+
+  function emit(kind, fields) {
+    try {
+      record(kind, fields);
+    } catch (e) {
+      log(`staging: recording ${kind} failed: ${e.message || e}`);
+    }
+  }
+
+  /** The open staging of this turn, opened from the head when it has none. */
+  function openStaging(store) {
+    const turn = currentTurn();
+    const cur = current.get(store.work);
+    const state = cur ? store.get(cur.id) : null;
+    if (state && !state.parked) return state;
+    const opened = store.open({ session, turn });
+    current.set(store.work, { id: opened.id, turn });
+    return opened;
+  }
+
+  async function synced(leaseId) {
+    if (!executor?.holds?.(leaseId) || !executor.syncLease) return { ok: true };
+    return executor.syncLease(leaseId);
+  }
+
+  function writeInbox(store, dir, plan) {
+    const inbox = join(dir, "inbox");
+    for (const p of [inbox, join(inbox, "staging")]) {
+      let st = null;
+      try {
+        st = lstatSync(p);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      if (st && !st.isDirectory()) throw new Error(`${p} is not a directory`);
+    }
+    const staging = join(inbox, "staging");
+    rmSync(staging, { recursive: true, force: true });
+    applied += 1;
+    const name = `${Date.now().toString(36)}-${applied}`;
+    const at = join(staging, name);
+    mkdirSync(join(at, "files"), { recursive: true });
+    for (const w of plan.writes) {
+      const dst = join(at, "files", w.sha256);
+      try {
+        lstatSync(dst);
+      } catch {
+        copyFileSync(store.objectPath(w.sha256), dst);
+      }
+    }
+    const manifest = {
+      writes: plan.writes.map((w) => ({ path: w.path, object: w.sha256, exec: Boolean(w.exec) })),
+      deletes: plan.deletes,
+    };
+    writeFileSync(join(at, "manifest.json"), `${JSON.stringify(manifest)}\n`, { mode: 0o644 });
+    return `inbox/staging/${name}`;
+  }
+
+  /**
+   * Brings `leaseId` up to its turn's staging. Null when it was brought up
+   * or has no part in it; { refused, why } when the call must not run.
+   */
+  async function beforeCall(leaseId) {
+    const work = workRoot();
+    const info = work ? leaseInfo(leaseId) : null;
+    const dir = info ? workspacePath(stateRoot, leaseId) : null;
+    if (!dir) return null;
+    const store = storeOf(work);
+    const refuse = (why) => {
+      log(`staging: ${leaseId} not brought up: ${why}`);
+      emit("bring_up", { lease_id: leaseId, refused: why });
+      return { refused: "staging_not_brought_up", why: `this lease's copy of the work could not be brought up to this turn's staging (${why})` };
+    };
+    try {
+      if (!store.head()) {
+        const s = await synced(leaseId);
+        if (!s.ok) return refuse(s.reason || "sync_failed");
+        const head = store.initHead(dir);
+        emit("head", { lease_id: leaseId, generation: head.generation, files: Object.keys(head.files).length, digest: pathsDigest(Object.keys(head.files)) });
+      }
+      const state = openStaging(store);
+      let have = store.tracked(leaseId)?.files ?? null;
+      if (!have) {
+        const s = await synced(leaseId);
+        if (!s.ok) return refuse(s.reason || "sync_failed");
+        have = await scanSelected(dir, cacheOf(leaseId));
+      }
+      const plan = store.bringUpPlan(state, have);
+      if (!plan.writes.length && !plan.deletes.length) {
+        if (store.tracked(leaseId)?.staging_id !== state.id) store.track(leaseId, state.id, have);
+        return null;
+      }
+      let via = "host";
+      if (executor && executor.fresh && !executor.fresh(leaseId)) {
+        if ((info.envelope ?? "ReadOnly") === "ReadOnly") {
+          await executor.release(leaseId, { reason: "staging" });
+          if (!executor.fresh(leaseId)) return refuse("the lease did not leave the sandbox");
+        } else {
+          via = "inbox";
+        }
+      }
+      if (via === "host") {
+        store.applyTo(dir, plan);
+      } else {
+        const rel = writeInbox(store, dir, plan);
+        const out = await runApply(leaseId, stagingApplySpec(rel, plan));
+        if (!out?.ran || out.result?.code !== 0) {
+          const why = out?.ran ? `the apply program exited ${out.result?.code}` : String(out?.mcpText || "the apply program did not run").trim();
+          return refuse(why.slice(0, 300));
+        }
+      }
+      const next = { ...have };
+      for (const w of plan.writes) next[w.path] = { sha256: w.sha256, size: w.size, exec: w.exec };
+      for (const rel of plan.deletes) delete next[rel];
+      store.track(leaseId, state.id, next);
+      emit("bring_up", {
+        lease_id: leaseId,
+        staging_id: state.id,
+        base_generation: state.base_generation,
+        via,
+        writes: plan.writes.length,
+        deletes: plan.deletes.length,
+        digest: pathsDigest([...plan.writes.map((w) => w.path), ...plan.deletes]),
+      });
+      return null;
+    } catch (e) {
+      return refuse(e.message || String(e));
+    }
+  }
+
+  /** After a call that ran on `leaseId`: a publish lease's changes commit
+   *  into the staging. Returns the line the model is told, or null. */
+  async function afterCall(leaseId) {
+    const work = workRoot();
+    const info = work ? leaseInfo(leaseId) : null;
+    if (!info || info.project !== "publish" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+    const store = storeOf(work);
+    const cur = current.get(work);
+    const tracked = cur ? store.tracked(leaseId, cur.id) : null;
+    if (!tracked) return null;
+    const dir = workspacePath(stateRoot, leaseId);
+    const s = await synced(leaseId);
+    if (!s.ok) {
+      emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: "not_synced" });
+      return `\n[staging] this call's changes did not commit: the lease's files did not come back from the sandbox (${s.reason || "sync_failed"}).\n`;
+    }
+    try {
+      const after = await scanSelected(dir, cacheOf(leaseId));
+      if (!changedPaths(tracked.files, after).length) return null;
+      const t = taint();
+      const r = store.commit(cur.id, { lease: leaseId, dir, have: tracked.files, now: after, taint: t });
+      if (r.committed) {
+        emit("commit", { lease_id: leaseId, staging_id: cur.id, files: r.committed.length, digest: pathsDigest(r.committed), ...(t ? { tainted: true } : {}) });
+        return `\n[staging] committed ${r.committed.length} file(s) to this turn's staging. Call release before your final answer to give them to the developer.\n`;
+      }
+      emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: r.reason, files: r.refused.length, digest: pathsDigest(r.refused), saved: r.saved ?? null });
+      return (
+        `\n[staging] this call's changes did not commit (${r.reason}): ${list(r.refused)} changed in this turn's staging since this lease's copy was brought up. ` +
+        "This lease's versions are kept by GAS; its next call brings the staging's versions in.\n"
+      );
+    } catch (e) {
+      log(`staging: commit of ${leaseId} failed: ${e.message || e}`);
+      emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: "commit_failed" });
+      return `\n[staging] this call's changes did not commit: ${e.message || e}.\n`;
+    }
+  }
+
+  /** A staging with changes no release took is parked; one without is dropped. */
+  function park(work, reason) {
+    const cur = current.get(work);
+    if (!cur) return;
+    current.delete(work);
+    const store = storeOf(work);
+    const state = store.get(cur.id);
+    if (!state || state.parked) return;
+    const changed = store.changes(state);
+    if (!changed.length) {
+      store.discard(state.id);
+      return;
+    }
+    store.park(state.id);
+    emit("park", { staging_id: state.id, turn: state.turn, reason, files: changed.length, digest: pathsDigest(changed) });
+    log(`staging: ${state.id} parked (${reason}): ${changed.length} unreleased file(s)`);
+  }
+
+  /** A new turn parks the previous turn's staging. */
+  function turnStarted(turn) {
+    for (const [work, cur] of [...current]) if (cur.turn !== turn) park(work, "turn_end");
+  }
+
+  function sessionEnding() {
+    for (const work of [...current.keys()]) park(work, "session_end");
+  }
+
+  function releaseOutcome(store, id, by) {
+    if (taint()) {
+      emit("release_refused", { staging_id: id, by, reason: "session_tainted" });
+      return { outcome: "session_tainted" };
+    }
+    const r = store.release(id);
+    const fields = { staging_id: id, by, ...(r.generation !== undefined ? { generation: r.generation } : {}), files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) };
+    if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });
+    else emit("release_refused", { ...fields, reason: r.outcome });
+    return r;
+  }
+
+  /** The release tool: this turn's staging onto the head. */
+  function release() {
+    const work = workRoot();
+    const cur = work ? current.get(work) : null;
+    if (!cur) return RELEASE_TEXT.no_staging();
+    const r = releaseOutcome(storeOf(work), cur.id, "agent");
+    return (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r);
+  }
+
+  /** The adopt tool: a parked staging (the latest, or `id`) becomes this turn's. */
+  function adopt(id = null) {
+    const work = workRoot();
+    if (!work) return "adopt_refused: the session has no work yet.";
+    const store = storeOf(work);
+    const cur = current.get(work);
+    const open = cur ? store.get(cur.id) : null;
+    if (open && !open.parked && store.changes(open).length) {
+      return "adopt_refused: this turn's staging already holds changes. Release them first.";
+    }
+    const parked = store.list().filter((s) => s.parked);
+    const pick = id ? parked.find((s) => s.id === id) : parked.at(-1);
+    if (!pick) return id ? `adopt_refused: no parked staging ${id}.` : "adopt_refused: this work has no parked staging.";
+    const r = store.adopt(pick.id, { session, turn: currentTurn() });
+    if (r.refused) return `adopt_refused: ${r.refused}.`;
+    if (open && !open.parked) store.discard(open.id);
+    current.set(work, { id: pick.id, turn: currentTurn() });
+    const changed = store.changes(r.state);
+    emit("adopt", { staging_id: pick.id, from_session: pick.session, from_turn: pick.turn, files: changed.length, digest: pathsDigest(changed) });
+    return `adopted: staging ${pick.id} from turn ${pick.turn} is this turn's, with ${changed.length} unreleased file(s): ${list(changed)}. Your leases get them at their next call.`;
+  }
+
+  /** For the session door: the head and every staging of the work. */
+  function status() {
+    const work = workRoot();
+    if (!work) return null;
+    const store = storeOf(work);
+    const head = store.head();
+    const mine = current.get(work)?.id ?? null;
+    return {
+      root: work,
+      generation: head?.generation ?? null,
+      stagings: store.list().map((s) => ({
+        id: s.id,
+        session: s.session,
+        turn: s.turn,
+        parked: s.parked,
+        open_here: s.id === mine,
+        base_generation: s.base_generation,
+        files: store.changes(s),
+        tainted: Boolean(s.tainted),
+        created_at: s.created_at,
+      })),
+    };
+  }
+
+  /** The developer's release of a staging at the session door. */
+  function releaseById(id) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const store = storeOf(work);
+    if (!store.get(id)) return { outcome: "no_staging" };
+    const r = releaseOutcome(store, id, "developer");
+    return { ...r, text: (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r) };
+  }
+
+  /** The developer's discard of a staging at the session door. */
+  function discard(id) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const store = storeOf(work);
+    const state = store.get(id);
+    if (!state) return { outcome: "no_staging" };
+    if (current.get(work)?.id === id) current.delete(work);
+    const changed = store.changes(state);
+    store.discard(id);
+    emit("discard", { staging_id: id, by: "developer", files: changed.length, digest: pathsDigest(changed) });
+    return { outcome: "discarded", files: changed };
+  }
+
+  /** What a pull reads: the head's tree and manifest, or null before the head. */
+  function head(work) {
+    const store = storeOf(work);
+    const h = store.head();
+    return h ? { dir: store.headTree, generation: h.generation, files: h.files } : null;
+  }
+
+  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, status, releaseById, discard, head };
+}

@@ -954,6 +954,53 @@ eligible to leave the work that were offered by a manifest or received in the
 initial checkout import. On resume, the gateway can recover the initial paths
 from the original work tree when it is still available.
 
+### 3.9.6 `axis.staging.*` (unified gateway, `GAS_TURN_STAGING=on`)
+
+A turn's leases share one staging copy of the work, and only a release moves
+the head the developer pulls (`gateway/staging_plane.js`,
+`shared/turn_staging.js`). Each event carries lineage fields of the session,
+`identity`, and counts, generations and digests of paths (`digest`: sha256
+of the sorted paths), never names or content.
+
+- `axis.staging.head`: the work's head was first taken from a lease's copy:
+  `lease_id`, `generation` (0), `files`, `digest`.
+- `axis.staging.bring_up`: a lease was brought up to its turn's staging
+  before a call: `lease_id`, `staging_id`, `base_generation`, `via` (`host`:
+  written into the host's copy, or `inbox`: files and a manifest in its
+  `inbox/staging/<n>/`, applied by the apply program, which runs as a call of
+  that lease, `axis.toolcall` with `tool.name` `staging_apply`), `writes`,
+  `deletes`, `digest`. A bring-up that failed carries `refused` (why) instead,
+  and the call is blocked (`block_reason=workspace_not_seeded`, the reason
+  starting `staging_not_brought_up`).
+- `axis.staging.commit`: a call on a lease of a `publish` row committed into
+  the staging: `lease_id`, `staging_id`, `files`, `digest`, and `tainted:
+  true` when the session was tainted, which marks the staging.
+- `axis.staging.commit_refused`: it did not: `lease_id`, `staging_id`,
+  `reason` (`changed_in_staging`: a path changed in the staging since the
+  lease's copy was brought up, with `files`, `digest` and `saved`, the id under
+  which the lease's versions are kept; `changed_during_commit`; `not_synced`:
+  the lease's files did not come back from the sandbox; `commit_failed`).
+- `axis.staging.release`: a release that moved the head or did not need to:
+  `staging_id`, `by` (`agent`, the `release` tool, or `developer`, the
+  session door), `outcome` (`released`, `nothing_to_release`, or `stale_base`:
+  the head had moved on and its changes came into the staging), `generation`,
+  `files`, `digest`.
+- `axis.staging.release_refused`: `staging_id`, `by`, `reason`
+  (`session_tainted`, `tainted`: the staging was changed under taint,
+  `conflict`, `missing_content`), `generation`, `files`, `digest`.
+- `axis.staging.park`: a turn ended (`reason` `turn_end`) or the session did
+  (`session_end`) with changes no release took: `staging_id`, `turn`, `files`,
+  `digest`.
+- `axis.staging.adopt`: the `adopt` tool took a parked staging on:
+  `staging_id`, `from_session`, `from_turn`, `files`, `digest`.
+- `axis.staging.discard`: the developer set a staging aside at the session
+  door: `staging_id`, `by`, `files`, `digest`.
+
+With `GAS_TURN_STAGING=on`, an unnamed `run` or file call in a turn with
+siblings is routed as `route` on `axis.toolcall` says (`by: "routed"` and the
+row's label), or refused before anything is asked or run (`name_a_row`, in
+the tool result only).
+
 ### 3.9.5 `axis.pull_request.intent`, `axis.pull_request` (unified gateway, a github row with `repo.pull_request`)
 
 `open_pull_request` (`gateway/pull_request.js`). Each pull request is held
@@ -1648,7 +1695,7 @@ What happened **after** admission.
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `rules_mismatch` | The broker runs `GAS_PROFILE=production` and the gateway judged the call by admission rules other than the file the broker's `ADMISSION_RULES` names (`admission.authority.rules.match=false`). A deployment out of step, not a policy verdict: `admission.decision` stays `admit`, `admission.reason=rules_mismatch`. Outside production the call runs and the mismatch is only recorded. |
-| `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
+| `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`; with `GAS_TURN_STAGING=on`, also `staging_not_brought_up`, §3.9.6), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
