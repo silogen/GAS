@@ -861,8 +861,7 @@ ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
 `deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
-held and what the approver decided (and when the cross-check did not
-confirm the row picked, which holds the turn), and, once a turn, why a turn
+held and what the approver decided, and, once a turn, why a turn
 runs ReadOnly when no catalog row made it so: the classifier did not answer
 in time, had no text to read, or failed, the prompt check vetoed the request,
 or no row matched what you asked. The

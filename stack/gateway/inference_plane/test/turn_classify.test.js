@@ -209,33 +209,21 @@ test("readOnlyWhy: a turn no ReadOnly row was picked for, yet runs ReadOnly, say
   assert.equal(readOnlyWhy(null), null);
 });
 
-test("with the llm selector, a pick the cross-check does not confirm is held for an approver, not run ReadOnly", async () => {
-  __setLayaLoaderForTests(async () => ({
-    systemOne: (state, questions) => ({
-      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
-    }),
-  }));
+test("with the llm selector, every row the model names is granted as the catalog says, and LAYA is never asked", async () => {
+  __setLayaLoaderForTests(async () => assert.fail("the llm selector asks no LAYA"));
   try {
     await withSelector(["Testing"], async (url) => {
       const r = await classifyTurn("run the tests", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
-      assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"]);
-      assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Investigation", agreed: false, granted: null });
-      assert.deepEqual(r.decisions.filter((d) => d.selected).map((d) => [d.label, d.action, d.reason]), [
-        ["Testing", "require_approval", "cross_check_unconfirmed"],
+      assert.deepEqual([r.envelope, r.category, r.approval, r.cross_check], ["ExecuteLocal", "Testing", "allow", null]);
+    });
+    await withSelector(["Testing", "Investigation", "Remediation"], async (url) => {
+      const r = await classifyTurn("read the logs, run the tests and fix it", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
+      assert.deepEqual([r.envelope, r.category, r.approval], ["ReadOnly", "Investigation", "allow"], "the turn's lease is the narrowest row named");
+      assert.deepEqual(r.decisions.filter((d) => d.selected).map((d) => [d.label, d.action]).sort(), [
+        ["Investigation", "mint"],
+        ["Remediation", "require_approval"],
+        ["Testing", "mint"],
       ]);
-      assert.equal(readOnlyWhy(r), null, "a held turn is told by its hold");
-    });
-    __setLayaLoaderForTests(async () => {
-      throw Object.assign(new Error("laya is not installed"), { code: "ERR_MODULE_NOT_FOUND" });
-    });
-    await withSelector(["Testing"], async (url) => {
-      const r = await classifyTurn("run the tests", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
-      assert.deepEqual([r.envelope, r.category, r.approval], ["ExecuteLocal", "Testing", "require_approval"], "a failed cross-check holds too");
-      assert.equal(r.cross_check.error, "ERR_MODULE_NOT_FOUND");
-    });
-    await withSelector(["Investigation"], async (url) => {
-      const r = await classifyTurn("read the logs", { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url }, { consult: null });
-      assert.deepEqual([r.envelope, r.category, r.approval, r.cross_check], ["ReadOnly", "Investigation", "allow", null], "a ReadOnly pick is not cross-checked");
     });
   } finally {
     __setLayaLoaderForTests(null);
@@ -350,7 +338,7 @@ async function withSelector(labels, fn) {
   }
 }
 
-test("with the llm selector, the turn's record names the cross-check and the label it granted", async () => {
+test("with the llm selector, the turn's record carries the row the model named and no cross-check", async () => {
   // An organisation's catalog: edits run like tests, ExecuteLocal with no approval and local to their lease.
   const shipped = loadCatalogFile(defaultCatalogPath());
   const rows = shipped.rows.map((row) =>
@@ -359,21 +347,17 @@ test("with the llm selector, the turn's record names the cross-check and the lab
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify({ ...shipped, rows }));
-  __setLayaLoaderForTests(async () => ({
-    systemOne: (state, questions) => ({
-      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Remediation" ? 0.6 : 0.1 }])),
-    }),
-  }));
+  __setLayaLoaderForTests(async () => assert.fail("the llm selector asks no LAYA"));
   try {
-    await withSelector(["Testing"], async (url) => {
+    await withSelector(["Remediation"], async (url) => {
       const env = { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: url, AXIS_CATALOG: catalogPath };
       const r = await classifyTurn("fix the failing test", env, { consult: null });
       assert.equal(r.source, "llm");
       assert.equal(r.envelope, "ExecuteLocal");
       assert.equal(r.category, "Remediation");
-      assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Remediation", agreed: false, granted: "Remediation" });
+      assert.equal(r.cross_check, null);
       const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
-      assert.deepEqual(buildTurnClassified(identity, { turn: 1 }, r).cross_check, r.cross_check);
+      assert.equal(buildTurnClassified(identity, { turn: 1 }, r).cross_check, null);
     });
   } finally {
     __setLayaLoaderForTests(null);

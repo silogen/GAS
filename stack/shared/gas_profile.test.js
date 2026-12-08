@@ -16,10 +16,10 @@ import {
   brokerProductionGuard,
   gasProfile,
   isProduction,
-  layaResolvable,
   loadPinnedCatalog,
   platformGuard,
   productionGuard,
+  removedSettingsReasons,
   selectorSetting,
   sessionSeamReasons,
   verifyCatalogPin,
@@ -157,7 +157,7 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
   assert.equal(ok.reasons.some((r) => r.startsWith("DEFENSECLAW")), false);
 });
 
-test("production allows llm only with a pinned model, a loopback URL, its port's owner, and the LAYA cross-check", () => {
+test("production allows llm only with a pinned model, a loopback URL and its port's owner; it needs no LAYA", () => {
   const base = {
     GAS_PROFILE: "production",
     GAS_SELECTOR: "llm",
@@ -167,14 +167,13 @@ test("production allows llm only with a pinned model, a loopback URL, its port's
     ...CONSULT,
   };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
-  assert.deepEqual(ok.reasons, [
-    ...(layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]),
-    "GAS_AUTHORITY_MANIFEST unset",
-  ]);
+  assert.deepEqual(ok.reasons, ["GAS_AUTHORITY_MANIFEST unset"]);
   assert.equal(ok.selector, "llm");
 
-  const off = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_CROSSCHECK: "off" });
-  assert.ok(off.reasons.includes("AXIS_SELECTOR_CROSSCHECK=off"));
+  // A setting that asked for the cross-check is refused, in either profile, not ignored.
+  for (const value of ["off", "on"]) {
+    assert.match(removedSettingsReasons({ AXIS_SELECTOR_CROSSCHECK: value })[0], /AXIS_SELECTOR_CROSSCHECK.*no longer cross-checks/);
+  }
 
   const unpinned = productionGuard(base);
   assert.ok(unpinned.reasons.includes("llm selector needs AXIS_SELECTOR_MODEL"));
