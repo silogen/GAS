@@ -8,7 +8,7 @@
 // key. Its primary risk is what a query discloses, not what the results bring
 // in, so the query is checked before anything leaves:
 //
-//   lease     the turn's lease, or one of its catalog children, carries a
+//   lease     the turn's lease, never a sibling's, carries a
 //             `search` egress item (shared/web_search.js). None: no search.
 //             The same lease must still hold the same item once the checks
 //             and the approver have answered, or nothing is sent.

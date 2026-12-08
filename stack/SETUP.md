@@ -441,9 +441,25 @@ A row at `schema_version` 2 may also set `limits`, any of `cpus`,
 row and the rows of the leases above it. Limits only lower: a call on a row
 that asks more than the platform gives that row's envelope is refused
 (`limits_unavailable`), and so is one on a platform that sets no limits.
-`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest. A
-row with `authority_boundary: false` gets no lease of its own as one more of
-a turn's labels, so there its limits apply only when it is the turn's row.
+`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest.
+
+Every row a turn needs gets a lease of its own. The row the turn is
+classified as is the turn's lease; every other row is a sibling of it,
+minted under the same parent (the lease the session presented, else the work
+root) at its own row's envelope, not the turn's: no wider than the parent,
+and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
+granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
+records it as held. A call that names no row acts on the turn's lease, as do
+`web_fetch` and `web_search`. Siblings end with their turn, except that with
+`GAS_TURN_LEASE=authority` (the default) a sibling the next turn does not ask
+for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
+(900 s by default; `0` ends it with its turn), and a later turn that asks for
+its row with the same grant takes it back with what the work built in it.
+`authority_boundary`, which folded a row into its turn's lease, is gone: a
+catalog row that still has it is refused, by the installer and at start, with
+the name of the field to remove. Since it is no longer part of a row's
+digest, every lease minted before the upgrade no longer fits and is revoked
+(`axis.authority.changed`); its turn is minted again.
 
 Every row, at any `schema_version`, says whether its leases' changes to the
 project's files may become part of the project: `"project": "publish"` on a
