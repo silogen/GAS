@@ -44,7 +44,10 @@
 //
 // Attribution: every commit and restore has an id, and the staging and the
 // head keep, for each path, the id of the commit that last wrote it (wrote;
-// null for what the head started with).
+// null for what the head started with). The staging also keeps the lease
+// that made each of its commits (committed_by), and for a restore the lease
+// whose backup it put back (restored_from), so stagedBy names the leases
+// whose work a release would land.
 //
 // Diverged: the paths a pull kept the developer's own version of, with the
 // head's version it kept them over, until the head's version changes.
@@ -486,12 +489,29 @@ export function createStagingStore({ root, work, now = Date.now }) {
       parked: false,
       tainted: null,
       commits: 0,
+      committed_by: {},
       created_at: now(),
     });
   }
 
   function changes(state) {
     return changedPaths(state.base, state.files);
+  }
+
+  /** The leases whose commits a release of `state` would land, and the
+   *  changed paths no recorded commit of a lease accounts for. */
+  function stagedBy(state) {
+    const leases = new Set();
+    const unattributed = [];
+    for (const rel of changes(state)) {
+      const commit = state.wrote?.[rel];
+      const lease = state.committed_by?.[commit];
+      if (lease) leases.add(lease);
+      else unattributed.push(rel);
+      const source = state.restored_from?.[commit];
+      if (source) leases.add(source);
+    }
+    return { leases: [...leases].sort(), unattributed };
   }
 
   /** Bind each before/after pair to the commit that produced it. This is
@@ -636,7 +656,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of restored) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
+    const committed_by = { ...(state.committed_by ?? {}), [commitId]: lease };
+    const restored_from = { ...(state.restored_from ?? {}), [commitId]: b.lease_id ?? "unattributed" };
+    save({ ...state, files, wrote, committed_by, restored_from, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
     return { restored, tainted: Boolean(tainted), commit_id: commitId, replaced: replaced(state, restored) };
   }
 
@@ -681,7 +703,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of paths) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    const committed_by = { ...(state.committed_by ?? {}), [commitId]: lease };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
     track(lease, id, { ...after });
     return { committed: paths, commit_id: commitId, replaced: replaced(state, paths) };
   }
@@ -689,12 +712,17 @@ export function createStagingStore({ root, work, now = Date.now }) {
   /**
    * Release onto the head (see the top of this file). `taint`: the session's,
    * when it is tainted. `approved`: the change set an approver approved.
-   * Released, it also gives `attribution`, each file's commit.
+   * Released, it also gives `attribution`, each file's commit. `guard`, run
+   * under the lock on the staging as it is then, with nothing between it and
+   * the publish that could let another step in, refuses it (lease_revoked)
+   * when it returns a reason ({ not_live, revoked }).
    */
-  function release(id, { taint = null, approved = null } = {}) {
+  function release(id, { taint = null, approved = null, guard = null } = {}) {
     return withLock(() => {
       const state = get(id);
       if (!state) return { outcome: "no_staging" };
+      const refused = guard?.(state) ?? null;
+      if (refused) return { outcome: "lease_revoked", ...refused, files: changes(state) };
       const changed = changes(state);
       if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
@@ -823,6 +851,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     get,
     list,
     changes,
+    stagedBy,
     releaseChanges,
     tracked,
     track,

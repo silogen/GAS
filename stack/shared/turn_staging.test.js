@@ -159,6 +159,43 @@ test("head from a lease's copy, staging from the head, commit, then release move
   assert.equal(store.release(st.id).outcome, "nothing_to_release");
 });
 
+test("a release's guard runs under the work's lock on the staging it publishes; a refusal publishes nothing", async (t) => {
+  const { dir, lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "first\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  const l2 = lease("l2", { "a.txt": "first\n" });
+  const have2 = await scanSelected(l2);
+  write(l2, "b.txt", "late\n");
+  store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) });
+
+  const seen = [];
+  const refused = store.release(st.id, {
+    guard: (state) => {
+      seen.push({ locked: existsSync(join(dir, "state.staging", "w1", "lock")), by: store.stagedBy(state) });
+      return { not_live: "agent", revoked: ["l2"] };
+    },
+  });
+  assert.deepEqual(seen, [{ locked: true, by: { leases: ["l1", "l2"], unattributed: [] } }], "it saw the second commit too");
+  assert.deepEqual([refused.outcome, refused.not_live, refused.revoked, refused.files], ["lease_revoked", "agent", ["l2"], ["a.txt", "b.txt"]]);
+  assert.equal(store.head().generation, 0, "nothing was published");
+  assert.equal(store.release(st.id, { guard: () => null }).outcome, "released");
+});
+
+test("a restore's change is attributed to the restoring lease and to the lease whose backup it was", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  write(l1, "a.txt", "kept\n");
+  const b = store.backupLease(st.id, { lease: "local1", dir: l1, paths: ["a.txt"] });
+  store.restore(st.id, b.id, { lease: "dev" });
+  assert.deepEqual(store.stagedBy(store.get(st.id)), { leases: ["dev", "local1"], unattributed: [] });
+});
+
 test("a commit over a path the staging changed since the lease's copy is refused whole, and its versions are kept", async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "one\n", "b.txt": "b\n" });

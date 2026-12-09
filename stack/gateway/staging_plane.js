@@ -46,6 +46,20 @@
 // still marked. The agent's next tool result says how its release went
 // (tell); the session door's status shows each staging's.
 //
+// A revoked agent's work does not land: a release (the agent's, the
+// developer's or an approved one) and an adopt are refused (lease_revoked)
+// while the lease a committing lease was minted under is not live (leaseLive:
+// the lease and every ancestor ACTIVE). A turn's own leases end with the
+// turn, so what is checked is the lease above them, which a stop revokes and
+// a turn's end does not. The agent's release, adopt and restore also need the
+// turn's lease that asks to be live. A changed path no commit of a lease
+// accounts for counts as not live. A restore keeps the lease whose backup it
+// puts back beside the restoring one, so both are checked, and a backup whose
+// lease was minted under one no longer live is not restored. The check runs
+// under the work's lock, on the staging the release publishes, with nothing
+// between it and the publish: a revoke the ledger has before it refuses the
+// release, and one it records after comes after the release.
+//
 // A pull's kept files are diverged (kept): the door's status lists them.
 //
 // Each step is recorded: axis.staging.{head, bring_up, commit,
@@ -153,8 +167,10 @@ const RELEASE_TEXT = {
   missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
   no_staging: () => "nothing_to_release: this turn has no staging.",
   lease_revoked: (r, by) =>
-    r.not_live === "work"
-      ? "release_refused: lease_revoked: the work's authority ended (an approver's stop revokes it), so nothing it staged lands. " +
+    r.not_live === "work" || r.not_live === "agent"
+      ? `release_refused: lease_revoked: ${
+          r.not_live === "work" ? "the work's authority ended" : "the agent that made these changes was revoked"
+        } (an approver's stop revokes it), so nothing it staged lands. ` +
         (by === "developer"
           ? "Discarding it (session_door.mjs project discard ID) is the only way to clear it."
           : "Nothing was released. Do not call release again: tell the developer.")
@@ -189,8 +205,13 @@ const DECIDED_TEXT = {
     `release ${e.approval_id} was approved, but ${r.changed === "taint" ? "the session's taint" : "the approver rule of the rows that committed into it"} changed after it was asked ` +
     "(decision_stale): nothing was released. Call release again to ask for it as things are now.",
   lease_revoked: (r, e) =>
-    `release ${e.approval_id} was approved, but ${r.not_live === "work" ? "the work's authority ended meanwhile" : "this turn's lease is no longer live"}: ` +
-    "nothing was released, and the staging is kept. Tell the developer.",
+    `release ${e.approval_id} was approved, but ${
+      r.not_live === "work"
+        ? "the work's authority ended meanwhile"
+        : r.not_live === "agent"
+          ? "the agent that made its changes was revoked meanwhile"
+          : "this turn's lease is no longer live"
+    } (lease_revoked): nothing was released, and the staging is kept. Tell the developer.`,
 };
 
 // A ledger record names at most this many files one by one.
@@ -235,12 +256,15 @@ export const STAGING_INSTRUCTIONS =
  *   approverRule?: (rows: string[]) => string | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
+ *   parentOf?: ((leaseId: string) => string | null) | null,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
- *   leaseLive: whether a lease and every lease above it are ACTIVE. The
- *   agent's release and adopt need the turn's lease live; any release needs
- *   the work's. Without it, nothing is released or taken on.
+ *   leaseLive: whether a lease and every lease above it are ACTIVE; parentOf:
+ *   the lease one was minted under. The agent's release and adopt need the
+ *   turn's lease live; any release needs the work's, and the lease each
+ *   committing lease was minted under. Without them, nothing with changes is
+ *   released or taken on.
  *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
  *   turn, session, base_generation, generation, marked, mark, rows,
  *   approver_rule, changes) and calls `apply` with the decision when it
@@ -271,6 +295,7 @@ export function createStagingPlane({
   approverRule = () => null,
   onApproved = () => null,
   developerDecides = false,
+  parentOf = null,
   record = () => {},
   log = () => {},
 }) {
@@ -692,6 +717,7 @@ export function createStagingPlane({
     const fields = {
       staging_id: id,
       by,
+      ...(r.revoked ? { revoked: r.revoked } : {}),
       ...(r.generation !== undefined ? { generation: r.generation } : {}),
       files: r.files?.length ?? 0,
       ...(r.files ? { digest: pathsDigest(r.files) } : {}),
@@ -725,20 +751,40 @@ export function createStagingPlane({
   };
   const sameKey = (a, b) => a?.taint === b?.taint && a?.rule === b?.rule;
 
-  /** Why a release by the turn lease `asking` (undefined: the developer's)
-   *  of `work` may not land now: "turn", "work", or null. */
-  const notLiveFor = (work, asking) => (asking !== undefined && !live(asking) ? "turn" : !live(work) ? "work" : null);
+  const minter = (leaseId) => {
+    try {
+      return parentOf?.(leaseId) ?? null;
+    } catch (e) {
+      log(`staging: reading lease ${leaseId} failed: ${e.message || e}`);
+      return null;
+    }
+  };
+
+  /** Why `state` of `work` may not land now, released by the turn lease
+   *  `asking` (undefined: the developer's), or null: { not_live, revoked }.
+   *  not_live: "turn" (`asking` is not live), "work", or "agent" (a lease
+   *  that committed one of its changes, or whose backup a restore put back,
+   *  was minted under a lease that is not live; "unattributed" stands for a
+   *  change no lease accounts for). Read from the ledger as it is now, so a
+   *  revoke recorded before it refuses, and one recorded after comes after. */
+  function notLive(store, state, work, asking = undefined) {
+    if (asking !== undefined && !live(asking)) return { not_live: "turn", revoked: [asking ?? "none"] };
+    if (!live(work)) return { not_live: "work", revoked: [work] };
+    if (!state || !store.changes(state).length) return null;
+    const { leases, unattributed } = store.stagedBy(state);
+    const dead = leases.filter((l) => !live(minter(l)));
+    if (unattributed.length) dead.push("unattributed");
+    return dead.length ? { not_live: "agent", revoked: [...new Set(dead)] } : null;
+  }
+
+  /** The release's guard (turn_staging.js release): checked under the work's
+   *  lock, on the staging it publishes. */
+  const guardFor = (store, work, asking) => (state) => notLive(store, state, work, asking);
 
   /** A release by `by` (agent | developer) of staging `id` of `work`;
    *  `asking`: the agent's turn lease. */
   async function releaseOutcome(store, id, by, work, asking = undefined) {
-    const notLive = notLiveFor(work, asking);
-    if (notLive) {
-      const r = { outcome: "lease_revoked", not_live: notLive };
-      recordRelease(id, by, r);
-      return r;
-    }
-    const r = store.release(id, { taint: taint() });
+    const r = store.release(id, { taint: taint(), guard: guardFor(store, work, asking) });
     if (r.outcome !== "needs_approval") {
       recordRelease(id, by, r);
       return r;
@@ -816,18 +862,18 @@ export function createStagingPlane({
       return { outcome: "superseded" };
     }
     let r;
-    const notLive = d?.decision === "approved" ? notLiveFor(entry.work, entry.asking) : null;
+    const revoked = d?.decision === "approved" ? notLive(store, store.get(id), entry.work, entry.asking) : null;
     const now = d?.decision === "approved" ? holdKey(store.get(id)) : null;
     if (d?.decision !== "approved") {
       const outcome = d?.decision === "expired" || d?.decision === "unavailable" ? d.decision : "denied";
       r = { outcome, files: Object.keys(entry.set) };
-    } else if (notLive) {
-      r = { outcome: "lease_revoked", not_live: notLive, files: Object.keys(entry.set) };
+    } else if (revoked) {
+      r = { outcome: "lease_revoked", ...revoked, files: Object.keys(entry.set) };
     } else if (!sameKey(entry.bound, now)) {
       r = { outcome: "decision_stale", changed: entry.bound.taint !== now.taint ? "taint" : "approver_rule", files: Object.keys(entry.set) };
     } else {
       try {
-        r = store.release(id, { taint: taint(), approved: entry.set });
+        r = store.release(id, { taint: taint(), approved: entry.set, guard: guardFor(store, entry.work, entry.asking) });
       } catch (e) {
         log(`staging: approved release of ${id} failed: ${e.message || e}`);
         r = { outcome: "release_failed", files: [] };
@@ -885,6 +931,13 @@ export function createStagingPlane({
     const parked = store.list().filter((s) => s.parked);
     const pick = id ? parked.find((s) => s.id === id) : parked.at(-1);
     if (!pick) return id ? `adopt_refused: no parked staging ${id}.` : "adopt_refused: this work has no parked staging.";
+    const dead = notLive(store, pick, work);
+    if (dead) {
+      emit("adopt", { staging_id: pick.id, from_session: pick.session, from_turn: pick.turn, refused: "lease_revoked", ...dead });
+      return dead.not_live === "work"
+        ? "adopt_refused: lease_revoked: the work's authority ended; its stagings cannot be taken on."
+        : `adopt_refused: lease_revoked: the agent that made staging ${pick.id}'s changes was revoked; it cannot be taken on.`;
+    }
     const r = store.adopt(pick.id, { session, turn: currentTurn() });
     if (r.refused) return `adopt_refused: ${r.refused}.`;
     if (open && !open.parked) store.discard(open.id);
@@ -903,6 +956,14 @@ export function createStagingPlane({
     const b = store.getBackup(id);
     if (!b) return `restore_refused: no backup ${id} of this work.`;
     if (!store.head()) return "restore_refused: this work has no staging yet.";
+    if (!live(pick.lease_id)) {
+      emit("restore_refused", { staging_id: current.get(work)?.id ?? null, backup: id, kind: b.kind, lease_id: pick.lease_id, reason: "lease_revoked" });
+      return "restore_refused: lease_revoked: the publish row's lease is not live.";
+    }
+    if (!b.lease_id || !live(minter(b.lease_id))) {
+      emit("restore_refused", { staging_id: current.get(work)?.id ?? null, backup: id, kind: b.kind, lease_id: pick.lease_id, reason: "lease_revoked", revoked: [b.lease_id ?? "unattributed"] });
+      return `restore_refused: lease_revoked: the agent whose changes backup ${id} kept was revoked; they cannot be restored.`;
+    }
     const state = openStaging(store);
     const r = store.restore(state.id, id, { lease: pick.lease_id, row: pick.label ?? null, taint: taint() });
     const base = { staging_id: state.id, backup: id, kind: b.kind, lease_id: pick.lease_id };

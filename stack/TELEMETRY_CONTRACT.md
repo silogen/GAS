@@ -1009,7 +1009,9 @@ started with, at most 200, `unlisted` counting the rest.
 - `axis.staging.restore_refused`: `staging_id`, `backup`, `kind`,
   `lease_id`, `reason` (`changed_in_staging`: the staging changed one of its
   files since the backup, with `files` and `digest`; `missing_content`;
-  `no_staging`). A restore refused for its row (`not_a_publish_row`,
+  `no_staging`; `lease_revoked`: the `publish` row's lease is not live, or,
+  with `revoked`, the lease whose changes the backup kept was minted under a
+  lease no longer live). A restore refused for its row (`not_a_publish_row`,
   `row_not_held`, `no_publish_row`, `name_a_row`, `unknown_row`) or an
   unknown backup is in the tool result only.
 - `axis.staging.release`: a release that moved the head or did not need to:
@@ -1035,9 +1037,8 @@ started with, at most 200, `unlisted` counting the rest.
   no `axis.approval.pending`). Its decision is applied when it comes: an
   `axis.staging.release` as above, or an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
-  `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
-  turn lease is no longer live, `work` when the work was revoked, also when
-  an approval lands after; for a held release, `no_approver`, `changes_unread`,
+  `missing_content`, `lease_revoked` with `not_live` and `revoked`; for a held
+  release, `no_approver`, `changes_unread`,
   `denied`, `expired`, `unavailable` (the approver could not be reached),
   `approval_stale` (the staging changed after the approver was shown it),
   `decision_stale` with `changed` (`taint`: the session's taint, by its id
@@ -1046,6 +1047,15 @@ started with, at most 200, `unlisted` counting the rest.
   and clears no taint),
   `no_staging` or `release_failed`, with `approval_id` once asked),
   `generation`, `files`, `digest`.
+  `lease_revoked`, for any release and also when an approval lands after:
+  `not_live` is `turn` when the agent's turn lease is no longer live, `work`
+  when the work was revoked, or `agent` when a lease that committed one of
+  the staging's changes, or whose backup a restore put back, was minted under
+  a lease that is no longer live (it, or a lease above it, is not ACTIVE: a
+  stop); `revoked` lists those leases, `unattributed` standing for a change
+  no commit accounts for. A turn's own leases end with the turn, so they are
+  not what is checked; the lease above them is. It is checked under the
+  work's lock, on the staging the release would publish.
   An agent's `adopt` while its turn lease is not live is refused with no
   event.
 - `axis.staging.park`: the session ended (`reason` `session_end`) with changes
@@ -1053,7 +1063,12 @@ started with, at most 200, `unlisted` counting the rest.
   `files`, `digest`. A later turn of the same session carries the staging on,
   and is not a park.
 - `axis.staging.adopt`: the `adopt` tool took a parked staging on:
-  `staging_id`, `from_session`, `from_turn`, `files`, `digest`.
+  `staging_id`, `from_session`, `from_turn`, `files`, `digest`. One refused
+  because a lease that committed its changes was minted under a lease no
+  longer live, or after the work was revoked, carries `refused`
+  (`lease_revoked`), `not_live` and `revoked`, as for `release_refused`,
+  instead of `files` and `digest`; one refused because the asking turn's lease
+  is not live is in the tool result only.
 - `axis.staging.discard`: the developer set a staging aside at the session
   door: `staging_id`, `by`, `files`, `digest`.
 - `axis.staging.export`: the developer took a backup's files at the session
