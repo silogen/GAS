@@ -244,8 +244,8 @@ managed device; enterprise policy may forbid virtualization.
   prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build, and packs the guest image from the
-  session microVM's kernel and rootfs in a GAS Linux release, which must have
-  been built from the same sandbox sources. Both archives carry `LICENSE` and
+  session microVM's kernel and rootfs in a GAS Linux release or nightly, which
+  must have been built from the same sandbox sources. Both archives carry `LICENSE` and
   `THIRD_PARTY_NOTICES.md`. A GAS release
   (`vX.Y.Z`, `.github/workflows/release.yml`) has no Windows archive of its
   own: on Windows it is that tag's source, whose `artifacts.json` names the

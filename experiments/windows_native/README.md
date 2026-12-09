@@ -328,8 +328,8 @@ Still open (the full list of gaps to Linux, with why, is in
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
    tools and guest image and pins them in `artifacts.json`. Each `windows-v*`
    release is a GitHub prerelease: CI builds the host tools and packs the guest
-   image from a GAS Linux release's kernel and rootfs, built from the same
-   sandbox sources. `.github/scripts/windows-release-pin.sh` fails a PR
+   image from the kernel and rootfs of a GAS Linux release or nightly, built
+   from the same sandbox sources. `.github/scripts/windows-release-pin.sh` fails a PR
    that changes what they are built from without a new pin.
    `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
    binary).
