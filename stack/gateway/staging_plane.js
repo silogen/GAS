@@ -434,7 +434,7 @@ export function createStagingPlane({
       if (!have) {
         const s = await synced(leaseId);
         if (!s.ok) return refuse(s.reason || "sync_failed");
-        have = await scanSelected(dir, cacheOf(leaseId));
+        have = await scanSelected(dir, cacheOf(leaseId), store.ignore());
       }
       const plan = store.bringUpPlan(state, have);
       if (!plan.writes.length && !plan.deletes.length) {
@@ -469,7 +469,7 @@ export function createStagingPlane({
    *  it is, so its next bring-up writes them back. Returns { paths, backup,
    *  via } or, when they are not undone yet, { paths, backup, why }. */
   async function undoLocal(leaseId, info, store, stagingId, have, dir) {
-    const after = await scanSelected(dir, cacheOf(leaseId));
+    const after = await scanSelected(dir, cacheOf(leaseId), store.ignore());
     const plan = store.undoPlan(have, after);
     const paths = plan.writes.map((w) => w.path);
     if (!paths.length) {
@@ -567,7 +567,7 @@ export function createStagingPlane({
       return `\n[staging] this call's changes did not commit: the lease's files did not come back from the sandbox (${s.reason || "sync_failed"}).\n`;
     }
     try {
-      const after = await scanSelected(dir, cacheOf(leaseId));
+      const after = await scanSelected(dir, cacheOf(leaseId), store.ignore());
       if (!changedPaths(tracked.files, after).length) return null;
       const t = taint();
       const r = store.commit(cur.id, { lease: leaseId, row: info.label ?? null, dir, have: tracked.files, now: after, taint: t });

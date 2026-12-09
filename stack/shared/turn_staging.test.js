@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
-import { changedPaths, createStagingStore, safeTarget, scanSelected, selected } from "./turn_staging.js";
+import { changedPaths, createStagingStore, gitignoreFor, safeTarget, scanSelected, selected } from "./turn_staging.js";
 
 function world(t) {
   const dir = mkdtempSync(join(tmpdir(), "gas-staging-"));
@@ -49,6 +49,42 @@ test("selected: work files only, never the lease's own outputs, credentials or .
   assert.equal(selected("node_modules", true), false);
   assert.equal(selected(".git", true), false);
   assert.equal(selected("src", true), true);
+});
+
+test("without a .gitignore, build output at any depth stays out; with one, it decides instead", () => {
+  const none = gitignoreFor(null);
+  for (const rel of ["target/debug/app", "crates/c/target/x", ".next/cache/a", "app/.gradle/b", "coverage/lcov.info", "pkg/build/o", "web/dist/app.js"]) {
+    assert.equal(selected(rel, false, none), false, rel);
+  }
+  assert.equal(selected("src/main.rs", false, none), true);
+  const own = gitignoreFor("*.log\n");
+  assert.equal(selected("crates/c/target/x", false, own), true, "the work's .gitignore says what its build output is");
+  assert.equal(selected("a.log", false, own), false);
+  assert.equal(selected(".env", false, gitignoreFor("!.env\n")), false, "a .gitignore never takes back a credential");
+  assert.equal(selected("node_modules/x.js", false, gitignoreFor("!node_modules/\n")), false);
+});
+
+test("the head leaves out what the work's .gitignore does; a lease's edit of it counts once released, and held paths stay", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { ".gitignore": "target/\n*.log\n", "src/a.rs": "a\n", "target/app": "bin\n", "run.log": "x\n", "keep/x.log.txt": "k\n" });
+  const head = store.initHead(l1);
+  assert.deepEqual(Object.keys(head.files).sort(), [".gitignore", "keep/x.log.txt", "src/a.rs"]);
+
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1, new Map(), store.ignore());
+  write(l1, "target/app", "bin2\n");
+  write(l1, "new.log", "y\n");
+  write(l1, "src/a.rs", "a2\n");
+  write(l1, ".gitignore", "target/\n*.log\nsrc/\n");
+  const after = await scanSelected(l1, new Map(), store.ignore());
+  assert.deepEqual(changedPaths(have, after), [".gitignore", "src/a.rs"], "the lease's own .gitignore edit does not hide src/ yet");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: after });
+  assert.equal(store.release(st.id).outcome, "released");
+
+  write(l1, "src/b.rs", "b\n");
+  const later = await scanSelected(l1, new Map(), store.ignore());
+  assert.equal(later["src/a.rs"]?.sha256 !== undefined, true, "a file the head holds stays in");
+  assert.equal(later["src/b.rs"], undefined, "a new one under src/ is left out once that .gitignore is the head's");
 });
 
 test("a rescan sees an edit whose mtime was set back, the same size", async (t) => {

@@ -87,6 +87,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { ignoreMatcher, parseGitignore } from "./gitignore.js";
 import { credentialName, fileFactsAsync, LEASE_OWN, mayLeaveWork, relativeParts, scanTreeAsync } from "./project_tree.js";
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
@@ -99,14 +100,21 @@ const LOCK_WAIT_MS = 10_000;
 const LOCAL_DIRS = new Set(["node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"]);
 /** Top-level directory names that are build output. */
 const LOCAL_TOP = new Set(["build", "dist"]);
+/** Build output a work without a top-level .gitignore keeps out too, at any depth. */
+const NO_GITIGNORE = parseGitignore(["target/", ".next/", ".gradle/", "coverage/", "build/", "dist/"].join("\n"));
+/** The most of a .gitignore that is read. */
+const GITIGNORE_MAX_BYTES = 256 * 1024;
 
 /** GAS_TURN_STAGING=on. */
 export function stagingOn(env = process.env) {
   return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
 }
 
-/** Whether `rel` (a directory with `isDir`) may be in a staging. */
-export function selected(rel, isDir = false) {
+/**
+ * Whether `rel` (a directory with `isDir`) may be in a staging. `ignore`
+ * (gitignoreFor) leaves out what the work's .gitignore does.
+ */
+export function selected(rel, isDir = false, ignore = null) {
   const parts = relativeParts(rel);
   if (!parts || LEASE_OWN.includes(parts[0])) return false;
   if (parts.some((p) => p.startsWith(".gas-"))) return false;
@@ -114,7 +122,35 @@ export function selected(rel, isDir = false) {
   if (dirs.some((p) => LOCAL_DIRS.has(p) || p.startsWith(".venv-"))) return false;
   if (dirs.length && LOCAL_TOP.has(dirs[0])) return false;
   if (credentialName(rel, { isDir })) return false;
-  return isDir ? !parts.some((p) => p === ".git") : mayLeaveWork(rel);
+  if (isDir ? parts.some((p) => p === ".git") : !mayLeaveWork(rel)) return false;
+  return !ignore?.ignores(parts.join("/"), isDir);
+}
+
+/**
+ * What a staging leaves out by the work's top-level .gitignore (its text, or
+ * null when it has none, which leaves out NO_GITIGNORE's build output),
+ * never a path in `held`.
+ */
+export function gitignoreFor(text, held = []) {
+  return ignoreMatcher(text === null ? NO_GITIGNORE : parseGitignore(text), held);
+}
+
+/** The text of the regular file at `path`, never through a link; null when
+ *  there is none or it is larger than GITIGNORE_MAX_BYTES. */
+function readSmallFile(path) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | NOFOLLOW);
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > GITIGNORE_MAX_BYTES) return null;
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Whether two manifest entries (or their absence) are the same file. */
@@ -144,8 +180,8 @@ export function pathsDigest(paths) {
  * a rescan reads only what changed. Not mtime: whoever writes a file can set
  * it back, but not its ctime.
  */
-export async function scanSelected(dir, cache = new Map()) {
-  const listed = await scanTreeAsync(dir, { keep: (rel, isDir) => selected(rel, isDir), skipTop: LEASE_OWN, facts: false });
+export async function scanSelected(dir, cache = new Map(), ignore = null) {
+  const listed = await scanTreeAsync(dir, { keep: (rel, isDir) => selected(rel, isDir, ignore), skipTop: LEASE_OWN, facts: false });
   const files = {};
   const seen = new Set();
   for (const [rel, { size, exec, ctimeMs, ino }] of listed.files) {
@@ -362,12 +398,28 @@ export function createStagingStore({ root, work, now = Date.now }) {
     writeJson(headPath, state);
   }
 
+  // The head's .gitignore decides, not a lease's: a lease that edits it
+  // changes what is left out only once a release puts it on the head.
+  let ignoring = null;
+  /** What the staging leaves out by the head's .gitignore (gitignoreFor);
+   *  null before there is a head. */
+  function ignore() {
+    const h = head();
+    if (!h) return null;
+    const g = h.files[".gitignore"] ?? null;
+    const key = `${h.generation}:${g?.sha256 ?? "-"}`;
+    if (ignoring?.key !== key) ignoring = { key, m: gitignoreFor(g ? (readSmallFile(objectPath(g.sha256)) ?? "") : null, Object.keys(h.files)) };
+    return ignoring.m;
+  }
+
   /** The head, first taken from `dir` (a lease's copy of the work): its
-   *  selected files, at generation 0. Returns the head. */
+   *  selected files, at generation 0, without what its .gitignore leaves
+   *  out. Returns the head. */
   function initHead(dir) {
     return withLock(() => {
       const had = head();
       if (had) return had;
+      const ign = gitignoreFor(readSmallFile(join(dir, ".gitignore")));
       const files = {};
       const walk = (rel) => {
         const abs = rel ? join(dir, rel) : dir;
@@ -382,8 +434,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
           const child = rel ? `${rel}/${entry.name}` : entry.name;
           const st = lstatSync(join(dir, child));
           if (st.isDirectory()) {
-            if (selected(child, true)) walk(child);
-          } else if (st.isFile() && selected(child)) {
+            if (selected(child, true, ign)) walk(child);
+          } else if (st.isFile() && selected(child, false, ign)) {
             const f = putFile(join(dir, child));
             if (f) files[child] = f;
           }
@@ -695,8 +747,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     if (!h) return;
     const path = join(base, "diverged.json");
     const had = readJson(path) ?? {};
+    const ign = ignore();
     for (const k of kept) {
-      if (!selected(k.path)) continue;
+      if (!selected(k.path, false, ign)) continue;
       had[k.path] = { reason: k.reason, head: h.files[k.path] ?? null, generation: h.generation, at: now() };
     }
     writeJson(path, had);
@@ -747,6 +800,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     work,
     head,
     generationFiles,
+    ignore,
     initHead,
     open,
     get,
