@@ -16,6 +16,8 @@
 //   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation, each turn's staging, the files a pull kept yours of
 //   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head (a marked one waits for an approver), or set aside
 //   node scripts/session_door.mjs project backup ID --into DIR [--door PATH]                          that backup's files into DIR, a new or empty directory
+//   node scripts/session_door.mjs project show|deny ID [--door PATH]                                  GAS_PROFILE=dev: that staging's held release, its changes and digest; or refuse it
+//   node scripts/session_door.mjs project approve ID DIGEST [--door PATH]                             GAS_PROFILE=dev: that held release, by the digest show printed
 //
 // A backup is what GAS kept of a local row's call it undid, or of a commit
 // it refused (project status lists them). The files it removed are listed,
@@ -99,8 +101,9 @@ const projectArg = valueOf("--project");
 const tokenFileArg = valueOf("--token-file");
 const every = valueOf("--every");
 const projectCmd = cmd === "project" ? rest[0] : null;
-const stagingCmd = ["status", "release", "discard", "backup"].includes(projectCmd);
-const stagingId = ["release", "discard", "backup"].includes(projectCmd) ? String(rest[1] ?? "") : null;
+const stagingCmd = ["status", "release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd);
+const stagingId = ["release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd) ? String(rest[1] ?? "") : null;
+const approveDigest = projectCmd === "approve" ? String(rest[2] ?? "") : null;
 const intoArg = valueOf("--into");
 const isDir = (p) => {
   try {
@@ -124,9 +127,9 @@ if (
   tokenFileArg === "" ||
   (cmd !== "start" && tokenFileArg !== null) ||
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
-  (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
-  (stagingCmd && projectArg !== null) ||
+  (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||  (stagingCmd && projectArg !== null) ||
   (stagingId !== null && !/^[0-9a-z][0-9a-z-]{0,63}$/.test(stagingId)) ||
+  (approveDigest !== null && !/^sha256:[0-9a-f]{64}$/.test(approveDigest)) ||
   ((projectCmd === "backup") !== (intoArg !== null && intoArg !== "")) ||
   (every !== null && !(Number(every) >= 100)) ||
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
@@ -134,7 +137,7 @@ if (
   console.error(
     "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]\n" +
-      "       node session_door.mjs project backup ID --into DIR [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+      "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show|deny ID [--door PATH] | project approve ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
 }
@@ -186,11 +189,16 @@ if (projectCmd === "backup") {
 
 if (stagingCmd) {
   try {
-    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId);
+    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId, approveDigest);
+    if (projectCmd === "show") {
+      for (const f of r.files ?? []) console.error(`[session-door] project: ${f}`);
+      if (r.diff) process.stderr.write(`${r.diff}${r.diff.endsWith("\n") ? "" : "\n"}${r.clipped ? "[session-door] project: the diff is clipped\n" : ""}`);
+    }
     if (r.text) console.error(`[session-door] project: ${r.text}`);
     for (const d of r.diverged ?? []) console.error(`[session-door] project: ${d.path} diverged: a pull kept yours (${d.reason})`);
-    console.log(JSON.stringify(r));
-    process.exit(projectCmd === "release" && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
+    const { diff: _diff, ...printed } = r;
+    console.log(JSON.stringify(projectCmd === "show" ? printed : r));
+    process.exit(["release", "approve"].includes(projectCmd) && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
   } catch (e) {
     console.error(`[session-door] project ${projectCmd}: ${e.message || e}`);
     process.exit(e.status ? 1 : 2);

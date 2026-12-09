@@ -411,13 +411,24 @@ test("host AXIS: a held release names the rows that committed into it, and under
   }
 });
 
-test("host AXIS: without an approver, a release while the session is tainted is refused", async () => {
+test("host AXIS: under dev, without an approver, a tainted release waits for the developer at the door, who approves it by digest and can then pull it", async () => {
   await world(async ({ gw, call, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
-    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
     gw.identity.taint = { ...TAINT };
-    assert.match(await call("release"), /^release_refused: the session read outside content, so this release needs an approver, and this gateway has none/);
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const held = await call("release");
+    const id = gw.projectDoor.staging.status().stagings[0].id;
+    assert.match(held, new RegExp(`^awaiting_approval: .*session_door\\.mjs project show ${id}, then project approve ${id} DIGEST`));
     assert.equal(headFile("a.txt"), null);
+    assert.notEqual(gw.pullTainted(), null);
+
+    const shown = gw.projectDoor.staging.showRelease(id);
+    assert.deepEqual(shown.files, ["a.txt"]);
+    const r = gw.projectDoor.staging.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" });
+    assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.equal(gw.pullTainted(), null, "the developer can pull it");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the developer alice approved release/);
   }, { sandbox: false });
 });
 

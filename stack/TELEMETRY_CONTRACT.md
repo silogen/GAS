@@ -1019,7 +1019,8 @@ started with, at most 200, `unlisted` counting the rest.
   `files`, `digest`; released, `attribution` (per path, the commit that wrote
   it). One that was approved also carries `approval_id`, `approved_by`,
   `approved_role` (`requester`: the session's developer, on the requester
-  socket; `approver`), `changes_digest` (what they were shown),
+  socket; `developer`: the session's developer, at the session door, under
+  `GAS_PROFILE=dev`; `approver`), `changes_digest` (what they were shown),
   `cleared_mark: true` when it cleared the staging's mark, and
   `cleared_taint: true` when, under `GAS_PROFILE=dev`, it also cleared the
   session's taint (an `axis.taint` row with `cleared` naming the approval,
@@ -1028,9 +1029,11 @@ started with, at most 200, `unlisted` counting the rest.
   to while the session was tainted), or any release while the session is
   tainted, went to the approver instead (`axis.approval.pending` with `kind`
   `release`): `staging_id`, `by`, `approval_id`, `generation`, `files`,
-  `digest`, `changes_digest`, `marked: true` for a marked staging. Its
-  decision is applied when it comes: an `axis.staging.release` as above, or
-  an `axis.staging.release_refused`.
+  `digest`, `changes_digest`, `marked: true` for a marked staging, and
+  `approver: "none"` when, under `GAS_PROFILE=dev`, no approver service took
+  it and it waits for the developer at the session door alone (then there is
+  no `axis.approval.pending`). Its decision is applied when it comes: an
+  `axis.staging.release` as above, or an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
   turn lease is no longer live, `work` when the work was revoked, also when

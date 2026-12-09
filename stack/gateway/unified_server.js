@@ -545,6 +545,9 @@ export function createUnifiedGateway({
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
+          // Under dev the session's developer is its release's approver too,
+          // at the session door, with an approver service or without one.
+          developerDecides: !isProduction(env),
           // Under dev, a release approved by its changes' digest is the
           // review --clear-taint stands for, so the developer can pull it.
           onApproved: (e) =>
@@ -2800,6 +2803,8 @@ export function createUnifiedGateway({
       release: (id) => staging.releaseById(id),
       discard: (id) => staging.discard(id),
       exportBackup: (id) => staging.exportBackup(id),
+      showRelease: (id) => staging.showRelease(id),
+      decideRelease: (id, d) => staging.decideRelease(id, d),
     };
   }
   if (doorConfig) {

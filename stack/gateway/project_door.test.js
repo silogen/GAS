@@ -436,10 +436,18 @@ test("a git config file the checkout's config includes from inside it is never w
 test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after it, and the staging routes answer only the session's account", async (t) => {
   let head = null;
   const asked = [];
+  const decisions = [];
+  const DIGEST = `sha256:${"d".repeat(64)}`;
   const staging = {
     status: () => ({ root: ROOT, generation: head?.generation ?? null, stagings: [{ id: "s1", parked: true, files: ["a.txt"] }] }),
     release: (id) => (asked.push(["release", id]), id === "s1" ? { outcome: "released", generation: 2, files: ["a.txt"], text: "released" } : { outcome: "no_staging" }),
     discard: (id) => (asked.push(["discard", id]), { outcome: "discarded", files: [] }),
+    showRelease: (id) => (decisions.push(["show", id]), id === "s1" ? { outcome: "held", staging_id: id, digest: DIGEST, files: ["a.txt"], diff: "-a\n+b\n" } : { outcome: "not_held", state: "denied" }),
+    decideRelease: (id, d) => {
+      decisions.push([d.decision, id, d.digest ?? null, d.by]);
+      if (d.decision === "approved" && d.digest !== DIGEST) return { outcome: "wrong_digest" };
+      return { outcome: d.decision === "approved" ? "released" : "denied", files: ["a.txt"] };
+    },
     exportBackup: (id) => {
       asked.push(["export", id]);
       if (id === "bbig") return { outcome: "too_large", bytes: 40 << 20 };
@@ -527,7 +535,18 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
       assert.equal(existsSync(join(dir, "escape.txt")), false);
       await assert.rejects(projectStagingAction(door, "export", "b9"), (e) => e.status === 404 && e.code === "no_backup");
       await assert.rejects(projectStagingAction(door, "export", "bbig"), (e) => e.status === 413 && e.code === "too_large");
+
+      assert.equal((await projectStagingAction(door, "show", "s1")).digest, DIGEST);
+      await assert.rejects(projectStagingAction(door, "show", "s2"), (e) => e.status === 409 && e.code === "not_held" && /it was denied/.test(e.message));
+      await assert.rejects(projectStagingAction(door, "approve", "s1"), (e) => e.status === 400 && e.code === "bad_body", "approve needs a digest");
+      await assert.rejects(projectStagingAction(door, "approve", "s1", `sha256:${"0".repeat(64)}`), (e) => e.status === 409 && e.code === "wrong_digest");
+      assert.equal((await projectStagingAction(door, "approve", "s1", DIGEST)).outcome, "released");
+      assert.equal((await projectStagingAction(door, "deny", "s1")).outcome, "denied");
+      const me = decisions.find((d) => d[0] === "approved")[3];
+      assert.ok(me, "the door names who decided: the account that started the session");
       as(1002);
+      await assert.rejects(projectStagingAction(door, "approve", "s1", DIGEST), (e) => e.status === 403);
+      assert.equal(decisions.filter((d) => d[0] === "approved").length, 2, "another account decides nothing");
       await assert.rejects(projectStaging(door), (e) => e.status === 403 && e.code === "session_belongs_to_another_user");
       await assert.rejects(projectStagingAction(door, "release", "s1"), (e) => e.status === 403);
       await assert.rejects(projectStagingAction(door, "export", "b1"), (e) => e.status === 403);
