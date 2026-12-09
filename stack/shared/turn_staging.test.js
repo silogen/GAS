@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -49,6 +49,33 @@ test("selected: work files only, never the lease's own outputs, credentials or .
   assert.equal(selected("node_modules", true), false);
   assert.equal(selected(".git", true), false);
   assert.equal(selected("src", true), true);
+});
+
+test("a rescan sees an edit whose mtime was set back, the same size", async (t) => {
+  const { lease } = world(t);
+  const l1 = lease("l1", { "a.txt": "one\n" });
+  const old = 1_700_000_000;
+  utimesSync(join(l1, "a.txt"), old, old);
+  const cache = new Map();
+  const before = await scanSelected(l1, cache);
+  const was = statSync(join(l1, "a.txt"));
+  await new Promise((r) => setTimeout(r, 20));
+  write(l1, "a.txt", "two\n");
+  utimesSync(join(l1, "a.txt"), old, old);
+  const now = statSync(join(l1, "a.txt"));
+  assert.deepEqual([now.size, now.mtimeMs, now.ino], [was.size, was.mtimeMs, was.ino], "only the content differs");
+  assert.deepEqual(changedPaths(before, await scanSelected(l1, cache)), ["a.txt"]);
+});
+
+test("a rescan sees a file made executable, and nothing else changed", { skip: process.platform === "win32" && "no exec bit here" }, async (t) => {
+  const { lease } = world(t);
+  const l1 = lease("l1", { "run.sh": "echo hi\n" });
+  const cache = new Map();
+  const before = await scanSelected(l1, cache);
+  chmodSync(join(l1, "run.sh"), 0o755);
+  const after = await scanSelected(l1, cache);
+  assert.deepEqual(changedPaths(before, after), ["run.sh"]);
+  assert.equal(after["run.sh"].exec, true);
 });
 
 test("head from a lease's copy, staging from the head, commit, then release moves the generation", async (t) => {

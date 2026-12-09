@@ -140,16 +140,16 @@ export function pathsDigest(paths) {
 
 /**
  * The selected regular files below `dir`, never through a link, as a
- * manifest. `cache` (a Map) keeps hashes by size, mtime and inode, so a
- * rescan reads only what changed; the exec bit is always the file's now, as
- * a chmod changes none of those.
+ * manifest. `cache` (a Map) keeps hashes by size, mode, ctime and inode, so
+ * a rescan reads only what changed. Not mtime: whoever writes a file can set
+ * it back, but not its ctime.
  */
 export async function scanSelected(dir, cache = new Map()) {
   const listed = await scanTreeAsync(dir, { keep: (rel, isDir) => selected(rel, isDir), skipTop: LEASE_OWN, facts: false });
   const files = {};
   const seen = new Set();
-  for (const [rel, { size, mtimeMs, ino, exec }] of listed.files) {
-    const stamp = `${size}:${mtimeMs}:${ino}`;
+  for (const [rel, { size, exec, ctimeMs, ino }] of listed.files) {
+    const stamp = `${size}:${exec ? 1 : 0}:${ctimeMs}:${ino}`;
     let f = cache.get(rel);
     if (f?.stamp !== stamp) {
       const fresh = await fileFactsAsync(join(dir, rel));

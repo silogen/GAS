@@ -175,7 +175,7 @@ const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
  * The regular files below `root`, never following a link: Map rel -> { sha256,
  * size, exec }. `keep(rel, isDir)` decides what is walked (default: all);
  * `skipTop` names top-level entries left out. Links and special files go to
- * `skipped`. With `facts: false` nothing is read: { size, exec, mtimeMs, ino }.
+ * `skipped`. With `facts: false` nothing is read: { size, exec, mtimeMs, ctimeMs, ino }.
  */
 export function scanTree(root, { keep = () => true, skipTop = [], facts = true } = {}) {
   const files = new Map();
@@ -201,7 +201,7 @@ export function scanTree(root, { keep = () => true, skipTop = [], facts = true }
         if (!keep(child, false)) continue;
         const f = facts
           ? fileFacts(join(root, child))
-          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ino: st.ino };
+          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
         if (f) files.set(child, f);
       } else {
         skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
@@ -267,7 +267,7 @@ export async function scanTreeAsync(root, { keep = () => true, skipTop = [], fac
         if (!keep(child, false)) continue;
         const f = facts
           ? await fileFactsAsync(join(root, child))
-          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ino: st.ino };
+          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
         if (f) files.set(child, f);
       } else {
         skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
