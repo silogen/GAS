@@ -110,4 +110,4 @@ jobs:
             echo '```json'
             cat stack/platforms/windows/artifacts.json
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
