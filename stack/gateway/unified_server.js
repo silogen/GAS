@@ -195,7 +195,7 @@ import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../sh
 import { leastPrivileged } from "../shared/route.js";
 import { liveLease } from "../broker/checks.js";
 import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
-import { destinationCheck, ownRecordValues } from "../shared/destinations.js";
+import { destinationCheck, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -659,6 +659,9 @@ export function createUnifiedGateway({
   // the tool, which then serves the rest of the turn, or the one call with
   // its held destination. Without an approver it is refused.
   const rowDestinations = String(env.GAS_ROW_DESTINATIONS || "").trim() === "on";
+  // An e-mail address or URL in a sending call's other arguments is a
+  // destination too; GAS_EMBEDDED_DESTINATIONS=off checks only the named ones.
+  const embeddedDestinations = embeddedDestinationsOn(env);
   // The user's own words per turn, as the classifier read them: memory only.
   const ownWordsByTurn = new Map();
   // This turn's own-record values and the rows its approvals added.
@@ -709,7 +712,7 @@ export function createUnifiedGateway({
         args,
         reason,
         row: label ?? null,
-        held: held ? { arg: held.arg, value: held.value } : null,
+        held: held ? { arg: held.arg, value: held.value, reason: held.reason ?? null } : null,
       },
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : null,
@@ -722,7 +725,7 @@ export function createUnifiedGateway({
         reason,
         row: label ?? null,
         args_digest: ingressDigest(JSON.stringify(args ?? {})),
-        held: held ? { arg: held.arg, value_digest: ingressDigest(String(held.value ?? "")) } : null,
+        held: held ? { arg: held.arg, reason: held.reason ?? null, value_digest: ingressDigest(String(held.value ?? "")) } : null,
       },
     };
     emitApproval("pending", shown);
@@ -768,7 +771,7 @@ export function createUnifiedGateway({
     }
     let first = null;
     for (const g of grants) {
-      const check = destinationCheck({ row: g.row, offered, args, ownWords: words, owned: st.owned });
+      const check = destinationCheck({ row: g.row, offered, args, ownWords: words, owned: st.owned, embedded: embeddedDestinations });
       if (check.ok) return { ok: true, fields: { ...fields, lease_id: g.lease_id, label: g.label, by: g.by } };
       first ??= { g, held: check.held };
     }

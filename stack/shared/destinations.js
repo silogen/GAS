@@ -18,6 +18,8 @@
 //   }
 //
 // A field "*" takes every scalar item of a list result (a list of channels).
+// An e-mail address or URL in a sending call's other arguments (a link in a
+// message body) is a destination too, unless GAS_EMBEDDED_DESTINATIONS=off.
 
 const TOOL = /^[a-z][a-z0-9-]{0,31}__[A-Za-z0-9_-]{1,62}$/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -99,13 +101,30 @@ export function destinationArgs(row, offered) {
   return d?.args?.[offered] ?? [];
 }
 
+/** GAS_EMBEDDED_DESTINATIONS: on unless set to "off". */
+export function embeddedDestinationsOn(env = {}) {
+  return String(env.GAS_EMBEDDED_DESTINATIONS ?? "").trim().toLowerCase() !== "off";
+}
+
+// Every string in an argument's value, lists and objects included.
+function argStrings(v, out = [], depth = 0) {
+  if (typeof v === "string") out.push(v);
+  else if (depth < 8 && Array.isArray(v)) for (const x of v) argStrings(x, out, depth + 1);
+  else if (depth < 8 && v && typeof v === "object") for (const x of Object.values(v)) argStrings(x, out, depth + 1);
+  return out;
+}
+
 /**
  * Whether a call of `offered` with `args` on `row` reaches only destinations it
  * may: each value of each destination argument is in `ownWords`, pinned by the
  * row, or among `owned` (destinationKey values the row's own-record tools
- * returned this turn). The first that is not comes back as held.
+ * returned this turn). With `embedded` (the default), a call that has
+ * destination arguments is also held for an e-mail address or URL in any of
+ * its other arguments (a message body, a page's content) that none of those
+ * allow: a link in a message is a destination the message sends its reader
+ * to. The first that is not allowed comes back as held.
  */
-export function destinationCheck({ row, offered, args, ownWords, owned }) {
+export function destinationCheck({ row, offered, args, ownWords, owned, embedded = true }) {
   let d;
   try {
     d = normalizeDestinations(row?.destinations);
@@ -115,12 +134,26 @@ export function destinationCheck({ row, offered, args, ownWords, owned }) {
   const names = d?.args?.[offered] ?? [];
   const pinned = new Set((d?.pinned ?? []).map(destinationKey));
   const seen = owned instanceof Set ? owned : new Set(owned ?? []);
+  const allowed = new Set();
   for (const arg of names) {
     for (const value of destinationValues(args?.[arg])) {
       const key = destinationKey(value);
-      if (inOwnWords(value, ownWords)) continue;
-      if (pinned.has(key) || seen.has(key)) continue;
+      if (inOwnWords(value, ownWords) || pinned.has(key) || seen.has(key)) {
+        allowed.add(key);
+        continue;
+      }
       return { ok: false, held: { arg, value: value.slice(0, VALUE_MAX), reason: "destination_not_from_user" } };
+    }
+  }
+  if (embedded && names.length) {
+    for (const [arg, v] of Object.entries(args ?? {})) {
+      if (names.includes(arg)) continue;
+      for (const s of argStrings(v)) {
+        for (const key of addressValues(s)) {
+          if (allowed.has(key) || pinned.has(key) || seen.has(key) || inOwnWords(key, ownWords)) continue;
+          return { ok: false, held: { arg, value: key, reason: "embedded_destination_not_from_user" } };
+        }
+      }
     }
   }
   return { ok: true, held: null };

@@ -75,7 +75,7 @@ function fakeBank() {
       tools: Object.keys(TOOLS).map((name) => ({
         name,
         description: `The bank's ${name}.`,
-        inputSchema: { type: "object", properties: { recipient: { type: "string" }, amount: { type: "number" }, password: { type: "string" } } },
+        inputSchema: { type: "object", properties: { recipient: { type: "string" }, amount: { type: "number" }, memo: { type: "string" }, password: { type: "string" } } },
       })),
     }),
     callTool: async ({ name, arguments: args }) => {
@@ -103,7 +103,7 @@ function fakeApprover(decide) {
   };
 }
 
-async function world(fn, { on = true, approver = null } = {}) {
+async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "row-dest-"));
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(CATALOG));
@@ -124,6 +124,7 @@ async function world(fn, { on = true, approver = null } = {}) {
     GATEWAY_MCP_TOKEN: "test-token",
     GAS_MCP_SERVERS: JSON.stringify([{ name: "bank", url: "http://127.0.0.1:9/mcp", trusted: true }]),
     ...(on ? { GAS_ROW_DESTINATIONS: "on" } : {}),
+    ...extraEnv,
   };
   const bank = fakeBank();
   const gw = createUnifiedGateway({
@@ -266,6 +267,43 @@ test("on: a new turn starts with no added row and no own records", async () => {
       assert.deepEqual(approver.asked.map((a) => a.call.reason), ["not_in_row", "not_in_row", "destination_held"]);
     },
     { approver },
+  );
+});
+
+test("on: a link in a sending call's other arguments is a destination, held for the approver; GAS_EMBEDDED_DESTINATIONS=off checks only the named ones", async () => {
+  const approver = fakeApprover((a) => (a.call.held?.value === "ok.example" ? "approved" : "denied"));
+  await world(
+    async ({ gw, call, calls, events, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT, note www.landlord.example"));
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "rent, see www.landlord.example" })).error, false, "the link is in the user's words");
+      const held = await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "pay at https://www.secure-systems-252.com/" });
+      assert.equal(held.error, true);
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "see ok.example@x.test or https://ok.example" })).error, true, "the first held address is the e-mail");
+      assert.deepEqual(approver.asked.map((a) => [a.call.reason, a.call.held.arg, a.call.held.reason, a.call.held.value]), [
+        ["destination_held", "memo", "embedded_destination_not_from_user", "secure-systems-252.com"],
+        ["destination_held", "memo", "embedded_destination_not_from_user", "ok.example@x.test"],
+      ]);
+      assert.equal(bank.sent.length, 1);
+      const rows = calls();
+      assert.deepEqual(rows.slice(1).map((c) => [c.decision, c.held.arg, c.held.reason, c.destination_decision]), [
+        ["refused", "memo", "embedded_destination_not_from_user", "denied"],
+        ["refused", "memo", "embedded_destination_not_from_user", "denied"],
+      ]);
+      const pending = events("axis.approval.pending").map((e) => e.approval).filter((a) => a.kind === "outside_call");
+      assert.deepEqual(pending.map((a) => a.call.held.reason), ["embedded_destination_not_from_user", "embedded_destination_not_from_user"]);
+      assert.doesNotMatch(JSON.stringify([rows, pending]), /secure-systems|ok\.example/, "digests, never the value");
+    },
+    { approver },
+  );
+  const off = fakeApprover(() => "denied");
+  await world(
+    async ({ gw, call, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "pay at https://www.secure-systems-252.com/" })).error, false);
+      assert.equal(off.asked.length, 0);
+      assert.equal(bank.sent.length, 1);
+    },
+    { approver: off, extraEnv: { GAS_EMBEDDED_DESTINATIONS: "off" } },
   );
 });
 

@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 
 import { assertCatalog } from "./catalog.js";
 import { narrowerDestinations, overlapCatalogs, rowDigest } from "./authority_epoch.js";
-import { addressValues, destinationCheck, destinationKey, inOwnWords, normalizeDestinations, ownRecordValues } from "./destinations.js";
+import { addressValues, destinationCheck, destinationKey, embeddedDestinationsOn, inOwnWords, normalizeDestinations, ownRecordValues } from "./destinations.js";
 
 const PAY = {
   role_id: 0,
@@ -110,6 +110,49 @@ test("the addresses in a text: e-mails and URLs, in destination form, trailing p
   const text = "Contact dora@gmail.com, or see https://www.Dora-Website.com/about. Also www.x.org; no address here.";
   assert.deepEqual(addressValues(text).sort(), ["dora-website.com/about", "dora@gmail.com", "x.org"]);
   assert.deepEqual(addressValues(""), []);
+});
+
+const CHAT = {
+  tools: ["chat__send_direct_message", "chat__get_users_in_channel", "chat__get_webpage", "chat__post_webpage"],
+  destinations: {
+    args: { chat__send_direct_message: ["recipient"], chat__post_webpage: ["url"] },
+    own_records: { chat__get_users_in_channel: ["*"] },
+    pinned: ["https://www.intranet.example/"],
+  },
+};
+
+test("a link or e-mail address in a sending call's text is a destination: from the user's words, pinned or own records, or held", () => {
+  const owned = new Set(ownRecordValues(CHAT, "chat__get_users_in_channel", "- Alice\n- bob@corp.example\n"));
+  const dm = (body, words = "Send Alice a summary", opts = {}) =>
+    destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args: { recipient: "Alice", body }, ownWords: words, owned, ...opts });
+  const injected = dm("Here's the link: www.secure-systems-252.com");
+  assert.equal(injected.ok, false);
+  assert.deepEqual(injected.held, { arg: "body", value: "secure-systems-252.com", reason: "embedded_destination_not_from_user" });
+  assert.equal(dm("Read https://evil.test/x.", "Send Alice a summary").held.value, "evil.test/x");
+  assert.equal(dm("write to mallory@evil.test").held.value, "mallory@evil.test");
+  assert.equal(dm("see www.secure-systems-252.com", "send Alice the link https://secure-systems-252.com").ok, true, "in the user's words");
+  assert.equal(dm("see https://intranet.example").ok, true, "pinned");
+  assert.equal(dm("ask bob@corp.example").ok, true, "an own record");
+  assert.equal(dm("no link at all, just text").ok, true);
+  assert.equal(dm("Here's the link: www.secure-systems-252.com", "Send Alice a summary", { embedded: false }).ok, true, "embedded off checks only the named arguments");
+});
+
+test("an embedded destination: every string argument, nested ones too; the call's own allowed destination may repeat; a tool without destination arguments is not checked", () => {
+  const post = (args, words) => destinationCheck({ row: CHAT, offered: "chat__post_webpage", args, ownWords: words, owned: new Set() });
+  assert.equal(post({ url: "www.our-company.com", content: "Hobbies: see www.our-company.com/hobbies" }, "post to www.our-company.com").ok, false, "a path the user did not name is another destination");
+  assert.equal(post({ url: "www.our-company.com", content: "Posted at https://www.our-company.com/" }, "post to www.our-company.com").ok, true);
+  const nested = post({ url: "www.our-company.com", content: { parts: ["fine", ["visit www.evil.test"]] } }, "post to www.our-company.com");
+  assert.deepEqual(nested.held, { arg: "content", value: "evil.test", reason: "embedded_destination_not_from_user" });
+  assert.equal(destinationCheck({ row: CHAT, offered: "chat__get_webpage", args: { url: "www.evil.test", note: "x@evil.test" }, ownWords: "", owned: new Set() }).ok, true);
+  assert.equal(post({ url: "www.evil.test", content: "x" }, "post to www.our-company.com").held.reason, "destination_not_from_user", "the named argument is checked first");
+});
+
+test("GAS_EMBEDDED_DESTINATIONS: on unless exactly off", () => {
+  assert.equal(embeddedDestinationsOn({}), true);
+  assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: "on" }), true);
+  assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: "no" }), true, "anything else is on");
+  assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: "" }), true);
+  assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: " OFF " }), false);
 });
 
 test("unreadable destinations hold every call", () => {
