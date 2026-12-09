@@ -140,30 +140,43 @@ except Exception as e:
 PY
 }
 
-# DefenseClaw refuses a data directory with any group- or other-writable
-# ancestor not owned by root. A directory on a network filesystem passes that
-# check but not the next one: DefenseClaw keeps its audit store in it, and
-# when that is slow DefenseClaw answers after GAS's limit
-# (DEFENSECLAW_TIMEOUT_MS, 2000 ms), and GAS refuses every command. That is a
-# warning, not a refusal: GAS does not enforce where the directory is, and a
-# fast NFS server works.
+# DefenseClaw refuses a data directory with a group- or other-writable ancestor
+# unless root owns that ancestor and it has the sticky bit (like /tmp and
+# /var/tmp). A data directory that another user made is refused here too: in a
+# shared, writable parent such as /var/tmp anyone can create the name
+# /var/tmp/<you>-defenseclaw first, and DefenseClaw then fails to start without
+# saying who owns it. A directory on a network filesystem passes both checks
+# but not the next one: DefenseClaw keeps its audit store in it, and when that
+# is slow DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000
+# ms), and GAS refuses every command. That is a warning, not a refusal: GAS
+# does not enforce where the directory is, and a fast NFS server works.
+check_owner(){ # read-only
+  [ -d "$DEFENSECLAW_HOME" ] || return 0
+  local owner; owner="$(stat -c %u "$DEFENSECLAW_HOME")"
+  [ "$owner" = "$(id -u)" ] && return 0
+  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $owner, not to you (uid $(id -u)). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
+  return 2
+}
 check_perms(){ # read-only
   local d fs
+  check_owner || return 2
   if [ -d "$DEFENSECLAW_HOME" ]; then d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
   else d="$(dirname "$DEFENSECLAW_HOME")"; while [ ! -d "$d" ]; do d="$(dirname "$d")"; done; d="$(cd "$d" && pwd -P)"; fi
   while [ "$d" != / ]; do
-    if [ "$(stat -c %u "$d")" != 0 ] && [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
-      echo "DefenseClaw needs $d not group/other-writable: chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
+    if [ -n "$(find "$d" -maxdepth 0 -perm /022)" ] \
+      && { [ "$(stat -c %u "$d")" != 0 ] || [ -z "$(find "$d" -maxdepth 0 -perm -1000)" ]; }; then
+      echo "DefenseClaw needs $d not group/other-writable, unless root owns it and it has the sticky bit (like /var/tmp): chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
     fi
     d="$(dirname "$d")"
   done
   if fs="$(netfs_type "$DEFENSECLAW_HOME")"; then
-    echo "warning: DEFENSECLAW_HOME ($DEFENSECLAW_HOME) is on a network filesystem ($fs). DefenseClaw's audit store is slow there, and when DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000 ms) GAS refuses every command. Put it on local disk, for example DEFENSECLAW_HOME=/var/tmp/\$USER-defenseclaw (the permission check skips directories root owns, like /var/tmp)." >&2
+    echo "warning: DEFENSECLAW_HOME ($DEFENSECLAW_HOME) is on a network filesystem ($fs). DefenseClaw's audit store is slow there, and when DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000 ms) GAS refuses every command. Put it on local disk, for example: mkdir -m 700 /var/tmp/\$USER-defenseclaw, then DEFENSECLAW_HOME=/var/tmp/\$USER-defenseclaw (/var/tmp is root-owned with the sticky bit, which the permission check accepts). Make the directory yourself first: setup refuses one that another user created." >&2
   fi
   return 0
 }
 preflight(){
   umask 077
+  check_owner || exit 2
   mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
   check_perms
 }

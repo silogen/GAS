@@ -346,10 +346,14 @@ Keep `DEFENSECLAW_HOME` on local disk, not on a network filesystem such as an
 NFS home: DefenseClaw keeps its audit store there, and when that is slow
 DefenseClaw answers after GAS's limit (`DEFENSECLAW_TIMEOUT_MS`, 2000 ms), and
 GAS refuses every command. `start_defenseclaw.sh` warns when it sees NFS or
-SMB. If `$HOME` is on NFS and `/scratch` is group-writable, a directory under
-a root-owned local path passes the permission check, for example
-`DEFENSECLAW_HOME=/var/tmp/$USER-defenseclaw`; the check skips directories root
-owns, so nobody has to loosen a shared one.
+SMB. If `$HOME` is on NFS and `/scratch` is group-writable, use a directory
+under a root-owned local path that has the sticky bit, like `/var/tmp`. Make it
+yourself first: `mkdir -m 700 /var/tmp/$USER-defenseclaw`, then
+`DEFENSECLAW_HOME=/var/tmp/$USER-defenseclaw`. The name is easy to guess, so on
+a shared machine someone else could create it before you; setup refuses a
+directory it does not own. A writable parent passes the permission check only
+when root owns it and it has the sticky bit, so nobody has to loosen a shared
+directory.
 
 **Session microVM.** `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/isolation_sandbox/scripts/e2e-firecracker.sh`
 boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and

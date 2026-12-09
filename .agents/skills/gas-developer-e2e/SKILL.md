@@ -313,7 +313,9 @@ and a suggested fix.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
   (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home, if that
   is local disk. On an NFS home DefenseClaw's audit store is too slow and the gateway refuses every command:
-  use a directory under a root-owned local path, such as `/var/tmp/$USER-defenseclaw`.
+  use a directory under a root-owned local path that has the sticky bit, such as `/var/tmp`. Create it
+  yourself first (`mkdir -m 700 /var/tmp/$USER-defenseclaw`): the name is guessable, and setup refuses a
+  directory another user created.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

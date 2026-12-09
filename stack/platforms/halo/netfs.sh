@@ -22,3 +22,21 @@ netfs_type(){
   esac
   return 1
 }
+
+# netfs_warn_docker_mounts SAY DIR...: the docker builds in install_microvm.sh
+# bind-mount the checkout and the artifacts directory. docker's daemon, which
+# usually runs as root, cannot use an NFS path (root is mapped to nobody), and
+# the kernel build then stops with "mkdir ...: permission denied". Rootless
+# podman works as the user, and a release builds nothing, so neither is told.
+# A warning, not a refusal: an export that does not squash root works. SAY is
+# the command that prints it.
+netfs_warn_docker_mounts(){
+  local say="$1" dir fs; shift
+  [ -z "${GAS_PREBUILT:-}" ] || return 0
+  ! docker --version 2>/dev/null | grep -qi podman || return 0
+  for dir in "$@"; do
+    if fs="$(netfs_type "$dir")"; then
+      "$say" "warning: $dir is on a network filesystem ($fs). docker's daemon usually cannot bind-mount it, and the kernel build then stops with 'mkdir ...: permission denied'. If it does, clone to local disk (for example /scratch/\$USER), set HALO_TOOLS (or MICROVM_ARTIFACTS) to a local directory, and run ./install.sh again."
+    fi
+  done
+}

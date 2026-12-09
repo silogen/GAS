@@ -50,13 +50,7 @@ mkdir -p "$OUT"
 # $OUT defaults to $HALO_TOOLS/microvm, and HALO_TOOLS to ~/halo-toolchain,
 # which is in the home directory.
 source "$HALO_DIR/netfs.sh"
-if [ -z "$GAS_PREBUILT" ] && ! docker --version 2>/dev/null | grep -qi podman; then
-  for dir in "$SBX" "$OUT"; do
-    if fs="$(netfs_type "$dir")"; then
-      say "warning: $dir is on a network filesystem ($fs). docker's daemon usually cannot bind-mount it, and the kernel build then stops with 'mkdir ...: permission denied'. If it does, clone to local disk (for example /scratch/\$USER), set HALO_TOOLS (or MICROVM_ARTIFACTS) to a local directory, and run ./install.sh again."
-    fi
-  done
-fi
+netfs_warn_docker_mounts say "$SBX" "$OUT"
 
 # The rootfs Containerfile names its base by short name (ubuntu:24.04). Docker
 # finds it on Docker Hub; podman only through a search registry, and stock
