@@ -33,10 +33,18 @@ test("every row says its project, local or publish, at any schema version", () =
   }
 });
 
-test("a row with authority_boundary is refused: every row a turn needs gets a lease of its own", () => {
+test("authority_boundary is accepted, ignored and said once to be deprecated", (t) => {
+  const warn = t.mock.method(console, "error", () => {});
+  const plain = rowDigest(assertCatalog(rows(row())), "Development");
   for (const authority_boundary of [true, false]) {
-    assert.throws(() => assertCatalog(rows(row({ authority_boundary }))), /catalog Development has authority_boundary, which GAS no longer reads/);
+    for (const schema_version of [1, 2]) {
+      const catalog = assertCatalog({ ...rows(row({ authority_boundary })), schema_version });
+      assert.equal(Object.hasOwn(catalog.rows[0], "authority_boundary"), false, "nothing downstream sees it");
+      assert.equal(rowDigest(catalog, "Development"), plain, "it is not part of what a lease is granted under");
+    }
   }
+  assert.equal(warn.mock.callCount(), 1, "one deprecation per process");
+  assert.match(warn.mock.calls[0].arguments[0], /DEPRECATED: authority_boundary \(first on row Development\) is ignored/);
   for (const name of ["production", "interactive"]) {
     assert.equal(loadCatalogFile(shippedCatalogPath(name)).rows.some((r) => "authority_boundary" in r), false, name);
   }

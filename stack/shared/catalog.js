@@ -889,6 +889,21 @@ export function assertHeldCatalogDests(catalog) {
   return catalog;
 }
 
+let authorityBoundaryWarned = false;
+
+/** `authority_boundary` is accepted and ignored: every row a turn needs gets a
+ *  lease of its own, so `false` no longer folds a row into its turn's lease.
+ *  Said once per process, however many catalogs carry it. */
+function warnAuthorityBoundary(row) {
+  if (authorityBoundaryWarned) return;
+  authorityBoundaryWarned = true;
+  console.error(
+    `[catalog] DEPRECATED: authority_boundary (first on row ${row.label}) is ignored and will be refused in a later release. ` +
+      "Every row a turn needs now gets a lease of its own; a row with authority_boundary: false is no longer folded into its turn's lease. " +
+      "Remove the field from the catalog.",
+  );
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
@@ -921,7 +936,8 @@ export function assertCatalog(catalog) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
     if (Object.hasOwn(row, "authority_boundary")) {
-      throw new Error(`catalog ${row.label} has authority_boundary, which GAS no longer reads: every row a turn needs gets a lease of its own; remove the field`);
+      warnAuthorityBoundary(row);
+      delete row.authority_boundary;
     }
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);

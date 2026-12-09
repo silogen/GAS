@@ -455,10 +455,12 @@ records it as held. A call that names no row acts on the turn's lease, as do
 for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
 (900 s by default; `0` ends it with its turn), and a later turn that asks for
 its row with the same grant takes it back with what the work built in it.
-`authority_boundary`, which folded a row into its turn's lease, is gone: a
-catalog row that still has it is refused, by the installer and at start, with
-the name of the field to remove. Since it is no longer part of a row's
-digest, every lease minted before the upgrade no longer fits and is revoked
+`authority_boundary`, which folded a row into its turn's lease, is deprecated:
+a catalog row that still has it loads, the field is ignored (a row with
+`false` gets a lease of its own like any other), and the first catalog that
+carries it prints one `DEPRECATED` line naming the row. A later release will
+refuse it, so remove it. Since it is no longer part of a row's digest, every
+lease minted before the upgrade no longer fits and is revoked
 (`axis.authority.changed`); its turn is minted again.
 
 Every row, at any `schema_version`, says whether its leases' changes to the
