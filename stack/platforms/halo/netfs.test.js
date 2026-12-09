@@ -25,8 +25,12 @@ function scratch(t) {
   return dir;
 }
 
-// A stat that answers `stat -f` with FAKE_FS_TYPE (or fails when it is "fail")
-// and is the real one otherwise, which check_perms also calls.
+// A stat that answers `stat -f` with FAKE_FS_TYPE (or fails when it is "fail"),
+// reports FAKE_UID as the owner of anything under FAKE_OWNED, and is the real
+// one otherwise, which check_perms also calls. check_perms skips directories
+// root owns, so a suite run as root would otherwise get a root-owned fixture
+// and never reach the refusal it tests; FAKE_UID keeps the fixture someone else's
+// whoever runs it. Everything outside the fixture (/tmp, /) keeps its real owner.
 function shim(dir) {
   const bin = join(dir, "bin");
   mkdirSync(bin, { recursive: true });
@@ -34,10 +38,14 @@ function shim(dir) {
   writeFileSync(
     join(bin, "stat"),
     `#!/bin/sh
+for a in "$@"; do last="$a"; done
 for a in "$@"; do
   if [ "$a" = "-f" ]; then
     [ "$FAKE_FS_TYPE" = fail ] && exit 1
     echo "$FAKE_FS_TYPE"; exit 0
+  fi
+  if [ "$a" = "%u" ] && [ -n "$FAKE_OWNED" ]; then
+    case "$last" in "$FAKE_OWNED"*) echo "\${FAKE_UID:-12345}"; exit 0 ;; esac
   fi
 done
 exec ${real} "$@"
@@ -78,7 +86,7 @@ test("netfs_type says nothing, rather than stopping an install, when the type ca
   assert.deepEqual(netfsType(t, "fail"), { status: 1, out: "" });
 });
 
-function checkPerms(t, fsType, { writableParent = false } = {}) {
+function checkPerms(t, fsType, { writableParent = false, uid } = {}) {
   const dir = scratch(t);
   const parent = join(dir, "parent");
   mkdirSync(parent, { recursive: true });
@@ -90,6 +98,8 @@ function checkPerms(t, fsType, { writableParent = false } = {}) {
     DEFENSECLAW_HOME: join(parent, "dc"),
     PATH: `${shim(dir)}:/usr/bin:/bin`,
     FAKE_FS_TYPE: fsType,
+    FAKE_OWNED: dir,
+    ...(uid === undefined ? {} : { FAKE_UID: String(uid) }),
     TMPDIR: "",
   };
   return spawnSync("/bin/bash", [join(HALO, "start_defenseclaw.sh"), "--check-perms"], { encoding: "utf8", env, timeout: 30000 });
@@ -106,6 +116,11 @@ test("start_defenseclaw.sh --check-perms stays quiet for a local data directory"
   const r = checkPerms(t, "ext2/ext3");
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.stderr, /network filesystem/);
+});
+
+test("start_defenseclaw.sh --check-perms lets a writable parent that root owns through, as it says it does", { skip }, (t) => {
+  const r = checkPerms(t, "ext2/ext3", { writableParent: true, uid: 0 });
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test("start_defenseclaw.sh --check-perms still refuses a writable parent, on NFS or not, and says only that", { skip }, (t) => {

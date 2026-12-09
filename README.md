@@ -99,7 +99,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, npm, Hugging Face, and crates.io from a clone | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
-| a clone on local disk, not an NFS home (docker only) | the microVM build from a clone | clone under `/scratch/$USER` or another local path; docker's daemon usually cannot bind-mount an NFS home, and `install.sh` warns when it sees one |
+| a clone and `HALO_TOOLS` on local disk, not an NFS home (docker only) | the microVM build from a clone | clone under `/scratch/$USER` and set `HALO_TOOLS` (default `~/halo-toolchain`, in your home) to a local path too; docker's daemon usually cannot bind-mount an NFS home, and `install.sh` warns when it sees one |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install a release

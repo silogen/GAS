@@ -41,14 +41,21 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 mkdir -p "$OUT"
 
-# docker builds the kernel and rootfs in containers that bind-mount this tree.
-# A docker daemon that runs as root usually cannot read an NFS home (root is
-# mapped to nobody), and the build stops with "mkdir ...: permission denied".
-# Rootless podman reads it as the user. A warning, not a refusal: an export
-# that does not squash root works.
+# docker builds the kernel and rootfs in containers that bind-mount this tree
+# (guest/kernel-config.fragment) and the artifacts directory (build-kernel.sh
+# mounts $OUT as /out, for container-root writes). A docker daemon that runs
+# as root usually cannot use an NFS path (root is mapped to nobody), and the
+# build stops with "mkdir ...: permission denied". Rootless podman works as the
+# user. A warning, not a refusal: an export that does not squash root works.
+# $OUT defaults to $HALO_TOOLS/microvm, and HALO_TOOLS to ~/halo-toolchain,
+# which is in the home directory.
 source "$HALO_DIR/netfs.sh"
-if [ -z "$GAS_PREBUILT" ] && ! docker --version 2>/dev/null | grep -qi podman && fs="$(netfs_type "$SBX")"; then
-  say "warning: this checkout is on a network filesystem ($fs). docker's daemon usually cannot bind-mount it, and the kernel build then stops with 'mkdir ...: permission denied'. If it does, clone to local disk (for example /scratch/\$USER) and run ./install.sh again."
+if [ -z "$GAS_PREBUILT" ] && ! docker --version 2>/dev/null | grep -qi podman; then
+  for dir in "$SBX" "$OUT"; do
+    if fs="$(netfs_type "$dir")"; then
+      say "warning: $dir is on a network filesystem ($fs). docker's daemon usually cannot bind-mount it, and the kernel build then stops with 'mkdir ...: permission denied'. If it does, clone to local disk (for example /scratch/\$USER), set HALO_TOOLS (or MICROVM_ARTIFACTS) to a local directory, and run ./install.sh again."
+    fi
+  done
 fi
 
 # The rootfs Containerfile names its base by short name (ubuntu:24.04). Docker
