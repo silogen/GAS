@@ -502,7 +502,9 @@ tainted, answers `awaiting_approval` and goes to the approver service. The
 session's developer (`gas-ask list`, on the requester socket) or an approver
 (`gas-approve list`) is shown its changes to the head file by file and
 approves them with the digest `show` gives; the developer may, whatever
-`APPROVER_SELF_APPROVE` says. Approved, they land if the staging
+`APPROVER_SELF_APPROVE` says, unless a row whose lease committed into the
+staging says `approver: approvers` (catalog `schema_version` 2): that keeps
+the release for an approver. Approved, they land if the staging
 still holds exactly them (else `approval_stale`), on the head as it is then
 unless one of their files changed there too (`conflict`), and the mark
 clears; denied, the staging is kept, still marked. The agent's next tool

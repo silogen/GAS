@@ -39,13 +39,16 @@
 //      catalog rows' approver) and held_by (row, envelope, confirm, other: what
 //      held the turn), which decide whether their requester may approve them.
 //   -> {op:"request", approval:{approval_id, kind:"release", session, turn, release:{staging_id, by,
-//       from_session, from_turn, base_generation, generation, marked}, changes, requester, taint}}
+//       from_session, from_turn, base_generation, generation, marked, rows}, approver_rule, changes,
+//       requester, taint}}
 //      GAS_TURN_STAGING=on: a staging's release onto the work's head, held
 //      because the staging is marked or the session is tainted
 //      (gateway/staging_plane.js). changes is the staging's changes to the
 //      head it started from, at least one file, with their pages after it,
-//      as for a held turn; approving it takes their digest. Never the
-//      requester's to approve, and it clears no taint.
+//      as for a held turn; approving it takes their digest. rows are the
+//      catalog rows whose leases committed into it, and approver_rule the
+//      narrowest of theirs. The requester's to approve by that digest unless
+//      approver_rule is approvers; it clears no taint.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
@@ -112,7 +115,8 @@
 //                   approver: self, answers its questions, denies its plans and
 //                   turns, and approves what selfApprovable() allows under the
 //                   admin's limit (APPROVER_SELF_APPROVE, off by default); a
-//                   held release, by its changes' digest, whatever the limit.
+//                   held release, by its changes' digest, whatever the limit,
+//                   unless a row that committed into it says approver: approvers.
 //                   Whose session it is comes from the request's kernel-named
 //                   requester; the gateway's own account and root are never a
 //                   requester here.
@@ -181,8 +185,10 @@ export function selfApprovable(approval, limit) {
   const kind = approval?.kind;
   const rule = approval?.approver_rule ?? null;
   // A held release is approved on the exact change to the head, by its
-  // digest: that is the developer's to read and decide, tainted or not.
-  if (kind === "release") return null;
+  // digest: that is the developer's to read and decide, tainted or not,
+  // whatever the admin's limit, unless a row that committed into it says
+  // approver: approvers.
+  if (kind === "release") return rule === "approvers" ? "row_approvers" : null;
   if (kind !== "plan" && !((kind === "turn" || kind === "pull_request") && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
   if (rule !== null && rule !== "self") return "row_approvers";
@@ -392,6 +398,7 @@ function releaseOf(r) {
     base_generation: gen(r.base_generation),
     generation: gen(r.generation),
     marked: r.marked === true,
+    rows: strs(r.rows, 64, 32),
   };
 }
 
@@ -866,7 +873,7 @@ export async function startApprover({
       ...(SHOWS_CHANGES.has(kind) && a.changes
         ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
         : {}),
-      ...(kind === "release" ? { release: releaseOf(a.release) } : {}),
+      ...(kind === "release" ? { release: releaseOf(a.release), approver_rule: ruleOf(a.approver_rule) } : {}),
       ...(kind === "turn" || kind === "plan" || kind === "pull_request"
         ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) }
         : {}),

@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
 import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
-import { startApprover } from "../approver/server.js";
+import { selfApprovable, startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
@@ -353,6 +353,25 @@ test("host AXIS: a staging changed under taint is released only once an approver
     assert.equal(events("axis.staging.release_held").length, 1);
     assert.deepEqual(new Set(rel.attribution.listed.map((a) => a.commit)), new Set(events("axis.staging.commit").map((e) => e.commit_id)));
   }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: a held release names the rows that committed into it, and a row that says approver: approvers keeps it from the developer", async () => {
+  const rows = (approver) => ({
+    ...CATALOG,
+    schema_version: 2,
+    rows: CATALOG.rows.map((r) => (r.label === "Development" && approver ? { ...r, approver } : r)),
+  });
+  for (const [approver, rule, self] of [[undefined, null, true], ["self", "self", true], ["approvers", "approvers", "row_approvers"]]) {
+    await world(async ({ gw, call, admin }) => {
+      await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+      gw.identity.taint = { ...TAINT };
+      assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+      const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+      const shown = (await admin({ op: "show", approval_id: id })).approval;
+      assert.deepEqual([shown.release.rows, shown.approver_rule], [["Development"], rule], String(approver));
+      assert.equal(selfApprovable(shown, "off") ?? true, self, String(approver));
+    }, { sandbox: false, approver: true, catalog: rows(approver) });
+  }
 });
 
 test("host AXIS: without an approver, a release while the session is tainted is refused", async () => {

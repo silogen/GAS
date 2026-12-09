@@ -232,8 +232,9 @@ export const STAGING_INSTRUCTIONS =
  *   agent's release and adopt need the turn's lease live; any release needs
  *   the work's. Without it, nothing is released or taken on.
  *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
- *   turn, session, base_generation, generation, marked, mark, changes) and
- *   calls `apply` with the decision when it comes; null when no approver.
+ *   turn, session, base_generation, generation, marked, mark, rows, changes)
+ *   and calls `apply` with the decision when it comes; null when no
+ *   approver. rows: the catalog rows whose leases committed into the staging.
  */
 export function createStagingPlane({
   stateRoot,
@@ -470,7 +471,7 @@ export function createStagingPlane({
       return { paths };
     }
     const t = taint();
-    const backup = store.backupLease(stagingId, { lease: leaseId, dir, paths, taint: t });
+    const backup = store.backupLease(stagingId, { lease: leaseId, row: info.label ?? null, dir, paths, taint: t });
     let w;
     try {
       w = await writePlan(leaseId, info, store, dir, plan);
@@ -563,7 +564,7 @@ export function createStagingPlane({
       const after = await scanSelected(dir, cacheOf(leaseId));
       if (!changedPaths(tracked.files, after).length) return null;
       const t = taint();
-      const r = store.commit(cur.id, { lease: leaseId, dir, have: tracked.files, now: after, taint: t });
+      const r = store.commit(cur.id, { lease: leaseId, row: info.label ?? null, dir, have: tracked.files, now: after, taint: t });
       if (r.committed) {
         emit("commit", {
           lease_id: leaseId,
@@ -696,6 +697,7 @@ export function createStagingPlane({
           generation: r.generation,
           marked: held.marked,
           mark: state.tainted ?? null,
+          rows: state.rows ?? [],
           changes,
         },
         (d) => decided(store, id, entry, d),
@@ -807,7 +809,7 @@ export function createStagingPlane({
     if (!b) return `restore_refused: no backup ${id} of this work.`;
     if (!store.head()) return "restore_refused: this work has no staging yet.";
     const state = openStaging(store);
-    const r = store.restore(state.id, id, { lease: pick.lease_id, taint: taint() });
+    const r = store.restore(state.id, id, { lease: pick.lease_id, row: pick.label ?? null, taint: taint() });
     const base = { staging_id: state.id, backup: id, kind: b.kind, lease_id: pick.lease_id };
     if (r.refused) {
       emit("restore_refused", { ...base, reason: r.refused, files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) });

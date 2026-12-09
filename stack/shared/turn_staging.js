@@ -459,6 +459,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
   /** The commit each of `paths` replaces in `state`: [{ path, commit }]. */
   const replaced = (state, paths) => paths.map((rel) => ({ path: rel, commit: state.wrote?.[rel] ?? null }));
 
+  /** The catalog rows whose leases committed into `state`, with `more`. */
+  const withRows = (state, ...more) => [...new Set([...(state.rows ?? []), ...more.filter(Boolean)])].sort();
+
   /** What the lease's copy was last brought up to, for `stagingId`, or null. */
   function tracked(lease, stagingId = null) {
     const t = readJson(leasePath(lease));
@@ -494,7 +497,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
 
   /** A backup of `files` ({ rel: entry | null }, null for a removed file),
    *  with the versions `state` held of them then. */
-  function saveBackup(kind, state, { lease, files, taint = null }) {
+  function saveBackup(kind, state, { lease, row = null, files, taint = null }) {
     const id = `b${now().toString(36)}-${randomBytes(3).toString("hex")}`;
     const record = {
       id,
@@ -504,6 +507,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
       session: state.session,
       turn: state.turn,
       lease_id: lease,
+      row,
       files,
       base: Object.fromEntries(Object.keys(files).map((rel) => [rel, state.files[rel] ?? null])),
       tainted: state.tainted ?? taint ?? null,
@@ -515,12 +519,12 @@ export function createStagingStore({ root, work, now = Date.now }) {
 
   /** A backup of what a local lease's call left at `paths` below `dir`,
    *  before they are undone. */
-  function backupLease(id, { lease, dir, paths, taint = null }) {
+  function backupLease(id, { lease, row = null, dir, paths, taint = null }) {
     const state = get(id);
     if (!state) throw new Error(`no staging ${id}`);
     const files = {};
     for (const rel of paths) files[rel] = putFile(join(dir, rel));
-    return saveBackup("undo", state, { lease, files, taint });
+    return saveBackup("undo", state, { lease, row, files, taint });
   }
 
   function getBackup(id) {
@@ -543,7 +547,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * since the backup, to something other than the backup's version. The
    * staging takes the backup's taint, or `taint`.
    */
-  function restore(id, backupId, { lease, taint = null }) {
+  function restore(id, backupId, { lease, row = null, taint = null }) {
     const state = get(id);
     if (!state || state.parked) return { refused: "no_staging" };
     const b = getBackup(backupId);
@@ -563,7 +567,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of restored) wrote[rel] = commitId;
-    save({ ...state, files, wrote, commits: state.commits + 1, tainted });
+    save({ ...state, files, wrote, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
     return { restored, tainted: Boolean(tainted), commit_id: commitId, replaced: replaced(state, restored) };
   }
 
@@ -580,7 +584,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * the commit each path's earlier version came from) or { refused: [paths],
    * saved }. `taint`, when the session is tainted, marks the staging.
    */
-  function commit(id, { lease, dir, have, now: after, taint = null }) {
+  function commit(id, { lease, row = null, dir, have, now: after, taint = null }) {
     const state = get(id);
     if (!state || state.parked) throw new Error(`no open staging ${id}`);
     const paths = changedPaths(have, after);
@@ -597,7 +601,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     }
     if (conflicts.length) {
       const files = Object.fromEntries(paths.map((rel) => [rel, stored[rel] ?? null]));
-      const saved = saveBackup("refused_commit", state, { lease, files, taint });
+      const saved = saveBackup("refused_commit", state, { lease, row, files, taint });
       return { refused: conflicts, saved: saved.id, reason: "changed_in_staging" };
     }
     const files = { ...state.files };
@@ -608,7 +612,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of paths) wrote[rel] = commitId;
-    save({ ...state, files, wrote, commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    save({ ...state, files, wrote, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
     track(lease, id, { ...after });
     return { committed: paths, commit_id: commitId, replaced: replaced(state, paths) };
   }

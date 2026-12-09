@@ -1163,11 +1163,14 @@ row holds when that row says `approver: self`, on the requester socket, within
   With `kind` `release` (`GAS_TURN_STAGING=on`, §3.9.6): a staging's release
   held for an approver, with `release` (`staging_id`, `by` `agent` \|
   `developer`, `from_session` and `from_turn` (the staging's), `base_generation`,
-  `generation` (the head's when asked), `marked`), `requester`, `taint` (the
-  session's, or, when it is not tainted, the staging's mark), and `changes`
-  as above, without `base_lease_id` and `head_lease_id`: the staging's changes
-  to the head it started from. It is approved only with their `digest`
-  (`gas-approve show`), never by its requester, and it clears no taint.
+  `generation` (the head's when asked), `marked`, `rows`: the catalog rows
+  whose leases committed into the staging), `approver_rule` (the narrowest of
+  those rows' `approver`, `approvers` for a row the catalog lacks, null when
+  none says), `requester`, `taint` (the session's, or, when it is not tainted,
+  the staging's mark), and `changes` as above, without `base_lease_id` and
+  `head_lease_id`: the staging's changes to the head it started from. It is
+  approved only with their `digest` (`gas-approve show`, or `gas-ask show` for
+  its requester, unless `approver_rule` is `approvers`), and it clears no taint.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),

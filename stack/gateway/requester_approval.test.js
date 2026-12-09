@@ -85,13 +85,17 @@ test("selfApprovable: a row's approver narrows the admin's limit; a held turn is
     [{ ...turn, held_by: ["envelope"] }, "ExecuteLocal"],
     [{ ...turn, taint: { cleared: true } }, "ExecuteLocal"],
     [{ ...turn, egress: [{ audience: "web" }] }, "ExecuteLocal"],
-    // A held release is approved on its exact change, by its digest: the developer's, tainted or not.
+    // A held release is approved on its exact change, by its digest: the developer's, tainted or not,
+    // whatever the limit, unless a row that committed into it says approvers.
     [{ kind: "release", taint: { cleared: false } }, "off"],
-    [{ kind: "release", approver_rule: "approvers" }, "ReadOnly"],
+    [{ kind: "release", approver_rule: "self" }, "ReadOnly"],
+    [{ kind: "release", approver_rule: null }, "WriteCapable"],
   ]) {
     assert.equal(selfApprovable(approval, limit), null, JSON.stringify(approval));
   }
   const refused = [
+    [{ kind: "release", approver_rule: "approvers" }, "WriteCapable", "row_approvers"],
+    [{ kind: "release", approver_rule: "approvers", taint: null }, "off", "row_approvers"],
     [{ ...plan, approver_rule: "approvers" }, "WriteCapable", "row_approvers"],
     [{ ...turn, approver_rule: "approvers" }, "WriteCapable", "not_a_plan"],
     [{ ...turn, approver_rule: null }, "WriteCapable", "not_a_plan"],

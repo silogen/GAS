@@ -2176,6 +2176,7 @@ export function createUnifiedGateway({
     const { added, entries, ...shown } = ask.changes;
     const advice = await screenChanges(added, { consult: changesConsult, env });
     const { files: _perFile, ...overall } = advice ?? {};
+    const rows = ask.rows ?? [];
     const approval = {
       approval_id: ask.approval_id,
       kind: "release",
@@ -2189,7 +2190,11 @@ export function createUnifiedGateway({
         base_generation: ask.base_generation,
         generation: ask.generation,
         marked: ask.marked,
+        rows,
       },
+      // The narrowest of the rows that committed into it: a row that says
+      // approver: approvers keeps its release from the developer.
+      approver_rule: approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : (ask.mark ?? null),
       changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },

@@ -185,6 +185,31 @@ test("restore: a backup's versions into the staging where it still holds them, c
   assert.equal(store.restore(st3.id, tb.id, { lease: "dev" }).refused, "no_staging");
 });
 
+test("a staging keeps the catalog rows that committed into it, a restored backup's own row too", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  assert.deepEqual(st.rows, undefined);
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "from Development\n");
+  store.commit(st.id, { lease: "l1", row: "Development", dir: l1, have, now: await scanSelected(l1) });
+  assert.deepEqual(store.get(st.id).rows, ["Development"]);
+
+  const l2 = lease("l2", { "a.txt": "a\n", "b.txt": "b\n" });
+  const have2 = await scanSelected(l2);
+  write(l2, "a.txt", "from Release\n");
+  const refused = store.commit(st.id, { lease: "l2", row: "Release", dir: l2, have: have2, now: await scanSelected(l2) });
+  assert.equal(refused.reason, "changed_in_staging");
+  assert.deepEqual(store.get(st.id).rows, ["Development"], "a refused commit adds no row");
+  assert.equal(store.getBackup(refused.saved).row, "Release");
+
+  write(l2, "b.txt", "from Release\n");
+  const back = store.backupLease(st.id, { lease: "l2", row: "Release", dir: l2, paths: ["b.txt"] });
+  store.restore(st.id, back.id, { lease: "l1", row: "Development" });
+  assert.deepEqual(store.get(st.id).rows, ["Development", "Release"], "restoring carries the backup's row");
+});
+
 test("release after the head moved: other paths come in (stale_base), the same path is a conflict", async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
