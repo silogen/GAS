@@ -1269,7 +1269,7 @@ chown -R gas-broker:gas-audit "$AUDIT"
 if [ "$NO_DC" = 0 ]; then
   say "DefenseClaw for gas-policy in $POLICY"
   install -d -o gas-policy -g gas-policy -m 0700 "$POLICY"
-  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" DC_PORT="$DC_API_PORT" DC_GUARDRAIL_PORT="$((DC_API_PORT + 1))" \
+  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" DEFENSECLAW_OWNER=gas-policy DC_PORT="$DC_API_PORT" DC_GUARDRAIL_PORT="$((DC_API_PORT + 1))" \
     bash "$OPT/stack/platforms/halo/start_defenseclaw.sh" --write-config
   chown gas-policy:gas-policy "$POLICY/home"
   chown -R root:gas-policy "$POLICY/policies" "$POLICY/config.yaml"

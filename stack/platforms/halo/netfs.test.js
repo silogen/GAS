@@ -52,6 +52,20 @@ exec ${real} "$@"
 `,
   );
   chmodSync(join(bin, "stat"), 0o755);
+  // `id -u NAME` knows one user, FAKE_ID_USER, whose uid is FAKE_ID_UID; any
+  // other name is not a user. `id -u` alone is the real one.
+  const realId = spawnSync("/bin/sh", ["-c", "command -v id"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    join(bin, "id"),
+    `#!/bin/sh
+if [ "$#" = 2 ] && [ "$1" = "-u" ]; then
+  [ "$2" = "$FAKE_ID_USER" ] && { echo "$FAKE_ID_UID"; exit 0; }
+  exit 1
+fi
+exec ${realId} "$@"
+`,
+  );
+  chmodSync(join(bin, "id"), 0o755);
   return bin;
 }
 
@@ -88,7 +102,7 @@ test("netfs_type says nothing, rather than stopping an install, when the type ca
 
 // A parent mode of 0o777 is writable without the sticky bit, 0o1777 is /tmp's.
 // uid is who the shim says owns the fixture; makeHome creates DEFENSECLAW_HOME.
-function checkPerms(t, fsType, { parentMode, uid, makeHome = false } = {}) {
+function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, serviceUid } = {}) {
   const dir = scratch(t);
   const parent = join(dir, "parent");
   mkdirSync(parent, { recursive: true });
@@ -103,6 +117,7 @@ function checkPerms(t, fsType, { parentMode, uid, makeHome = false } = {}) {
     FAKE_FS_TYPE: fsType,
     FAKE_OWNED: dir,
     ...(uid === undefined ? {} : { FAKE_UID: String(uid) }),
+    ...(owner === undefined ? {} : { DEFENSECLAW_OWNER: owner, FAKE_ID_USER: "gas-policy", FAKE_ID_UID: String(serviceUid) }),
     TMPDIR: "",
   };
   return spawnSync("/bin/bash", [join(HALO, "start_defenseclaw.sh"), "--check-perms"], { encoding: "utf8", env, timeout: 30000 });
@@ -151,6 +166,35 @@ test("start_defenseclaw.sh --check-perms refuses a data directory another user m
 test("start_defenseclaw.sh --check-perms accepts a data directory the user owns", { skip }, (t) => {
   const r = checkPerms(t, "ext2/ext3", { uid: process.getuid(), makeHome: true });
   assert.equal(r.status, 0, r.stderr);
+});
+
+// install_service_accounts.sh runs as root and makes the directory for the
+// gas-policy service, so root is not the owner it finds. It names that user in
+// DEFENSECLAW_OWNER; without it, or for another owner, the refusal stands.
+test("start_defenseclaw.sh --check-perms accepts a directory owned by the service user DEFENSECLAW_OWNER names", { skip }, (t) => {
+  const svc = process.getuid() + 1;
+  const r = checkPerms(t, "ext2/ext3", { uid: svc, makeHome: true, owner: "gas-policy", serviceUid: svc });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("start_defenseclaw.sh --check-perms still refuses a directory that neither the user nor DEFENSECLAW_OWNER owns", { skip }, (t) => {
+  const r = checkPerms(t, "ext2/ext3", { uid: process.getuid() + 1, makeHome: true, owner: "gas-policy", serviceUid: process.getuid() + 2 });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /nor to DEFENSECLAW_OWNER=gas-policy/);
+});
+
+test("start_defenseclaw.sh --check-perms refuses, rather than skips, a DEFENSECLAW_OWNER that is not a user", { skip }, (t) => {
+  const svc = process.getuid() + 1;
+  const r = checkPerms(t, "ext2/ext3", { uid: svc, makeHome: true, owner: "no-such-user", serviceUid: svc });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /nor to DEFENSECLAW_OWNER=no-such-user/);
+});
+
+test("install_service_accounts.sh names gas-policy as the owner when it writes DefenseClaw's config as root", { skip }, () => {
+  const src = readFileSync(join(HALO, "install_service_accounts.sh"), "utf8");
+  const call = src.slice(src.indexOf('DEFENSECLAW_HOME="$POLICY"'), src.indexOf("--write-config") + 14);
+  assert.match(call, /DEFENSECLAW_OWNER=gas-policy/);
+  assert.match(call, /start_defenseclaw\.sh" --write-config/);
 });
 
 // --smoke against a gateway that is already running: a script that is named

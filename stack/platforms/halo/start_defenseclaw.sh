@@ -23,6 +23,8 @@
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
 # DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw),
+# DEFENSECLAW_OWNER (unset: the directory must be yours; install_service_accounts.sh,
+# which runs as root, sets gas-policy, whose directory it makes),
 # DC_AGENT_GATEWAY (off; on: also serve the agent-gateway hook route that
 # DEFENSECLAW_ROUTE=agent-gateway asks; DefenseClaw 1.0.6 and later, older
 # builds refuse the key).
@@ -152,9 +154,16 @@ PY
 # does not enforce where the directory is, and a fast NFS server works.
 check_owner(){ # read-only
   [ -d "$DEFENSECLAW_HOME" ] || return 0
-  local owner; owner="$(stat -c %u "$DEFENSECLAW_HOME")"
+  local owner expected=""; owner="$(stat -c %u "$DEFENSECLAW_HOME")"
   [ "$owner" = "$(id -u)" ] && return 0
-  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $owner, not to you (uid $(id -u)). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
+  # install_service_accounts.sh runs as root and makes the directory for the
+  # gas-policy service: it names that user in DEFENSECLAW_OWNER. A name that is
+  # not a user, or a directory some other user owns, is refused.
+  if [ -n "${DEFENSECLAW_OWNER:-}" ]; then
+    expected="$(id -u "$DEFENSECLAW_OWNER" 2>/dev/null)" || expected=""
+    [ -n "$expected" ] && [ "$owner" = "$expected" ] && return 0
+  fi
+  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $owner, not to you (uid $(id -u)${DEFENSECLAW_OWNER:+, nor to DEFENSECLAW_OWNER=$DEFENSECLAW_OWNER}). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
   return 2
 }
 check_perms(){ # read-only
