@@ -92,7 +92,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, catalog = null, answer, env: extra = {} } = {}) {
+async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, catalog = null, answer, exec = okExec, env: extra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
   const held = {};
   try {
@@ -137,7 +137,7 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       env.APPROVER_GATEWAY_SOCKET = sockets.gateway;
       admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
     }
-    const gw = (held.gw = createUnifiedGateway({ env, exec: okExec }));
+    const gw = (held.gw = createUnifiedGateway({ env, exec }));
     const port = await listen(gw.httpServer);
     const client = (held.client = new Client({ name: "webfetch-test", version: "0.1.0" }));
     await client.connect(
@@ -506,6 +506,61 @@ test("an untrusted page taints the session; a tainted session keeps its web row 
     },
     { trusted: ["/library/"] },
   );
+});
+
+test("GAS_TURN_STAGING: a page fetched on a sibling row's lease taints the session, so the publish row's release waits for approval by its changes' digest", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-sibling-"));
+  try {
+    const path = join(dir, "jev.json");
+    const noul = { Development: 0.95, Research: 0.9 };
+    await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+    const catalog = (item) => ({
+      source: "test",
+      rows: [
+        { role_id: 0, label: "Development", description: "Change the code.", envelope: "ExecuteLocal", project: "publish", approval: "allow", egress: [] },
+        { role_id: 1, label: "Research", description: "Background reading.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [item] },
+      ],
+    });
+    const writes = async (command, ctx = {}) => {
+      const [verb, file, ...rest] = command.replace(/^(ulimit [^;]*; )+/, "").split(" ");
+      if (verb !== "write") return okExec();
+      await writeFile(join(ctx.cwd, file), `${rest.join(" ")}\n`);
+      return okExec();
+    };
+    const PROMPT = "fix the bug in a.txt from the documentation page";
+    await withFetch(async ({ gw, client, fetchPage, text, rows, turn, site, admin }) => {
+      await turn(PROMPT);
+      const page = await fetchPage(`${site.origin}/tutorial/index.html`);
+      assert.ok(!page.isError, text(page));
+      const fetched = rows("axis.fetch").at(-1).fetch;
+      assert.deepEqual(fetched.route, { by: "routed", label: "Research" });
+      const leases = rows("axis.catalog.admit").at(-1).authorities;
+      assert.equal(fetched.lease_id, leases.find((a) => a.label === "Research").lease_id, "fetched on the sibling's lease");
+      assert.notEqual(fetched.lease_id, leases.find((a) => a.label === "Development").lease_id);
+      assert.equal(gw.identity.taint, null, "not tainted until the page reaches the model");
+
+      await turn(PROMPT, [{ id: "toolu_p", tool: "mcp__axis__web_fetch", text: text(page) }]);
+      assert.ok(gw.identity.taint?.reasons.has("outside_source"), "the session is tainted, not only the lease that fetched");
+
+      const call = async (name, args) => text(await client.callTool({ name, arguments: args }));
+      assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file\(s\) under Development/);
+      const held = await call("release", {});
+      assert.match(held, /^awaiting_approval: /);
+      const id = /approval ([0-9a-f-]+)\)/.exec(held)[1];
+      assert.equal(rows("axis.staging.release").length, 0, "nothing reached the head");
+
+      const shown = (await admin({ op: "show", approval_id: id })).approval;
+      assert.deepEqual([shown.kind, shown.release.rows, shown.taint.taint_id], ["release", ["Development"], gw.identity.taint.taint_id]);
+      assert.match((await admin({ op: "approve", approval_id: id })).error, /a held release is approved by the digest of its changes/);
+      assert.ok((await admin({ op: "approve", approval_id: id, plan_digest: "sha256:" + "0".repeat(64) })).error, "not by another digest");
+      assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+      await gw.approvalsSettled();
+      const released = rows("axis.staging.release").at(-1);
+      assert.deepEqual([released.outcome, released.approval_id, released.approved_by], ["released", id, "bob"]);
+    }, { catalog, approver: true, exec: writes, env: { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path, GAS_TURN_STAGING: "on" } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a page from a trusted prefix does not taint by origin", async () => {
