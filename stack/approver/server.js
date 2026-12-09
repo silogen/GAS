@@ -47,8 +47,8 @@
 //      head it started from, at least one file, with their pages after it,
 //      as for a held turn; approving it takes their digest. rows are the
 //      catalog rows whose leases committed into it, and approver_rule the
-//      narrowest of theirs. The requester's to approve by that digest unless
-//      approver_rule is approvers; it clears no taint.
+//      narrowest of theirs. The requester's to approve by that digest, under
+//      production unless approver_rule is approvers; it clears no taint.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
@@ -115,8 +115,9 @@
 //                   approver: self, answers its questions, denies its plans and
 //                   turns, and approves what selfApprovable() allows under the
 //                   admin's limit (APPROVER_SELF_APPROVE, off by default); a
-//                   held release, by its changes' digest, whatever the limit,
-//                   unless a row that committed into it says approver: approvers.
+//                   held release, by its changes' digest, whatever the limit;
+//                   under GAS_PROFILE=production, not when a row that
+//                   committed into it says approver: approvers.
 //                   Whose session it is comes from the request's kernel-named
 //                   requester; the gateway's own account and root are never a
 //                   requester here.
@@ -181,14 +182,14 @@ const heldByRow = (a) => Array.isArray(a.held_by) && a.held_by.length > 0 && a.h
  * to a repository the row names and the whole list was shown, and a tainted
  * session, stay an approver's whatever the row says.
  */
-export function selfApprovable(approval, limit) {
+export function selfApprovable(approval, limit, profile = "production") {
   const kind = approval?.kind;
   const rule = approval?.approver_rule ?? null;
   // A held release is approved on the exact change to the head, by its
   // digest: that is the developer's to read and decide, tainted or not,
-  // whatever the admin's limit, unless a row that committed into it says
-  // approver: approvers.
-  if (kind === "release") return rule === "approvers" ? "row_approvers" : null;
+  // whatever the admin's limit; under production, not when a row that
+  // committed into it says approver: approvers.
+  if (kind === "release") return rule === "approvers" && profile !== "dev" ? "row_approvers" : null;
   if (kind !== "plan" && !((kind === "turn" || kind === "pull_request") && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
   if (rule !== null && rule !== "self") return "row_approvers";
@@ -423,7 +424,7 @@ function listen(server, path, gid = null) {
  *   readPeer?: ((socket: unknown) => { uid: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
  *   requesterSocket?: string|null, requesterGid?: number|null,
- *   selfApprove?: string, gatewayUid?: number|null,
+ *   selfApprove?: string, profile?: "dev"|"production", gatewayUid?: number|null,
  *   recordApproval?: ((record: object) => Promise<{ ok: boolean, error?: string }>)|null,
  *   clearReportS?: number, stopReportS?: number,
  *   now?: () => number, log?: Function }} opts
@@ -443,6 +444,7 @@ export async function startApprover({
   requesterSocket = null,
   requesterGid = null,
   selfApprove = "off",
+  profile = "production",
   gatewayUid = null,
   timeoutS = 600,
   clearReportS = 5,
@@ -455,6 +457,8 @@ export async function startApprover({
   log = () => {},
 }) {
   if (!SELF_APPROVE.includes(selfApprove)) throw new Error(`APPROVER_SELF_APPROVE is ${SELF_APPROVE.join(", ")}, not ${selfApprove}`);
+  if (profile !== "dev" && profile !== "production") throw new Error(`the approver's profile is dev or production, not ${profile}`);
+  const mayApprove = (approval) => selfApprovable(approval, selfApprove, profile);
   if (requesterSocket && !readPeer) throw new Error("the requester socket needs the kernel to name who asks (readPeer)");
   const pending = new Map();
   const awaitingClear = new Map();
@@ -501,7 +505,7 @@ export async function startApprover({
   // An approve the kernel names: the request must say whose session asked,
   // and it must not be the approver's.
   function refusedApproval(p, who) {
-    if (who?.role === "requester") return selfApprovable(p.approval, selfApprove);
+    if (who?.role === "requester") return mayApprove(p.approval);
     if (who?.source !== "kernel") return null;
     const by = p.approval.requester?.uid;
     if (!Number.isInteger(by)) return "requester_unknown";
@@ -966,7 +970,7 @@ export async function startApprover({
       ...(kind === "pull_request"
         ? { pull_request: { ...approval.pull_request, title: undefined, body: undefined, body_chars: approval.pull_request.body.length } }
         : {}),
-      ...(SELF_KINDS.has(kind) ? { self_approvable: selfApprovable(approval, selfApprove) ?? true } : {}),
+      ...(SELF_KINDS.has(kind) ? { self_approvable: mayApprove(approval) ?? true } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
     tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
@@ -1088,7 +1092,7 @@ export async function startApprover({
     approval.requester.uid === who.uid;
 
   const withVerdict = (shown, approval) =>
-    SELF_KINDS.has(approval.kind) ? { ...shown, self_approvable: selfApprovable(approval, selfApprove) ?? true } : shown;
+    SELF_KINDS.has(approval.kind) ? { ...shown, self_approvable: mayApprove(approval) ?? true } : shown;
 
   function onRequesterRequest(socket, msg, peer) {
     const who = requesterOfPeer(peer);

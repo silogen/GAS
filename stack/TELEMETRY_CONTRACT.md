@@ -1170,7 +1170,8 @@ row holds when that row says `approver: self`, on the requester socket, within
   the staging's mark), and `changes` as above, without `base_lease_id` and
   `head_lease_id`: the staging's changes to the head it started from. It is
   approved only with their `digest` (`gas-approve show`, or `gas-ask show` for
-  its requester, unless `approver_rule` is `approvers`), and it clears no taint.
+  its requester, unless `approver_rule` is `approvers` under
+  `GAS_PROFILE=production`), and it clears no taint.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),

@@ -355,7 +355,7 @@ test("host AXIS: a staging changed under taint is released only once an approver
   }, { sandbox: false, approver: true });
 });
 
-test("host AXIS: a held release names the rows that committed into it, and a row that says approver: approvers keeps it from the developer", async () => {
+test("host AXIS: a held release names the rows that committed into it, and under production a row that says approver: approvers keeps it from the developer", async () => {
   const rows = (approver) => ({
     ...CATALOG,
     schema_version: 2,
@@ -369,7 +369,8 @@ test("host AXIS: a held release names the rows that committed into it, and a row
       const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
       const shown = (await admin({ op: "show", approval_id: id })).approval;
       assert.deepEqual([shown.release.rows, shown.approver_rule], [["Development"], rule], String(approver));
-      assert.equal(selfApprovable(shown, "off") ?? true, self, String(approver));
+      assert.equal(selfApprovable(shown, "off", "production") ?? true, self, String(approver));
+      assert.equal(selfApprovable(shown, "off", "dev"), null, `${approver}: under dev, the developer's`);
     }, { sandbox: false, approver: true, catalog: rows(approver) });
   }
 });

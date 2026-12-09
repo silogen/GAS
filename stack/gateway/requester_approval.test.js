@@ -130,12 +130,24 @@ test("selfApprovable: a row's approver narrows the admin's limit; a held turn is
   for (const [approval, limit, why] of refused) assert.equal(selfApprovable(approval, limit), why, JSON.stringify({ approval, limit }));
 });
 
+test("selfApprovable: a release on a row that says approvers is an approver's under production, and the developer's under dev", () => {
+  const release = { kind: "release", approver_rule: "approvers", taint: { cleared: false } };
+  assert.equal(selfApprovable(release, "off"), "row_approvers", "production when no profile is given");
+  assert.equal(selfApprovable(release, "off", "production"), "row_approvers");
+  assert.equal(selfApprovable(release, "off", "dev"), null);
+  assert.equal(selfApprovable({ ...release, approver_rule: null }, "off", "production"), null);
+  // The profile is about releases only: a plan on such a row stays an approver's under dev too.
+  const plan = { kind: "plan", needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, taint: null, approver_rule: "approvers" };
+  assert.equal(selfApprovable(plan, "WriteCapable", "dev"), "row_approvers");
+});
+
 test("the requester socket needs the kernel to name who asks, and a known limit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "req-"));
   try {
     const base = { gatewaySocket: ipc(dir, "gw"), adminSocket: ipc(dir, "admin") };
     await assert.rejects(startApprover({ ...base, requesterSocket: ipc(dir, "req") }), /needs the kernel/);
     await assert.rejects(startApprover({ ...base, selfApprove: "Root" }), /APPROVER_SELF_APPROVE/);
+    await assert.rejects(startApprover({ ...base, profile: "prod" }), /profile is dev or production/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
