@@ -429,7 +429,11 @@ digest. Below
 `WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
 catalog of your own may say `self` only on a Publish row whose work leaving
 the host is all pushes, never a mail. A tainted session and a hold from a
-policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority
+policy engine still go to an approver. The production catalog is at
+`schema_version` 2 too, with one rule: Remediation says `approvers`, so its
+held turns and plans are an approver's whatever `--self-approve` says, and
+under the production profile so is the release of a staging it committed
+into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 needs its authority
 manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.

@@ -354,7 +354,7 @@ test("with the llm selector, the turn's record names the cross-check and the lab
   // An organisation's catalog: edits run like tests, ExecuteLocal with no approval and local to their lease.
   const shipped = loadCatalogFile(defaultCatalogPath());
   const rows = shipped.rows.map((row) =>
-    row.label === "Remediation" ? { ...row, envelope: "ExecuteLocal", approval: "allow", project: "local" } : row,
+    row.label === "Remediation" ? { ...row, envelope: "ExecuteLocal", approval: "allow", project: "local", approver: undefined } : row,
   );
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
   const catalogPath = join(dir, "catalog.json");

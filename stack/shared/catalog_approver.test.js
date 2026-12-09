@@ -94,7 +94,7 @@ test("approver needs schema_version 2; an unknown version, or an unknown field o
   assert.equal(assertCatalog({ rows: [row({ comment: "x" })] }).rows.length, 1);
 });
 
-test("the shipped catalogs: interactive names its rules at version 2, production is unchanged", () => {
+test("the shipped catalogs: both at version 2; interactive's rows say self, production's only Remediation, approvers", () => {
   const interactive = loadCatalogFile(shippedCatalogPath("interactive"));
   assert.equal(interactive.schema_version, 2);
   assert.deepEqual(Object.fromEntries(interactive.rows.map((r) => [r.label, r.approver])), {
@@ -108,8 +108,14 @@ test("the shipped catalogs: interactive names its rules at version 2, production
   const pinned = pinGithubDest(interactive, { repo: "octocat/hello", ref: "main", repository_id: 1 });
   assert.equal(pushesOnlyToNamedRepo(publishRowOf(pinned).egress), true, "pinned by the installer: the developer's, within --self-approve");
   const production = loadCatalogFile(shippedCatalogPath("production"));
-  assert.equal(production.schema_version, undefined);
-  assert.ok(production.rows.every((r) => rowApprover(r) === null));
+  assert.equal(production.schema_version, 2);
+  assert.deepEqual(Object.fromEntries(production.rows.map((r) => [r.label, rowApprover(r)])), {
+    Investigation: null,
+    Testing: null,
+    Remediation: "approvers",
+    Research: null,
+    Publish: null,
+  });
 });
 
 test("the narrowest rule wins: approvers, then none, then self; a label the catalog lacks is approvers'", () => {

@@ -345,11 +345,12 @@ test("through a broker with an approver socket, a plan-first turn on a row that 
   }
 });
 
-test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a held turn's plan is not theirs", async (t) => {
+test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a Remediation turn's plan is not theirs", async (t) => {
   const DEV = 4242;
   for (const [ask, refused] of [
     ["run the unit tests", null],
-    ["apply the fix and patch the production file", "held"],
+    // Held, and on the shipped Remediation row, which says approver: approvers.
+    ["apply the fix and patch the production file", "row_approvers"],
   ]) {
     const broker = await startBrokerProcess(t, {}, { approver: true });
     const dir = await mkdtemp(join(tmpdir(), "unified-broker-selfplan-"));

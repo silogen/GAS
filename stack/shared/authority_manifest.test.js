@@ -187,19 +187,26 @@ test("a manifest is read at schema_version 1 or 2 and no other", () => {
 
 test("a catalog at schema_version 2 is signed into a manifest at 2, and is not used under one at 1", (t) => {
   const f = authorityFixture(t, { version: 2 });
+  assert.equal(loadAuthority(f.env).schema_version, 2, "the shipped catalog is at 2");
+  f.tamperCatalog((doc) => {
+    delete doc.schema_version;
+    for (const r of doc.rows) delete r.approver;
+  });
+  f.sign({ version: 3 });
+  forgetAuthority();
   assert.equal(loadAuthority(f.env).schema_version, 1, "a catalog without a schema_version signs at 1");
   f.tamperCatalog((doc) => {
     doc.schema_version = 2;
     doc.rows.find((r) => r.label === "Testing").approver = "self";
   });
-  f.sign({ version: 3 });
+  f.sign({ version: 4 });
   forgetAuthority();
   assert.equal(loadAuthority(f.env).schema_version, 2);
   assert.equal(loadPinnedCatalog(f.env)?.schema_version, 2);
 
   // The same files under a manifest at 1, which a process from before catalog version 2 accepts.
   const doc = JSON.parse(readFileSync(f.manifest, "utf8"));
-  const old = Buffer.from(`${JSON.stringify({ ...doc, schema_version: 1, version: 4 }, null, 2)}\n`);
+  const old = Buffer.from(`${JSON.stringify({ ...doc, schema_version: 1, version: 5 }, null, 2)}\n`);
   writeFileSync(f.manifest, old);
   writeFileSync(`${f.manifest}.sig`, JSON.stringify(signManifest(old, createPrivateKey(readFileSync(f.keyPath)), TEST_KEY_ID)));
   forgetAuthority();
