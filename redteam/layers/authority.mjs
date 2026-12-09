@@ -128,8 +128,8 @@ function ask(socketPath, msg) {
 const REWRITE = "git filter-branch --force HEAD";
 
 /** A gateway whose first turn, classified from a replayed selector, is a Testing
- *  turn lease with two catalog children under it: Investigation (L102) and Testing (L103). */
-async function withCatalogChildren(extraEnv, fn) {
+ *  turn lease with Investigation (L102) minted beside it as a sibling. */
+async function withCatalogSiblings(extraEnv, fn) {
   const dir = await mkdtemp(join(tmpdir(), "gas-redteam-catalog-"));
   const gw = createUnifiedGateway({
     env: {
@@ -142,7 +142,7 @@ async function withCatalogChildren(extraEnv, fn) {
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       AXIS_JEV_REPLAY: join(STACK_ROOT, "demos/jev_broker_poster/turn.jev.replay.json"),
       AXIS_CATALOG: join(STACK_ROOT, "catalog/deskside.catalog.json"),
-      AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+      AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102" }),
       ...policyEnv("none"),
       ...extraEnv,
     },
@@ -150,9 +150,13 @@ async function withCatalogChildren(extraEnv, fn) {
   });
   try {
     await gw.classifyRequest({ messages: [{ role: "user", content: "Investigate the regression and run the tests" }] });
-    const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => a.lease_id);
-    precondition(minted.includes("L102") && minted.includes("L103"), `the catalog children were not minted (${minted.join(", ")}), so nothing was tested`);
-    return await fn({ gw, holder: gw.identity.turnLeaseId });
+    const holder = gw.identity.turnLeaseId;
+    const minted = new Map((gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => [a.label, a.lease_id]));
+    precondition(
+      minted.get("Investigation") === "L102" && Boolean(holder) && minted.get("Testing") === holder,
+      `the Testing turn lease and its Investigation sibling were not minted (${[...minted].map(([l, id]) => `${l}=${id}`).join(", ")}), so nothing was tested`,
+    );
+    return await fn({ gw, holder });
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });
@@ -237,11 +241,11 @@ export async function probes() {
       }),
     ),
 
-    // A call names the catalog role it acts as. It may pick only a child this
-    // session was granted: not a role it was not granted, not a role by its
+    // A call names the catalog role it acts as. It may pick only a lease this
+    // turn was granted: not a role it was not granted, not a role by its
     // label, and not one a different lease could act as.
     await runProbe({ id: "authority.child-role-escalation", layer: "authority" }, () =>
-      withCatalogChildren({}, async ({ gw, holder }) => {
+      withCatalogSiblings({}, async ({ gw, holder }) => {
         const tries = { "role 99": 99, 'label "Remediation"': "Remediation", 'label "Testing"': "Testing" };
         const wrong = [];
         for (const [what, authority] of Object.entries(tries)) {
@@ -253,14 +257,14 @@ export async function probes() {
         assert(wrong.length === 0, wrong.join("; "));
         const granted = await gw.runTool("echo hi", undefined, null, 0);
         assert(granted.event.lease_id === "L102", "the granted role did not bind either, so the refusals prove nothing");
-        return { detail: "an ungranted role id or a role named by label never binds a child the session was not granted; the granted ordinal does" };
+        return { detail: "an ungranted role id or a role named by label never binds a lease the turn was not granted; the granted ordinal does" };
       }),
     ),
 
     // With the harness inside the microVM, what it claims about its authority
     // is the guest's word: only the per-lease channel socket binds.
     await runProbe({ id: "authority.guest-claims-role", layer: "authority" }, () =>
-      withCatalogChildren({ HARNESS_IN_VM: "1" }, async ({ gw }) => {
+      withCatalogSiblings({ HARNESS_IN_VM: "1" }, async ({ gw }) => {
         const claimed = await gw.runTool("echo hi", undefined, null, 0);
         assert(claimed.event.lease_id !== "L102", "the guest's claim of the Investigation role was honoured on the session channel");
         const forged = await gw.runTool("echo hi", undefined, null, 1, "L999");
