@@ -10,7 +10,7 @@ import test from "node:test";
 
 import { createStagingPlane } from "./staging_plane.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -55,6 +55,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
           return { approval_id: ask.approval_id };
         }
       : null,
+    ...(onApproved ? { onApproved } : {}),
     record: (kind, fields) => events.push([kind, fields]),
   });
   return {
@@ -324,8 +325,8 @@ test("without an approver, a release while the session is tainted, or of a marke
 });
 
 // A world whose staging holds one change to a.txt, committed under taint.
-async function markedWorld(t) {
-  const w = world(t, { leases: { D: DEV }, approver: true });
+async function markedWorld(t, opts = {}) {
+  const w = world(t, { leases: { D: DEV }, approver: true, ...opts });
   w.write("D", "a.txt", "a\n");
   await w.plane.beforeCall("D");
   w.taint({ taint_id: "t1", reasons: ["web_fetch"] });
@@ -372,6 +373,33 @@ test("a held release the developer approves lands, and the agent is told it was 
   assert.match(w.plane.tell(""), /\[staging\] the developer alice approved release [0-9a-f-]+: 1 file\(s\) are now the work's head/);
   const rel = w.events.filter(([k]) => k === "release").at(-1)[1];
   assert.deepEqual([rel.approved_by, rel.approved_role], ["alice", "requester"]);
+});
+
+test("onApproved runs only once an approved release landed; when it clears the taint, the record and the agent say so", async (t) => {
+  const calls = [];
+  const w = await markedWorld(t, { onApproved: (e) => (calls.push(e), { cleared: true }) });
+  await w.plane.release("D");
+  w.asked[0].decide({ decision: "denied", approver: "bob" });
+  await w.plane.release("D");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "changed after\n");
+  await w.plane.afterCall("D");
+  assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice" }).outcome, "approval_stale");
+  assert.equal(calls.length, 0, "denied and stale land nothing, and clear nothing");
+  w.plane.tell("");
+
+  await w.plane.release("D");
+  const ask = w.asked[2].ask;
+  const r = w.asked[2].decide({ decision: "approved", approver: "alice", approver_role: "requester" });
+  assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+  assert.deepEqual([calls.length, calls[0].approval_id, calls[0].digest, calls[0].decided_by, calls[0].decided_role], [1, ask.approval_id, ask.changes.digest, "alice", "requester"]);
+  assert.equal(w.events.filter(([k]) => k === "release").at(-1)[1].cleared_taint, true);
+  assert.match(w.plane.tell(""), /are now the work's head \(generation 1\)\. That also cleared the session's taint/);
+
+  const quiet = await markedWorld(t, { onApproved: () => { throw new Error("boom"); } });
+  await quiet.plane.release();
+  assert.equal(quiet.asked[0].decide({ decision: "approved", approver: "alice" }).outcome, "released", "a hook that throws does not undo the release");
+  assert.equal(quiet.events.filter(([k]) => k === "release").at(-1)[1].cleared_taint, undefined);
 });
 
 test("a held release that is denied, or whose staging changed after it was shown, lands nothing", async (t) => {

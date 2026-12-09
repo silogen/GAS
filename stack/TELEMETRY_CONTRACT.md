@@ -1019,8 +1019,11 @@ started with, at most 200, `unlisted` counting the rest.
   `files`, `digest`; released, `attribution` (per path, the commit that wrote
   it). One that was approved also carries `approval_id`, `approved_by`,
   `approved_role` (`requester`: the session's developer, on the requester
-  socket; `approver`), `changes_digest` (what they were shown) and
-  `cleared_mark: true` when it cleared the staging's mark.
+  socket; `approver`), `changes_digest` (what they were shown),
+  `cleared_mark: true` when it cleared the staging's mark, and
+  `cleared_taint: true` when, under `GAS_PROFILE=dev`, it also cleared the
+  session's taint (an `axis.taint` row with `cleared` naming the approval,
+  as `--clear-taint` writes).
 - `axis.staging.release_held`: a release of a marked staging (one committed
   to while the session was tainted), or any release while the session is
   tainted, went to the approver instead (`axis.approval.pending` with `kind`

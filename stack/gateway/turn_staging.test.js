@@ -355,6 +355,42 @@ test("host AXIS: a staging changed under taint is released only once an approver
   }, { sandbox: false, approver: true });
 });
 
+test("host AXIS: under dev, an approved release clears the session's taint, so the developer can pull what it released", async () => {
+  await world(async ({ gw, call, events, headFile, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.match(gw.pullTainted() ?? "", /changed the work's files after it read outside content/, "a pull is refused before");
+
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.equal(gw.pullTainted(), null, "the released files can be pulled");
+    assert.deepEqual([gw.identity.taint.cleared.by, gw.identity.taint.cleared.approval_id], ["bob", id]);
+    assert.match(gw.identity.taint.cleared.reason, new RegExp(`GAS_PROFILE=dev: release ${id} approved by its changes' digest ${shown.changes.digest}`));
+    assert.equal(events("axis.staging.release").at(-1).cleared_taint, true);
+    assert.equal(events("axis.taint").at(-1).taint.cleared?.approval_id, id, "the clear is on the ledger, as --clear-taint's is");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /That also cleared the session's taint/);
+  }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: a denied release clears nothing", async () => {
+  await world(async ({ gw, call, events, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    assert.equal((await admin({ op: "deny", approval_id: id, reason: "no" })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(gw.identity.taint.cleared, null);
+    assert.notEqual(gw.pullTainted(), null);
+    assert.equal(events("axis.staging.release_refused").at(-1).cleared_taint, undefined);
+  }, { sandbox: false, approver: true });
+});
+
 test("host AXIS: a held release names the rows that committed into it, and under production a row that says approver: approvers keeps it from the developer", async () => {
   const rows = (approver) => ({
     ...CATALOG,

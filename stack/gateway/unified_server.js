@@ -545,6 +545,18 @@ export function createUnifiedGateway({
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
+          // Under dev, a release approved by its changes' digest is the
+          // review --clear-taint stands for, so the developer can pull it.
+          onApproved: (e) =>
+            isProduction(env)
+              ? null
+              : clearTaint(
+                  { turn: currentTurn, approval_id: e.approval_id },
+                  {
+                    approver: e.decided_by,
+                    clear_taint: { reason: `GAS_PROFILE=dev: release ${e.approval_id} approved by its changes' digest ${e.digest}` },
+                  },
+                ),
           record: (kind, fields) =>
             emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildStagingEvent(identity, kind, fields) }),
           log,
@@ -2088,6 +2100,7 @@ export function createUnifiedGateway({
   // taint. Through the checkout the files reach tools no taint cap holds.
   // A tainted session's ExecuteLocal turns run without an approver; one that asks for more is held.
   const CLEAR_HINT =
+    (staging && !isProduction(env) ? "approving this session's held release (gas-ask approve) clears it; or, " : "") +
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
     "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
   // The taints that keep the work's files tainted: this session's own once it

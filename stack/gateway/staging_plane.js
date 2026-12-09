@@ -168,6 +168,7 @@ const heldWhy = (r) =>
 const DECIDED_TEXT = {
   released: (r, e) =>
     `${decider(e)} approved release ${e.approval_id}: ${r.files.length} file(s) are now the work's head (generation ${r.generation}). ` +
+    (r.cleared_taint ? "That also cleared the session's taint, until outside content taints it again. " : "") +
     "Tell the developer they can pull them.",
   denied: (r, e) =>
     `${decider(e)} denied release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
@@ -225,6 +226,7 @@ export const STAGING_INSTRUCTIONS =
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
  *   leaseLive?: ((leaseId: string) => boolean) | null,
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
+ *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
@@ -235,6 +237,9 @@ export const STAGING_INSTRUCTIONS =
  *   turn, session, base_generation, generation, marked, mark, rows, changes)
  *   and calls `apply` with the decision when it comes; null when no
  *   approver. rows: the catalog rows whose leases committed into the staging.
+ *   onApproved: called once an approved release landed, with its entry
+ *   (approval_id, digest, decided_by, decided_role); what it returns says
+ *   whether it cleared the session's taint.
  */
 export function createStagingPlane({
   stateRoot,
@@ -248,6 +253,7 @@ export function createStagingPlane({
   runApply,
   leaseLive = null,
   askRelease = null,
+  onApproved = () => null,
   record = () => {},
   log = () => {},
 }) {
@@ -635,6 +641,7 @@ export function createStagingPlane({
         ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
         : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
+      ...(r.cleared_taint ? { cleared_taint: true } : {}),
     };
     if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });
     else emit("release_refused", { ...fields, reason: r.outcome });
@@ -745,6 +752,15 @@ export function createStagingPlane({
       } catch (e) {
         log(`staging: approved release of ${id} failed: ${e.message || e}`);
         r = { outcome: "release_failed", files: [] };
+      }
+      if (r.outcome === "released") {
+        let c = null;
+        try {
+          c = onApproved(entry);
+        } catch (e) {
+          log(`staging: after release ${entry.approval_id}: ${e.message || e}`);
+        }
+        if (c?.cleared) r = { ...r, cleared_taint: true };
       }
     }
     entry.state = r.outcome;
