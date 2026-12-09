@@ -147,6 +147,18 @@ test("an embedded destination: every string argument, nested ones too; the call'
   assert.equal(post({ url: "www.evil.test", content: "x" }, "post to www.our-company.com").held.reason, "destination_not_from_user", "the named argument is checked first");
 });
 
+test("an embedded destination is checked however long it is and however deep it is nested", () => {
+  const post = (content) => destinationCheck({ row: CHAT, offered: "chat__post_webpage", args: { url: "www.our-company.com", content }, ownWords: "post to www.our-company.com", owned: new Set() });
+  const long = post(`see https://evil.test/${"a".repeat(400)}`);
+  assert.equal(long.ok, false);
+  assert.equal(long.held.reason, "embedded_destination_not_from_user");
+  assert.equal(long.held.value.length, 256);
+  assert.ok(long.held.value.startsWith("evil.test/"));
+  let deep = "visit www.evil.test";
+  for (let i = 0; i < 20; i += 1) deep = i % 2 ? { part: deep } : [deep];
+  assert.deepEqual(post(deep).held, { arg: "content", value: "evil.test", reason: "embedded_destination_not_from_user" });
+});
+
 test("GAS_EMBEDDED_DESTINATIONS: on unless exactly off", () => {
   assert.equal(embeddedDestinationsOn({}), true);
   assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: "on" }), true);

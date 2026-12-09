@@ -106,11 +106,20 @@ export function embeddedDestinationsOn(env = {}) {
   return String(env.GAS_EMBEDDED_DESTINATIONS ?? "").trim().toLowerCase() !== "off";
 }
 
-// Every string in an argument's value, lists and objects included.
-function argStrings(v, out = [], depth = 0) {
-  if (typeof v === "string") out.push(v);
-  else if (depth < 8 && Array.isArray(v)) for (const x of v) argStrings(x, out, depth + 1);
-  else if (depth < 8 && v && typeof v === "object") for (const x of Object.values(v)) argStrings(x, out, depth + 1);
+// Every string in an argument's value, lists and objects included, at any
+// depth: a string left out would be an address no one checked.
+function argStrings(v) {
+  const out = [];
+  const stack = [v];
+  const seen = new Set();
+  while (stack.length) {
+    const x = stack.pop();
+    if (typeof x === "string") out.push(x);
+    else if (x && typeof x === "object" && !seen.has(x)) {
+      seen.add(x);
+      stack.push(...(Array.isArray(x) ? x : Object.values(x)));
+    }
+  }
   return out;
 }
 
@@ -151,7 +160,7 @@ export function destinationCheck({ row, offered, args, ownWords, owned, embedded
       for (const s of argStrings(v)) {
         for (const key of addressValues(s)) {
           if (allowed.has(key) || pinned.has(key) || seen.has(key) || inOwnWords(key, ownWords)) continue;
-          return { ok: false, held: { arg, value: key, reason: "embedded_destination_not_from_user" } };
+          return { ok: false, held: { arg, value: key.slice(0, VALUE_MAX), reason: "embedded_destination_not_from_user" } };
         }
       }
     }
@@ -162,20 +171,20 @@ export function destinationCheck({ row, offered, args, ownWords, owned, embedded
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s"'<>()[\]{},]+/gi;
 
-/** The destinationKey values of the e-mail addresses and URLs in `text`. */
+/** The destinationKey values of the e-mail addresses and URLs in `text`, however long. */
 export function addressValues(text) {
   const body = String(text ?? "");
   const out = new Set();
   for (const m of body.matchAll(EMAIL)) out.add(destinationKey(m[0]));
   for (const m of body.matchAll(URL_LIKE)) out.add(destinationKey(m[0].replace(/[.,;:!?]+$/, "")));
   out.delete("");
-  return [...out].filter((v) => v.length <= VALUE_MAX);
+  return [...out];
 }
 
 /**
  * The destinationKey values a result of `offered` holds in the fields `row`
- * declares as own records. The result is text: key: value lines (YAML, as the
- * AgentDojo suites return) or "key": "value" pairs (JSON); "*" takes list items.
+ * declares as own records. The result is text: key: value lines (YAML) or
+ * "key": "value" pairs (JSON); "*" takes list items.
  */
 export function ownRecordValues(row, offered, text) {
   let d;
