@@ -346,7 +346,8 @@ Keep `DEFENSECLAW_HOME` on local disk, not on a network filesystem such as an
 NFS home: DefenseClaw keeps its audit store there, and when that is slow
 DefenseClaw answers after GAS's limit (`DEFENSECLAW_TIMEOUT_MS`, 2000 ms), and
 GAS refuses every command. `start_defenseclaw.sh` warns when it sees NFS or
-SMB. If `$HOME` is on NFS and `/scratch` is group-writable, use a directory
+SMB, and `run.sh`, `smoke.sh` and `install.sh --check` show that warning too,
+even when DefenseClaw starts. If `$HOME` is on NFS and `/scratch` is group-writable, use a directory
 under a root-owned local path that has the sticky bit, like `/var/tmp`. Make it
 yourself first: `mkdir -m 700 /var/tmp/$USER-defenseclaw`, then
 `DEFENSECLAW_HOME=/var/tmp/$USER-defenseclaw`. The name is easy to guess, so on

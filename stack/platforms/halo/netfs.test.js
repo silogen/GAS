@@ -323,3 +323,38 @@ test("install_microvm.sh calls the warning after it makes the artifacts director
   const src = readFileSync(join(HALO, "install_microvm.sh"), "utf8");
   assert.ok(src.indexOf('mkdir -p "$OUT"') < src.indexOf('netfs_warn_docker_mounts say "$SBX" "$OUT"'));
 });
+
+// Callers show start_defenseclaw.sh's output only when it fails. A warning from
+// a start that worked would be lost, so they print the warning lines themselves.
+function showWarnings(output) {
+  const r = spawnSync("/bin/bash", ["-c", '. "$1" && netfs_show_warnings "$2"', "bash", join(HALO, "netfs.sh"), output], { encoding: "utf8" });
+  return { status: r.status, out: r.stdout, err: r.stderr };
+}
+
+test("netfs_show_warnings prints the warning lines of a start to stderr and nothing else", { skip }, () => {
+  const r = showWarnings("defenseclaw started (pid 7)\nwarning: DEFENSECLAW_HOME (/h/dc) is on a network filesystem (nfs). Put it on local disk.\nDEFENSECLAW_TOKEN_FILE=/h/dc/token");
+  assert.equal(r.status, 0);
+  assert.equal(r.out, "");
+  assert.equal(r.err, "warning: DEFENSECLAW_HOME (/h/dc) is on a network filesystem (nfs). Put it on local disk.\n");
+});
+
+test("netfs_show_warnings says nothing, and does not fail, for a start without warnings", { skip }, () => {
+  assert.deepEqual(showWarnings("defenseclaw started (pid 7)\nDEFENSECLAW_TOKEN_FILE=/h/dc/token"), { status: 0, out: "", err: "" });
+  assert.deepEqual(showWarnings(""), { status: 0, out: "", err: "" });
+});
+
+test("run_integration.sh, smoke.sh and install.sh --check show the warning of a start that worked", { skip }, () => {
+  const root = join(HALO, "..", "..", "..");
+  const run = readFileSync(join(root, "stack", "run_integration.sh"), "utf8");
+  const smk = readFileSync(join(HALO, "smoke.sh"), "utf8");
+  const ins = readFileSync(join(root, "install.sh"), "utf8");
+  for (const [name, src, out] of [["run_integration.sh", run, "dc"], ["smoke.sh", smk, "out"]]) {
+    assert.match(src, /source "\$(HERE\/platforms\/halo|HALO_DIR)\/netfs\.sh"/, `${name} sources netfs.sh`);
+    const start = src.indexOf(`if ! ${out}="$(bash`);
+    const shown = src.indexOf(`netfs_show_warnings "$${out}"`, start);
+    assert.ok(start > 0 && shown > start, `${name} shows the warning after the start`);
+    assert.ok(shown < src.indexOf("DC_STARTED=1", start), `${name} shows it on the path where the start worked`);
+  }
+  const check = ins.slice(ins.indexOf('start_defenseclaw.sh" --check-perms'));
+  assert.match(check.slice(0, 400), /row defenseclaw ok[\s\S]*printf '  %s\\n' "\$v"/, "install.sh --check prints the warning beside ok");
+});

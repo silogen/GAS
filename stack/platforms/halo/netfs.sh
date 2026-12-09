@@ -40,3 +40,13 @@ netfs_warn_docker_mounts(){
     fi
   done
 }
+
+# netfs_show_warnings OUTPUT: print the "warning:" lines of a
+# start_defenseclaw.sh run to stderr. Callers capture that script's output and
+# show it only when the start fails, but its warnings (DEFENSECLAW_HOME on a
+# network filesystem) matter most when the start works: a slow audit store then
+# answers after GAS's limit later, and every command is refused as
+# guard_unavailable with nothing pointing at the directory.
+netfs_show_warnings(){
+  printf '%s\n' "$1" | grep '^warning:' >&2 || true
+}
