@@ -726,7 +726,12 @@ arguments or the result.
 With `GAS_ROW_DESTINATIONS=on` and a catalog whose rows name `tools`, two more
 reasons refuse a call: `not_in_row` (no lease of the turn has rows that all
 name the tool, and no approver added one) and `destination_held` (a
-destination was held and not approved). The row then also carries
+destination was held and not approved). A row an approver added does not
+grant a tool the approver refused earlier in the turn; that tool is put to
+the approver again. After two refusals of the same tool in a turn, its call
+is refused without asking, with `widen_decision` `refused_this_turn` and no
+`widen_approval_id`. A held destination the approver approved passes for the
+rest of the turn. The row then also carries
 `lease_id`, `label` (its row) and `by` (`turn`, `sibling` or `approved_row`)
 for the lease that admitted it; `widen_row`, `widen_approval_id` and
 `widen_decision` when it was put to the approver for a row; and, when a
