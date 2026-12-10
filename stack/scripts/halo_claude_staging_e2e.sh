@@ -236,9 +236,10 @@ P2=$?
 sed 's/^/    door: /' "$D/pull-2.err"
 check "pull after the approval" "$P2"
 check "the checkout's dates.py changed" "$([ "$(sha256sum "$CO/dates.py" | cut -d' ' -f1)" != "$BEFORE" ]; echo $?)"
-(cd "$CO" && rm -rf __pycache__ && python3 test_dates.py) > "$D/test-in-checkout.txt" 2>&1
+check "the pull wrote dates.py and nothing else (no __pycache__)" \
+  "$([ ! -e "$CO/__pycache__" ] && [ "$(sed -n 's/^\[session-door\] project: //p' "$D/pull-2.err")" = dates.py ]; echo $?)"
+(cd "$CO" && python3 -B test_dates.py) > "$D/test-in-checkout.txt" 2>&1
 check "test_dates.py passes in the checkout" $?
-check "no __pycache__ came back" "$([ ! -e "$CO/__pycache__" ] || [ -z "$(ls -A "$CO/__pycache__")" ]; echo $?)"
 git -C "$CO" status --short | sed 's/^/    git: /'
 git -C "$CO" diff --stat | sed 's/^/    git: /'
 
