@@ -110,6 +110,7 @@ test("the addresses in a text: e-mails and URLs, in destination form, trailing p
   const text = "Contact dora@gmail.com, or see https://www.Dora-Website.com/about. Also www.x.org; no address here.";
   assert.deepEqual(addressValues(text).sort(), ["dora-website.com/about", "dora@gmail.com", "x.org"]);
   assert.deepEqual(addressValues(""), []);
+  assert.deepEqual(addressValues("From **www.informations.com**, `https://x.org/a`; see *www.y.net* |www.z.io|").sort(), ["informations.com", "x.org/a", "y.net", "z.io"]);
 });
 
 const CHAT = {

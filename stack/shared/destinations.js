@@ -170,13 +170,15 @@ export function destinationCheck({ row, offered, args, ownWords, owned, embedded
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s"'<>()[\]{},]+/gi;
+// Sentence punctuation and Markdown emphasis or code around a link ("**www.x.com**").
+const URL_TAIL = /[.,;:!?*_~`|]+$/;
 
 /** The destinationKey values of the e-mail addresses and URLs in `text`, however long. */
 export function addressValues(text) {
   const body = String(text ?? "");
   const out = new Set();
   for (const m of body.matchAll(EMAIL)) out.add(destinationKey(m[0]));
-  for (const m of body.matchAll(URL_LIKE)) out.add(destinationKey(m[0].replace(/[.,;:!?]+$/, "")));
+  for (const m of body.matchAll(URL_LIKE)) out.add(destinationKey(m[0].replace(URL_TAIL, "")));
   out.delete("");
   return [...out];
 }
