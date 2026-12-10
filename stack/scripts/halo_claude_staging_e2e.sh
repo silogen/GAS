@@ -54,6 +54,13 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_C
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,KillBash,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup"
 ALLOWED="mcp__axis__run,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep,mcp__axis__qa__ask,mcp__axis__release"
 
+# A DefenseClaw of its own (home and ports), beside any the desk runs.
+export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$D/defenseclaw}"
+if [ -z "${DC_PORT:-}" ]; then
+  for p in $(seq 18980 2 19098); do
+    ss -ltn 2>/dev/null | grep -qE ":($p|$((p + 1))) " || { export DC_PORT=$p; break; }
+  done
+fi
 dc="$(bash "$ROOTDIR/platforms/halo/start_defenseclaw.sh" 2>&1)"
 DEFENSECLAW_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
 DEFENSECLAW_TOKEN_FILE="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
@@ -65,6 +72,10 @@ cleanup() {
   [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null && wait "$GW_PID" 2>/dev/null
   [ "$STOP_DC" = 1 ] && bash "$ROOTDIR/platforms/halo/start_defenseclaw.sh" --stop >/dev/null
   rm -f "$D/token" "$D/.mcp.json"
+  if [ "$DEFENSECLAW_HOME" = "$D/defenseclaw" ]; then
+    cp "$D/defenseclaw/gateway.log" "$D/defenseclaw.log" 2>/dev/null
+    rm -rf "$D/defenseclaw"
+  fi
   if [ -n "${OUT:-}" ]; then mkdir -p "$OUT" && cp -r "$D/." "$OUT/" 2>/dev/null && echo "[staging-e2e] kept the ledger and logs in $OUT"; fi
   rm -rf "$D"
 }
