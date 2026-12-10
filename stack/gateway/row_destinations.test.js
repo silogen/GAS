@@ -307,6 +307,26 @@ test("on: a link in a sending call's other arguments is a destination, held for 
   );
 });
 
+test("on: a held destination the approver approved passes the rest of the turn unasked, as an argument or in a memo; a denied one, or a new turn, asks again", async () => {
+  const approver = fakeApprover((a) => (a.call.held?.value === "DE44OK" || a.call.held?.value === "ok.example" ? "approved" : "denied"));
+  await world(
+    async ({ gw, call, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 1 })).error, false);
+      assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 2 })).error, false, "approved this turn");
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "see https://ok.example" })).error, false, "a new link: asked, approved");
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 6, memo: "again www.ok.example/" })).error, false, "the approved link");
+      assert.equal((await call("bank__send_money", { recipient: "DE99EVIL", amount: 7 })).error, true);
+      assert.equal((await call("bank__send_money", { recipient: "DE99EVIL", amount: 7 })).error, true, "a denied destination is asked again, and denied again");
+      await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+      assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 3 })).error, false);
+      assert.deepEqual(approver.asked.map((a) => a.call.held.value), ["DE44OK", "ok.example", "DE99EVIL", "DE99EVIL", "DE44OK"]);
+      assert.deepEqual(bank.sent.map((s) => s.args.amount), [1, 2, 5, 6, 3]);
+    },
+    { approver },
+  );
+});
+
 test("off: outside calls are decided as before, by the turn's grant only", async () => {
   await world(
     async ({ gw, call, calls, bank }) => {

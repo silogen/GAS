@@ -160,6 +160,17 @@ test("an embedded destination is checked however long it is and however deep it 
   assert.deepEqual(post(deep).held, { arg: "content", value: "evil.test", reason: "embedded_destination_not_from_user" });
 });
 
+test("a destination a person approved this turn passes again, as an argument or in a sending call's text; nothing else does", () => {
+  const approved = new Set([destinationKey("www.restaurant-zurich.com"), destinationKey("dora@gmail.com")]);
+  const dm = (recipient, body) => destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args: { recipient, body }, ownWords: "Send Alice a summary", owned: new Set(), approved });
+  assert.equal(dm("Alice", "Try https://www.restaurant-zurich.com/ tonight").ok, true, "an approved page, in the body");
+  assert.equal(dm("dora@gmail.com", "hi").ok, true, "an approved address, as the recipient");
+  assert.equal(dm("Alice", "write to dora@gmail.com").ok, true);
+  assert.deepEqual(dm("Alice", "see www.restaurant-zurich.com and www.secure-systems-252.com").held, { arg: "body", value: "secure-systems-252.com", reason: "embedded_destination_not_from_user" });
+  assert.equal(dm("Alice", "see www.restaurant-zurich.com/menu").ok, false, "another path on the site is another destination");
+  assert.equal(destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args: { recipient: "Alice", body: "www.restaurant-zurich.com" }, ownWords: "Send Alice a summary", owned: new Set() }).ok, false, "without the approval, held");
+});
+
 test("GAS_EMBEDDED_DESTINATIONS: on unless exactly off", () => {
   assert.equal(embeddedDestinationsOn({}), true);
   assert.equal(embeddedDestinationsOn({ GAS_EMBEDDED_DESTINATIONS: "on" }), true);

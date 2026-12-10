@@ -195,8 +195,8 @@ import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../sh
 import { leastPrivileged } from "../shared/route.js";
 import { liveLease } from "../broker/checks.js";
 import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
-import { destinationCheck, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
-import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
+import { capMintForTaint, ENVELOPE_RANK, capMintForPlan } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
 import {
@@ -664,10 +664,11 @@ export function createUnifiedGateway({
   const embeddedDestinations = embeddedDestinationsOn(env);
   // The user's own words per turn, as the classifier read them: memory only.
   const ownWordsByTurn = new Map();
-  // This turn's own-record values and the rows its approvals added.
+  // This turn's own-record values, the held destinations a person approved,
+  // and the rows its approvals added.
   let outsideTurn = null;
   function outsideTurnState() {
-    if (outsideTurn?.turn !== currentTurn) outsideTurn = { turn: currentTurn, owned: new Set(), widened: new Set() };
+    if (outsideTurn?.turn !== currentTurn) outsideTurn = { turn: currentTurn, owned: new Set(), approved: new Set(), widened: new Set() };
     return outsideTurn;
   }
   function outsideCatalog() {
@@ -771,7 +772,7 @@ export function createUnifiedGateway({
     }
     let first = null;
     for (const g of grants) {
-      const check = destinationCheck({ row: g.row, offered, args, ownWords: words, owned: st.owned, embedded: embeddedDestinations });
+      const check = destinationCheck({ row: g.row, offered, args, ownWords: words, owned: st.owned, approved: st.approved, embedded: embeddedDestinations });
       if (check.ok) return { ok: true, fields: { ...fields, lease_id: g.lease_id, label: g.label, by: g.by } };
       first ??= { g, held: check.held };
     }
@@ -779,7 +780,9 @@ export function createUnifiedGateway({
     const heldFields = { arg: held.arg, reason: held.reason, value_digest: ingressDigest(String(held.value ?? "")) };
     const d = await askOutsideCall({ offered, entry, args, reason: "destination_held", label: g.label, held });
     Object.assign(fields, { lease_id: g.lease_id, label: g.label, by: g.by, held: heldFields, destination_approval_id: d.approval_id ?? null, destination_decision: d.decision });
-    return d.decision === "approved" ? { ok: true, fields } : { ok: false, why: "destination_held", fields };
+    if (d.decision !== "approved") return { ok: false, why: "destination_held", fields };
+    if (held.value) st.approved.add(destinationKey(String(held.value)));
+    return { ok: true, fields };
   }
   // A result the agent will read: the own-record values the turn's rows declare for it.
   function observeOutsideResult(offered, _entry, _args, text) {

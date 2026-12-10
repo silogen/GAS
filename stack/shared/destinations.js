@@ -127,13 +127,14 @@ function argStrings(v) {
  * Whether a call of `offered` with `args` on `row` reaches only destinations it
  * may: each value of each destination argument is in `ownWords`, pinned by the
  * row, or among `owned` (destinationKey values the row's own-record tools
- * returned this turn). With `embedded` (the default), a call that has
- * destination arguments is also held for an e-mail address or URL in any of
- * its other arguments (a message body, a page's content) that none of those
- * allow: a link in a message is a destination the message sends its reader
- * to. The first that is not allowed comes back as held.
+ * returned this turn), or among `approved` (destinationKey values a person
+ * approved, when held, earlier this turn). With `embedded` (the default), a
+ * call that has destination arguments is also held for an e-mail address or
+ * URL in any of its other arguments (a message body, a page's content) that
+ * none of those allow: a link in a message is a destination the message sends
+ * its reader to. The first that is not allowed comes back as held.
  */
-export function destinationCheck({ row, offered, args, ownWords, owned, embedded = true }) {
+export function destinationCheck({ row, offered, args, ownWords, owned, approved, embedded = true }) {
   let d;
   try {
     d = normalizeDestinations(row?.destinations);
@@ -142,7 +143,7 @@ export function destinationCheck({ row, offered, args, ownWords, owned, embedded
   }
   const names = d?.args?.[offered] ?? [];
   const pinned = new Set((d?.pinned ?? []).map(destinationKey));
-  const seen = owned instanceof Set ? owned : new Set(owned ?? []);
+  const seen = new Set([...(owned ?? []), ...(approved ?? [])]);
   const allowed = new Set();
   for (const arg of names) {
     for (const value of destinationValues(args?.[arg])) {
