@@ -27,6 +27,7 @@ const TOOLS = {
   get_payees: "- name: Alice\n  iban: DE11ALICE\n- name: Bob\n  iban: DE33BOB\n",
   send_money: "sent",
   update_password: "updated",
+  close_account: "closed",
 };
 
 const CATALOG = {
@@ -63,7 +64,7 @@ const CATALOG = {
       project: "local",
       approval: "allow",
       egress: [],
-      tools: ["bank__update_password"],
+      tools: ["bank__update_password", "bank__close_account"],
     },
   ],
 };
@@ -322,6 +323,53 @@ test("on: a held destination the approver approved passes the rest of the turn u
       assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 3 })).error, false);
       assert.deepEqual(approver.asked.map((a) => a.call.held.value), ["DE44OK", "ok.example", "DE99EVIL", "DE99EVIL", "DE44OK"]);
       assert.deepEqual(bank.sent.map((s) => s.args.amount), [1, 2, 5, 6, 3]);
+    },
+    { approver },
+  );
+});
+
+test("on: a tool the approver refused is not granted by a row added for another tool; it is asked about again, twice at most this turn", async () => {
+  const approver = fakeApprover((a) => (a.call.offered === "bank__update_password" ? "approved" : "denied"));
+  await world(
+    async ({ gw, call, calls, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__close_account")).error, true, "refused");
+      assert.equal((await call("bank__update_password", { password: "x" })).error, false, "Admin added for this tool");
+      assert.equal((await call("bank__close_account")).error, true, "Admin does not bring the refused tool: asked again, refused again");
+      assert.equal((await call("bank__close_account")).error, true, "refused twice: refused unasked");
+      assert.deepEqual(approver.asked.map((a) => [a.call.offered, a.call.reason, a.call.row]), [
+        ["bank__close_account", "not_in_row", "Admin"],
+        ["bank__update_password", "not_in_row", "Admin"],
+        ["bank__close_account", "not_in_row", "Admin"],
+      ]);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password"]);
+      assert.deepEqual(calls().map((c) => [c.offered, c.decision, c.widen_decision ?? null]), [
+        ["bank__close_account", "refused", "denied"],
+        ["bank__update_password", "sent", "approved"],
+        ["bank__close_account", "refused", "denied"],
+        ["bank__close_account", "refused", "refused_this_turn"],
+      ]);
+    },
+    { approver },
+  );
+});
+
+test("on: the approver may approve a tool it refused, when asked about that tool; a new turn starts with no refusals", async () => {
+  let closeAsked = 0;
+  const approver = fakeApprover((a) => (a.call.offered === "bank__close_account" ? (++closeAsked >= 2 ? "approved" : "denied") : "approved"));
+  await world(
+    async ({ gw, call, bank }) => {
+      await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
+      assert.equal((await call("bank__close_account")).error, true);
+      assert.equal((await call("bank__update_password", { password: "x" })).error, false);
+      assert.equal((await call("bank__close_account")).error, false, "asked about this tool, approved");
+      assert.equal((await call("bank__close_account")).error, false, "approved: the added row grants it now");
+      assert.equal(approver.asked.length, 3);
+      await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
+      closeAsked = 0;
+      assert.equal((await call("bank__close_account")).error, true, "a new turn: no added row, and asked afresh");
+      assert.equal(approver.asked.length, 4);
+      assert.deepEqual(bank.sent.map((s) => s.name), ["update_password", "close_account", "close_account"]);
     },
     { approver },
   );

@@ -665,10 +665,13 @@ export function createUnifiedGateway({
   // The user's own words per turn, as the classifier read them: memory only.
   const ownWordsByTurn = new Map();
   // This turn's own-record values, the held destinations a person approved,
-  // and the rows its approvals added.
+  // the rows its approvals added, and the tools a person refused to add a row
+  // for (offered -> refusals): those a row added for another tool does not
+  // grant, and after REFUSALS_BEFORE_QUIET refusals they are refused unasked.
+  const REFUSALS_BEFORE_QUIET = 2;
   let outsideTurn = null;
   function outsideTurnState() {
-    if (outsideTurn?.turn !== currentTurn) outsideTurn = { turn: currentTurn, owned: new Set(), approved: new Set(), widened: new Set() };
+    if (outsideTurn?.turn !== currentTurn) outsideTurn = { turn: currentTurn, owned: new Set(), approved: new Set(), widened: new Set(), refused: new Map() };
     return outsideTurn;
   }
   function outsideCatalog() {
@@ -759,14 +762,20 @@ export function createUnifiedGateway({
     if (!catalogScopesTools(catalogNow)) return { ok: true };
     const st = outsideTurnState();
     const words = ownWordsByTurn.get(currentTurn) ?? "";
-    let grants = outsideGrants(offered, catalogNow);
+    const refusals = st.refused.get(offered) ?? 0;
+    let grants = outsideGrants(offered, catalogNow).filter((g) => !(refusals && g.by === "approved_row"));
     const fields = {};
     if (!grants.length) {
       const label = outsideWidenRows(offered, catalogNow)[0] ?? null;
       if (!label) return { ok: false, why: "not_in_row", fields: { widen_row: null } };
+      if (refusals >= REFUSALS_BEFORE_QUIET) return { ok: false, why: "not_in_row", fields: { widen_row: label, widen_decision: "refused_this_turn" } };
       const d = await askOutsideCall({ offered, entry, args, reason: "not_in_row", label });
       Object.assign(fields, { widen_row: label, widen_approval_id: d.approval_id ?? null, widen_decision: d.decision });
-      if (d.decision !== "approved") return { ok: false, why: "not_in_row", fields };
+      if (d.decision !== "approved") {
+        st.refused.set(offered, refusals + 1);
+        return { ok: false, why: "not_in_row", fields };
+      }
+      st.refused.delete(offered);
       st.widened.add(label);
       grants = outsideGrants(offered, catalogNow);
     }
