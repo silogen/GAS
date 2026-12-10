@@ -2103,7 +2103,7 @@ export function createUnifiedGateway({
   // taint. Through the checkout the files reach tools no taint cap holds.
   // A tainted session's ExecuteLocal turns run without an approver; one that asks for more is held.
   const CLEAR_HINT =
-    (staging && !isProduction(env) ? "approving this session's held release (gas-ask approve) clears it; or, " : "") +
+    (staging && !isProduction(env) ? "approving this session's held release clears it (session_door.mjs project show ID, then project approve ID DIGEST); or, " : "") +
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
     "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
   // The taints that keep the work's files tainted: this session's own once it
