@@ -76,7 +76,13 @@ function print(p, { whole = false } = {}) {
   if (p.kind === "release") {
     const r = p.release;
     console.log(`${p.approval_id}  turn=${p.turn} release of staging ${r.staging_id} by ${r.by === "developer" ? "you" : "the agent"} waiting ${age(p.requested_at)}`);
-    console.log(`    ${r.marked ? "the staging was changed while your session had read outside content" : "your session has read outside content"}`);
+    console.log(
+      `    ${r.held ? "an approver put this work's releases on hold" : r.marked ? "the staging was changed while your session had read outside content" : "your session has read outside content"}`,
+    );
+    if (p.self_approvable !== true) {
+      console.log(`    waits for an approver (${p.self_approvable}); you may deny it: ${ASK} deny ${p.approval_id}`);
+      return;
+    }
     printReleaseChanges(p.changes, p.approval_id, { whole, cmd: ASK });
     return;
   }

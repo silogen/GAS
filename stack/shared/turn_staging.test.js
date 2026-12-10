@@ -475,6 +475,44 @@ test("a reviewed change must still be the same commit even if later edits restor
   assert.equal(store.release(st.id, { approved: store.releaseChanges(store.get(st.id)) }).outcome, "released");
 });
 
+test("a hold: every release needs an approver, only an approval under that hold lands, and every store of the work sees it", async (t) => {
+  const { dir, lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "x\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  const before = store.releaseChanges(store.get(st.id));
+
+  assert.throws(() => store.hold({ hold_id: "../x" }), /not a hold id/);
+  const put = store.hold({ hold_id: "h1", by: "rev", reason: "suspected", session: "s" });
+  assert.deepEqual([put.already, put.hold.hold_id, put.hold.by, put.hold.reason], [false, "h1", "rev", "suspected"]);
+  assert.deepEqual([store.hold({ hold_id: "h2" }).already, store.held().hold_id], [true, "h1"], "a work on hold keeps its hold");
+
+  // Another gateway's store of the same work reads the same hold.
+  const other = createStagingStore({ root: join(dir, "state.staging"), work: "w1" });
+  const r = other.release(st.id);
+  assert.deepEqual([r.outcome, r.marked, r.held.hold_id], ["needs_approval", false, "h1"]);
+
+  // Approved before the hold, under another hold, or by no approver under it: nothing lands.
+  assert.equal(store.release(st.id, { approved: before }).outcome, "held");
+  assert.equal(store.release(st.id, { approved: before, approvedUnder: "h0" }).outcome, "held");
+  assert.equal(store.head().generation, 0);
+  const landed = store.release(st.id, { approved: before, approvedUnder: "h1" });
+  assert.deepEqual([landed.outcome, landed.generation], ["released", 1]);
+
+  assert.equal(store.unhold().hold_id, "h1");
+  assert.equal(store.unhold(), null);
+  assert.equal(other.held(), null);
+  const st2 = store.open({ session: "s", turn: 2 });
+  const l2 = lease("l2", { "a.txt": "x\n" });
+  const h2 = await scanSelected(l2);
+  write(l2, "a.txt", "y\n");
+  store.commit(st2.id, { lease: "l2", dir: l2, have: h2, now: await scanSelected(l2) });
+  assert.equal(store.release(st2.id).outcome, "released", "lifted, a release is decided as before");
+});
+
 test("an approved release after the head moved lands on the head as it is now, unless a path changed there too", async (t) => {
   const { lease, store } = world(t);
   const base = { "a.txt": "a\n", "b.txt": "b\n" };

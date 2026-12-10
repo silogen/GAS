@@ -102,8 +102,9 @@
 //                         wrong_digest for any other digest.
 //   POST /session/project/staging/deny     {"id": ..., "digest": ...}: that release refused;
 //                         the staging is kept. These three answer 403 not_dev
-//                         under production and 409 not_held when no release
-//                         of that staging waits.
+//                         under production, 403 approver_hold while an
+//                         approver holds the work's releases, and 409
+//                         not_held when no release of that staging waits.
 //   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
 //   POST /session/project/staging/export   {"id": ...}: that backup's files
 //                         ({ path, exec, sha256, content (base64) } or
@@ -847,6 +848,7 @@ export function createSessionDoor({
     if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
     if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
     if (r.outcome === "not_held") return reply(409, { error: "not_held", detail: `staging ${id} has no release waiting${r.state ? ` (it was ${r.state})` : ""}` });
+    if (r.outcome === "approver_hold") return reply(403, { error: "approver_hold", detail: `an approver put this work's releases on hold (${r.hold_id}): only an approver decides this release` });
     if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this pending release: show it again" });
     return reply(200, r);
   }

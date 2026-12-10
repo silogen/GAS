@@ -1870,6 +1870,28 @@ export function createUnifiedGateway({
     p.finally(() => approvalsInFlight.delete(p));
   });
 
+  // Approver hold (GAS_TURN_STAGING): the work's releases go to an approver
+  // while the agent keeps working; nothing else is narrowed. The approver is
+  // told the hold took only once the staging store has written it, under the
+  // lock every release takes.
+  function onApproverHold(msg, answer) {
+    if (msg.session !== identity.session) return answer({ held: false, applied: false });
+    if (!staging) return answer({ held: true, applied: false, outcome: "staging_off" });
+    const by = msg.approver ?? null;
+    const who = { by, reason: msg.reason ?? null, approver_uid: msg.approver_uid ?? null, approver_source: msg.approver_source ?? null };
+    let r;
+    try {
+      r = msg.type === "hold" ? staging.holdReleases({ ...who, hold_id: msg.hold_id, session: identity.session }) : staging.unholdReleases(who);
+    } catch (e) {
+      log(`approver ${msg.type} by ${by}: ${e.message || e}`);
+      return answer({ held: true, applied: false, outcome: "hold_failed" });
+    }
+    if (r.outcome === "no_work") return answer({ held: false, applied: false, no_work: true });
+    answer({ held: true, applied: true, outcome: r.outcome });
+    log(`approver ${msg.type} by ${by}: ${r.outcome}`);
+  }
+  approver?.onHold?.((msg, answer = () => {}) => onApproverHold(msg, answer));
+
   // Untrusted content can only narrow authority (shared/ingress.js). Once a
   // tool result taints the session, a turn that wants more than ExecuteLocal
   // without egress is proposed held, with no egress, whatever the selector or
@@ -2214,6 +2236,7 @@ export function createUnifiedGateway({
         generation: ask.generation,
         marked: ask.marked,
         rows,
+        held: ask.held === true,
       },
       // The narrowest of the rows that committed into it: a row that says
       // approver: approvers keeps its release from the developer.

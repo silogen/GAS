@@ -26,6 +26,10 @@
 //   gas-approve answer <approval_id> <answer>
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox;
 //                                           exits 1 unless a gateway says it held the session
+//   gas-approve hold <session> <reason>      send every release of the session's work to an
+//                                           approver while the agent keeps working
+//                                           (GAS_TURN_STAGING); exits 1 unless a gateway says it took
+//   gas-approve unhold <session> <reason>    lift it; what waits still waits for its decision
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
@@ -48,7 +52,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
+    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason] | hold <session> <reason> | unhold <session> <reason>",
   );
   process.exit(64);
 }
@@ -88,7 +92,11 @@ function printProposal(p, { whole = false } = {}) {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} release of staging ${r.staging_id} by ${by} waiting ${age(p.requested_at)}`);
     console.log(
       `    onto the work's head at generation ${r.generation ?? "?"} (started from ${r.base_generation ?? "?"}); ` +
-        (r.marked ? "the staging was changed while its session had read outside content" : "its session has read outside content"),
+        (r.held
+          ? "the work's releases are on hold (gas-approve hold)"
+          : r.marked
+            ? "the staging was changed while its session had read outside content"
+            : "its session has read outside content"),
     );
     printRequester(p.requester);
     printChanges(p.changes, p.approval_id, { whole, release: true });
@@ -223,11 +231,13 @@ else if (cmd === "approve" && arg) {
   } else msg = { op: "approve", approval_id: arg, approver, ...digests, reason: words.join(" ") || null };
 } else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
+else if ((cmd === "hold" || cmd === "unhold") && arg && rest.join(" ").trim()) msg = { op: cmd, session: arg, approver, reason: rest.join(" ").trim() };
 else usage();
 
 try {
-  // An approve that clears a taint, and a stop, are answered once the gateway says what it did.
-  const reply = await requestOnce(socketPath, msg, msg.clear_taint || msg.op === "stop" ? { timeoutMs: 15000 } : {});
+  // An approve that clears a taint, a stop and a hold are answered once the gateway says what it did.
+  const waits = msg.clear_taint || ["stop", "hold", "unhold"].includes(msg.op);
+  const reply = await requestOnce(socketPath, msg, waits ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
@@ -290,6 +300,14 @@ try {
       process.exit(1);
     }
     console.log(`stopped ${arg}: ${reply.revoked} lease(s) revoked`);
+  } else if (cmd === "hold" || cmd === "unhold") {
+    const said = {
+      held: `held ${arg}'s releases: each now waits for an approver`,
+      already_held: `${arg}'s releases were already on hold`,
+      unheld: `lifted the hold on ${arg}'s releases; releases already waiting still wait for their decision`,
+      not_held: `${arg}'s releases were not on hold`,
+    };
+    console.log(said[reply.outcome] ?? `${cmd} ${arg}: ${reply.outcome}`);
   } else if (cmd === "answer") {
     console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {
