@@ -619,7 +619,10 @@ when `wrote` turns true has `wrote_on`, the lease of that call, and
 `narrowed` `null`. While `wrote` is true, every row has `wrote_base`: the
 lease that call's lease was seeded from, whose directory no call writes
 again, or `null` when the gateway did not seed it; and `wrote_at`, when that
-call was marked (epoch seconds), which orders sessions' writes. An approver's view of
+call was marked (epoch seconds), which orders sessions' writes. With
+`GAS_TURN_STAGING` on, it also has `wrote_generation`: the work's staged head
+generation then (`null` before the head was taken, since the head is then
+made from a lease's copy those writes may be in). An approver's view of
 the work's changed files starts there (§3.12).
 
 **Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
@@ -1186,7 +1189,13 @@ row holds when that row says `approver: self`, on the requester socket, within
   of the taint with the earliest `wrote_at`; the work-root when any such
   taint has no `wrote_base`, or, with more than one, no `wrote_at`),
   `head_lease_id` (what a pull would bring, the sandbox's files synced back
-  first, whatever `GAS_PROJECT_SYNC_MS`),
+  first, whatever `GAS_PROJECT_SYNC_MS`); or, once the work has a staged head
+  (`GAS_TURN_STAGING`), which is what a pull sends, `head_generation` and
+  either `base_generation` (the `wrote_generation` of the taint with the
+  earliest `wrote_at`, when every such taint has one and the head still keeps
+  that generation's manifest, its latest 256) instead of both lease ids, or
+  `base_lease_id` as above with `head_lease_id` the work-root, compared with
+  the head's tree,
   `digest` (every changed name with its size, sha256 and execute bit on each
   side), `counts` (`added`, `modified`, `deleted`), `clipped` (the diff the
   approver read stopped short), and `advice`: DefenseClaw's on what the

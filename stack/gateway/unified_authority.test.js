@@ -151,6 +151,8 @@ test("unified: a second desk user's checkout comes into work of their own and ba
     GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
+    // A pull here brings the turn's edit, which staging would hold until a release.
+    GAS_TURN_STAGING: "off",
   };
   const doorPath = (name) =>
     process.platform === "win32" ? `\\\\.\\pipe\\gas-${name}-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, `${name}.sock`);

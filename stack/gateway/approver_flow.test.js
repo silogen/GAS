@@ -1520,7 +1520,7 @@ test("a hold where the gateway does not stage releases, or of a session no gatew
     assert.deepEqual(off.hold, { result: "staging_off", gateways: 1, answered: 1, applied: 0 });
     const out = await gasApprove(sockets, "hold", "SESSION", "suspected exfiltration");
     assert.deepEqual([out.code, out.stderr], [1, "gas-approve: no gateway has session SESSION\n"]);
-  });
+  }, { env: { GAS_TURN_STAGING: "off" } });
 });
 
 test("a hold denies the session's releases asked before it, and a release asked under it is not the developer's to approve", async () => {

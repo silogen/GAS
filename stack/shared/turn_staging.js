@@ -11,7 +11,9 @@
 // generation. A generation is never changed once written: its manifest is
 // kept under generations/, and the head moves by one rename of state.json,
 // so a release that fails leaves the head as it was, and a pull reads the
-// generation it was shown, by content, whatever was released meanwhile.
+// generation it was shown, by content, whatever was released meanwhile. An
+// approver clearing a taint is shown what the head changed since the
+// generation the taint's writes started from (generationFiles).
 //
 // A staging is one turn's copy: the head's manifest it started from (base,
 // base_generation) and its own (files). Content lives once, by sha256, under
@@ -116,9 +118,9 @@ const NO_GITIGNORE = parseGitignore(["target/", ".next/", ".gradle/", "coverage/
 /** The most of a .gitignore that is read. */
 const GITIGNORE_MAX_BYTES = 256 * 1024;
 
-/** GAS_TURN_STAGING=on. */
+/** GAS_TURN_STAGING: on unless it says off, so a mistyped value keeps the staging. */
 export function stagingOn(env = process.env) {
-  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
+  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() !== "off";
 }
 
 /**

@@ -320,11 +320,17 @@ export function createProjectDoor({
 
   /** What a pull would bring that differs from lease `base`'s files, for the
    *  approver deciding on a taint (work_changes.js): the head synced back as
-   *  for manifest, but never refused for the taint it is shown to decide.
-   *  Null when the head is `base` itself, which leaves nothing to compare. */
+   *  for manifest, or the staged head's tree once there is one (what send
+   *  reads), but never refused for the taint it is shown to decide. Null
+   *  when the head is `base` itself, which leaves nothing to compare. */
   async function changes(base) {
     const work = need();
     const from = safeLeaseId(base) || work;
+    const staged = stagedHead?.(work);
+    if (staged) {
+      const c = await workChanges({ baseDir: workspacePath(root, from), headDir: staged.dir, baseLease: from, headLease: work });
+      return { ...c, head_generation: staged.generation };
+    }
     const lease = await freshHead(work, { force: true });
     if (lease === from) return null;
     return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });

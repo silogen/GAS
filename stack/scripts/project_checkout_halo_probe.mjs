@@ -185,6 +185,8 @@ async function main() {
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",
       GATEWAY_SESSION_DOOR: join(run, `${name}.door`),
+      // Each turn's edits reach the checkout with no release: the head pointer's hand-off.
+      GAS_TURN_STAGING: "off",
       ...(process.env.GAS_PEERCRED_BIN ? { GAS_PEERCRED_BIN: process.env.GAS_PEERCRED_BIN } : {}),
       ...extra,
     };

@@ -572,6 +572,12 @@ export function createUnifiedGateway({
           log,
         })
       : null;
+  // The work's staged head generation, null before the head is taken.
+  function stagedHeadGeneration() {
+    const work = identity.lineageBound ? safeLeaseId(identity.lineage?.campaign_id || identity.lineage?.lease_id) : null;
+    const g = work ? staging?.head(work)?.generation : null;
+    return Number.isSafeInteger(g) ? g : null;
+  }
   // A lease of this turn, as staging needs it: its row's project, envelope and label.
   function stagingLeaseInfo(leaseId) {
     const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
@@ -2103,7 +2109,9 @@ export function createUnifiedGateway({
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
       wrote: Boolean(t.wrote),
-      ...(t.wrote ? { wrote_base: t.wrote.base_lease_id ?? null, wrote_at: t.wrote.at ?? null } : {}),
+      ...(t.wrote
+        ? { wrote_base: t.wrote.base_lease_id ?? null, wrote_at: t.wrote.at ?? null, ...(staging ? { wrote_generation: t.wrote.generation ?? null } : {}) }
+        : {}),
       conversation_id: harnessConversation,
       ...(t.inherited?.length ? { inherited: t.inherited } : {}),
     };
@@ -2114,10 +2122,13 @@ export function createUnifiedGateway({
   // before the call runs, so a call cut short still counts, and after a call
   // whose own result tainted the session (reportRun); a clear and a new taint
   // start over. `base_lease_id` is the checkout's prior head, not an active
-  // turn copied by a private child. Null falls back to the work root.
+  // turn copied by a private child. Null falls back to the work root. With
+  // staging, `generation` is the head's (null before the head is taken: the
+  // head is then made from a lease's copy, which these writes may be in).
   function markWrote(envelope, leaseId) {
     if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
     identity.taint.wrote = { lease_id: leaseId ?? null, base_lease_id: seeder.sourceOf(leaseId), turn: currentTurn, at: Date.now() / 1000 };
+    if (staging) identity.taint.wrote.generation = stagedHeadGeneration();
     emitDurable({
       sqliteSink: sink,
       fallbackSink: fallback,
@@ -2171,10 +2182,27 @@ export function createUnifiedGateway({
     if (writes.some((w) => !Number.isFinite(w.at))) return root;
     return writes.reduce((a, b) => (b.at < a.at ? b : a)).base;
   }
+  // With a staged head, what a pull sends is the head, which only a release
+  // moves: the diff starts at the head generation the taint whose writes
+  // began first started from, by the same order. Null when a taint did not
+  // record one (a gateway without staging, a subagent's, or writes before the
+  // head was taken), or their order is not recorded: the diff then runs from
+  // changesBase's lease to the head's tree.
+  function changesGeneration({ own, sources }) {
+    const writes = [
+      ...(sources ?? [null]).map((s) => s && { generation: s.wrote_generation, at: s.wrote_at }),
+      ...(own ? [{ generation: own.wrote.generation ?? null, at: own.wrote.at ?? null }] : []),
+    ];
+    if (!writes.length || writes.some((w) => !Number.isSafeInteger(w?.generation))) return null;
+    if (writes.length === 1) return writes[0].generation;
+    if (writes.some((w) => !Number.isFinite(w.at))) return null;
+    return writes.reduce((a, b) => (b.at < a.at ? b : a)).generation;
+  }
 
   // What an approver deciding on this session's taint is shown of the work's
   // files: null when no taint keeps them tainted, else what changed since
-  // changesBase (gateway/work_changes.js) with DefenseClaw's advice on what the
+  // changesBase, or with a staged head since changesGeneration
+  // (gateway/work_changes.js), with DefenseClaw's advice on what the
   // changes add, or why they could not be compared. Advice only: it holds
   // nothing and clears nothing.
   const changesConsult = createPromptConsult(env);
@@ -2184,7 +2212,10 @@ export function createUnifiedGateway({
     const taint = filesTaint();
     if (!taint.own && taint.sources?.length === 0) return null;
     try {
-      const c = await projectDoor.changes(changesBase(taint));
+      const work = safeLeaseId(identity.lineage.campaign_id || identity.lineage.lease_id);
+      const g = staging && work ? changesGeneration(taint) : null;
+      const staged = g === null ? null : await staging.headChanges(work, g);
+      const c = staged ?? (await projectDoor.changes(changesBase(taint)));
       if (!c) return { error: "the work's files changed in the directory they are compared from, so there is no earlier copy to compare" };
       const { added, entries, ...shown } = c;
       const advice = advise ? await screenChanges(added, { consult: changesConsult, env }) : null;
@@ -2202,12 +2233,22 @@ export function createUnifiedGateway({
   }
 
   // The ledger keeps what the approver was shown of the changes by digest and
-  // counts, never names or content: the lease directories it names hold them.
+  // counts, never names or content: the lease directories, or the staged
+  // head's generations, it names hold them.
   const ledgerChanges = (c) =>
     c && {
       ...(c.error
         ? { error: c.error }
-        : { base_lease_id: c.base_lease_id, head_lease_id: c.head_lease_id, digest: c.digest, counts: c.counts, clipped: c.clipped }),
+        : Number.isSafeInteger(c.base_generation)
+          ? { base_generation: c.base_generation, head_generation: c.head_generation, digest: c.digest, counts: c.counts, clipped: c.clipped }
+          : {
+              base_lease_id: c.base_lease_id,
+              head_lease_id: c.head_lease_id,
+              ...(Number.isSafeInteger(c.head_generation) ? { head_generation: c.head_generation } : {}),
+              digest: c.digest,
+              counts: c.counts,
+              clipped: c.clipped,
+            }),
       advice: c.advice ? { ...c.advice, flagged: c.advice.flagged.length } : null,
     };
 
@@ -3699,6 +3740,12 @@ export function createUnifiedGateway({
     // The subagent starts from this turn's files as they are now.
     const seeded = await seeder.ensure(identity.forCall());
     if (unseededReason(seeded)) return refuse("parent_not_synced", { sync_error: seeded.sync_error ?? seeded.refused });
+    // With staging, what a sibling committed or adopt took on reaches this
+    // turn's lease before the subagent is seeded from it.
+    if (staging) {
+      const up = await staging.beforeCall(parentLease);
+      if (up?.refused) return refuse("parent_not_synced", { sync_error: up.refused });
+    }
     if (sandboxing.executor) {
       const synced = await sandboxing.executor.syncLease(parentLease);
       if (!synced.ok && synced.reason !== "not_imported") return refuse("parent_not_synced", { sync_error: synced.reason });

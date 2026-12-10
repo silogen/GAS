@@ -109,7 +109,7 @@
 //   POST /session/project/staging/export   {"id": ...}: that backup's files
 //                         ({ path, exec, sha256, content (base64) } or
 //                         { path, deleted }); 413 too_large past 32 MiB.
-//                         409 staging_off without GAS_TURN_STAGING=on; 404
+//                         409 staging_off with GAS_TURN_STAGING=off; 404
 //                         no_staging, no_backup.
 //                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
@@ -805,7 +805,7 @@ export function createSessionDoor({
   async function handleStaging(req, url, reply) {
     if (!project.staging) {
       req.resume();
-      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is not on" });
+      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is off" });
     }
     if (url === "/session/project/staging") {
       const status = project.staging.status();

@@ -114,9 +114,10 @@ async function withHelper(name, damage, setup, fn) {
     TMPDIR: "/tmp",
     SANDBOX_SOCKET: socket,
     SANDBOX_PROFILE: setup.haveVm ? "high_assurance" : "standard",
-    // Nothing syncs the lease back but a turn's end.
+    // Nothing syncs the lease back but a turn's end, which staging would do after every call.
     SANDBOX_IDLE_CLOSE_MS: "0",
     GAS_TURN_LEASE: "turn",
+    GAS_TURN_STAGING: "off",
     AUDIT_DB: join(run, "gw", "audit.db"),
     AXIS_STATE_ROOT: join(work, "gw"),
     AXIS_WORKSPACE: join(run, "gw"),

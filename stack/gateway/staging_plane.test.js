@@ -950,7 +950,7 @@ test("a hold sends every release to an approver alone; the developer's approval 
   ]);
   assert.deepEqual(w.plane.status().hold, { hold_id: "h1", by: "rev", at: w.plane.status().hold.at }, "the door sees who, not why");
 
-  const text = await w.plane.release();
+  const text = await w.plane.release("D");
   assert.match(text, /^awaiting_approval: an approver put this work's releases on hold, so this release of 1 file\(s\) waits for an approver \(approval [0-9a-f-]+\), who is shown its changes\. .*tell them it waits for an approver\./);
   const { ask, decide } = w.asked[0];
   assert.deepEqual([ask.held, ask.marked], [true, false]);
@@ -961,7 +961,7 @@ test("a hold sends every release to an approver alone; the developer's approval 
   assert.equal(w.plane.head("w1").generation, 0);
   assert.equal(w.events.filter(([k]) => k === "release_refused").at(-1)[1].reason, "held");
 
-  await w.plane.release();
+  await w.plane.release("D");
   assert.equal(w.asked.length, 2, "decided: a new release asks again");
   assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice", approver_role: "approver", decided_at: 6 }).outcome, "released");
   assert.equal(w.plane.head("w1").generation, 1);
@@ -969,15 +969,15 @@ test("a hold sends every release to an approver alone; the developer's approval 
 
 test("a release asked before a hold lands nothing, and asking again goes under the hold", async (t) => {
   const w = await markedWorld(t);
-  await w.plane.release();
+  await w.plane.release("D");
   assert.equal(w.asked[0].ask.held, false);
   w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
   assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "held");
   assert.equal(w.plane.head("w1").generation, 0);
 
   // The same changes asked again: a new approval, under the hold, not the one asked before it.
-  await w.plane.release();
-  await w.plane.release();
+  await w.plane.release("D");
+  await w.plane.release("D");
   assert.equal(w.asked.length, 2);
   assert.equal(w.asked[1].ask.held, true);
   assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "released");
@@ -986,9 +986,9 @@ test("a release asked before a hold lands nothing, and asking again goes under t
 
 test("a pending approval asked before a hold is superseded when the release is asked again under it", async (t) => {
   const w = await markedWorld(t);
-  await w.plane.release();
+  await w.plane.release("D");
   w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
-  await w.plane.release();
+  await w.plane.release("D");
   assert.equal(w.asked.length, 2);
   assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "superseded");
   assert.equal(w.plane.head("w1").generation, 0);
@@ -997,14 +997,14 @@ test("a pending approval asked before a hold is superseded when the release is a
 test("lifting a hold lands nothing; what waits keeps waiting, and later releases are decided as before", async (t) => {
   const w = await committedWorld(t, { approver: true });
   w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
-  await w.plane.release();
+  await w.plane.release("D");
   assert.equal(w.plane.unholdReleases({ by: "rev", reason: "checked, it is fine" }).outcome, "unheld");
   assert.equal(w.plane.unholdReleases({ by: "rev" }).outcome, "not_held");
   assert.deepEqual(w.events.filter(([k]) => k === "unhold").map(([, f]) => [f.hold_id, f.by, f.held_by, f.reason]), [["h1", "rev", "rev", "checked, it is fine"]]);
   assert.equal(w.plane.head("w1").generation, 0, "lifting it lands nothing by itself");
   assert.equal(w.plane.status().stagings[0].release.state, "pending");
   assert.equal(w.plane.status().hold, null);
-  assert.match(await w.plane.release(), /^released: 1 file/);
+  assert.match(await w.plane.release("D"), /^released: 1 file/);
   assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "nothing_to_release");
   assert.equal(w.plane.head("w1").generation, 1);
 });
@@ -1012,7 +1012,7 @@ test("lifting a hold lands nothing; what waits keeps waiting, and later releases
 test("under dev, a release held by an approver's hold is not the developer's to decide at the session door", async (t) => {
   const w = await committedWorld(t, { approver: true, developerDecides: true });
   w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
-  const text = await w.plane.release();
+  const text = await w.plane.release("D");
   assert.match(text, /waits for an approver .*tell them it waits for an approver\./);
   assert.doesNotMatch(text, /session_door/);
   const [s] = w.plane.status().stagings;
@@ -1026,7 +1026,7 @@ test("under dev, a release held by an approver's hold is not the developer's to 
 test("under dev, an approver's hold with no approver service to ask is refused, not left to the door", async (t) => {
   const w = await committedWorld(t, { developerDecides: true });
   w.plane.holdReleases({ hold_id: "h1", by: "rev" });
-  assert.match(await w.plane.release(), /^release_refused: an approver put this work's releases on hold, so this release needs an approver/);
+  assert.match(await w.plane.release("D"), /^release_refused: an approver put this work's releases on hold, so this release needs an approver/);
   assert.equal(w.plane.head("w1").generation, 0);
 });
 

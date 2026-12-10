@@ -128,7 +128,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
     GATEWAY_MCP_TOKEN: "test-token",
-    ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+    GAS_TURN_STAGING: staging ? "on" : "off",
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
   };
@@ -171,7 +171,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
 
 const leaseOf = (gw, label) => gw.identity.catalogAdmit.authorities.find((a) => a.label === label)?.lease_id;
 
-test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
+test("staging, on or left at its default, does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-gate-"));
   try {
     const env = (catalog, staging) => {
@@ -186,25 +186,29 @@ test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3,
         AXIS_USER: "alice",
         AXIS_CATALOG: path,
         GATEWAY_MCP_TOKEN: "test-token",
-        ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+        ...(staging === undefined ? {} : { GAS_TURN_STAGING: staging }),
       };
     };
     const exec = async () => run("read nothing", dir);
     const { schema_version: _v, ...v1 } = CATALOG;
     for (const [why, catalog, at] of [["version 2", { ...CATALOG, schema_version: 2 }, 2], ["no schema_version", v1, 1]]) {
-      assert.throws(
-        () => createUnifiedGateway({ env: env(catalog, true), exec }),
-        new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
-        why,
-      );
-      const off = createUnifiedGateway({ env: env(catalog, false), exec });
+      for (const staging of ["on", undefined]) {
+        assert.throws(
+          () => createUnifiedGateway({ env: env(catalog, staging), exec }),
+          new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
+          `${why}, staging ${staging ?? "left at its default"}`,
+        );
+      }
+      const off = createUnifiedGateway({ env: env(catalog, "off"), exec });
       assert.ok(!off.projectDoor.staging, `${why}: staging off starts`);
       await off.close();
     }
-    assert.throws(() => createUnifiedGateway({ env: env(null, true), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
-    const on = createUnifiedGateway({ env: env(CATALOG, true), exec });
-    assert.ok(on.projectDoor.staging, "at version 3 it starts");
-    await on.close();
+    assert.throws(() => createUnifiedGateway({ env: env(null, "on"), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
+    for (const staging of ["on", undefined]) {
+      const on = createUnifiedGateway({ env: env(CATALOG, staging), exec });
+      assert.ok(on.projectDoor.staging, `at version 3 it starts, staging ${staging ?? "left at its default"}`);
+      await on.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

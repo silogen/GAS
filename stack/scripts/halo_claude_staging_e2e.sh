@@ -48,11 +48,8 @@ TURN_TIMEOUT="${TURN_TIMEOUT:-400}"
 CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
-# Staging needs a catalog at schema_version 3; the shipped one is at 2, so an
-# unsigned copy at 3 (dev, nothing pins it).
-export AXIS_CATALOG=$D/interactive.catalog.json
-node -e 'const fs = require("fs"); const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], JSON.stringify({ ...c, schema_version: 3 }, null, 2));' \
-  "$ROOTDIR/catalog/interactive.catalog.json" "$AXIS_CATALOG" || exit 2
+# Staging needs a catalog at schema_version 3, as the shipped one is.
+export AXIS_CATALOG=$ROOTDIR/catalog/interactive.catalog.json
 export AXIS_USER="$(id -un)" AXIS_TENANT=t
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,KillBash,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup"

@@ -157,6 +157,11 @@ test("head from a lease's copy, staging from the head, commit, then release move
   assert.equal(headText(store, "a.txt"), "two\n");
   assert.equal(headText(store, "src/b.js"), null);
   assert.equal(store.release(st.id).outcome, "nothing_to_release");
+
+  assert.deepEqual(Object.keys(store.generationFiles(0)).sort(), ["a.txt", "src/b.js"], "each generation's manifest is kept");
+  assert.deepEqual(store.generationFiles(0), head.files);
+  assert.deepEqual(Object.keys(store.generationFiles(1)).sort(), ["a.txt", "src/c.js"]);
+  assert.deepEqual([store.generationFiles(2), store.generationFiles(-1), store.generationFiles("0")], [null, null, null]);
 });
 
 test("a release's guard runs under the work's lock on the staging it publishes; a refusal publishes nothing", async (t) => {
