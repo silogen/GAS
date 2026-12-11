@@ -41,6 +41,17 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 mkdir -p "$OUT"
 
+# docker builds the kernel and rootfs in containers that bind-mount this tree
+# (guest/kernel-config.fragment) and the artifacts directory (build-kernel.sh
+# mounts $OUT as /out, for container-root writes). A docker daemon that runs
+# as root usually cannot use an NFS path (root is mapped to nobody), and the
+# build stops with "mkdir ...: permission denied". Rootless podman works as the
+# user. A warning, not a refusal: an export that does not squash root works.
+# $OUT defaults to $HALO_TOOLS/microvm, and HALO_TOOLS to ~/halo-toolchain,
+# which is in the home directory.
+source "$HALO_DIR/netfs.sh"
+netfs_warn_docker_mounts say "$SBX" "$OUT"
+
 # The rootfs Containerfile names its base by short name (ubuntu:24.04). Docker
 # finds it on Docker Hub; podman only through a search registry, and stock
 # Ubuntu 24.04 configures none. Then these builds, and only they, get docker.io.

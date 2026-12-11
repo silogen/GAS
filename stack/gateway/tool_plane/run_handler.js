@@ -161,7 +161,7 @@ export function describeHold(held) {
 
 const READ_ONLY_WHY = {
   timed_out: "classification did not answer in time",
-  unset: "no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE)",
+  unset: "no turn classifier is set (GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE)",
   empty: "the request had no text to classify",
   failed: "classification failed",
   consult_veto: "the prompt check vetoed what was asked",

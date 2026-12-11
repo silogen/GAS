@@ -31,6 +31,7 @@ set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/platforms/halo/netfs.sh"
 ART="$HERE/artifacts"; mkdir -p "$ART"
 CONN="$HERE/gateway/tool_plane"
 SERVER="$CONN/server.js"
@@ -88,6 +89,7 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
         log "FATAL: DefenseClaw did not start; to run without it: GAS_POLICY_ENGINES=amd bash $0"
         exit 2
       fi
+      netfs_show_warnings "$dc"
       DC_STARTED=1
       token="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
       [ -z "$token" ] || export DEFENSECLAW_TOKEN_FILE="$token"

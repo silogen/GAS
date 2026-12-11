@@ -59,7 +59,7 @@ const catalog = {
       envelope: "WriteCapable",
       authority_boundary: true,
       approval: "require_approval",
-      egress: [mailEgress("ops-notice", "gas@amd.com", "alice@amd.com")],
+      egress: [mailEgress("ops-notice", "gas@example.com", "alice@example.com")],
     },
     {
       label: "MailOther",
@@ -68,7 +68,7 @@ const catalog = {
       envelope: "WriteCapable",
       authority_boundary: true,
       approval: "require_approval",
-      egress: [mailEgress("other-notice", "gas@amd.com", "bob@amd.com")],
+      egress: [mailEgress("other-notice", "gas@example.com", "bob@example.com")],
     },
   ],
 };
@@ -152,11 +152,11 @@ const frozen = freezeMail({ dest, subject: "halo", body: "halo-mail-hop" });
 if (!frozen.ok) fail("freeze");
 const noSlot = freezeMail({ subject: "halo", body: "halo-mail-hop" });
 if (noSlot.reason !== "bad_dest") fail(`freeze without slot ${noSlot.reason}`);
-const callerTo = freezeMail({ dest, subject: "halo", body: "halo-mail-hop", to: "eve@amd.com" });
+const callerTo = freezeMail({ dest, subject: "halo", body: "halo-mail-hop", to: "eve@example.com" });
 if (callerTo.reason !== "to_not_allowed") fail(`caller to ${callerTo.reason}`);
 const smtpFreeze = freezeMail({ dest, subject: "halo", body: "halo-mail-hop", smtp: "smtp://x" });
 if (smtpFreeze.reason !== "smtp_not_allowed") fail(`smtp freeze ${smtpFreeze.reason}`);
-const headerSub = freezeMail({ dest, subject: "halo\r\nBcc: eve@amd.com", body: "halo-mail-hop" });
+const headerSub = freezeMail({ dest, subject: "halo\r\nBcc: eve@example.com", body: "halo-mail-hop" });
 if (headerSub.reason !== "usage") fail(`subject header ${headerSub.reason}`);
 
 const minted = sink.recordPublishGrant({
@@ -165,14 +165,14 @@ const minted = sink.recordPublishGrant({
   writer_lease_id: "L-TEST",
   dest,
   approval: "approved",
-  named_approver: "alice@amd.com",
+  named_approver: "alice@example.com",
   manifest: frozen.manifest,
   effect_id: frozen.hash,
   precondition: "0".repeat(40),
   effect_type: EFFECT_TYPE.mailSend,
 });
 if (!minted.ok) fail(`grant ${minted.reason}`);
-if (JSON.stringify(minted.grant.dest).includes("alice@amd.com")) fail("grant dest leaked To");
+if (JSON.stringify(minted.grant.dest).includes("alice@example.com")) fail("grant dest leaked To");
 if (JSON.stringify(minted.grant.dest).includes("smtp")) fail("grant dest leaked smtp");
 const wrongSlot = sink.recordPublishGrant({
   command_id: "C-mail-slot",
@@ -180,7 +180,7 @@ const wrongSlot = sink.recordPublishGrant({
   writer_lease_id: "L-TEST",
   dest: { slot: "other-notice" },
   approval: "approved",
-  named_approver: "alice@amd.com",
+  named_approver: "alice@example.com",
   manifest: frozen.manifest,
   effect_id: frozen.hash,
   precondition: "0".repeat(40),
@@ -249,7 +249,7 @@ const rooted = await applyMail({
   dest,
   subject: "halo",
   body: "halo-mail-hop",
-  to: "eve@amd.com",
+  to: "eve@example.com",
   grant_id: "11".repeat(32),
   ticketSock: applier.ticketSock,
 });
@@ -309,7 +309,7 @@ if (!confirmed.ok || confirmed.status !== "confirmed") fail(`confirm ${confirmed
 const drained = await applier.drain();
 if (!drained[0]?.ok || drained[0].status !== "receipted") fail(`send ${drained[0]?.reason}`);
 if (fake.messages.length !== 1) fail("cap To: extra send");
-if (fake.messages[0].to.join(",") !== "alice@amd.com") fail("recipient");
+if (fake.messages[0].to.join(",") !== "alice@example.com") fail("recipient");
 if (fake.messages[0].to.length !== 1) fail("extra recipient");
 const replaySent = await applyMail({
   dest,

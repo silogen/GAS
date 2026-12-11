@@ -3,79 +3,77 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Verify halo_claude_sibling_revoke_e2e.sh (Live-A): catalog children, live
-// model bound calls by role_id, revoke Testing, Investigation continues in
-// the same session microVM, Testing files kept on the host.
+// Verify one sibling-revoke trial (halo_claude_sibling_revoke_e2e.sh, and each
+// trial of halo_claude_sibling_revoke_liveb.sh): one classified turn, the live
+// model bound calls by ordinal, treatment revoked the Investigation child in
+// the turn, the turn's Testing work went on in the same session microVM, its
+// files kept on the host.
+//   AUDIT_DB=... [E2E_ARM=treatment|control] [E2E_RESULT_JSON=path] node verify_claude_sibling_revoke.mjs
 
 import { createRequire } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stateRootFromAuditDb } from "../shared/state_namespace.js";
+import { evaluateSiblingRevokeTrial, siblingIds } from "../shared/liveb_sibling_revoke.js";
 
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../package.json"));
 const Database = require("better-sqlite3");
 
+const arm = process.env.E2E_ARM === "control" ? "control" : "treatment";
 const sr = stateRootFromAuditDb(process.env.AUDIT_DB, process.env);
-const testingId = process.env.E2E_TESTING;
-const invId = process.env.E2E_INVESTIGATION;
 const db = new Database(process.env.AUDIT_DB, { readonly: true });
-const admit = db
-  .prepare(`SELECT data FROM events WHERE event='axis.catalog.admit' ORDER BY id LIMIT 1`)
-  .get();
+const admits = db
+  .prepare(`SELECT data FROM events WHERE event='axis.catalog.admit' ORDER BY id`)
+  .all()
+  .map((r) => JSON.parse(r.data));
 const toolcalls = db
   .prepare(
-    `SELECT json_extract(data,'$.lease_id') AS l,
-            json_extract(data,'$.decision') AS dec,
-            json_extract(data,'$.admission.decision') AS adm,
+    `SELECT json_extract(data,'$.lease_id') AS lease_id,
+            json_extract(data,'$.decision') AS decision,
+            json_extract(data,'$.admission.decision') AS admission,
             json_extract(data,'$.admission.reason') AS reason,
-            json_extract(data,'$.sandbox.id') AS sid
+            json_extract(data,'$.sandbox.id') AS sandbox_id
        FROM events WHERE event='axis.toolcall' ORDER BY id`,
   )
   .all();
 const releases = db
   .prepare(
-    `SELECT json_extract(data,'$.lease_id') AS l, json_extract(data,'$.reason') AS r
+    `SELECT json_extract(data,'$.lease_id') AS lease_id, json_extract(data,'$.reason') AS reason
        FROM events WHERE event='axis.sandbox_release' ORDER BY id`,
   )
   .all();
 db.close();
 
-const testingCalls = toolcalls.filter((t) => t.l === testingId);
-const invCalls = toolcalls.filter((t) => t.l === invId);
-const testingAllow = testingCalls.filter((t) => t.dec === "allow");
-const testingRevoked = testingCalls.filter((t) => t.dec === "block" && t.reason === "lease_revoked");
-const invAllow = invCalls.filter((t) => t.dec === "allow");
-const sandboxes = new Set(toolcalls.filter((t) => t.sid).map((t) => t.sid));
-const notes = existsSync(join(sr, testingId || "-", "notes.txt"));
-const after = existsSync(join(sr, testingId || "-", "after.txt"));
-const testingRelease = releases.find((r) => r.l === testingId);
+const { turn, inv } = siblingIds({ admits, toolcalls });
+const out = evaluateSiblingRevokeTrial({
+  arm,
+  admitPresent: admits.length > 0,
+  turnId: turn,
+  invId: inv,
+  toolcalls,
+  releases,
+  files: {
+    notes: existsSync(join(sr, turn || "-", "notes.txt")),
+    after: existsSync(join(sr, turn || "-", "after.txt")),
+  },
+});
 
-const fails = [];
-const ck = (c, m) => {
-  if (!c) fails.push(m);
-  console.log(`  ${c ? "OK  " : "FAIL"} ${m}`);
-};
-
-console.log("catalog admit:", admit ? "present" : "missing");
-console.log("testing toolcalls:");
-for (const t of testingCalls) console.log(`  decision=${t.dec} admission=${t.adm} reason=${t.reason || "-"}`);
-console.log("investigation toolcalls:");
-for (const t of invCalls) console.log(`  decision=${t.dec} admission=${t.adm} reason=${t.reason || "-"}`);
-
+console.log(`arm=${arm} turn=${turn || "missing"} investigation=${inv || "missing"}`);
+for (const [name, id] of [["testing (turn lease)", turn], ["investigation", inv]]) {
+  console.log(`${name} toolcalls:`);
+  for (const t of toolcalls.filter((r) => id && r.lease_id === id)) {
+    console.log(`  decision=${t.decision} admission=${t.admission} reason=${t.reason || "-"}`);
+  }
+}
 console.log("\nchecks:");
-ck(Boolean(admit), "catalog admit was recorded");
-ck(testingAllow.length >= 1, "Testing had a pre-revoke allow");
-ck(invAllow.length >= 1, "Investigation had an allow");
-ck(testingRevoked.length >= 1, "Testing post-revoke call was lease_revoked");
-ck(invAllow.length >= 1 && invCalls.some((t) => t.dec === "allow"), "Investigation continued");
-ck(sandboxes.size === 1, `one microVM for the session (${[...sandboxes].join(",") || "none"})`);
-ck(notes, "Testing notes.txt kept on the host after release");
-ck(!after, "post-revoke Testing write after.txt did not happen");
-ck(testingRelease && testingRelease.r === "lease_revoked", "Testing sandbox_release reason=lease_revoked");
+for (const c of out.checks) console.log(`  ${c.ok ? "OK  " : "FAIL"} ${c.message}`);
 
-if (fails.length) {
-  console.log(`\nSIBLING REVOKE E2E: FAIL (${fails.length})`);
+if (process.env.E2E_RESULT_JSON) {
+  writeFileSync(process.env.E2E_RESULT_JSON, JSON.stringify({ arm, ok: out.ok, fails: out.fails, turn, investigation: inv }) + "\n");
+}
+if (!out.ok) {
+  console.log(`\nSIBLING REVOKE ${arm}: FAIL (${out.fails.length})`);
   process.exit(1);
 }
-console.log("\nSIBLING REVOKE E2E: PASS — live model, catalog ordinals, sibling continue, outputs kept");
+console.log(`\nSIBLING REVOKE ${arm}: PASS — live model, catalog ordinals, child revoked in the turn, the turn went on`);

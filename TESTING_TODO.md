@@ -144,6 +144,8 @@ Act I stays scripted on this PR. Catalog/Jev is the poster, not a replacement fo
 
 Jev is wired into the connector. Trusted prompt is `AXIS_TASK`. No `AXIS_TASK` → skip (Act I / SWE-bench unchanged).
 
+Since removed: every user turn is classified, and a gateway with `AXIS_TASK`, `LEMON_CLASSIFY` or `AXIS_SELECTOR` set refuses to start. The steps below are history.
+
 ### A. Node (no network)
 
 Same `npm test`. Extra: `catalog_session.test.js`.
@@ -194,7 +196,7 @@ Same `npm test`. Extra: `broker_root.test.js`.
 
 ## PR 7 — `deskside/swebench-one-lease` (this branch)
 
-`pallets__flask-5014` is one broker root. No `AXIS_TASK`. No `file.read` mint. Does not run the bench.
+`pallets__flask-5014` is one broker root. No catalog children. No `file.read` mint. Does not run the bench.
 
 ### A. Node (no Claude, no Halo)
 

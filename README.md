@@ -99,6 +99,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, npm, Hugging Face, and crates.io from a clone | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman (docker or podman only from a clone) | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| a clone and `HALO_TOOLS` on local disk, not an NFS home (docker only) | the microVM build from a clone | clone under `/scratch/$USER` and set `HALO_TOOLS` (default `~/halo-toolchain`, in your home) to a local path too; docker's daemon usually cannot bind-mount an NFS home, and `install.sh` warns when it sees one |
 | an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install a release
@@ -341,6 +342,19 @@ Claude Code hook records its verdict next to each tool call (see the
 DefenseClaw refuses a data directory with a group- or other-writable parent,
 `$HOME` included: `chmod go-w ~`, or set `DEFENSECLAW_HOME` elsewhere.
 `install.sh` checks this, and skips DefenseClaw if it fails.
+Keep `DEFENSECLAW_HOME` on local disk, not on a network filesystem such as an
+NFS home: DefenseClaw keeps its audit store there, and when that is slow
+DefenseClaw answers after GAS's limit (`DEFENSECLAW_TIMEOUT_MS`, 2000 ms), and
+GAS refuses every command. `start_defenseclaw.sh` warns when it sees NFS or
+SMB, and `run.sh`, `smoke.sh` and `install.sh --check` show that warning too,
+even when DefenseClaw starts. If `$HOME` is on NFS and `/scratch` is group-writable, use a directory
+under a root-owned local path that has the sticky bit, like `/var/tmp`. Make it
+yourself first: `mkdir -m 700 /var/tmp/$USER-defenseclaw`, then
+`DEFENSECLAW_HOME=/var/tmp/$USER-defenseclaw`. The name is easy to guess, so on
+a shared machine someone else could create it before you; setup refuses a
+directory it does not own. A writable parent passes the permission check only
+when root owns it and it has the sticky bit, so nobody has to loosen a shared
+directory.
 
 **Session microVM.** `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/isolation_sandbox/scripts/e2e-firecracker.sh`
 boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
@@ -522,6 +536,10 @@ This blueprint integrates the following open-source components, each governed by
 | [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional admission engine, and tool-call verdicts for the Claude Code hook | Apache-2.0 |
 | [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM | Apache-2.0 |
 | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Synchronous SQLite bindings for Node.js — audit event sink | MIT |
+
+[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) lists everything else: the third-party content in
+this repository, what the release archives carry (including the session microVM's Linux kernel and
+Ubuntu root filesystem), the packages the installers fetch, and the tools used only to develop GAS.
 
 ---
 

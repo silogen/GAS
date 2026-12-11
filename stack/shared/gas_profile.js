@@ -16,11 +16,16 @@ import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { gasProfile } from "./profile_env.js";
+import { selectorUid } from "./selector_owner.js";
+
+export { gasProfile };
 
 const require = createRequire(import.meta.url);
 
+/** Throws on a GAS_PROFILE that is neither production nor dev (profile_env.js). */
 export function isProduction(env = process.env) {
-  return String(env.GAS_PROFILE || "").trim() === "production";
+  return gasProfile(env) === "production";
 }
 
 function flag(env, key) {
@@ -112,8 +117,17 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function llmSelectorReasons(env) {
   const reasons = [];
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
-  const host = loopbackHost(llmSelectorConfig(env).baseUrl);
+  const { baseUrl } = llmSelectorConfig(env);
+  const host = loopbackHost(baseUrl);
   if (!LOOPBACK_HOSTS.has(host)) reasons.push(`llm selector URL must be loopback; got ${host || "invalid"}`);
+  else if (new URL(baseUrl).protocol !== "http:") reasons.push("llm selector URL must use http for the owner check");
+  // Loopback is not who answers: the selector is asked only while its port is this uid's.
+  const needUid = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
+  try {
+    if (selectorUid(env) === null) reasons.push(needUid);
+  } catch {
+    reasons.push(needUid);
+  }
   if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
   else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");
   return reasons;
@@ -157,10 +171,10 @@ function consultReasons(env) {
   return reasons;
 }
 
-/** The turn classifier `env` names: GAS_SELECTOR, else its old name
- *  LEMON_CLASSIFY_MODE; "" when neither is set. */
+/** The turn classifier `env` names in GAS_SELECTOR; "" when it is unset.
+ *  Its old name, LEMON_CLASSIFY_MODE, is refused at start (RENAMED_SETTINGS). */
 export function selectorSetting(env = process.env) {
-  return String(env.GAS_SELECTOR || "").trim() || String(env.LEMON_CLASSIFY_MODE || "").trim();
+  return String(env.GAS_SELECTOR || "").trim();
 }
 
 /**
@@ -171,8 +185,6 @@ export function productionGuard(env = process.env) {
     return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
   const reasons = [];
-  if (env.LEMON_CLASSIFY === "off") reasons.push("LEMON_CLASSIFY=off");
-
   const mode = selectorSetting(env) || "llm";
   if (mode === "keyword") reasons.push("keyword selector");
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
@@ -224,6 +236,46 @@ export function productionGuard(env = process.env) {
   if (pin.abort) reasons.push(`catalog pin ${pin.reason}`);
 
   return { ok: reasons.length === 0, reasons, selector: mode };
+}
+
+// Settings GAS no longer reads. Every user turn is classified, so a session
+// that names one is refused rather than run without what it asked for.
+const REMOVED_SETTINGS = {
+  LEMON_CLASSIFY: "every user turn is classified (GAS_SELECTOR picks the classifier)",
+  AXIS_TASK: "a session's authority comes from its classified turns, not a launch task",
+  AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
+  AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
+  LAYA: "set GAS_SELECTOR=laya to select LAYA",
+};
+
+export function removedSettingKeys() {
+  return Object.keys(REMOVED_SETTINGS);
+}
+
+// Settings GAS reads under another name. The old name is refused rather than
+// read, so no session runs on a value its operator meant for the other.
+export const RENAMED_SETTINGS = {
+  LEMON_CLASSIFY_MODE: "GAS_SELECTOR",
+};
+
+/** @returns {string[]} one reason per removed or renamed setting `env` still sets. */
+export function removedSettingsReasons(env = process.env) {
+  const set = (key) => String(env[key] ?? "").trim() !== "";
+  return [
+    ...Object.entries(REMOVED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, why]) => `${key} was removed: ${why}; unset it`),
+    ...Object.entries(RENAMED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, now]) => set(now)
+        ? `${key} was renamed ${now}: ${now} is already set; unset ${key}`
+        : `${key} was renamed ${now}: set ${now}=${String(env[key]).trim()} instead; unset it`),
+  ];
+}
+
+export function assertNoRemovedSettings(env = process.env) {
+  const reasons = removedSettingsReasons(env);
+  if (reasons.length) throw new Error(`refused to start: ${reasons.join("; ")}`);
 }
 
 /**

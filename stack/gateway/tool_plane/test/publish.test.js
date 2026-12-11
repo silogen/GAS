@@ -779,13 +779,13 @@ test("campaign export leaves out what a landed push carried, not what a stale on
       remote: "origin",
       ref: "main",
       approval: "approved",
-      named_approver: "alice@amd.com",
+      named_approver: "alice@example.com",
       manifest: first,
       commit_sha: commit.repeat(40),
       precondition: ZERO_OID,
     });
     assert.equal(sink.recordPublishGrant(grantFor("P1", "a")).ok, true);
-    assert.equal(sink.publishGrant("P1").named_approver, "alice@amd.com");
+    assert.equal(sink.publishGrant("P1").named_approver, "alice@example.com");
     assert.equal(sink.consumePublishGrant("P1", { status: APPLY_STATUS.stale }).ok, true);
     assert.deepEqual(sink.campaignPublishExport("L-ROOT").manifest, first, "a stale push carried nothing");
 

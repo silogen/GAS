@@ -73,7 +73,7 @@ for a person.
   A host's own `claude` may be older: check `claude --version` and write it into `build.txt`.
 - Model route: whatever the desk's `gateway.env` sets; say which in the report. We used a local LiteLLM on
   `127.0.0.1:4000` in front of Bedrock Sonnet 5.5, and a frontier model behind an Anthropic-compatible gateway
-  with the router on, plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+  with the router on, plus Lemonade for the local selector when testing `GAS_SELECTOR=llm`. Keep the key in a file
   (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
 - GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
   `/etc/gas/github-app.pem`, mode 0600, root.
@@ -311,7 +311,11 @@ and a suggested fix.
   A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
   run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
-  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home, if that
+  is local disk. On an NFS home DefenseClaw's audit store is too slow and the gateway refuses every command:
+  use a directory under a root-owned local path that has the sticky bit, such as `/var/tmp`. Create it
+  yourself first (`mkdir -m 700 /var/tmp/$USER-defenseclaw`): the name is guessable, and setup refuses a
+  directory another user created.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

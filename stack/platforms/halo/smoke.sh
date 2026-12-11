@@ -29,6 +29,7 @@ export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"
 source "$HALO_DIR/env.sh"
+source "$HALO_DIR/netfs.sh"
 PORT="${SMOKE_PORT:-13470}"
 SCENARIOS="${SCENARIOS:-local router frontier}"
 OUT="$HALO_TOOLS/smoke/$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$OUT"
@@ -73,6 +74,7 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
         echo "DefenseClaw did not start; to smoke-test without it: GAS_POLICY_ENGINES=amd bash $0"
         exit 1
       fi
+      netfs_show_warnings "$out"
       DC_STARTED=1
     fi ;;
 esac
@@ -86,7 +88,7 @@ run_scenario(){ # NAME EXPECT [ENV...]
   GATEWAY_MCP_TOKEN="$token" env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" \
     HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
     LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
-    LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
+    GAS_SELECTOR=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
     LEMON_ROUTER=off LEMON_FORCE_FRONTIER=0 "$@" \
     bash "$STACK/gateway/run_unified.sh" >"$OUT/$name.gateway.log" 2>&1 &
   GW_PID=$!

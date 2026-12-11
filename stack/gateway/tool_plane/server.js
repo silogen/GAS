@@ -12,7 +12,7 @@
 // audit coverage.
 //
 // Per `run` call the pipeline is:
-//   1. identity   — session_start once; catalog admit if AXIS_TASK; seq.
+//   1. identity   — session_start once; seq.
 //   2. broker     — commit STATE + authority chain + EVENTS intent; receipt.
 //   3. axis       — only after receipt, in the lease workspace (M1).
 //   4. sqlite     — axis.toolcall outcome (same command_id) -> EVENTS chain.
@@ -54,10 +54,9 @@ import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
 import { startExpiryWatcher } from "../../shared/in_flight.js";
-import { launcherChild, launcherWorkChild, runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
+import { assertNoRemovedSettings, assertPlatformReady, gasProfile, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { leaseRows } from "../../shared/authority_epoch.js";
@@ -75,6 +74,14 @@ import {
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
+
+let profile;
+try {
+  profile = gasProfile(process.env);
+} catch (e) {
+  console.error(`[axis-mcp] ${e.message}`);
+  process.exit(2);
+}
 
 try {
   enforceLayout({ env: process.env, component: "axis-mcp", userOnly: true });
@@ -98,7 +105,7 @@ const sessionIds = sessionHarness({ env: process.env, auditDb: process.env.AUDIT
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
 const sink =
-  brokerLedgerFromEnv(process.env, { production: isProduction(process.env) }) ??
+  brokerLedgerFromEnv(process.env, { production: profile === "production" }) ??
   new SqliteEventSink({ dbPath: cfg.auditDb });
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
@@ -149,14 +156,9 @@ const seeder = createWorkspaceSeeder({
   log,
   headKey: identity.presentedLeaseId,
 });
-// A call on its turn's lease, or with no turn lease on a catalog child
-// AXIS_TASK minted, runs on the work's files. Such a child takes the work's
-// head when it is the only one that may change files.
+// A call on its turn's lease runs on the work's files.
 function seedCall(call, turnLease) {
-  const lease = call.lineage.lease_id;
-  if (turnLease) return lease === turnLease ? seeder.ensure(call) : null;
-  if (!launcherChild(call.catalogAdmit, lease)) return null;
-  return seeder.ensure(call, { catalogChild: true, takeHead: launcherWorkChild(call.catalogAdmit)?.lease_id === lease });
+  return turnLease && call.lineage.lease_id === turnLease ? seeder.ensure(call) : null;
 }
 
 // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
@@ -229,6 +231,7 @@ try {
   if (sessionEnabled(process.env)) {
     throw new Error("DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes");
   }
+  assertNoRemovedSettings(process.env);
   assertPlatformReady(process.env);
   admission = connectorAdmission(process.env);
 } catch (e) {
@@ -261,6 +264,7 @@ async function ensureSessionStarted() {
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
       const launch = harnessLaunchFromEnv(process.env);
       if (launch) extra.harness_launch = launch;
+      extra.profile = profile;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,
@@ -284,23 +288,7 @@ async function ensureSessionStarted() {
         void sandboxing.executor.warm();
       }
       if (!identity.catalogAdmit) {
-        identity.catalogAdmit = await runCatalogAdmit({
-          sink,
-          identity,
-          env: process.env,
-          catalog: gatewayCatalog,
-        });
-      }
-      if (identity.catalogAdmit?.error) {
-        log("catalog admit failed:", identity.catalogAdmit.error);
-      } else if (!identity.catalogAdmit?.skipped) {
-        log(
-          "catalog admit",
-          identity.catalogAdmit?.jev_source || "unknown",
-          (identity.catalogAdmit?.authorities || [])
-            .map((a) => `${a.label}:${a.action}:${a.lease_id || "none"}`)
-            .join(",") || "none",
-        );
+        identity.catalogAdmit = { skipped: true, reason: "classify_owns_admit", authorities: [] };
       }
     } catch (e) {
       log("session_start emit failed:", e.message || e);
@@ -501,13 +489,14 @@ server.tool(
 
 server.tool(
   "session_info",
-  "Report this agent session's identity, catalog admit (if AXIS_TASK), and " +
+  "Report this agent session's identity, its catalog leases, and " +
     "the number of tool calls recorded so far.",
   {},
   async () => {
     await ensureSessionStarted();
     const body = {
       ...identity.identityBlock(),
+      profile,
       policy: { id: identity.policyId, source: identity.policySource },
       tool_calls: identity.seq,
       audit_db: cfg.auditDb,
@@ -526,7 +515,7 @@ async function main() {
   await server.connect(transport);
   log(
     `connected; session=${identity.session} axis=${cfg.axisBin} policies=${policyDir(process.env)} ` +
-      `audit_db=${cfg.auditDb} admission=${admission.label} ` +
+      `audit_db=${cfg.auditDb} admission=${admission.label} profile=${profile} ` +
       `lease_limits=${leaseCgroups ? leaseCgroups.root : "off"}`,
   );
 

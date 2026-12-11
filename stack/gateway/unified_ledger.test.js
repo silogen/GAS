@@ -48,7 +48,6 @@ test("gateway checkpoints are witnessed at start and stop", async () => {
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-ledger",
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "off",
       LEDGER_SIGNER: "software",
       LEDGER_SIGNING_KEY_FILE: keyFile,
       LEDGER_WITNESS_URL: `http://127.0.0.1:${server.address().port}`,
@@ -88,7 +87,6 @@ test("a lease row edited while the gateway runs blocks the next call as ledger_s
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-ledger-edit",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "off",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {
@@ -118,7 +116,7 @@ test("a gateway refuses a ledger path that moved to another writer", () => {
   try {
     const auditDb = join(dir, "audit.db");
     writeTombstone(auditDb, { moved_to: "/var/lib/gas/audit.db", at: 1793000000, by: "promote_ledger" });
-    const env = { AUDIT_DB: auditDb, GAS_POLICY_ENGINES: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), LEMON_CLASSIFY: "off" };
+    const env = { AUDIT_DB: auditDb, GAS_POLICY_ENGINES: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state") };
     assert.throws(() => createUnifiedGateway({ env, exec: okExec }), /moved to \/var\/lib\/gas\/audit\.db .* fenced/);
     assert.match(readFileSync(auditDb, "utf8"), /^GAS-LEDGER-MOVED/);
   } finally {
@@ -128,7 +126,7 @@ test("a gateway refuses a ledger path that moved to another writer", () => {
 
 test("the /mcp token comes from GATEWAY_MCP_TOKEN_FILE or the service's credential", async () => {
   const dir = mkdtempSync(join(tmpdir(), "unified-mcp-token-"));
-  const base = { GAS_POLICY_ENGINES: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), LEMON_CLASSIFY: "off" };
+  const base = { GAS_POLICY_ENGINES: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state") };
   try {
     writeFileSync(join(dir, "token"), "from-file\n");
     const fromFile = createUnifiedGateway({ env: { ...base, AUDIT_DB: join(dir, "a.db"), GATEWAY_MCP_TOKEN_FILE: join(dir, "token") }, exec: okExec });

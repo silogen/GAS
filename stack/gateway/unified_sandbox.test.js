@@ -60,8 +60,7 @@ async function withGateway(fn, extraEnv = {}, helperOpts = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-sbx",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
     ...extraEnv,
   };
@@ -257,7 +256,7 @@ test("unified + sandbox: with classification off, the root lease runs under Read
       assert.equal(r.event.policy_digest_reason, undefined, "ReadOnly is the policy of a lease without an envelope, not a fallback");
       assert.deepEqual(r.event.limits, LIMITS.get("ReadOnly"));
     },
-    { LEMON_CLASSIFY: "off", AXIS_POLICY: NATIVE },
+    { AXIS_POLICY: NATIVE },
   );
 });
 
@@ -274,7 +273,7 @@ test("unified + sandbox: a call with no policy matching its pin is refused and n
         assert.equal(r.event.policy_digest_reason, "mismatch");
         assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
       },
-      { LEMON_CLASSIFY: "off", AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
+      { AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

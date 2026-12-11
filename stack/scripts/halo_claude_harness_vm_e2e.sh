@@ -66,8 +66,10 @@ export AXIS_TRACE_STATE=$D/trace.json
 export AXIS_SESSION=session-harness-vm
 export AXIS_USER=test AXIS_TENANT=t
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
-export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
-export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/jev.replay.json
+# The guest's first request is a user turn: Testing scores highest, so the
+# turn is ExecuteLocal and Investigation (L102) and Testing (L103) are minted
+# under the turn's lease.
+export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/turn.jev.replay.json
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
 export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-none}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
@@ -122,10 +124,7 @@ FRONTIER_KEY="${_hdr#*: }"
 FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}"
 # The model the gateway serves, which the guest is told too (axis_guest_claude_argv).
 export MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
-# Classification off: with it on, chat classification owns admit and the
-# session admit that mints L102/L103 from AXIS_TASK never runs
-# (catalog_session.js sessionAdmitSkippedForClassify).
-FRONT_ENV=(LEMON_CLASSIFY=off LEMON_FORCE_FRONTIER=1
+FRONT_ENV=(LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="$MODEL"
   FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
@@ -247,19 +246,24 @@ sql_n() {
 
 echo "=== Phase C: revoke(Testing) four-way (inject, not prompt) ==="
 ADMIT=$(sql_n "select count(*) from events where event='axis.catalog.admit'")
-[ "$ADMIT" -ge 1 ] || die "catalog admit missing (AXIS_TASK/JEV replay)"
-python3 -c "
+[ "$ADMIT" -ge 1 ] || die "catalog admit missing (the guest's first turn was not classified)"
+TURN_LEASE="$(python3 -c "
 import json,os,sqlite3,sys
 d=sqlite3.connect(os.environ['AUDIT_DB'])
 row=d.execute(\"select data from events where event='axis.catalog.admit' order by id limit 1\").fetchone()
 if not row:
     sys.exit(1)
-ids={a.get('lease_id') for a in json.loads(row[0]).get('authorities') or [] if a.get('mint')}
-if ids != {'L102','L103'}:
-    print('minted', sorted(ids), file=sys.stderr)
+ev=json.loads(row[0])
+ids={a.get('lease_id') for a in ev.get('authorities') or [] if a.get('mint')}
+if ids != {'L102','L103'} or not ev.get('parent_lease_id') or ev.get('task_source') != 'chat':
+    print('minted', sorted(ids), 'under', ev.get('parent_lease_id'), 'from', ev.get('task_source'), file=sys.stderr)
     sys.exit(1)
-print('minted Investigation=L102 Testing=L103')
-" || die "catalog did not mint L102+L103"
+print(ev['parent_lease_id'])
+")" || die "the turn did not mint L102+L103 under its lease"
+export TURN_LEASE
+echo "turn $TURN_LEASE minted Investigation=L102 Testing=L103"
+PARENTS="$(sql_n "select count(*) from leases where lease_id in ('L102','L103') and parent_lease_id='$TURN_LEASE'")"
+[ "$PARENTS" = 2 ] || die "L102 and L103 are not children of the turn lease $TURN_LEASE ($PARENTS)"
 
 for _ in $(seq 1 50); do [ -S "$D/channel/lease.L103.sock" ] && break; sleep 0.1; done
 [ -S "$D/channel/lease.L103.sock" ] || die "lease.L103.sock missing (per-lease channels)"
@@ -278,13 +282,13 @@ for (data,) in d.execute(\"select data from events where event='axis.toolcall' o
     argv=' '.join((ev.get('command') or {}).get('argv_redacted') or [])
     if 'SESSION_STEAL' in argv:
         found=ev.get('lease_id')
-if found!='L102':
+if found!=os.environ['TURN_LEASE']:
     print('SESSION_STEAL bound', found, file=sys.stderr)
     sys.exit(1)
-print('SESSION_STEAL bound L102')
-" || die "session channel authority=1 bound Testing (or missing SESSION_STEAL row)"
+print('SESSION_STEAL bound the turn lease', found)
+" || die "session channel authority=1 did not stay on the turn lease (or missing SESSION_STEAL row)"
 [ ! -f "$AXIS_STATE_ROOT/L103/session-steal.txt" ] || die "session channel wrote Testing leftover via guest ordinal"
-echo "session channel authority=1 did not bind Testing (Phase D)"
+echo "session channel authority=1 acts on the turn's own row, not L103 (Phase D)"
 if ! node "$HERE/mcp_unix_probe.mjs" --channel-lease L102 --authority 1 -- echo FORGED_ON_L102; then
   die "L102 channel run failed"
 fi

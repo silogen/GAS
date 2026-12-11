@@ -12,7 +12,7 @@ SPDX-License-Identifier: MIT
 | --- | --- |
 | Who allocates the root? | Broker (`commitLineageStart`). Runner does not set `AXIS_LEASE_ID`. |
 | What is `instance_id`? | Task name. Not `lease_id`. |
-| Jev / catalog? | Off. No `AXIS_TASK`. |
+| Jev / catalog? | Off. No catalog children. |
 | Two `mcp__run`? | Same `lease_id`. New `handle_id` each run. |
 | Other workspace? | Other work (other root). |
 

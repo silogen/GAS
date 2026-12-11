@@ -23,13 +23,10 @@
 //                    reports why, instead of passing the host's older files
 //                    off as the agent's latest.
 //   send(paths, out) those files from the head, as frames.
-//                    Both are refused (409, work_ambiguous) while `outRefused()`
-//                    names a reason: with LEMON_CLASSIFY=off, more than one of
-//                    the session's catalog children may change files, so its
-//                    edits have no one head. And refused (409, work_tainted)
-//                    while `outTainted()` names one: a session changed the
-//                    work's files after it read outside content, and no
-//                    approver has cleared that taint (shared/work_taint.js).
+//                    Both are refused (409, work_tainted) while `outTainted()`
+//                    names a reason: a session changed the work's files after
+//                    it read outside content, and no approver has cleared that
+//                    taint (shared/work_taint.js).
 //   changes(base)    what a pull would bring that differs from lease `base`:
 //                    the list, a clipped diff and a digest (work_changes.js),
 //                    for the approver deciding on that taint, so not refused for it.
@@ -89,7 +86,7 @@ export class ProjectRefused extends Error {
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
- *   outRefused?: () => string | null, outTainted?: () => string | null,
+ *   outTainted?: () => string | null,
  *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
  *   onKept?: (kept: { path: string, reason: string }[]) => void,
  *   onReceived?: (work: string, dir: string) => void }} opts
@@ -104,7 +101,6 @@ export function createProjectDoor({
   log = () => {},
   env = process.env,
   now = Date.now,
-  outRefused = () => null,
   outTainted = () => null,
   onReceived = () => {},
 }) {
@@ -144,8 +140,6 @@ export function createProjectDoor({
 
   function needOut() {
     const work = need();
-    const why = outRefused();
-    if (why) throw new ProjectRefused("work_ambiguous", why);
     const tainted = outTainted();
     if (tainted) throw new ProjectRefused("work_tainted", tainted);
     return work;

@@ -38,7 +38,6 @@ async function withGateway(fn) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {
@@ -121,7 +120,7 @@ test("a turn that runs ReadOnly though no catalog row made it so says why after 
     await gw.classifyRequest(newTurn("look at the logs"));
     assert.match(
       await note(),
-      /^\[envelope ReadOnly: read-only workspace, no network; turn \d+: no turn classifier is set \(LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE\), so this turn is ReadOnly\]$/,
+      /^\[envelope ReadOnly: read-only workspace, no network; turn \d+: no turn classifier is set \(GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE\), so this turn is ReadOnly\]$/,
       "no classifier to ask",
     );
 

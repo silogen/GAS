@@ -118,7 +118,11 @@ connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/
 **DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. Keep `$DEFENSECLAW_HOME` on local
+disk: on an NFS home its audit store is slow enough that DefenseClaw misses
+GAS's 2000 ms limit and the connector refuses every command (the README's
+DefenseClaw paragraph names a directory that passes the permission check).
+The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
@@ -279,7 +283,7 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
-  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.amd.com'] \
+  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.example.com'] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -314,15 +318,38 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install; it still requires the pair, because the
-broker stays production. Before anything changes, the installer also checks
+broker stays production. A fresh install without `--profile`, run at a
+terminal, asks which of the two to install (Enter is production) and asks
+again on any other answer; without a terminal it is production. An upgrade
+reads the installed `gateway.env` using the same profile rules as a launch:
+`production` or `dev`, ignoring surrounding whitespace, with an unset
+profile treated as `dev`. If the file cannot be read, uses syntax outside
+the installer's single-line format, or contains an invalid profile, pass
+`--profile production` or `--profile dev`. Before anything changes, the installer also checks
 the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
+**Who serves the selector.** Lemonade takes no key, so any local process on
+the selector's port could otherwise see prompts and pick the turn's row. The
+installer records the uid listening on that port (from `/proc/net/tcp` and
+`tcp6`) as `AXIS_SELECTOR_UID`. The gateway asks the selector over a
+connection of its own, closed after the one request, and sends the prompt only
+once those tables show that uid owns the other end of that connection;
+otherwise the turn runs ReadOnly. Its model calls and Lemonade health probe to
+the same loopback port go the same way. Use a direct HTTP URL for the selector:
+its calls, model calls and the Lemonade health probe do not follow redirects
+while a uid is set. Start Lemonade (`systemctl start lemond`) before installing, or
+give `--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses an
+empty value, a uid with no account, GAS's own accounts, a desk user, and any
+login account (`UID_MIN` and up), so Lemonade needs its own system account, as
+its package sets up. The uid is required for the production LLM selector.
+A `--profile dev` install checks the port only with `--env GAS_SELECTOR=llm`.
+
 **Which catalog.** The profile says which controls hold; the catalog says
-which work waits for an approver. Every installed desk runs the production
-profile, and the operator picks the catalog with `--catalog`:
+which work waits for an approver. An installed gateway defaults to the
+production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
@@ -544,7 +571,7 @@ their own at the session door, without root and without restarting the
 gateway, which would end the session (`gateway/desk_mcp.js`):
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.amd.com/mcp --header Authorization
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.example.com/mcp --header Authorization
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs list
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs remove --name docs
 ```
@@ -599,9 +626,9 @@ held, and a desk server grants no envelope.
   DefenseClaw or an allowlist takes desk servers for the next start only.
 - **The allowlist.** Entries are `host`, `host:port` or `*.domain[:port]`,
   separated by commas or spaces. The scheme is always https and the port 443
-  unless named. `*.amd.com` matches one or more labels under `amd.com` on
-  label boundaries, not `amd.com` itself, so `evil.amd.com.evil.org` does
-  not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
+  unless named. `*.example.com` matches one or more labels under
+  `example.com` on label boundaries, not `example.com` itself, so
+  `evil.example.com.evil.org` does not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
   are compared lowercased, as punycode, without a trailing dot, and an IP
   address only when listed exactly.
 - **What DefenseClaw certifies.** At the add: the entry and the tool
@@ -801,10 +828,7 @@ every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
 sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
 reports it, instead of showing the host's older files as the agent's latest.
-With `LEMON_CLASSIFY=off`, where the catalog children `AXIS_TASK` minted run
-the calls, a pull brings the edits of the one child that may change files; when
-more than one may, a pull is refused (`work_ambiguous`), since none of them
-holds all of the work's edits. Resumed work keeps its
+Resumed work keeps its
 own files: `--project` with `--resume` (`gas claude --resume <root>
 --project DIR`) only brings edits out, into the checkout that started the
 work; another checkout is refused. `axis.project_in` and `axis.project_out` record

@@ -33,7 +33,7 @@ function flag(env, key) {
 }
 
 // Deterministic keyword classifier (a "Simple Jev" local fallback), used when
-// live JEV / a replay file is unavailable — e.g. LEMON_CLASSIFY_MODE=keyword.
+// live JEV / a replay file is unavailable — e.g. GAS_SELECTOR=keyword.
 // Maps prompt keywords to catalog labels and emits JEV-shaped noul scores, so
 // the same decideBroker + classifyTurnEnvelope governance path applies (e.g.
 // Remediation still require_approval). Not calibrated weights; deterministic.
@@ -90,8 +90,7 @@ function classifyMode(env) {
 }
 
 /** No classifier is configured: every turn fails closed to ReadOnly. Off a
- *  production profile with no GAS_SELECTOR (or LEMON_CLASSIFY_MODE),
- *  AXIS_JEV_REPLAY or JEV_LIVE. */
+ *  production profile with no GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE. */
 export function classifierUnset(env = process.env) {
   return classifyMode(env) === "" && !flag(env, "JEV_LIVE") && !flag(env, "AXIS_JEV_LIVE") && !String(env.AXIS_JEV_REPLAY || "").trim();
 }
