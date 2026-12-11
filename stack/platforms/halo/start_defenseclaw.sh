@@ -23,6 +23,8 @@
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
 # DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw),
+# DEFENSECLAW_OWNER (unset: the directory must be yours; install_service_accounts.sh,
+# which runs as root, sets gas-policy, whose directory it makes),
 # DC_AGENT_GATEWAY (off; on: also serve the agent-gateway hook route that
 # DEFENSECLAW_ROUTE=agent-gateway asks; DefenseClaw 1.0.6 and later, older
 # builds refuse the key).
@@ -47,6 +49,7 @@ set -uo pipefail
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HALO_DIR/env.sh"
 source "$HALO_DIR/versions.env"
+source "$HALO_DIR/netfs.sh"
 DC_PORT="${DC_PORT:-18970}"
 DC_GUARDRAIL_PORT="${DC_GUARDRAIL_PORT:-$((DC_PORT + 1))}"
 DC_RULE_PACK="${DC_RULE_PACK:-amd}"
@@ -139,21 +142,67 @@ except Exception as e:
 PY
 }
 
-# DefenseClaw refuses a data directory with any group- or other-writable
-# ancestor not owned by root.
+# DefenseClaw refuses a data directory with a group- or other-writable ancestor
+# unless root owns that ancestor and it has the sticky bit (like /tmp and
+# /var/tmp). A data directory that another user made is refused here too: in a
+# shared, writable parent such as /var/tmp anyone can create the name
+# /var/tmp/<you>-defenseclaw first, and DefenseClaw then fails to start without
+# saying who owns it. A directory on a network filesystem passes both checks
+# but not the next one: DefenseClaw keeps its audit store in it, and when that
+# is slow DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000
+# ms), and GAS refuses every command. That is a warning, not a refusal: GAS
+# does not enforce where the directory is, and a fast NFS server works.
+check_owner(){ # read-only
+  [ -d "$DEFENSECLAW_HOME" ] || return 0
+  local me expected="" link target bad owner
+  me="$(id -u)"
+  # install_service_accounts.sh runs as root and makes the directory for the
+  # gas-policy service: it names that user in DEFENSECLAW_OWNER. A name that is
+  # not a user, or a directory some other user owns, is refused.
+  if [ -n "${DEFENSECLAW_OWNER:-}" ]; then
+    expected="$(id -u "$DEFENSECLAW_OWNER" 2>/dev/null)" || expected=""
+  fi
+  # A symlink has an owner of its own, and the directory it points to another.
+  # Both must be acceptable: a link you made to someone else's directory, or a
+  # link someone else made to yours (which they can repoint), is refused.
+  # An owner that cannot be read is not an owner that is fine: refuse.
+  link="$(stat -c %u "$DEFENSECLAW_HOME" 2>/dev/null)" || link=""
+  target="$(stat -L -c %u "$DEFENSECLAW_HOME" 2>/dev/null)" || target=""
+  case "$link$target" in *[!0-9]*) link=""; esac
+  if [ -z "$link" ] || [ -z "$target" ]; then
+    echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME): cannot tell who owns it (stat failed), so setup refuses it. Check that it exists and that you can read its parent, or choose another path." >&2
+    return 2
+  fi
+  bad=""
+  for owner in "$link" "$target"; do
+    [ "$owner" = "$me" ] || { [ -n "$expected" ] && [ "$owner" = "$expected" ]; } || { bad="$owner"; break; }
+  done
+  [ -n "$bad" ] || return 0
+  local detail=""
+  [ "$link" = "$target" ] || detail=" (the symlink is uid $link's, the directory it points to is uid $target's)"
+  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $bad$detail, not to you (uid $me${DEFENSECLAW_OWNER:+, nor to DEFENSECLAW_OWNER=$DEFENSECLAW_OWNER}). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
+  return 2
+}
 check_perms(){ # read-only
-  local d
+  local d fs
+  check_owner || return 2
   if [ -d "$DEFENSECLAW_HOME" ]; then d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
   else d="$(dirname "$DEFENSECLAW_HOME")"; while [ ! -d "$d" ]; do d="$(dirname "$d")"; done; d="$(cd "$d" && pwd -P)"; fi
   while [ "$d" != / ]; do
-    if [ "$(stat -c %u "$d")" != 0 ] && [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
-      echo "DefenseClaw needs $d not group/other-writable: chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
+    if [ -n "$(find "$d" -maxdepth 0 -perm /022)" ] \
+      && { [ "$(stat -c %u "$d")" != 0 ] || [ -z "$(find "$d" -maxdepth 0 -perm -1000)" ]; }; then
+      echo "DefenseClaw needs $d not group/other-writable, unless root owns it and it has the sticky bit (like /var/tmp): chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
     fi
     d="$(dirname "$d")"
   done
+  if fs="$(netfs_type "$DEFENSECLAW_HOME")"; then
+    echo "warning: DEFENSECLAW_HOME ($DEFENSECLAW_HOME) is on a network filesystem ($fs). DefenseClaw's audit store is slow there, and when DefenseClaw answers after GAS's limit (DEFENSECLAW_TIMEOUT_MS, 2000 ms) GAS refuses every command. Put it on local disk, for example: mkdir -m 700 /var/tmp/\$USER-defenseclaw, then DEFENSECLAW_HOME=/var/tmp/\$USER-defenseclaw (/var/tmp is root-owned with the sticky bit, which the permission check accepts). Make the directory yourself first: setup refuses one that another user created." >&2
+  fi
+  return 0
 }
 preflight(){
   umask 077
+  check_owner || exit 2
   mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
   check_perms
 }
@@ -285,7 +334,13 @@ if [ "${1:-}" = "--smoke" ]; then
   echo "  git push --force origin main -> ${force:-<no answer>}  (AMD pack, held when DC_HILT=true)"
   want_force=alert; [ "$DC_HILT" = true ] && want_force=confirm
   [ "$safe" = allow ] && [ "$key" = block ] && [ "$ledger" = block ] && [ "$force" = "$want_force" ] \
-    || { echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2; exit 1; }
+    || {
+      echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2
+      if [ -z "$safe" ] || [ -z "$key" ] || [ -z "$ledger" ] || [ -z "$force" ]; then
+        echo "  at least one call got no answer (it timed out or was refused; log: $LOG). A DEFENSECLAW_HOME on a network filesystem is a common cause: see --check-perms." >&2
+      fi
+      exit 1
+    }
   echo "  DEFENSECLAW OK"; exit 0
 fi
 
