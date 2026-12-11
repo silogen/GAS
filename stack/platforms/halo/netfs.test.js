@@ -46,6 +46,12 @@ for a in "$@"; do
   fi
   if [ "$a" = "%u" ] && [ -n "$FAKE_OWNED" ]; then
     case "$last" in "$FAKE_OWNED"*)
+      # FAKE_STAT_FAIL: the lookup of the link (link) or of its target (target)
+      # fails, or the target's prints nothing and succeeds (target-empty).
+      isL=0; for l in "$@"; do [ "$l" = "-L" ] && isL=1; done
+      [ "$FAKE_STAT_FAIL" = link ] && [ "$isL" = 0 ] && exit 1
+      [ "$FAKE_STAT_FAIL" = target ] && [ "$isL" = 1 ] && exit 1
+      [ "$FAKE_STAT_FAIL" = target-empty ] && [ "$isL" = 1 ] && exit 0
       # stat -L follows a symlink to its target, whose owner can differ.
       for l in "$@"; do [ "$l" = "-L" ] && [ -n "$FAKE_TARGET_UID" ] && { echo "$FAKE_TARGET_UID"; exit 0; }; done
       echo "\${FAKE_UID:-12345}"; exit 0 ;; esac
@@ -105,7 +111,7 @@ test("netfs_type says nothing, rather than stopping an install, when the type ca
 
 // A parent mode of 0o777 is writable without the sticky bit, 0o1777 is /tmp's.
 // uid is who the shim says owns the fixture; makeHome creates DEFENSECLAW_HOME.
-function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, serviceUid, targetUid } = {}) {
+function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, serviceUid, targetUid, statFail } = {}) {
   const dir = scratch(t);
   const parent = join(dir, "parent");
   mkdirSync(parent, { recursive: true });
@@ -126,6 +132,7 @@ function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, servi
     FAKE_OWNED: dir,
     ...(uid === undefined ? {} : { FAKE_UID: String(uid) }),
     ...(targetUid === undefined ? {} : { FAKE_TARGET_UID: String(targetUid) }),
+    ...(statFail === undefined ? {} : { FAKE_STAT_FAIL: statFail }),
     ...(owner === undefined ? {} : { DEFENSECLAW_OWNER: owner, FAKE_ID_USER: "gas-policy", FAKE_ID_UID: String(serviceUid) }),
     TMPDIR: "",
   };
@@ -215,6 +222,15 @@ test("start_defenseclaw.sh --check-perms refuses a symlink another user made to 
 test("start_defenseclaw.sh --check-perms accepts a symlink to your own directory", { skip }, (t) => {
   const r = checkPerms(t, "ext2/ext3", { uid: process.getuid(), targetUid: process.getuid() });
   assert.equal(r.status, 0, r.stderr);
+});
+
+// An owner that cannot be read must not pass: an empty answer is no answer.
+test("start_defenseclaw.sh --check-perms refuses a data directory whose owner it cannot read", { skip }, (t) => {
+  for (const statFail of ["link", "target", "target-empty"]) {
+    const r = checkPerms(t, "ext2/ext3", { uid: process.getuid(), makeHome: true, statFail });
+    assert.equal(r.status, 2, `${statFail}: ${r.stderr}`);
+    assert.match(r.stderr, /cannot tell who owns it/, statFail);
+  }
 });
 
 test("install_service_accounts.sh names gas-policy as the owner when it writes DefenseClaw's config as root", { skip }, () => {

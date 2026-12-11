@@ -165,7 +165,14 @@ check_owner(){ # read-only
   # A symlink has an owner of its own, and the directory it points to another.
   # Both must be acceptable: a link you made to someone else's directory, or a
   # link someone else made to yours (which they can repoint), is refused.
-  link="$(stat -c %u "$DEFENSECLAW_HOME")"; target="$(stat -L -c %u "$DEFENSECLAW_HOME")"
+  # An owner that cannot be read is not an owner that is fine: refuse.
+  link="$(stat -c %u "$DEFENSECLAW_HOME" 2>/dev/null)" || link=""
+  target="$(stat -L -c %u "$DEFENSECLAW_HOME" 2>/dev/null)" || target=""
+  case "$link$target" in *[!0-9]*) link=""; esac
+  if [ -z "$link" ] || [ -z "$target" ]; then
+    echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME): cannot tell who owns it (stat failed), so setup refuses it. Check that it exists and that you can read its parent, or choose another path." >&2
+    return 2
+  fi
   bad=""
   for owner in "$link" "$target"; do
     [ "$owner" = "$me" ] || { [ -n "$expected" ] && [ "$owner" = "$expected" ]; } || { bad="$owner"; break; }
