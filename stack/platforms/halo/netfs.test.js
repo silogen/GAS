@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -45,7 +45,10 @@ for a in "$@"; do
     echo "$FAKE_FS_TYPE"; exit 0
   fi
   if [ "$a" = "%u" ] && [ -n "$FAKE_OWNED" ]; then
-    case "$last" in "$FAKE_OWNED"*) echo "\${FAKE_UID:-12345}"; exit 0 ;; esac
+    case "$last" in "$FAKE_OWNED"*)
+      # stat -L follows a symlink to its target, whose owner can differ.
+      for l in "$@"; do [ "$l" = "-L" ] && [ -n "$FAKE_TARGET_UID" ] && { echo "$FAKE_TARGET_UID"; exit 0; }; done
+      echo "\${FAKE_UID:-12345}"; exit 0 ;; esac
   fi
 done
 exec ${real} "$@"
@@ -102,12 +105,17 @@ test("netfs_type says nothing, rather than stopping an install, when the type ca
 
 // A parent mode of 0o777 is writable without the sticky bit, 0o1777 is /tmp's.
 // uid is who the shim says owns the fixture; makeHome creates DEFENSECLAW_HOME.
-function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, serviceUid } = {}) {
+function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, serviceUid, targetUid } = {}) {
   const dir = scratch(t);
   const parent = join(dir, "parent");
   mkdirSync(parent, { recursive: true });
   if (parentMode !== undefined) chmodSync(parent, parentMode);
   if (makeHome) mkdirSync(join(parent, "dc"), { mode: 0o700 });
+  // targetUid: DEFENSECLAW_HOME is a symlink (uid) to a directory that uid owns.
+  if (targetUid !== undefined) {
+    mkdirSync(join(parent, "real"), { mode: 0o700 });
+    symlinkSync(join(parent, "real"), join(parent, "dc"));
+  }
   const env = {
     HOME: dir,
     NVM_DIR: join(dir, "no-nvm"),
@@ -117,6 +125,7 @@ function checkPerms(t, fsType, { parentMode, uid, makeHome = false, owner, servi
     FAKE_FS_TYPE: fsType,
     FAKE_OWNED: dir,
     ...(uid === undefined ? {} : { FAKE_UID: String(uid) }),
+    ...(targetUid === undefined ? {} : { FAKE_TARGET_UID: String(targetUid) }),
     ...(owner === undefined ? {} : { DEFENSECLAW_OWNER: owner, FAKE_ID_USER: "gas-policy", FAKE_ID_UID: String(serviceUid) }),
     TMPDIR: "",
   };
@@ -188,6 +197,24 @@ test("start_defenseclaw.sh --check-perms refuses, rather than skips, a DEFENSECL
   const r = checkPerms(t, "ext2/ext3", { uid: svc, makeHome: true, owner: "no-such-user", serviceUid: svc });
   assert.equal(r.status, 2, r.stderr);
   assert.match(r.stderr, /nor to DEFENSECLAW_OWNER=no-such-user/);
+});
+
+// stat reports a symlink's own owner, not its target's. DEFENSECLAW_HOME may be
+// a link, and DefenseClaw writes where it points.
+test("start_defenseclaw.sh --check-perms refuses a symlink you made to a directory another user owns", { skip }, (t) => {
+  const r = checkPerms(t, "ext2/ext3", { uid: process.getuid(), targetUid: process.getuid() + 1 });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /the symlink is uid \d+'s, the directory it points to is uid \d+'s/);
+});
+
+test("start_defenseclaw.sh --check-perms refuses a symlink another user made to your directory", { skip }, (t) => {
+  const r = checkPerms(t, "ext2/ext3", { uid: process.getuid() + 1, targetUid: process.getuid() });
+  assert.equal(r.status, 2, r.stderr);
+});
+
+test("start_defenseclaw.sh --check-perms accepts a symlink to your own directory", { skip }, (t) => {
+  const r = checkPerms(t, "ext2/ext3", { uid: process.getuid(), targetUid: process.getuid() });
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test("install_service_accounts.sh names gas-policy as the owner when it writes DefenseClaw's config as root", { skip }, () => {

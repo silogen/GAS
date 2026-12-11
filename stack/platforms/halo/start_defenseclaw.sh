@@ -154,16 +154,26 @@ PY
 # does not enforce where the directory is, and a fast NFS server works.
 check_owner(){ # read-only
   [ -d "$DEFENSECLAW_HOME" ] || return 0
-  local owner expected=""; owner="$(stat -c %u "$DEFENSECLAW_HOME")"
-  [ "$owner" = "$(id -u)" ] && return 0
+  local me expected="" link target bad owner
+  me="$(id -u)"
   # install_service_accounts.sh runs as root and makes the directory for the
   # gas-policy service: it names that user in DEFENSECLAW_OWNER. A name that is
   # not a user, or a directory some other user owns, is refused.
   if [ -n "${DEFENSECLAW_OWNER:-}" ]; then
     expected="$(id -u "$DEFENSECLAW_OWNER" 2>/dev/null)" || expected=""
-    [ -n "$expected" ] && [ "$owner" = "$expected" ] && return 0
   fi
-  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $owner, not to you (uid $(id -u)${DEFENSECLAW_OWNER:+, nor to DEFENSECLAW_OWNER=$DEFENSECLAW_OWNER}). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
+  # A symlink has an owner of its own, and the directory it points to another.
+  # Both must be acceptable: a link you made to someone else's directory, or a
+  # link someone else made to yours (which they can repoint), is refused.
+  link="$(stat -c %u "$DEFENSECLAW_HOME")"; target="$(stat -L -c %u "$DEFENSECLAW_HOME")"
+  bad=""
+  for owner in "$link" "$target"; do
+    [ "$owner" = "$me" ] || { [ -n "$expected" ] && [ "$owner" = "$expected" ]; } || { bad="$owner"; break; }
+  done
+  [ -n "$bad" ] || return 0
+  local detail=""
+  [ "$link" = "$target" ] || detail=" (the symlink is uid $link's, the directory it points to is uid $target's)"
+  echo "DEFENSECLAW_HOME ($DEFENSECLAW_HOME) belongs to uid $bad$detail, not to you (uid $me${DEFENSECLAW_OWNER:+, nor to DEFENSECLAW_OWNER=$DEFENSECLAW_OWNER}). Someone else may have created it first. Choose another path, or ask its owner to remove it; create your own with: mkdir -m 700 <path>" >&2
   return 2
 }
 check_perms(){ # read-only
