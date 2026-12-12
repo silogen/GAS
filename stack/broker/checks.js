@@ -42,8 +42,10 @@ function refuse(reason) {
 /**
  * The lease row, refused unless it and every ancestor are ACTIVE. Rows are
  * read checked against the authority log: one that disagrees is not there.
+ * With `now`, each one's deadline is also checked against it, so a lease
+ * past its expiry that the sweep has not yet marked EXPIRED is refused too.
  */
-export function liveLease(sink, lease_id) {
+export function liveLease(sink, lease_id, { now = null } = {}) {
   const store = sink.leases?.();
   if (!store) return { ok: false, reason: "store_unavailable", row: null };
   const read = (id) => (typeof store.getVerified === "function" ? store.getVerified(id) : store.get(id)) ?? null;
@@ -53,6 +55,9 @@ export function liveLease(sink, lease_id) {
   for (let depth = 0; ; depth += 1) {
     if (at.state !== LEASE_STATE.ACTIVE) {
       return { ok: false, reason: at === row ? "lease_not_active" : "parent_not_active", row };
+    }
+    if (now != null && at.expiry != null && Number(at.expiry) <= now) {
+      return { ok: false, reason: at === row ? "lease_expired" : "parent_expired", row };
     }
     if (!at.parent_lease_id) return { ok: true, reason: null, row };
     if (depth >= MAX_LINEAGE_DEPTH) return { ok: false, reason: "lineage_too_deep", row };

@@ -1241,8 +1241,9 @@ one `refused` row per call that did not. `subagent` carries:
   `tool_use_id`, `inherited_taint` (the delegating session's `taint_id`, or
   `null`), the `harness`'s name, `timeout_ms` and `deadline_ms` (epoch ms).
 - **end:** `session`, `lease_id`, `depth`, `outcome` (`answered` \| `failed` \|
-  `timed_out` \| `revoked` (also one that answered after its lease or any
-  lease above it was revoked: its changes are not delivered) \| `cancelled` \|
+  `timed_out` \| `revoked` (also one that answered, but whose lease or any
+  lease above it was revoked or past its expiry by the time its changes would
+  be delivered: they are not) \| `cancelled` \|
   `stopped` (the delegating session ended) \| `harness_failed`), `exit_code`, `signal`, `duration_ms`,
   `tool_calls` (the subagent's `run` calls), `answer_digest`, `answer_chars`,
   `truncated`, `tainted` (the reasons its own reads tainted it, which taint the
@@ -1459,7 +1460,8 @@ installed), and:
   `no_pin`, `no_registry_lease`, `read_only_turn`, `restore_needs_approval`,
   `restore_file_gone`, `restore_changed`, `restore_unpinned`, `lease_revoked`
   when the registry lease or the turn's, or any lease above either, was
-  revoked or expired by the receipt or the drop into the turn's inbox) and
+  revoked or past its expiry at the receipt, the drop, or, for npm, before
+  the fetch after the last approval or the delivery into the turn's inbox) and
   `message`.
 - For an npm row (`shared/registry/npm_hop.js`), the `done` row has
   `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it

@@ -3366,11 +3366,12 @@ export function createUnifiedGateway({
     }
     const answer = String(ran?.stdout ?? "").trim();
     // The poll above samples once a second and only the sub-agent's own row:
-    // a revoke of it or of any lease above it after its last poll must still
-    // stop its changes reaching this turn.
-    const outcome =
+    // a revoke or expiry of it or of any lease above it after its last poll
+    // must still stop its changes reaching this turn, up to the delivery.
+    const stillLive = () => liveLease(sink, lease, { now: Date.now() / 1000 }).ok;
+    let outcome =
       ran?.code === 0 && !ran.timedOut && !ran.aborted
-        ? liveLease(sink, lease).ok
+        ? stillLive()
           ? "answered"
           : "revoked"
         : ran?.aborted === "lease_revoked"
@@ -3395,6 +3396,12 @@ export function createUnifiedGateway({
         if (lastDir) changes = changesBetween(before, treeManifest(lastDir));
         if (hasChanges(changes)) {
           if (sandboxing.executor) await sandboxing.executor.syncLease(parentLease);
+          if (!stillLive()) {
+            outcome = "revoked";
+            changes = null;
+          }
+        }
+        if (hasChanges(changes)) {
           changedHere = changedSince(parentDir, before, changes);
           delivered = deliverChanges({
             stateRoot,

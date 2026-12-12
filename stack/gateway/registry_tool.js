@@ -405,7 +405,7 @@ export function createRegistryTool({
     // anything reaches the turn's workspace.
     const stillLive = () => {
       for (const id of new Set([found.leaseId, turn.leaseId])) {
-        if (!live(sink.leases?.()?.get?.(id)) || !liveLease(sink, id).ok) {
+        if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok) {
           throw refuse("lease_revoked", "a lease this install runs under was revoked or expired while it waited, so nothing is fetched or delivered");
         }
       }
@@ -424,6 +424,7 @@ export function createRegistryTool({
       quarantine,
       consult,
       approve: restore ? async (request) => carried(request, registry) : (request) => approve(request, registry),
+      stillLive,
       receipt: async (summary) => {
         stillLive();
         const id = randomUUID();

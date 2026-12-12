@@ -274,6 +274,35 @@ test("the delegating turn revoked after the subagent's last call, before it answ
   );
 });
 
+test("in a session sandbox, the delegating turn revoked while its files sync back for delivery: none of the subagent's changes come back", async () => {
+  const at = {};
+  // The subagent's own sync back comes after its last call; the turn's next
+  // one is the sync before delivery, and the revoke lands in it.
+  const onSyncBack = (path) => {
+    if (!at.turn) return;
+    if (!path.endsWith(at.turn)) at.armed = true;
+    else if (at.armed) {
+      at.armed = false;
+      at.revoked = at.sink.applyLeaseCommand({ command_id: `revoke:${at.turn}`, op: LEASE_OP.revoke, lease_id: at.turn }).ok;
+    }
+  };
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      Object.assign(at, { sink: gw.sink, turn: gw.identity.turnLeaseId });
+      const out = await gw.delegate("run the tests RUN<<write app.py v2>>");
+      assert.equal(at.revoked, true, "the revoke landed in the sync before delivery");
+      assert.equal(out.outcome, "revoked", out.text);
+      assert.equal(out.changes, null);
+      assert.equal(rows("axis.subagent.end")[0].subagent.outcome, "revoked");
+      const inbox = join(env.AXIS_STATE_ROOT, at.turn, "inbox");
+      assert.deepEqual(existsSync(inbox) ? readdirSync(inbox) : [], [], "nothing was delivered to the turn");
+    },
+    { sandboxed: true, onSyncBack },
+  );
+});
+
 test("in a session sandbox, a subagent starts from the delegating turn's files that are still only in the sandbox", async () => {
   await withDelegation(
     async ({ gw, env, post, rows }) => {

@@ -41,8 +41,9 @@ export const fileExec = async (command, { cwd }) => {
 };
 /** A session-sandbox helper whose sandboxes keep their own copy of each
  *  imported lease directory, running fileExec there: a file a command writes
- *  reaches the host only when it is synced back. */
-export function emulatedHelper(stateRoot) {
+ *  reaches the host only when it is synced back. `onSyncBack(path)` runs
+ *  before each sync back. */
+export function emulatedHelper(stateRoot, { onSyncBack = () => {} } = {}) {
   const disks = mkdtempSync(join(tmpdir(), "delegate-vm-"));
   let n = 0;
   const create = async () => {
@@ -54,6 +55,7 @@ export function emulatedHelper(stateRoot) {
       importPath: async (path) => cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true }),
       exec: ({ command, cwd }) => fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) }),
       syncBack: async ({ path, keep }) => {
+        await onSyncBack(path);
         const host = join(stateRoot, path);
         const fresh = `${host}.sync`;
         cpSync(join(disk, path), fresh, { recursive: true });
@@ -108,7 +110,7 @@ export function deskDoor(dir, desk) {
   };
 }
 
-export async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null, sandboxed = false } = {}) {
+export async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null, sandboxed = false, onSyncBack } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
   const door = desk ? deskDoor(dir, desk) : null;
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
@@ -139,7 +141,7 @@ export async function withDelegation(fn, { env: extra = {}, exec = echoExec, des
     ...(sandboxed ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...extra,
   };
-  const helper = sandboxed ? emulatedHelper(env.AXIS_STATE_ROOT) : null;
+  const helper = sandboxed ? emulatedHelper(env.AXIS_STATE_ROOT, { onSyncBack }) : null;
   const gw = createUnifiedGateway({
     env,
     // An injected exec runs in place of the sandbox.

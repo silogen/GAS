@@ -301,9 +301,11 @@ test("the policy authority: no answer refuses; an alert holds the request for th
   );
 });
 
-test("a lease revoked while the approver decides, the install's own or one above the turn: refused, nothing fetched or delivered", async () => {
+test("a lease revoked or past its expiry while the approver decides, the install's own or one above the turn: refused, nothing fetched or delivered", async () => {
   const revoke = (id) => (leases) => leases.set(id, { ...leases.get(id), state: "REVOKED" });
-  for (const id of ["L-dep", "L-turn", "L-root"]) {
+  // Still ACTIVE: the expiry sweep has not run.
+  const expire = (id) => (leases) => leases.set(id, { ...leases.get(id), expiry: Date.now() / 1000 - 1 });
+  for (const [id, end] of ["L-dep", "L-turn", "L-root"].flatMap((id) => [[id, revoke], [id, expire]])) {
     await world(
       async ({ tool, rows, idx, approvals }) => {
         assert.match(await tool.installPackages({ packages: ["requests"] }), /revoked or expired while it waited, so nothing is fetched or delivered/, id);
@@ -317,7 +319,7 @@ test("a lease revoked while the approver decides, the install's own or one above
           ["L-root", { lease_id: "L-root", state: "ACTIVE", egress: [] }],
           ["L-turn", { lease_id: "L-turn", parent_lease_id: "L-root", state: "ACTIVE", envelope: "ExecuteLocal", egress: [] }],
         ],
-        onApprove: revoke(id),
+        onApprove: end(id),
       },
     );
   }
