@@ -993,7 +993,10 @@ of the sorted paths), never names or content.
   `files`, `digest`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason`
   (`session_tainted`, `tainted`: the staging was changed under taint,
-  `conflict`, `missing_content`), `generation`, `files`, `digest`.
+  `conflict`, `missing_content`, or `lease_revoked` with `not_live`: `turn`
+  when the agent's turn lease is no longer live, `work` when the work was
+  revoked), `generation`, `files`, `digest`. An agent's `adopt` while its turn
+  lease is not live is refused with no event.
 - `axis.staging.park`: the session ended (`reason` `session_end`) with changes
   no release took: `staging_id`, `turn` (the last turn that carried it on),
   `files`, `digest`. A later turn of the same session carries the staging on,

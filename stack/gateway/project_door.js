@@ -39,9 +39,10 @@
 // The head is the lease the work's next turn would be seeded from
 // (tool_plane/workspace_seed.js): the head pointer, else the work-root.
 // With GAS_TURN_STAGING=on, once the work has a staged head (`stagedHead`,
-// gateway/staging_plane.js), it is that head's tree, which only a release
-// moves: the manifest names the work-root as its lease_id and adds the head's
-// generation, and a receive is refused (work_started). Each
+// gateway/staging_plane.js), it is that head, which only a release moves:
+// the manifest names the work-root as its lease_id and adds the head's
+// generation, a send of that generation reads its files by content (never a
+// tree a later release changes), and a receive is refused (work_started). Each
 // receive, send and receipt is recorded (axis.project_in, axis.project_out,
 // axis.project_landed) with counts and digests of names, sizes and hashes,
 // never content.
@@ -94,7 +95,9 @@ export class ProjectRefused extends Error {
  *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
  *   onKept?: (kept: { path: string, reason: string }[]) => void,
  *   onReceived?: (work: string, dir: string) => void,
- *   stagedHead?: ((work: string) => { dir: string, generation: number, files: Record<string, { sha256: string, size: number, exec: boolean }> } | null) | null }} opts
+ *   stagedHead?: ((work: string) => { generation: number, files: Record<string, { sha256: string, size: number, exec: boolean }>,
+ *     at: (generation: number) => Record<string, { sha256: string, size: number, exec: boolean }> | null,
+ *     objectPath: (sha256: string) => string } | null) | null }} opts
  */
 export function createProjectDoor({
   stateRoot,
@@ -149,6 +152,22 @@ export function createProjectDoor({
     const tainted = outTainted();
     if (tainted) throw new ProjectRefused("work_tainted", tainted);
     return work;
+  }
+
+  /** The staged head's manifest a send reads: of `generation`, the one the
+   *  pull's manifest named, else the head's now. Null without a staged head. */
+  function stagedFiles(work, generation) {
+    const staged = stagedHead?.(work);
+    if (!staged) return null;
+    if (generation === undefined || generation === null) return staged;
+    const files = staged.at(generation);
+    if (!files) throw new ProjectRefused("generation_gone", `the work's head has no generation ${generation}`);
+    return { ...staged, generation, files };
+  }
+
+  /** Before a send answers: refused as the send would be. */
+  function outReady({ generation } = {}) {
+    stagedFiles(needOut(), generation);
   }
 
   async function receive(readable) {
@@ -278,7 +297,7 @@ export function createProjectDoor({
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
-    for (const [rel, { size, mtimeMs, ino }] of listed.files) {
+    for (const [rel, { size, mtimeMs, ino, exec }] of listed.files) {
       const key = `${lease}\0${rel}`;
       const stamp = `${size}:${mtimeMs}:${ino}`;
       let f = facts.get(key);
@@ -289,7 +308,7 @@ export function createProjectDoor({
         facts.set(key, f);
       }
       seen.add(key);
-      files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
+      files[rel] = { sha256: f.sha256, size: f.size, exec };
     }
     for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
     const paths = offered.get(work) ?? new Set();
@@ -311,12 +330,13 @@ export function createProjectDoor({
     return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });
   }
 
-  async function send(paths, out) {
+  async function send(paths, out, { generation } = {}) {
     const work = needOut();
-    const staged = stagedHead?.(work);
+    const staged = stagedFiles(work, generation);
     const lease = staged ? work : headOf(work);
     const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p) && (!staged || Object.hasOwn(staged.files, p)));
-    const sent = await writeFrames(out, staged ? staged.dir : workspacePath(root, lease), rels);
+    const from = staged ? (rel) => ({ path: staged.objectPath(staged.files[rel].sha256), exec: Boolean(staged.files[rel].exec) }) : null;
+    const sent = await writeFrames(out, staged ? null : workspacePath(root, lease), rels, { from });
     if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
     return sent;
   }
@@ -364,5 +384,5 @@ export function createProjectDoor({
     return { ok: true };
   }
 
-  return { receive, manifest, changes, send, landed, workRoot, headOf, outReady: needOut };
+  return { receive, manifest, changes, send, landed, workRoot, headOf, outReady };
 }

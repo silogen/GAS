@@ -488,7 +488,13 @@ call of that lease. Dependencies, caches, build output (`node_modules`,
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
-agent checks and releases again) or `conflict` (nothing lands). While the
+agent checks and releases again) or `conflict` (nothing lands). Each release
+publishes a new generation that does not change afterwards, and a pull reads
+the files of the generation its manifest named, even if a release lands
+meanwhile. The agent releases and adopts only while its turn's lease is
+live; after the turn or session ended the developer can still release, but
+once the work is revoked (an approver's stop) its staging can only be
+discarded (`lease_revoked`). While the
 session is tainted no release lands, the agent's or the developer's, until an
 approver clears the taint; a staging changed under taint can only be
 discarded for now, and the refusal says so to both. A staging

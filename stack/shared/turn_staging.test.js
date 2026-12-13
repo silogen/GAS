@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -31,6 +31,12 @@ const write = (d, rel, text) => {
   writeFileSync(join(d, rel), text);
 };
 
+/** What a pull of `generation` (the head's, by default) reads at `rel`, or null. */
+const headText = (store, rel, generation = store.head().generation) => {
+  const f = store.generationFiles(generation)?.[rel];
+  return f ? readFileSync(store.objectPath(f.sha256), "utf8") : null;
+};
+
 test("selected: work files only, never the lease's own outputs, credentials or .gas-* names", () => {
   for (const rel of ["src/a.js", "README.md", "build.gradle", "docs/build/x.md"]) assert.equal(selected(rel), true, rel);
   for (const rel of [
@@ -51,7 +57,7 @@ test("head from a lease's copy, staging from the head, commit, then release move
   const head = store.initHead(l1);
   assert.equal(head.generation, 0);
   assert.deepEqual(Object.keys(head.files).sort(), ["a.txt", "src/b.js"]);
-  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "one\n");
+  assert.equal(headText(store, "a.txt"), "one\n");
 
   const st = store.open({ session: "s", turn: 1 });
   const have = await scanSelected(l1);
@@ -69,8 +75,8 @@ test("head from a lease's copy, staging from the head, commit, then release move
   assert.equal(r.outcome, "released");
   assert.equal(r.generation, 1);
   assert.equal(store.head().generation, 1);
-  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "two\n");
-  assert.equal(existsSync(join(store.headTree, "src/b.js")), false);
+  assert.equal(headText(store, "a.txt"), "two\n");
+  assert.equal(headText(store, "src/b.js"), null);
   assert.equal(store.release(st.id).outcome, "nothing_to_release");
 });
 
@@ -122,8 +128,8 @@ test("release after the head moved: other paths come in (stale_base), the same p
   const again = store.release(s2.id);
   assert.equal(again.outcome, "released");
   assert.equal(again.generation, 2);
-  assert.equal(readFileSync(join(store.headTree, "b.txt"), "utf8"), "b2\n");
-  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "a1\n");
+  assert.equal(headText(store, "b.txt"), "b2\n");
+  assert.equal(headText(store, "a.txt"), "a1\n");
 
   const s3 = store.open({ session: "s3", turn: 1 });
   const s4 = store.open({ session: "s4", turn: 1 });
@@ -142,8 +148,53 @@ test("release after the head moved: other paths come in (stale_base), the same p
   assert.equal(conflict.outcome, "conflict");
   assert.deepEqual(conflict.files, ["a.txt"]);
   assert.equal(store.head().generation, 3);
-  assert.equal(readFileSync(join(store.headTree, "a.txt"), "utf8"), "three\n");
+  assert.equal(headText(store, "a.txt"), "three\n");
   assert.equal(store.get(s4.id).base_generation, 2);
+});
+
+test("a release that fails leaves the head as it was, and every generation reads as it was released", async (t) => {
+  const { dir, lease, store } = world(t);
+  const l1 = lease("l1", { "lib/util.js": "u\n", "lib/more.js": "m\n", "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  // A directory becomes a file of the same name.
+  rmSync(join(l1, "lib"), { recursive: true });
+  write(l1, "lib", "now a file\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+
+  const next = join(dir, "state.staging", "w1", "generations", "1.json");
+  mkdirSync(join(next, "in the way"), { recursive: true });
+  assert.throws(() => store.release(st.id));
+  assert.equal(store.head().generation, 0, "the head did not move");
+  assert.deepEqual(Object.keys(store.head().files).sort(), ["a.txt", "lib/more.js", "lib/util.js"]);
+  assert.equal(headText(store, "lib/util.js"), "u\n", "generation 0 still reads whole");
+
+  rmSync(next, { recursive: true });
+  const r = store.release(st.id);
+  assert.deepEqual([r.outcome, r.generation], ["released", 1]);
+  assert.equal(headText(store, "lib"), "now a file\n");
+  assert.equal(headText(store, "lib/util.js"), null);
+  assert.equal(headText(store, "lib/util.js", 0), "u\n", "a pull of generation 0 reads it as it was, after the release");
+  assert.equal(store.generationFiles(2), null, "a generation the head never had");
+  assert.equal(store.generationFiles(-1), null);
+});
+
+test("a change of the exec bit alone commits and releases, with a scan cache that saw the file before", { skip: process.platform === "win32" && "no exec bit" }, async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { "run.sh": "echo hi\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const cache = new Map();
+  const have = await scanSelected(l1, cache);
+  assert.equal(have["run.sh"].exec, false);
+  chmodSync(join(l1, "run.sh"), 0o755);
+  const after = await scanSelected(l1, cache);
+  assert.equal(after["run.sh"].exec, true, "the file's mode now, not the cached one");
+  assert.deepEqual(store.commit(st.id, { lease: "l1", dir: l1, have, now: after }).committed, ["run.sh"]);
+  const r = store.release(st.id);
+  assert.deepEqual([r.outcome, r.files], ["released", ["run.sh"]]);
+  assert.equal(store.head().files["run.sh"].exec, true);
 });
 
 test("a tainted staging is not released", async (t) => {

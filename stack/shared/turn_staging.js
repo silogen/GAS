@@ -5,10 +5,13 @@
 // A work's head and each turn's staging (GAS_TURN_STAGING=on,
 // gateway/staging_plane.js).
 //
-// The head is what the developer pulls: a generation, a manifest
-// { rel: { sha256, size, exec } } and the files themselves under head/tree.
-// It moves only when a staging is released onto it, and each release adds
-// one to the generation.
+// The head is what the developer pulls: a generation and a manifest
+// { rel: { sha256, size, exec } } of content under objects/. It moves only
+// when a staging is released onto it, and each release adds one to the
+// generation. A generation is never changed once written: its manifest is
+// kept under generations/, and the head moves by one rename of state.json,
+// so a release that fails leaves the head as it was, and a pull reads the
+// generation it was shown, by content, whatever was released meanwhile.
 //
 // A staging is one turn's copy: the head's manifest it started from (base,
 // base_generation) and its own (files). Content lives once, by sha256, under
@@ -28,7 +31,8 @@
 // outputs below (dependencies, caches, build output). Those stay in the lease.
 //
 // On disk, beside the state root (never in a lease):
-//   <root>/<work>/head/state.json, head/tree/   the head
+//   <root>/<work>/head/state.json               the head
+//   <root>/<work>/generations/<n>.json          each generation's manifest
 //   <root>/<work>/turns/<id>.json               each staging
 //   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
 //   <root>/<work>/refused/<id>.json             a refused commit's versions
@@ -113,13 +117,14 @@ export function pathsDigest(paths) {
 /**
  * The selected regular files below `dir`, never through a link, as a
  * manifest. `cache` (a Map) keeps hashes by size, mtime and inode, so a
- * rescan reads only what changed.
+ * rescan reads only what changed; the exec bit is always the file's now, as
+ * a chmod changes none of those.
  */
 export async function scanSelected(dir, cache = new Map()) {
   const listed = await scanTreeAsync(dir, { keep: (rel, isDir) => selected(rel, isDir), skipTop: LEASE_OWN, facts: false });
   const files = {};
   const seen = new Set();
-  for (const [rel, { size, mtimeMs, ino }] of listed.files) {
+  for (const [rel, { size, mtimeMs, ino, exec }] of listed.files) {
     const stamp = `${size}:${mtimeMs}:${ino}`;
     let f = cache.get(rel);
     if (f?.stamp !== stamp) {
@@ -129,7 +134,7 @@ export async function scanSelected(dir, cache = new Map()) {
       cache.set(rel, f);
     }
     seen.add(rel);
-    files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
+    files[rel] = { sha256: f.sha256, size: f.size, exec };
   }
   for (const rel of cache.keys()) if (!seen.has(rel)) cache.delete(rel);
   return files;
@@ -183,7 +188,10 @@ export function safeTarget(root, rel) {
 export function createStagingStore({ root, work, now = Date.now }) {
   const base = join(root, work);
   const headPath = join(base, "head", "state.json");
-  const headTree = join(base, "head", "tree");
+  const generationPath = (n) => {
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error(`not a generation: ${n}`);
+    return join(base, "generations", `${n}.json`);
+  };
   const turnPath = (id) => {
     if (!ID.test(String(id))) throw new Error(`not a staging id: ${id}`);
     return join(base, "turns", `${id}.json`);
@@ -311,6 +319,21 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return readJson(headPath);
   }
 
+  /** The manifest of `generation` of the head, or null when the head never had it. */
+  function generationFiles(generation) {
+    if (!Number.isSafeInteger(generation) || generation < 0) return null;
+    const h = head();
+    if (!h || generation > h.generation) return null;
+    if (generation === h.generation) return h.files;
+    return readJson(generationPath(generation))?.files ?? null;
+  }
+
+  /** The head moves to `state`: its generation's manifest first, then the head, each by a rename. */
+  function publish(state) {
+    writeJson(generationPath(state.generation), { work, generation: state.generation, files: state.files, at: state.at });
+    writeJson(headPath, state);
+  }
+
   /** The head, first taken from `dir` (a lease's copy of the work): its
    *  selected files, at generation 0. Returns the head. */
   function initHead(dir) {
@@ -339,11 +362,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
         }
       };
       walk("");
-      rmSync(headTree, { recursive: true, force: true });
-      mkdirSync(headTree, { recursive: true, mode: 0o700 });
-      for (const [rel, f] of Object.entries(files)) writeAt(headTree, rel, f);
       const state = { work, generation: 0, files, at: now() };
-      writeJson(headPath, state);
+      publish(state);
       return state;
     });
   }
@@ -477,14 +497,11 @@ export function createStagingStore({ root, work, now = Date.now }) {
         save({ ...state, files, base: h.files, base_generation: h.generation });
         return { outcome: "stale_base", generation: h.generation, files: moved };
       }
-      for (const rel of changed) {
-        const f = state.files[rel];
-        if (f && !hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
+      for (const [rel, f] of Object.entries(state.files)) {
+        if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
       }
-      for (const rel of changed) if (!state.files[rel]) removeAt(headTree, rel);
-      for (const rel of changed) if (state.files[rel]) writeAt(headTree, rel, state.files[rel]);
       const generation = h.generation + 1;
-      writeJson(headPath, { ...h, generation, files: state.files, at: now(), released: { staging_id: id, session: state.session, turn: state.turn } });
+      publish({ ...h, generation, files: state.files, at: now(), released: { staging_id: id, session: state.session, turn: state.turn } });
       save({ ...state, base: state.files, base_generation: generation, released_generation: generation });
       return { outcome: "released", generation, files: changed };
     });
@@ -522,8 +539,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
 
   return {
     work,
-    headTree,
     head,
+    generationFiles,
     initHead,
     open,
     get,

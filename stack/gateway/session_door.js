@@ -70,7 +70,10 @@
 //                         (head_not_synced, sandbox_lost), or while files a
 //                         session changed after outside content tainted it
 //                         are not cleared (work_tainted).
-//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//   POST /session/project/files    {"paths": [...], "generation"?: n}: those files,
+//                         as frames; of the staged head's generation n, the one
+//                         the manifest named (409 generation_gone when it never
+//                         had it).
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger,
 //                         and the files it kept, for the model.
@@ -464,9 +467,10 @@ export function projectManifest(path) {
   return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
 }
 
-/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
-export function fetchProjectFiles(path, paths, onFile, onGone) {
-  const body = JSON.stringify({ paths });
+/** Fetches `paths` from the work head, of `generation` when its manifest
+ *  named one; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone, { generation } = {}) {
+  const body = JSON.stringify(generation === undefined || generation === null ? { paths } : { paths, generation });
   return projectRequest(path, {
     method: "POST",
     route: "/session/project/files",
@@ -793,7 +797,7 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "generation_gone", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
@@ -829,20 +833,22 @@ export function createSessionDoor({
     }
     const body = await readBody(req, MAX_PATHS_BODY);
     let paths;
+    let generation;
     try {
-      paths = JSON.parse(body ?? "").paths;
+      ({ paths, generation } = JSON.parse(body ?? ""));
     } catch {
       paths = null;
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (generation !== undefined && generation !== null && !(Number.isSafeInteger(generation) && generation >= 0)) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
     try {
-      project.outReady?.();
+      project.outReady?.({ generation });
     } catch (e) {
       return refused(e);
     }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
-    await project.send(paths, res);
+    await project.send(paths, res, { generation });
     res.end();
   }
 

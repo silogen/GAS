@@ -10,7 +10,7 @@ import test from "node:test";
 
 import { createStagingPlane } from "./staging_plane.js";
 
-function world(t, { leases = {}, live = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }) } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -45,10 +45,12 @@ function world(t, { leases = {}, live = new Set(), sync = () => ({ ok: true }), 
       applied.push([id, spec]);
       return apply(id, spec);
     },
+    leaseLive: (id) => !dead.has(id),
     record: (kind, fields) => events.push([kind, fields]),
   });
   return {
     plane,
+    dead,
     stateRoot,
     write,
     read: (lease, rel) => (existsSync(join(stateRoot, lease, rel)) ? readFileSync(join(stateRoot, lease, rel), "utf8") : null),
@@ -174,7 +176,7 @@ test("release is refused while the session is tainted, and a staging changed und
   w.taint({ reasons: ["web_fetch"] });
   w.write("D", "a.txt", "dev\n");
   assert.match(await w.plane.afterCall("D"), /committed 1 file/);
-  const agent = w.plane.release();
+  const agent = w.plane.release("D");
   assert.match(agent, /^release_refused: the session read outside content/);
   assert.match(agent, /no release lands, the agent's or at the session door\. An approver's clear of the taint lifts that .* Do not call release again unless the developer says the taint was cleared/);
   const [{ id }] = w.plane.status().stagings;
@@ -182,7 +184,7 @@ test("release is refused while the session is tainted, and a staging changed und
   assert.equal(door.outcome, "session_tainted");
   assert.doesNotMatch(door.text, /Do not call release/, "the developer is not told what the agent is");
   w.taint(null);
-  const after = w.plane.release();
+  const after = w.plane.release("D");
   assert.match(after, /^release_refused: this staging was changed after the session read outside content/);
   assert.match(after, /no release of this staging can land, the agent's or at the session door\. Do not call release again/);
   assert.match(w.plane.releaseById(id).text, /Discarding it \(session_door\.mjs project discard ID\) is the only way to clear it\.$/);
@@ -208,7 +210,7 @@ test("a later turn of the session carries on the unreleased staging; only the se
   w.write("D2", "a.txt", "a\n");
   assert.equal(await w.plane.beforeCall("D2"), null);
   assert.equal(w.read("D2", "a.txt"), "turn one\n", "the next turn's lease starts from the earlier turn's change");
-  assert.match(w.plane.release(), /^released: 1 file/);
+  assert.match(w.plane.release("D"), /^released: 1 file/);
   assert.deepEqual(w.events.filter(([k]) => k === "park"), []);
   w.write("D2", "a.txt", "turn two\n");
   await w.plane.afterCall("D2");
@@ -232,15 +234,66 @@ test("a later session's first call, and its release with nothing to release, say
     currentTurn: () => 1,
     leaseInfo: (id) => (id === "D" ? DEV : null),
     runApply: async () => ({ ran: true, result: { code: 0 } }),
+    leaseLive: () => true,
   });
   assert.equal(await next.beforeCall("D"), null);
   assert.equal(w.read("D", "a.txt"), "a\n", "a new session starts from the head");
   const told = await next.afterCall("D");
   assert.match(told, new RegExp(`\\[staging\\] an earlier session left staging ${parked.id} unreleased, with 1 file\\(s\\): a\\.txt\\. Call adopt`));
   assert.equal(await next.afterCall("D"), null, "told once");
-  assert.match(next.release(), new RegExp(`^nothing_to_release: .* But an earlier session left staging ${parked.id}`));
-  assert.match(next.adopt(), /^adopted: /);
-  assert.match(next.release(), /^released: 1 file/);
+  assert.match(next.release("D"), new RegExp(`^nothing_to_release: .* But an earlier session left staging ${parked.id}`));
+  assert.match(next.adopt(null, "D"), /^adopted: /);
+  assert.match(next.release("D"), /^released: 1 file/);
+});
+
+test("the agent releases and adopts only while its turn's lease is live; the developer releases after the turn, never after the work is revoked", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "dev\n");
+  await w.plane.afterCall("D");
+  w.dead.add("D");
+  const ended = w.plane.release("D");
+  assert.match(ended, /^release_refused: lease_revoked: this turn's lease is no longer live/);
+  assert.match(ended, /the developer can release or discard it at the session door/);
+  assert.match(w.plane.release(null), /^release_refused: lease_revoked/, "no turn lease at all");
+  assert.match(w.plane.adopt(null, "D"), /^adopt_refused: lease_revoked/);
+  assert.equal(w.plane.head("w1").generation, 0, "nothing landed");
+  const [open] = w.plane.status().stagings;
+  assert.deepEqual(open.files, ["a.txt"], "the staging is kept");
+
+  w.dead.add("w1");
+  const stopped = w.plane.releaseById(open.id);
+  assert.deepEqual([stopped.outcome, stopped.not_live], ["lease_revoked", "work"]);
+  assert.match(stopped.text, /the work's authority ended .* Discarding it .* is the only way to clear it\.$/);
+  w.dead.delete("w1");
+  const recovered = w.plane.releaseById(open.id);
+  assert.deepEqual([recovered.outcome, recovered.generation], ["released", 1], "the developer's release needs the work live, not the turn's lease");
+  assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => [f.by, f.reason, f.not_live]), [
+    ["agent", "lease_revoked", "turn"],
+    ["agent", "lease_revoked", "turn"],
+    ["developer", "lease_revoked", "work"],
+  ]);
+});
+
+test("without a way to check leases, nothing is released or adopted", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "left\n");
+  await w.plane.afterCall("D");
+  w.plane.sessionEnding();
+  const [parked] = w.plane.status().stagings;
+  const next = createStagingPlane({
+    stateRoot: w.stateRoot,
+    session: "s2",
+    workRoot: () => "w1",
+    currentTurn: () => 1,
+    leaseInfo: (id) => (id === "D" ? DEV : null),
+    runApply: async () => ({ ran: true, result: { code: 0 } }),
+  });
+  assert.match(next.adopt(null, "D"), /^adopt_refused: lease_revoked/);
+  assert.equal(next.releaseById(parked.id).outcome, "lease_revoked");
 });
 
 test("the developer's status, release and discard", async (t) => {

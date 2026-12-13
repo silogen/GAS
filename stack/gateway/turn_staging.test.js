@@ -23,6 +23,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
+import { retireLeaseCone } from "./tool_plane/broker.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -140,8 +141,10 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, no
   };
   const headFile = (rel) => {
     const root = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
-    const path = join(`${env.AXIS_STATE_ROOT}.staging`, root, "head", "tree", rel);
-    return existsSync(path) ? readFileSync(path, "utf8") : null;
+    const work = join(`${env.AXIS_STATE_ROOT}.staging`, root);
+    const head = join(work, "head", "state.json");
+    const f = existsSync(head) ? JSON.parse(readFileSync(head, "utf8")).files[rel] : null;
+    return f ? readFileSync(join(work, "objects", f.sha256.slice(0, 2), f.sha256), "utf8") : null;
   };
   try {
     await fn({ gw, client, call, events, headFile, helper, env });
@@ -243,6 +246,18 @@ test("host AXIS: a later turn carries on the unreleased staging, and release lan
     assert.equal(headFile("a.txt"), "one\n");
     assert.equal(headFile("b.txt"), "two\n");
     assert.match(await call("adopt"), /^adopt_refused: this work has no parked staging/);
+  }, { sandbox: false });
+});
+
+test("host AXIS: once the work is revoked, the agent's release is refused and the head does not move", async () => {
+  await world(async ({ gw, call, events, headFile }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
+    retireLeaseCone(gw.sink, gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id);
+    assert.match(await call("release"), /^release_refused: lease_revoked: /);
+    assert.equal(headFile("a.txt"), null);
+    assert.deepEqual(events("axis.staging.release_refused").map((e) => [e.by, e.reason]), [["agent", "lease_revoked"]]);
+    assert.deepEqual(events("axis.staging.release"), []);
   }, { sandbox: false });
 });
 

@@ -192,6 +192,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
+import { liveLease } from "../broker/checks.js";
 import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -541,6 +542,7 @@ export function createUnifiedGateway({
           leaseInfo: stagingLeaseInfo,
           taint: () => (isTainted() ? taintSummary(identity.taint) : null),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
+          leaseLive: (id) => liveLease(sink, id).ok,
           record: (kind, fields) =>
             emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildStagingEvent(identity, kind, fields) }),
           log,
@@ -3905,8 +3907,9 @@ export function createUnifiedGateway({
         {},
         async () => {
           await ensureSession();
+          await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return { content: [{ type: "text", text: staging.release() }] };
+          return { content: [{ type: "text", text: staging.release(identity.turnLeaseId ?? null) }] };
         },
       );
       mcp.tool(
@@ -3916,8 +3919,9 @@ export function createUnifiedGateway({
         { id: z.string().optional().describe("A parked staging's id; omit it for the latest.") },
         async ({ id }) => {
           await ensureSession();
+          await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return { content: [{ type: "text", text: staging.adopt(id ?? null) }] };
+          return { content: [{ type: "text", text: staging.adopt(id ?? null, identity.turnLeaseId ?? null) }] };
         },
       );
     }

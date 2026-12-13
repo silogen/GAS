@@ -129,6 +129,14 @@ const RELEASE_TEXT = {
     "Nothing was released, and while the session is tainted no release lands, the agent's or at the session door. " +
     "An approver's clear of the taint lifts that for a staging no change reached under taint; one changed under taint can only be discarded. " +
     (by === "developer" ? "" : "Do not call release again unless the developer says the taint was cleared: tell them."),
+  lease_revoked: (r, by) =>
+    r.not_live === "work"
+      ? "release_refused: lease_revoked: the work's authority ended (an approver's stop revokes it), so nothing it staged lands. " +
+        (by === "developer"
+          ? "Discarding it (session_door.mjs project discard ID) is the only way to clear it."
+          : "Nothing was released. Do not call release again: tell the developer.")
+      : "release_refused: lease_revoked: this turn's lease is no longer live, so it cannot release. Nothing was released, and the staging is kept: " +
+        "the developer can release or discard it at the session door. Do not call release again: tell the developer.",
 };
 
 function list(files, max = 10) {
@@ -152,9 +160,13 @@ export const STAGING_INSTRUCTIONS =
  *   leaseInfo: (leaseId: string) => ({ project: "local"|"publish", envelope: string|null, label: string|null } | null),
  *   taint?: () => object | null,
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
+ *   leaseLive?: ((leaseId: string) => boolean) | null,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
+ *   leaseLive: whether a lease and every lease above it are ACTIVE. The
+ *   agent's release and adopt need the turn's lease live; any release needs
+ *   the work's. Without it, nothing is released or taken on.
  */
 export function createStagingPlane({
   stateRoot,
@@ -165,9 +177,18 @@ export function createStagingPlane({
   leaseInfo,
   taint = () => null,
   runApply,
+  leaseLive = null,
   record = () => {},
   log = () => {},
 }) {
+  const live = (leaseId) => {
+    try {
+      return Boolean(leaseId && leaseLive?.(leaseId));
+    } catch (e) {
+      log(`staging: checking lease ${leaseId} failed: ${e.message || e}`);
+      return false;
+    }
+  };
   const root = `${stateRoot}.staging`;
   const stores = new Map();
   const caches = new Map();
@@ -449,7 +470,14 @@ export function createStagingPlane({
     for (const work of [...current.keys()]) park(work, "session_end");
   }
 
-  function releaseOutcome(store, id, by) {
+  /** A release by `by` (agent | developer) of staging `id` of `work`;
+   *  `asking`: the agent's turn lease. */
+  function releaseOutcome(store, id, by, work, asking = undefined) {
+    const notLive = asking !== undefined && !live(asking) ? "turn" : !live(work) ? "work" : null;
+    if (notLive) {
+      emit("release_refused", { staging_id: id, by, reason: "lease_revoked", not_live: notLive });
+      return { outcome: "lease_revoked", not_live: notLive };
+    }
     if (taint()) {
       emit("release_refused", { staging_id: id, by, reason: "session_tainted" });
       return { outcome: "session_tainted" };
@@ -461,22 +489,24 @@ export function createStagingPlane({
     return r;
   }
 
-  /** The release tool: this turn's staging onto the head. */
-  function release() {
+  /** The release tool: this turn's staging onto the head; `asking`: the turn's lease. */
+  function release(asking = null) {
     const work = workRoot();
     const cur = work ? current.get(work) : null;
     if (!cur) return RELEASE_TEXT.no_staging();
     const store = storeOf(work);
-    const r = releaseOutcome(store, cur.id, "agent");
+    const r = releaseOutcome(store, cur.id, "agent", work, asking);
     const text = (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "agent");
     const parked = r.outcome === "nothing_to_release" ? parkedOf(store) : [];
     return parked.length ? `${text} But ${parkedText(store, parked)}` : text;
   }
 
-  /** The adopt tool: a parked staging (the latest, or `id`) becomes this turn's. */
-  function adopt(id = null) {
+  /** The adopt tool: a parked staging (the latest, or `id`) becomes this
+   *  turn's; `asking`: the turn's lease. */
+  function adopt(id = null, asking = null) {
     const work = workRoot();
     if (!work) return "adopt_refused: the session has no work yet.";
+    if (!live(asking)) return "adopt_refused: lease_revoked: this turn's lease is no longer live.";
     const store = storeOf(work);
     const cur = current.get(work);
     const open = cur ? store.get(cur.id) : null;
@@ -525,7 +555,7 @@ export function createStagingPlane({
     if (!work) return { outcome: "no_work" };
     const store = storeOf(work);
     if (!store.get(id)) return { outcome: "no_staging" };
-    const r = releaseOutcome(store, id, "developer");
+    const r = releaseOutcome(store, id, "developer", work);
     return { ...r, text: (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "developer").trim() };
   }
 
@@ -543,11 +573,13 @@ export function createStagingPlane({
     return { outcome: "discarded", files: changed };
   }
 
-  /** What a pull reads: the head's tree and manifest, or null before the head. */
+  /** What a pull reads, or null before the head: the head's generation and
+   *  manifest, any earlier generation's (`at`, null when it never had it),
+   *  and where each file's content is (`objectPath`, by sha256). */
   function head(work) {
     const store = storeOf(work);
     const h = store.head();
-    return h ? { dir: store.headTree, generation: h.generation, files: h.files } : null;
+    return h ? { generation: h.generation, files: h.files, at: (n) => store.generationFiles(n), objectPath: (sha) => store.objectPath(sha) } : null;
   }
 
   return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, status, releaseById, discard, head };
