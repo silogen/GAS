@@ -398,7 +398,7 @@ test("onApproved runs only once an approved release landed; when it clears the t
   assert.match(w.plane.tell(""), /are now the work's head \(generation 1\)\. That also cleared the session's taint/);
 
   const quiet = await markedWorld(t, { onApproved: () => { throw new Error("boom"); } });
-  await quiet.plane.release();
+  await quiet.plane.release("D");
   assert.equal(quiet.asked[0].decide({ decision: "approved", approver: "alice" }).outcome, "released", "a hook that throws does not undo the release");
   assert.equal(quiet.events.filter(([k]) => k === "release").at(-1)[1].cleared_taint, undefined);
 });
@@ -441,7 +441,7 @@ test("under dev the developer denies a held release at the door; under productio
   assert.equal(w.plane.showRelease("nope").outcome, "no_staging");
 
   const prod = await markedWorld(t, { approver: false });
-  assert.match(await prod.plane.release(), /^release_refused: .*this gateway has none/);
+  assert.match(await prod.plane.release("D"), /^release_refused: .*this gateway has none/);
   const pid = prod.plane.status().stagings[0].id;
   assert.equal(prod.plane.showRelease(pid).outcome, "not_dev");
   assert.equal(prod.plane.decideRelease(pid, { decision: "approved", digest: "x", by: "alice" }).outcome, "not_dev");
@@ -458,7 +458,7 @@ test("under dev with an approver, whoever decides first decides: the other's dec
   assert.equal(w.plane.head("w1").generation, 1);
 
   const v = await markedWorld(t, { developerDecides: true });
-  await v.plane.release();
+  await v.plane.release("D");
   assert.equal(v.asked[0].decide({ decision: "approved", approver: "bob" }).outcome, "released");
   assert.equal(v.plane.decideRelease(v.plane.status().stagings[0].id, { decision: "denied", by: "alice" }).outcome, "not_held");
 });
