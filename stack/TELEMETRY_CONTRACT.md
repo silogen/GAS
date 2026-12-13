@@ -482,8 +482,9 @@ its rows as the copy the model was shown.
 `Testing` itself names that row.)
 
 `reason` is one of: `omitted`, `not_integer`, `out_of_range`,
-`unknown_catalog_row`, `not_minted`, `catalog_require_approval`,
-`none_active`.
+`ambiguous_row` (a string of digits that is also the label of a row other
+than that `role_id`'s), `unknown_catalog_row`, `not_minted`,
+`catalog_require_approval`, `none_active`.
 
 ### 3.3.3 `axis.lineage.principal_mismatch`
 
@@ -824,9 +825,10 @@ redacted as a command is, §4 `command`; decoded first where its escapes
 hide something redaction masks), `url_digest`, `url_chars`,
 `decision` (`admitted` on the intent; `sent` \| `refused` \| `failed`),
 `reasons` (`no_fetch`, `name_a_row` (two leases of the turn hold the item
-and neither is below the other), `unknown_row`, `row_not_held` (the row
-named is not in the catalog; the turn holds no lease for it with the
-item), `empty`, `too_long`, `control_chars`, `not_a_url`,
+and neither is below the other), `unknown_row`, `ambiguous_row`,
+`row_not_held` (the row named is not in the catalog; `authority` is a
+string of digits that is also another row's label; the turn holds no lease
+for it with the item), `empty`, `too_long`, `control_chars`, `not_a_url`,
 `credentials`, `credential`, `not_https`, `ip_address`, `encoded_path`, `not_text`,
 `not_listed`, `tainted`, `session_limit`, `data_rule`, `rules_unreachable`,
 `no_approver`, `not_approved` refuse it, the last two after what held it:
@@ -872,7 +874,7 @@ search, and the host it names), `route` (as on `axis.fetch`, §3.9.1),
 characters, redacted as a command is, §4 `command`), `query_digest`,
 `query_chars`, `decision` (`admitted` on the intent; `sent` \| `refused` \|
 `failed`), `reasons` (`no_search`, `name_a_row`, `unknown_row`,
-`row_not_held` (as on `axis.fetch`), `empty`, `too_long`, `control_chars`,
+`ambiguous_row`, `row_not_held` (as on `axis.fetch`), `empty`, `too_long`, `control_chars`,
 `url`, `credential`, `session_limit`, `data_rule`, `rules_unreachable`, `no_approver`,
 `not_approved` refuse it, the last two after what held it: `confirm`, `row`,
 `tainted`; `lease_changed` refuses one whose lease ended, or whose turn moved
@@ -972,7 +974,7 @@ the github item), `route` (as on `axis.fetch`, §3.9.1), `repo`, `base`, `head`,
 `body_chars`, `approval` (`approval_id`, `decision`, `approver`,
 `approver_role`), `decision` (`approved` on the intent; `opened` \|
 `refused` \| `failed`), and `reason` (a refusal: `no_grant`, `name_a_row`,
-`unknown_row`, `row_not_held` (as on `axis.fetch`),
+`unknown_row`, `ambiguous_row`, `row_not_held` (as on `axis.fetch`),
 `not_write_capable`, `no_pull_request_scope`, `dest_not_named`,
 `no_head_pattern`, `base_not_allowed`, `head_not_allowed`, `bad_head_sha`, `not_pushed`,
 `bad_title`, `bad_body`, `no_approver`, `not_approved`, `lease_changed`,
@@ -1496,7 +1498,9 @@ delivered and installed), and:
   `failed`), `reason` (the refusal's code, such as `tainted_name_request`,
   `not_approved`, `consult_refused`, `hash_mismatch`, `host_not_named`,
   `no_pin`, `no_registry_lease`, `name_a_row` (two leases hold a claim for
-  the ecosystem and neither is below the other), `read_only_turn`, `restore_needs_approval`,
+  the ecosystem and neither is below the other; the call names one with
+  `authority`), `unknown_row`, `ambiguous_row`, `row_not_held` (as on
+  `axis.fetch`), `read_only_turn`, `restore_needs_approval`,
   `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
 - For an npm row (`shared/registry/npm_hop.js`), the `done` row has
   `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it

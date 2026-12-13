@@ -124,7 +124,7 @@ async function world(
       emitApproval: (kind, approval) => events.push({ event: `axis.approval.${kind}`, identity: { session }, approval }),
       fetchImpl: idx.fetch,
       fresh: (id) => !inSandbox.has(id),
-      ...(route ? { route: (itemOf) => route(itemOf, leases) } : {}),
+      ...(route ? { route: (itemOf, authority) => route(itemOf, leases, authority) } : {}),
       runTool: async (command, _exec, _harness, _authority, leaseId) => {
         await gateway();
         runs.push({ command, leaseId, turnLeaseId: identity.turnLeaseId });
@@ -220,6 +220,80 @@ test("with the gateway's routing, two leases with registry claims neither below 
       assert.deepEqual(idx.calls, []);
     },
     { route: () => ({ refused: "name_a_row", labels: ["A", "B"] }) },
+  );
+});
+
+const LABELS = { "L-dep": "Dependencies", "L-dep2": "Mirror", "L-npm": "Web", "L-npm2": "WebMirror" };
+/** The gateway's routing in small: the row `authority` names, else the one
+ *  lease with a claim, else name_a_row when several have one. */
+const byName = (itemOf, leases, authority) => {
+  const held = [...leases.values()]
+    .map((lease) => ({ lease_id: lease.lease_id, label: LABELS[lease.lease_id], item: itemOf({ lease_id: lease.lease_id, lease }) }))
+    .filter((c) => c.item);
+  if (authority != null) {
+    const c = held.find((h) => h.label === authority);
+    return c ? { lease_id: c.lease_id, item: c.item, route: { by: "named", label: c.label } } : { refused: "row_not_held" };
+  }
+  if (held.length > 1) return { refused: "name_a_row", labels: held.map((h) => h.label) };
+  return held.length ? { lease_id: held[0].lease_id, item: held[0].item, route: { by: "routed", label: held[0].label } } : null;
+};
+
+test("install_packages takes authority: two registry leases refuse an unnamed install, and the named one installs, and its rebuild keeps the row", async () => {
+  await world(
+    async ({ tool, rows, idx, identity, leases, call }) => {
+      leases.set("L-dep2", { ...leases.get("L-dep"), lease_id: "L-dep2" });
+      assert.match(await tool.installPackages({ packages: ["requests"] }), /none is the least privileged; name one with authority/);
+      assert.deepEqual(rows().map((r) => [r.decision, r.reason]), [["refused", "name_a_row"]]);
+      assert.deepEqual(idx.calls, [], "nothing fetched for the unnamed install");
+
+      assert.match(await tool.installPackages({ packages: ["requests"], authority: "Mirror" }), /^installed into \.venv/);
+      const done = rows().filter((r) => r.stage === "done").pop();
+      assert.deepEqual([done.decision, done.lease_id, done.route], ["installed", "L-dep2", { by: "named", label: "Mirror" }]);
+
+      assert.match(await tool.installPackages({ packages: ["requests"], authority: "Nobody" }), /holds no lease for that row/);
+
+      identity.turnLeaseId = "L-next";
+      await call("python -c 'import requests'");
+      const rebuilt = rows().filter((r) => r.restore && r.stage === "done");
+      assert.deepEqual(
+        rebuilt.map((r) => [r.decision, r.lease_id, r.turn_lease_id, r.route]),
+        [["installed", "L-dep2", "L-next", { by: "named", label: "Mirror" }]],
+        "the rebuild names the row the install named",
+      );
+    },
+    { leases: [["L-next", { lease_id: "L-next", state: "ACTIVE", envelope: "ExecuteLocal", egress: [] }]], route: byName },
+  );
+});
+
+test("a rebuild routes each install for its own ecosystem: an npm install no row is below the others for is refused, and the PyPI one still rebuilt", async () => {
+  const ledger = [];
+  await world(async ({ tool }) => assert.match(await tool.installPackages({ packages: ["requests"] }), /^installed/), { ledger, route: byName });
+  ledger.push({
+    event: "axis.registry_call",
+    identity: { session: "s1" },
+    registry: { stage: "done", decision: "installed", ecosystem: "npm", kind: "names", requested: ["is-odd@^3"], npm: { top: ["is-odd@3.0.1"], files: [] } },
+  });
+  const npmClaim = { audience: "registry", slot: "npm", ecosystem: "npm", index: "https://npm.test/", file_hosts: ["npm.test"] };
+  await world(
+    async ({ rows, call }) => {
+      await call("python -c 'import requests'");
+      assert.deepEqual(
+        rows().filter((r) => r.restore && r.stage === "done").map((r) => [r.ecosystem ?? "pypi", r.decision, r.reason ?? null]),
+        [
+          ["pypi", "installed", null],
+          ["npm", "refused", "name_a_row"],
+        ],
+      );
+    },
+    {
+      ledger,
+      session: "s2",
+      route: byName,
+      leases: [
+        ["L-npm", { lease_id: "L-npm", state: "ACTIVE", egress: [npmClaim] }],
+        ["L-npm2", { lease_id: "L-npm2", state: "ACTIVE", egress: [npmClaim] }],
+      ],
+    },
   );
 });
 

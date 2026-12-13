@@ -103,12 +103,12 @@ import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from 
 import { CLOSE_SERVICE_DESCRIPTION, OPEN_SERVICE_DESCRIPTION, createServiceTool, servicePortsOn } from "./service_tool.js";
 import { createWebFetch } from "./web_fetch.js";
 import { OPEN_PULL_REQUEST_TOOL, createPullRequestTool } from "./pull_request.js";
-import { grantsPullRequests } from "../shared/pull_request.js";
-import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, fetchUrl, isWebFetchTool, urlClass } from "../shared/web_fetch.js";
+import { grantsPullRequests, pullRequestBranchRefusal, pullRequestDest } from "../shared/pull_request.js";
+import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, fetchLimits, fetchUrl, isTrustedPage, isWebFetchTool, urlClass, urlRefusal } from "../shared/web_fetch.js";
 import { credentialTicketSock, deskHeadersHttp, openPullRequestHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { createWebSearch } from "./web_search.js";
-import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
+import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLimits } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -187,7 +187,7 @@ import {
 import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
-import { catalogSessionView, namedRow } from "../shared/run_authority.js";
+import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
 import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
@@ -473,7 +473,7 @@ export function createUnifiedGateway({
       .union([z.number(), z.string()])
       .optional()
       .describe(
-        `Leave it out: GAS uses the least privileged of this turn's rows that allows the call. Give a row's role_id ordinal or exact label (${roleHelp || "authored catalog"}) ` +
+        `Leave it out: GAS uses the least privileged of this turn's rows that allows the call. Give a row's role_id ordinal, as a number, or its exact label (${roleHelp || "authored catalog"}) ` +
           "to use that row, when GAS asks you to name one. Not a lease id.",
       );
   // What did not reach the developer's checkout: the model's next tool result
@@ -1855,8 +1855,9 @@ export function createUnifiedGateway({
   // below the others (the call names a row instead).
   function routeTool(itemOf, authority) {
     const omitted = authority === undefined || authority === null || authority === "";
-    const row = omitted ? null : namedRow(gatewayCatalog, authority);
-    if (!omitted && !row) return { refused: "unknown_row" };
+    const claim = omitted ? null : claimedRow(gatewayCatalog, authority);
+    const row = claim?.row ?? null;
+    if (!omitted && !row) return { refused: claim.reason === AUTHORITY_MISMATCH_REASON.ambiguous_row ? "ambiguous_row" : "unknown_row" };
     const fitting = [];
     for (const c of routeCandidates()) {
       if (row && c.label !== row.label) continue;
@@ -1869,8 +1870,24 @@ export function createUnifiedGateway({
     return { ...least.pick, route: { by: least.pick.turn ? "turn" : "routed", label: least.pick.label } };
   }
 
+  // Routed among the leases whose item fits the request as it is (its own
+  // limits, branches or envelope) before they are ranked: by the first of
+  // `tiers` any lease fits, else among those with any such item, whose check
+  // then says why it refuses.
+  function routeFitting(itemOf, tiers, authority) {
+    for (const fits of tiers) {
+      const r = routeTool((c) => {
+        const item = itemOf(c);
+        return item && fits(item, c) ? item : null;
+      }, authority);
+      if (r && r.refused !== "row_not_held") return r;
+    }
+    return routeTool(itemOf, authority);
+  }
+
   // The web item a fetch acts under (gateway/web_fetch.js), routed: one that
-  // lists the URL if a lease holds one, else any, which refuses the URL.
+  // lists the URL within its own limits (and trusts the page, in a tainted
+  // session) if a lease holds one, else any, which refuses the URL.
   function webGrant({ url, authority } = {}) {
     let href = null;
     try {
@@ -1878,27 +1895,36 @@ export function createUnifiedGateway({
     } catch {
       href = null;
     }
-    const web = (e) => e?.audience === WEB_AUDIENCE;
-    const listed = href ? routeTool((c) => c.grant.egress.find((e) => web(e) && urlClass(href, e) === "green"), authority) : null;
-    const r = listed && listed.refused !== "row_not_held" ? listed : routeTool((c) => c.grant.egress.find(web), authority);
+    const web = (c) => c.grant.egress.find((e) => e?.audience === WEB_AUDIENCE);
+    const listed = (e) => Boolean(href) && urlClass(href, e) === "green";
+    const takes = (e) => listed(e) && !urlRefusal(url, fetchLimits(e)) && (!isTainted() || isTrustedPage(href, e));
+    const r = routeFitting(web, [takes, listed], authority);
     return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
   }
 
   // The github item granting pull requests a call acts under
   // (gateway/pull_request.js), routed, with its lease's catalog row: a
-  // lease's own row, else the one row that grants pull requests.
-  function pullRequestGrant({ authority } = {}) {
+  // lease's own row, else the one row that grants pull requests. A lease
+  // that is not WriteCapable, or whose row does not take `head` into `base`,
+  // is passed over for one that does.
+  function pullRequestGrant({ authority, head, base } = {}) {
     const granting = (gatewayCatalog?.rows ?? []).filter((r) => (r.egress ?? []).some(grantsPullRequests));
     const rowOf = (c) => (c.row && granting.includes(c.row) ? c.row : !c.label && granting.length === 1 ? granting[0] : null);
-    const r = routeTool((c) => (rowOf(c) ? c.grant.egress.find(grantsPullRequests) : null), authority);
+    const fits = (item, c) => {
+      const dest = pullRequestDest(item);
+      return c.lease.envelope === ENVELOPE.WriteCapable && !pullRequestBranchRefusal(dest, { head, base: base ?? dest.base });
+    };
+    const r = routeFitting((c) => (rowOf(c) ? c.grant.egress.find(grantsPullRequests) : null), [fits], authority);
     if (!r || r.refused) return r;
     const row = rowOf(r);
     return { lease_id: r.lease_id, item: r.item, envelope: r.lease.envelope, egress: r.grant.egress, label: row.label, approver_rule: rowApprover(row), route: r.route };
   }
 
-  // The search item a search acts under (gateway/web_search.js), routed.
-  function searchGrant({ authority } = {}) {
-    const r = routeTool((c) => c.grant.egress.find((e) => e?.audience === SEARCH_AUDIENCE), authority);
+  // The search item a search acts under (gateway/web_search.js), routed: one
+  // whose own limits take the query if a lease holds one.
+  function searchGrant({ authority, query } = {}) {
+    const search = (c) => c.grant.egress.find((e) => e?.audience === SEARCH_AUDIENCE);
+    const r = routeFitting(search, [(e) => !queryRefusal(typeof query === "string" ? query : "", searchLimits(e))], authority);
     return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
   }
 
@@ -2902,7 +2928,7 @@ export function createUnifiedGateway({
         requester,
         runTool,
         fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
-        route: (itemOf) => routeTool(itemOf),
+        route: (itemOf, authority) => routeTool(itemOf, authority),
         fetchImpl: registryFetch,
         log,
       });
@@ -3770,6 +3796,7 @@ export function createUnifiedGateway({
           packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3"; for npm "is-odd", "is-odd@^3".'),
           lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt, or a package-lock.json."),
           environment: z.string().optional().describe("Python only: the virtual environment to install into, .venv (the default) or .venv-<name>."),
+          authority: routeArg(),
         },
         async (args, extra) => {
           await ensureSession();

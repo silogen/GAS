@@ -14,6 +14,7 @@ export const AUTHORITY_MISMATCH_REASON = {
   omitted: "omitted",
   not_integer: "not_integer",
   out_of_range: "out_of_range",
+  ambiguous_row: "ambiguous_row",
   unknown_catalog_row: "unknown_catalog_row",
   not_minted: "not_minted",
   catalog_require_approval: "catalog_require_approval",
@@ -126,18 +127,35 @@ function rowByLabel(catalog, raw) {
   return (catalog?.rows ?? []).find((r) => r?.label === raw) ?? null;
 }
 
-/** The row of `catalog` a claim names, by its exact label or its role_id;
- *  null when it names none. */
-export function namedRow(catalog, raw) {
-  const byLabel = rowByLabel(catalog, raw);
-  if (byLabel) return byLabel;
+/**
+ * The row of `catalog` a claim names: { row, claimed }, or { row: null,
+ * claimed, reason }. A claim that reads as an integer (a number, or a string
+ * of digits) is a role_id, as it was before rows could be named by label;
+ * one that is also the label of a row other than that role_id's names
+ * neither (`ambiguous_row`), and a number given as a number never is. Any
+ * other claim is an exact label.
+ */
+export function claimedRow(catalog, raw) {
   const parsed = parseRoleId(raw);
-  if (!parsed.ok) return null;
-  try {
-    return catalogByRoleId(catalog).get(parsed.claimed) ?? null;
-  } catch {
-    return null;
+  const byLabel = rowByLabel(catalog, raw);
+  if (!parsed.ok) {
+    if (byLabel) return { row: byLabel, claimed: byLabel.label };
+    return { row: null, claimed: parsed.claimed, reason: parsed.reason };
   }
+  let byId = null;
+  try {
+    byId = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
+  } catch {
+    byId = null;
+  }
+  if (byLabel && byLabel !== byId) return { row: null, claimed: parsed.claimed, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row };
+  if (!byId) return { row: null, claimed: parsed.claimed, reason: AUTHORITY_MISMATCH_REASON.out_of_range };
+  return { row: byId, claimed: parsed.claimed };
+}
+
+/** The row of `catalog` a claim names (claimedRow); null when it names none. */
+export function namedRow(catalog, raw) {
+  return claimedRow(catalog, raw).row;
 }
 
 /** How a resolved call came to its lease, as the ledger records it: the row
@@ -199,27 +217,10 @@ export function resolveRunAuthority({
         policy_digest: fallbackLease.policy_digest ?? null,
       }
     : narrowestActiveMinted(authorities, leaseGet);
-  const named = rowByLabel(catalog, claimedRaw);
-  const parsed = named ? { ok: true, claimed: named.label, reason: null } : parseRoleId(claimedRaw);
-  if (!parsed.ok) {
+  const parsed = claimedRow(catalog, claimedRaw);
+  const row = parsed.row;
+  if (!row) {
     return failClosed({ claimed: parsed.claimed, reason: parsed.reason, fallback, leaseGet });
-  }
-
-  let row = named;
-  if (!row) {
-    try {
-      row = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
-    } catch {
-      row = null;
-    }
-  }
-  if (!row) {
-    return failClosed({
-      claimed: parsed.claimed,
-      reason: AUTHORITY_MISMATCH_REASON.out_of_range,
-      fallback,
-      leaseGet,
-    });
   }
 
   // By label: a child's role_id is its position in the catalog it was minted

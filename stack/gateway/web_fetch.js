@@ -97,6 +97,7 @@ const REFUSALS = {
   too_many_redirects: "the page redirected more times than this row allows",
   name_a_row: "more than one row of this turn may fetch it and none is the least privileged; name one with authority",
   unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
   row_not_held: "this turn holds no lease for that row that names sites to fetch",
 };
 

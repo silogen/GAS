@@ -60,6 +60,7 @@ const REFUSALS = {
   lease_changed: "the lease it was asked under ended or changed while it waited",
   name_a_row: "more than one row of this turn may search and none is the least privileged; name one with authority",
   unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
   row_not_held: "this turn holds no lease for that row that names a search provider",
 };
 
@@ -83,7 +84,7 @@ export function webSearchKeyFromEnv(env = {}) {
 /**
  * @param {{ env?: object, catalog?: object|null, key?: string|null,
  *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
- *   grantOf?: (asked: { authority?: number|string }) =>
+ *   grantOf?: (asked: { authority?: number|string, query?: string }) =>
  *     ({ lease_id: string, item: object, route?: object }|{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
@@ -156,7 +157,7 @@ export function createWebSearch({
   /** `toolUseId` is the harness's id for the call; `trace` its turn's. */
   async function call({ query, authority } = {}, { toolUseId = null, trace = null } = {}) {
     const text = typeof query === "string" ? query : "";
-    const asked = { authority };
+    const asked = { authority, query: text };
     const routed = grantOf(asked);
     const grant = routed?.refused ? null : routed;
     const limits = searchLimits(grant?.item);

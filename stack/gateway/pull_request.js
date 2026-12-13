@@ -35,6 +35,7 @@ const REFUSALS = {
   no_proxy: "the credential proxy is not configured, so nothing can open it",
   name_a_row: "more than one row of this turn may open pull requests and none is the least privileged; name one with authority",
   unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
   row_not_held: "this turn holds no lease for that row that grants pull requests",
 };
 
@@ -50,7 +51,7 @@ function sameGrant(asked, now) {
 
 /**
  * @param {{ catalog?: object|null, approver?: object|null,
- *   grantOf?: (asked: { authority?: number|string }) =>
+ *   grantOf?: (asked: { authority?: number|string, head?: string, base?: string }) =>
  *     ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null, route?: object }
  *       |{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (record: object, phase?: "intent"|"result") => void,
@@ -59,7 +60,8 @@ function sameGrant(asked, now) {
  *   lastPush?: (where: { repo: string, ref: string }) => string|null, log?: Function }} args
  *   grantOf returns the github item that grants pull requests on the lease
  *   of this turn a call acts on (the row it names, else the least
- *   privileged that holds one), with that lease's catalog row; open asks the
+ *   privileged that holds one and takes `head` into `base`; the same for
+ *   the same `asked` while the leases stand), with that lease's catalog row; open asks the
  *   credential proxy to open an approved pull request; lastPush names the
  *   commit this session's last push that landed on that branch put there,
  *   which a call without head_sha takes.
@@ -114,7 +116,7 @@ export function createPullRequestTool({
 
   async function call({ head, head_sha, base, title, body = "", authority }, { toolUseId = null } = {}) {
     const started = Date.now();
-    const asked = { authority };
+    const asked = { authority, head, base };
     const routed = grantOf(asked);
     const grant = routed?.refused ? null : routed;
     const record = {

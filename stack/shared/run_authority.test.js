@@ -17,6 +17,7 @@ import {
   resolveRunAuthority,
   catalogSessionView,
   namedRow,
+  claimedRow,
   routeOfResolved,
 } from "./run_authority.js";
 
@@ -133,6 +134,41 @@ test("namedRow: a row by its exact label or its role_id, else none", async () =>
   assert.equal(namedRow(catalog, 1).label, "Testing");
   assert.equal(namedRow(catalog, "1").label, "Testing");
   for (const raw of ["testing", 99, "L103", undefined, null, ""]) assert.equal(namedRow(catalog, raw), null, String(raw));
+});
+
+// Investigation (role_id 0) relabelled "1", and another row "7": digits that
+// read as a role_id and are also a label.
+async function numericLabels() {
+  const f = await fixtures();
+  const last = f.catalog.rows.length - 1;
+  const relabel = (r) => (r.label === "Investigation" ? { ...r, label: "1" } : r.role_id === last ? { ...r, label: "7" } : r);
+  return {
+    catalog: { ...f.catalog, rows: f.catalog.rows.map(relabel) },
+    catalogAdmit: { ...f.catalogAdmit, authorities: f.catalogAdmit.authorities.map(relabel) },
+  };
+}
+
+test("claimedRow: digits are a role_id, and digits that are also another row's label name neither", async () => {
+  const { catalog } = await numericLabels();
+  assert.equal(claimedRow(catalog, 1).row.label, "Testing", "a number is a role_id, whatever the labels");
+  assert.deepEqual(claimedRow(catalog, "1"), { row: null, claimed: 1, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row });
+  assert.deepEqual(claimedRow(catalog, "7"), { row: null, claimed: 7, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row }, "no row 7, but a row labelled 7");
+  assert.equal(claimedRow(catalog, "0").row.label, "1", "role_id 0, which no other row is labelled");
+  assert.equal(claimedRow(catalog, "Testing").row.label, "Testing");
+  assert.equal(namedRow(catalog, "1"), null);
+  const { catalog: plain } = await fixtures();
+  assert.equal(claimedRow(plain, "1").row.label, "Testing", "no label reads as digits: the role_id as before");
+  assert.equal(claimedRow(plain, "99").reason, AUTHORITY_MISMATCH_REASON.out_of_range);
+});
+
+test("resolveRunAuthority: an ambiguous claim fail-closes as ambiguous_row, and the number binds its role_id", async () => {
+  const { catalog, catalogAdmit } = await numericLabels();
+  const leaseGet = leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE);
+  const ambiguous = resolveRunAuthority({ claimedRaw: "1", catalog, catalogAdmit, leaseGet });
+  assert.equal(ambiguous.mismatch.reason, AUTHORITY_MISMATCH_REASON.ambiguous_row);
+  assert.equal(ambiguous.derived_lease_id, "L102", "the narrowest ACTIVE minted, not the row either reading names");
+  const byNumber = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet });
+  assert.deepEqual([byNumber.mismatch, byNumber.derived_lease_id], [null, "L103"]);
 });
 
 test("Remediation ordinal is held: fail-closed, not minted", async () => {
