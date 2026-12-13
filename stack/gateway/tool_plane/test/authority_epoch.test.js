@@ -46,7 +46,7 @@ import {
 } from "../../../shared/authority_epoch.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { ENVELOPE, selectPolicyForEnvelope, selectPolicyForLease } from "../../../shared/envelope_policy.js";
-import { LEASE_STATE } from "../../../shared/lease_authority.js";
+import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { digestFile } from "../../../shared/policy_digest.js";
 import { policyTracker, rulesDigest } from "../../../shared/policy_versions.js";
 import { DEFAULT_RULES } from "../../../shared/admission/factory.js";
@@ -146,7 +146,7 @@ test("a tool id names a tool by its definition; an odd name or an oversized set 
 test("a stamp names its kind, row, approval and, on a turn's lease only, its tools", () => {
   const row = rowDigest(loadCatalogFile(defaultCatalogPath()), "Testing");
   const t = parseStamp(stampText({ kind: STAMP_KIND.turn, label: "Testing", row, approved: true, tools: [QA, DOCS] }));
-  assert.deepEqual(t, { kind: "turn", label: "Testing", row, approved: true, tools: [DOCS, QA].sort() });
+  assert.deepEqual(t, { v: 3, kind: "turn", label: "Testing", row, approved: true, tools: [DOCS, QA].sort() });
   assert.equal(parseStamp(stampText({ kind: STAMP_KIND.turn, row })).row, null, "no row version without a row");
   assert.deepEqual(parseStamp(stampText({ kind: STAMP_KIND.child, label: "Testing", tools: [QA] })).tools, []);
   assert.equal(parseStamp(JSON.stringify({ files: "sha256:x", tools: [] })), null, "a stamp of another version is none");
@@ -269,9 +269,9 @@ test("the writer stamps every lease it mints with its own row", () => {
     const { turnLease, children } = turn(sink, w);
     const stamp = (id) => parseStamp(sink.leases().get(id).authority_epoch);
     const row = (label) => rowDigest(w.loaded, label);
-    assert.deepEqual(stamp(turnLease), { kind: "turn", label: "Testing", row: row("Testing"), approved: false, tools: [QA] });
-    assert.deepEqual(stamp(children.Investigation), { kind: "child", label: "Investigation", row: row("Investigation"), approved: false, tools: [] });
-    assert.deepEqual(stamp(children.Testing), { kind: "child", label: "Testing", row: row("Testing"), approved: false, tools: [] });
+    assert.deepEqual(stamp(turnLease), { v: 3, kind: "turn", label: "Testing", row: row("Testing"), approved: false, tools: [QA] });
+    assert.deepEqual(stamp(children.Investigation), { v: 3, kind: "child", label: "Investigation", row: row("Investigation"), approved: false, tools: [] });
+    assert.deepEqual(stamp(children.Testing), { v: 3, kind: "child", label: "Testing", row: row("Testing"), approved: false, tools: [] });
     assert.equal(sink.leases().integrityReport().ok, true, "the stamp is in the authority log");
   });
 });
@@ -345,6 +345,47 @@ test("a writer that restarts checks the leases it finds against the file as it i
     const sink = w.restart();
     assert.deepEqual(sweepAuthority(sink, w.env), [children.Testing]);
     assert.equal(admit(sink, onLease(identity, sink.leases().get(children.Investigation)), 0, w.env).admission.run, true);
+  });
+});
+
+test("a writer that restarts after the upgrade revokes every lease stamped under the lease model before siblings, and keeps the work root", () => {
+  withWriter((w) => {
+    const { turnLease, children } = turn(w.sink(), w, { category: "Investigation" });
+    const root = w.sink().leases().get(turnLease).parent_lease_id;
+    const preSibling = (kind, label) =>
+      JSON.stringify({ v: 2, kind, label, row: rowDigest(w.loaded, label), approved: false, tools: [] });
+    const mint = (parent, kind, label, envelope) => {
+      const lease_id = randomUUID();
+      const r = w.sink().applyLeaseCommand({
+        command_id: `mint:${lease_id}`,
+        op: LEASE_OP.mint,
+        lease_id,
+        parent_lease_id: parent,
+        envelope,
+        egress: [],
+        axis: [],
+        policy_digest: null,
+        authority_epoch: preSibling(kind, label),
+      });
+      assert.equal(r.ok, true, r.code);
+      return lease_id;
+    };
+    const oldTurn = mint(root, STAMP_KIND.turn, "Investigation", "ReadOnly");
+    const oldChild = mint(oldTurn, STAMP_KIND.child, "Testing", "ExecuteLocal");
+    assert.deepEqual(leaseFits(w.sink().leases().get(oldChild), parseStamp(preSibling("child", "Testing")), w.loaded), {
+      ok: false,
+      reason: "lease_model_changed",
+      changed: { field: "stamp", granted: 2, current: 3 },
+    });
+    const sink = w.restart();
+    assert.deepEqual(sweepAuthority(sink, w.env).sort(), [oldTurn, oldChild].sort());
+    for (const id of [oldTurn, oldChild]) assert.notEqual(state(sink, id), LEASE_STATE.ACTIVE);
+    for (const id of [root, turnLease, children.Investigation, children.Testing]) assert.equal(state(sink, id), LEASE_STATE.ACTIVE);
+    assert.deepEqual(
+      events(w.dbPath, "axis.authority.changed").map((e) => [e.lease_id, e.reason]).sort(),
+      [[oldTurn, "lease_model_changed"], [oldChild, "lease_model_changed"]].sort(),
+    );
+    assert.equal(authorityStatus(sink, { lease_id: oldChild, env: w.env }).reason, "revoked");
   });
 });
 
