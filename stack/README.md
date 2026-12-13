@@ -248,6 +248,7 @@ stack/
   splunk/
     ship_ledger.mjs         copies the ledger's new events, and its authority log as its own stream, to Splunk; the orchestrator or a timer runs it
     ship_otlp.mjs           sends the ledger's new events to Splunk Agent Observability (or any OTLP receiver) as OpenTelemetry GenAI spans
+  arch_live/                this architecture, drawn live from the ledger (read-only), or as one shareable HTML file
   claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
