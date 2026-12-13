@@ -12,9 +12,10 @@ GAS puts two isolation boundaries around an agent:
   admitted `run` and kept warm. The default backend is a Firecracker microVM
   with no network interface and no host mount
   ([`stack/isolation_sandbox/`](./stack/isolation_sandbox/README.md)).
-- **Tool-call isolation.** Every `mcp__axis__run` call runs in a fresh AXIS
-  sandbox (Landlock, seccomp, network namespace) under the policy of the lease
-  making the call, and its processes end when the call ends
+- **Tool-call isolation and authorization.** GAS admits each
+  `mcp__axis__run` call under a lease and maps that lease to a digest-pinned
+  policy. The admitted call then runs in a fresh AXIS sandbox (Landlock,
+  seccomp, network namespace), whose processes end when the call ends
   ([`stack/gateway/tool_plane/axis.js`](./stack/gateway/tool_plane/axis.js),
   [`session_sandbox.js`](./stack/gateway/tool_plane/session_sandbox.js)).
 
@@ -33,12 +34,15 @@ attacker-written issue, a web page, a test file or an MCP response. Calls 1 and
 passes through several trust states, and the attacker enters partway through,
 not at session start.
 
-The two boundaries protect different things:
+The two isolation boundaries, plus the GAS control plane, protect different
+things:
 
 - Session isolation protects the host and other sessions from this session.
-- Tool-call isolation protects this session's own credentials, data, later
-  privileged steps and audit trail from a compromise that started in an
-  earlier call.
+- AXIS tool-call isolation bounds the files, network, syscalls, inherited
+  state and lifetime of code in one admitted call.
+- GAS leases, approvals, host-side effects, taint and receipts keep one call
+  from silently acquiring later authority and preserve attribution across
+  calls. AXIS does not provide those governance controls.
 
 ## Assets
 
@@ -84,12 +88,35 @@ Assumptions:
   sandbox probes this with a canary file before accepting work and reports
   `not_enforcing` otherwise.
 
+## Control ownership
+
+The controls below are a composition. They must not all be attributed to AXIS:
+
+- **AXIS mechanisms:** per-call filesystem, syscall, process, inherited-state
+  and network confinement; process-tree teardown; policy realization that
+  fails before payload execution; and AXIS policy-decision audit events.
+- **GAS–AXIS composition:** GAS chooses and digest-pins the AXIS policy from
+  the admitted lease, supplies the call-specific workspace and limits, invokes
+  AXIS, and combines the sandbox outcome with the call's ledger record. AXIS
+  enforces the resulting policy but does not decide which lease or authority
+  the call should have.
+- **GAS-only controls:** the session microVM, envelopes and leases, plan and
+  effect approval, DefenseClaw admission and ingress screening, work taint,
+  receipts and selective revocation, host egress and registry hops, credential
+  handles, project sync filtering, service mediation and outside-MCP account
+  provisioning.
+
+An AXIS test can establish only the first category unless a GAS integration
+test also exercises the composition. In particular, AXIS containment results
+are not evidence that approvals, taint, receipts, sync filtering or host-side
+egress policy work.
+
 ## Threats and controls
 
 Each row is an attack that a session-only boundary does not stop, and the
-per-call control that does.
+control in the composed GAS system that addresses it.
 
-| Threat | With session isolation only | Per-call control in GAS |
+| Threat | With session isolation only | Control in GAS |
 |---|---|---|
 | Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
 | A harness that acts outside its tools | The harness runs in the session VM with its own tools off, but the guest kernel does not hold it to that: as uid 10000 it can write a program to its home or `/tmp` and run it, directly, through the loader or from a memfd; ptrace its own processes and read their memory; use user namespaces and mount inside them, io_uring, perf, keyrings and vsock; and leave a process that outlives the turn, holding the session's MCP token. A person at the harness's terminal can do as much through Claude Code's bash mode: a command typed after `!` is run by Claude Code itself, without the model, outside the gateway, and the launch's `--disallowedTools Bash` does not stop it. | The runner starts every uid-10000 process under a guest-kernel profile ([`harness_profile.rs`](./stack/isolation_sandbox/crates/sandbox-runner/src/harness_profile.rs)). Landlock lets it execute only the harness tree, the ELF loader and `axis-channel`, and write only its home and `/tmp` (and, under `GAS_NATIVE_FILE_TOOLS=staged`, its view at `/work/project`), which are mounted `noexec`, so nothing it writes runs or is mapped executable. It may connect over TCP only to guest-proxy's port and bind nothing, and its signals and abstract sockets reach only its own processes. seccomp refuses ptrace, `process_vm_readv` and `process_vm_writev`, bpf, `perf_event_open`, keyrings, mounts, new namespaces, io_uring, userfaultfd, kexec and modules, every socket but unix and, over IP, a TCP stream (Landlock's network rules are TCP's, so a UDP, raw or SCTP socket would bind and send past them), any memfd not sealed non-executable, and every new process: it gets threads only, so nothing it starts can outlive a turn. The runner's exec of the harness is the only exec it lets through (by seccomp user notification); every later one fails, so the loader, which maps any readable program it is handed, runs none. Where the kernel has no Landlock ABI 6 or no seccomp filters, no harness starts. A harness on a terminal runs under the same profile, so a command typed after `!` starts nothing. |
@@ -103,10 +130,28 @@ per-call control that does.
 | A plan that grants itself authority | A harness's plan mode is a behaviour the model is asked to follow: its approval is a prompt the harness answers, or skips when nobody is there, and nothing ties what was approved to what then runs. | The model proposes; GAS authorizes (`GAS_PLANNING`, `gateway/planning.js`). A plan, from the gateway's `submit_plan` or a harness's own plan approval through the gateway's permission tool, becomes authority only when GAS's approver, its own uid, approves it. The approver checks the plan's digest against the text it shows, refuses a plan it cannot show whole, and approves a plan only by the digest it gives with the whole text (`gas-approve show`), never from its clipped list. The approval mints the turn's execution lease, bound to the plan's digest, with the envelope the plan needs and only the catalog row and egress the user's request matched, and every call under it cites the plan. Denied, expired, unanswered or stale (the turn or its lease changed, or more content tainted the session after the approver saw it), nothing changes, and a request DefenseClaw vetoed cannot be planned past. With `GAS_PLAN_FIRST=on` every turn plans ReadOnly. A harness's own plan mode is only a front end: any MCP harness plans with `submit_plan` and `ask_user` alone, and gets the same approval, digest and lease. Claude Code's front end hands its prompts to the gateway's permission tool, which answers only plan approval and questions, and denies every other prompt. An approval grants a lease in GAS and nothing in the harness: the permission tool passes back only the plan, never the permissions a plan prompt asks for (Claude Code's `allowedPrompts`), which the approver never sees. Through the stdio connector, which has no approver, planning does not start. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc`, or agent or editor configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, editor configs (`.vscode/`, `.idea/`, `*.code-workspace`, `*.run.xml`), virtual environments (`.venv`, `.venv-*`), Python bytecode (`__pycache__`, `*.pyc`, `*.pyo`, which host Python can run instead of the source) and similar files at any depth. The agent's edits that land in a developer's checkout (`--project` at the session door) pass the same filter, written by the door's client as the developer, never by the gateway's account ([`stack/gateway/project_client.js`](./stack/gateway/project_client.js)). Each name is also judged as the checkout's filesystem may resolve it (git's `verify_path` rules: case, trailing dots and spaces, NTFS streams, 8.3 short names and devices, HFS+ ignored code points), and no write goes through a directory whose device and inode are `.git`'s, the directory a `.git` file names, or the one `core.hooksPath` names. Paths under the hooks path, a hook manager's files (`.husky/`, lefthook, `.pre-commit-config.yaml`) and git config files the checkout's config includes from inside it are conflicts, never written. A file the developer changed since the last pull, or while it runs, is kept: each is checked again just before it is renamed or removed. That check and the rename are not atomic; an edit in between is overwritten. |
 | Package installs | An install fetches whatever a name or a URL points to, with the session's network, and its scripts run with it; the packages land in the workspace, where a host tool that picks them up runs them. | `install_packages` (`GAS_REGISTRY_HOP=on`) fetches on the host, only from the registry a catalog row names and by name and version or the work's pinned lockfile, never a URL. Each file is checked against its sha256, and its metadata against what was resolved, in quarantine. Names the catalog does not list, source-only packages and `.pth` files go to the approver. pip runs from the catalog's pinned wheel, in the sandbox with no network, into a virtual environment that never syncs back. A tainted session gets only the pinned lockfile, taken as a whole. For npm, the work's pinned `package-lock.json`, or packages by name that the sandbox's npm resolves offline from metadata the host fetched, the host keeping only its choice of versions, each reached from the request and inside the range that asks for it: each tarball checked against its sha512 (by name, the one the index publishes), `npm ci` offline with no install script and no shell for one, run by the Node the catalog pins by hash; names the catalog does not list go to the approver, by name only in an untainted session; a package's install script runs only if the catalog or the approver allows it, never in a tainted session. A prebuilt binary such a script would download comes only from the catalog's `prebuilt` list, pinned by sha256 and fetched on the host for that package, version and platform: the catalog's author vouches for native code the sandbox then runs, as they do for the Node it pins. A hash proves which bytes they are, not that they are allowed. |
-| A malicious outside MCP server | A stdio server registered with `GAS_MCP_SERVERS` runs beside the gateway, as its user and outside every sandbox: it can read the ledger, the keys and the workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
+| A malicious outside MCP server | Without the outside-server boundary, a stdio server launched beside the gateway as its user could read the ledger, keys and workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
 | A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | Where a catalog row names sites, WebFetch GETs a text page on the host ([`stack/gateway/web_fetch.js`](./stack/gateway/web_fetch.js)): no credentials or cookies, each redirect checked again, the URL judged as data leaving, the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes, and nothing where its row has other egress. A URL that isn't HTTPS, an IP, a credential (escaped or not), a path that hides a separator in an escape, a file, or a response that isn't text is refused in code. Two limits remain: a tainted session may still send data in the URL to a trusted prefix, which relies on an attacker not seeing those sites' logs; and by default nothing detects a customer name in a URL ([`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md#as-built)). |
 | A server left running: a process that persists across calls, a way out through what it serves, or a page that acts in the person's browser | No route: the runner kills every tool-uid process after each call, so no dev server stays up, and nothing outside the sandbox reaches one. | `open_service` (`GAS_SERVICE_PORTS=on`, [`stack/gateway/service_tool.js`](./stack/gateway/service_tool.js)) starts it, never a tool: under the turn's lease, which must hold the catalog's `services` route, with the lease's verified policy, an approver's approval of its command and env, and the broker's receipt for their digest, which the helper redeems. It runs as a uid of its own (never the tool's or the harness's), with no network, listening on a unix socket in a directory tools cannot read. Only its session's owner reaches it: the gateway's port on 127.0.0.1, one per service, takes only requests with the service's token, which the session door gives the uid that started the session and the model never sees, and only as plain request and response with size limits, no upgrade. GAS's cookie is taken out before a request reaches the server. Every answer carries a `Content-Security-Policy` that keeps what the page sends to that port, and a navigation and WebRTC are what it leaves open (the limit "What a service's pages do in the browser"). The gateway counts requests, bytes and status classes (`axis.service_open`, `axis.service_traffic`, `axis.service_close`), never paths or bodies. It stops when its lease is no longer live at the epoch it opened under or leaves the sandbox, on a taint, an idle limit, `close_service` or the gateway's end, and nothing starts it again. |
 | A search as a way out or in: a query that discloses what it names, the main risk, since nothing recalls it once sent; or results that carry instructions | The model provider's own search runs on its side: the query leaves unchecked, and the results reach the model inside the provider's call, where no screen sees them. A search server added under `GAS_MCP_SERVERS` gets only the data rules on its queries. | The provider's own search stays off the model path. Where a catalog row names a search provider, WebSearch sends each query from the host with the gateway's key, after the checks: no URL and no credential of a shape GAS knows in it, capped in length and per session, DefenseClaw's data rules, and the approver when the row says so or the session is tainted, one query at a time. The query is recorded, redacted, before it leaves. The provider must answer from its own index with results, not with an answer its model wrote. Only titles, snippets and links come back; they are screened and always taint, and WebSearch never fetches a page ([`stack/gateway/web_search.js`](./stack/gateway/web_search.js)). |
+
+## Evidence boundary
+
+The AXIS-native adversarial inventory (`AXRT-FS-*`, `AXRT-NET-*`,
+`AXRT-HOST-*`, `AXRT-LIFE-*`, `AXRT-STATE-*` and `AXRT-FAIL-*`, defined in
+AXIS's `docs/axis-native-adversarial-tests.md`) supplies bounded evidence for
+the AXIS-mechanism category above. It covers forbidden and benign filesystem
+effects, host network and IPC, same-UID host-process interaction, descendant
+cleanup, inherited provider secrets and descriptors, pre-spawn refusal, and
+structured proxy decisions.
+
+Those cases do not by themselves test the GAS threat model. A GAS evaluation
+must separately exercise lease-to-policy mapping and digest binding, approval
+and host-effect mediation, receipt completeness, taint propagation and clear,
+credential-handle use, outside-MCP launcher composition, and project sync
+filtering. AXIS outcomes and GAS integration outcomes must be reported in
+separate columns; neither a successful AXIS probe nor a latency result may be
+presented as proof of a GAS-only control.
 
 ## What tool-call isolation does not cover
 
@@ -135,20 +180,19 @@ per-call control that does.
   lease (envelope, pinned policy, egress, DefenseClaw), not against the plan's
   steps, so a command the plan never mentioned runs if the lease allows it.
   Checking each call against the approved plan is not done here.
-- **Outside MCP servers.** Servers registered with `GAS_MCP_SERVERS` are
-  started by the gateway on the host, not inside AXIS or the session sandbox.
-  Their arguments and results are screened and a tainted session may call only
-  trusted ones, but a malicious server's own code is not contained.
-  What a server does with the arguments it is sent, and an HTTP server's own
-  code, are outside GAS: the data rules on arguments and the tainted-session
-  rule are the controls on what reaches them. A contained stdio server shares
-  the host's kernel with the gateway, and with hosts named, AXIS's supervisor
-  and proxy run as root beside it. The pinned AXIS does not stop `connect()` to
-  a unix socket: the server's own account keeps it off GAS's and the user's
-  sockets, and the launcher hides the system bus and the container sockets, but
-  any other socket every account may use is reachable. On native Windows a
-  stdio server is not contained; it runs only when its entry says
-  `"contain": false`, outside production.
+- **Outside MCP server behavior.** On Linux, production requires every stdio
+  entry in `GAS_MCP_SERVERS` to be contained. The privileged launcher starts
+  it as a dedicated account under a pinned AXIS policy and cgroup; a server
+  that cannot be contained is refused. This is a separate outside-server
+  boundary, not the per-tool-call sandbox. It still shares the host kernel:
+  with named hosts, AXIS's supervisor and proxy run as root beside it, and
+  AXIS does not stop `connect()` to every generally accessible Unix socket.
+  The dedicated account and launcher masks keep it off GAS's, the user's, the
+  system-bus and container sockets, but another socket intentionally available
+  to every account remains reachable. An HTTP MCP server's own code runs
+  outside GAS; argument data rules and tainted-session restrictions govern
+  what GAS sends it. On native Windows a stdio server can run only with
+  `"contain": false` outside the production profile; production refuses it.
 - **What a search query says.** GAS refuses keys of the shapes it knows, and
   DefenseClaw's data rules catch more secrets and personal data, but neither
   catches a query in plain words that describes the user's work: an internal
@@ -167,8 +211,8 @@ per-call control that does.
   every later session on the work starts tainted until an approver clears it,
   even one that never reads what was written. The gateway counts a call
   that could change files, not a change it saw, and only calls it runs: an
-  outside MCP server that writes on the host, outside every lease, and a
-  process started before the taint are not counted. Whether a session
+  remote HTTP MCP server, an explicitly uncontained outside-production stdio
+  server, and a process started before the taint are not counted. Whether a session
   continues a conversation is the launcher's word
   (`GAS_HARNESS_CONVERSATION_ID`); a session with none named is taken as
   continuing any. `GAS_WORK_TAINT=off` turns it off, outside production.
