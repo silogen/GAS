@@ -450,18 +450,34 @@ root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
 records it as held. A call that names no row acts on the turn's lease, as do
-`web_fetch` and `web_search`. Siblings end with their turn, except that with
+`web_fetch` and `web_search`. Two take their grant from any of the turn's
+leases, siblings included, until calls are routed by row: `install_packages`
+fetches under the registry claim of the first of them that holds one, and
+installs into the turn's own lease; a pull request goes out under the
+`github` item of the first that holds one, recorded with that lease and its
+row. Siblings get the turn's caps. In a tainted session one over the taint
+cap ends and its row is admitted again under it, even when the turn's own
+lease was within the cap. With `GAS_PLAN_FIRST` a sibling is no wider than
+the turn's lease may be: `ReadOnly` with no egress until a plan is approved,
+then the plan's envelope, with egress only for a `WriteCapable` plan.
+Siblings end with their turn, and with the session, except that with
 `GAS_TURN_LEASE=authority` (the default) a sibling the next turn does not ask
 for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
 (900 s by default; `0` ends it with its turn), and a later turn that asks for
-its row with the same grant takes it back with what the work built in it.
+its row with the same grant takes it back with what the work built in it,
+if its lease still fits beside the new turn's: under the same parent, within
+the same caps as a new sibling, `WriteCapable` only beside a `WriteCapable`
+turn lease. One that does not fit ends.
 `authority_boundary`, which folded a row into its turn's lease, is deprecated:
 a catalog row that still has it loads, the field is ignored (a row with
 `false` gets a lease of its own like any other), and the first catalog that
 carries it prints one `DEPRECATED` line naming the row. A later release will
-refuse it, so remove it. Since it is no longer part of a row's digest, every
-lease minted before the upgrade no longer fits and is revoked
-(`axis.authority.changed`); its turn is minted again.
+refuse it, so remove it. Every lease minted before the upgrade carries the
+stamp of the lease model before siblings (version 2) and fits nothing: the
+writer revokes it when it first starts after the upgrade
+(`axis.authority.changed`, `lease_model_changed`), turn, catalog and
+subagent leases alike, and the next turn is minted under the new model. The
+work root has no stamp and stays, so the work resumes.
 
 Every row, at any `schema_version`, says whether its leases' changes to the
 project's files may become part of the project: `"project": "publish"` on a

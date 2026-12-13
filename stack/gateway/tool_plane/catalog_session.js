@@ -68,8 +68,10 @@ function leaseIdForFromEnv(env = {}) {
  * Mint a turn's catalog leases. `decisions` come from classifyTurn (already
  * scored). With `turn` (the turn lease's row: { lease_id, parent_lease_id,
  * label }), the decision for `turn.label` is the turn lease, and the others
- * are minted as its siblings under its parent; `keep(d)` may return a lease
- * of an earlier turn to keep for a decision instead of minting one. Without
+ * are minted as its siblings under its parent, no wider than `maxEnvelope`;
+ * `keep(d, beside)` may return a lease of an earlier turn to keep for a
+ * decision instead of minting one, after checking it against `beside` (the
+ * siblingFits arguments for this turn). Without
  * `turn`, children are minted under `parent_lease_id`, no wider than
  * `maxEnvelope`.
  */
@@ -94,9 +96,15 @@ export function commitTurnCatalogAdmit({
   const own = (d) => Boolean(turn?.label && d?.mint && d.label === turn.label);
   const kept = new Map();
   if (turn && typeof keep === "function") {
+    const beside = {
+      parent_lease_id: parent,
+      turn_lease_id: turn.lease_id,
+      maxEnvelope,
+      presented_lease_id: identity.presentedLeaseId ?? null,
+    };
     for (const d of decisions) {
       if (!d?.mint || own(d)) continue;
-      const k = keep(d);
+      const k = keep(d, beside);
       if (k) kept.set(d.label, k);
     }
   }

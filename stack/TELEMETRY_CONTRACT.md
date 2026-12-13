@@ -585,7 +585,11 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress).
+the turn and its siblings were already within the cap (ExecuteLocal or
+narrower, no egress). When only siblings were over it, `from` and `to` are
+`null` and `siblings` lists each that ended: `from` (its lease), `label`,
+and `to` (the lease its row was admitted again with under the cap, or
+`null`).
 The retire keeps a lease of the turn that froze an export, as the turn's end
 does (§3.16): `narrowed.kept` names those, and is absent when nothing was
 kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
@@ -981,8 +985,9 @@ lease the siblings hang off: the presented lease, else the work root),
 `replay`, `live`, `authorities`, one per role that is not waiting for
 approval: `role_id`, `label`, `action`, `mint`, `lease_id` (the turn lease
 for the turn's row, with `turn_row: true`; the sibling; or null), `envelope`,
-`reason`, and `kept_from` (the turn whose sibling a later turn took back,
-§3.16), and `held`, one per row waiting for approval: `role_id`, `label`,
+`reason` (`plan_first` for a sibling wider than a plan-first turn's lease
+may be, §3.5 for the taint cap), and `kept_from` (the turn whose sibling a
+later turn took back, §3.16), and `held`, one per row waiting for approval: `role_id`, `label`,
 `reason`. A held row has no lease. Never the task text.
 
 ### 3.11 `axis.lineage.authority_mismatch`
@@ -1161,9 +1166,11 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.authority.changed`:** the ledger's writer revoked a lease because
   it no longer fits what is in force (§17, lease stamp). `lease_id`,
   `campaign_id`, `lease_epoch` (unchanged: a revoke does not bump it),
-  `reason` (`row_removed` \| `approval_required`
+  `reason` (`lease_model_changed` \| `row_removed` \| `approval_required`
   \| `envelope_narrowed` \| `egress_narrowed` \| `axis_narrowed` \|
-  `tools_added`), `kind` and `label` (the stamp's), `granted` (the row
+  `tools_added`; `lease_model_changed` is a lease minted under the lease
+  model before siblings, stamp version 2, with `changed`
+  `{field: "stamp", granted: 2, current: 3}`), `kind` and `label` (the stamp's), `granted` (the row
   version the lease was minted under) and `current` (that row's version in
   force now, null once removed), `catalog` (the digest of the catalog file in
   force), `changed` (`{field, granted, current}`: the field that no longer

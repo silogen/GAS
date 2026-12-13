@@ -254,6 +254,19 @@ export function capMintToEnvelope(decisions, maxEnvelope) {
   });
 }
 
+/** Under plan first a turn's siblings hold no more than its own lease may
+ *  (gateway turnSource): `cap`, with egress only when `cap` is WriteCapable.
+ *  The decision for the row `own` (the turn lease's) is not a sibling's. */
+export function capMintForPlan(decisions, cap, own = null) {
+  if (!cap || !Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) => {
+    if (!d?.mint || (own && d.label === own)) return d;
+    const egress = Array.isArray(d.egress) ? d.egress : [];
+    if (envelopeWithin(cap, d.envelope) && (cap === "WriteCapable" || egress.length === 0)) return d;
+    return { ...d, mint: false, action: "skip", reason: "plan_first" };
+  });
+}
+
 /** A session tainted by untrusted content (shared/ingress.js) mints no catalog
  *  child with egress or wider than ExecuteLocal, but for a row whose only
  *  egress is a registry: that one is minted with its claim narrowed to the

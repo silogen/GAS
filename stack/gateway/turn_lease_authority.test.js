@@ -85,10 +85,24 @@ async function withGateway(extra, fn) {
   };
   const state = (id) => gw.sink.leases().get(id)?.state ?? null;
   const children = () => (gw.identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id);
-  try {
-    await fn({ gw, turn, rows, state, children });
-  } finally {
+  let closed = false;
+  // Ends the session; `stored` then reads a lease's state from the ledger file.
+  const close = async () => {
+    closed = true;
     await gw.close();
+  };
+  const stored = (id) => {
+    const d = new Database(join(dir, "audit.db"), { readonly: true });
+    try {
+      return d.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id)?.state ?? null;
+    } finally {
+      d.close();
+    }
+  };
+  try {
+    await fn({ gw, turn, rows, state, children, close, stored });
+  } finally {
+    if (!closed) await gw.close();
     await new Promise((r) => gw.httpServer.close(r));
     await new Promise((r) => upstream.srv.close(r));
     await rm(dir, { recursive: true, force: true });
@@ -334,6 +348,32 @@ test("a sibling minted with a different grant is not taken back", async () => {
     await turn("now run the tests again");
     assert.notEqual(rowOf(gw, "Testing")?.lease_id ?? null, testing, "the taint changed what the row would be granted");
     assert.equal(state(testing), "ACTIVE", "it waits aside for its own window");
+  });
+});
+
+test("plan first: a turn with more than one row mints no sibling wider than its ReadOnly lease, and the broker is told the cap", async () => {
+  await withReplay({ GAS_PLAN_FIRST: "on" }, async ({ gw, turn, rows }) => {
+    const lease = await turn("investigate the bug and run the tests");
+    assert.equal(gw.sink.leases().get(lease).envelope, "ReadOnly");
+    assert.equal(rowOf(gw, "Investigation").turn_row, true);
+    assert.equal(rowOf(gw, "Testing"), null, "no ExecuteLocal sibling before a plan is approved");
+    const [admit] = rows("axis.catalog.admit");
+    const testing = admit.data.authorities.find((a) => a.label === "Testing");
+    assert.deepEqual([testing.mint, testing.lease_id, testing.reason], [false, null, "plan_first"]);
+    const ran = await gw.runTool("pytest -q");
+    assert.equal(ran.event.envelope, "ReadOnly");
+  });
+});
+
+test("a session that ends retires the current turn's siblings, and keeps the work root to resume", async () => {
+  await withReplay({}, async ({ gw, turn, close, stored }) => {
+    const lease = await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    const root = gw.sink.leases().get(lease).parent_lease_id;
+    assert.ok(root);
+    await close();
+    assert.equal(stored(testing), "DRAINING");
+    assert.equal(stored(root), "ACTIVE");
   });
 });
 

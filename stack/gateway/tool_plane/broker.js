@@ -1377,6 +1377,31 @@ export function siblingCap(store, { parent_lease_id, turn_lease_id }) {
 }
 
 /**
+ * Whether `lease`, a sibling an earlier turn minted, may stand beside
+ * `turn_lease_id` as it is now: ACTIVE under `parent_lease_id`, within
+ * siblingCap and `maxEnvelope`, and within the lease the session presented
+ * (`presented_lease_id`) when that has an envelope, as a new sibling would be.
+ */
+export function siblingFits(store, lease, { parent_lease_id, turn_lease_id, maxEnvelope = null, presented_lease_id = null } = {}) {
+  if (!lease || lease.state !== LEASE_STATE.ACTIVE || lease.parent_lease_id !== parent_lease_id) return false;
+  const envelope = lease.envelope ?? ENVELOPE.ReadOnly;
+  const cap = siblingCap(store, { parent_lease_id, turn_lease_id });
+  if (cap === false || !envelopeWithin(cap, envelope)) return false;
+  if (maxEnvelope && !envelopeWithin(maxEnvelope, envelope)) return false;
+  if (!presented_lease_id) return true;
+  const presented = store?.get?.(presented_lease_id) ?? null;
+  if (!presented) return false;
+  if (!presented.envelope) return true;
+  const egress = lease.egress ?? [];
+  const axis = lease.axis ?? [];
+  return (
+    envelopeWithin(presented.envelope, envelope) &&
+    grantsWithin(presented.egress, egress, normalizeEgress).length === egress.length &&
+    grantsWithin(presented.axis, axis, normalizeAxis).length === axis.length
+  );
+}
+
+/**
  * With `presented_lease_id` (the lease the session presented), every child
  * holds no more than that lease when it has an envelope (a subagent's), and a
  * lease the ledger does not have mints nothing. With `turn_lease_id` the

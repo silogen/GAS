@@ -18,7 +18,7 @@ import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { commitCatalogChildren, commitLineageStart, commitTurnChild, retireLeaseCone } from "../broker.js";
+import { commitCatalogChildren, commitLineageStart, commitTurnChild, retireLeaseCone, siblingFits } from "../broker.js";
 import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
@@ -121,6 +121,38 @@ test("a sibling stands under the turn lease's parent at its own row's envelope; 
     });
     assert.equal(stranger.mint, false);
     assert.equal(stranger.reason, "not_a_sibling", "a sibling's parent is the turn lease's parent");
+  });
+});
+
+test("a sibling kept from an earlier turn fits beside a turn lease only as a new one would: same parent, within siblingCap and the turn's cap", async () => {
+  await withRoot(({ sink, identity, root }) => {
+    const writeTurn = commitTurnChild(sink, { identity, envelope: "WriteCapable", approver: "ops" });
+    assert.equal(writeTurn.envelope, "WriteCapable");
+    const [remediation, testing] = commitCatalogChildren(sink, {
+      parent_lease_id: root,
+      turn_lease_id: writeTurn.lease.lease_id,
+      decisions: [
+        { label: "Remediation", mint: true, envelope: "WriteCapable", egress: [], axis: [] },
+        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: [] },
+      ],
+      env: {},
+    });
+    const store = sink.leases();
+    const write = store.get(remediation.lease_id);
+    const exec = store.get(testing.lease_id);
+    assert.equal(write.envelope, "WriteCapable");
+    const beside = (turn, extra = {}) => ({ parent_lease_id: root, turn_lease_id: turn, ...extra });
+    assert.equal(siblingFits(store, write, beside(writeTurn.lease.lease_id)), true);
+
+    const readTurn = commitTurnChild(sink, { identity, envelope: "ReadOnly", approval: "allow" });
+    assert.equal(siblingFits(store, write, beside(readTurn.lease.lease_id)), false, "WriteCapable only beside a WriteCapable turn lease");
+    assert.equal(siblingFits(store, exec, beside(readTurn.lease.lease_id)), true);
+    assert.equal(siblingFits(store, exec, beside(readTurn.lease.lease_id, { maxEnvelope: "ReadOnly" })), false, "the turn's cap (plan first)");
+    assert.equal(siblingFits(store, exec, { parent_lease_id: readTurn.lease.lease_id, turn_lease_id: readTurn.lease.lease_id }), false, "another parent");
+    assert.equal(siblingFits(store, exec, beside(readTurn.lease.lease_id, { presented_lease_id: readTurn.lease.lease_id })), false, "wider than the presented lease");
+    assert.equal(siblingFits(store, exec, beside(readTurn.lease.lease_id, { presented_lease_id: "no-such-lease" })), false);
+    retireLeaseCone(sink, testing.lease_id);
+    assert.equal(siblingFits(store, store.get(testing.lease_id), beside(readTurn.lease.lease_id)), false, "no longer ACTIVE");
   });
 });
 
