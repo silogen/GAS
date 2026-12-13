@@ -39,7 +39,9 @@ const APPROVALS = new Set(["allow", "require_approval"]);
 
 /** A row's `project`: whether what its leases change in the project's files
  *  may become part of the project (`publish`) or is undone after each call
- *  (`local`). Every row says which; a ReadOnly row cannot publish. */
+ *  (`local`). Every row says which; a ReadOnly row cannot publish. A reader
+ *  at schema_version 1 or 2 from before the field ignores it, so nothing may
+ *  enforce it until the catalog format makes such a reader refuse. */
 export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`

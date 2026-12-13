@@ -177,6 +177,30 @@ test("--publish-repo without --catalog pins the catalog the gateway runs: the in
   assert.match(r.stdout.trim(), /catalog[\\/]deskside\.catalog\.json$/, "the production catalog the gateway runs with none installed");
 });
 
+test("an installed catalog from before project is refused before --publish-* pins it, with advice that keeps it", { skip }, () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const fn = (name) => text.match(new RegExp(`^${name}\\(\\)\\{[\\s\\S]*?^\\}$`, "m"))?.[0];
+  assert.ok(fn("sign_cmd") && fn("legacy_catalog_advice"), "both are defined");
+  const check = text.indexOf('die "$(legacy_catalog_advice "$ETC/catalog.json" "$CRED")"');
+  const credKnown = text.indexOf("\n  CRED=0\n");
+  assert.ok(credKnown > 0 && check > credKnown, "after the App is known");
+  assert.ok(check < text.indexOf('if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]'), "before the pin, which would load it");
+  assert.match(text.slice(text.lastIndexOf("\nif ", check), check), /\[ -z "\$CATALOG" \] && \[ -s "\$ETC\/catalog\.json" \]/, "only the catalog the upgrade keeps");
+  const advice = (cred) =>
+    spawnSync("/bin/bash", ["-c", `set -euo pipefail; HALO_DIR=/h NODE=node STACK=/s\n${fn("sign_cmd")}\n${fn("legacy_catalog_advice")}\nlegacy_catalog_advice /etc/gas/catalog.json ${cred}`], { encoding: "utf8" });
+  for (const cred of [0, 1]) {
+    const r = advice(cred);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^\/etc\/gas\/catalog\.json is not a catalog this GAS loads/);
+    assert.match(r.stdout, /copy it, add "project" to each row of the copy/);
+    assert.match(r.stdout, /AXIS_CATALOG=<copy> node \/s\/scripts\/sign_authority_manifest\.mjs/, "the copy is the file signed");
+    assert.match(r.stdout, /re-run with --catalog <copy>/);
+    assert.ok(r.stdout.indexOf("--catalog <copy>") < r.stdout.indexOf("interactive|production"), "keeping the catalog is the advice; a shipped one comes after");
+  }
+  assert.match(advice(1).stdout, /keeps this desk's GitHub App destination; --catalog interactive\|production .* only with --publish-repo, --publish-repository-id and --publish-ref/);
+  assert.doesNotMatch(advice(0).stdout, /publish-repo/);
+});
+
 test("a refusal asking for a signature over the pinned catalog keeps that catalog past the run", { skip }, () => {
   const text = readFileSync(INSTALL, "utf8");
   const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];

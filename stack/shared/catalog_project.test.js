@@ -10,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { overlapCatalogs, rowDigest } from "./authority_epoch.js";
-import { assertCatalog, compareGrants, incomparableRows, loadCatalogFile, shippedCatalogPath } from "./catalog.js";
+import { assertCatalog, compareGrants, githubCatalogDest, incomparableRows, loadCatalogFile, pinGithubDest, shippedCatalogPath } from "./catalog.js";
 
 const row = (extra = {}) => ({
   role_id: 0,
@@ -43,6 +43,22 @@ test("the shipped catalogs publish only from the rows that change code", () => {
   const publishing = (name) => loadCatalogFile(shippedCatalogPath(name)).rows.filter((r) => r.project === "publish").map((r) => r.label);
   assert.deepEqual(publishing("production"), ["Remediation"]);
   assert.deepEqual(publishing("interactive"), ["Development"]);
+});
+
+test("an App desk's pinned catalog from before project: the copy with project added keeps its destination; a shipped one has none until pinned", () => {
+  const DEST = { repo: "octocat/hello", repository_id: "42", ref: "main" };
+  const pinned = pinGithubDest(loadCatalogFile(shippedCatalogPath("production")), DEST);
+  const installed = { ...pinned, rows: pinned.rows.map(({ project: _p, ...r }) => r) };
+  assert.throws(() => assertCatalog(structuredClone(installed)), /project must be local\|publish/, "the installed catalog is refused");
+  const copy = { ...installed, rows: installed.rows.map((r) => ({ ...r, project: r.label === "Remediation" ? "publish" : "local" })) };
+  const dest = githubCatalogDest(assertCatalog(structuredClone(copy)));
+  assert.equal(dest.ok, true, dest.reason);
+  assert.deepEqual([dest.repo, String(dest.repository_id)], [DEST.repo, DEST.repository_id], "the copy keeps the App's destination");
+  for (const name of ["production", "interactive"]) {
+    const shipped = loadCatalogFile(shippedCatalogPath(name));
+    assert.equal(githubCatalogDest(shipped).ok, false, `${name} names no repository_id`);
+    assert.equal(githubCatalogDest(pinGithubDest(shipped, DEST)).ok, true, `${name} with --publish-* pins it`);
+  }
 });
 
 test("routing order: envelope, then project, then egress, then capabilities; the first that differs decides", () => {

@@ -454,11 +454,24 @@ of what a lease is granted under; nothing routes by it yet. A ReadOnly row
 cannot be `publish`, and a catalog with a row that does not say is refused, by the
 installer before it changes anything and by the gateway and the broker at
 start. An upgrade that keeps an installed catalog from before the field stops
-there: give `--catalog interactive|production` again, or your catalog with
-each row's `project` added. Changing a row from `publish` to `local` takes effect at once,
+there, before `--publish-*` pins it. To keep that catalog, and with it what
+the desk configured (a GitHub App's pinned `repository_id` among it), copy
+`/etc/gas/catalog.json`, add `project` to each row of the copy, sign an
+authority manifest over the copy (`AXIS_CATALOG=<copy>`), and re-run with
+`--catalog <copy>` and that pair. `--catalog interactive|production` replaces
+the catalog instead; neither shipped catalog names a `repository_id`, so on a
+desk with the GitHub App give it with `--publish-repo`,
+`--publish-repository-id` and `--publish-ref` to pin the destination again.
+Changing a row from `publish` to `local` takes effect at once,
 the other way once a writer loads the file. The gateway and the broker list,
 at start, any two rows the routing order cannot compare (the same envelope and
 `project`, and egress or capabilities neither of which holds the other's).
+
+A reader from before the field ignores `project`: the catalog's
+`schema_version` (1 or 2) and the manifest signed over it do not make such a
+reader refuse a catalog that relies on it. Until they do, `project` is checked
+and stamped but not enforced, and the change that enforces it brings that
+format gate with it.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
