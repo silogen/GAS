@@ -304,8 +304,9 @@ test("a held release does not outlive the gateway: after a restart its approval 
   const w = await markedWorld(t, { developerDecides: true });
   await w.plane.release("D");
   const { ask } = w.asked[0];
+  const before = w.plane.showRelease(ask.staging_id);
   w.restart();
-  const late = w.plane.decideRelease(ask.staging_id, { decision: "approved", digest: ask.changes.digest, by: "dev" });
+  const late = w.plane.decideRelease(ask.staging_id, { decision: "approved", digest: before.digest, by: "dev" });
   assert.deepEqual([late.outcome, late.state], ["not_held", null], "the old approval has nothing to land on");
   assert.equal(w.plane.head("w1").generation, 0);
   w.taint({ taint_id: "t3", generation: 1, reasons: ["web_fetch"] });
@@ -313,7 +314,10 @@ test("a held release does not outlive the gateway: after a restart its approval 
   assert.equal(again.outcome, "awaiting_approval");
   assert.equal(w.asked.length, 2);
   assert.notEqual(w.asked[1].ask.approval_id, ask.approval_id, "a new approval");
-  assert.equal(w.plane.decideRelease(ask.staging_id, { decision: "approved", digest: ask.changes.digest, by: "dev" }).outcome, "released", "decided under the taint it was asked under");
+  const approve = (digest) => w.plane.decideRelease(ask.staging_id, { decision: "approved", digest, by: "dev" }).outcome;
+  assert.equal(approve(before.digest), "wrong_digest");
+  assert.equal(approve(ask.changes.digest), "wrong_digest", "a bare file digest never identifies the review");
+  assert.equal(approve(w.plane.showRelease(ask.staging_id).digest), "released", "decided under the taint it was asked under");
 });
 
 test("restore: a backup into this turn's staging under a publish row, refused where the staging moved, carrying taint", async (t) => {
@@ -552,10 +556,47 @@ test("under dev, with no approver, a held release waits for the developer at the
   assert.match(r.text, /^the developer alice approved release/);
   assert.deepEqual(cleared, [shown.approval_id]);
   const rel = w.events.filter(([k]) => k === "release").at(-1)[1];
-  assert.deepEqual([rel.approved_by, rel.approved_role, rel.changes_digest], ["alice", "developer", shown.digest]);
+  assert.notEqual(shown.changes_digest, shown.digest);
+  assert.deepEqual([rel.approved_by, rel.approved_role, rel.changes_digest], ["alice", "developer", shown.changes_digest]);
   assert.match(w.plane.tell(""), /\[staging\] the developer alice approved release .*now the work's head \(generation 1\)/);
   assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" }).outcome, "not_held", "once");
 });
+
+for (const change of ["contributor", "approver rule"]) {
+  test(`C2: a door review cannot decide a same-delta replacement after a change of ${change}`, async (t) => {
+    const cleared = [];
+    let rule = "self";
+    const w = await markedWorld(t, {
+      leases: { D: DEV, N: DEV }, developerDecides: true, approverRule: () => rule,
+      onApproved: (e) => (cleared.push(e.approval_id), { cleared: true }),
+    });
+    await w.plane.release("D");
+    const id = w.asked[0].ask.staging_id;
+    const shown = w.plane.showRelease(id);
+    if (change === "contributor") {
+      w.write("N", "a.txt", "a\n");
+      for (const text of ["different\n", "dev\n"]) {
+        await w.plane.beforeCall("N");
+        w.write("N", "a.txt", text);
+        assert.match(await w.plane.afterCall("N"), /committed 1 file/);
+      }
+    } else rule = "approvers";
+    await w.plane.release("D");
+    const again = w.plane.showRelease(id);
+    assert.notEqual(again.approval_id, shown.approval_id);
+    assert.equal(w.asked[0].ask.changes.digest, w.asked[1].ask.changes.digest);
+    assert.equal(again.diff, shown.diff);
+    for (const decision of change === "contributor" ? ["approved", "denied"] : ["denied", "approved"]) {
+      assert.equal(w.plane.decideRelease(id, { decision, digest: shown.digest, by: "dev" }).outcome, "wrong_digest");
+    }
+    assert.equal(w.plane.head("w1").generation, 0);
+    assert.deepEqual(cleared, []);
+    assert.notEqual(again.digest, shown.digest);
+    assert.equal(w.plane.showRelease(id).approval_id, again.approval_id);
+    assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: again.digest, by: "dev" }).outcome, "released");
+    assert.deepEqual(cleared, [again.approval_id]);
+  });
+}
 
 test("a held release is decided only under the taint and approver rule it was asked under; under another it lands nothing and clears nothing", async (t) => {
   const cleared = [];
@@ -618,7 +659,8 @@ test("under dev the developer denies a held release at the door; under productio
   const w = await markedWorld(t, { approver: false, developerDecides: true });
   await w.plane.release("D");
   const id = w.plane.status().stagings[0].id;
-  const r = w.plane.decideRelease(id, { decision: "denied", by: "alice" });
+  assert.equal(w.plane.decideRelease(id, { decision: "denied", by: "alice" }).outcome, "wrong_digest");
+  const r = w.plane.decideRelease(id, { decision: "denied", digest: w.plane.showRelease(id).digest, by: "alice" });
   assert.equal(r.outcome, "denied");
   assert.deepEqual([w.plane.status().stagings[0].tainted, w.plane.status().stagings[0].release.state], [true, "denied"], "kept, still marked");
   assert.equal(w.plane.showRelease(id).outcome, "not_held");
@@ -636,7 +678,8 @@ test("under dev with an approver, whoever decides first decides: the other's dec
   await w.plane.release("D");
   const id = w.plane.status().stagings[0].id;
   const { ask, decide } = w.asked[0];
-  assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: ask.changes.digest, by: "alice" }).outcome, "released");
+  assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: ask.changes.digest, by: "alice" }).outcome, "wrong_digest");
+  assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: w.plane.showRelease(id).digest, by: "alice" }).outcome, "released");
   assert.deepEqual(decide({ decision: "denied", approver: "bob" }), { outcome: "released", already: true });
   assert.equal(w.events.filter(([k]) => k === "release_refused").length, 0);
   assert.equal(w.plane.head("w1").generation, 1);

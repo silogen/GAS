@@ -577,8 +577,13 @@ again; a held release lives only as long as the gateway, so after a restart
 its approval lands nothing and the next release asks anew), on the head as it is then
 unless one of their files changed there too (`conflict`), and the mark
 clears; denied, the staging is kept, still marked. The agent's next tool
-result says how its release was decided. Without an approver
-(`APPROVER_GATEWAY_SOCKET`), such a release is refused. Each release
+result says how its release was decided. Under `dev` the session's developer
+can also use `session_door.mjs project show ID`, then `project approve ID
+DIGEST` or `project deny ID DIGEST`. Use the review `digest` from `show`,
+not the audit field `changes_digest`. It binds the pending approval UUID
+and the changes: a replacement request needs a fresh review even for
+identical bytes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
+developer decision path, such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
 meanwhile. The agent releases, adopts and restores only with a live caller.

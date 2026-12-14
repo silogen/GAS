@@ -446,7 +446,7 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
     showRelease: (id, { file = null } = {}) => (decisions.push(["show", id, ...(file === null ? [] : [file])]), id !== "s1" ? { outcome: "not_held", state: "denied" } : file === null ? { outcome: "held", staging_id: id, digest: DIGEST, files: ["a.txt"], diff: "-a\n+b\n" } : file === "a.txt" ? { outcome: "held", staging_id: id, digest: DIGEST, file: { path: file, shown: "diff", body: "-a\n+b\n" } } : { outcome: "no_file", path: file }),
     decideRelease: (id, d) => {
       decisions.push([d.decision, id, d.digest ?? null, d.by]);
-      if (d.decision === "approved" && d.digest !== DIGEST) return { outcome: "wrong_digest" };
+      if (d.digest !== DIGEST) return { outcome: "wrong_digest" };
       return { outcome: d.decision === "approved" ? "released" : "denied", files: ["a.txt"] };
     },
     exportBackup: (id) => {
@@ -558,7 +558,9 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
       await assert.rejects(projectStagingAction(door, "approve", "s1"), (e) => e.status === 400 && e.code === "bad_body", "approve needs a digest");
       await assert.rejects(projectStagingAction(door, "approve", "s1", `sha256:${"0".repeat(64)}`), (e) => e.status === 409 && e.code === "wrong_digest");
       assert.equal((await projectStagingAction(door, "approve", "s1", DIGEST)).outcome, "released");
-      assert.equal((await projectStagingAction(door, "deny", "s1")).outcome, "denied");
+      await assert.rejects(projectStagingAction(door, "deny", "s1"), (e) => e.status === 400 && e.code === "bad_body");
+      await assert.rejects(projectStagingAction(door, "deny", "s1", `sha256:${"0".repeat(64)}`), (e) => e.status === 409 && e.code === "wrong_digest");
+      assert.equal((await projectStagingAction(door, "deny", "s1", DIGEST)).outcome, "denied");
       const me = decisions.find((d) => d[0] === "approved")[3];
       assert.ok(me, "the door names who decided: the account that started the session");
       as(1002);

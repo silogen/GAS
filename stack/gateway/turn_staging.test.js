@@ -541,6 +541,33 @@ test("host AXIS: a held release names the rows that committed into it, and under
   }
 });
 
+test("C2: a stale developer approval cannot publish or clear a newer taint generation on identical bytes", async () => {
+  await world(async ({ gw, call, headFile, events }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT, generation: 1 };
+    assert.match(await call("run", { command: "write a.txt same bytes", authority: "Development" }), /committed 1 file/);
+    const door = gw.projectDoor.staging;
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const id = door.status().stagings[0].id;
+    const shown = door.showRelease(id);
+    gw.identity.taint = { ...gw.identity.taint, generation: 2 };
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const again = door.showRelease(id);
+    assert.notEqual(again.approval_id, shown.approval_id);
+    assert.equal(again.diff, shown.diff);
+    const approve = (digest) => door.decideRelease(id, { decision: "approved", digest, by: "alice" });
+    assert.equal(approve(shown.digest).outcome, "wrong_digest");
+    assert.equal(headFile("a.txt"), null);
+    assert.equal(door.status().generation, 0);
+    assert.equal(gw.identity.taint.generation, 2);
+    assert.notEqual(gw.pullTainted(), null);
+    assert.equal(events("axis.staging.release").length, 0);
+    assert.equal(approve(again.digest).outcome, "released");
+    assert.equal(headFile("a.txt"), "same bytes\n");
+    assert.equal(gw.pullTainted(), null);
+  }, { sandbox: false });
+});
+
 test("host AXIS: under dev, without an approver, a tainted release waits for the developer at the door, who approves it by digest and can then pull it", async () => {
   await world(async ({ gw, call, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
