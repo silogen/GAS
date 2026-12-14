@@ -3833,7 +3833,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
-          installTool: registryTool && !spec.argvRedacted ? "install_packages" : null,
+          installTool: registryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -4357,7 +4357,9 @@ export function createUnifiedGateway({
         },
       );
     }
-    if (registryTool) {
+    // An install routes across catalog leases and writes to the turn's
+    // own workspace. A bound sibling channel cannot request that operation.
+    if (registryTool && !channelLeaseId) {
       mcp.tool(
         "install_packages",
         INSTALL_PACKAGES_DESCRIPTION,

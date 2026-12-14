@@ -516,7 +516,8 @@ neither of which is below the other are not chosen between: the call is
 refused with `name_a_row` and names one. A fetch, search or pull request that
 names a row the turn does not hold, or whose lease does not allow it, is
 refused (`row_not_held`); one that names no row of the catalog is refused
-(`unknown_row`). An install still lands in the turn's own lease, and the
+(`unknown_row`). Only the session socket offers `install_packages`, never
+a sibling's lease channel. An install still lands in the turn's own lease, and the
 rebuild into a later turn lease routes each install on its own, by its
 ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
