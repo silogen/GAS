@@ -144,17 +144,18 @@ and the next turn that keeps the lease retries the failed bind.
   approver contain it.
 - **Tool / audit plane** — Claude Code is launched with `Bash`, `Read`,
   `Write`, `Edit`, … **disallowed**, so the *only* way the model can act on the
-  machine is the gateway's `run` tool. That gives **complete audit coverage**:
-  every action flows through AXIS + the SQLite audit event builder. Where a
-  catalog row names sites, the gateway also serves `web_fetch`: a GET on the
+  machine in this configuration is the gateway's `run` tool. The gateway
+  records each call in the SQLite audit log. Where a catalog row names sites,
+  the gateway also serves `web_fetch`: a GET on the
   host of a text page, screened like any outside content. Where a row's github
   item has the `repo.pull_request` scope, it serves `open_pull_request`: each
   pull request waits for the approver, and the credential proxy opens it.
 
-**AXIS = isolation/enforcement layer. The SQLite events = the audit record.**
-AXIS *contains* every call at execution time — a dangerous command (e.g. reading
-`~/.ssh`) has its syscall denied, so it exits non-zero and is recorded with
-`decision=deny` — and the event records *what happened*.
+**Admission and execution are separate.** On `axis.toolcall`, `decision=block`
+means the command was refused before execution (`outcome=not_run`).
+`decision=allow` means the call was admitted. It does not prove that AXIS
+ran, that isolation was enforced, or that the command succeeded. See the
+[telemetry contract](./TELEMETRY_CONTRACT.md) for the separate evidence fields.
 
 ## Layout
 
@@ -241,10 +242,12 @@ stack/
 
 ### Functional verification
 
-`run_integration.sh` is the functional runner. Green = the governed loop works:
-an allowed command runs sandboxed, a dangerous command is *contained* by AXIS (a
-denied syscall makes it exit non-zero, recorded as `decision=deny`), and both
-planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
+`run_integration.sh` checks a successful command and an admitted command
+that tries to read a fixture file. For the latter, it checks both that the
+event records `outcome=command_error` and that the command's output does not
+contain the fixture text. With the model server available, it also checks
+that both planes audit under one session.
+Results: [`RESULTS.md`](./RESULTS.md).
 
 ## The tool-plane pipeline (per `run` call)
 
@@ -256,13 +259,13 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    that turn's envelope → its own digest-pinned AXIS policy. A presented lease
    binds only to a session its owner admits: work whose owner the kernel named
    only to a session acting as that uid (`principal_mismatch` otherwise).
-2. **AXIS exec** — `axis run --policy <p> -- bash -c "<cmd>"`, capturing
+2. **Default AXIS execution** — `axis run --policy <p> -- bash -c "<cmd>"`, capturing
    stdout/stderr/exit, with AXIS's own banners stripped. The policy is the one
    selected for the acting lease's envelope (ReadOnly / ExecuteLocal; a
    WriteCapable lease runs under ExecuteLocal's, since what WriteCapable adds,
    an approval and its catalog row's effect grants, is applied outside the
-   sandbox). A dangerous command is *contained* here: the offending syscall
-   is denied, so it exits non-zero and is recorded with `decision=deny`.
+   sandbox). A non-zero exit alone cannot distinguish an ordinary command
+   failure from a denied operation.
 3. **SQLite event** — build an `axis.toolcall` event (identity + policy +
    redacted command + `decision` + result exit/duration + the acting
    `lease_id`/`envelope`/`policy_digest`) and write it to the local SQLite audit

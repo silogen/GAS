@@ -259,8 +259,9 @@ verified execution paths. The row names the effective `lease_id` and selected
 identifies the selection, not enforcement. The outer Firecracker VM and GAS
 controls remain in `none`.
 
-- `axis_invoked` and `axis_starts` count **new** AXIS invocations for this
-  call. `supervisor_starts` counts the subset starting a persistent supervisor,
+- `axis_invoked` is a boolean indicating whether this call started AXIS.
+  `axis_starts` counts those starts. `supervisor_starts` counts the subset
+  starting a persistent supervisor, and
   `sandbox_starts` counts a session sandbox newly bound for the call.
   `per_lease` reuse has zero new starts and can still have `axis_enforced=true`.
 - `axis_enforced` uses the checked runner report, probe and degradation state.
@@ -1842,6 +1843,11 @@ the only guard preventing an inline secret from landing in the store.
 
 `axis.toolcall.decision` is **whether execution was admitted**. It is not the policy object
 (`admission.decision`) and not the inference-plane HTTP disposition.
+
+**Compatibility:** Earlier schema 1.2 documentation described `allow` as
+proof that AXIS ran. Use `axis_invoked` for a new invocation and `axis_enforced`
+for enforcement instead. Schema 1.2 rows may lack these fields or the start
+counts. Missing or null evidence means unknown, not `false` or zero.
 
 | Value | Meaning |
 |-------|---------|
