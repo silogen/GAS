@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use sandbox_protocol::AxisMode;
 use serde::Deserialize;
 
 use crate::HelperError;
@@ -14,6 +15,8 @@ pub(crate) const SOCKET_PATH_MAX: usize = 107;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
+    #[serde(skip)]
+    pub axis_mode: AxisMode,
     pub control_socket: PathBuf,
     /// Group the control socket is opened to (0660), for a caller with
     /// another uid; the helper must be a member. Unset: 0600, this uid only.
@@ -131,6 +134,8 @@ pub struct OciConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirecrackerConfig {
+    #[serde(skip)]
+    pub axis_mode: AxisMode,
     pub firecracker_bin: PathBuf,
     /// Uncompressed guest kernel (vmlinux).
     pub kernel: PathBuf,
@@ -305,6 +310,9 @@ impl BackendConfig {
     fn validate(&self, profile: Profile) -> Result<(), HelperError> {
         match self {
             Self::Firecracker(fc) => {
+                if fc.boot_args_extra.contains("sandbox.axis_mode") || fc.boot_args_extra.contains(AxisMode::SETTING) {
+                    return Err(HelperError::Config("boot_args_extra cannot choose the AXIS mode".into()));
+                }
                 if fc.vcpus == 0
                     || fc.mem_mib < 128
                     || fc.workspace_size_mib < 16
@@ -409,13 +417,39 @@ impl HelperConfig {
     pub fn load(path: &Path) -> Result<Self, HelperError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| HelperError::Config(format!("read {}: {error}", path.display())))?;
-        let config: Self = serde_json::from_str(&text)
+        let mut config: Self = serde_json::from_str(&text)
             .map_err(|error| HelperError::Config(format!("parse {}: {error}", path.display())))?;
+        if let Some(value) = std::env::var_os(AxisMode::SETTING) {
+            let profile = std::env::var_os("GAS_PROFILE").unwrap_or_default();
+            if !matches!(profile.to_str().map(str::trim), Some("dev" | ""))
+                || std::env::var("GAS_LAYOUT").as_deref() != Ok("user")
+            {
+                return Err(HelperError::Config(format!("{} requires a dev checkout (GAS_LAYOUT=user)", AxisMode::SETTING)));
+            }
+            config.axis_mode = AxisMode::parse(value.to_str().unwrap_or_default())
+                .map_err(|why| HelperError::Config(why.into()))?;
+            if let BackendConfig::Firecracker(fc) = &mut config.backend {
+                fc.axis_mode = config.axis_mode;
+            }
+        }
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<(), HelperError> {
+        if self.axis_mode != AxisMode::PerCall
+            && (self.profile != Profile::HighAssurance || self.broker.is_none()
+                || !self.require_enforcement || !matches!(&self.backend, BackendConfig::Firecracker(_)))
+        {
+            return Err(HelperError::Config(
+                "experimental AXIS modes require high_assurance Firecracker with a broker and enforcement checks".into(),
+            ));
+        }
+        if let BackendConfig::Firecracker(fc) = &self.backend {
+            if fc.axis_mode != self.axis_mode || (self.axis_mode != AxisMode::PerCall && fc.view_drive) {
+                return Err(HelperError::Config("Firecracker mode mismatch or unsupported view drive".into()));
+            }
+        }
         for (name, path) in [
             ("control_socket", &self.control_socket),
             ("state_dir", &self.state_dir),
@@ -487,6 +521,71 @@ mod tests {
         );
         let config: HelperConfig = serde_json::from_str(&text).unwrap();
         config.validate().map(|()| config)
+    }
+
+    #[test]
+    fn axis_mode_needs_explicit_high_firecracker_receipts_and_one_boot_pin() {
+        for mode in [AxisMode::PerLease, AxisMode::None] {
+            let mut fc = config(None, FIRECRACKER).unwrap();
+            fc.axis_mode = mode;
+            assert!(fc.validate().is_err(), "no broker");
+            fc.broker = Some(BrokerConfig { socket: "/s".into(), uid: 9, timeout_ms: 5 });
+            assert!(fc.validate().is_err(), "backend mode disagrees");
+            if let BackendConfig::Firecracker(backend) = &mut fc.backend {
+                backend.axis_mode = mode;
+            }
+            fc.validate().unwrap();
+            let mut standard = fc.clone();
+            standard.profile = Profile::Standard;
+            assert!(standard.validate().is_err());
+            let mut auto = fc.clone();
+            auto.backend = BackendConfig::Auto(AutoConfig { prefer: vec![fc.backend.clone()] });
+            assert!(auto.validate().is_err());
+            if let BackendConfig::Firecracker(backend) = &mut fc.backend {
+                backend.boot_args_extra = "sandbox.axis_mode=per_call".into();
+            }
+            assert!(fc.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn axis_mode_load_is_dev_checkout_only_and_not_a_json_setting() {
+        // Use a subprocess so startup environment cannot leak to another test.
+        if let Some(path) = std::env::var_os("TEST_HELPER_INPUT") {
+            let result = HelperConfig::load(Path::new(&path));
+            match std::env::var("EXPECT_MODE").unwrap().as_str() {
+                "reject" => assert!(result.is_err()),
+                expected => assert_eq!(result.unwrap().axis_mode.as_str(), expected),
+            }
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("pin-{}.json", std::process::id()));
+        let json = format!(r#"{{"control_socket":"/s","state_dir":"/d","export_root":"/e",
+            "broker":{{"socket":"/broker","uid":9}},"backend":{FIRECRACKER}}}"#);
+        std::fs::write(&file, &json).unwrap();
+        let run = |profile, layout, mode: Option<&str>, expected| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "config::tests::axis_mode_load_is_dev_checkout_only_and_not_a_json_setting"])
+                .env("TEST_HELPER_INPUT", &file).env("EXPECT_MODE", expected)
+                .env("GAS_PROFILE", profile).env("GAS_LAYOUT", layout).env_remove(AxisMode::SETTING);
+            if let Some(value) = mode {
+                cmd.env(AxisMode::SETTING, value);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{mode:?}: {}", String::from_utf8_lossy(&out.stdout));
+        };
+        run("production", "system", None, "per_call");
+        for name in ["per_call", "per_lease", "none"] {
+            run("dev", "user", Some(name), name);
+            run("production", "user", Some(name), "reject");
+            run("dev", "system", Some(name), "reject");
+        }
+        for bad in ["", " none", "off"] {
+            run("dev", "user", Some(bad), "reject");
+        }
+        std::fs::write(&file, json.replace("\"backend\"", "\"axis_mode\":\"none\",\"backend\"")).unwrap();
+        run("dev", "user", None, "reject");
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

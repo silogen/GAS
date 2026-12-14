@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 One isolated sandbox per agent session, booted on the session's first tool
 call and kept warm, so every later call runs inside it without paying a boot.
-Inside it, each call runs under the AXIS policy of the lease making it, in that
+By default, each call runs under the AXIS policy of the lease making it, in that
 lease's own directory. The default backend is a Firecracker microVM;
 containers (runc) are supported where KVM is not (see
 [Backends and profiles](#backends-and-profiles)).
@@ -29,6 +29,26 @@ host (trusted)                                    microVM per session (untrusted
 │                              │                 │ /skills (vde, ro, when set)      │
 └──────────────────────────────┘                 └──────────────────────────────────┘
 ```
+
+The diagram shows `per_call` (the default). The dev-only
+`GAS_EXPERIMENTAL_AXIS_MODE` must agree at gateway and helper startup. Set it
+before building a template. The guest gets the pin from the kernel command
+line. Runner protocol v3 requires it at template readiness and hello; deploy
+the helper, guest rootfs and client together. Create, each exec and
+`release_lease` carry the mode. Each exec names the lease explicitly, checked
+against the broker's one-use receipt, independently of its directory.
+
+The other two modes require high-assurance Firecracker, broker receipts and
+lease limits. Neither supports the staged view or services. `per_lease` starts
+one `setpriv … axis run --policy <P> -- sandbox-runner --lease-supervisor`
+per lease in a dedicated cgroup. Private pipes carry commands; the guest
+checks the immutable binding and removes command descendants between calls.
+Release stops and reaps the supervisor before export. A dead supervisor,
+broken protocol or unverified cleanup prevents reuse and export. `none` skips
+the AXIS probe and runs commands through the same privilege drop, cgroup and
+workspace setup without AXIS. The selected policy digest records admission,
+not AXIS enforcement. GAS and the outer microVM remain; **do not rely on
+AXIS's separation of lease directories in this mode**.
 
 When `harness_http_unix` is set on the helper, guest `axis-channel guest-proxy`
 listens on `127.0.0.1:13400` and dials vsock CID 2 port `HARNESS_VSOCK_PORT`

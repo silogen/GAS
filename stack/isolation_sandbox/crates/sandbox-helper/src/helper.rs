@@ -19,7 +19,7 @@ use std::{
 };
 
 use sandbox_protocol::{
-    read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
+    read_json_line, write_json_line, AxisMode, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
     RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, ServiceReport, ServiceSpec, TtySize, ViewCopyReport,
     ViewFillReport, ViewScanReport, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID,
@@ -116,6 +116,7 @@ impl Drop for BootSlot<'_> {
 
 impl Helper {
     pub async fn new(config: HelperConfig) -> Result<Self, HelperError> {
+        config.validate()?;
         for dir in [&config.state_dir, &config.export_root] {
             DirBuilder::new()
                 .mode(0o700)
@@ -170,6 +171,7 @@ impl Helper {
     #[must_use]
     pub fn describe(&self) -> HelperInfo {
         HelperInfo {
+            axis_mode: self.config.axis_mode,
             backend: self.backend.name().into(),
             assurance: self.backend.assurance().into(),
             image: self.backend.image(),
@@ -181,6 +183,9 @@ impl Helper {
         caller: u32,
         spec: CreateSpec,
     ) -> Result<SandboxHandle, HelperError> {
+        if spec.axis_mode != self.config.axis_mode {
+            return Err(HelperError::Rejected("requested AXIS mode differs from helper".into()));
+        }
         validate_id("session_id", &spec.session_id)?;
         if let Some(lease) = &spec.lease {
             validate_lease(lease)?;
@@ -263,11 +268,11 @@ impl Helper {
                 return Err(HelperError::Unavailable("runner hello timed out".into()));
             }
         };
-        if let Err(error) = check_hello(&hello, &token) {
+        if let Err(error) = check_hello(&hello, &token, self.config.axis_mode) {
             abort(&self.backend, &sandbox_id, &mut process, &dir).await;
             return Err(error);
         }
-        if self.config.require_enforcement && !hello.enforcement.enforcing() {
+        if self.config.axis_mode != AxisMode::None && self.config.require_enforcement && !hello.enforcement.enforcing() {
             abort(&self.backend, &sandbox_id, &mut process, &dir).await;
             return Err(HelperError::NotEnforcing(format!(
                 "AXIS enforcement not proven: {:?}",
@@ -279,6 +284,9 @@ impl Helper {
         // backend/assurance are host-attributed. A guest Hello cannot raise them.
         let handle = SandboxHandle {
             sandbox_id: sandbox_id.clone(),
+            axis_mode: spec.axis_mode,
+            helper_axis_mode: self.config.axis_mode,
+            runner_axis_mode: hello.axis_mode,
             session_id: spec.session_id,
             backend: self.backend.name().into(),
             assurance: self.backend.assurance().into(),
@@ -315,8 +323,44 @@ impl Helper {
         Ok(handle)
     }
 
+    fn check_mode(&self, handle: &SandboxHandle, requested: AxisMode) -> Result<(), HelperError> {
+        if [self.config.axis_mode, handle.axis_mode, handle.helper_axis_mode, handle.runner_axis_mode]
+            .iter().any(|&mode| mode != requested)
+            || (requested != AxisMode::PerCall && (handle.backend != "firecracker" || handle.assurance != "high"
+                || !handle.receipts || self.config.broker.is_none()))
+        {
+            return Err(HelperError::Rejected("AXIS mode or sandbox assurance mismatch".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn release_lease(
+        &self, caller: u32, sandbox_id: &str, lease_id: &str, axis_mode: AxisMode,
+    ) -> Result<(), HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        self.check_mode(&session.handle, axis_mode)?;
+        validate_id("lease_id", lease_id)?;
+        self.on_the_runner(
+            &session,
+            |request_id| RunnerRequest::ReleaseLease {
+                version: RUNNER_PROTOCOL_VERSION, request_id, lease_id: lease_id.into(), axis_mode,
+            },
+            RESPONSE_GRACE,
+            |response| match response {
+                RunnerResponse::LeaseReleased { version: RUNNER_PROTOCOL_VERSION, lease_id: got, axis_mode: mode, .. }
+                    if got == lease_id && mode == axis_mode => Some(()),
+                _ => None,
+            },
+        ).await
+    }
+
     pub async fn exec(&self, caller: u32, spec: ExecSpec) -> Result<ExecResult, HelperError> {
         let session = self.owned(caller, &spec.sandbox_id).await?;
+        self.check_mode(&session.handle, spec.axis_mode)?;
+        validate_id("lease_id", &spec.lease_id)?;
+        if spec.axis_mode != AxisMode::PerCall && spec.limits.is_none() {
+            return Err(HelperError::Rejected("experimental AXIS mode requires lease limits".into()));
+        }
         if spec.timeout_ms == 0 || spec.timeout_ms > self.config.max_timeout_ms {
             return Err(HelperError::InvalidRequest(format!(
                 "timeout_ms must be 1..={}",
@@ -324,30 +368,38 @@ impl Helper {
             )));
         }
         let cwd = guest_cwd(&session.workspace_path, spec.cwd.as_deref())?;
+        let digest = spec.policy.as_deref().map(policy_digest);
+        let started = Instant::now();
+        // Redeem immediately before dispatch, not before waiting behind another call.
+        let mut channel = session.channel.lock().await;
         if let Some(broker) = &self.config.broker {
+            if receipt_lease(spec.cwd.as_deref())? != spec.lease_id {
+                return Err(HelperError::Rejected("lease_id differs from lease directory".into()));
+            }
             let receipt = spec
                 .receipt
                 .as_deref()
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| HelperError::Rejected("exec without a broker receipt".into()))?;
-            let policy = spec.policy.as_deref().ok_or_else(|| {
+            let policy_sha256 = digest.as_deref().ok_or_else(|| {
                 HelperError::Rejected("a receipted exec carries the policy it runs under".into())
             })?;
             let redeem = Redeem {
                 command_id: receipt,
                 session: &session.handle.session_id,
-                lease_id: receipt_lease(spec.cwd.as_deref())?,
-                policy_sha256: &policy_digest(policy),
+                lease_id: &spec.lease_id,
+                policy_sha256,
                 argv_sha256: &exec_digest(&spec.argv),
             };
             crate::broker::redeem(broker, &redeem).await?;
         }
-        let started = Instant::now();
-        let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         let request_id = next_request_id(&mut channel);
         let request = RunnerRequest::Exec {
             version: RUNNER_PROTOCOL_VERSION,
             request_id: request_id.clone(),
+            axis_mode: spec.axis_mode,
+            lease_id: spec.lease_id.clone(),
             argv: spec.argv,
             cwd,
             env: spec.env,
@@ -367,39 +419,40 @@ impl Helper {
         let duration_ms = millis(started.elapsed());
         match response {
             RunnerResponse::Executed {
+                version: RUNNER_PROTOCOL_VERSION,
                 request_id: got,
+                execution,
+                timed_out,
                 exit_code,
                 stdout,
                 stderr,
                 degraded,
                 ..
-            } if got == request_id => Ok(ExecResult {
+            } if got == request_id && execution.axis_mode == spec.axis_mode && execution.lease_id == spec.lease_id
+                && digest.is_none_or(|expected| expected == execution.policy_digest)
+                && execution.axis_starts == u32::from(execution.axis_invoked)
+                && match spec.axis_mode {
+                    AxisMode::None => !execution.axis_invoked && !execution.axis_enforced && degraded.is_empty(),
+                    AxisMode::PerLease => execution.axis_enforced && degraded.is_empty(),
+                    AxisMode::PerCall => execution.axis_invoked
+                        && execution.axis_enforced == (session.handle.enforcement.enforcing() && degraded.is_empty()),
+                } => Ok(ExecResult {
+                execution,
                 exit_code,
                 stdout,
                 stderr,
-                timed_out: false,
+                timed_out,
                 degraded,
                 duration_ms,
                 reported_by: "sandbox".into(),
             }),
             RunnerResponse::Error {
+                version: RUNNER_PROTOCOL_VERSION,
                 request_id: got,
                 error,
-                ..
-            } if got == request_id => match error.kind {
-                sandbox_protocol::RunnerErrorKind::TimedOut => Ok(ExecResult {
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: error.message,
-                    timed_out: true,
-                    degraded: Vec::new(),
-                    duration_ms,
-                    reported_by: "sandbox".into(),
-                }),
-                kind => Err(exec_refusal(kind, error.message)),
-            },
-            other => Err(self
-                .poison(&session, format!("unexpected runner response {other:?}"))
+            } if got == request_id => Err(exec_refusal(error.kind, error.message)),
+            _ => Err(self
+                .poison(&session, "runner execution identity or mode mismatch".into())
                 .await),
         }
     }
@@ -604,6 +657,7 @@ impl Helper {
         request: impl FnOnce(String) -> RunnerRequest,
         answer: impl FnOnce(RunnerResponse) -> Option<T>,
     ) -> Result<T, HelperError> {
+        self.check_mode(&session.handle, AxisMode::PerCall)?;
         let deadline = Duration::from_millis(self.config.max_timeout_ms) + RESPONSE_GRACE;
         self.on_the_runner(session, request, deadline, answer).await
     }
@@ -658,6 +712,7 @@ impl Helper {
     /// its receipt (with a broker), and returns when its socket is there.
     pub async fn start_service(&self, caller: u32, spec: ServiceSpec) -> Result<ServiceReport, HelperError> {
         let session = self.owned(caller, &spec.sandbox_id).await?;
+        self.check_mode(&session.handle, AxisMode::PerCall)?;
         service_route(&session)?;
         if !sandbox_protocol::valid_service_id(&spec.service_id) {
             return Err(HelperError::InvalidRequest(format!("invalid service id {:?}", spec.service_id)));
@@ -1376,13 +1431,19 @@ async fn read_hello(stream: &mut BufReader<UnixStream>) -> Result<RunnerHello, H
 
 /// A runner built from another protocol version is refused before the
 /// sandbox serves anything, so the mismatch never surfaces mid-session.
-fn check_hello(hello: &RunnerHello, token: &str) -> Result<(), HelperError> {
+fn check_hello(hello: &RunnerHello, token: &str, mode: AxisMode) -> Result<(), HelperError> {
     if hello.version != RUNNER_PROTOCOL_VERSION {
         tracing::warn!(version = hello.version, "runner speaks another protocol version");
         return Err(HelperError::Rejected(format!(
             "runner protocol {}, helper protocol {RUNNER_PROTOCOL_VERSION}: rebuild the guest image and the helper from one tree",
             hello.version
         )));
+    }
+    if hello.axis_mode != mode || (mode == AxisMode::None && (hello.enforcement.probed
+        || hello.enforcement.canary_blocked || !hello.enforcement.axis_sha256.is_empty()
+        || !hello.enforcement.degraded.is_empty()))
+    {
+        return Err(HelperError::Rejected("runner AXIS mode mismatch".into()));
     }
     // First line only: older guests copied the whole token drive
     // (`<token>\n<host time>\n`) into the hello token.
@@ -1749,19 +1810,29 @@ mod tests {
     use sandbox_protocol::{EnforcementReport, ImageRef};
 
     #[test]
+    fn axis_mode_runner_cannot_downgrade_the_helpers_startup_pin() {
+        let hello = RunnerHello {
+            version: RUNNER_PROTOCOL_VERSION, token: "t".into(),
+            axis_mode: AxisMode::None, enforcement: EnforcementReport::default(),
+        };
+        assert!(check_hello(&hello, "t", AxisMode::PerCall).is_err());
+    }
+
+    #[test]
     fn a_runner_of_another_protocol_version_is_refused_by_name() {
         let hello = |version, token: &str| RunnerHello {
             version,
+            axis_mode: AxisMode::PerCall,
             token: token.into(),
             enforcement: EnforcementReport::default(),
         };
-        assert!(check_hello(&hello(RUNNER_PROTOCOL_VERSION, "t\n12345\n"), "t").is_ok());
-        let Err(HelperError::Rejected(stale)) = check_hello(&hello(1, "t"), "t") else {
+        assert!(check_hello(&hello(RUNNER_PROTOCOL_VERSION, "t\n12345\n"), "t", AxisMode::PerCall).is_ok());
+        let Err(HelperError::Rejected(stale)) = check_hello(&hello(1, "t"), "t", AxisMode::PerCall) else {
             panic!("a version 1 runner was accepted");
         };
         assert!(stale.contains("runner protocol 1"), "{stale}");
         let Err(HelperError::Rejected(forged)) =
-            check_hello(&hello(RUNNER_PROTOCOL_VERSION, "u"), "t")
+            check_hello(&hello(RUNNER_PROTOCOL_VERSION, "u"), "t", AxisMode::PerCall)
         else {
             panic!("a wrong token was accepted");
         };
@@ -1951,11 +2022,18 @@ mod tests {
     }
 
     async fn helper_with_session_config(root: &Path, stream: UnixStream, extra: &str) -> (Helper, PathBuf) {
+        helper_with_mode(root, stream, extra, AxisMode::PerCall).await
+    }
+
+    async fn helper_with_mode(root: &Path, stream: UnixStream, extra: &str, mode: AxisMode) -> (Helper, PathBuf) {
         let source = root.join("source");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("old.txt"), "before").unwrap();
         let text = config_text(root, extra);
-        let helper = Helper::new(serde_json::from_str(&text).unwrap()).await.unwrap();
+        let mut helper = Helper::new(serde_json::from_str(&text).unwrap()).await.unwrap();
+        // Substitute only the Firecracker process and its already-authenticated channel.
+        helper.config.axis_mode = mode;
+        let experiment = mode != AxisMode::PerCall || helper.config.broker.is_some();
         let process = tokio::process::Command::new("sleep")
             .arg("60")
             .kill_on_drop(true)
@@ -1964,17 +2042,24 @@ mod tests {
         let session = Arc::new(Session {
             handle: SandboxHandle {
                 sandbox_id: "sbx-1".into(),
+                axis_mode: mode,
+                helper_axis_mode: mode,
+                runner_axis_mode: mode,
                 session_id: "s1".into(),
-                backend: "local_dev".into(),
-                assurance: "none".into(),
+                backend: if experiment { "firecracker" } else { "local_dev" }.into(),
+                assurance: if experiment { "high" } else { "none" }.into(),
                 owner_uid: 1000,
                 created_at_ms: 0,
                 boot_ms: 0,
                 image: ImageRef::default(),
-                enforcement: EnforcementReport::default(),
+                enforcement: EnforcementReport {
+                    probed: experiment && mode != AxisMode::None,
+                    canary_blocked: experiment && mode != AxisMode::None,
+                    ..EnforcementReport::default()
+                },
                 lease: None,
                 workspace_source: Some(source.to_string_lossy().into_owned()),
-                receipts: false,
+                receipts: helper.config.broker.is_some(),
             },
             dir: root.join("state/sbx-1"),
             workspace_path: GUEST_WORKSPACE.into(),
@@ -1995,6 +2080,104 @@ mod tests {
         });
         helper.sessions.lock().await.insert("sbx-1".into(), session);
         (helper, source)
+    }
+
+    fn exec_spec(mode: AxisMode, receipt: &str) -> ExecSpec {
+        serde_json::from_value(serde_json::json!({
+            "axis_mode":mode,"sandbox_id":"sbx-1","lease_id":"L1","cwd":"L1","argv":["true"],
+            "timeout_ms":500,"receipt":receipt,"policy":"test\n","limits":{"tasks":10,"memory_mb":64,"cpu_millis":1000}
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn axis_mode_redeems_every_call_and_acknowledges_release_on_the_runner() {
+        use sandbox_protocol::{ControlOperation, ControlRequest, ControlResponse, ControlResult, CONTROL_PROTOCOL_VERSION};
+        use serde_json::json;
+        for mode in [AxisMode::PerCall, AxisMode::PerLease, AxisMode::None] {
+            let root = temp_root(mode.as_str());
+            let (client, server) = UnixStream::pair().unwrap();
+            let sock = root.join("broker.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let extra = format!(r#""broker":{{"uid":{},"socket":"{}"}},"#, nix::unistd::geteuid(), sock.display());
+            let (helper, _) = helper_with_mode(&root, client, &extra, mode).await;
+            let peers = tokio::spawn(async move {
+                let mut runner = BufReader::new(server);
+                for (i, receipt) in ["r1", "r2", "r1"].iter().enumerate() {
+                    let mut broker = BufReader::new(listener.accept().await.unwrap().0);
+                    let req: serde_json::Value = serde_json::from_slice(&read_json_line(&mut broker, 4096).await.unwrap()).unwrap();
+                    assert_eq!(req["op"], "receipt.redeem");
+                    assert_eq!(req["command_id"], *receipt);
+                    assert_eq!(req["lease_id"], "L1");
+                    let digest = policy_digest("test\n");
+                    assert_eq!(req["policy_sha256"], digest);
+                    if i == 2 {
+                        write_json_line(&mut broker, &json!({"id":1,"ok":false,"error":"receipt_spent"})).await.unwrap();
+                        break;
+                    }
+                    write_json_line(&mut broker, &json!({"id":1,"ok":true,"ledger_ok":true,
+                        "lease_id":"L1","policy_digest":digest,"envelope":"ReadOnly"})).await.unwrap();
+                    let frame: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+                    assert!(matches!(&frame, RunnerRequest::Exec { lease_id, axis_mode, .. } if lease_id == "L1" && *axis_mode == mode));
+                    let invoked = mode == AxisMode::PerCall || (mode == AxisMode::PerLease && i == 0);
+                    write_json_line(&mut runner, &json!({"status":"executed","version":RUNNER_PROTOCOL_VERSION,
+                        "request_id":frame.request_id(),"exit_code":0,"stdout":"","stderr":"","degraded":[],"duration_ms":1,
+                        "timed_out":false,"execution":{"lease_id":"L1","axis_mode":mode,"axis_invoked":invoked,
+                        "axis_enforced":mode!=AxisMode::None,"axis_starts":u32::from(invoked),"policy_digest":digest}})).await.unwrap();
+                }
+                let frame: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+                assert!(matches!(&frame, RunnerRequest::ReleaseLease { lease_id, axis_mode, .. } if lease_id == "L1" && *axis_mode == mode));
+                write_json_line(&mut runner, &RunnerResponse::LeaseReleased {
+                    version: RUNNER_PROTOCOL_VERSION, request_id: frame.request_id().into(), lease_id: "L1".into(), axis_mode: mode,
+                }).await.unwrap();
+            });
+            for id in ["r1", "r2"] {
+                let result = helper.exec(1000, exec_spec(mode, id)).await.unwrap();
+                assert_eq!(result.execution.axis_mode, mode);
+            }
+            let replay = helper.exec(1000, exec_spec(mode, "r1")).await.unwrap_err();
+            assert!(replay.to_string().contains("receipt_spent"));
+            let reply = crate::server::dispatch(&helper, 1000, ControlRequest {
+                version: CONTROL_PROTOCOL_VERSION,
+                op: ControlOperation::ReleaseLease { sandbox_id:"sbx-1".into(), lease_id:"L1".into(), axis_mode:mode },
+            }).await;
+            assert!(matches!(reply, ControlResponse::Ok { body: ControlResult::LeaseReleased { .. }, .. }), "{reply:?}");
+            peers.await.unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn axis_mode_false_runner_report_does_not_reach_the_client() {
+        let root = temp_root("false-runner-mode");
+        let (client, server) = UnixStream::pair().unwrap();
+        let (helper, _) = helper_with_session(&root, client).await;
+        let peer = tokio::spawn(async move {
+            let mut runner = BufReader::new(server);
+            let req: RunnerRequest = serde_json::from_slice(&read_json_line(&mut runner, 4096).await.unwrap()).unwrap();
+            write_json_line(&mut runner, &serde_json::json!({"status":"executed","version":RUNNER_PROTOCOL_VERSION,
+                "request_id":req.request_id(),"exit_code":0,"stdout":"unexpected","stderr":"","degraded":[],"duration_ms":1,
+                "timed_out":false,"execution":{"lease_id":"L1","axis_mode":"none","axis_invoked":false,
+                "axis_enforced":false,"axis_starts":0,"policy_digest":policy_digest("test\n")}})).await.unwrap();
+        });
+        assert!(helper.exec(1000, exec_spec(AxisMode::PerCall, "r1")).await.is_err());
+        peer.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn axis_mode_and_explicit_lease_are_checked_before_redemption() {
+        let root = temp_root("mismatch");
+        let (client, _server) = UnixStream::pair().unwrap();
+        let (helper, _) = helper_with_mode(&root, client, r#""broker":{"uid":9,"socket":"/no-broker"},"#, AxisMode::None).await;
+        let mut wrong_id = exec_spec(AxisMode::None, "r1");
+        wrong_id.lease_id = "L2".into();
+        let mut missing_limits = exec_spec(AxisMode::None, "r1");
+        missing_limits.limits = None;
+        for (spec, why) in [(wrong_id, "lease"), (missing_limits, "limits"), (exec_spec(AxisMode::PerCall, "r1"), "mode")] {
+            let err = helper.exec(1000, spec).await.unwrap_err().to_string();
+            assert!(err.contains(why) && !err.contains("broker unavailable"), "{err}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn temp_root(name: &str) -> PathBuf {
