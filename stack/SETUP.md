@@ -601,6 +601,15 @@ obtains the broker's publication decision. The broker orders that decision
 against stops in its ledger; a stop ordered first blocks the release. A
 later stop does not roll back an already authorized generation. An approval
 cannot be reused for identical bytes from a different commit.
+
+The head rename commits the release. If saving the staging's new base then
+fails, the release record says `reconciliation_pending`, not refused.
+Readers use the committed head for that exact staging. Retrying the same
+release repairs its base without republishing or clearing taint again.
+Another release cannot replace the head until the old base is reconciled
+or the staging is discarded. `lock_cleanup_failed` means the release landed
+but the work lock may need attention; subsequent operations still require it.
+
 A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and

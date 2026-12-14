@@ -717,6 +717,8 @@ export function createStagingPlane({
         : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
       ...(r.cleared_taint ? { cleared_taint: true } : {}),
+      ...(r.reconciliation_pending ? { reconciliation_pending: true } : {}),
+      ...(r.lock_cleanup_failed ? { lock_cleanup_failed: true } : {}),
       ...(r.held ? { held: true } : {}),
     };
     if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });

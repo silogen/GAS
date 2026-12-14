@@ -10,8 +10,9 @@
 // when a staging is released onto it, and each release adds one to the
 // generation. A generation is never changed once written: its manifest is
 // kept under generations/, and the head moves by one rename of state.json,
-// so a release that fails leaves the head as it was, and a pull reads the
-// generation it was shown, by content, whatever was released meanwhile.
+// the filesystem commit point. The head also identifies the exact staging
+// to reconcile if its subsequent save fails. A pull reads the generation
+// it was shown, by content, whatever was released meanwhile.
 //
 // A staging is one turn's copy: the head's manifest it started from (base,
 // base_generation) and its own (files). Content lives once, by sha256, under
@@ -226,7 +227,13 @@ function prepareJson(path, value) {
 }
 
 function writeJson(path, value) {
-  renameSync(prepareJson(path, value), path);
+  const tmp = prepareJson(path, value);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 function sleepMs(ms) {
@@ -404,13 +411,22 @@ export function createStagingStore({ root, work, now = Date.now }) {
         sleepMs(50);
       }
     }
+    let result;
     try {
       mkdirSync(owner);
-      return fn();
+      result = fn();
     } finally {
-      rmSync(owner, { recursive: true, force: true });
-      rmdirSync(lock);
+      try {
+        rmSync(owner, { recursive: true, force: true });
+        rmdirSync(lock);
+      } catch (e) {
+        // Never bypass a stuck lock, or turn an already visible generation
+        // into a refusal. Surface the cleanup failure with the release.
+        if (result?.outcome !== "released") throw e;
+        result.lock_cleanup_failed = true;
+      }
     }
+    return result;
   }
 
   function head() {
@@ -431,6 +447,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
   function publish(state, guard) {
     const tmp = prepareJson(headPath, state);
     const manifest = generationPath(state.generation);
+    let published = false;
     try {
       writeJson(manifest, { work, generation: state.generation, files: state.files, at: state.at });
       const refused = guard?.(state);
@@ -439,9 +456,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
         return refused;
       }
       renameSync(tmp, headPath);
+      published = true;
       return null;
     } finally {
-      rmSync(tmp, { force: true });
+      if (!published) rmSync(tmp, { force: true });
     }
   }
 
@@ -497,13 +515,48 @@ export function createStagingStore({ root, work, now = Date.now }) {
     });
   }
 
+  const stagingDigest = (state) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
+
+  /** The same post-release staging on the normal path and after restart.
+   *  Only paths brought in from a concurrent release change attribution. */
+  function releasedState(state, h) {
+    const wrote = { ...state.wrote };
+    for (const rel of changedPaths(state.files, h.files)) wrote[rel] = h.wrote[rel] ?? null;
+    return {
+      ...state,
+      files: h.files,
+      wrote,
+      base: h.files,
+      base_generation: h.generation,
+      released_generation: h.generation,
+      ...(h.released.approved ? { tainted: null } : {}),
+    };
+  }
+
+  /** The committed head is authoritative even if turns/ is still unwritable.
+   *  Never replay the approval over a different staging or a later edit. */
+  function atHead(state, h) {
+    if (!state || h?.released?.staging_id !== state.id || state.base_generation >= h.generation) return state;
+    if (stagingDigest(state) !== h.released.staging_digest) throw new Error("cannot reconcile a different staging with the released head");
+    return releasedState(state, h);
+  }
+
   function get(id) {
-    return readJson(turnPath(id));
+    return atHead(readJson(turnPath(id)), head());
   }
 
   function save(state) {
     writeJson(turnPath(state.id), state);
     return state;
+  }
+
+  function saveAfterCommit(state, result) {
+    try {
+      save(state);
+    } catch {
+      result.reconciliation_pending = true;
+    }
+    return result;
   }
 
   function list() {
@@ -513,7 +566,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
     }
-    return names.map((n) => readJson(join(base, "turns", n))).filter(Boolean).sort((a, b) => a.created_at - b.created_at);
+    const h = head();
+    return names.map((n) => atHead(readJson(join(base, "turns", n)), h)).filter(Boolean).sort((a, b) => a.created_at - b.created_at);
   }
 
   /** A new staging from the head, for `turn` of `session`. */
@@ -761,11 +815,13 @@ export function createStagingStore({ root, work, now = Date.now }) {
    */
   function release(id, { taint = null, approved = null, approvedUnder = null, authorize } = {}) {
     return withLock(() => {
-      const state = get(id);
-      if (!state) return { outcome: "no_staging" };
-      const changed = changes(state);
-      if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
+      const state = readJson(turnPath(id));
+      if (!state) return { outcome: "no_staging" };
+      const recovered = atHead(state, h);
+      if (recovered !== state) return saveAfterCommit(recovered, { outcome: "nothing_to_release", generation: h.generation });
+      const changed = changes(state);
+      if (!changed.length) return { outcome: "nothing_to_release", generation: h?.generation ?? null };
       const onHold = held();
       if (approved && onHold && approvedUnder !== onHold.hold_id) return { outcome: "held", files: changed, generation: h.generation, held: onHold };
       const moved = h.generation !== state.base_generation ? changedPaths(state.base, h.files) : [];
@@ -806,34 +862,33 @@ export function createStagingStore({ root, work, now = Date.now }) {
       for (const [rel, f] of Object.entries(files)) {
         if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
       }
+      // A different staging must not overwrite the only recovery record
+      // until the preceding release is durable in turns/ (or discarded).
+      const previous = h.released?.staging_id;
+      if (previous && previous !== id) {
+        const old = readJson(turnPath(previous));
+        const repaired = atHead(old, h);
+        if (repaired !== old) save(repaired);
+      }
       const generation = h.generation + 1;
-      const refused = publish({
+      const next = {
         ...h,
         generation,
         files,
         wrote: headWrote,
         at: now(),
-        released: { staging_id: id, session: state.session, turn: state.turn, ...(approved ? { approved: true } : {}) },
-      }, guard);
-      if (refused) return refused;
-      const wrote = { ...(state.wrote ?? {}) };
-      for (const rel of moved) if (!changed.includes(rel)) wrote[rel] = h.wrote?.[rel] ?? null;
-      save({
-        ...state,
-        files,
-        wrote,
-        base: files,
-        base_generation: generation,
-        released_generation: generation,
-        ...(approved ? { tainted: null } : {}),
-      });
-      return {
+        released: { staging_id: id, staging_digest: stagingDigest(state), session: state.session, turn: state.turn, ...(approved ? { approved: true } : {}) },
+      };
+      const landed = releasedState(state, next);
+      const result = {
         outcome: "released",
         generation,
         files: changed,
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
       };
+      const refused = publish(next, guard);
+      return refused ?? saveAfterCommit(landed, result);
     });
   }
 
@@ -931,8 +986,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     ignore: locked(ignore),
     initHead,
     open: locked(open),
-    get,
-    list,
+    get: locked(get),
+    list: locked(list),
     changes,
     stagedBy,
     releaseChanges,

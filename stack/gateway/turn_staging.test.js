@@ -13,8 +13,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,7 @@ import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
 import { startBrokerProcess } from "../broker/test_support.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
+import { createStagingStore } from "../shared/turn_staging.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -668,6 +670,96 @@ test("I5: real door refuses an old page pin after same-delta replacement", async
     assert.equal(page.approval_id, fresh.approval_id);
     assert.ok(page.file.body.includes("+c.txt line 11999\n"));
   });
+});
+
+for (const approved of [false, true]) {
+  test(`I6: ${approved ? "approved" : "direct"} door release stays committed when the following staging write fails`, async (t) => {
+    await world(async ({ gw, call, headFile, events, env }) => {
+      await gw.classifyRequest(newTurn("update the notes"));
+      if (approved) gw.identity.taint = { ...TAINT };
+      assert.match(await call("run", { command: "write a.txt published", authority: "Development" }), /committed 1 file/);
+      const { root: work, stagings: [{ id }] } = gw.projectDoor.staging.status();
+      const door = gw.door.path;
+      if (approved) assert.match(await call("release"), /^awaiting_approval:/);
+      const review = approved ? await projectStagingAction(door, "show", id) : null;
+      const root = `${env.AXIS_STATE_ROOT}.staging`;
+      const turn = join(root, work, "turns", `${id}.json`);
+      const head = join(root, work, "head", "state.json");
+      const rename = fs.renameSync;
+      let published = false;
+      let failed = false;
+      const fault = t.mock.method(fs, "renameSync", (from, to) => {
+        if (published && to === turn) {
+          failed = true;
+          throw Object.assign(new Error("injected staging write failure"), { code: "EIO" });
+        }
+        rename(from, to);
+        if (to === head) published = true;
+      });
+      syncBuiltinESMExports();
+      try {
+        const r = await projectStagingAction(door, approved ? "approve" : "release", id, review?.digest)
+          .catch((e) => ({ outcome: e.code }));
+        assert.ok(failed, "failed the staging save strictly after the head rename");
+        const reader = createStagingStore({ root, work });
+        assert.equal(headFile("a.txt"), "published\n");
+        assert.equal(reader.generationFiles(0)["a.txt"], undefined);
+        assert.deepEqual(reader.generationFiles(1), reader.head().files);
+        assert.deepEqual([r.outcome, r.generation], ["released", 1]);
+        assert.deepEqual(events("axis.staging.release_refused"), []);
+        const records = events("axis.staging.release");
+        assert.deepEqual(records.map((e) => [e.outcome, e.generation, e.reconciliation_pending]), [["released", 1, true]]);
+        assert.equal(records[0].approval_id, review?.approval_id);
+        if (approved) {
+          assert.equal(records[0].cleared_mark, true);
+          assert.equal(records[0].cleared_taint, true);
+          assert.equal(gw.pullTainted(), null);
+          await assert.rejects(projectStagingAction(door, "approve", id, review.digest), (e) => e.code === "not_held");
+        }
+        assert.equal(JSON.parse(readFileSync(turn, "utf8")).base_generation, 0);
+        assert.equal(reader.get(id).released_generation, 1);
+        const [s] = gw.projectDoor.staging.status().stagings;
+        assert.deepEqual([s.base_generation, s.tainted, s.files], [1, false, []]);
+      } finally {
+        fault.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal((await projectStagingAction(door, "release", id)).outcome, "nothing_to_release");
+      const repaired = JSON.parse(readFileSync(turn, "utf8"));
+      assert.deepEqual([repaired.base_generation, repaired.released_generation, repaired.tainted], [1, 1, null]);
+      assert.deepEqual(events("axis.staging.release").map((e) => e.outcome), ["released", "nothing_to_release"]);
+      assert.equal(events("axis.staging.fence").length, 1);
+      assert.equal(events("axis.taint").filter((e) => e.taint.cleared).length, approved ? 1 : 0);
+      assert.equal(gw.projectDoor.staging.status().generation, 1);
+    }, { sandbox: false, door: true });
+  });
+}
+
+test("I6: a lock cleanup error is reported alongside the committed release, not as a refusal", async (t) => {
+  await world(async ({ gw, call, events, env, headFile }) => {
+    await gw.classifyRequest(newTurn("update the notes"));
+    await call("run", { command: "write a.txt published", authority: "Development" });
+    const { root, stagings: [{ id }] } = gw.projectDoor.staging.status();
+    const lock = join(`${env.AXIS_STATE_ROOT}.staging`, root, "lock");
+    const rmdir = fs.rmdirSync;
+    const fault = t.mock.method(fs, "rmdirSync", (path, ...args) => {
+      if (path === lock && headFile("a.txt") === "published\n") throw new Error("injected lock cleanup failure");
+      return rmdir(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const r = await projectStagingAction(gw.door.path, "release", id).catch((e) => ({ outcome: e.code }));
+      assert.equal(headFile("a.txt"), "published\n");
+      assert.ok(existsSync(lock), "a cleanup failure must not bypass the lock");
+      assert.deepEqual([r.outcome, r.generation, r.lock_cleanup_failed], ["released", 1, true]);
+      assert.deepEqual(events("axis.staging.release").map((e) => e.lock_cleanup_failed), [true]);
+    } finally {
+      fault.mock.restore();
+      syncBuiltinESMExports();
+      if (existsSync(lock)) rmdir(lock);
+    }
+    assert.equal((await projectStagingAction(gw.door.path, "release", id)).outcome, "nothing_to_release");
+  }, { sandbox: false, door: true });
 });
 
 test("flag off: no release tool, no staging events, and the head pointer moves as before", async () => {

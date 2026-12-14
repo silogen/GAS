@@ -420,6 +420,61 @@ test("a release that fails leaves the head as it was, and every generation reads
   assert.equal(store.generationFiles(-1), null);
 });
 
+test("I6: another publisher must reconcile the prior approved merge before replacing its head", async (t) => {
+  const { dir, lease, store } = world(t);
+  const root = join(dir, "state.staging");
+  const a = lease("a"), b = lease("b");
+  store.initHead(a);
+  const first = store.open({ session: "first", turn: 1 });
+  const other = store.open({ session: "other", turn: 1 });
+  write(a, "a.txt", "approved");
+  store.commit(first.id, { lease: "a", dir: a, have: {}, now: await scanSelected(a), taint: { taint_id: "old" } });
+  const prior = store.get(first.id);
+  write(b, "b.txt", "concurrent");
+  store.commit(other.id, { lease: "b", dir: b, have: {}, now: await scanSelected(b) });
+  assert.equal(store.release(other.id).generation, 1);
+  assert.equal(store.release(first.id, { approved: store.releaseChanges(prior) }).generation, 2);
+  const landed = store.get(first.id);
+  const turn = join(root, "w1", "turns", `${first.id}.json`);
+  // The on-disk image of a restart between head rename and turn save.
+  writeFileSync(turn, JSON.stringify(prior));
+  const restarted = authorizedStore(root);
+  const later = restarted.open({ session: "later", turn: 1 });
+  const c = lease("c");
+  restarted.applyTo(c, restarted.bringUpPlan(later, {}));
+  write(c, "c.txt", "later");
+  restarted.commit(later.id, { lease: "c", dir: c, have: later.files, now: await scanSelected(c) });
+  assert.equal(restarted.release(later.id).generation, 3);
+  assert.deepEqual(JSON.parse(readFileSync(turn, "utf8")), landed, "base, attribution and cleared mark recovered exactly");
+  assert.equal(restarted.release(first.id).outcome, "nothing_to_release");
+  assert.equal(headText(restarted, "c.txt", 2), null);
+  assert.equal(headText(restarted, "c.txt"), "later");
+});
+
+test("I6: an old release must not reconcile over a different staging mark", async (t) => {
+  const { dir, lease, store } = world(t);
+  const copy = lease("a");
+  store.initHead(copy);
+  const s = store.open({ session: "first", turn: 1 });
+  write(copy, "a.txt", "approved");
+  store.commit(s.id, { lease: "a", dir: copy, have: {}, now: await scanSelected(copy), taint: { taint_id: "old" } });
+  const before = store.get(s.id);
+  assert.equal(store.release(s.id, { approved: store.releaseChanges(before) }).generation, 1);
+  const turn = join(dir, "state.staging", "w1", "turns", `${s.id}.json`);
+  const mismatch = { ...before, tainted: { taint_id: "different" } };
+  writeFileSync(turn, JSON.stringify(mismatch));
+  assert.throws(() => store.release(s.id), /reconcil/);
+  assert.deepEqual(JSON.parse(readFileSync(turn, "utf8")), mismatch);
+  assert.equal(store.head().generation, 1);
+  writeFileSync(turn, JSON.stringify(before));
+  const have = await scanSelected(copy);
+  write(copy, "a.txt", "unreviewed");
+  store.commit(s.id, { lease: "a", dir: copy, have, now: await scanSelected(copy), taint: { taint_id: "new" } });
+  assert.deepEqual(store.get(s.id).tainted, { taint_id: "new" });
+  assert.equal(store.release(s.id).outcome, "needs_approval");
+  assert.equal(headText(store, "a.txt"), "approved");
+});
+
 test("a change of the exec bit alone commits and releases, with a scan cache that saw the file before", { skip: process.platform === "win32" && "no exec bit" }, async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "run.sh": "echo hi\n" });
