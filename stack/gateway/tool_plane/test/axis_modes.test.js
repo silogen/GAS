@@ -51,7 +51,7 @@ async function fixture(t, mode, { releaseFails, die, syncEach, mismatch, broker 
             session_id: "s", sandbox_id: "box", backend: "firecracker", assurance: "high", receipts: true,
             axis_mode: mode, helper_axis_mode: mode, runner_axis_mode: mismatch ? "other" : mode,
             image: {}, boot_ms: 12, enforcement: { probed: probe, canary_blocked: probe, degraded: [],
-              axis_sha256: probe ? "a" : "", policy_sha256: probe ? "p" : "" },
+              axis_sha256: probe ? "a".repeat(64) : "", policy_sha256: probe ? "b".repeat(64) : "" },
           } });
         }
         case "import": return ok({ kind: "imported", import: { files: 0, skipped: [] } });

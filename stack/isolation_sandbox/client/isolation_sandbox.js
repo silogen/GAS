@@ -128,7 +128,8 @@ function checkHandle(handle, mode) {
       || typeof e.probed !== "boolean" || typeof e.canary_blocked !== "boolean"
       || (mode !== "per_call" && (handle.backend !== "firecracker" || handle.assurance !== "high" || handle.receipts !== true))
       || (mode === "none" && (e.probed || e.canary_blocked || e.degraded.length || e.axis_sha256 !== "" || e.policy_sha256 !== ""))
-      || (mode === "per_lease" && (!e.probed || !e.canary_blocked || e.degraded.length))) {
+      || (mode === "per_lease" && (!e.probed || !e.canary_blocked || e.degraded.length
+        || ![e.axis_sha256, e.policy_sha256].every((digest) => typeof digest === "string" && /^[a-f0-9]{64}$/i.test(digest))))) {
     throw new SandboxError("protocol", "AXIS mode, helper, runner or enforcement mismatch");
   }
 }

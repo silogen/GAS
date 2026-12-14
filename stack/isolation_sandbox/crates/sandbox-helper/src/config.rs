@@ -297,7 +297,7 @@ fn default_tar() -> PathBuf {
     "/usr/bin/tar".into()
 }
 
-fn is_sha256(digest: &str) -> bool {
+pub(crate) fn is_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

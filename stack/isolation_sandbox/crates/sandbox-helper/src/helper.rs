@@ -1439,11 +1439,17 @@ fn check_hello(hello: &RunnerHello, token: &str, mode: AxisMode) -> Result<(), H
             hello.version
         )));
     }
-    if hello.axis_mode != mode || (mode == AxisMode::None && (hello.enforcement.probed
-        || hello.enforcement.canary_blocked || !hello.enforcement.axis_sha256.is_empty()
-        || !hello.enforcement.degraded.is_empty()))
-    {
-        return Err(HelperError::Rejected("runner AXIS mode mismatch".into()));
+    let probe = &hello.enforcement;
+    let consistent = match mode {
+        AxisMode::PerCall => true, // The existing require_enforcement check applies.
+        AxisMode::PerLease => {
+            crate::config::is_sha256(&probe.axis_sha256) && crate::config::is_sha256(&probe.policy_sha256)
+        }
+        AxisMode::None => !probe.probed && !probe.canary_blocked && probe.degraded.is_empty()
+            && probe.axis_sha256.is_empty() && probe.policy_sha256.is_empty(),
+    };
+    if hello.axis_mode != mode || !consistent {
+        return Err(HelperError::Rejected("runner AXIS mode or probe mismatch".into()));
     }
     // First line only: older guests copied the whole token drive
     // (`<token>\n<host time>\n`) into the hello token.
@@ -1816,6 +1822,36 @@ mod tests {
             axis_mode: AxisMode::None, enforcement: EnforcementReport::default(),
         };
         assert!(check_hello(&hello, "t", AxisMode::PerCall).is_err());
+    }
+
+    #[test]
+    fn axis_mode_none_has_no_startup_probe_policy() {
+        let mut hello = RunnerHello {
+            version: RUNNER_PROTOCOL_VERSION, token: "t".into(),
+            axis_mode: AxisMode::None, enforcement: EnforcementReport::default(),
+        };
+        check_hello(&hello, "t", AxisMode::None).unwrap();
+        hello.enforcement.policy_sha256 = "b".repeat(64);
+        assert!(check_hello(&hello, "t", AxisMode::None).is_err());
+    }
+
+    #[test]
+    fn axis_mode_per_lease_requires_both_probe_digests() {
+        let mut hello = RunnerHello {
+            version: RUNNER_PROTOCOL_VERSION, token: "t".into(),
+            axis_mode: AxisMode::PerLease,
+            enforcement: EnforcementReport {
+                probed: true, canary_blocked: true,
+                axis_sha256: "a".repeat(64), policy_sha256: "b".repeat(64),
+                ..EnforcementReport::default()
+            },
+        };
+        check_hello(&hello, "t", AxisMode::PerLease).unwrap();
+        for (axis, policy) in [(String::new(), "b".repeat(64)), ("a".repeat(64), "unknown".into())] {
+            hello.enforcement.axis_sha256 = axis;
+            hello.enforcement.policy_sha256 = policy;
+            assert!(check_hello(&hello, "t", AxisMode::PerLease).is_err());
+        }
     }
 
     #[test]

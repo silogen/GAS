@@ -105,6 +105,7 @@ async function experimentalHelper(t, mode, overrides = {}) {
   const handle = {
     ...HANDLE, axis_mode: mode, helper_axis_mode: mode, runner_axis_mode: mode, receipts: true,
     ...(mode === "none" && { enforcement: { probed: false, canary_blocked: false, degraded: [], axis_sha256: "", policy_sha256: "" } }),
+    ...(mode === "per_lease" && { enforcement: { ...HANDLE.enforcement, axis_sha256: "a".repeat(64), policy_sha256: "b".repeat(64) } }),
     ...overrides.handle,
   };
   const helper = await fakeHelper(({ op }) => {
@@ -153,6 +154,15 @@ test("AXIS mode: refuse missing, mismatched or extra helper/runner/handle metada
   for (const handle of [{ receipts: false }, { enforcement: HANDLE.enforcement }, { assurance: "low" }, { backend: "oci" }]) {
     const { options } = await experimentalHelper(t, "none", { handle });
     await assert.rejects(createSessionSandbox(options), /mode/);
+  }
+});
+
+test("AXIS mode: per-lease startup requires the probed binary and policy digests", async (t) => {
+  for (const missing of [{ axis_sha256: "" }, { policy_sha256: undefined }, { policy_sha256: "not-a-digest" }]) {
+    const enforcement = { ...HANDLE.enforcement, axis_sha256: "a".repeat(64), policy_sha256: "b".repeat(64), ...missing };
+    const { options, requests } = await experimentalHelper(t, "per_lease", { handle: { enforcement } });
+    await assert.rejects(createSessionSandbox(options), /mode|probe/);
+    assert.deepEqual(requests.map((r) => r.op.operation), ["create", "destroy"]);
   }
 });
 
