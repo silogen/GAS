@@ -469,9 +469,11 @@ otherwise they are loaded and checked, and decide nothing.
 
 Evidence and approvals match whole destinations. Mailbox names, URL paths,
 queries and fragments retain their case. A host is not one of its
-subdomains; `www.` stands for HTTPS on that exact host. A link in a message
-keeps punctuation that might be part of the URL, even when that means
-asking for review.
+subdomains; `www.` stands for HTTPS on that exact host. If the same text
+could also be a mailbox, as in `www.Team/ops@example.test`, only the exact
+spelling matches. Use `https://` to specify a URL unambiguously. A link in
+a message keeps punctuation that might be part of the URL, even when that
+means asking for review.
 
 An own-record result must be one text block with a single JSON or block
 YAML document. Only the named scalar fields of a record or of records in

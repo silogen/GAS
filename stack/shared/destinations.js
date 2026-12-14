@@ -72,8 +72,10 @@ export function destinationValues(v) {
 export function destinationKey(value) {
   const s = String(value ?? "").trim();
   if (!s) return "";
-  // Only an @ before the path, query or fragment suggests a mailbox like www.name@example.org.
   const shorthand = /^www\./i.test(s) && !s.split(/[/?#]/, 1)[0].includes("@");
+  // If the whole link is also a mailbox, folding the host could change
+  // the mailbox name, and folding the mail domain could change the URL.
+  if (shorthand && WHOLE_EMAIL.test(s)) return `exact:${s}`;
   const url = /^([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+)([/?#]\S*)?$/i.exec(shorthand ? `https://${s}` : s);
   if (url) {
     const [, scheme, authority, rest = "/"] = url;
@@ -199,6 +201,7 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
 }
 
 const EMAIL = /(?<![\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-])[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu;
+const WHOLE_EMAIL = new RegExp(`^${EMAIL.source}$`, "u");
 const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s"<>`]+/gi;
 
 /** Keep the actual spelling for review. An ambiguous tail is safer held
