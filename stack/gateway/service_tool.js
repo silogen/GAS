@@ -319,6 +319,16 @@ export function createServiceTool({
       approval_id: decided.approval_id,
       approver: decided.approver,
       policy_digest: call.lineage.policy_digest ?? null,
+      // Only the per-call backend supports services. Readiness is
+      // evidence of launch, not a new measurement of containment.
+      axis_mode_requested: identity.requestedAxisMode ?? "per_call",
+      axis_mode_effective: started.effectiveAxisMode ?? null,
+      axis_invoked: started.effectiveAxisMode === "per_call" ? true : null,
+      axis_enforced: null,
+      axis_starts: started.effectiveAxisMode === "per_call" ? 1 : null,
+      supervisor_starts: 0,
+      sandbox_starts: started.sandboxStarts ?? null,
+      wall_ms: started.durationMs ?? null,
       uid: started.report?.uid ?? null,
       host_port: new URL(url).port ? Number(new URL(url).port) : null,
       owner_uid: identity.uid ?? null,

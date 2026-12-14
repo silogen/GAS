@@ -187,6 +187,7 @@ import {
   assertPlatformReady,
   assertProductionReady,
   catalogPathFromEnv,
+  executionMode,
   gasProfile,
   isProduction,
   loadPinnedCatalog,
@@ -311,6 +312,11 @@ export function createUnifiedGateway({
   startGate = true,
   onHarnessEnded = null,
 } = {}) {
+  const requestedAxisMode = executionMode(env);
+  const experiment = Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE");
+  if (requestedAxisMode !== "per_call" && (exec || createSandbox)) {
+    throw new Error("GAS_EXPERIMENTAL_AXIS_MODE requires the Firecracker executor, not a provider override");
+  }
   if (startGate) {
     const nativeReasons = nativeFileToolsStartReasons(env);
     if (nativeReasons.length) throw new Error(`${nativeReasons.join("; ")} (GAS_NATIVE_FILE_TOOLS=off keeps GAS's own file tools)`);
@@ -324,6 +330,7 @@ export function createUnifiedGateway({
   const pinnedToken = pinnedMcpToken(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
+    axisMode: requestedAxisMode,
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network
@@ -513,6 +520,7 @@ export function createUnifiedGateway({
     modelAuth: cfg.modelAuth,
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
+  if (!sandboxing.executor && sandboxing.profile.hostFallback) identity.effectiveAxisMode = "per_call";
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).
   const ownSettler = sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls);
   const parentLeaseId = String(env.AXIS_PARENT_LEASE_ID || "").trim() || null;
@@ -940,10 +948,13 @@ export function createUnifiedGateway({
   // would otherwise find the work bound and boot nothing.
   let warmFailed = false;
   async function warmSessionSandbox() {
-    if (sandboxing.executor && (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))) {
+    if (sandboxing.executor && (experiment || envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))) {
       try {
-        await sandboxing.executor.warm();
+        const binding = await sandboxing.executor.warm();
+        if (experiment && !binding) throw new Error("GAS_EXPERIMENTAL_AXIS_MODE requires a verified session sandbox");
+        if (binding) identity.effectiveAxisMode = binding.axis_mode;
         warmFailed = false;
+        return binding;
       } catch (e) {
         warmFailed = true;
         throw e;
@@ -961,6 +972,7 @@ export function createUnifiedGateway({
     if (!sessionStart) {
       sessionStart = (async () => {
         if (door) await door.bound;
+        const startedAt = Date.now();
         startOutside();
         const gating_attested = gatingAttestedFromEnv(env);
         const chokepoint = resolveChokepoint(env);
@@ -980,6 +992,10 @@ export function createUnifiedGateway({
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
         }
+        // Experiments must compare all four pins before reporting a
+        // binding. Leave the normal lazy launch and door retries intact.
+        if (experiment && s?.ok) extra.binding = await warmSessionSandbox();
+        extra.wallMs = Date.now() - startedAt;
         // close() writes axis.session_end only for a started identity.
         identity.start();
         if (dcSession) extra.defenseclaw_session = "on";
@@ -1009,7 +1025,7 @@ export function createUnifiedGateway({
         }
         if (dcSession) await dcSession.start();
         recordInherited();
-        if (s?.ok) await warmSessionSandbox();
+        if (!experiment && s?.ok) await warmSessionSandbox();
         if (!identity.catalogAdmit) {
           identity.catalogAdmit = { skipped: true, reason: "classify_owns_admit", authorities: [] };
         }
@@ -3695,6 +3711,9 @@ export function createUnifiedGateway({
   // onLease: run only if, once the checks before it are done, that is the
   // turn's lease; else nothing runs and it returns null.
   async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false, onLease = null) {
+    if (executionMode(env) !== requestedAxisMode || (requestedAxisMode !== "per_call" && execImpl)) {
+      throw new Error("GAS_EXPERIMENTAL_AXIS_MODE: cannot change the session's mode or provider");
+    }
     const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
@@ -3802,7 +3821,7 @@ export function createUnifiedGateway({
                   values: limits.values,
                   tmpdir: leaseTmp,
                   run: (cgroupProcs) =>
-                    runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
+                    runInSandbox({ axisBin: cfg.axisBin, requestedMode: requestedAxisMode, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),
             }));
         const callCwd = admissionCwd(stateRoot, call);

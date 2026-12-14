@@ -465,6 +465,7 @@ export async function handleRun({
   timeoutMs = null,
   installTool = null,
 }) {
+  const enteredAt = Date.now();
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const launch = harnessLaunchFromEnv(env);
   const binding = native
@@ -745,6 +746,7 @@ export async function handleRun({
       sandboxHint: classified.sandbox_hint,
       blockReason: classified.block_reason,
       result: null,
+      wallMs: Date.now() - enteredAt,
       trace,
       admission: admission.policyAdmission,
       harness,
@@ -953,6 +955,7 @@ export async function handleRun({
       result,
       trace,
       admission: admission.policyAdmission,
+      wallMs: Date.now() - enteredAt,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
       toolName,
@@ -1149,6 +1152,7 @@ export async function handleRun({
       result,
       trace,
       admission: admission.policyAdmission,
+      wallMs: Date.now() - enteredAt,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
       toolName,
@@ -1215,6 +1219,7 @@ export async function handleRun({
     result,
     trace,
     admission: admission.policyAdmission,
+    wallMs: Date.now() - enteredAt,
     commandId: receipt?.command_id,
     handleId: receipt?.handle_id,
     harness,

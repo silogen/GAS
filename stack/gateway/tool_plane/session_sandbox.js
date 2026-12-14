@@ -882,6 +882,7 @@ export class SessionSandboxExecutor {
    */
   startService({ serviceId, lease, workspace, command, env = {}, policyPath, limits = null, readyMs, receipt = null }) {
     if (this.axisMode !== "per_call") return Promise.resolve({ ok: false, kind: "axis_mode", message: "no services in this AXIS mode" });
+    const startedAt = Date.now();
     const dir = this.#leaseDir(lease, workspace);
     if (!dir) return Promise.resolve({ ok: false, kind: "no_lease_workspace", message: "the service needs its lease's directory" });
     if (this.closing) return Promise.resolve({ ok: false, kind: "closing", message: "the session is ending" });
@@ -894,6 +895,7 @@ export class SessionSandboxExecutor {
     if (!policy) return Promise.resolve({ ok: false, kind: "policy_unavailable", message: "the lease's AXIS policy is not readable" });
     return this.#serial(async () => {
       let sandbox;
+      const sandboxStarts = this.ready ? 0 : 1;
       try {
         sandbox = await this.#sandbox();
         if (!this.leases.has(lease.lease_id) && !this.unsynced.has(lease.lease_id) && this.#held(lease.lease_id)) {
@@ -911,7 +913,7 @@ export class SessionSandboxExecutor {
           ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
         });
         this.services.set(serviceId, lease.lease_id);
-        return { ok: true, report };
+        return { ok: true, report, effectiveAxisMode: sandbox.bindInfo().axis_mode, sandboxStarts, durationMs: Date.now() - startedAt };
       } catch (e) {
         if (sandbox && DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
         this.log(`service ${serviceId} not started: ${e.message}`);

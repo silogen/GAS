@@ -33,6 +33,10 @@ for a person.
 
 For installed journeys, leave `GAS_EXPERIMENTAL_AXIS_MODE` unset even on a
 dev install. Explicit values are checkout experiments only, not release evidence.
+For a checkout comparison, check the requested and effective modes, lease,
+selected policy digest and receipt redemptions. Count `axis_starts` on the
+command rows separately from `sandbox_starts` and the startup probe. `allow`
+is admission, not proof that AXIS ran; unknown evidence is not a zero.
 
 1. **Drive it like a developer.** The interactive harness in a terminal, a real model, the developer's own words.
    `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the

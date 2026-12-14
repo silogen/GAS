@@ -27,6 +27,10 @@ which docs promise what it checks.
 
 - Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset: installed services refuse any
   explicit setting, even `per_call`. A checkout experiment is not a desk run.
+  In the ledger, `axis.toolcall.decision=allow` proves admission only. Check
+  `axis_mode_requested`, `axis_mode_effective`, `axis_invoked` and
+  `axis_enforced` on executed commands before drawing containment conclusions;
+  the journey summary counts tool calls, not AXIS launches.
 - **An installed desk** on Ubuntu 24.04 with KVM, as [`stack/SETUP.md`](../../stack/SETUP.md)
   installs it (`install_service_accounts.sh`), with a desk user (`--desk-user`)
   and an approver account (`--approver`). Any machine works: a lab node, an EC2

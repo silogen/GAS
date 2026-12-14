@@ -123,7 +123,7 @@ the keys of §8 and §10.
 ## 1. Context
 
 ```
-agent → run(command) → AXIS sandbox (sole enforcement) → SQLite audit event
+agent → run(command) → GAS admission → execution provider → SQLite audit event
 ```
 
 Lifecycle per session:
@@ -242,7 +242,34 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `profile` | `production` \| `dev` \| omitted | The `GAS_PROFILE` the process runs under (`shared/profile_env.js`); any other value refuses to start, so this is never anything else. Omitted on rows from before the field existed and from the one-shot attestation scripts. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
+`axis.session_start` records `axis_mode_requested` (`per_call` by default),
+`axis_mode_effective` (null until a binding is checked), `wall_ms` for startup
+and `sandbox_starts` for a sandbox bound at start. Checkout experiments verify
+the sandbox before reporting a binding. `axis_probe_enforced` is the checked
+guest canary result, not a tool launch: a template can carry an earlier probe.
+`axis_invoked` and `axis_enforced` on this row are null without command
+evidence, false in `none`, which never probes. One-shot attestation rows do
+not establish an effective execution mode.
+
 ### 3.2 `axis.toolcall`
+
+`axis_mode_requested` and `axis_mode_effective` identify the configured and
+verified execution paths. The row names the effective `lease_id` and selected
+`policy_digest` even when `none` omits the inner AXIS layer. That digest
+identifies the selection, not enforcement. The outer Firecracker VM and GAS
+controls remain in `none`.
+
+- `axis_invoked` and `axis_starts` count **new** AXIS invocations for this
+  call. `supervisor_starts` counts the subset starting a persistent supervisor,
+  `sandbox_starts` counts a session sandbox newly bound for the call.
+  `per_lease` reuse has zero new starts and can still have `axis_enforced=true`.
+- `axis_enforced` uses the checked runner report, probe and degradation state.
+  Host launch alone is not proof. Unknown observations (e.g. interrupted IPC)
+  are null, not a measured zero. A refusal before execution or a non-command
+  operation records no invocation. `none` always records both booleans false.
+- `wall_ms` covers the handler through disposition, including blocked calls;
+  `result.duration_ms` remains execution time. `poison_reason` names a terminal
+  lease failure, otherwise null. These additive fields can be absent on older rows.
 
 **Example A — allowed:**
 
@@ -516,6 +543,10 @@ call it would have made is blocked with that `block_reason`. The resume offer
 platform without `getuid`), which no owner the kernel named admits.
 
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
+
+Before export the gateway requires a matching `release_lease` acknowledgment.
+Failure prevents export. This event and `axis.sandbox_sync_failed` carry the
+mode pair, `release_reason` (also `reason`), `poison_reason` and `wall_ms`.
 
 Emitted when a lease's directory in the session sandbox is synced back to
 the host. `lease_id` is the released lease. `reason` is `session_end` (the
@@ -1755,7 +1786,10 @@ from), and:
   `axis.service.intent`), `command_id` (that receipt), `approval_id` and
   `approver` (its `axis.approval.decided`, `kind` `service`),
   `policy_digest`, `uid` (the service's, in the sandbox), `host_port` and
-  `owner_uid`. A service whose open the ledger does not take is stopped.
+  `owner_uid`. The `service` record includes the mode pair, start counts and
+  `wall_ms`; readiness attests invocation, not enforcement (`axis_enforced`
+  null). Only `per_call` supports services. A service whose open the ledger
+  does not take is stopped.
 - `axis.service_traffic`, at most once a minute while its counts change,
   and once more as it closes (`last: true`): `requests` (forwarded),
   `refused` (no token, another Host, an upgrade, too large), `failed` (the
@@ -1806,13 +1840,13 @@ the only guard preventing an inline secret from landing in the store.
 
 ### `decision`
 
-`axis.toolcall.decision` is **whether AXIS ran**. It is not the policy object
+`axis.toolcall.decision` is **whether execution was admitted**. It is not the policy object
 (`admission.decision`) and not the inference-plane HTTP disposition.
 
 | Value | Meaning |
 |-------|---------|
-| `allow` | Admitted; AXIS ran (see `outcome` for what happened). `block_reason` is **`null`**. |
-| `block` | Refused **before** AXIS ran. Always `outcome=not_run`. Why: see `block_reason`. |
+| `allow` | Admitted (see `outcome` and `axis_invoked` for what happened). `block_reason` is **`null`**. |
+| `block` | Refused **before** execution. Always `outcome=not_run`. Why: see `block_reason`. |
 
 Never emit `deny`. Never emit `decision=error` (the 1.1 mixed field) — a non-zero
 exit after admit is `allow` + `outcome=command_error` (or `sandbox_error` /
@@ -1824,11 +1858,11 @@ What happened **after** admission.
 
 | Value | Meaning |
 |-------|---------|
-| `ok` | AXIS ran; exit 0 |
-| `command_error` | AXIS ran; non-zero exit with no AXIS denial stamp (failed pytest **or** current-AXIS contain) |
-| `sandbox_error` | AXIS ran; non-zero **and** an AXIS-stamped denial line |
-| `timeout` | AXIS ran; command timed out |
-| `not_run` | AXIS did not run (`decision=block`) |
+| `ok` | Exit 0 |
+| `command_error` | Non-zero exit with no AXIS denial stamp (failed pytest **or** current-AXIS contain) |
+| `sandbox_error` | Non-zero **and** an AXIS-stamped denial line in the per-call wrapper streams |
+| `timeout` | Command timed out |
+| `not_run` | Execution refused (`decision=block`) |
 
 ### `block_reason`
 
@@ -1878,7 +1912,7 @@ contract records is found only there.
 
 ### `admission.*` (schema 1.2, pre-exec)
 
-Written **once, before AXIS runs**, by the admitting component — not inferred
+Written **once, before execution**, by the admitting component — not inferred
 from exit codes. Do not backfill `admit` onto 1.1 rows.
 
 | Field | Values | Meaning |
@@ -2329,6 +2363,12 @@ After receipt issuance and command start, user cancellation only cancels
 delivery of results. It does not revoke execution.
 
 ### 6.12 `llm.native_commit` (`GAS_NATIVE_FILE_TOOLS=staged`)
+
+Only `per_call` supports the native view. `native_commit` records the mode
+pair, selected `policy_digest`, starts, invocation and `wall_ms`. A batch of
+writes takes one AXIS apply; dropping changes takes none. An apply failure
+can leave invocation unknown. A successful write does not itself attest
+enforcement. Native Bash has its own `axis.toolcall`.
 
 At a sync point (a request that offers tools and carries a result for every
 native write announced), before the request goes upstream, the gateway
@@ -2781,7 +2821,7 @@ does not bump schema. Lease lifecycle is §12.
 
 | `event` | `decision` means | Values |
 |---------|------------------|--------|
-| `axis.toolcall` | did AXIS run? | `allow` \| `block` |
+| `axis.toolcall` | was execution admitted? | `allow` \| `block` |
 | `axis.toolcall.admission.decision` | pre-exec policy object | `admit` \| `refuse` \| `require_approval` |
 | `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` \| `block` \| `refused` |
 

@@ -498,6 +498,15 @@ test("planAdmission allows run when audit is not required even if sink down", ()
   assert.equal(ok.run, true);
 });
 
+test("AXIS telemetry: command output is not an AXIS wrapper log in none or per_lease", () => {
+  for (const effectiveAxisMode of ["none", "per_lease"]) {
+    const call = classifyToolCall({ admitted: true, result: { code: 1, effectiveAxisMode },
+      stderrRaw: "AXIS: denied" });
+    assert.equal(call.sandbox_hint, "none");
+    assert.equal(call.outcome, "command_error");
+  }
+});
+
 test("classifySandboxHint is conservative", () => {
   assert.equal(
     classifySandboxHint("axis_sandbox::landlock denied /home/u/.ssh"),

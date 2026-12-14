@@ -553,6 +553,9 @@ test("a service starts from its lease, imported first, under its own policy and 
     receipt: { command_id: "service:s:1" },
   });
   assert.equal(started.ok, true);
+  assert.equal(started.effectiveAxisMode, "per_call");
+  assert.equal(started.sandboxStarts, 1);
+  assert.ok(started.durationMs >= 0);
   assert.deepEqual(only(calls, "import"), [["import", "sbx-1", "L2"]]);
   assert.deepEqual(only(calls, "start_service"), [["start_service", "sbx-1", "web", "L2", "policy of execlocal.yaml", "service:s:1", "bash -c python3 -m http.server"]]);
   assert.deepEqual(await ex.connectService("web"), { serviceId: "web" });

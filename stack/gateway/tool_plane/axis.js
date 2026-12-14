@@ -256,8 +256,13 @@ export function runInSandbox(
       (err, stdout, stderr) => {
         const stdoutRaw = stdout || "";
         const stderrRaw = stderr || "";
+        // A failed spawn never invoked AXIS. With the cgroup trampoline
+        // a failing shell may not have reached exec; a process start alone
+        // never attests that enforcement was active.
+        const invoked = err?.syscall?.startsWith("spawn") ? false : cgroupProcs && err ? null : true;
         resolve({
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+          hostAxis: { invoked, enforced: invoked === false ? false : null, starts: invoked == null ? null : Number(invoked) },
           stdout: stripAxisLogs(stdoutRaw),
           stderr: stripAxisLogs(stderrRaw),
           // Unstripped streams — classifySandboxHint only. Not returned to the agent.

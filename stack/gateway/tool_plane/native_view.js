@@ -22,6 +22,7 @@
 // (session_sandbox.js); `copied` records those states as rewind targets.
 
 import { LEASE_STATE } from "../../shared/lease_authority.js";
+import { digestText } from "../../shared/policy_digest.js";
 import { commitRecord } from "./native_session.js";
 import { GUEST_PROJECT_PATH } from "./native_files.js";
 
@@ -60,13 +61,34 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
   let lease = null;
   let filling = null;
 
+  function record(commit, startedAt, policy) {
+    // The per_call-only runner invokes one AXIS apply for all the
+    // reported writes. Scans, resets and drops do not invoke it; an
+    // apply refusal may have occurred on either side of spawn.
+    const invoked = policy && commit.apply_refused ? null : commit.applied.length > 0;
+    onRecord({
+      ...commit,
+      lease_id: lease,
+      policy_digest: policy ? digestText(policy) : null,
+      axis_mode_requested: executor.axisMode,
+      axis_mode_effective: executor.axisMode,
+      axis_invoked: invoked,
+      axis_enforced: invoked === false ? false : null,
+      axis_starts: invoked === null ? null : Number(invoked),
+      supervisor_starts: 0,
+      sandbox_starts: 0,
+      wall_ms: Date.now() - startedAt,
+    });
+  }
+
   function drop(why) {
+    const startedAt = Date.now();
     const dropped = session.drop(notKeptText);
     log(`native view: ${dropped.length} call(s) on ${lease} not kept (${why})`);
     if (dropped.length) {
       const ids = new Map();
       for (const d of dropped) ids.set(d.path, [...(ids.get(d.path) ?? []), d.id]);
-      onRecord({
+      record({
         scan_id: null,
         applied: [],
         conflicts: [],
@@ -76,8 +98,7 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
         dropped: [...ids].map(([path, tool_use_ids]) => ({ path, tool_use_ids })),
         dropped_because: why,
         applied_by: "tool_user",
-        lease_id: lease,
-      });
+      }, startedAt, null);
     }
     lease = null;
   }
@@ -97,6 +118,7 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
         if (executor.viewLeaseId !== lease) drop("lease_gone");
         else if (!endedHere(lease) && leaseState(lease) !== LEASE_STATE.ACTIVE) drop("lease_revoked");
         else {
+          const startedAt = Date.now();
           const policy = policyFor ? policyFor(lease) : null;
           let out;
           if (!policy) {
@@ -105,8 +127,8 @@ export function createNativeView({ session, executor, prepare, leaseState, ended
           } else {
             out = await executor.view(lease, (sandbox, dir) => session.sync(sandbox, dir, { body, policy }).catch(viewMissing));
           }
-          const record = out ? commitRecord(out) : null;
-          if (record) onRecord({ ...record, lease_id: lease });
+          const commit = out ? commitRecord(out) : null;
+          if (commit) record(commit, startedAt, policy);
           if (session.stopText) return { refuse: session.stopText };
         }
       }

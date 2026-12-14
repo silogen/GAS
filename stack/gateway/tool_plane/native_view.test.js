@@ -25,6 +25,7 @@ function fixture({ commit, policyFor = (id) => `policy of ${id}` } = {}) {
     commit: commit ?? (async (sandbox, q) => (commits.push(q), { scan: { scan_id: commits.length, changes: [] }, apply: { applied: [], conflicts: [], baseline: [] } })),
   });
   const executor = {
+    axisMode: "per_call",
     viewLeaseId: null,
     fills: [],
     view: async (lease, fn) => (executor.viewLeaseId === lease ? fn({}, `dir-${lease}`) : null),
@@ -66,6 +67,12 @@ test("a sync point commits under the lease the view holds, and the ledger record
   await f.view.sync(request([result("t1")]));
   assert.equal(f.records.length, 1);
   assert.equal(f.records[0].lease_id, "L1");
+  const evidence = f.records[0];
+  assert.deepEqual([evidence.axis_mode_requested, evidence.axis_mode_effective, evidence.axis_invoked, evidence.axis_enforced],
+    ["per_call", "per_call", true, null]);
+  assert.match(evidence.policy_digest, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(evidence.axis_starts, 1);
+  assert.ok(evidence.wall_ms >= 0);
   assert.deepEqual(f.records[0].applied.map((a) => [a.path, a.tool_use_ids]), [["a.py", ["t1"]]]);
 });
 
@@ -82,6 +89,8 @@ test("a lease revoked before its calls were kept: each result says so, the drop 
     [notKeptText("/work/project/b.py"), true],
   ]);
   assert.deepEqual(f.records.map((r) => [r.lease_id, r.dropped_because, r.dropped.map((d) => d.path)]), [["L1", "lease_revoked", ["a.py", "b.py"]]]);
+  assert.equal(f.records[0].axis_invoked, false);
+  assert.equal(f.records[0].axis_starts, 0);
   assert.equal(f.view.lease, null);
   const later = request([result("t1")]);
   await f.view.sync(later);
@@ -132,6 +141,7 @@ test("the apply runs under the lease's own policy; a lease none passes its pin f
   assert.match(out.refuse, /GAS stopped this session: .*no AXIS policy for lease L2 passes its pin/);
   assert.equal(f.commits.length, 1, "nothing is applied under a policy that is not the lease's");
   assert.deepEqual([f.records.at(-1).lease_id, f.records.at(-1).apply_refused], ["L2", "no AXIS policy for lease L2 passes its pin"]);
+  assert.equal(f.records.at(-1).axis_invoked, false);
   assert.match((await f.view.sync(request([]))).refuse, /no AXIS policy/, "and every later request is refused");
 
   const bare = fixture({ policyFor: null });
