@@ -1381,17 +1381,23 @@ export function createUnifiedGateway({
     return grant.lease_id === identity.turnLeaseId || grant.lease_id === aside?.lease_id;
   }
 
-  // A ReadOnly turn after a wider grant, with no category or another, that
-  // its classifier did not fail on: the grant is set aside for it, not ended.
-  // Only ReadOnly: its lease cannot change the work's files, so it leaves the
-  // work's head with the set-aside lease (seedCall), which a later turn may
-  // act on again. A turn that may change them ends the grant.
+  // A ReadOnly lead can provisionally set a wider grant aside. Admission
+  // checks the actual primary and siblings before exposing any channel.
   function asksLess(turn) {
     if (!liveGrant()) return false;
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.source === "fail_closed" || cls.envelope !== "ReadOnly") return false;
     if (!stillGranted(grant.lease_id) || !grant.authority_id || grant.authority_id !== authorityOf(turnState.get(identity.session, grant.turn)).authority_id) return false;
     return (ENVELOPE_RANK[grant.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly;
+  }
+
+  function checkReadOnlyAside() {
+    if (!aside) return;
+    // Inspect the leases after caps, including retained siblings. A held
+    // or unasked row grants nothing and cannot change the work's files.
+    const leases = sink.leases?.();
+    const ids = [identity.turnLeaseId, ...siblingsOf(identity.catalogAdmit).map((s) => s.lease_id)];
+    if (ids.some((id) => leases?.get(id)?.envelope !== "ReadOnly")) endAside(lastMintedTurn);
   }
 
   function setAside() {
@@ -1482,6 +1488,7 @@ export function createUnifiedGateway({
         a?.mint && a.lease_id && !a.turn_row && !a.keep_key ? { ...a, keep_key: siblingKey(capped[i]) } : a,
       ),
     };
+    checkReadOnlyAside();
     void syncLeaseChannels();
   }
 
@@ -3666,6 +3673,7 @@ export function createUnifiedGateway({
         return again.mint && again.lease_id && a.keep_key ? { ...again, keep_key: a.keep_key } : again;
       }),
     };
+    checkReadOnlyAside();
     void syncLeaseChannels();
     log(`turn ${turn}: authority changed under ${[...gone.keys()].join(",")}; re-admitted ${[...byLabel.values()].filter((a) => a.mint).length}`);
     return [...byLabel.values()].some((a) => a.mint && a.lease_id);

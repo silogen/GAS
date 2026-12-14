@@ -491,7 +491,10 @@ minted under the same parent (the lease the session presented, else the work
 root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
-records it as held. A call names a row with `authority`, by its `role_id` or
+records it as held. For `GAS_APPROVAL_CARRY_S`, a question can leave an
+earlier approval set aside only if its own lease and **every** granted
+sibling are `ReadOnly`. An `ExecuteLocal` sibling can change files even
+when the leading row cannot. A call names a row with `authority`, by its `role_id` or
 its exact label. Digits, as a number or a string, are a `role_id`; a string
 of digits that is also the label of another row names neither, and the call
 is refused (`ambiguous_row`), so a catalog with such a label is named by the

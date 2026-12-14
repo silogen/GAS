@@ -1132,6 +1132,47 @@ test("a fresh prompt confirmation holds a retry on its own lease", async (t) => 
   }
 });
 
+for (const [sibling, kept] of [["Testing", false], ["Testing", true], ["Research", false]]) {
+  test(`I1: approval carry checks ${sibling} beside a ${kept ? "kept" : "new"} ReadOnly lead`, async () => {
+    await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+      const score = (scores) => {
+        const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+        const questions = Object.fromEntries(rows.map(({ label }) => [label, { noul: scores[label] ?? 0.1 }]));
+        writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+      };
+      await gw.classifyRequest(newTurn("push the change"));
+      const original = await approveOnly(approver, admin);
+      await gw.approvalsSettled();
+      const approved = gw.identity.turnLeaseId;
+      assert.equal(gw.sink.leases().get(approved).envelope, "WriteCapable");
+      if (kept) {
+        score({ Investigation: 0.99 });
+        await gw.classifyRequest(newTurn("investigate the logs"));
+      }
+      const previous = gw.identity.turnLeaseId;
+      score({ Investigation: 0.99, [sibling]: 0.91 });
+      await gw.classifyRequest(newTurn("investigate the build and its tests"));
+      if (kept) assert.equal(gw.identity.turnLeaseId, previous);
+      const other = gw.identity.catalogAdmit.authorities.find((a) => a.label === sibling && a.mint);
+      assert.equal(gw.sink.leases().get(gw.identity.turnLeaseId).envelope, "ReadOnly");
+      assert.equal(gw.sink.leases().get(other.lease_id).envelope, sibling === "Testing" ? "ExecuteLocal" : "ReadOnly");
+
+      score({ Publish: 0.99 });
+      await gw.classifyRequest(newTurn("push the change"));
+      if (sibling === "Testing") {
+        assert.notEqual(gw.identity.turnLeaseId, approved, "a writable sibling ends approval carry");
+        assert.deepEqual(carriedRows(approvalRows), []);
+        assert.notEqual((await approveOnly(approver, admin)).approval_id, original.approval_id);
+        await gw.approvalsSettled();
+      } else {
+        assert.equal(gw.identity.turnLeaseId, approved);
+        assert.deepEqual(carriedRows(approvalRows).map((a) => a.approval_id), [original.approval_id]);
+        assert.equal(approver.pending.size, 0);
+      }
+    }, { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) });
+  });
+}
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
