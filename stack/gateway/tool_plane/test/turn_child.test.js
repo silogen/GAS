@@ -18,7 +18,7 @@ import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { commitCatalogChildren, commitLineageStart, commitTurnChild, retireLeaseCone, siblingFits } from "../broker.js";
+import { commitCatalogChildren, commitLineageStart, commitTurnChild, retireLeaseCone, siblingCap, siblingFits } from "../broker.js";
 import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
@@ -123,6 +123,30 @@ test("a sibling stands under the turn lease's parent at its own row's envelope; 
     assert.equal(stranger.reason, "not_a_sibling", "a sibling's parent is the turn lease's parent");
   });
 });
+
+for (const [parent, limit, wider] of [
+  ["WriteCapable", "ExecuteLocal", "WriteCapable"],
+  ["ReadOnly", "ReadOnly", "ExecuteLocal"],
+]) {
+  test(`C3: fresh and retained siblings under ${parent} beside ReadOnly are capped at ${limit}`, async () => {
+    await withRoot(({ sink, identity }) => {
+      const parent_lease_id = commitTurnChild(sink, { identity, envelope: parent, approver: "ops" }).lease.lease_id;
+      const turn = commitTurnChild(sink, { identity, parent_lease_id, envelope: "ReadOnly" });
+      const beside = { parent_lease_id, turn_lease_id: turn.lease.lease_id };
+      const decisions = [limit, wider].map((envelope) => ({ label: envelope, envelope, mint: true, axis: [], egress: [] }));
+      const [fits, exceeds] = commitCatalogChildren(sink, { ...beside, decisions, env: {} });
+      const store = sink.leases();
+      const kept = store.get(fits.lease_id);
+      assert.equal(kept.envelope, limit);
+      assert.deepEqual({
+        ceiling: siblingCap(store, beside),
+        fresh: [fits.mint, exceeds.mint, exceeds.reason],
+        retained: [siblingFits(store, kept, beside), siblingFits(store, { ...kept, envelope: wider }, beside)],
+      }, { ceiling: limit, fresh: [true, false, "exceeds_turn_envelope"], retained: [true, false] });
+      assert.equal(exceeds.lease_id, null);
+    });
+  });
+}
 
 test("a sibling kept from an earlier turn fits beside a turn lease only as a new one would: same parent, within siblingCap and the turn's cap", async () => {
   await withRoot(({ sink, identity, root }) => {
