@@ -64,31 +64,48 @@ export function destinationValues(v) {
   return list.map((x) => String(x).trim());
 }
 
-// The comparable form of a destination: lower case, and a URL without its
-// scheme, a leading www. and a trailing slash.
+// Compare like with like. Only the scheme and DNS name of a URL fold
+// case; never normalize away a subdomain, port, path, query or fragment.
+// A www. link is shorthand for HTTPS on that very host.
 export function destinationKey(value) {
-  let s = String(value ?? "").trim().toLowerCase();
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
-  return s;
+  const s = String(value ?? "").trim();
+  if (!s) return "";
+  const url = /^([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+)([/?#]\S*)?$/i.exec(/^www\./i.test(s) && !s.includes("@") ? `https://${s}` : s);
+  if (url) {
+    const [, scheme, authority, rest = "/"] = url;
+    const host = authority.lastIndexOf("@") + 1;
+    const server = authority.slice(host);
+    if (!/^(?:[\p{L}\p{N}.-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?$/iu.test(server)) return `url:${s}`;
+    return `url:${scheme.toLowerCase()}${authority.slice(0, host)}${server.toLowerCase()}${rest}`;
+  }
+  const mailbox = /^([^@\s]+)@([\p{L}\p{N}.-]+)$/u.exec(s);
+  if (mailbox) return `mail:${mailbox[1]}@${mailbox[2].toLowerCase()}`;
+  if (/^[\p{L}\p{N}.-]+\.[\p{L}\p{N}-]+$/u.test(s)) return `host:${s.toLowerCase()}`;
+  // Keep the established case-insensitive lookup for simple account and
+  // channel identifiers. Do not fold an unrecognized compound address.
+  return `id:${/^[\p{L}\p{N}_-]+$/u.test(s) ? s.toLowerCase() : s}`;
 }
 
-const WORD = /[\p{L}\p{N}]/u;
-
-/** Whether `value` appears in `words` as a whole token (not inside a longer word). */
-export function inOwnWords(value, words) {
-  const key = destinationKey(value);
-  if (!key) return false;
-  const text = String(words ?? "").toLowerCase();
-  for (const form of new Set([key, String(value).trim().toLowerCase()])) {
-    let at = text.indexOf(form);
-    while (at !== -1) {
-      const before = at > 0 ? text[at - 1] : "";
-      const after = text[at + form.length] ?? "";
-      if (!WORD.test(before) && !WORD.test(after)) return true;
-      at = text.indexOf(form, at + 1);
+function wordKeys(words) {
+  const result = new Set();
+  for (const token of String(words ?? "").match(/[^\s"<>`]+/gu) ?? []) {
+    // A token containing a URL is indivisible: commas, parentheses and
+    // sentence punctuation may themselves be part of its path or query.
+    if (/:\/\/|www\./i.test(token)) {
+      result.add(destinationKey(token));
+      continue;
+    }
+    for (const part of token.split(/[,;]/)) {
+      const value = part.replace(/^[([{]+/, "").replace(/[)\]}!?:.]+$/, "");
+      if (value) result.add(destinationKey(value));
     }
   }
-  return false;
+  return result;
+}
+
+/** Never use a suffix of a different mailbox, host or identifier. */
+export function inOwnWords(value, words) {
+  return wordKeys(words).has(destinationKey(value));
 }
 
 /** The destination arguments `row` names for the offered tool: [] when none. */
@@ -145,7 +162,7 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
   }
   const names = d?.args?.[offered] ?? [];
   const pinned = new Set((d?.pinned ?? []).map(destinationKey));
-  const seen = new Set([...(owned ?? []), ...(approved ?? [])]);
+  const seen = new Set([...wordKeys(ownWords), ...(owned ?? []), ...(approved ?? [])]);
   const allowed = new Set();
   const required = [];
   for (const arg of names) {
@@ -154,7 +171,7 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
     if (!values) return { ok: false, invalid: true, held: { arg, value: null, reason: "invalid_destination" } };
     for (const value of values) {
       const key = destinationKey(value);
-      if (inOwnWords(value, ownWords) || pinned.has(key) || seen.has(key)) {
+      if (pinned.has(key) || seen.has(key)) {
         allowed.add(key);
         continue;
       }
@@ -165,9 +182,10 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
     for (const [arg, v] of Object.entries(args ?? {})) {
       if (names.includes(arg)) continue;
       for (const s of argStrings(v)) {
-        for (const key of addressValues(s)) {
-          if (allowed.has(key) || pinned.has(key) || seen.has(key) || inOwnWords(key, ownWords)) continue;
-          required.push({ arg, value: key, reason: "embedded_destination_not_from_user" });
+        for (const value of addressValues(s)) {
+          const key = destinationKey(value);
+          if (allowed.has(key) || pinned.has(key) || seen.has(key)) continue;
+          required.push({ arg, value, reason: "embedded_destination_not_from_user" });
         }
       }
     }
@@ -176,18 +194,16 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
   return { ok: false, required, held: { ...required[0], value: required[0].value.slice(0, VALUE_MAX) } };
 }
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s"'<>()[\]{},]+/gi;
-// Sentence punctuation and Markdown emphasis or code around a link ("**www.x.com**").
-const URL_TAIL = /[.,;:!?*_~`|]+$/;
+const EMAIL = /(?<![\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-])[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu;
+const URL_LIKE = /\b(?:https?:\/\/|www\.)[^\s"<>`]+/gi;
 
-/** The destinationKey values of the e-mail addresses and URLs in `text`, however long. */
+/** Keep the actual spelling for review. An ambiguous tail is safer held
+ *  whole than authorized by an exception for a shorter URL. */
 export function addressValues(text) {
   const body = String(text ?? "");
   const out = new Set();
-  for (const m of body.matchAll(EMAIL)) out.add(destinationKey(m[0]));
-  for (const m of body.matchAll(URL_LIKE)) out.add(destinationKey(m[0].replace(URL_TAIL, "")));
-  out.delete("");
+  for (const m of body.matchAll(EMAIL)) out.add(m[0]);
+  for (const m of body.matchAll(URL_LIKE)) out.add(m[0]);
   return [...out];
 }
 
