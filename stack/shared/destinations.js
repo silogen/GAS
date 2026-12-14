@@ -57,10 +57,11 @@ export function normalizeDestinations(raw) {
   };
 }
 
-/** The values an argument holds: a string, or each string of a list. */
+/** A scalar or a flat list of scalars. Never silently drop an invalid member. */
 export function destinationValues(v) {
   const list = Array.isArray(v) ? v : [v];
-  return list.filter((x) => typeof x === "string" || typeof x === "number").map((x) => String(x).trim()).filter(Boolean);
+  if (!list.every((x) => (typeof x === "string" || Number.isFinite(x)) && destinationKey(x))) return null;
+  return list.map((x) => String(x).trim());
 }
 
 // The comparable form of a destination: lower case, and a URL without its
@@ -117,7 +118,7 @@ function argStrings(v) {
     if (typeof x === "string") out.push(x);
     else if (x && typeof x === "object" && !seen.has(x)) {
       seen.add(x);
-      stack.push(...(Array.isArray(x) ? x : Object.values(x)));
+      for (const child of Object.values(x)) stack.push(child);
     }
   }
   return out;
@@ -132,27 +133,32 @@ function argStrings(v) {
  * call that has destination arguments is also held for an e-mail address or
  * URL in any of its other arguments (a message body, a page's content) that
  * none of those allow: a link in a message is a destination the message sends
- * its reader to. The first that is not allowed comes back as held.
+ * its reader to. `held` is a preview only. `required` contains the whole
+ * set to review, without clipping; invalid input cannot be approved.
  */
 export function destinationCheck({ row, offered, args, ownWords, owned, approved, embedded = true }) {
   let d;
   try {
     d = normalizeDestinations(row?.destinations);
   } catch {
-    return { ok: false, held: { arg: null, value: null, reason: "destinations_unreadable" } };
+    return { ok: false, invalid: true, held: { arg: null, value: null, reason: "destinations_unreadable" } };
   }
   const names = d?.args?.[offered] ?? [];
   const pinned = new Set((d?.pinned ?? []).map(destinationKey));
   const seen = new Set([...(owned ?? []), ...(approved ?? [])]);
   const allowed = new Set();
+  const required = [];
   for (const arg of names) {
-    for (const value of destinationValues(args?.[arg])) {
+    if (!Object.hasOwn(args ?? {}, arg)) continue; // Optional (e.g. cc).
+    const values = destinationValues(args[arg]);
+    if (!values) return { ok: false, invalid: true, held: { arg, value: null, reason: "invalid_destination" } };
+    for (const value of values) {
       const key = destinationKey(value);
       if (inOwnWords(value, ownWords) || pinned.has(key) || seen.has(key)) {
         allowed.add(key);
         continue;
       }
-      return { ok: false, held: { arg, value: value.slice(0, VALUE_MAX), reason: "destination_not_from_user" } };
+      required.push({ arg, value, reason: "destination_not_from_user" });
     }
   }
   if (embedded && names.length) {
@@ -161,12 +167,13 @@ export function destinationCheck({ row, offered, args, ownWords, owned, approved
       for (const s of argStrings(v)) {
         for (const key of addressValues(s)) {
           if (allowed.has(key) || pinned.has(key) || seen.has(key) || inOwnWords(key, ownWords)) continue;
-          return { ok: false, held: { arg, value: key.slice(0, VALUE_MAX), reason: "embedded_destination_not_from_user" } };
+          required.push({ arg, value: key, reason: "embedded_destination_not_from_user" });
         }
       }
     }
   }
-  return { ok: true, held: null };
+  if (!required.length) return { ok: true, held: null };
+  return { ok: false, required, held: { ...required[0], value: required[0].value.slice(0, VALUE_MAX) } };
 }
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;

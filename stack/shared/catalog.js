@@ -769,7 +769,7 @@ export function normalizeRowTools(raw) {
  *  row without `tools` names none. A catalog where no row does leaves
  *  outside tools to the turn's stamp alone, as before rows had them. */
 export function catalogScopesTools(catalog) {
-  return Array.isArray(catalog?.rows) && catalog.rows.some((row) => Object.hasOwn(row ?? {}, "tools"));
+  return catalog?.denyTools === true || (Array.isArray(catalog?.rows) && catalog.rows.some((row) => Object.hasOwn(row ?? {}, "tools")));
 }
 
 /** Whether `row` names the offered outside tool `offered`. */

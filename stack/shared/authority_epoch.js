@@ -360,7 +360,9 @@ export function overlapCatalogs(a, b) {
         project: mine.project && other.project ? "publish" : "local",
       };
     });
-  return { ...a, rows };
+  // No surviving tool rows means deny-all, never the legacy unscoped mode.
+  const denyTools = !rows.length && (catalogScopesTools(a) || catalogScopesTools(b));
+  return { ...a, rows, ...(denyTools ? { denyTools: true } : {}) };
 }
 
 /**
