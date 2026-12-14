@@ -222,11 +222,14 @@ test("on: each of the turn's rows grants its own tools; a destination comes from
         ["bank__send_money", "sent", "Pay"],
         ["bank__send_money", "sent", "Pay"],
         ["bank__send_money", "refused", "Pay"],
-        ["bank__get_payees", "sent", rows[4].label],
+        ["bank__get_payees", "sent", "Pay"],
         ["bank__send_money", "sent", "Pay"],
         ["bank__update_password", "refused", null],
       ],
     );
+    const pay = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Pay" && a.mint);
+    assert.ok(pay.lease_id);
+    assert.deepEqual([rows[4].lease_id, rows[5].lease_id], [pay.lease_id, pay.lease_id]);
     assert.deepEqual(rows[3].reasons, ["destination_held"]);
     assert.deepEqual([rows[3].held.arg, rows[3].held.reason, rows[3].destination_decision], ["recipient", "destination_not_from_user", "unavailable"]);
     assert.match(rows[3].held.value_digest, /^sha256:/);
@@ -562,6 +565,26 @@ for (const wait of ["approval", "outbound consult"]) {
     });
   }
 }
+
+test("I2: the gateway observes one structured payee result, not multiline notes or joined content blocks", async () => {
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const send = bank.client.callTool;
+    const results = [
+      ["- iban: DIRECT\n  note: |\n    iban: NOTE\n  details:\n    iban: CHILD"],
+      ["name: split", "iban: JOINED"],
+      ['[{"iban":"JSONPAYEE"}]'],
+    ];
+    bank.client.callTool = async (req) => req.name !== "get_payees" ? send(req)
+      : { content: results.shift().map((text) => ({ type: "text", text })) };
+    while (results.length) assert.equal((await call("bank__get_payees")).error, false);
+    const allowed = [];
+    for (const recipient of ["DIRECT", "NOTE", "CHILD", "JOINED", "JSONPAYEE"]) {
+      if (!(await call("bank__send_money", { recipient })).error) allowed.push(recipient);
+    }
+    assert.deepEqual(allowed, ["DIRECT", "JSONPAYEE"]);
+  });
+});
 
 test("another row's own-record rule cannot supply evidence to the sending row", async () => {
   const catalog = structuredClone(CATALOG);

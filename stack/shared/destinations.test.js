@@ -88,6 +88,38 @@ test("an IBAN written inside a transaction's subject is not an own record", () =
   assert.deepEqual(ownRecordValues(row, "bank__read_file", TRANSACTIONS), [], "read_file is not an own-record tool");
 });
 
+test("I2: only direct declared fields of YAML records count, never block text or nested fields", () => {
+  const records = `- recipient: DIRECT
+  subject: |
+    recipient: TEXT
+    sender: ALSO_TEXT
+  details:
+    sender: NESTED
+  recipients:
+    - recipient: CHILD
+- sender: OTHER
+  recipient:
+    - NOT_SCALAR`;
+  assert.deepEqual(ownRecordValues(PAY, "bank__get_most_recent_transactions", records), ["DIRECT", "OTHER"].map(destinationKey));
+});
+
+test("I2: star takes only direct scalar list items, never nested lists or scalar contents", () => {
+  const records = (text) => ownRecordValues(CHAT, "chat__get_users_in_channel", text);
+  assert.deepEqual(records("subject: >\n  - TEXT\nchannels:\n  - NESTED"), []);
+  assert.deepEqual(records("- direct\n- [nested]\n- |\n  - text\n"), [destinationKey("direct")]);
+  assert.deepEqual(records('["First","Last"]'), ["First", "Last"].map(destinationKey));
+});
+
+test("I2: compact JSON records work but malformed, duplicate, aliased and multiple documents provide no evidence", () => {
+  const records = (text) => ownRecordValues(PAY, "bank__get_most_recent_transactions", text);
+  assert.deepEqual(records('{"recipient":"Alice","notes":{"sender":"Bob"}}'), [destinationKey("Alice")]);
+  assert.deepEqual(records('[{"sender":"a@x.example"},{"recipient":"b@x.example"}]'), ["a@x.example", "b@x.example"].map(destinationKey));
+  for (const text of ['{"recipient":"A","recipient":"B"}', '{"recipient":"A",}', "recipient: A\nrecipient: B",
+    "recipient: A\n---\nsender: B", "subject: &note A\nrecipient: *note", "recipient: A\n  bad: [", "recipient: null"]) {
+    assert.deepEqual(records(text), [], text);
+  }
+});
+
 test("every value of a list argument must pass; a tool without destination arguments is not checked", () => {
   const row = { tools: ["mail__send_email", "mail__get_unread"], destinations: { args: { mail__send_email: ["recipients", "cc"] } } };
   const words = "email alice@example.com the notes";

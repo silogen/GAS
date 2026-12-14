@@ -480,6 +480,11 @@ subdomains; `www.` stands for HTTPS on that exact host. A link in a message
 keeps punctuation that might be part of the URL, even when that means
 asking for review.
 
+An own-record result must be one text block with a single JSON or block
+YAML document. Only the named scalar fields of a record or of records in
+a top-level list count. `*` takes direct scalar list items. Nested records,
+block text, duplicate fields and aliases do not supply destinations.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work
