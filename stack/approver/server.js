@@ -678,6 +678,7 @@ export async function startApprover({
         envelope: p.approval.kind === "plan" ? p.approval.needs : p.approval.envelope,
         category: p.approval.category,
         labels: p.approval.labels,
+        grant_id: p.approval.grant_id,
         ...(p.approval.kind === "pull_request"
           ? {
               pull_request: {
@@ -873,6 +874,7 @@ export async function startApprover({
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
       labels: strs(a.labels, LABEL_CHARS, APPROVAL_LABELS),
+      ...(a.grant_id != null ? { grant_id: a.grant_id } : {}),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),

@@ -1135,9 +1135,10 @@ row holds when that row says `approver: self`, on the requester socket, within
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), `taint` (the session's taint summary, §3.5), for a turn `authority_id`
-  (what it is asked under: the turn's catalog row as it is in force and the
-  outside tools offered, §17; an edit of another row does not change it),
+  door), `taint` (the session's taint summary, §3.5), for a turn or plan
+  `authority_id` (the selected decisions, every selected row's effective
+  grant and the outside tools offered, §17; unrelated edits do not count),
+  `grant_id` (the digest of the primary and the rows approval releases),
   and `requested_at`. A plan also
   carries `classified` (what the user's request was classified as),
   `held` (whether the turn was held for a person) and `egress`. A turn and a
@@ -1210,9 +1211,9 @@ row holds when that row says `approver: self`, on the requester socket, within
   the same staging asked again first, `no_staging`, `missing_content`,
   `release_failed`).
 - **carried:** a new turn kept the current turn's lease and approval instead
-  of ending them: it asked for no wider envelope, no other category and no
-  other egress, the session is not tainted, its classifier did not fail, the
-  lease still fits and the approval's `authority_id` is still the one in
+  of ending them: it asked for the same set of grants including siblings,
+  the session is not tainted, its classifier did not fail, the leases
+  are live and still fit, the approval's `authority_id` is still the one in
   force, and the approval is pending or was approved within
   `GAS_APPROVAL_CARRY_S`. An approved one carries only to a turn of its own
   category: a turn with none or another gets a lease of its own and no row.
@@ -1244,7 +1245,8 @@ what the plan needs, `labels` empty), is recorded by the broker before the
 gateway hears of it, in the broker's own rows (§3.14):
 
 - **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
-  `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,
+  `turn`, `envelope`, `category`, `labels`, `grant_id` (rechecked against
+  the broker's catalog at record and at each spend), `approver`, `approver_uid`,
   `approver_source`, `approver_role` (`requester` \| `approver`; an approver
   that sends none is `approver`), `expires_at`; `identity.session`. The
   broker checks a `requester` record against the catalog it holds, whatever
@@ -3068,7 +3070,7 @@ writer takes `succeeds` only for a lease it revoked, or would revoke, for
 authority. A new turn, or an approval replacing a held turn's lease, starts a
 new count at 1. The stamp's `row` is the
 version of the catalog row a lease holds. An approval's `authority_id` is the
-turn's row as it is in force and the tools offered: the gateway applies or
+turn's full set of row grants as in force and the tools offered: the gateway applies or
 carries an approval only while it is unchanged (`epoch_changed`).
 
 **Policy versions** (`shared/policy_versions.js`). Envelope policies, AXIS

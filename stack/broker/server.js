@@ -318,7 +318,8 @@ export async function startBroker({
     commitTurnChild: ({ args = {} }) => {
       const category = str(args.category);
       const subagent = args.subagent === true;
-      const grant = turnGrantFromCatalog(inForce(), {
+      const effective = inForce();
+      const grant = turnGrantFromCatalog(effective, {
         envelope: str(args.envelope),
         egress: args.egress,
         category,
@@ -336,6 +337,7 @@ export async function startBroker({
           parent,
           envelope: grant.envelope,
           category,
+          catalog: effective,
         });
         if (checked.ok) approver = checked.approval.approver;
         else {
@@ -371,7 +373,12 @@ export async function startBroker({
     }),
     currentAuthority: ({ args = {} }) => ({
       ok: true,
-      result: writers.currentAuthority(sink, { label: str(args.label), tools: Array.isArray(args.tools) ? args.tools : [] }),
+      result: writers.currentAuthority(sink, {
+        label: str(args.label),
+        labels: Array.isArray(args.labels) ? args.labels : [],
+        selected: Array.isArray(args.selected) ? args.selected : undefined,
+        tools: Array.isArray(args.tools) ? args.tools : [],
+      }),
     }),
     carryChildren: ({ args = {} }) => ({
       ok: true,
@@ -390,16 +397,17 @@ export async function startBroker({
       const parentEnvelope = parent ? sink.leases()?.get(parent)?.envelope ?? null : null;
       // Each approved label mints once, also within one request.
       const spending = new Set();
+      const effective = inForce();
       const key = (d) => `${d.approval_id}\0${d.label}`;
       const approved = gatewayApproves
         ? (d) => d.reason === "approved"
         : (d) => {
-            if (spending.has(key(d)) || !childApproved(sink, d, turn ?? parent)) return false;
+            if (spending.has(key(d)) || !childApproved(sink, d, turn ?? parent, effective)) return false;
             spending.add(key(d));
             return true;
           };
       const decisions = Array.isArray(args.decisions)
-        ? capMintToEnvelope(childGrantsFromCatalog(inForce(), args.decisions, { approved }), parentEnvelope)
+        ? capMintToEnvelope(childGrantsFromCatalog(effective, args.decisions, { approved }), parentEnvelope)
         : null;
       const ids = gatewayLeaseIds && args.leaseIds && typeof args.leaseIds === "object" ? args.leaseIds : null;
       const result = writers.commitCatalogChildren(sink, {

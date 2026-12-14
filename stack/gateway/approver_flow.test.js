@@ -287,6 +287,7 @@ test("with a broker to record in, a turn is approved only once the broker record
       assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
       const { decided_at, ...recorded } = records[1];
       assert.ok(decided_at > 0);
+      assert.match(held.grant_id, /^sha256:[0-9a-f]{64}$/);
       assert.deepEqual(recorded, {
         approval_id: held.approval_id,
         kind: "turn",
@@ -296,6 +297,7 @@ test("with a broker to record in, a turn is approved only once the broker record
         envelope: "WriteCapable",
         category: "Remediation",
         labels: ["Remediation"],
+        grant_id: held.grant_id,
         approver: "bob",
         approver_uid: null,
         approver_source: "claimed",
@@ -1129,6 +1131,47 @@ test("a fresh prompt confirmation holds a retry on its own lease", async (t) => 
   }
 });
 
+for (const [sibling, kept] of [["Testing", false], ["Testing", true], ["Research", false]]) {
+  test(`I1: approval carry checks ${sibling} beside a ${kept ? "kept" : "new"} ReadOnly lead`, async () => {
+    await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+      const score = (scores) => {
+        const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+        const questions = Object.fromEntries(rows.map(({ label }) => [label, { noul: scores[label] ?? 0.1 }]));
+        writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+      };
+      await gw.classifyRequest(newTurn("push the change"));
+      const original = await approveOnly(approver, admin);
+      await gw.approvalsSettled();
+      const approved = gw.identity.turnLeaseId;
+      assert.equal(gw.sink.leases().get(approved).envelope, "WriteCapable");
+      if (kept) {
+        score({ Investigation: 0.99 });
+        await gw.classifyRequest(newTurn("investigate the logs"));
+      }
+      const previous = gw.identity.turnLeaseId;
+      score({ Investigation: 0.99, [sibling]: 0.91 });
+      await gw.classifyRequest(newTurn("investigate the build and its tests"));
+      if (kept) assert.equal(gw.identity.turnLeaseId, previous);
+      const other = gw.identity.catalogAdmit.authorities.find((a) => a.label === sibling && a.mint);
+      assert.equal(gw.sink.leases().get(gw.identity.turnLeaseId).envelope, "ReadOnly");
+      assert.equal(gw.sink.leases().get(other.lease_id).envelope, sibling === "Testing" ? "ExecuteLocal" : "ReadOnly");
+
+      score({ Publish: 0.99 });
+      await gw.classifyRequest(newTurn("push the change"));
+      if (sibling === "Testing") {
+        assert.notEqual(gw.identity.turnLeaseId, approved, "a writable sibling ends approval carry");
+        assert.deepEqual(carriedRows(approvalRows), []);
+        assert.notEqual((await approveOnly(approver, admin)).approval_id, original.approval_id);
+        await gw.approvalsSettled();
+      } else {
+        assert.equal(gw.identity.turnLeaseId, approved);
+        assert.deepEqual(carriedRows(approvalRows).map((a) => a.approval_id), [original.approval_id]);
+        assert.equal(approver.pending.size, 0);
+      }
+    }, { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) });
+  });
+}
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
@@ -1287,6 +1330,47 @@ async function editableCatalog() {
   const edit = (label, change) =>
     writeFileSync(catalog, JSON.stringify({ ...original, rows: original.rows.map((r) => (r.label === label ? { ...r, ...change } : r)) }));
   return { catalog, edit, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
+test("editing only a secondary row while approval is pending voids the whole grant", async (t) => {
+  const c = await editableCatalog();
+  t.after(c.done);
+  await withLlmSelector(["Remediation", "Publish"], (port) => withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("fix and publish"));
+    await waitFor(() => approver.pending.size === 1);
+    const [held] = (await admin({ op: "list" })).pending;
+    assert.equal(held.category, "Remediation");
+    c.edit("Publish", { egress: [] });
+    await admin({ op: "approve", approval_id: held.approval_id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "epoch_changed");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+    assert.ok(!gw.identity.catalogAdmit.authorities.some((a) => a.mint));
+  }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: c.catalog } }));
+});
+
+for (const pending of [true, false]) {
+  test(`a ${pending ? "pending" : "decided"} multi-row approval is not carried to a different sibling set`, async () => {
+    const labels = ["Remediation", "Publish"];
+    await withLlmSelector(labels, (port) => withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn("fix the bug and publish"));
+      await waitFor(() => approver.pending.size === 1);
+      const [first] = approver.pending.keys();
+      if (!pending) {
+        await admin({ op: "approve", approval_id: first });
+        await gw.approvalsSettled();
+      }
+      const before = gw.identity.turnLeaseId;
+      await gw.classifyRequest(newTurn("fix the other bug and publish"));
+      assert.equal(gw.identity.turnLeaseId, before, "an identical grant still carries");
+      labels.pop();
+      await gw.classifyRequest(newTurn("only fix the last bug"));
+      assert.notEqual(gw.identity.turnLeaseId, before);
+      assert.equal(carriedRows(approvalRows).length, 1);
+      assert.equal(gw.identity.catalogAdmit.authorities.some((a) => a.label === "Publish" && a.mint), false);
+      assert.equal((await gw.runTool("echo current")).event.envelope, "ReadOnly");
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}` } }));
+  });
 }
 
 test("an approval is voided only by an edit of its own row: the decision then mints nothing, and an approved grant does not carry", async () => {

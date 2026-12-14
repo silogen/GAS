@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { approvalRecordFromWire, requesterRefusal } from "./approvals.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved, requesterRefusal } from "./approvals.js";
+import { authorityId } from "../shared/authority_epoch.js";
 import { assertCatalog } from "../shared/catalog.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 
@@ -113,6 +114,28 @@ test("approval.record: the role is stored, an unknown one is refused, and a requ
     ok: false,
     reason: "requester_no_catalog",
   });
+});
+
+test("the broker checks every approved grant at recording, turn spend and sibling spend", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "approval-bound-"));
+  const db = new SqliteSink({ dbPath: join(dir, "audit.db") });
+  t.after(async () => { await db.close(); await rm(dir, { recursive: true, force: true }); });
+  const sink = { leases: () => new Map([["held", { parent_lease_id: "root" }]]), approval: (id) => db.approval(id) };
+  const msg = { approval_id: "a", session: "s", turn: 1, kind: "turn", held_lease_id: "held", envelope: "ExecuteLocal",
+    category: "Review", labels: ["Review", "Release"], approver: "bob" };
+  const changed = { ...catalog, rows: catalog.rows.map((r) => r.label === "Release" ? { ...r, project: "publish" } : r) };
+  const grant_id = authorityId(catalog, { label: msg.category, labels: msg.labels });
+  const record = (cat) => approvalRecordFromWire(sink, { ...msg, grant_id }, { catalog: cat });
+  assert.equal(record(changed).ok, false, "an edit before the decision invalidates it");
+  assert.equal(approvalRecordFromWire(sink, msg, { catalog }).ok, false, "labels alone cannot approve a sibling");
+  assert.equal(db.recordApproval(record(catalog).row).ok, true);
+  const turn = (cat) => checkTurnApproval(sink, "a", { ...msg, parent: "root", catalog: cat });
+  assert.equal(turn(catalog).ok, true);
+  assert.equal(turn(changed).ok, false);
+  assert.equal(db.spendApprovalOnTurn("a", "turn"), true);
+  const decision = { approval_id: "a", label: "Release" };
+  assert.equal(childApproved(sink, decision, "turn", catalog), true);
+  assert.equal(childApproved(sink, decision, "turn", changed), false);
 });
 
 test("a ledger from before approver_role opens with the column added, and records the role", async () => {

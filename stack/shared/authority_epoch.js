@@ -199,9 +199,14 @@ export function rowDigest(catalog, label) {
   return row ? sha256(JSON.stringify(rowGrant(row))) : null;
 }
 
-/** The id of what an approval for `label` is asked under: that row as it is in force, and the tools offered. */
-export function authorityId(catalog, { label = null, tools = [] } = {}) {
-  return sha256(JSON.stringify({ row: rowDigest(catalog, label), tools: normalizeTools(tools) }));
+/** Bind the primary, each named row's full effective grant, and offered tools.
+ *  An absent row cannot be approved. Unrelated catalog edits do not count. */
+export function authorityId(catalog, { label = null, labels = [], tools = [] } = {}) {
+  const names = [...new Set([label, ...labels].filter(Boolean))].sort();
+  const byLabel = rowsByLabel(catalog);
+  if (names.some((name) => !byLabel.has(name))) return null;
+  const grants = names.map((name) => [name, byLabel.get(name).role_id, rowGrant(byLabel.get(name))]);
+  return sha256(JSON.stringify({ label, grants, tools: normalizeTools(tools) }));
 }
 
 // An egress item a row grants, or the same item narrowed for a tainted
