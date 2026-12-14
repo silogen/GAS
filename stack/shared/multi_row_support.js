@@ -9,8 +9,8 @@
 // The model names every row a request needs. A row that would auto-mint more
 // than ReadOnly is granted only when LAYA backs it; one LAYA does not back is
 // sent to the approver instead. Rows that need approval go to the approver,
-// and ReadOnly rows are not checked, as for one row today
-// (shared/llm_selector.js).
+// and ReadOnly rows are not checked. The dev selector (shared/llm_selector.js)
+// checks none; production checks each auto-mint above ReadOnly.
 
 import { catalogByLabel } from "./catalog.js";
 import { DEFAULT_TOP_FLOOR, ENVELOPE_RANK } from "./catalog_admit.js";
@@ -42,9 +42,9 @@ function layaOrder(rows, scores) {
  * rank: the row is in LAYA's top n, n the number of rows picked.
  * floor: its score is at least `floor`.
  * relative: its score is at least `relative` times LAYA's top score.
- * anchored: it is the row today's single-row selector granted (`anchor`, the
- * labels that selector's cross-checked pick gave the turn), whatever LAYA's
- * scores; the model's list adds no row wider than ReadOnly by itself.
+ * anchored: it is a row today's selector granted (`anchor`, the labels wider
+ * than ReadOnly it minted), whatever LAYA's scores; the model's list in this
+ * style adds no such row by itself.
  * Every rule but none and anchored also needs the row to score above "other".
  * No scores (LAYA failed) backs nothing.
  */

@@ -2172,11 +2172,13 @@ with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `source` (the selector that answered; `replay` or `keyword` in dev,
 `fail_closed` when none did), `cross_check`, `task_digest`,
 `task_source`, `consult` (DefenseClaw's verdict on the prompt) and
-`hidden_chars`. `cross_check` is null unless the `llm` selector's pick was
-checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
+`hidden_chars`. `cross_check` is null in dev. In production the `llm`
+selector checks every auto-mint above ReadOnly against LAYA's top label.
+For several checked rows, `rows` holds each check, with the first
+unconfirmed check (else the first checked row) also at the top level: `label`
 (the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
 same label), `granted` (the label the turn got, null when it was not
-confirmed: the turn is then held for an approver, `approval`
+confirmed: the row is then held for an approver, `approval`
 `require_approval`) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. `continuation: true`
 when the whole prompt matches a retry or approval notice ("try again",

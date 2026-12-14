@@ -9,6 +9,16 @@ import net from "node:net";
 
 const MAX_LINE = 64 * 1024;
 
+// An approval releases the catalog rows its labels name, so the labels are
+// shown whole: a request with more, or with one longer, is refused, never cut.
+export const APPROVAL_LABELS = 8;
+export const LABEL_CHARS = 64;
+
+/** Whether `labels` can be shown to an approver whole. */
+export function labelsWhole(labels) {
+  return Array.isArray(labels) && labels.length <= APPROVAL_LABELS && labels.every((l) => typeof l === "string" && l.length > 0 && l.length <= LABEL_CHARS);
+}
+
 /** Calls onMessage(obj) per JSON line. A line that is too long or not JSON closes the socket. */
 export function readLines(socket, onMessage) {
   let buf = "";

@@ -250,6 +250,7 @@ const REMOVED_SETTINGS = {
   AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
   AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
   LAYA: "set GAS_SELECTOR=laya to select LAYA",
+  AXIS_SELECTOR_CROSSCHECK: "the llm selector cross-checks wider auto-mints in production only; it is not switchable",
 };
 
 export function removedSettingKeys() {

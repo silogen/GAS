@@ -178,6 +178,9 @@ export const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
  *  as the row it names, not dropped to ReadOnly. A veto, a confirmed or
  *  narrowed pick, and a pick of a ReadOnly row are returned as they came. */
 export function holdUnconfirmed(decided, catalog, crossCheck) {
+  if (Array.isArray(crossCheck?.rows)) {
+    return crossCheck.rows.reduce((result, check) => holdUnconfirmed(result, catalog, check), decided);
+  }
   if (decided?.outcome !== "decide" || !crossCheck?.label || crossCheck.granted) return decided;
   const row = catalogByLabel(catalog).get(crossCheck.label);
   if (!row || (ENVELOPE_RANK[row.envelope] ?? 0) <= ENVELOPE_RANK.ReadOnly) return decided;

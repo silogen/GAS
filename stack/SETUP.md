@@ -409,11 +409,21 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
-A turn gets one row today. Selecting several, each auto-minted row backed by
-LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
-on the interactive catalog, and with
-`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
-requests need several such rows.
+With `GAS_SELECTOR=llm` the model names every row the turn needs. In dev
+the catalog alone decides. Production still requires LAYA and checks each
+auto-mint above ReadOnly against its top grant, holding an unconfirmed row.
+`AXIS_SELECTOR_TIMEOUT_MS` sets the model timeout (default 20000). The turn's
+lease is the narrowest of them, and the others are its siblings, each at its
+own row's envelope. A row that needs approval is held, and an approver is asked
+only when the turn's own row needs one: in the shipped catalogs the rows that
+need approval are the widest, so one named beside a row that mints is held with
+no approver asked, and is asked for in a turn of its own. When no row named
+mints, the turn is held and the approver is shown every row it needs,
+at most 8; a turn that needs more is held without asking.
+`node scripts/selector_multi_eval.mjs` measures it (`rule=today`) against
+rules that back each auto-minted row with LAYA, on the interactive catalog,
+and with `SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer
+catalog whose requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
@@ -859,8 +869,7 @@ ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
 `deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
-held and what the approver decided (and when the cross-check did not
-confirm the row picked, which holds the turn), and, once a turn, why a turn
+held and what the approver decided, and, once a turn, why a turn
 runs ReadOnly when no catalog row made it so: the classifier did not answer
 in time, had no text to read, or failed, the prompt check vetoed the request,
 or no row matched what you asked. The

@@ -137,7 +137,7 @@ import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shar
 import { accountForUid } from "../shared/identity_utils.js";
 import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
-import { readLines, send } from "./protocol.js";
+import { APPROVAL_LABELS, LABEL_CHARS, labelsWhole, readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release"]);
@@ -833,6 +833,10 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
       return;
     }
+    if (a.labels != null && !labelsWhole(a.labels)) {
+      send(socket, { type: "error", approval_id: id, error: `an approval's labels are shown whole: at most ${APPROVAL_LABELS}, each at most ${LABEL_CHARS} characters` });
+      return;
+    }
     // What is approved is the whole list shown: one that is too long or has a nameless entry is refused, never cut.
     if (
       kind === "packages" &&
@@ -868,7 +872,7 @@ export async function startApprover({
       turn: Number.isInteger(a.turn) ? a.turn : null,
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
-      labels: strs(a.labels),
+      labels: strs(a.labels, LABEL_CHARS, APPROVAL_LABELS),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
