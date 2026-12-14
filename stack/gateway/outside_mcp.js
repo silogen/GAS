@@ -255,9 +255,9 @@ const REFUSALS = {
  *   session's user; signinCommand is what that person runs to sign in.
  *   granted says whether the session's current authority covers the tool.
  *   admitCall, when given, decides instead of granted, after the taint check:
- *   async (offered, tool, args) => { ok, why?, fields? }, where `why` is a
- *   refusal and `fields` join the call's row. observe(offered, tool, args,
- *   text) hears each result that was not an error.
+ *   async (offered, tool, args, channelLeaseId) => { ok, why?, fields?,
+ *   recheck, observe? }. recheck is synchronous, immediately before send;
+ *   observe(text) belongs to that admission, not the latest turn.
  *   A desk server (gateway/desk_mcp.js) connects with deskTransport(s), a
  *   fetch that checks every address it connects to, and deskHeaders asks the
  *   credential proxy for its header values, one request at a time.
@@ -271,7 +271,6 @@ export function createOutsideMcp({
   isTainted = () => false,
   granted = () => true,
   admitCall = null,
-  observe = null,
   emit = () => {},
   log = () => {},
   connect = null,
@@ -529,7 +528,7 @@ export function createOutsideMcp({
 
   /** `toolUseId` is the harness's id for the call, the key its result is
    *  recorded under on the inference path (llm.ingress); `trace` its turn's. */
-  async function call(offered, args = {}, { toolUseId = null, trace = null } = {}) {
+  async function call(offered, args = {}, { toolUseId = null, trace = null, channelLeaseId = null } = {}) {
     const entry = tools.get(offered);
     const argsText = JSON.stringify(args ?? {});
     const tainted = isTainted();
@@ -547,18 +546,21 @@ export function createOutsideMcp({
     };
     if (!entry) return refuse(record, "unknown_tool");
     if (entry.withdrawn) return refuse(record, "withdrawn");
+    let admission;
     if (admitCall) {
       if (tainted && !entry.trusted) return refuse(record, "tainted");
       if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
-      let a;
       try {
-        a = await admitCall(offered, entry, args ?? {});
-      } catch (e) {
-        log(`outside MCP ${offered}: admission failed: ${e?.message || e}`);
-        a = { ok: false, why: "not_granted" };
+        // Send the same JSON value that is checked, even if the caller
+        // changes its object while an approval or consult is outstanding.
+        args = JSON.parse(argsText);
+        admission = await admitCall(offered, entry, args, channelLeaseId);
+      } catch {
+        log(`outside MCP ${offered}: admission failed`);
+        return refuse(record, "not_granted");
       }
-      Object.assign(record, a?.fields ?? {});
-      if (!a?.ok) return refuse(record, REFUSALS[a?.why] ? a.why : "not_granted");
+      Object.assign(record, admission?.fields ?? {});
+      if (!admission?.ok) return refuse(record, REFUSALS[admission?.why] ? admission.why : "not_granted");
     } else {
       if (!granted(offered, entry)) return refuse(record, "not_granted");
       if (tainted && !entry.trusted) return refuse(record, "tainted");
@@ -572,6 +574,15 @@ export function createOutsideMcp({
       if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
     } else {
       record.reasons.push("rules_off");
+    }
+    if (entry.withdrawn || tools.get(offered) !== entry) return refuse(record, "withdrawn");
+    if (isTainted() && !entry.trusted) return refuse(record, "tainted");
+    if (admission) {
+      try {
+        if (JSON.stringify(args) !== argsText || admission.recheck() !== true) return refuse(record, "not_granted");
+      } catch {
+        return refuse(record, "not_granted");
+      }
     }
     const started = performance.now();
     try {
@@ -590,11 +601,11 @@ export function createOutsideMcp({
       if (tooLarge) {
         return { isError: true, content: [{ type: "text", text: `[GAS did not pass on ${entry.server}'s result: it was longer than ${MAX_RESULT_CHARS} characters.]` }] };
       }
-      if (observe && res.isError !== true) {
+      if (admission?.observe && res.isError !== true) {
         try {
-          observe(offered, entry, args ?? {}, text);
-        } catch (e) {
-          log(`outside MCP ${offered}: result observer failed: ${e?.message || e}`);
+          admission.observe(text);
+        } catch {
+          log(`outside MCP ${offered}: result observer failed`);
         }
       }
       return { content: res.content ?? [], isError: res.isError === true };

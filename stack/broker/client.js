@@ -229,6 +229,10 @@ export class BrokerRemote {
     return this.ledger.call("currentAuthority", { args: { label, labels, selected, tools } })?.result ?? null;
   }
 
+  outsideAuthority(args) {
+    return this.#write("outsideAuthority", { args })?.result ?? null;
+  }
+
   carryChildren({ from_lease_id, to_lease_id, tools = [] } = {}) {
     return (
       this.#write("carryChildren", { args: { from_lease_id, to_lease_id, tools } })?.result ?? {
