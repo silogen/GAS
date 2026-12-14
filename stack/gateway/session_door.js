@@ -94,13 +94,13 @@
 //                         Under GAS_PROFILE=dev it waits for the session's
 //                         developer too, with no approver service as well:
 //   POST /session/project/staging/show     {"id": ...}: its held release's
-//                         changes (files, counts, a clipped diff) and their digest;
+//                         changes and a digest binding them to this request;
 //                         with "file": that file's whole diff (404 no_file).
 //   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
 //                         release, landing if the staging still holds exactly
 //                         those changes (approval_stale otherwise); 409
 //                         wrong_digest for any other digest.
-//   POST /session/project/staging/deny     {"id": ...}: that release refused;
+//   POST /session/project/staging/deny     {"id": ..., "digest": ...}: that release refused;
 //                         the staging is kept. These three answer 403 not_dev
 //                         under production and 409 not_held when no release
 //                         of that staging waits.
@@ -525,10 +525,10 @@ export function projectStaging(path) {
 
 /** Releases (`action` "release") or discards ("discard") staging `id`,
  *  exports ("export") backup `id`, or shows ("show", one `file`'s whole
- *  diff with it), approves ("approve", with `digest`) or denies ("deny") its
- *  held release. */
+ *  diff with it), approves or denies its held release by the `digest`
+ *  returned for that request. */
 export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
-  const body = JSON.stringify(action === "approve" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
+  const body = JSON.stringify(action === "approve" || action === "deny" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
   return projectRequest(path, {
     method: "POST",
     route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
@@ -821,7 +821,9 @@ export function createSessionDoor({
     }
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
     if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
-    if (url.endsWith("/approve") && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) return reply(400, { error: "bad_body", detail: "approve takes the changes' digest" });
+    if ((url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
+      return reply(400, { error: "bad_body", detail: "a decision takes the review digest from show" });
+    }
     const unheld = { outcome: "not_dev" };
     let r;
     try {
@@ -845,7 +847,7 @@ export function createSessionDoor({
     if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
     if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
     if (r.outcome === "not_held") return reply(409, { error: "not_held", detail: `staging ${id} has no release waiting${r.state ? ` (it was ${r.state})` : ""}` });
-    if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this release's changes: show it again" });
+    if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this pending release: show it again" });
     return reply(200, r);
   }
 

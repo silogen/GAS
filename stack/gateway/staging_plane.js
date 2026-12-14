@@ -55,10 +55,11 @@
 // and, per path digest, the commit they replace; a release, per path digest,
 // the commit that wrote it.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { canonicalJson } from "../shared/canonical_json.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
@@ -711,7 +712,8 @@ export function createStagingPlane({
     const ka = Object.keys(a);
     if (ka.length !== Object.keys(b).length) return false;
     const same = (x, y) => (!x || !y ? !x && !y : x.sha256 === y.sha256 && Boolean(x.exec) === Boolean(y.exec));
-    return ka.every((rel) => b[rel] && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
+    return ka.every((rel) => b[rel] && a[rel].commit === b[rel].commit
+      && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
   };
 
   /** What a held release of `state` is asked under: the session's taint (by
@@ -1012,14 +1014,20 @@ export function createStagingPlane({
     if (!store.get(id)) return { outcome: "no_staging" };
     const entry = asks.get(id);
     if (!entry || entry.state !== "pending") return { outcome: "not_held", state: entry?.state ?? null };
-    return { outcome: "held", store, entry };
+    // The service callback captures `entry`. At the door a decision must
+    // identify that same request even when its replacement has identical
+    // file facts. Keep the file digest separate for the service and audit.
+    const review = { staging_id: id, approval_id: entry.approval_id, changes_digest: entry.digest };
+    const digest = `sha256:${createHash("sha256").update(canonicalJson(review)).digest("hex")}`;
+    return { outcome: "held", store, entry, digest };
   }
 
-  /** For the session door: a held release's changes and their digest. */
+  /** For the session door: the held release and its request-bound digest. */
   function showRelease(id, { file = null } = {}) {
     const h = heldAtDoor(id);
     if (h.outcome !== "held") return h;
-    const { approval_id, digest, by, changes } = h.entry;
+    const { approval_id, by, changes } = h.entry;
+    const { digest } = h;
     if (file !== null) {
       const e = changes.entries.find((x) => x.path === file);
       if (!e) return { outcome: "no_file", path: file };
@@ -1032,6 +1040,7 @@ export function createStagingPlane({
       approval_id,
       by,
       digest,
+      changes_digest: changes.digest,
       counts: changes.counts,
       files: changes.entries.map((e) => e.path),
       diff: changes.diff,
@@ -1042,12 +1051,11 @@ export function createStagingPlane({
     };
   }
 
-  /** The developer's decision at the session door on staging `id`'s held
-   *  release: approved only with its changes' digest, as they were shown. */
+  /** The developer decides exactly the pending request shown at the door. */
   function decideRelease(id, { decision, digest = null, by = null }) {
     const h = heldAtDoor(id);
     if (h.outcome !== "held") return h;
-    if (decision === "approved" && digest !== h.entry.digest) return { outcome: "wrong_digest" };
+    if (digest !== h.digest) return { outcome: "wrong_digest" };
     const r = decided(h.store, id, h.entry, { decision: decision === "approved" ? "approved" : "denied", approver: by, approver_role: "developer", decided_at: Date.now() / 1000 });
     const text = (DECIDED_TEXT[r.outcome] ?? ((x, e) => `release ${e.approval_id}: ${x.outcome}.`))(r, h.entry);
     return { ...r, approval_id: h.entry.approval_id, text };

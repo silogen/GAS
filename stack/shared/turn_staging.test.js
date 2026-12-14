@@ -419,6 +419,25 @@ test("a marked staging, or any while the session is tainted, needs approval; app
   assert.equal(store.release(st2.id).outcome, "released", "the session's taint gone, an unmarked staging releases");
 });
 
+test("a reviewed change must still be the same commit even if later edits restore its bytes", async (t) => {
+  const { lease, store } = world(t);
+  const dir = lease("l1", { "a.txt": "initial\n" });
+  store.initHead(dir);
+  const st = store.open({ session: "s", turn: 1 });
+  async function edit(text) {
+    const have = await scanSelected(dir);
+    write(dir, "a.txt", text);
+    store.commit(st.id, { lease: "l1", dir, have, now: await scanSelected(dir), taint: { reason: "web_fetch" } });
+  }
+  await edit("reviewed\n");
+  const shown = store.releaseChanges(store.get(st.id));
+  await edit("revised\n");
+  await edit("reviewed\n");
+  assert.equal(store.release(st.id, { approved: shown }).outcome, "approval_stale");
+  assert.equal(store.head().generation, 0);
+  assert.equal(store.release(st.id, { approved: store.releaseChanges(store.get(st.id)) }).outcome, "released");
+});
+
 test("an approved release after the head moved lands on the head as it is now, unless a path changed there too", async (t) => {
   const { lease, store } = world(t);
   const base = { "a.txt": "a\n", "b.txt": "b\n" };

@@ -494,10 +494,14 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return changedPaths(state.base, state.files);
   }
 
-  /** What a release of `state` would land: { rel: { before, after } }, the
-   *  head's version it started from and the staging's (null: none). */
+  /** Bind each before/after pair to the commit that produced it. This is
+   *  internal review state; the manifest still describes only file changes. */
   function releaseChanges(state) {
-    return Object.fromEntries(changes(state).map((rel) => [rel, { before: state.base[rel] ?? null, after: state.files[rel] ?? null }]));
+    return Object.fromEntries(changes(state).map((rel) => [rel, {
+      before: state.base[rel] ?? null,
+      after: state.files[rel] ?? null,
+      commit: state.wrote?.[rel] ?? null,
+    }]));
   }
 
   /** Whether `state` would still release exactly `approved` (releaseChanges). */
@@ -505,7 +509,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const changed = changes(state);
     const paths = Object.keys(approved ?? {});
     if (changed.length !== paths.length) return false;
-    return changed.every((rel) => approved[rel] && sameFile(state.base[rel], approved[rel].before) && sameFile(state.files[rel], approved[rel].after));
+    return changed.every((rel) => approved[rel] && approved[rel].commit === (state.wrote?.[rel] ?? null)
+      && sameFile(state.base[rel], approved[rel].before) && sameFile(state.files[rel], approved[rel].after));
   }
 
   const newCommitId = () => `c${now().toString(36)}-${randomBytes(3).toString("hex")}`;

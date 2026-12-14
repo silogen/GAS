@@ -16,9 +16,9 @@
 //   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation, each turn's staging, the files a pull kept yours of
 //   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head (a marked one waits for an approver), or set aside
 //   node scripts/session_door.mjs project backup ID --into DIR [--door PATH]                          that backup's files into DIR, a new or empty directory
-//   node scripts/session_door.mjs project show|deny ID [--door PATH]                                  GAS_PROFILE=dev: that staging's held release, its changes and digest; or refuse it
+//   node scripts/session_door.mjs project show ID [--door PATH]                                       GAS_PROFILE=dev: that staging's held release, its changes and review digest
 //   node scripts/session_door.mjs project show ID --file PATH | --all [--door PATH]                   GAS_PROFILE=dev: one file's, or every file's, whole diff in it
-//   node scripts/session_door.mjs project approve ID DIGEST [--door PATH]                             GAS_PROFILE=dev: that held release, by the digest show printed
+//   node scripts/session_door.mjs project approve|deny ID DIGEST [--door PATH]                        GAS_PROFILE=dev: decide that held release, by the digest show printed
 //
 // A backup is what GAS kept of a local row's call it undid, or of a commit
 // it refused (project status lists them). The files it removed are listed,
@@ -104,7 +104,7 @@ const every = valueOf("--every");
 const projectCmd = cmd === "project" ? rest[0] : null;
 const stagingCmd = ["status", "release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd);
 const stagingId = ["release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd) ? String(rest[1] ?? "") : null;
-const approveDigest = projectCmd === "approve" ? String(rest[2] ?? "") : null;
+const decisionDigest = ["approve", "deny"].includes(projectCmd) ? String(rest[2] ?? "") : null;
 const fileArg = valueOf("--file");
 const showAll = rest.includes("--all");
 const intoArg = valueOf("--into");
@@ -132,7 +132,7 @@ if (
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
   (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||  (stagingCmd && projectArg !== null) ||
   (stagingId !== null && !/^[0-9a-z][0-9a-z-]{0,63}$/.test(stagingId)) ||
-  (approveDigest !== null && !/^sha256:[0-9a-f]{64}$/.test(approveDigest)) ||
+  (decisionDigest !== null && !/^sha256:[0-9a-f]{64}$/.test(decisionDigest)) ||
   ((projectCmd === "backup") !== (intoArg !== null && intoArg !== "")) ||
   ((fileArg !== null || showAll) && projectCmd !== "show") ||
   fileArg === "" ||
@@ -143,7 +143,7 @@ if (
   console.error(
     "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]\n" +
-      "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show ID [--file PATH | --all] [--door PATH] | project deny ID [--door PATH] | project approve ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+      "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show ID [--file PATH | --all] [--door PATH] | project approve|deny ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
 }
@@ -210,7 +210,7 @@ if (projectCmd === "show" && fileArg !== null) {
 
 if (stagingCmd) {
   try {
-    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId, approveDigest);
+    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId, decisionDigest);
     if (projectCmd === "show" && showAll && r.outcome === "held") {
       for (const path of r.files ?? []) wholeDiff((await projectStagingAction(door, "show", stagingId, null, { file: path })).file);
       console.error(`[session-door] project: release ${r.approval_id}: approve these changes with: project approve ${stagingId} ${r.digest}`);
