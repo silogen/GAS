@@ -488,7 +488,11 @@ while IFS= read -r kv; do
     kv="$now=${kv#*=}" k="$now"
   fi
   if reserved_env "$kv"; then
-    case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
+    case "$k" in
+      GAS_EXPERIMENTAL_AXIS_MODE) DROPPED+=("$k (experiment only)") ;;
+      GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;;
+      *) DROPPED+=("$k (only --harness sets it)") ;;
+    esac
     continue
   fi
   replaced=0
@@ -855,6 +859,7 @@ for p in ${ports[@]+"${ports[@]}"}; do
 done
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "${kv%%=*}" in
+    GAS_EXPERIMENTAL_AXIS_MODE) die "--env cannot set GAS_EXPERIMENTAL_AXIS_MODE on an installed desk" ;;
     GAS_PROFILE) chooser="--profile production|dev" ;;
     GAS_AUTHORITY_*) chooser="--authority-manifest and --authority-anchors" ;;
     *) chooser="--harness vm|host and --harness-argv" ;;

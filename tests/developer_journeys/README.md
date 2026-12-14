@@ -25,6 +25,8 @@ which docs promise what it checks.
 
 ## What you need
 
+- Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset: installed services refuse any
+  explicit setting, even `per_call`. A checkout experiment is not a desk run.
 - **An installed desk** on Ubuntu 24.04 with KVM, as [`stack/SETUP.md`](../../stack/SETUP.md)
   installs it (`install_service_accounts.sh`), with a desk user (`--desk-user`)
   and an approver account (`--approver`). Any machine works: a lab node, an EC2

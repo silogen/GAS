@@ -52,6 +52,7 @@ broker_owned(){
 # policies are trusted as.
 reserved_env(){
   case "${1%%=*}" in
+    GAS_EXPERIMENTAL_AXIS_MODE) return 0 ;;
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;

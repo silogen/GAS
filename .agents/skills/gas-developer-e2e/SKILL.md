@@ -31,6 +31,9 @@ for a person.
 
 ## Principles
 
+For installed journeys, leave `GAS_EXPERIMENTAL_AXIS_MODE` unset even on a
+dev install. Explicit values are checkout experiments only, not release evidence.
+
 1. **Drive it like a developer.** The interactive harness in a terminal, a real model, the developer's own words.
    `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the
    interactive journey shows it. Several of our findings (reminder blocks reaching the classifier, the background

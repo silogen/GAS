@@ -312,6 +312,10 @@ keeps a catalog already on the desk, sign with
 the signing service. A `--new-key` pair is for a desk you control, not the
 anchors a production desk trusts.
 
+Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset on an installed desk. The installer
+refuses it in `--env`, including an explicit `per_call`, and drops it from
+settings carried across an upgrade. This applies to `--profile dev` too.
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:

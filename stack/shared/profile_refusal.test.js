@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -75,6 +75,60 @@ test("the shell gates and launcher refuse an invalid profile before checking oth
       assertRefused(r, value, 1);
       assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
     }
+  }
+});
+
+test("AXIS experiment skips the launcher's enforcement probe but still checks policy pins", { skip: process.platform !== "linux" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-launch-mode-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = join(dir, "probed");
+  writeFileSync(join(dir, "node"), `#!/bin/sh
+case "$1" in
+  */probe_envelope_policies.mjs) touch "$MARKER"; exit 1 ;;
+  */unified_server.js) echo "reached gateway"; exit 0 ;;
+esac
+exec "$REAL_NODE" "$@"
+`, { mode: 0o700 });
+  const launch = (extra) => start(["bash", "gateway/run_unified.sh"], {
+    PATH: `${dir}${delimiter}${process.env.PATH}`, MARKER: marker, REAL_NODE: process.execPath,
+    SANDBOX_SOCKET: "/sandbox.sock", GAS_BROKER_SOCKET: "/broker.sock",
+    GAS_EXPERIMENTAL_AXIS_MODE: "none", ...extra,
+  });
+  const run = launch({});
+  assert.equal(existsSync(marker), false, run.stderr);
+  assert.match(run.stdout, /reached gateway/);
+  const missing = launch({ AXIS_POLICY_DIR: join(dir, "missing") });
+  assert.notEqual(missing.status, 0);
+  assert.doesNotMatch(missing.stdout, /reached gateway/);
+  assert.notEqual(launch({ GAS_EXPERIMENTAL_AXIS_MODE: "" }).status, 0);
+  assert.equal(existsSync(marker), false);
+  assert.notEqual(launch({ GAS_EXPERIMENTAL_AXIS_MODE: "per_call" }).status, 0);
+  assert.equal(existsSync(marker), true);
+});
+
+test("AXIS experiment stops the host wrapper before even the nested preflight", { skip: process.platform !== "linux" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-wrap-mode-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = join(dir, "invoked");
+  const bin = join(dir, "axis");
+  writeFileSync(bin, '#!/bin/sh\ntouch "$MARKER"\nexit 1\n', { mode: 0o700 });
+  const r = start(["bash", "scripts/wrap_agent_axis.sh", "true"], {
+    GAS_EXPERIMENTAL_AXIS_MODE: "none", AXIS_WRAP_AGENT: "1", AXIS_CHANNEL_SOCK: join(dir, "sock"),
+    AXIS_CHANNEL_COOKIE_FILE: bin, AXIS_CHANNEL_PRELOAD: bin, AXIS_BIN: bin, MARKER: marker,
+    AXIS_HOST_POLICY: bin, AXIS_POLICY: bin,
+  });
+  assert.equal(existsSync(marker), false, r.stderr);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /GAS_EXPERIMENTAL_AXIS_MODE/);
+});
+
+test("AXIS experiment cannot fall back to host AXIS with a filtered environment", async () => {
+  const { runInSandbox } = await import("../gateway/tool_plane/axis.js");
+  for (const mode of ["per_lease", "none"]) {
+    const env = { GAS_LAYOUT: "user", GAS_EXPERIMENTAL_AXIS_MODE: mode };
+    await assert.rejects(async () => runInSandbox({
+      axisBin: process.execPath, policy: "unused", command: "true", env, ulimitEnv: {},
+    }), /GAS_EXPERIMENTAL_AXIS_MODE/);
   }
 });
 

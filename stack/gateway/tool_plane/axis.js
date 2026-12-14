@@ -19,6 +19,7 @@ import { lstatSync, rmSync, unlinkSync } from "node:fs";
 import { basename } from "node:path";
 
 import { PROVIDER_KEY_SHAPES } from "../../shared/credential_shapes.js";
+import { axisMode } from "../../shared/profile_env.js";
 
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
@@ -78,8 +79,11 @@ export function ulimitPrefix(env = process.env) {
 /** Build the argv that runs `command` inside an AXIS sandbox. Non-login
  *  `bash -c` (not `-lc`) so the sandbox doesn't trip on profile scripts the
  *  landlock policy forbids. */
-export function buildAxisArgv({ axisBin, policy, command, env }) {
+export function buildAxisArgv({ axisBin, policy, command, env, requestedMode = "per_call" }) {
   const e = env ?? process.env;
+  if (requestedMode !== "per_call" || axisMode(e) !== "per_call" || axisMode() !== "per_call") {
+    throw new Error("GAS_EXPERIMENTAL_AXIS_MODE forbids host AXIS");
+  }
   const wrapped = ulimitPrefix(e) + command;
   // This AXIS CLI talks to axisd first. `axis run` then waits for Ctrl+C.
   // A dead --socket forces standalone: Landlock the command, exit with it.
@@ -225,13 +229,14 @@ export function inCgroup(argv, procs) {
  *  through stripAxisLogs to leave only the command's real output. With
  *  `cgroupProcs`, AXIS starts in that cgroup (a lease's, lease_cgroups.js). */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal, cgroupProcs = null },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal, cgroupProcs = null, requestedMode = axisMode(env) },
   execFileImpl = execFile,
 ) {
   const argv = buildAxisArgv({
     axisBin,
     policy,
     command,
+    requestedMode,
     env: ulimitEnv || env || {},
   });
   const [bin, ...args] = cgroupProcs ? inCgroup(argv, cgroupProcs) : argv;

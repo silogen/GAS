@@ -127,6 +127,29 @@ function selectorUpgrade(t, text, { unset = [], extra = [] } = {}) {
   return values;
 }
 
+test("AXIS experiment never persists through Halo installation or upgrade", { skip }, (t) => {
+  for (const profile of ["production", "dev"]) {
+    for (const value of ["per_call", "per_lease", "none", ""]) {
+      const kv = `GAS_EXPERIMENTAL_AXIS_MODE=${value}`;
+      const { broker, gateway } = generated({ profile, extra: [kv] });
+      for (const env of [broker, gateway]) assert.ok(!Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE"));
+      assert.deepEqual(selectorUpgrade(t, `  ${kv}\n`), []);
+    }
+  }
+});
+
+test("AXIS experiment is refused in any installed environment file, even one claiming user layout", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-mode-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "gateway.env");
+  for (const value of ["per_call", "none", ""]) {
+    writeFileSync(file, `GAS_PROFILE=dev\nGAS_LAYOUT=user\n  GAS_EXPERIMENTAL_AXIS_MODE =${value}\n`);
+    const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /GAS_EXPERIMENTAL_AXIS_MODE/);
+  }
+});
+
 test("the upgrade preserves an effective legacy selector when the current name is blank", { skip }, (t) => {
   for (const blank of ["", " \t", "'  '", '" "', "\\ ", "\\\t"]) {
     assert.deepEqual(selectorUpgrade(t, `GAS_SELECTOR=${blank}\n  LEMON_CLASSIFY_MODE \t= 'laya'\n`), ["GAS_SELECTOR= 'laya'"]);
