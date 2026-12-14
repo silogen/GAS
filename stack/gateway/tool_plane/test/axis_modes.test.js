@@ -54,7 +54,7 @@ async function fixture(t, mode, { releaseFails, die, syncEach, mismatch, broker 
               axis_sha256: probe ? "a".repeat(64) : "", policy_sha256: probe ? "b".repeat(64) : "" },
           } });
         }
-        case "import": return ok({ kind: "imported", import: { files: 0, skipped: [] } });
+        case "import": return ok({ kind: "imported", import: { files: 0, bytes: 0, skipped: [] } });
         case "exec": {
           const id = op.spec.lease_id;
           if (broker) {
@@ -73,7 +73,7 @@ async function fixture(t, mode, { releaseFails, die, syncEach, mismatch, broker 
         }
         case "release_lease":
           return releaseFails ? fail("cleanup unconfirmed") : ok({ kind: "lease_released", axis_mode: mode, lease_id: op.lease_id });
-        case "sync_back": return ok({ kind: "synced", export: { files: 1, skipped: [] } });
+        case "sync_back": return ok({ kind: "synced", export: { path: join(stateRoot, op.path), files: 1, bytes: 2, skipped: [] } });
         case "destroy": return ok({ kind: "destroyed" });
         default: return fail(`unexpected ${op.operation}`);
       }

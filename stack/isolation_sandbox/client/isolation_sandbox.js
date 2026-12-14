@@ -117,13 +117,20 @@ function checkLeaseId(leaseId) {
   }
 }
 
+function checkImage(image) {
+  fields(image, ["kernel_sha256", "rootfs_sha256", "skills_digest", "skills_refused", "developer_skills",
+    "developer_skills_digest", "developer_skills_refused"], "image");
+}
+
 function checkHandle(handle, mode) {
   fields(handle, ["sandbox_id", "session_id", "axis_mode", "helper_axis_mode", "runner_axis_mode",
     "backend", "assurance", "owner_uid", "created_at_ms", "boot_ms", "image", "enforcement", "lease",
     "workspace_source", "receipts"], "handle");
+  checkImage(handle.image);
+  if (handle.lease != null) fields(handle.lease, ["lease_id", "campaign_id", "lease_epoch"], "handle lease");
   const e = handle.enforcement;
   fields(e, ["probed", "canary_blocked", "degraded", "axis_sha256", "policy_sha256", "detail"], "mode enforcement");
-  if (!handle.sandbox_id || !handle.image || handle.axis_mode !== mode || handle.helper_axis_mode !== mode
+  if (!handle.sandbox_id || handle.axis_mode !== mode || handle.helper_axis_mode !== mode
       || handle.runner_axis_mode !== mode || !Array.isArray(e.degraded)
       || typeof e.probed !== "boolean" || typeof e.canary_blocked !== "boolean"
       || (mode !== "per_call" && (handle.backend !== "firecracker" || handle.assurance !== "high" || handle.receipts !== true))
@@ -145,6 +152,40 @@ export function checkExecution(execution, { mode, leaseId, policy, enforcing, de
       || execution.axis_enforced !== (mode !== "none" && enforcing === true && degraded.length === 0)) {
     throw new SandboxError("protocol", "execution identity, policy or AXIS measurements differ");
   }
+}
+
+// A success with an error alongside it is not a release acknowledgement.
+// Archive transfers have the same control envelope as every other reply.
+function controlBody(line) {
+  let response;
+  try {
+    response = JSON.parse(line);
+  } catch (error) {
+    throw new SandboxError("protocol", `bad helper response: ${error.message}`);
+  }
+  if (response?.version !== CONTROL_PROTOCOL_VERSION) throw new SandboxError("protocol", "helper version mismatch");
+  if (response.status === "error") {
+    fields(response, ["version", "status", "error"], "control error");
+    fields(response.error, ["kind", "message"], "helper error");
+    const { kind, message } = response.error;
+    if (typeof kind !== "string" || !kind || typeof message !== "string") throw new SandboxError("protocol", "invalid helper error");
+    throw new SandboxError(kind, message);
+  }
+  fields(response, ["version", "status", "body"], "control response");
+  if (response.status !== "ok" || typeof response.body?.kind !== "string") throw new SandboxError("protocol", "invalid helper reply");
+  return response.body;
+}
+
+function transferResult(body, kind) {
+  const key = kind === "imported" ? "import" : "export";
+  fields(body, ["kind", key], kind);
+  const result = body[key];
+  fields(result, key === "import" ? ["files", "bytes", "skipped"] : ["path", "files", "bytes", "skipped", "retries"], key);
+  if (body.kind !== kind || ![result.files, result.bytes].every((n) => Number.isSafeInteger(n) && n >= 0)
+      || !Array.isArray(result.skipped) || (key === "export" && (typeof result.path !== "string" || !result.path))) {
+    throw new SandboxError("protocol", `invalid ${kind} acknowledgement`);
+  }
+  return result;
 }
 
 /** Sends one control request and resolves with the response `body`. A
@@ -197,16 +238,11 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, pay
       const text = Buffer.concat(chunks).toString("utf8");
       const newline = text.indexOf("\n");
       if (newline === -1) return;
-      let response;
       try {
-        response = JSON.parse(text.slice(0, newline));
+        finish(resolve, controlBody(text.slice(0, newline)));
       } catch (e) {
-        finish(reject, new SandboxError("protocol", `bad helper response: ${e.message}`));
-        return;
+        finish(reject, e);
       }
-      if (response?.version !== CONTROL_PROTOCOL_VERSION) finish(reject, new SandboxError("protocol", "helper version mismatch"));
-      else if (response.status === "ok") finish(resolve, response.body);
-      else finish(reject, new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
     });
     socket.on("error", (e) => finish(reject, new SandboxError("unavailable", e.message)));
     socket.on("end", () =>
@@ -251,23 +287,18 @@ export function controlArchive(socketPath, op, { timeoutMs = ARCHIVE_TIMEOUT_MS,
         if (buffered.length > MAX_RESPONSE_BYTES) finish(reject, new SandboxError("protocol", "helper response too large"));
         return;
       }
-      let response;
       try {
-        response = JSON.parse(buffered.subarray(0, newline).toString("utf8"));
+        const body = controlBody(buffered.subarray(0, newline).toString("utf8"));
+        fields(body, ["kind", "bytes", "retries"], "archive");
+        const { bytes, retries = [] } = body;
+        if (body.kind !== "archive" || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes || !Array.isArray(retries)) {
+          throw new SandboxError("protocol", "bad archive header");
+        }
+        header = { bytes, retries };
       } catch (e) {
-        finish(reject, new SandboxError("protocol", `bad helper response: ${e.message}`));
+        finish(reject, e);
         return;
       }
-      if (response.status !== "ok") {
-        finish(reject, new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
-        return;
-      }
-      const bytes = response.body?.kind === "archive" ? response.body.bytes : NaN;
-      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes) {
-        finish(reject, new SandboxError("protocol", `bad archive header ${JSON.stringify(response.body)}`));
-        return;
-      }
-      header = { bytes, retries: Array.isArray(response.body.retries) ? response.body.retries : [] };
       parts = [];
       take(buffered.subarray(newline + 1));
     });
@@ -332,7 +363,9 @@ export function stripAxisLogs(text) {
 
 export class SessionSandbox {
   #mode;
-  #active = new Set();
+  // An attempted command holds the export barrier even if the reply was
+  // lost. Only a checked result proves the supervisor has started.
+  #active = new Map();
   #poisoned = new Set();
   #released = new Set();
 
@@ -397,9 +430,10 @@ export class SessionSandbox {
     if (this.handle.receipts && (leaseId !== cwd || !receipt?.trim() || !policy?.trim())) {
       throw new SandboxError("invalid_request", "receipted exec requires matching lease, policy and receipt");
     }
+    const firstAttempt = !this.#active.has(leaseId);
     if (axisMode !== "per_call") {
       if (!limits) throw new SandboxError("invalid_request", "lease limits required");
-      this.#active.add(leaseId);
+      if (firstAttempt) this.#active.set(leaseId, "pending");
     }
     const startedAt = Date.now();
     const body = await controlRequest(
@@ -434,6 +468,13 @@ export class SessionSandbox {
         throw new SandboxError("protocol", "invalid execution result");
       }
       checkExecution(r.execution, { mode: this.#mode, leaseId, policy, enforcing: this.bindInfo().enforcing, degraded: r.degraded });
+      if (axisMode === "per_lease") {
+        const started = r.execution.axis_invoked;
+        if ((firstAttempt && !started) || (this.#active.get(leaseId) === "started" && started)) {
+          throw new SandboxError("protocol", "missing or repeated supervisor start");
+        }
+        this.#active.set(leaseId, "started");
+      }
     } catch (error) {
       this.#poisoned.add(leaseId);
       throw error;
@@ -630,18 +671,22 @@ export class SessionSandbox {
       { operation: "export", sandbox_id: this.handle.sandbox_id },
       { timeoutMs: 330_000 },
     );
-    return body.export;
+    return transferResult(body, "exported");
   }
 
   /** Copies `<workspaceSource>/<path>` (a directory) into the sandbox. */
   async importPath(path) {
     if (this.tree) {
       const { stdout, stderr } = await runTree(this.tree.bin, ["pack", this.tree.root, path]);
-      await controlRequest(
+      const body = await controlRequest(
         this.socketPath,
         { operation: "import_archive", sandbox_id: this.handle.sandbox_id, dest: path },
         { timeoutMs: ARCHIVE_TIMEOUT_MS, payload: stdout },
       );
+      fields(body, ["kind", "bytes"], "import archive");
+      if (body.kind !== "imported_archive" || body.bytes !== stdout.length) {
+        throw new SandboxError("protocol", "archive import acknowledgement mismatch");
+      }
       return JSON.parse(stderr);
     }
     const body = await controlRequest(
@@ -649,7 +694,7 @@ export class SessionSandbox {
       { operation: "import", sandbox_id: this.handle.sandbox_id, path },
       { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
-    return body.import;
+    return transferResult(body, "imported");
   }
 
   /** Makes the view (a helper with a view drive) hold what the lease
@@ -767,7 +812,7 @@ export class SessionSandbox {
       { operation: "sync_back", sandbox_id: this.handle.sandbox_id, keep, ...(path ? { path } : {}) },
       { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
-    return body.export;
+    return transferResult(body, "synced");
   }
 
   /** Destroys the sandbox, optionally exporting the workspace first. */
@@ -810,7 +855,9 @@ export async function createSessionSandbox({
   treeBin = null,
   developerSkills = null,
   timeoutMs = 60_000,
+  ...other
 }) {
+  fields(other, [], "create request");
   if (treeBin && !(emptyWorkspace && workspaceSource)) {
     throw new SandboxError("invalid_request", "treeBin needs emptyWorkspace and a workspaceSource");
   }
@@ -842,7 +889,9 @@ export async function createSessionSandbox({
 export async function describeHelper({ socketPath, env = process.env, axisMode = executionMode(env), timeoutMs = 5_000 }) {
   checkPin(env, socketPath, axisMode);
   const body = await controlRequest(socketPath, { operation: "describe" }, { timeoutMs });
+  fields(body, ["kind", "helper"], "description");
   fields(body?.helper, ["axis_mode", "backend", "assurance", "image"], "helper mode");
+  checkImage(body.helper.image);
   if (body.kind !== "described" || body.helper.axis_mode !== axisMode
       || (axisMode !== "per_call" && (body.helper.assurance !== "high" || body.helper.backend !== "firecracker"))) {
     throw new SandboxError("protocol", "helper AXIS mode mismatch");

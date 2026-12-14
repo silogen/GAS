@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { digestText } from "../../shared/policy_digest.js";
-import { createSessionSandbox, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { createSessionSandbox, controlArchive, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -206,6 +206,67 @@ test("AXIS mode: unacknowledged release and active leases cannot export", async 
   await assert.rejects(box.exportWorkspace(), /release/);
   await assert.rejects(box.exec(admitted), /poison/);
   assert.deepEqual(requests.map((r) => r.op.operation), ["create", "exec", "release_lease"]);
+});
+
+test("AXIS boundary: a misspelled create option cannot silently select the default", async (t) => {
+  const helper = await fakeHelper(() => ok({ kind: "created", handle: HANDLE }));
+  t.after(helper.close);
+  await assert.rejects(createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1", axis_mode: "none" }), /unknown/);
+  assert.equal(helper.requests.length, 0);
+});
+
+test("AXIS boundary: unknown helper and nested handle claims fail closed", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "describe"
+    ? ok({ kind: "described", axis_mode: "none", helper: { axis_mode: "per_call", backend: "firecracker", assurance: "high", image: {} } })
+    : ok({ kind: "created", handle: { ...HANDLE, image: { ...HANDLE.image, axis_mode: "none" } } }));
+  t.after(helper.close);
+  await assert.rejects(describeHelper({ socketPath: helper.socketPath }), /unknown/);
+  await assert.rejects(createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" }), /unknown/);
+});
+
+test("AXIS boundary: missing first start or a second supervisor start poisons the lease", async (t) => {
+  for (const repeat of [false, true]) {
+    const execution = {};
+    const { options } = await experimentalHelper(t, "per_lease", { execution });
+    const box = await createSessionSandbox(options);
+    if (repeat) await box.exec(admitted);
+    Object.assign(execution, { axis_invoked: repeat, axis_starts: Number(repeat) });
+    await assert.rejects(box.exec({ ...admitted, receipt: "run:1" }), /supervisor/);
+    await assert.rejects(box.releaseLease("L2"), /poison/);
+    await assert.rejects(box.syncBack({ path: "L2" }), /release/);
+  }
+});
+
+test("AXIS boundary: an ambiguous release envelope blocks all exports", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "create"
+    ? ok({ kind: "created", handle: HANDLE })
+    : { ...ok({ kind: "lease_released", axis_mode: "per_call", lease_id: "L2" }), error: { kind: "rejected", message: "busy" } });
+  t.after(helper.close);
+  const box = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+  await assert.rejects(box.releaseLease("L2"), /protocol/);
+  await assert.rejects(box.syncBack({ path: "L2" }), /release/);
+  await assert.rejects(box.exportWorkspace(), /release/);
+  assert.deepEqual(helper.requests.map((r) => r.op.operation), ["create", "release_lease"]);
+});
+
+test("AXIS boundary: stale transfer acknowledgements cannot report a successful import or sync", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "create"
+    ? ok({ kind: "created", handle: HANDLE })
+    : ok({ kind: "lease_released", lease_id: "L2", axis_mode: "per_call" }));
+  t.after(helper.close);
+  const box = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+  await assert.rejects(box.importPath("L2"), /protocol/);
+  await box.releaseLease("L2");
+  await assert.rejects(box.syncBack({ path: "L2" }), /protocol/);
+  await assert.rejects(box.exportWorkspace(), /protocol/);
+});
+
+test("AXIS boundary: archive sync checks the same protocol envelope before applying bytes", async (t) => {
+  for (const change of [{ version: 2 }, { axis_mode: "none" }, { body: { kind: "archive", bytes: 0, extra: true } }]) {
+    const helper = await fakeHelper(() => ({ ...ok({ kind: "archive", bytes: 0 }), ...change }));
+    t.after(helper.close);
+    await assert.rejects(controlArchive(helper.socketPath, { operation: "fetch_archive", path: "L2" }), /protocol/);
+  }
 });
 
 test("session lifecycle maps to create, exec, destroy", async () => {
@@ -512,7 +573,7 @@ test("missing helper is reported as unavailable", async () => {
 
 /** A helper that also speaks import_archive (tar until the client ends) and
  *  fetch_archive (header line, then `archive`). */
-function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, retries = null } = {}) {
+function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, retries = null, importedBytes } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-archive-"));
   const socketPath = path.join(dir, "helper.sock");
   const requests = [];
@@ -537,7 +598,7 @@ function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, re
       if (request?.op.operation !== "import_archive") return;
       const newline = buffered.indexOf(0x0a);
       request.payload = buffered.subarray(newline + 1).toString("utf8");
-      socket.end(JSON.stringify(ok({ kind: "imported_archive", bytes: request.payload.length })) + "\n");
+      socket.end(JSON.stringify(ok({ kind: "imported_archive", bytes: importedBytes ?? request.payload.length })) + "\n");
     });
   });
   return new Promise((resolve) =>
@@ -575,6 +636,16 @@ esac
   );
   return bin;
 }
+
+test("AXIS boundary: a kept workspace requires acknowledgement of the entire import", { skip: process.platform === "win32" }, async (t) => {
+  const helper = await archiveHelper({ importedBytes: 0 });
+  t.after(helper.close);
+  const box = await createSessionSandbox({
+    socketPath: helper.socketPath, sessionId: "s1", emptyWorkspace: true, workspaceSource: "/state", treeBin: fakeTree(helper.dir),
+  });
+  await assert.rejects(box.importPath("L2"), /protocol/);
+  assert.deepEqual(helper.requests.map((r) => r.op.operation), ["create", "import_archive"]);
+});
 
 test("with treeBin the helper never sees the state root: the gateway packs and applies the tars", { skip: process.platform === "win32" }, async () => {
   const helper = await archiveHelper();
