@@ -16,6 +16,7 @@
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
 //   gas-approve approve <approval_id> <changes digest>   a held release: its changes' digest show printed
+//   gas-approve approve <approval_id> <call digest>   outside action: read it all with show
 //   gas-approve approve <approval_id> [<digest>] [<changes digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints; on a held
@@ -62,6 +63,21 @@ const indent = (text, n = 12) =>
 
 /** A plan or a question, as a person reads it before deciding. */
 function printProposal(p, { whole = false } = {}) {
+  if (p.kind === "outside_call") {
+    const c = p.call;
+    console.log(`${p.approval_id}  session=${shown(p.session)} turn=${p.turn} outside call ${shown(c.offered)} on row ${shown(c.row)} (${shown(c.reason)})`);
+    if (!whole) {
+      console.log(`    read the complete action and digest: gas-approve show ${p.approval_id}`);
+      return true;
+    }
+    console.log(`    action: ${shown(JSON.stringify(c))}`);
+    const scope = c.reason === "not_in_row" ? "this tool on this row and the listed exceptions" : "these destination exceptions for this tool and row";
+    console.log(`    Allows ${scope} for the rest of this turn under the same lease and policy, including calls with different arguments.`);
+    printRequester(p.requester);
+    printTaint(p.taint, p.approval_id, p.kind);
+    console.log(`    approve with: gas-approve approve ${p.approval_id} ${p.call_digest}`);
+    return true;
+  }
   if (p.kind === "plan") {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
     console.log(indent(p.plan, whole ? Infinity : 12));
