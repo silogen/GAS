@@ -38,10 +38,11 @@ export const REQUIRED_FILES = Object.freeze([
   "envelope/WriteCapable",
 ]);
 export const OPTIONAL_FILES = Object.freeze(["axis-capabilities", "lease-limits"]);
-// A manifest naming a catalog at schema_version 2 is itself at 2, which a
-// process from before catalogs had that version refuses: it would read the
-// catalog and drop what it does not know, such as a row's approver.
-export const MANIFEST_SCHEMA_VERSIONS = Object.freeze([1, 2]);
+// A manifest naming a catalog at schema_version 2 or 3 is itself at that
+// version, which a process from before catalogs had it refuses: it would read
+// the catalog and drop what it does not know, such as a row's approver, or
+// not enforce what it ignores, such as a row's project.
+export const MANIFEST_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
 
 const KNOWN_FILES = new Set([...REQUIRED_FILES, ...OPTIONAL_FILES]);
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -137,7 +138,7 @@ export function parseManifest(bytes) {
   const doc = parseObject(bytes, "manifest", reason);
   onlyKeys(doc, ["schema_version", "kind", "version", "created_at", "created_by", "files"], "manifest", reason);
   if (!MANIFEST_SCHEMA_VERSIONS.includes(doc.schema_version) || doc.kind !== MANIFEST_KIND) {
-    refuse(reason, `want schema_version ${MANIFEST_SCHEMA_VERSIONS.join(" or ")} and kind ${MANIFEST_KIND}`);
+    refuse(reason, `want schema_version ${MANIFEST_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${MANIFEST_SCHEMA_VERSIONS.at(-1)} and kind ${MANIFEST_KIND}`);
   }
   if (!Number.isSafeInteger(doc.version) || doc.version < 1) refuse(reason, "version must be a positive whole number");
   if (typeof doc.created_at !== "string" || Number.isNaN(Date.parse(doc.created_at))) {

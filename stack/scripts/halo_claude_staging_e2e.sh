@@ -6,7 +6,7 @@
 # GAS_TURN_STAGING=on with a REAL Claude Code agent, under GAS_PROFILE=dev with
 # no approver service: the developer's path from a tainted session's edits to
 # their own checkout. One unified gateway (real AXIS on the host, DefenseClaw
-# judging tool results, the interactive catalog), started at its session door
+# judging tool results, the interactive catalog at schema_version 3), started at its session door
 # with a small git checkout brought in.
 #   1  The agent asks a stand-in outside Q&A server (scripts/fake_qa_mcp.mjs),
 #      which taints the session, then fixes dates.py, runs its test and calls
@@ -48,7 +48,11 @@ TURN_TIMEOUT="${TURN_TIMEOUT:-400}"
 CLAUDE_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
-export AXIS_CATALOG=$ROOTDIR/catalog/interactive.catalog.json
+# Staging needs a catalog at schema_version 3; the shipped one is at 2, so an
+# unsigned copy at 3 (dev, nothing pins it).
+export AXIS_CATALOG=$D/interactive.catalog.json
+node -e 'const fs = require("fs"); const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], JSON.stringify({ ...c, schema_version: 3 }, null, 2));' \
+  "$ROOTDIR/catalog/interactive.catalog.json" "$AXIS_CATALOG" || exit 2
 export AXIS_USER="$(id -un)" AXIS_TENANT=t
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,KillBash,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,DesignSync,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup"

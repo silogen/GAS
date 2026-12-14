@@ -779,6 +779,16 @@ if [ -s "$kept_catalog" ]; then
     "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
     || { keep_pinned "$kept_catalog"; die "$kept_catalog needs an authority manifest at its schema_version: sign a higher version over it and pass that pair: $(sign_cmd "$kept_catalog")$pinned"; }
 fi
+# GAS_TURN_STAGING=on enforces a row's project, which a GAS reading a catalog
+# below schema_version 3 ignores; the gateway would refuse to start.
+if [ "$(extra_env_value GAS_TURN_STAGING)" = on ]; then
+  staging_catalog="$kept_catalog"; [ -s "$staging_catalog" ] || staging_catalog=""
+  "$NODE" --input-type=module -e "
+    import { defaultCatalogPath, loadCatalogFile, stagingCatalogRefusal } from '$STACK/shared/catalog.js';
+    const why = stagingCatalogRefusal(loadCatalogFile(process.argv[1] || defaultCatalogPath()));
+    if (why) { console.error(why); process.exit(1); }" "$staging_catalog" \
+    || { keep_pinned "$kept_catalog"; die "--env GAS_TURN_STAGING=on needs a catalog at schema_version 3: set \"schema_version\": 3 in a copy of the catalog, sign an authority manifest over the copy (it signs at 3), and re-run with --catalog <copy> and that pair: $(sign_cmd "<copy>")$pinned"; }
+fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
   [ -s "$dest_catalog" ] || die "the App needs a catalog whose github egress row has a repository_id: --publish-repo, --publish-repository-id and --publish-ref, or --catalog <file>"

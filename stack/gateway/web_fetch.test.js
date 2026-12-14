@@ -516,6 +516,7 @@ test("GAS_TURN_STAGING: a page fetched on a sibling row's lease taints the sessi
     await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
     const catalog = (item) => ({
       source: "test",
+      schema_version: 3,
       rows: [
         { role_id: 0, label: "Development", description: "Change the code.", envelope: "ExecuteLocal", project: "publish", approval: "allow", egress: [] },
         { role_id: 1, label: "Research", description: "Background reading.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [item] },

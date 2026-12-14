@@ -193,7 +193,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
 import { liveLease } from "../broker/checks.js";
-import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -531,6 +531,11 @@ export function createUnifiedGateway({
   // GAS_TURN_STAGING=on: the turn's leases share a staging, and a release
   // moves the work's head (gateway/staging_plane.js). The apply program
   // runs as a call of the lease it brings up, on that lease's channel.
+  // Not under a catalog whose readers may ignore a row's project, in dev too.
+  if (stateRoot && stagingOn(env)) {
+    const refused = stagingCatalogRefusal(gatewayCatalog);
+    if (refused) throw new Error(refused);
+  }
   const staging =
     stateRoot && stagingOn(env)
       ? createStagingPlane({

@@ -22,6 +22,7 @@ import {
   pushesOnlyToNamedRepo,
   rowApprover,
   shippedCatalogPath,
+  stagingCatalogRefusal,
 } from "./catalog.js";
 
 const row = (extra = {}) => ({
@@ -88,8 +89,11 @@ test("a row that holds work leaving the host for approval cannot say self, unles
 test("approver needs schema_version 2; an unknown version, or an unknown field on a version 2 row, refuses the catalog", () => {
   assert.throws(() => assertCatalog({ rows: [row({ approver: "self" })] }), /catalog Development approver needs schema_version 2/);
   assert.throws(() => assertCatalog({ schema_version: 1, rows: [row({ approver: "approvers" })] }), /approver needs schema_version 2/);
-  for (const v of [0, 3, "2", null]) assert.throws(() => assertCatalog({ schema_version: v, rows: [row()] }), /catalog schema_version must be 1 or 2/, String(v));
+  for (const v of [0, 4, "2", null]) assert.throws(() => assertCatalog({ schema_version: v, rows: [row()] }), /catalog schema_version must be 1, 2 or 3/, String(v));
   assert.throws(() => assertCatalog(v2(row({ approvr: "self" }))), /catalog Development: approvr is not a row field/);
+  // Version 3 reads a row as version 2 does.
+  assert.equal(assertCatalog({ schema_version: 3, rows: [row({ approver: "approvers" })] }).rows[0].approver, "approvers");
+  assert.throws(() => assertCatalog({ schema_version: 3, rows: [row({ approvr: "self" })] }), /catalog Development: approvr is not a row field/);
   // Version 1 stays as it was: a field GAS does not read is ignored.
   assert.equal(assertCatalog({ rows: [row({ comment: "x" })] }).rows.length, 1);
 });
@@ -109,6 +113,8 @@ test("the shipped catalogs: both at version 2; interactive's rows say self, prod
   assert.equal(pushesOnlyToNamedRepo(publishRowOf(pinned).egress), true, "pinned by the installer: the developer's, within --self-approve");
   const production = loadCatalogFile(shippedCatalogPath("production"));
   assert.equal(production.schema_version, 2);
+  for (const c of [interactive, production]) assert.match(stagingCatalogRefusal(c), /^GAS_TURN_STAGING=on needs a catalog at schema_version 3, not 2/);
+  assert.equal(stagingCatalogRefusal({ ...production, schema_version: 3 }), null, "a copy at 3 is one staging runs under");
   assert.deepEqual(Object.fromEntries(production.rows.map((r) => [r.label, rowApprover(r)])), {
     Investigation: null,
     Testing: null,

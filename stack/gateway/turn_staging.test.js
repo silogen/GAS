@@ -95,6 +95,7 @@ function emulatedHelper(stateRoot) {
 
 const CATALOG = {
   source: "test",
+  schema_version: 3,
   rows: [
     { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
     { role_id: 1, label: "Testing", description: "Run the tests.", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [] },
@@ -169,6 +170,45 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
 }
 
 const leaseOf = (gw, label) => gw.identity.catalogAdmit.authorities.find((a) => a.label === label)?.lease_id;
+
+test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-staging-gate-"));
+  try {
+    const env = (catalog, staging) => {
+      const path = join(dir, `catalog-${randomUUID().slice(0, 8)}.json`);
+      if (catalog) writeFileSync(path, JSON.stringify(catalog));
+      return {
+        AUDIT_DB: join(dir, `${randomUUID().slice(0, 8)}.db`),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: "uni-staging-gate",
+        AXIS_USER: "alice",
+        AXIS_CATALOG: path,
+        GATEWAY_MCP_TOKEN: "test-token",
+        ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+      };
+    };
+    const exec = async () => run("read nothing", dir);
+    const { schema_version: _v, ...v1 } = CATALOG;
+    for (const [why, catalog, at] of [["version 2", { ...CATALOG, schema_version: 2 }, 2], ["no schema_version", v1, 1]]) {
+      assert.throws(
+        () => createUnifiedGateway({ env: env(catalog, true), exec }),
+        new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
+        why,
+      );
+      const off = createUnifiedGateway({ env: env(catalog, false), exec });
+      assert.ok(!off.projectDoor.staging, `${why}: staging off starts`);
+      await off.close();
+    }
+    assert.throws(() => createUnifiedGateway({ env: env(null, true), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
+    const on = createUnifiedGateway({ env: env(CATALOG, true), exec });
+    assert.ok(on.projectDoor.staging, "at version 3 it starts");
+    await on.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("the apply program is one single-quoted argument", () => {
   assert.equal(STAGING_APPLY_SCRIPT.includes("'"), false);
@@ -394,7 +434,6 @@ test("host AXIS: a denied release clears nothing", async () => {
 test("host AXIS: a held release names the rows that committed into it, and under production a row that says approver: approvers keeps it from the developer", async () => {
   const rows = (approver) => ({
     ...CATALOG,
-    schema_version: 2,
     rows: CATALOG.rows.map((r) => (r.label === "Development" && approver ? { ...r, approver } : r)),
   });
   for (const [approver, rule, self] of [[undefined, null, true], ["self", "self", true], ["approvers", "approvers", "row_approvers"]]) {

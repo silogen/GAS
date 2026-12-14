@@ -481,7 +481,13 @@ ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
 With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
-staging copy of the work. A call on a lease of a `publish` row commits what it
+staging copy of the work. Staging enforces each row's `project`, so it needs
+a catalog at `schema_version` 3 (read as version 2, but a GAS from before
+version 3 refuses it rather than ignore `project`), signed into an authority
+manifest at 3. The shipped catalogs are at 2: set `"schema_version": 3` in a
+copy, sign over the copy and install with `--catalog <copy>` and that pair.
+Under any other catalog the installer refuses `--env GAS_TURN_STAGING=on`
+before it changes anything, and the gateway does not start, in dev too. A call on a lease of a `publish` row commits what it
 changed into the staging; a path the staging changed since that lease's copy
 was brought up refuses the commit, and the lease's versions are kept as a
 backup. A call on a lease of a `local` row has its changes to the staging's
@@ -587,11 +593,12 @@ the other way once a writer loads the file. The gateway and the broker list,
 at start, any two rows the routing order cannot compare (the same envelope and
 `project`, and egress or capabilities neither of which holds the other's).
 
-A reader from before the field ignores `project`: the catalog's
-`schema_version` (1 or 2) and the manifest signed over it do not make such a
-reader refuse a catalog that relies on it. Until they do, `project` is checked
-and stamped but not enforced, and the change that enforces it brings that
-format gate with it.
+A reader from before the field ignores `project`: a catalog at
+`schema_version` 1 or 2, and the manifest signed over it, do not make such a
+reader refuse a catalog that relies on it. Only `GAS_TURN_STAGING=on`
+enforces `project`, and it needs a catalog at `schema_version` 3 and a
+manifest at 3, which such a reader refuses (above). Without staging,
+`project` is checked and stamped but not enforced.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
