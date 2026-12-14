@@ -562,10 +562,19 @@ result says how its release was decided. Without an approver
 (`APPROVER_GATEWAY_SOCKET`), such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
-meanwhile. The agent releases and adopts only while its turn's lease is
-live; after the turn or session ended the developer can still release, but
-once the work is revoked (an approver's stop) its staging can only be
-discarded (`lease_revoked`), even if an approval of its release lands later.
+meanwhile. The agent releases, adopts and restores only with a live caller.
+Every changed path (including a deletion) keeps its writer; a restore also
+keeps the original backup's lease and row. An ordinary turn or session end
+allows recovery under a live parent. An explicit stop of a source, its
+parent or the work prevents release, including on a late approval. Changes
+without verifiable source history, including older unattributed stagings,
+are kept but cannot be published (`lease_revoked`).
+
+The gateway locks the work while it prepares the exact next generation and
+obtains the broker's publication decision. The broker orders that decision
+against stops in its ledger; a stop ordered first blocks the release. A
+later stop does not roll back an already authorized generation. An approval
+cannot be reused for identical bytes from a different commit.
 A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and

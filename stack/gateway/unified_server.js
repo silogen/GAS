@@ -143,6 +143,7 @@ import {
   retireLeaseCone,
   retireTurnCone,
   siblingFits,
+  stagingAuthority,
   sweepAuthority,
 } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
@@ -555,9 +556,8 @@ export function createUnifiedGateway({
           taint: () => (isTainted() ? taintSummary(identity.taint) : null),
           publishRows: () => publishWriters().map((c) => c.label).filter(Boolean),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
-          leaseLive: (id) => liveLease(sink, id).ok,
+          authority: (args) => stagingAuthority(sink, args),
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
-          approverRule: (rows) => approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
           developerDecides: !isProduction(env),
@@ -1038,8 +1038,10 @@ export function createUnifiedGateway({
   }
 
   // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
-  function retire(leaseId) {
-    const revoked = retireLeaseCone(sink, leaseId);
+  function retire(leaseId, { turnEnd = false } = {}) {
+    // Ordinary replacement/close ends all commands too, but, unlike an
+    // explicit stop, can leave already-staged versions for a later turn.
+    const revoked = turnEnd ? retireTurnCone(sink, leaseId).revoked : retireLeaseCone(sink, leaseId);
     for (const id of revoked) {
       hostCalls.end(id);
       void leaseCgroups?.release(id);
@@ -1055,8 +1057,8 @@ export function createUnifiedGateway({
 
   // A turn's lease re-minted within its turn takes its siblings with it.
   function retireWithSiblings(leaseId) {
-    const revoked = retire(leaseId);
-    for (const s of siblingsOf(identity.catalogAdmit)) revoked.push(...retire(s.lease_id));
+    const revoked = retire(leaseId, { turnEnd: true });
+    for (const s of siblingsOf(identity.catalogAdmit)) revoked.push(...retire(s.lease_id, { turnEnd: true }));
     return revoked;
   }
 
@@ -2475,7 +2477,7 @@ export function createUnifiedGateway({
       },
       // The narrowest of the rows that committed into it: a row that says
       // approver: approvers keeps its release from the developer.
-      approver_rule: ask.approver_rule ?? approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
+      approver_rule: ask.approver_rule,
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : (ask.mark ?? null),
       changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },
@@ -4781,19 +4783,19 @@ export function createUnifiedGateway({
     // What retireTurnLease kept ACTIVE for an export ends with the session,
     // as do the current turn's siblings, a set-aside grant with its siblings,
     // and every set-aside sibling. The work root stays, to resume.
-    for (const s of siblingsOf(identity.catalogAdmit)) retire(s.lease_id);
+    for (const s of siblingsOf(identity.catalogAdmit)) retire(s.lease_id, { turnEnd: true });
     if (aside) {
       clearTimeout(aside.timer);
-      retire(aside.lease_id);
-      for (const s of siblingsOf(aside.catalogAdmit)) retire(s.lease_id);
+      retire(aside.lease_id, { turnEnd: true });
+      for (const s of siblingsOf(aside.catalogAdmit)) retire(s.lease_id, { turnEnd: true });
       aside = null;
     }
     for (const a of asideRows.values()) {
       clearTimeout(a.timer);
-      retire(a.entry.lease_id);
+      retire(a.entry.lease_id, { turnEnd: true });
     }
     asideRows.clear();
-    for (const leaseId of keptTurns) retire(leaseId);
+    for (const leaseId of keptTurns) retire(leaseId, { turnEnd: true });
     keptTurns.clear();
     exported.clear();
     try {

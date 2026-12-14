@@ -1028,9 +1028,17 @@ started with, at most 200, `unlisted` counting the rest.
 - `axis.staging.restore_refused`: `staging_id`, `backup`, `kind`,
   `lease_id`, `reason` (`changed_in_staging`: the staging changed one of its
   files since the backup, with `files` and `digest`; `missing_content`;
+  `lease_revoked` for the caller, original source or work;
   `no_staging`). A restore refused for its row (`not_a_publish_row`,
   `row_not_held`, `no_publish_row`, `name_a_row`, `unknown_row`) or an
   unknown backup is in the tool result only.
+- `axis.staging.fence` (writer only): the broker authorized this candidate
+  under the work lock, ordered against revocations. `lease_id` (work),
+  `staging_id`, `generation`, `digest` (the candidate head and its authority
+  context, not a list of paths), `asking` (null for the developer), `sources`
+  (lease ids including backup sources), `writers` (publishing leases), `rule`
+  (effective approver rule). A fence alone is not evidence that the head
+  rename succeeded; see `axis.staging.release`.
 - `axis.staging.release`: a release that moved the head or did not need to:
   `staging_id`, `by` (`agent`, the `release` tool, or `developer`, the
   session door), `outcome` (`released`, `nothing_to_release`, or `stale_base`:
@@ -1057,8 +1065,9 @@ started with, at most 200, `unlisted` counting the rest.
   `axis.staging.release` as above, or an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
   `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
-  turn lease is no longer live, `work` when the work was revoked, also when
-  an approval lands after; for a held release, `no_approver`, `changes_unread`,
+  turn lease is no longer live, `work` when the work was revoked or authority
+  is unavailable, `source` when a changed path lacks verified authority,
+  including after approval; for a held release, `no_approver`, `changes_unread`,
   `denied`, `expired`, `unavailable` (the approver could not be reached),
   `approval_stale` (the staging changed after the approver was shown it),
   `decision_stale` with `changed` (`taint`: the session's taint, by its id

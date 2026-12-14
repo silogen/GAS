@@ -23,8 +23,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
-import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
-import { retireLeaseCone } from "./tool_plane/broker.js";
+import { createStagingPlane, STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
+import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
+import { startBrokerProcess } from "../broker/test_support.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 
@@ -103,7 +104,7 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
@@ -113,6 +114,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
   const env = {
@@ -123,6 +125,8 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     AXIS_SESSION: "uni-staging-1",
     AXIS_USER: "alice",
     AXIS_CATALOG: catalogPath,
+    ...(broker ? { GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET } : {}),
+    ...(perTurn ? { GAS_TURN_LEASE: "turn" } : {}),
     GAS_SELECTOR: "",
     AXIS_JEV_REPLAY: jev,
     DEVICE_SAMPLE_INTERVAL_MS: "0",
@@ -143,7 +147,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
   );
   const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).content.map((b) => b.text).join("");
   const events = (name) => {
-    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const db = broker ? broker.db() : new Database(env.AUDIT_DB, { readonly: true });
     try {
       return db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(name).map((r) => JSON.parse(r.data));
     } finally {
@@ -157,15 +161,21 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     const f = existsSync(head) ? JSON.parse(readFileSync(head, "utf8")).files[rel] : null;
     return f ? readFileSync(join(work, "objects", f.sha256.slice(0, 2), f.sha256), "utf8") : null;
   };
+  let completed = false;
   try {
     await fn({ gw, client, call, events, headFile, helper, env, admin });
+    completed = true;
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
     await approverService?.close();
     helper.cleanup();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      if (completed) await afterClose?.({ broker, env, headFile });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -316,6 +326,87 @@ test("host AXIS: once the work is revoked, the agent's release is refused and th
     assert.deepEqual(events("axis.staging.release_refused").map((e) => [e.by, e.reason]), [["agent", "lease_revoked"]]);
     assert.deepEqual(events("axis.staging.release"), []);
   }, { sandbox: false });
+});
+
+for (const stopFirst of [true, false]) {
+  test(`broker: ${stopFirst ? "stop" : "release"} wins when the source stops during publication`, async (t) => {
+    await world(async ({ gw, call, events, headFile, env }) => {
+      await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+      await call("run", { command: "write a.txt base", authority: "Development" });
+      assert.match(await call("release"), /^released: 1 file/);
+      const source = leaseOf(gw, "Testing");
+      const backup = /backup (b[0-9a-z-]+)/.exec(await call("run", { command: "write a.txt restored", authority: "Testing" }))[1];
+      assert.match(await call("restore", { backup }), /^restored:/);
+      // No sleeps: stop through the actual broker immediately before or
+      // after it orders this exact version, while the gateway holds the lock.
+      const remote = gw.sink.brokerRemote;
+      const authorize = remote.stagingAuthority?.bind(remote);
+      const observed = [];
+      remote.stagingAuthority = (args) => {
+        if (!args.fence) return authorize(args);
+        const lock = join(`${env.AXIS_STATE_ROOT}.staging`, args.work, "lock");
+        observed.push({ locked: existsSync(lock), old: headFile("a.txt"), ...args.fence });
+        if (stopFirst) retireLeaseCone(gw.sink, source);
+        const result = authorize(args);
+        if (!stopFirst) retireLeaseCone(gw.sink, source);
+        return result;
+      };
+      const result = await call("release");
+      assert.equal(observed.length, 1, result);
+      assert.deepEqual([observed[0].locked, observed[0].old, observed[0].generation], [true, "base\n", 2]);
+      assert.match(result, stopFirst ? /^release_refused: lease_revoked/ : /^released: 1 file/);
+      assert.equal(headFile("a.txt"), stopFirst ? "base\n" : "restored\n");
+      const fences = events("axis.staging.fence");
+      assert.equal(fences.length, stopFirst ? 1 : 2);
+      assert.doesNotMatch(JSON.stringify(fences), /a\.txt|restored/);
+      if (!stopFirst) {
+        assert.equal(fences[1].digest, observed[0].digest);
+        assert.ok(fences[1].sources.includes(source));
+      }
+    }, { sandbox: false, brokerTest: t });
+  });
+}
+
+test("restore can recover an earlier turn's backup only until an explicit source stop", async () => {
+  await world(async ({ gw, call, headFile }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    await call("run", { command: "write a.txt base", authority: "Development" });
+    assert.match(await call("release"), /^released:/);
+    const source = leaseOf(gw, "Testing");
+    const backup = /backup (b[0-9a-z-]+)/.exec(await call("run", { command: "write a.txt restore", authority: "Testing" }))[1];
+    await gw.classifyRequest(newTurn("now fix the other bug and run the tests"));
+    assert.equal(gw.sink.leases().endedWithTurn(source), true, "the earlier source actually retired");
+    assert.match(await call("restore", { backup }), /^restored:/);
+    retireLeaseCone(gw.sink, source);
+    assert.match(await call("restore", { backup }), /^restore_refused: lease_revoked/);
+    assert.match(await call("release"), /^release_refused: lease_revoked/);
+    assert.equal(headFile("a.txt"), "base\n");
+  }, { sandbox: false, perTurn: true });
+});
+
+test("an ordinary session close leaves a restored sibling's versions releasable by the developer", async (t) => {
+  let work;
+  await world(async ({ gw, call }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    await call("run", { command: "write a.txt base", authority: "Development" });
+    work = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
+    assert.match(await call("release"), /^released:/);
+    const backup = /backup (b[0-9a-z-]+)/.exec(await call("run", { command: "write a.txt recovered", authority: "Testing" }))[1];
+    assert.match(await call("restore", { backup }), /^restored:/);
+  }, {
+    sandbox: false, brokerTest: t,
+    afterClose: async ({ broker, env, headFile }) => {
+      const sink = broker.ledger();
+      const next = createStagingPlane({
+        stateRoot: env.AXIS_STATE_ROOT, session: "next", workRoot: () => work, currentTurn: () => 1,
+        authority: (args) => stagingAuthority(sink, args),
+      });
+      const [parked] = next.status().stagings;
+      assert.ok(parked.parked);
+      assert.equal((await next.releaseById(parked.id)).outcome, "released");
+      assert.equal(headFile("a.txt"), "recovered\n");
+    },
+  });
 });
 
 test("host AXIS: a local row's write is undone and kept; restore puts it in under the publish row, and release lands it", async () => {
