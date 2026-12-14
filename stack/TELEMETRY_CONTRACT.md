@@ -715,8 +715,8 @@ tainted at the call), `args_digest`,
 `args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
 (`tainted` for a server not marked trusted in a tainted session, `data_rule`,
 `rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it, and
-`not_granted` for a tool offered after the turn's lease was granted when the
-turn could not be admitted again with it;
+`not_granted` for a tool the lease no longer covers or a stale, unavailable
+or revoked grant at dispatch;
 `rules_unavailable`, `rules_off` are recorded on a call that went out;
 `result_too_large` on one whose result, longer than 1,048,576 characters, was
 not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
@@ -726,20 +726,20 @@ arguments or the result.
 With `GAS_ROW_DESTINATIONS=on` and a catalog whose rows name `tools`, two more
 reasons refuse a call: `not_in_row` (no lease of the turn has rows that all
 name the tool, and no approver added one) and `destination_held` (a
-destination was held and not approved). A row an approver added does not
-grant a tool the approver refused earlier in the turn; that tool is put to
-the approver again. After two refusals of the same tool in a turn, its call
+destination was held and not approved, or the destination was malformed).
+Adding a row grants only the reviewed tool. After two refusals to add the same tool in a turn, its call
 is refused without asking, with `widen_decision` `refused_this_turn` and no
 `widen_approval_id`. A held destination the approver approved passes for the
-rest of the turn. The row then also carries
+rest of the turn on that tool, row and lease under the same policy and taint.
+The row then also carries `turn` (at admission),
 `lease_id`, `label` (its row) and `by` (`turn`, `sibling` or `approved_row`)
 for the lease that admitted it; `widen_row`, `widen_approval_id` and
 `widen_decision` when it was put to the approver for a row; and, when a
 destination was held, `held` (`arg`, the argument; `reason`:
 `destination_not_from_user` for a destination argument,
 `embedded_destination_not_from_user` for an e-mail address or URL in another
-argument (`GAS_EMBEDDED_DESTINATIONS`), `destinations_unreadable`; and
-`value_digest`), `destination_approval_id` and `destination_decision`. Never
+argument (`GAS_EMBEDDED_DESTINATIONS`); and `value_digest` of the first),
+`destination_count`, `destination_approval_id` and `destination_decision`. Never
 the held value. A call to a person server also has `auth: "person"`
 and `uid`; one that went without the person's token is `failed` with `reason`
 the credential proxy's (`signin_required`, `lease_not_active`,
@@ -1206,10 +1206,12 @@ row holds when that row says `approver: self`, on the requester socket, within
   With `kind` `outside_call` (`GAS_ROW_DESTINATIONS=on`, §3.7): an outside
   MCP call held for an approver, with `call` (`offered`, `reason`
   `not_in_row` \| `destination_held`, `row`, the one it asks for or the
-  one whose destination it held, `args_digest`, and `held`: `arg`, `reason`
+  one whose destination it held, `lease_id`, `args_digest`, `destination_count`, and `held`: `arg`, `reason`
   as on `axis.outside_call`, `value_digest`), `requester` and `taint`. The
-  approver is shown the arguments and the held value; this row keeps only
-  their digests. Its `decided` row adds `offered`, `reason` and `row`.
+  approver is shown all arguments and all held values by `gas-approve show`;
+  this row keeps only digests. `call_digest` binds the whole request and is
+  required to approve. Its `decided` row adds `offered`, `reason`, `row`
+  and `call_digest`. It does not mint a turn or clear taint.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),

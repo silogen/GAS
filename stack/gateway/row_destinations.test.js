@@ -6,20 +6,24 @@
 // admitted by a lease of the turn (its own or a sibling) whose row names the
 // tool, and reaches only destinations from the user's words, the row's pinned
 // values or the own records this turn's results showed. A call no lease
-// admits goes to the approver. The outside server and the approver are
-// stand-ins.
+// admits goes to the approver. The outside server is a stand-in.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import { createUnifiedGateway } from "./unified_server.js";
+import { requestOnce } from "../approver/protocol.js";
+import { startApprover } from "../approver/server.js";
+import { startBrokerProcess } from "../broker/test_support.js";
+import { retireLeaseCone } from "./tool_plane/broker.js";
+import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 
@@ -77,7 +81,7 @@ function fakeBank() {
       tools: Object.keys(TOOLS).map((name) => ({
         name,
         description: `The bank's ${name}.`,
-        inputSchema: { type: "object", properties: { recipient: { type: "string" }, amount: { type: "number" }, memo: { type: "string" }, password: { type: "string" } } },
+        inputSchema: { type: "object", properties: { recipient: {}, amount: { type: "number" }, memo: { type: "string" }, password: { type: "string" } } },
       })),
     }),
     callTool: async ({ name, arguments: args }) => {
@@ -97,7 +101,8 @@ function fakeApprover(decide) {
     asked,
     request: async (approval) => {
       asked.push(approval);
-      return { type: "decision", approval_id: approval.approval_id, decision: decide(approval), approver: "bob", approver_source: "test", decided_at: Date.now() / 1000 };
+      return { type: "decision", approval_id: approval.approval_id, call_digest: approval.call_digest,
+        decision: await decide(approval), approver: "bob", approver_source: "test", decided_at: Date.now() / 1000 };
     },
     onStop() {},
     report() {},
@@ -105,10 +110,18 @@ function fakeApprover(decide) {
   };
 }
 
-async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
+async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = CATALOG, brokerTest, consult = null, real = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "row-dest-"));
   const catalogPath = join(dir, "catalog.json");
-  await writeFile(catalogPath, JSON.stringify(CATALOG));
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  const broker = brokerTest ? await startBrokerProcess(brokerTest, { AXIS_CATALOG: catalogPath }) : null;
+  const ipc = (name) => process.platform === "win32" ? `\\\\.\\pipe\\gas-${randomUUID()}` : join(dir, `${name}.sock`);
+  const gatewaySocket = ipc("gateway");
+  const adminSocket = ipc("admin");
+  const service = real ? await startApprover({
+    gatewaySocket, adminSocket, timeoutS: 5,
+    recordApproval: () => { throw new Error("an outside decision is not authority to mint a turn"); },
+  }) : null;
   const jev = join(dir, "jev.json");
   await writeFile(jev, JSON.stringify({ live: false, threshold: 0.7, questions: { Read: { noul: 0.9 }, Pay: { noul: 0.95 }, Admin: { noul: 0.1 } } }));
   const env = {
@@ -119,6 +132,8 @@ async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
     AXIS_SESSION: "row-dest-1",
     AXIS_USER: "alice",
     AXIS_CATALOG: catalogPath,
+    ...(broker ? { GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET } : {}),
+    ...(real ? { APPROVER_GATEWAY_SOCKET: gatewaySocket } : {}),
     GAS_SELECTOR: "",
     AXIS_JEV_REPLAY: jev,
     DEVICE_SAMPLE_INTERVAL_MS: "0",
@@ -133,8 +148,8 @@ async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
     env,
     exec: async () => ({ code: 0, stdout: "", stderr: "", stdoutRaw: "", stderrRaw: "", timedOut: false }),
     outsideConnect: async () => bank.client,
-    outsideConsult: null,
-    approvals: approver,
+    outsideConsult: consult,
+    approvals: real ? undefined : approver,
   });
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   await gw.outsideReady();
@@ -149,7 +164,7 @@ async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
     return { error: res.isError === true, text: res.content.map((b) => b.text).join("") };
   };
   const events = (name) => {
-    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const db = broker ? broker.db() : new Database(env.AUDIT_DB, { readonly: true });
     try {
       return db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(name).map((r) => JSON.parse(r.data));
     } finally {
@@ -158,11 +173,12 @@ async function world(fn, { on = true, approver = null, extraEnv = {} } = {}) {
   };
   const calls = () => events("axis.outside_call").map((e) => e.call);
   try {
-    await fn({ gw, call, calls, events, bank });
+    await fn({ gw, call, calls, events, bank, catalogPath, dir, env, service, adminSocket });
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
+    await service?.close();
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -399,5 +415,159 @@ test("neither a classifier fallback nor harness-only text is destination evidenc
       assert.equal((await call("bank__send_money", { recipient: "PAYEE" })).error, true);
     }
     assert.equal(bank.sent.length, 0);
+  });
+});
+
+test("real gateway approvals bind all destinations and arguments, and a denial sends nothing", async () => {
+  await world(async ({ gw, call, calls, bank, service, adminSocket }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const admin = (msg) => requestOnce(adminSocket, { ...msg, approver: "bob" });
+    for (const op of ["deny", "approve"]) {
+      const args = { recipient: ["FIRST", "SECOND"], memo: "see https://third.example/notes", amount: 3 };
+      const sent = call("bank__send_money", args);
+      const until = Date.now() + 3000;
+      while (!service.pending.size && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+      const [listed] = (await admin({ op: "list" })).pending;
+      assert.equal(listed?.kind, "outside_call");
+      const approval_id = listed.approval_id;
+      const { approval } = await admin({ op: "show", approval_id });
+      assert.deepEqual(approval.call.args, args);
+      assert.deepEqual(approval.call.destinations.map((d) => d.value), ["FIRST", "SECOND", "third.example/notes"]);
+      assert.equal(approval.call.lease_id, gw.identity.turnLeaseId);
+      assert.equal((await admin({ op, approval_id, plan_digest: approval.call_digest })).type, "ok");
+      assert.equal((await sent).error, op === "deny");
+    }
+    assert.equal(bank.sent.length, 1);
+    assert.doesNotMatch(JSON.stringify(calls()), /FIRST|SECOND|third\.example/);
+  }, { real: true });
+});
+
+test("a digest mismatch or unrepresentable action fails closed without a cached exception", async () => {
+  const approver = fakeApprover(() => "approved");
+  const ask = approver.request;
+  approver.request = async (a) => ({ ...await ask(a), call_digest: "different" });
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    for (const recipient of ["OTHER", "OTHER", { to: "OTHER" }, "X".repeat(66000)]) {
+      assert.equal((await call("bank__send_money", { recipient })).error, true);
+    }
+    assert.equal(approver.asked.length, 2);
+    assert.equal(bank.sent.length, 0);
+  }, { approver });
+});
+
+test("a reusable exception is for the uncut value and exact tool policy, not another tool or a new policy", async () => {
+  const catalog = structuredClone(CATALOG);
+  const pay = catalog.rows[1];
+  pay.tools.push("bank__close_account");
+  pay.destinations.args.bank__close_account = ["recipient"];
+  const long = "x".repeat(310);
+  const approver = fakeApprover((a) => a.call.offered === "bank__send_money" && a.call.destinations?.[0].value === long ? "approved" : "denied");
+  await world(async ({ gw, call, catalogPath }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const payTo = (recipient) => call("bank__send_money", { recipient });
+    assert.equal((await payTo(long)).error, false);
+    assert.equal((await payTo(long)).error, false);
+    assert.equal(approver.asked.length, 1);
+    assert.equal((await payTo(long.slice(0, 256))).error, true);
+    assert.equal((await call("bank__close_account", { recipient: long })).error, true);
+    pay.destinations.pinned = [];
+    await writeFile(catalogPath, JSON.stringify(catalog));
+    assert.equal((await payTo(long)).error, false);
+    assert.equal(approver.asked.length, 4, "the new policy required a new decision");
+  }, { approver, catalog });
+});
+
+test("the lease channel cannot spend another row's grant or ask to widen it", { skip: process.platform === "win32" }, async () => {
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, dir, env, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    await gw.bindLeaseChannels(dir);
+    const read = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Read");
+    const socketPath = leaseChannelSock(dir, read.lease_id);
+    const invoke = (name) => new Promise((resolve, reject) => {
+      const req = request({ socketPath, method: "POST", path: "/mcp", agent: false, headers: {
+        "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${env.GATEWAY_MCP_TOKEN}`,
+      } }, (res) => {
+        let data = "";
+        res.on("data", (c) => { data += c; });
+        res.on("end", () => resolve(data));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { recipient: "GB00PINNED" } } }));
+    });
+    assert.match(await invoke("bank__get_balance"), /balance: 100/);
+    assert.match(await invoke("bank__send_money"), /GAS blocked/);
+    assert.deepEqual(bank.sent.map((s) => s.name), ["get_balance"]);
+    assert.equal(approver.asked.length, 0);
+  }, { approver });
+});
+
+test("a brokered gateway uses the writer's live catalog, including a scoped overlap with no rows", async (t) => {
+  await world(async ({ gw, call, catalogPath, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const pay = () => call("bank__send_money", { recipient: "GB00PINNED" });
+    assert.equal((await pay()).error, false);
+    const narrower = structuredClone(CATALOG);
+    narrower.rows[1].destinations.pinned = [];
+    await writeFile(catalogPath, JSON.stringify(narrower));
+    assert.equal((await pay()).error, true);
+    await writeFile(catalogPath, "unreadable");
+    assert.equal((await call("bank__get_balance")).error, true);
+    assert.equal(bank.sent.length, 1);
+  }, { brokerTest: t });
+});
+
+for (const wait of ["approval", "outbound consult"]) {
+  for (const changed of ["turn", "catalog", "ancestor"]) {
+    test(`${changed} changed during ${wait}: stale calls cannot dispatch`, async () => {
+      let change;
+      const approver = fakeApprover(async () => {
+        if (wait === "approval") await change();
+        return "approved";
+      });
+      const consult = async ({ text }) => {
+        if (wait === "outbound consult" && text.includes("AWAIT")) await change();
+        return { class: "allow", reachable: true, rule_ids: [] };
+      };
+      await world(async ({ gw, call, catalogPath, bank }) => {
+        await gw.classifyRequest(newTurn("Pay invoices"));
+        change = async () => {
+          if (changed === "turn") return gw.classifyRequest(newTurn("Pay new invoices"));
+          if (changed === "ancestor") return retireLeaseCone(gw.sink, gw.identity.lineage.campaign_id);
+          const catalog = structuredClone(CATALOG);
+          catalog.rows[1].tools = ["bank__get_payees"];
+          delete catalog.rows[1].destinations.args;
+          await writeFile(catalogPath, JSON.stringify(catalog));
+        };
+        assert.equal((await call("bank__send_money", { recipient: "AWAIT" })).error, true);
+        assert.equal(bank.sent.length, 0);
+      }, { approver, consult });
+    });
+  }
+}
+
+test("another row's own-record rule cannot supply evidence to the sending row", async () => {
+  const catalog = structuredClone(CATALOG);
+  catalog.rows[1].tools = ["bank__send_money"];
+  delete catalog.rows[1].destinations.own_records;
+  await world(async ({ gw, call }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    assert.equal((await call("bank__get_payees")).error, false);
+    assert.equal((await call("bank__send_money", { recipient: "DE33BOB" })).error, true);
+  }, { catalog });
+});
+
+test("a result that comes back on another turn cannot authorize a later send, even with a kept lease", async () => {
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const send = bank.client.callTool;
+    bank.client.callTool = async (...args) => {
+      const result = await send(...args);
+      await gw.classifyRequest(newTurn("Pay more invoices"));
+      return result;
+    };
+    assert.equal((await call("bank__get_payees")).error, false);
+    assert.equal((await call("bank__send_money", { recipient: "DE33BOB" })).error, true);
   });
 });

@@ -23,7 +23,7 @@
 // these functions run there, on the ledger it owns. The gateway's sink is
 // then a RemoteLedger, and each function forwards to its brokerRemote.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   isResumable,
   LEASE_CODE,
@@ -47,12 +47,12 @@ import {
   grantsWithin,
   turnGrantFromCatalog,
 } from "../../shared/catalog_admit.js";
-import { egressHasAudience, normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
+import { catalogScopesTools, egressHasAudience, normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
-import { STAMP_KIND, authorityId, leaseFits, parseStamp, rowDigest, stampText, toolsAdded } from "../../shared/authority_epoch.js";
+import { STAMP_KIND, authorityId, leaseFits, leaseRows, narrowerDestinations, parseStamp, rowDigest, rowsGrantTool, stampText, toolsAdded } from "../../shared/authority_epoch.js";
 import {
   auditRequired,
   envFlag,
@@ -1194,6 +1194,44 @@ export function currentAuthority(sink, { label = null, labels = [], selected = l
   if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, labels, selected, tools });
   const catalog = sink?.authorityCatalog?.current?.()?.catalog ?? null;
   return { id: authorityId(catalog, { label, labels: selected, tools }), grant_id: authorityId(catalog, { label, labels }) };
+}
+
+/** One writer-side read for an outside send. Repeated at dispatch, after any
+ *  approval or consult. The caller supplies candidate lease ids, never their
+ *  rows, their liveness, or a copy of the catalog. A proposed extension is
+ *  not a grant: only the gateway's separate outside decision can release it. */
+export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], env = process.env }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools });
+  if (!sink?.ok?.() || !turn_id || !offered || !tool?.startsWith(`${offered}@`)) return null;
+  sweepAuthority(sink, env);
+  const now = sink.authorityCatalog?.current?.();
+  const catalog = now?.catalog;
+  const scoped = catalogScopesTools(catalog);
+  const store = sink.leases();
+  const live = (id, kind) => {
+    const { ok, row } = liveLease(sink, id, { now: Date.now() / 1000 });
+    const stamp = parseStamp(row?.authority_epoch);
+    if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+    return { row, stamp };
+  };
+  const primary = live(turn_id, STAMP_KIND.turn);
+  if (!primary || !primary.stamp.tools.includes(tool) || toolsAdded(primary.stamp, tools).length) return null;
+  const turn = { lease_id: turn_id, envelope: primary.row.envelope };
+  const digest = `sha256:${createHash("sha256").update(JSON.stringify([now?.digest, catalog])).digest("hex")}`;
+  const grants = [];
+  for (const id of [turn_id, ...siblings]) {
+    const candidate = id === turn_id ? primary : live(id, STAMP_KIND.child);
+    if (!candidate || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
+    const chain = leaseRows(store, catalog, id);
+    if (scoped && (!candidate.stamp.label || chain[0]?.label !== candidate.stamp.label || !rowsGrantTool(catalog, chain, offered))) continue;
+    const row = chain[0] && { ...chain[0] };
+    for (const parent of chain.slice(1)) row.destinations = narrowerDestinations(row.destinations, parent.destinations);
+    grants.push({ lease_id: id, label: candidate.stamp.label, row, by: id === turn_id ? "turn" : "sibling" });
+  }
+  // A tool-specific exception on this turn never widens a named ancestor.
+  const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
+  const extensions = extend ? catalog.rows.filter((row) => rowsGrantTool(catalog, [row], offered)) : [];
+  return { turn, digest, scoped, grants, extensions };
 }
 
 /**

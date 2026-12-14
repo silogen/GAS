@@ -380,6 +380,13 @@ export async function startBroker({
         tools: Array.isArray(args.tools) ? args.tools : [],
       }),
     }),
+    outsideAuthority: ({ args = {} }) => ({
+      ok: true,
+      result: writers.outsideAuthority(sink, {
+        turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
+        offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
+      }),
+    }),
     carryChildren: ({ args = {} }) => ({
       ok: true,
       result: writers.carryChildren(sink, {
