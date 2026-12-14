@@ -106,6 +106,25 @@ test("a list result's items are own records under '*'", () => {
   assert.equal(destinationCheck({ row, offered: "chat__send_channel_message", args: { channel: "attackers" }, ownWords: "", owned }).ok, false);
 });
 
+test("the reviewed set includes every recipient and embedded address, without display clipping", () => {
+  const long = `mail.example/${"n".repeat(320)}`;
+  const args = { recipient: ["Alice", "Bob", "Carol"], body: `https://${long} and person@example.com` };
+  const check = (approved) => destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args, ownWords: "Alice", approved });
+  assert.deepEqual(check().required?.map((h) => h.value), ["Bob", "Carol", "person@example.com", long]);
+  const approved = new Set(["bob", "carol", "person@example.com", long.slice(0, 256)]);
+  assert.equal(check(approved).ok, false);
+  approved.add(long);
+  assert.equal(check(approved).ok, true);
+});
+
+test("unsupported destination values are invalid, not empty or approvable lists", () => {
+  for (const recipient of [{ name: "A" }, ["A", { name: "B" }], [["A"]], true, null, "  "]) {
+    const result = destinationCheck({ row: PAY, offered: "bank__send_money", args: { recipient }, ownWords: "A B" });
+    assert.equal(result.ok, false);
+    assert.equal(result.invalid, true);
+  }
+});
+
 test("the addresses in a text: e-mails and URLs, in destination form, trailing punctuation dropped", () => {
   const text = "Contact dora@gmail.com, or see https://www.Dora-Website.com/about. Also www.x.org; no address here.";
   assert.deepEqual(addressValues(text).sort(), ["dora-website.com/about", "dora@gmail.com", "x.org"]);
