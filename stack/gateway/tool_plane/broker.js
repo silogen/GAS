@@ -1188,12 +1188,12 @@ export function authorityStatus(sink, { lease_id, tools = [], env = process.env 
   return added.length ? { ok: false, reason: "tools_added", added } : { ok: true, reason: null };
 }
 
-/** The id of what an approval for the row `label` is asked under now
- *  (shared/authority_epoch.js authorityId). Null with no catalog in force. */
-export function currentAuthority(sink, { label = null, tools = [] } = {}) {
-  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, tools });
-  const now = sink?.authorityCatalog?.current?.() ?? null;
-  return { id: authorityId(now?.catalog ?? null, { label, tools }) };
+/** One catalog snapshot for the complete request (including tools) and the
+ *  subset of grants the approver can release, checked again by the broker. */
+export function currentAuthority(sink, { label = null, labels = [], selected = labels, tools = [] } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, labels, selected, tools });
+  const catalog = sink?.authorityCatalog?.current?.()?.catalog ?? null;
+  return { id: authorityId(catalog, { label, labels: selected, tools }), grant_id: authorityId(catalog, { label, labels }) };
 }
 
 /**

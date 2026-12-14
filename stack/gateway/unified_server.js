@@ -626,11 +626,18 @@ export function createUnifiedGateway({
   function stillGranted(leaseId) {
     return authorityStatus(sink, { lease_id: leaseId, tools: authorityTools(), env }).ok;
   }
-  // What an approval for a turn of `label` is given under: that row as it is
-  // in force, and the outside tools offered. An edit of any other row does
-  // not change it.
-  function authorityOf(label) {
-    return currentAuthority(sink, { label: label ?? null, tools: authorityTools() })?.id ?? null;
+  // Bind the request's selected grants (not confidence scores) to what the
+  // writer currently permits. The broker separately binds the approved subset
+  // when it records and spends the approval.
+  function authorityOf(cls, labels = []) {
+    const rows = (cls?.decisions ?? []).filter((d) => d.selected || d.mint);
+    const now = currentAuthority(sink, {
+      label: cls?.category ?? null, labels, selected: rows.map((d) => d.label), tools: authorityTools(),
+    });
+    if (!now?.id || !now.grant_id) return { authority_id: null, grant_id: null };
+    const decisions = rows.map((d) => JSON.stringify([d.label, d.action, d.reason, d.envelope, d.egress, d.axis])).sort();
+    const request = JSON.stringify([now.id, cls?.envelope, cls?.approval, cls?.egress, decisions]);
+    return { authority_id: `sha256:${createHash("sha256").update(request).digest("hex")}`, grant_id: now.grant_id };
   }
   // An outside tool offered after the turn's lease was granted is not under
   // that grant: the turn is admitted again with it first (readmitTurn).
@@ -1097,8 +1104,16 @@ export function createUnifiedGateway({
       if (!cls.category || cls.category !== grant.category) return null;
       from = { ...grant, state: "approved" };
     }
-    if (!from || !stillGranted(from.lease_id)) return null;
-    if (!from.authority_id || from.authority_id !== authorityOf(from.category)) return null;
+    if (!from || !from.authority_id || from.authority_id !== authorityOf(cls).authority_id) return null;
+    // A carry reuses the existing leases. It cannot introduce a row, keep
+    // one absent from this request, or resurrect one revoked while set aside.
+    const admit = from.lease_id === aside?.lease_id ? aside.catalogAdmit : identity.catalogAdmit;
+    const named = new Set((cls.decisions ?? []).filter((d) => d.selected).map((d) => d.label));
+    const siblings = siblingsOf(admit);
+    if (siblings.some((s) => !named.has(s.label))) return null;
+    for (const id of [from.lease_id, ...siblings.map((s) => s.lease_id)]) {
+      if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok || !stillGranted(id)) return null;
+    }
     if ((ENVELOPE_RANK[cls.envelope] ?? 0) > (ENVELOPE_RANK[from.envelope] ?? 0)) return null;
     if (cls.category && cls.category !== from.category) return null;
     const allowed = new Set((from.egress || []).map((e) => JSON.stringify(e)));
@@ -1165,7 +1180,7 @@ export function createUnifiedGateway({
     if (!liveGrant()) return false;
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.source === "fail_closed" || cls.envelope !== "ReadOnly") return false;
-    if (!stillGranted(grant.lease_id) || !grant.authority_id || grant.authority_id !== authorityOf(grant.category)) return false;
+    if (!stillGranted(grant.lease_id) || !grant.authority_id || grant.authority_id !== authorityOf(turnState.get(identity.session, grant.turn)).authority_id) return false;
     return (ENVELOPE_RANK[grant.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly;
   }
 
@@ -1383,7 +1398,7 @@ export function createUnifiedGateway({
       held_lease_id: heldLeaseId,
       requester: requester(),
       taint: taintSummary(identity.taint),
-      authority_id: authorityOf(cls.category),
+      ...authorityOf(cls, labels),
       ...approverTerms(cls),
       requested_at: Date.now() / 1000,
     };
@@ -1510,7 +1525,7 @@ export function createUnifiedGateway({
     if (d.decision === "approved") {
       if (identity.held?.approval_id !== approval.approval_id || identity.turnLeaseId !== approval.held_lease_id) {
         outcome = "stale";
-      } else if (!approval.authority_id || authorityOf(approval.category) !== approval.authority_id) {
+      } else if (!approval.authority_id || authorityOf(cls, approval.labels).authority_id !== approval.authority_id) {
         outcome = "epoch_changed";
       } else if (taintSeen(taintSummary(identity.taint)) !== taintSeen(approval.taint)) {
         outcome = "taint_changed";
@@ -1687,6 +1702,7 @@ export function createUnifiedGateway({
       category: cls?.category ?? null,
       classified: classified ?? null,
       held: cls?.approval === "require_approval" || (cls?.decisions ?? []).some((x) => APPROVABLE.has(x.reason)),
+      ...authorityOf(cls),
       ...approverTerms(cls),
       egress: cls?.egress ?? [],
       via,
@@ -1739,6 +1755,8 @@ export function createUnifiedGateway({
     };
     if (d.decision !== "approved") return finish(PLAN_DECISIONS.has(d.decision) ? d.decision : "denied");
     if (staleDecision(approval)) return finish("stale");
+    const cls = turnState.get(identity.session, approval.turn);
+    if (!approval.authority_id || approval.authority_id !== authorityOf(cls).authority_id) return finish("epoch_changed");
     if (d.changes_unread || d.changes_changed) return finish(d.changes_unread ? "changes_unread" : "changes_changed");
     if (identity.turnLeaseId) {
       retireWithSiblings(identity.turnLeaseId);
@@ -1748,7 +1766,6 @@ export function createUnifiedGateway({
     // The plan sets the envelope; what reaches outside stays what the user's
     // request matched in the catalog (its row and egress), and only for a
     // plan that needs WriteCapable.
-    const cls = turnState.get(identity.session, approval.turn);
     const execution = {
       envelope: approval.needs,
       approval: null,
