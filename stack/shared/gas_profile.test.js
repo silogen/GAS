@@ -67,6 +67,7 @@ test("AXIS experiment disallows a weaker execution path, missing receipts or dis
       { SANDBOX_SOCKET: " " }, { GAS_BROKER_SOCKET: "" }, { SANDBOX_PROFILE: "standard" },
       { SANDBOX_PROFILE: "high" }, { GAS_LEASE_LIMITS: "off" }, { AXIS_WRAP_AGENT: "1" },
       { GAS_LEASE_LIMITS: "typo" }, { GAS_NATIVE_FILE_TOOLS: "staged" }, { GAS_SERVICE_PORTS: "8000" },
+      { GAS_MCP_LAUNCHER_SOCKET: "/run/gas-mcp/launcher.sock" },
     ]) assert.throws(() => assertProductionReady({ ...env, ...change }), /GAS_EXPERIMENTAL_AXIS_MODE/, JSON.stringify(change));
     assert.throws(() => assertPlatformReady(env, "win32"), /Firecracker/);
   }

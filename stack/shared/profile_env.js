@@ -42,6 +42,8 @@ export function executionMode(env = process.env, platform = process.platform) {
     refuse("requires dev, high_assurance Firecracker, SANDBOX_SOCKET and GAS_BROKER_SOCKET");
   }
   if (!["", "on"].includes(String(env.GAS_LEASE_LIMITS ?? "").trim())) refuse("requires lease limits");
+  if (String(env.GAS_MCP_LAUNCHER_SOCKET ?? "").trim()) refuse("cannot launch outside MCP servers under host AXIS");
+  if (mode === "per_lease" && env.SANDBOX_SYNC === "each") refuse("cannot release before every export under SANDBOX_SYNC=each");
   for (const key of ["AXIS_WRAP_AGENT", "AXIS_WRAP_REQUIRED", "GAS_NATIVE_FILE_TOOLS", "GAS_SERVICE_PORTS"]) {
     if (!["", "0", "off", "false", "no"].includes(String(env[key] ?? "").trim())) refuse(`does not support ${key}`);
   }

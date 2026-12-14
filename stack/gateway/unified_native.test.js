@@ -20,6 +20,7 @@ import { defaultCatalogPath } from "../shared/catalog.js";
 import { nativeBaselinePath } from "../shared/native_baseline.js";
 import { digestFile } from "../shared/policy_digest.js";
 import { execArgv, execDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { commandDigest } from "./tool_plane/native_bash.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
@@ -29,14 +30,15 @@ function fakeHelper() {
   const calls = [];
   const execs = [];
   const create = async () => ({
-    handle: { sandbox_id: "sbx-1" },
-    bindInfo: () => ({ sandbox_id: "sbx-1", backend: "fake", assurance: "high", boot_ms: 1, enforcing: true, receipts: true }),
+    handle: { ...perCallPin, sandbox_id: "sbx-1" },
+    bindInfo: () => ({ ...perCallPin, sandbox_id: "sbx-1", backend: "fake", assurance: "high", boot_ms: 1, enforcing: true, receipts: true }),
     importPath: async (p) => calls.push(["import", p]),
-    exec: async ({ cwd, command, receipt, timeoutMs }) => (
+    exec: async ({ cwd, leaseId, policy, command, receipt, timeoutMs }) => (
       calls.push(["exec", cwd]),
       execs.push({ command, receipt, timeoutMs }),
-      { code: 0, stdout: "built", stderr: "", stdoutRaw: "built", stderrRaw: "", timedOut: false }
+      { ...perCallEvidence(leaseId, policy), code: 0, stdout: "built", stderr: "", stdoutRaw: "built", stderrRaw: "", timedOut: false }
     ),
+    releaseLease: async (id) => calls.push(["release_lease", id]),
     syncBack: async ({ path }) => (calls.push(["sync_back", path]), { files: 0, bytes: 0, skipped: [] }),
     viewFill: async ({ lease }) => (calls.push(["view_fill", lease]), { files: 0, bytes: 0, written: 0, removed: 0, hashed: 0, skipped: [], duration_ms: 0 }),
     viewCopyBack: async ({ lease }) => (

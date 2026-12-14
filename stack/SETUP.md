@@ -316,6 +316,18 @@ Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset on an installed desk. The installer
 refuses it in `--env`, including an explicit `per_call`, and drops it from
 settings carried across an upgrade. This applies to `--profile dev` too.
 
+For a checkout experiment, start a separate broker and a `high_assurance`
+Firecracker helper configured with the broker's helper socket and UID. Use a
+guest built from the same revision. Set `GAS_LAYOUT=user`, `GAS_PROFILE=dev`
+and the same mode on the helper **before boot** and on `gateway/run_unified.sh`.
+Set `SANDBOX_PROFILE=high_assurance`, `SANDBOX_SOCKET` and `GAS_BROKER_SOCKET`
+on the gateway. Keep lease limits on. The brokerless `run_vm_gateway.sh`
+shortcut supports only `per_call`. The other modes refuse the host MCP
+launcher, agent wrapper, staged view and services. Every export releases the
+inner sandbox first. In `per_lease`, even a mid-turn sync ends that lease's
+supervisor: use a new lease for subsequent work; `SANDBOX_SYNC=each` is
+refused. See [isolation sandbox](isolation_sandbox/README.md).
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:

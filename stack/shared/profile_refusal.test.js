@@ -122,6 +122,22 @@ test("AXIS experiment stops the host wrapper before even the nested preflight", 
   assert.match(r.stderr, /GAS_EXPERIMENTAL_AXIS_MODE/);
 });
 
+test("AXIS experiment refuses the installed MCP launcher before setup", () => {
+  for (const mode of ["none", "per_lease", "per_call"]) {
+    const r = start([process.execPath, "mcp_launcher/launcherd.mjs"], { GAS_EXPERIMENTAL_AXIS_MODE: mode });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /GAS_EXPERIMENTAL_AXIS_MODE/);
+  }
+});
+
+test("AXIS experiment refuses the brokerless VM launcher before setup", { skip: process.platform !== "linux" }, () => {
+  for (const mode of ["none", "per_lease", "", "bad"]) {
+    const r = start(["bash", "platforms/halo/run_vm_gateway.sh"], { GAS_EXPERIMENTAL_AXIS_MODE: mode });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /GAS_EXPERIMENTAL_AXIS_MODE/);
+  }
+});
+
 test("AXIS experiment cannot fall back to host AXIS with a filtered environment", async () => {
   const { runInSandbox } = await import("../gateway/tool_plane/axis.js");
   for (const mode of ["per_lease", "none"]) {

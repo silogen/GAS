@@ -11,6 +11,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -69,17 +70,18 @@ function emulatedHelper(stateRoot) {
     const disk = join(disks, id);
     mkdirSync(disk);
     return {
-      handle: { sandbox_id: id },
+      handle: { ...perCallPin, sandbox_id: id },
       // The microVM backend's name, so a high_assurance default (Windows) takes it too.
-      bindInfo: () => ({ sandbox_id: id, backend: "openvmm", assurance: "high", boot_ms: 1, enforcing: true }),
+      bindInfo: () => ({ ...perCallPin, sandbox_id: id, backend: "openvmm", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => {
         calls.push({ op: "import", path });
         cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true });
       },
-      exec: async ({ command, cwd }) => {
+      exec: async ({ command, cwd, leaseId, policy }) => {
         calls.push({ op: "exec", cwd, command });
-        return run(command, join(disk, cwd));
+        return { ...perCallEvidence(leaseId, policy), ...await run(command, join(disk, cwd)) };
       },
+      releaseLease: async (leaseId) => calls.push({ op: "release_lease", leaseId }),
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", path });
         const host = join(stateRoot, path);

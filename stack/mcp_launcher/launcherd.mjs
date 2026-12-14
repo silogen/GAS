@@ -558,6 +558,9 @@ if (invokedAsMain()) {
   const path = process.env.MCP_LAUNCHER_CONFIG || "/etc/gas-mcp/launcher.json";
   let launcher;
   try {
+    if (Object.hasOwn(process.env, "GAS_EXPERIMENTAL_AXIS_MODE")) {
+      throw new Error("GAS_EXPERIMENTAL_AXIS_MODE is not supported by the installed MCP launcher");
+    }
     if (process.getuid?.() !== 0) throw new Error("the launcher runs as root (install_mcp_launcher.sh)");
     const cfg = checkConfig(JSON.parse(readFileSync(path, "utf8")));
     const token = readFileSync(cfg.token_file, "utf8").trim();

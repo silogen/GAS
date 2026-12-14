@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { setEntries, stageSet } from "../../../shared/developer_skills.js";
+import { perCallPin, perCallEvidence } from "../../../shared/testing/sandbox_evidence.js";
 import { treeDigest } from "../../../shared/skills.js";
 import {
   DEFAULT_IDLE_CLOSE_MS,
@@ -55,15 +56,16 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
-      handle: { sandbox_id: id, image: { ...(skillsDigest ? { skills_digest: skillsDigest } : {}), ...image } },
-      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
+      handle: { ...perCallPin, sandbox_id: id, image: { ...(skillsDigest ? { skills_digest: skillsDigest } : {}), ...image } },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
       startHarness: async (spec) => {
         calls.push(["start_harness", spec?.argv?.[0], spec?.wait]);
         calls.harnessSpecs.push(spec);
         return { pid: 9, uid: 10000, waited: Boolean(spec?.wait), exit_code: spec?.wait ? 0 : null, stdout: "", stderr: "" };
       },
-      exec: async ({ command, cwd, policy, limits, stablePath }) => {
+      exec: async ({ command, cwd, leaseId, policy, limits, stablePath }) => {
+        assert.equal(leaseId, cwd);
         calls.push(["exec", id, command, cwd, policy]);
         calls.execLimits.push(limits);
         calls.execStable.push(stablePath);
@@ -72,11 +74,12 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
           if (failExec instanceof Error) throw failExec;
           if (failExec) throw new SandboxError(failExec, "gone");
-          return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
+          return { ...perCallEvidence(leaseId, policy, enforcing), code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
         } finally {
           running--;
         }
       },
+      releaseLease: async (leaseId) => calls.push(["release_lease", id, leaseId]),
       syncBack: async ({ path: p, keep }) => {
         calls.push(["sync_back", id, p, keep.join(",")]);
         if (failSync instanceof SandboxError) throw failSync;
