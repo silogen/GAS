@@ -354,9 +354,9 @@ server.tool(
       .union([z.number(), z.string()])
       .optional()
       .describe(
-        `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
-          "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
-          "Not a label and not a lease id.",
+        `Leave it out to act with this turn's own authority. Give a catalog row's role_id ordinal or its exact label (${roleHelp || "authored catalog"}) ` +
+          "only to act as that row: a row this turn holds runs under that row's lease, on its own copy of the files; " +
+          "a row it does not hold runs under this turn's narrowest lease instead. Not a lease id.",
       ),
   },
   async ({ command, authority }, extra) => {

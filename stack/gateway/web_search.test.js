@@ -100,7 +100,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withSearch(fn, { queries = "allow", limits = null, approver: withApprover = false, key = true, search = true, answer, env: extra = {} } = {}) {
+async function withSearch(fn, { queries = "allow", limits = null, approver: withApprover = false, key = true, search = true, catalog = null, answer, env: extra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "websearch-"));
   const held = {};
   try {
@@ -111,7 +111,7 @@ async function withSearch(fn, { queries = "allow", limits = null, approver: with
     const provider = (held.provider = await startProvider(answer));
     const item = { audience: "search", provider: provider.url, format: "brave", queries, ...(limits ? { limits } : {}) };
     const catalogPath = join(dir, "catalog.json");
-    await writeFile(catalogPath, JSON.stringify(catalogFor(search ? item : null)));
+    await writeFile(catalogPath, JSON.stringify(catalog ? catalog(item) : catalogFor(search ? item : null)));
     const keyFile = join(dir, "search.key");
     await writeFile(keyFile, "test-search-key\n");
     const env = {
@@ -148,7 +148,7 @@ async function withSearch(fn, { queries = "allow", limits = null, approver: with
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: "Bearer test-token" } } }),
     );
-    const searchFor = (query) => client.callTool({ name: "web_search", arguments: { query } });
+    const searchFor = (query, args = {}) => client.callTool({ name: "web_search", arguments: { query, ...args } });
     const text = (res) => res.content.map((b) => b.text).join("");
     const rows = (event) => {
       const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -241,6 +241,38 @@ test("a query from an untainted research turn goes to the provider with the gate
     assert.match(done.search.result_digest, /^sha256:/);
     assert.doesNotMatch(JSON.stringify(done), /concurrent code/, "the ledger keeps the results' links and digest, not their text");
   });
+});
+
+test("a query goes to the least privileged row whose own limits take it: a row whose query_chars it passes is passed over, not chosen and refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "websearch-route-"));
+  try {
+    const path = join(dir, "jev.json");
+    const noul = { Investigation: 0.1, Brief: 0.9, Deep: 0.95 };
+    await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+    const catalog = (item) => ({
+      source: "test",
+      rows: [
+        { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+        { role_id: 1, label: "Brief", description: "Look things up.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [{ ...item, limits: { query_chars: 20 } }] },
+        { role_id: 2, label: "Deep", description: "Dig into things.", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [item] },
+      ],
+    });
+    await withSearch(async ({ search, text, rows, turn, provider }) => {
+      await turn("look up and dig into asyncio");
+      assert.equal((await search("asyncio gather")).isError ?? false, false);
+      assert.deepEqual(rows("axis.search").at(-1).search.route, { by: "routed", label: "Brief" }, "a short query: the ReadOnly row");
+      assert.equal((await search("asyncio gather timeout cancellation")).isError ?? false, false);
+      assert.deepEqual(rows("axis.search").at(-1).search.route, { by: "turn", label: "Deep" }, "past Brief's query_chars: the row that takes it");
+      assert.equal(provider.seen.length, 2);
+      const named = await search("asyncio gather timeout cancellation", { authority: "Brief" });
+      assert.equal(named.isError, true, "a row named is held to its own limits");
+      assert.equal(provider.seen.length, 2);
+      assert.equal(text(await search("asyncio", { authority: "2" })), FIRST_RESULT);
+      assert.deepEqual(rows("axis.search").at(-1).search.route, { by: "named", label: "Deep" }, "digits no row is labelled: the role_id");
+    }, { catalog, env: { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a turn whose catalog rows name no search provider sends nothing", async () => {

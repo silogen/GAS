@@ -7,10 +7,15 @@
 // to a URL on a site the turn's catalog row names. No credentials and no
 // cookies. Each redirect is checked again from the first step.
 //
-//   lease     the turn's lease, never a sibling's, carries a
-//             `web` egress item (shared/web_fetch.js). None: no fetch.
-//             The same lease must still hold the same item once the checks
-//             and the approver have answered, or nothing is sent.
+//   lease     a lease of the turn carrying a `web` egress item
+//             (shared/web_fetch.js): the row the call names, else the least
+//             privileged lease whose item lists the URL, or, when none
+//             does, that holds one (shared/route.js). It may be a sibling's
+//             beside a turn that runs code; the page is screened, and
+//             taints, as any page is and does. None: no fetch. Two leases neither
+//             below the other: the call names a row. The same lease must
+//             still hold the same item once the checks and the approver
+//             have answered, or nothing is sent.
 //   red       a URL that is empty, longer than the row allows, not https
 //             (plain http only to this machine), an IP, credentials, a
 //             credential of a shape GAS knows (escapes decoded), a control
@@ -90,6 +95,10 @@ const REFUSALS = {
   not_approved: "the approver did not approve the page",
   lease_changed: "the lease it was asked under ended or changed while it waited",
   too_many_redirects: "the page redirected more times than this row allows",
+  name_a_row: "more than one row of this turn may fetch it and none is the least privileged; name one with authority",
+  unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
+  row_not_held: "this turn holds no lease for that row that names sites to fetch",
 };
 
 /** The same lease, still active, holding the same web item. */
@@ -177,13 +186,15 @@ export function catalogNamesWeb(catalog) {
 /**
  * @param {{ env?: object, catalog?: object|null,
  *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
- *   grantOf?: () => ({ lease_id: string, item: object }|null),
+ *   grantOf?: (asked: { url: string, authority?: number|string }) =>
+ *     ({ lease_id: string, item: object, route?: object }|{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
  *   onTrusted?: (digest: string, origin: string) => void,
  *   log?: Function, fetchImpl?: Function }} args
  *   consult defaults to the DefenseClaw consult the screen uses; grantOf
- *   returns the web item the current turn holds and the lease holding it.
+ *   returns the web item a fetch of that URL acts under, the lease holding
+ *   it and how it was chosen, or why none is chosen.
  *   onTrusted is told the digest of each result that should not taint by
  *   origin, and why (TRUSTED_ORIGIN): a page from a trusted prefix, as
  *   returned, or GAS's own words, which the screen does not consult.
@@ -258,7 +269,7 @@ export function createWebFetch({
     return { approval_id: approval.approval_id, held_for: holds, decision: d.decision, approver: d.approver ?? null };
   }
 
-  async function admit(record, href, grant, trace) {
+  async function admit(record, href, grant, trace, asked) {
     const red = urlRefusal(href, fetchLimits(grant.item));
     if (red) return refuse(record, red);
     if (urlClass(href, grant.item) !== "green") return refuse(record, "not_listed");
@@ -282,7 +293,7 @@ export function createWebFetch({
       record.approval = await askApprover(record, holds, approverUrl(href));
       if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     }
-    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
+    if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
     return null;
   }
 
@@ -340,24 +351,28 @@ export function createWebFetch({
   }
 
   /** `toolUseId` is the harness's id for the call; `trace` its turn's. */
-  async function call({ url, start } = {}, { toolUseId = null, trace = null } = {}) {
+  async function call({ url, start, authority } = {}, { toolUseId = null, trace = null } = {}) {
     const paging = start !== undefined && start !== null;
     if (paging && (!Number.isInteger(start) || start < 0)) {
       return ownWords("[web_fetch start must be a whole number, 0 or more.]");
     }
     const raw = typeof url === "string" ? url : "";
-    const grant = grantOf();
+    const asked = { url: raw, authority };
+    const routed = grantOf(asked);
+    const grant = routed?.refused ? null : routed;
     const limits = fetchLimits(grant?.item);
     const record = {
       tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
       tainted: isTainted(),
       lease_id: grant?.lease_id ?? null,
+      ...(grant?.route ? { route: grant.route } : {}),
       url_redacted: recordedUrl(raw),
       url_digest: ingressDigest(raw),
       url_chars: raw.length,
       reasons: [],
       rule_ids: [],
     };
+    if (routed?.refused) return refuse(record, routed.refused);
     if (!grant) return refuse(record, "no_fetch");
     const firstRed = urlRefusal(raw, limits);
     if (firstRed) return refuse(record, firstRed);
@@ -379,7 +394,7 @@ export function createWebFetch({
     const hops = [];
     const hopHosts = () => hops.map((h) => ({ from_host: new URL(h.from).host, to_host: new URL(h.to).host, status: h.status }));
     try {
-      const refused = await admit(record, startHref, grant, trace);
+      const refused = await admit(record, startHref, grant, trace, asked);
       if (refused) return refused;
       leaves = true;
       record.host = new URL(startHref).host;
@@ -417,7 +432,7 @@ export function createWebFetch({
           record.host = new URL(href).host;
           record.url_redacted = recordedUrl(href);
           record.url_digest = ingressDigest(href);
-          const hopRefused = await admit(record, href, grant, trace);
+          const hopRefused = await admit(record, href, grant, trace, asked);
           if (hopRefused) return hopRefused;
         }
         if (!res.ok) throw new FetchFailure(`the server answered HTTP ${res.status}`);

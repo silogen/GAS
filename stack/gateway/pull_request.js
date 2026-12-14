@@ -33,6 +33,10 @@ const REFUSALS = {
   not_approved: "the approver did not approve the pull request",
   lease_changed: "the lease it was asked under ended or changed while it waited",
   no_proxy: "the credential proxy is not configured, so nothing can open it",
+  name_a_row: "more than one row of this turn may open pull requests and none is the least privileged; name one with authority",
+  unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
+  row_not_held: "this turn holds no lease for that row that grants pull requests",
 };
 
 const FAILURES = {
@@ -47,13 +51,17 @@ function sameGrant(asked, now) {
 
 /**
  * @param {{ catalog?: object|null, approver?: object|null,
- *   grantOf?: () => ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null }|null),
+ *   grantOf?: (asked: { authority?: number|string, head?: string, base?: string }) =>
+ *     ({ lease_id: string, item: object, envelope: string, egress: object[], label: string|null, approver_rule: string|null, route?: object }
+ *       |{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (record: object, phase?: "intent"|"result") => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
  *   open?: ((ask: object) => Promise<object>)|null,
  *   lastPush?: (where: { repo: string, ref: string }) => string|null, log?: Function }} args
- *   grantOf returns the github item that grants pull requests on a lease
- *   this turn holds, with that lease's catalog row; open asks the
+ *   grantOf returns the github item that grants pull requests on the lease
+ *   of this turn a call acts on (the row it names, else the least
+ *   privileged that holds one and takes `head` into `base`; the same for
+ *   the same `asked` while the leases stand), with that lease's catalog row; open asks the
  *   credential proxy to open an approved pull request; lastPush names the
  *   commit this session's last push that landed on that branch put there,
  *   which a call without head_sha takes.
@@ -106,17 +114,21 @@ export function createPullRequestTool({
     return approval.approval_id;
   }
 
-  async function call({ head, head_sha, base, title, body = "" }, { toolUseId = null } = {}) {
+  async function call({ head, head_sha, base, title, body = "", authority }, { toolUseId = null } = {}) {
     const started = Date.now();
-    const grant = grantOf();
+    const asked = { authority, head, base };
+    const routed = grantOf(asked);
+    const grant = routed?.refused ? null : routed;
     const record = {
       tool_use_id: toolUseId,
       lease_id: grant?.lease_id ?? null,
+      ...(grant?.route ? { route: grant.route } : {}),
       head: typeof head === "string" ? head.slice(0, 200) : null,
       head_sha: typeof head_sha === "string" ? head_sha.slice(0, 64) : null,
       title_chars: typeof title === "string" ? title.length : 0,
       body_chars: typeof body === "string" ? body.length : 0,
     };
+    if (routed?.refused) return refuse(record, routed.refused);
     if (!grant) return refuse(record, "no_grant");
     if (grant.envelope !== "WriteCapable") return refuse(record, "not_write_capable");
     const dest = pullRequestDest(grant.item);
@@ -137,7 +149,7 @@ export function createPullRequestTool({
     record.digest = pr.digest;
     const approval_id = await askApprover(record, grant, pr);
     if (record.approval.decision !== "approved") return refuse(record, "not_approved");
-    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
+    if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
     emit({ ...record, decision: "approved" }, "intent");
     const out = await open({ approval_id, repo: pr.repo, base: pr.base, head: pr.head, head_sha: pr.head_sha, title: pr.title, body: pr.body });
     const latency_ms = Date.now() - started;

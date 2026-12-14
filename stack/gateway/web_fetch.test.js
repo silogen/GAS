@@ -92,7 +92,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, answer, env: extra = {} } = {}) {
+async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, shipped = null, catalog = null, answer, env: extra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
   const held = {};
   try {
@@ -109,7 +109,7 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       ...(limits ? { limits } : {}),
     };
     const catalogPath = shipped ? shippedCatalogPath(shipped) : join(dir, "catalog.json");
-    if (!shipped) await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
+    if (!shipped) await writeFile(catalogPath, JSON.stringify(catalog ? catalog(item) : catalogFor(web ? item : null)));
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_WORKSPACE: dir,
@@ -143,7 +143,7 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: "Bearer test-token" } } }),
     );
-    const fetchPage = (url) => client.callTool({ name: "web_fetch", arguments: { url } });
+    const fetchPage = (url, args = {}) => client.callTool({ name: "web_fetch", arguments: { url, ...args } });
     const text = (res) => res.content.map((b) => b.text).join("");
     const rows = (event) => {
       const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -213,7 +213,7 @@ test("a gateway on either shipped catalog offers web_fetch", async () => {
   }
 });
 
-test("on the interactive catalog a turn that is both Development and Research either runs code or fetches, not both", async () => {
+test("on the interactive catalog a turn that is both Development and Research runs code on its own lease and fetches on Research's ReadOnly one", async () => {
   const dir = await mkdtemp(join(tmpdir(), "webfetch-both-"));
   try {
     const replay = async (development, research) => {
@@ -222,22 +222,140 @@ test("on the interactive catalog a turn that is both Development and Research ei
       await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
       return { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path };
     };
-    const unlisted = /no catalog row of this turn names sites/;
-    await withFetch(async ({ gw, turn, fetchPage, text, site }) => {
+    const unlisted = /that site is not one this row names/;
+    await withFetch(async ({ gw, turn, fetchPage, text, site, rows }) => {
       await turn("fix the bug in src/app.py and check the python documentation for asyncio");
-      assert.equal((await gw.runTool("echo hi")).event.envelope, "ExecuteLocal");
-      assert.match(text(await fetchPage(`${site.origin}/x`)), unlisted, "Development leads: no web item");
+      const ran = (await gw.runTool("echo hi")).event;
+      assert.equal(ran.envelope, "ExecuteLocal");
+      assert.match(text(await fetchPage(`${site.origin}/x`)), unlisted, "Development leads: the fetch goes to Research's web item");
+      const done = rows("axis.fetch").at(-1).fetch;
+      assert.deepEqual(done.route, { by: "routed", label: "Research" });
+      assert.notEqual(done.lease_id, ran.lease_id, "not the lease that runs code");
+      const [admit] = rows("axis.catalog.admit").slice(-1);
+      const research = admit.authorities.find((a) => a.label === "Research");
+      assert.equal(done.lease_id, research.lease_id);
+      assert.equal(research.envelope, "ReadOnly");
     }, { shipped: "interactive", env: await replay(0.95, 0.9) });
-    await withFetch(async ({ gw, turn, fetchPage, text, site }) => {
+    await withFetch(async ({ gw, turn, fetchPage, text, site, rows }) => {
       await turn("read the python documentation for asyncio and fix the bug in src/app.py");
-      assert.equal((await gw.runTool("echo hi")).event.envelope, "ReadOnly");
-      assert.match(text(await fetchPage(`${site.origin}/x`)), /that site is not one this row names/, "Research leads: its web item, ReadOnly");
+      const ran = (await gw.runTool("echo hi")).event;
+      assert.equal(ran.envelope, "ReadOnly");
+      assert.match(text(await fetchPage(`${site.origin}/x`)), unlisted, "Research leads: its own web item, ReadOnly");
+      const done = rows("axis.fetch").at(-1).fetch;
+      assert.deepEqual(done.route, { by: "turn", label: "Research" });
+      assert.equal(done.lease_id, ran.lease_id);
     }, { shipped: "interactive", env: await replay(0.9, 0.95) });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
+
+test("two rows of a turn that may fetch a URL, neither below the other: the fetch names one, by label or role_id", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-name-"));
+  try {
+    const path = join(dir, "jev.json");
+    const noul = { Investigation: 0.1, Docs: 0.95, Reference: 0.9 };
+    await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+    const catalog = (item) => ({
+      source: "test",
+      rows: [
+        { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+        { role_id: 1, label: "Docs", description: "Read documentation.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [item] },
+        // The same sites, more pages: neither item holds the other.
+        { role_id: 2, label: "Reference", description: "Read references.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [{ ...item, limits: { per_session: 3 } }] },
+      ],
+    });
+    await withFetch(async ({ turn, fetchPage, text, rows, site }) => {
+      await turn("read the docs and the reference");
+      const url = `${site.origin}/library/asyncio.html`;
+      const unnamed = await fetchPage(url);
+      assert.equal(unnamed.isError, true);
+      assert.match(text(unnamed), /none is the least privileged; name one with authority/);
+      assert.equal(site.seen.length, 0, "nothing was sent");
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["name_a_row"]);
+
+      const byLabel = await fetchPage(url, { authority: "Reference" });
+      assert.equal(text(byLabel), PAGE);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.route, { by: "named", label: "Reference" });
+      const byOrdinal = await fetchPage(url, { authority: 1 });
+      assert.equal(text(byOrdinal), PAGE);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.route, { by: "named", label: "Docs" });
+      assert.notEqual(rows("axis.fetch").at(-1).fetch.lease_id, rows("axis.fetch").at(-2).fetch.lease_id);
+
+      assert.match(text(await fetchPage(url, { authority: "docs" })), /authority names no row of this catalog/);
+      assert.match(text(await fetchPage(url, { authority: "Investigation" })), /holds no lease for that row that names sites/);
+      assert.equal(site.seen.length, 2);
+    }, { catalog, env: { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("authority in digits that are also another row's label is refused, not read either way; the number, or the role_id no row is labelled, names its row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-digits-"));
+  try {
+    const path = join(dir, "jev.json");
+    const noul = { Investigation: 0.1, 2: 0.95, Reference: 0.9 };
+    await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+    const catalog = (item) => ({
+      source: "test",
+      rows: [
+        { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+        { role_id: 1, label: "2", description: "Read documentation.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [item] },
+        { role_id: 2, label: "Reference", description: "Read references.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [{ ...item, limits: { per_session: 3 } }] },
+      ],
+    });
+    await withFetch(async ({ turn, fetchPage, text, rows, site }) => {
+      await turn("read the docs and the reference");
+      const url = `${site.origin}/library/asyncio.html`;
+      const ambiguous = await fetchPage(url, { authority: "2" });
+      assert.equal(ambiguous.isError, true);
+      assert.match(text(ambiguous), /reads as a role_id and is another row's label/);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["ambiguous_row"]);
+      assert.equal(site.seen.length, 0, "nothing was sent");
+
+      assert.equal(text(await fetchPage(url, { authority: 2 })), PAGE);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.route, { by: "named", label: "Reference" }, "a number is a role_id");
+      assert.equal(text(await fetchPage(url, { authority: "1" })), PAGE);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.route, { by: "named", label: "2" }, "digits no other row is labelled: the role_id");
+    }, { catalog, env: { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Pull requests are routed by the same gateway code, which this file's harness runs.
+test("a pull request goes to the row whose branches take it, before rows are ranked: not refused for another row's refs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pr-route-"));
+  try {
+    const path = join(dir, "jev.json");
+    const noul = { Investigation: 0.1, Agents: 0.95, Fixes: 0.9 };
+    await writeFile(path, JSON.stringify({ live: false, threshold: 0.7, questions: Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }])) }));
+    const github = (refs) => ({ audience: "github", scopes: ["repo.push", "repo.pull_request"], repo: "octocat/hello", remote: "origin", ref: "main", refs, repository_id: 1 });
+    const catalog = () => ({
+      source: "test",
+      rows: [
+        { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+        { role_id: 1, label: "Agents", description: "Ship agent branches.", envelope: "WriteCapable", project: "local", approval: "allow", egress: [github("agent/feat/*")] },
+        { role_id: 2, label: "Fixes", description: "Ship fix branches.", envelope: "WriteCapable", project: "local", approval: "allow", egress: [github("agent/fix/*")] },
+      ],
+    });
+    await withFetch(async ({ client, turn, text, rows }) => {
+      await turn("ship the agent branch and the fix branch");
+      const open = (head, extra = {}) => client.callTool({ name: "open_pull_request", arguments: { head, title: "fix(x): one thing", ...extra } });
+      const last = () => rows("axis.pull_request").at(-1).pull_request;
+      assert.match(text(await open("agent/fix/42")), /GAS has not pushed that branch/);
+      assert.deepEqual([last().reason, last().route], ["not_pushed", { by: "routed", label: "Fixes" }], "Fixes takes agent/fix/*, though Agents is the turn's");
+      assert.match(text(await open("agent/feat/42")), /GAS has not pushed that branch/);
+      assert.deepEqual([last().reason, last().route], ["not_pushed", { by: "turn", label: "Agents" }]);
+      assert.match(text(await open("agent/fix/42", { authority: "Agents" })), /comes only from a branch under the row's refs pattern/, "a row named is held to its own refs");
+      assert.match(text(await open("agent/other/42")), /none is the least privileged; name one with authority/, "no row takes it: ranked as before");
+    }, { catalog, env: { GAS_SELECTOR: "", AXIS_JEV_REPLAY: path, GATEWAY_APPROVER: "bob" } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("a turn whose catalog rows name no sites sends nothing", async () => {
   await withFetch(async ({ fetchPage, text, rows, turn, site }) => {

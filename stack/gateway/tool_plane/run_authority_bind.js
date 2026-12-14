@@ -5,7 +5,7 @@
 // Bind a catalog child for one run call, then restore the process holder.
 // Mismatch is recorded before bind. Never throws out of resolve.
 
-import { resolveRunAuthority } from "../../shared/run_authority.js";
+import { resolveRunAuthority, routeOfResolved } from "../../shared/run_authority.js";
 import { buildAuthorityMismatch } from "./sqlite_events.js";
 
 function leaseGetOf(sink) {
@@ -32,6 +32,10 @@ export async function withCatalogBind(
   if (resolved.mismatch && typeof sink?.emit === "function") {
     sink.emit(buildAuthorityMismatch(identity, { seq, ...resolved.mismatch }));
   }
+  // The call's axis.toolcall records how it came to its lease. `identity` is
+  // this call's own (identity.forCall), and a command left running records
+  // after this returns, so it is not restored.
+  identity.route = routeOfResolved(resolved);
   if (!resolved.bind || !resolved.lease?.lease_id) {
     return fn({ resolved, bound: false });
   }
