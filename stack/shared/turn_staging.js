@@ -414,12 +414,14 @@ export function createStagingStore({ root, work, now = Date.now }) {
 
   /** The head, first taken from `dir` (a lease's copy of the work): its
    *  selected files, at generation 0, without what its .gitignore leaves
-   *  out. Returns the head. */
-  function initHead(dir) {
+   *  out, except `held`: the paths the developer brought in, which the
+   *  checkout's baseline holds, so a head without one would delete it on the
+   *  first pull. Returns the head. */
+  function initHead(dir, { held = [] } = {}) {
     return withLock(() => {
       const had = head();
       if (had) return had;
-      const ign = gitignoreFor(readSmallFile(join(dir, ".gitignore")));
+      const ign = gitignoreFor(readSmallFile(join(dir, ".gitignore")), held);
       const files = {};
       const walk = (rel) => {
         const abs = rel ? join(dir, rel) : dir;

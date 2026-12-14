@@ -87,6 +87,22 @@ test("the head leaves out what the work's .gitignore does; a lease's edit of it 
   assert.equal(later["src/b.rs"], undefined, "a new one under src/ is left out once that .gitignore is the head's");
 });
 
+test("a path the developer brought in stays on the first head whatever the .gitignore says, and stays in later scans", async (t) => {
+  const { lease, store } = world(t);
+  const l1 = lease("l1", { ".gitignore": "*.log\ntarget/\n", "samples/sample.log": "tracked\n", "target/fixture.bin": "f\n", "src/a.rs": "a\n", "node_modules/x.js": "m\n" });
+  write(l1, "run.log", "made since\n");
+  const head = store.initHead(l1, { held: [".gitignore", "samples/sample.log", "target/fixture.bin", "src/a.rs", "node_modules/x.js"] });
+  assert.deepEqual(
+    Object.keys(head.files).sort(),
+    [".gitignore", "samples/sample.log", "src/a.rs", "target/fixture.bin"],
+    "brought in: kept; made since: left out; a fixed exclusion stays one",
+  );
+  write(l1, "samples/other.log", "new\n");
+  const scan = await scanSelected(l1, new Map(), store.ignore());
+  assert.ok(scan["samples/sample.log"] && scan["target/fixture.bin"], "the head's own files are never ignored");
+  assert.equal(scan["samples/other.log"], undefined, "a new matching file is");
+});
+
 test("a rescan sees an edit whose mtime was set back, the same size", async (t) => {
   const { lease } = world(t);
   const l1 = lease("l1", { "a.txt": "one\n" });

@@ -545,6 +545,7 @@ export function createUnifiedGateway({
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
+          approverRule: (rows) => approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
           developerDecides: !isProduction(env),
@@ -2210,7 +2211,7 @@ export function createUnifiedGateway({
       },
       // The narrowest of the rows that committed into it: a row that says
       // approver: approvers keeps its release from the developer.
-      approver_rule: approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
+      approver_rule: ask.approver_rule ?? approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
       requester: requester(),
       taint: isTainted() ? taintSummary(identity.taint) : (ask.mark ?? null),
       changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },

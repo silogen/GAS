@@ -9,8 +9,9 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { createStagingPlane } from "./staging_plane.js";
+import { fileFacts, planPull } from "../shared/project_tree.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, developerDecides = false } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -56,6 +57,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
         }
       : null,
     ...(onApproved ? { onApproved } : {}),
+    ...(approverRule ? { approverRule } : {}),
     developerDecides,
     record: (kind, fields) => events.push([kind, fields]),
   });
@@ -80,6 +82,25 @@ const headText = (head, rel) => {
   const f = head?.files[rel];
   return f ? readFileSync(head.objectPath(f.sha256), "utf8") : null;
 };
+
+test("a file the developer brought in that the .gitignore matches stays on the first head, so the first pull removes nothing", async (t) => {
+  const w = world(t, { leases: { D: DEV } });
+  const brought = { ".gitignore": "*.log\n", "samples/sample.log": "tracked\n", "src/a.txt": "a\n" };
+  const checkout = join(w.stateRoot, "..", "checkout");
+  for (const [rel, text] of Object.entries(brought)) {
+    w.write("w1", rel, text);
+    w.write("D", rel, text);
+    mkdirSync(dirname(join(checkout, rel)), { recursive: true });
+    writeFileSync(join(checkout, rel), text);
+  }
+  w.write("D", "made.log", "made in the lease\n");
+  assert.equal(await w.plane.beforeCall("D"), null);
+  const head = w.plane.head("w1");
+  assert.deepEqual(Object.keys(head.files).sort(), [".gitignore", "samples/sample.log", "src/a.txt"]);
+  const baseline = Object.fromEntries(Object.keys(brought).map((rel) => [rel, fileFacts(join(checkout, rel))]));
+  const plan = planPull({ checkout, remote: head.files, baseline });
+  assert.deepEqual([plan.write, plan.remove, plan.conflicts], [[], [], []], "the head agrees with what came in");
+});
 
 const DEV = { project: "publish", envelope: "ExecuteLocal", label: "Development" };
 const TEST = { project: "local", envelope: "ExecuteLocal", label: "Testing" };
@@ -187,6 +208,37 @@ test("a local call whose files did not come back is undone before that lease's n
   assert.equal(await w.plane.beforeCall("T"), null);
   assert.equal(w.read("T", "a.txt"), "a\n");
   assert.equal(w.plane.status().backups.length, 1);
+});
+
+test("an undo still owed is done before the lease is brought up to another staging, whether the old one was parked or discarded", async (t) => {
+  for (const how of ["parked", "discarded"]) {
+    const live = new Set();
+    let ok = true;
+    const w = world(t, { leases: { D: DEV, T: TEST }, live, sync: () => (ok ? { ok: true } : { ok: false, reason: "export_escape" }) });
+    w.write("D", "a.txt", "a\n");
+    w.write("T", "a.txt", "a\n");
+    await w.plane.beforeCall("D");
+    w.write("D", "b.txt", "from dev\n");
+    await w.plane.afterCall("D");
+    await w.plane.beforeCall("T");
+    live.add("T");
+    ok = false;
+    w.write("T", "a.txt", "edited\n");
+    assert.match(await w.plane.afterCall("T"), /is undone before this lease's next call/);
+    const [old] = w.plane.status().stagings;
+    if (how === "parked") w.plane.sessionEnding();
+    else assert.equal(w.plane.discard(old.id).outcome, "discarded");
+    ok = true;
+    live.delete("T");
+    assert.equal(await w.plane.beforeCall("T"), null, how);
+    assert.equal(w.read("T", "a.txt"), "a\n", `${how}: the local edit was undone, not carried into the new staging`);
+    const open = w.plane.status().stagings.find((s) => s.open_here);
+    assert.ok(open && open.id !== old.id, `${how}: a new staging`);
+    assert.deepEqual(open.files, [], `${how}: nothing of the local edit is in it`);
+    const [backup] = w.plane.status().backups.filter((b) => b.kind === "undo");
+    assert.deepEqual([backup?.files, backup?.staging_id], [["a.txt"], how === "parked" ? old.id : open.id], how);
+    assert.equal(w.events.filter(([k, f]) => k === "undo" && f.via).length, 1, `${how}: undone once`);
+  }
 });
 
 test("restore: a backup into this turn's staging under a publish row, refused where the staging moved, carrying taint", async (t) => {
@@ -428,6 +480,63 @@ test("under dev, with no approver, a held release waits for the developer at the
   assert.deepEqual([rel.approved_by, rel.approved_role, rel.changes_digest], ["alice", "developer", shown.digest]);
   assert.match(w.plane.tell(""), /\[staging\] the developer alice approved release .*now the work's head \(generation 1\)/);
   assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" }).outcome, "not_held", "once");
+});
+
+test("a held release is decided only under the taint and approver rule it was asked under; under another it lands nothing and clears nothing", async (t) => {
+  const cleared = [];
+  let rule = "self";
+  const w = await markedWorld(t, { approverRule: () => rule, onApproved: (e) => (cleared.push(e.approval_id), { cleared: true }) });
+  await w.plane.release("D");
+  assert.equal(w.asked[0].ask.approver_rule, "self", "the approver is told the rule it is asked under");
+
+  w.taint({ taint_id: "t2", generation: 1, reasons: ["web_fetch"] });
+  const tainted = w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "requester" });
+  assert.deepEqual([tainted.outcome, tainted.changed], ["decision_stale", "taint"]);
+  assert.match(w.plane.tell(""), /the session's taint changed after it was asked \(decision_stale\): nothing was released\. Call release again/);
+
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 2, "asked again under the taint as it is now");
+  w.taint({ taint_id: "t2", generation: 2, reasons: ["web_fetch", "web_search"] });
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 3, "more taint since: not the same hold, asked again");
+  assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice" }).outcome, "superseded");
+
+  rule = "approvers";
+  const ruled = w.asked[2].decide({ decision: "approved", approver: "alice", approver_role: "requester" });
+  assert.deepEqual([ruled.outcome, ruled.changed], ["decision_stale", "approver_rule"]);
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.deepEqual(cleared, [], "no stale decision cleared the session's taint");
+
+  await w.plane.release("D");
+  const { ask, decide } = w.asked[3];
+  assert.equal(ask.approver_rule, "approvers");
+  assert.equal(decide({ decision: "approved", approver: "bob" }).outcome, "released");
+  assert.deepEqual(cleared, [ask.approval_id], "only the decision taken under the taint it clears");
+  assert.deepEqual(w.events.filter(([k]) => k === "release_refused").map(([, f]) => f.reason), ["decision_stale", "decision_stale"]);
+});
+
+test("under dev the session door gives every file's whole diff of a held release whose overview is clipped", async (t) => {
+  const w = world(t, { leases: { D: DEV }, developerDecides: true });
+  const lines = (tag) => Array.from({ length: 1200 }, (_, i) => `${tag} line ${i}`).join("\n") + "\n";
+  for (const f of ["a.txt", "b.txt", "c.txt"]) w.write("D", f, lines("old"));
+  await w.plane.beforeCall("D");
+  w.taint({ taint_id: "t1", generation: 1, reasons: ["web_fetch"] });
+  for (const f of ["a.txt", "b.txt", "c.txt"]) w.write("D", f, lines(`new ${f}`));
+  await w.plane.afterCall("D");
+  w.taint(null);
+  await w.plane.release("D");
+  const id = w.plane.status().stagings[0].id;
+  const shown = w.plane.showRelease(id);
+  assert.equal(shown.clipped, true);
+  assert.doesNotMatch(shown.diff, /\+new c\.txt line 1199/, "the overview leaves the last file out");
+  assert.match(shown.text, new RegExp(`clipped: read every file's whole diff with project show ${id} --all \\(or --file PATH\\) before approving`));
+  for (const f of shown.files) {
+    const one = w.plane.showRelease(id, { file: f });
+    assert.deepEqual([one.outcome, one.digest, one.file.path, one.file.shown], ["held", shown.digest, f, "whole"], "every line changed: the file as it is now");
+    assert.match(one.file.body, new RegExp(`\\+new ${f.replace(".", "\\.")} line 1199\\n`), `${f}: whole`);
+  }
+  assert.equal(w.plane.showRelease(id, { file: "nope.txt" }).outcome, "no_file");
+  assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" }).outcome, "released");
 });
 
 test("under dev the developer denies a held release at the door; under production the door decides nothing and no approver refuses it", async (t) => {

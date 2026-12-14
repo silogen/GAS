@@ -486,7 +486,9 @@ changed into the staging; a path the staging changed since that lease's copy
 was brought up refuses the commit, and the lease's versions are kept as a
 backup. A call on a lease of a `local` row has its changes to the staging's
 files written back after it, and kept as a backup; files it made that the
-staging does not hold (test output, a scratch file) stay in that lease. The
+staging does not hold (test output, a scratch file) stay in that lease. When
+that lease's files did not come back from the sandbox, the undo is owed and
+done before the lease's next call, whichever staging is open by then. The
 agent's `restore` puts a backup into the staging under a `publish` row of the
 turn, unless the staging changed one of its files since, and
 `session_door.mjs project backup ID --into DIR` writes one into a new
@@ -495,7 +497,10 @@ each call, a lease is brought up to the staging: on the host, or, while it is
 live in the sandbox, through its `inbox/staging/` and a fixed program run as a
 call of that lease. Dependencies, caches, build output (`node_modules`,
 `.venv*`, `__pycache__`, top-level `build` and `dist`), credential names and
-`.gas-*` names stay in each lease. The developer pulls the work's head, which
+`.gas-*` names stay in each lease, and so does what the work's top-level
+`.gitignore` leaves out, except a file the developer brought in: the first
+head keeps every one of those, so a pull never deletes it. The developer
+pulls the work's head, which
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
@@ -510,7 +515,10 @@ approves them with the digest `show` gives; the developer may, whatever
 lease committed into the staging that says `approver: approvers` (catalog
 `schema_version` 2) keeps the release for an approver; under `dev` it is
 still the developer's. Approved, they land if the staging
-still holds exactly them (else `approval_stale`), on the head as it is then
+still holds exactly them (else `approval_stale`) and the session's taint and
+the approver rule of its rows are as they were when it was asked (else
+`decision_stale`: nothing lands, no taint clears, and the next release asks
+again), on the head as it is then
 unless one of their files changed there too (`conflict`), and the mark
 clears; denied, the staging is kept, still marked. The agent's next tool
 result says how its release was decided. Without an approver

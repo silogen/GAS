@@ -10,6 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { request } from "node:http";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -442,7 +443,7 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
     status: () => ({ root: ROOT, generation: head?.generation ?? null, stagings: [{ id: "s1", parked: true, files: ["a.txt"] }] }),
     release: (id) => (asked.push(["release", id]), id === "s1" ? { outcome: "released", generation: 2, files: ["a.txt"], text: "released" } : { outcome: "no_staging" }),
     discard: (id) => (asked.push(["discard", id]), { outcome: "discarded", files: [] }),
-    showRelease: (id) => (decisions.push(["show", id]), id === "s1" ? { outcome: "held", staging_id: id, digest: DIGEST, files: ["a.txt"], diff: "-a\n+b\n" } : { outcome: "not_held", state: "denied" }),
+    showRelease: (id, { file = null } = {}) => (decisions.push(["show", id, ...(file === null ? [] : [file])]), id !== "s1" ? { outcome: "not_held", state: "denied" } : file === null ? { outcome: "held", staging_id: id, digest: DIGEST, files: ["a.txt"], diff: "-a\n+b\n" } : file === "a.txt" ? { outcome: "held", staging_id: id, digest: DIGEST, file: { path: file, shown: "diff", body: "-a\n+b\n" } } : { outcome: "no_file", path: file }),
     decideRelease: (id, d) => {
       decisions.push([d.decision, id, d.digest ?? null, d.by]);
       if (d.decision === "approved" && d.digest !== DIGEST) return { outcome: "wrong_digest" };
@@ -537,6 +538,22 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
       await assert.rejects(projectStagingAction(door, "export", "bbig"), (e) => e.status === 413 && e.code === "too_large");
 
       assert.equal((await projectStagingAction(door, "show", "s1")).digest, DIGEST);
+      assert.equal((await projectStagingAction(door, "show", "s1", null, { file: "a.txt" })).file.body, "-a\n+b\n", "one file's whole diff");
+      await assert.rejects(projectStagingAction(door, "show", "s1", null, { file: "b.txt" }), (e) => e.status === 404 && e.code === "no_file");
+      const raw = (action, body) =>
+        new Promise((resolve, reject) => {
+          const req = request({ socketPath: door, method: "POST", path: `/session/project/staging/${action}`, headers: { "content-type": "application/json" } }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve([res.statusCode, JSON.parse(Buffer.concat(chunks).toString("utf8")).error]));
+          });
+          req.on("error", reject);
+          req.end(JSON.stringify(body));
+        });
+      const decided = decisions.length;
+      assert.deepEqual(await raw("approve", { id: "s1", digest: DIGEST, file: "a.txt" }), [400, "bad_body"], "only show takes a file");
+      assert.deepEqual(await raw("show", { id: "s1", file: "" }), [400, "bad_body"], "nor an empty one");
+      assert.equal(decisions.length, decided, "neither reached the staging");
       await assert.rejects(projectStagingAction(door, "show", "s2"), (e) => e.status === 409 && e.code === "not_held" && /it was denied/.test(e.message));
       await assert.rejects(projectStagingAction(door, "approve", "s1"), (e) => e.status === 400 && e.code === "bad_body", "approve needs a digest");
       await assert.rejects(projectStagingAction(door, "approve", "s1", `sha256:${"0".repeat(64)}`), (e) => e.status === 409 && e.code === "wrong_digest");

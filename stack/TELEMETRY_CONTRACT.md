@@ -1040,6 +1040,10 @@ started with, at most 200, `unlisted` counting the rest.
   an approval lands after; for a held release, `no_approver`, `changes_unread`,
   `denied`, `expired`, `unavailable` (the approver could not be reached),
   `approval_stale` (the staging changed after the approver was shown it),
+  `decision_stale` with `changed` (`taint`: the session's taint, by its id
+  and generation, or `approver_rule`: the approver rule of the rows that
+  committed into it, changed after it was asked; the decision lands nothing
+  and clears no taint),
   `no_staging` or `release_failed`, with `approval_id` once asked),
   `generation`, `files`, `digest`.
   An agent's `adopt` while its turn lease is not live is refused with no

@@ -94,7 +94,8 @@
 //                         Under GAS_PROFILE=dev it waits for the session's
 //                         developer too, with no approver service as well:
 //   POST /session/project/staging/show     {"id": ...}: its held release's
-//                         changes (files, counts, a clipped diff) and their digest.
+//                         changes (files, counts, a clipped diff) and their digest;
+//                         with "file": that file's whole diff (404 no_file).
 //   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
 //                         release, landing if the staging still holds exactly
 //                         those changes (approval_stale otherwise); 409
@@ -523,10 +524,11 @@ export function projectStaging(path) {
 }
 
 /** Releases (`action` "release") or discards ("discard") staging `id`,
- *  exports ("export") backup `id`, or shows ("show"), approves ("approve",
- *  with `digest`) or denies ("deny") its held release. */
-export function projectStagingAction(path, action, id, digest = null) {
-  const body = JSON.stringify(action === "approve" ? { id, digest } : { id });
+ *  exports ("export") backup `id`, or shows ("show", one `file`'s whole
+ *  diff with it), approves ("approve", with `digest`) or denies ("deny") its
+ *  held release. */
+export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
+  const body = JSON.stringify(action === "approve" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
   return projectRequest(path, {
     method: "POST",
     route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
@@ -811,19 +813,21 @@ export function createSessionDoor({
     const raw = await readBody(req, MAX_RECEIPT_BODY);
     let id = null;
     let digest = null;
+    let file = null;
     try {
-      ({ id, digest = null } = JSON.parse(raw ?? ""));
+      ({ id, digest = null, file = null } = JSON.parse(raw ?? ""));
     } catch {
       /* refused below */
     }
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
+    if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
     if (url.endsWith("/approve") && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) return reply(400, { error: "bad_body", detail: "approve takes the changes' digest" });
     const unheld = { outcome: "not_dev" };
     let r;
     try {
       if (url.endsWith("/release")) r = await project.staging.release(id);
       else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
-      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id) : unheld;
+      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file }) : unheld;
       else if (url.endsWith("/approve") || url.endsWith("/deny")) {
         r = project.staging.decideRelease
           ? project.staging.decideRelease(id, { decision: url.endsWith("/approve") ? "approved" : "denied", digest, by: startedBy.user })
@@ -836,6 +840,7 @@ export function createSessionDoor({
     if (r.outcome === "no_work") return reply(409, { error: "no_work", detail: "the session has no work yet" });
     if (r.outcome === "no_staging") return reply(404, { error: "no_staging", detail: `no staging ${id}` });
     if (r.outcome === "no_backup") return reply(404, { error: "no_backup", detail: `no backup ${id}` });
+    if (r.outcome === "no_file") return reply(404, { error: "no_file", detail: `the held release of ${id} does not change ${r.path}` });
     if (r.outcome === "too_large") return reply(413, { error: "too_large", detail: `backup ${id} holds ${r.bytes} bytes or more` });
     if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
     if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
