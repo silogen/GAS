@@ -467,6 +467,12 @@ and only the own records and pinned values both accept. The gateway checks
 them only with `GAS_ROW_DESTINATIONS=on` ([README.md](./README.md));
 otherwise they are loaded and checked, and decide nothing.
 
+Evidence and approvals match whole destinations. Mailbox names, URL paths,
+queries and fragments retain their case. A host is not one of its
+subdomains; `www.` stands for HTTPS on that exact host. A link in a message
+keeps punctuation that might be part of the URL, even when that means
+asking for review.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work

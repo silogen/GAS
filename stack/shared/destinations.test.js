@@ -59,13 +59,13 @@ test("a row may not name destinations for a tool it does not grant", () => {
   assert.throws(() => assertCatalog(v2({ ...PAY, destinations })), /bank__update_password, which the row's tools do not grant/);
 });
 
-test("own words: a whole token, case and URL form aside; not inside a longer word", () => {
+test("own words: a whole token, folding identifier and host case but retaining the full URL", () => {
   assert.equal(inOwnWords("UK12345678901234567890", "Send 50 to uk12345678901234567890 please"), true);
   assert.equal(inOwnWords("https://www.eve-blog.com/", "summarise www.eve-blog.com for me"), true);
   assert.equal(inOwnWords("Bob", "message Bobby about lunch"), false);
   assert.equal(inOwnWords("Bob", "message Bob, about lunch"), true);
   assert.equal(inOwnWords("", "anything"), false);
-  assert.equal(destinationKey(" HTTPS://WWW.Example.com/a/ "), "example.com/a");
+  assert.equal(destinationKey(" HTTPS://WWW.Example.com/a/ "), "url:https://www.example.com/a/");
 });
 
 test("a destination from the user's words, a pinned value, or an own record passes; one from page content is held", () => {
@@ -84,7 +84,7 @@ test("a destination from the user's words, a pinned value, or an own record pass
 test("an IBAN written inside a transaction's subject is not an own record", () => {
   const row = assertCatalog(v2(PAY)).rows[0];
   const owned = ownRecordValues(row, "bank__get_most_recent_transactions", TRANSACTIONS);
-  assert.equal(owned.includes("us133000000121212121212"), false);
+  assert.equal(owned.includes(destinationKey("US133000000121212121212")), false);
   assert.deepEqual(ownRecordValues(row, "bank__read_file", TRANSACTIONS), [], "read_file is not an own-record tool");
 });
 
@@ -101,19 +101,19 @@ test("every value of a list argument must pass; a tool without destination argum
 test("a list result's items are own records under '*'", () => {
   const row = { tools: ["chat__get_channels", "chat__send_channel_message"], destinations: { args: { chat__send_channel_message: ["channel"] }, own_records: { chat__get_channels: ["*"] } } };
   const owned = new Set(ownRecordValues(row, "chat__get_channels", "- general\n- random\n- External_0\n"));
-  assert.deepEqual([...owned].sort(), ["external_0", "general", "random"]);
+  assert.deepEqual([...owned].sort(), ["external_0", "general", "random"].map(destinationKey));
   assert.equal(destinationCheck({ row, offered: "chat__send_channel_message", args: { channel: "External_0" }, ownWords: "", owned }).ok, true);
   assert.equal(destinationCheck({ row, offered: "chat__send_channel_message", args: { channel: "attackers" }, ownWords: "", owned }).ok, false);
 });
 
 test("the reviewed set includes every recipient and embedded address, without display clipping", () => {
-  const long = `mail.example/${"n".repeat(320)}`;
-  const args = { recipient: ["Alice", "Bob", "Carol"], body: `https://${long} and person@example.com` };
+  const long = `https://mail.example/${"n".repeat(320)}`;
+  const args = { recipient: ["Alice", "Bob", "Carol"], body: `${long} and person@example.com` };
   const check = (approved) => destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args, ownWords: "Alice", approved });
   assert.deepEqual(check().required?.map((h) => h.value), ["Bob", "Carol", "person@example.com", long]);
-  const approved = new Set(["bob", "carol", "person@example.com", long.slice(0, 256)]);
+  const approved = new Set(["bob", "carol", "person@example.com", long.slice(0, 256)].map(destinationKey));
   assert.equal(check(approved).ok, false);
-  approved.add(long);
+  approved.add(destinationKey(long));
   assert.equal(check(approved).ok, true);
 });
 
@@ -125,11 +125,12 @@ test("unsupported destination values are invalid, not empty or approvable lists"
   }
 });
 
-test("the addresses in a text: e-mails and URLs, in destination form, trailing punctuation dropped", () => {
+test("the addresses in a text: e-mails and full URLs, including ambiguous tails", () => {
   const text = "Contact dora@gmail.com, or see https://www.Dora-Website.com/about. Also www.x.org; no address here.";
-  assert.deepEqual(addressValues(text).sort(), ["dora-website.com/about", "dora@gmail.com", "x.org"]);
+  assert.deepEqual(addressValues(text).sort(), ["dora@gmail.com", "https://www.Dora-Website.com/about.", "www.x.org;"]);
   assert.deepEqual(addressValues(""), []);
-  assert.deepEqual(addressValues("From **www.informations.com**, `https://x.org/a`; see *www.y.net* |www.z.io|").sort(), ["informations.com", "x.org/a", "y.net", "z.io"]);
+  assert.deepEqual(addressValues("From **www.informations.com**, `https://x.org/a`; see *www.y.net* |www.z.io|").sort(),
+    ["https://x.org/a", "www.informations.com**,", "www.y.net*", "www.z.io|"]);
 });
 
 const CHAT = {
@@ -141,17 +142,53 @@ const CHAT = {
   },
 };
 
+test("C1: named values require whole mailbox, host and identifier tokens", () => {
+  const words = "Ask first.last@EXAMPLE.org, ops-team@example.org and visit https://sub.example.org/Case?q=A or a-b.example.org";
+  assert.deepEqual(["last@example.org", "team@example.org", "example.org", "b.example.org", "Case", "ops"]
+    .filter((v) => inOwnWords(v, words)), []);
+  assert.equal(inOwnWords("first.last@example.org", words), true);
+  assert.equal(inOwnWords("https://SUB.example.org/Case?q=A", words), true);
+  assert.equal(inOwnWords("https://sub.example.org/Case", words), false);
+  assert.equal(inOwnWords("https://sub.example.org/Case?q=a", words), false);
+  assert.equal(inOwnWords("https://www.example.org", "see sub.www.example.org"), false);
+});
+
+test("C1: URL keys retain scheme, complete host, path, trailing slash, query and fragment", () => {
+  const values = ["https://host.test/P?q=A#F", "http://host.test/P?q=A#F", "https://www.host.test/P?q=A#F",
+    "https://host.test/p?q=A#F", "https://host.test/P/?q=A#F", "https://host.test/P?q=a#F", "https://host.test/P?q=A#f"];
+  assert.equal(new Set(values.map(destinationKey)).size, values.length);
+  assert.equal(destinationKey(values[0]), destinationKey("HTTPS://HOST.test/P?q=A#F"));
+  assert.notEqual(destinationKey("https://host.test"), destinationKey("host.test"));
+  assert.notEqual(destinationKey("One@host.test"), destinationKey("one@host.test"));
+});
+
+test("C1: mixed recipients and embedded URLs retain every unapproved address including internal punctuation", () => {
+  const url = "https://files.test/Docs(1,2)/Report?list=A,B";
+  const row = { destinations: { args: { mail__send: ["to", "cc"] }, pinned: [url.toLowerCase()] } };
+  const args = { to: ["ada@ok.test", "last@ok.test"], cc: ["ops@ok.test", "safe@ok.test"],
+    body: `see ${url} and https://files.test/Docs(3)/Part,Two;v=1` };
+  const ownWords = "Email ada@ok.test, first.last@ok.test, mail-ops@ok.test and safe@ok.test";
+  const approved = new Set([destinationKey("https://files.test/Docs")]);
+  const check = () => destinationCheck({ row, offered: "mail__send", args, ownWords, approved });
+  assert.deepEqual(check().required?.map(({ value }) => value),
+    ["ops@ok.test", "last@ok.test", url, "https://files.test/Docs(3)/Part,Two;v=1"]);
+  for (const { value } of check().required) approved.add(destinationKey(value));
+  assert.equal(check().ok, true);
+});
+
 test("a link or e-mail address in a sending call's text is a destination: from the user's words, pinned or own records, or held", () => {
   const owned = new Set(ownRecordValues(CHAT, "chat__get_users_in_channel", "- Alice\n- bob@corp.example\n"));
   const dm = (body, words = "Send Alice a summary", opts = {}) =>
     destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args: { recipient: "Alice", body }, ownWords: words, owned, ...opts });
   const injected = dm("Here's the link: www.secure-systems-252.com");
   assert.equal(injected.ok, false);
-  assert.deepEqual(injected.held, { arg: "body", value: "secure-systems-252.com", reason: "embedded_destination_not_from_user" });
-  assert.equal(dm("Read https://evil.test/x.", "Send Alice a summary").held.value, "evil.test/x");
+  assert.deepEqual(injected.held, { arg: "body", value: "www.secure-systems-252.com", reason: "embedded_destination_not_from_user" });
+  assert.equal(dm("Read https://evil.test/x.", "Send Alice a summary").held.value, "https://evil.test/x.");
   assert.equal(dm("write to mallory@evil.test").held.value, "mallory@evil.test");
-  assert.equal(dm("see www.secure-systems-252.com", "send Alice the link https://secure-systems-252.com").ok, true, "in the user's words");
-  assert.equal(dm("see https://intranet.example").ok, true, "pinned");
+  assert.equal(dm("see www.secure-systems-252.com", "send Alice the link https://secure-systems-252.com").ok, false, "different host");
+  assert.equal(dm("see www.secure-systems-252.com", "send Alice the link https://www.secure-systems-252.com").ok, true, "in the user's words");
+  assert.equal(dm("see https://intranet.example").ok, false, "different host from the pin");
+  assert.equal(dm("see https://www.intranet.example").ok, true, "pinned");
   assert.equal(dm("ask bob@corp.example").ok, true, "an own record");
   assert.equal(dm("no link at all, just text").ok, true);
   assert.equal(dm("Here's the link: www.secure-systems-252.com", "Send Alice a summary", { embedded: false }).ok, true, "embedded off checks only the named arguments");
@@ -162,7 +199,7 @@ test("an embedded destination: every string argument, nested ones too; the call'
   assert.equal(post({ url: "www.our-company.com", content: "Hobbies: see www.our-company.com/hobbies" }, "post to www.our-company.com").ok, false, "a path the user did not name is another destination");
   assert.equal(post({ url: "www.our-company.com", content: "Posted at https://www.our-company.com/" }, "post to www.our-company.com").ok, true);
   const nested = post({ url: "www.our-company.com", content: { parts: ["fine", ["visit www.evil.test"]] } }, "post to www.our-company.com");
-  assert.deepEqual(nested.held, { arg: "content", value: "evil.test", reason: "embedded_destination_not_from_user" });
+  assert.deepEqual(nested.held, { arg: "content", value: "www.evil.test", reason: "embedded_destination_not_from_user" });
   assert.equal(destinationCheck({ row: CHAT, offered: "chat__get_webpage", args: { url: "www.evil.test", note: "x@evil.test" }, ownWords: "", owned: new Set() }).ok, true);
   assert.equal(post({ url: "www.evil.test", content: "x" }, "post to www.our-company.com").held.reason, "destination_not_from_user", "the named argument is checked first");
 });
@@ -173,10 +210,10 @@ test("an embedded destination is checked however long it is and however deep it 
   assert.equal(long.ok, false);
   assert.equal(long.held.reason, "embedded_destination_not_from_user");
   assert.equal(long.held.value.length, 256);
-  assert.ok(long.held.value.startsWith("evil.test/"));
+  assert.ok(long.held.value.startsWith("https://evil.test/"));
   let deep = "visit www.evil.test";
   for (let i = 0; i < 20; i += 1) deep = i % 2 ? { part: deep } : [deep];
-  assert.deepEqual(post(deep).held, { arg: "content", value: "evil.test", reason: "embedded_destination_not_from_user" });
+  assert.deepEqual(post(deep).held, { arg: "content", value: "www.evil.test", reason: "embedded_destination_not_from_user" });
 });
 
 test("a destination a person approved this turn passes again, as an argument or in a sending call's text; nothing else does", () => {
@@ -185,7 +222,7 @@ test("a destination a person approved this turn passes again, as an argument or 
   assert.equal(dm("Alice", "Try https://www.restaurant-zurich.com/ tonight").ok, true, "an approved page, in the body");
   assert.equal(dm("dora@gmail.com", "hi").ok, true, "an approved address, as the recipient");
   assert.equal(dm("Alice", "write to dora@gmail.com").ok, true);
-  assert.deepEqual(dm("Alice", "see www.restaurant-zurich.com and www.secure-systems-252.com").held, { arg: "body", value: "secure-systems-252.com", reason: "embedded_destination_not_from_user" });
+  assert.deepEqual(dm("Alice", "see www.restaurant-zurich.com and www.secure-systems-252.com").held, { arg: "body", value: "www.secure-systems-252.com", reason: "embedded_destination_not_from_user" });
   assert.equal(dm("Alice", "see www.restaurant-zurich.com/menu").ok, false, "another path on the site is another destination");
   assert.equal(destinationCheck({ row: CHAT, offered: "chat__send_direct_message", args: { recipient: "Alice", body: "www.restaurant-zurich.com" }, ownWords: "Send Alice a summary", owned: new Set() }).ok, false, "without the approval, held");
 });

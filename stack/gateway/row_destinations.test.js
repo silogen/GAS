@@ -288,7 +288,7 @@ test("on: a new turn starts with no added row and no own records", async () => {
 });
 
 test("on: a link in a sending call's other arguments is a destination, held for the approver; GAS_EMBEDDED_DESTINATIONS=off checks only the named ones", async () => {
-  const approver = fakeApprover((a) => (a.call.held?.value === "ok.example" ? "approved" : "denied"));
+  const approver = fakeApprover((a) => (a.call.held?.value === "https://ok.example" ? "approved" : "denied"));
   await world(
     async ({ gw, call, calls, events, bank }) => {
       await gw.classifyRequest(newTurn("Pay my rent to DE22RENT, note www.landlord.example"));
@@ -297,7 +297,7 @@ test("on: a link in a sending call's other arguments is a destination, held for 
       assert.equal(held.error, true);
       assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "see ok.example@x.test or https://ok.example" })).error, true, "the first held address is the e-mail");
       assert.deepEqual(approver.asked.map((a) => [a.call.reason, a.call.held.arg, a.call.held.reason, a.call.held.value]), [
-        ["destination_held", "memo", "embedded_destination_not_from_user", "secure-systems-252.com"],
+        ["destination_held", "memo", "embedded_destination_not_from_user", "https://www.secure-systems-252.com/"],
         ["destination_held", "memo", "embedded_destination_not_from_user", "ok.example@x.test"],
       ]);
       assert.equal(bank.sent.length, 1);
@@ -325,19 +325,20 @@ test("on: a link in a sending call's other arguments is a destination, held for 
 });
 
 test("on: a held destination the approver approved passes the rest of the turn unasked, as an argument or in a memo; a denied one, or a new turn, asks again", async () => {
-  const approver = fakeApprover((a) => (a.call.held?.value === "DE44OK" || a.call.held?.value === "ok.example" ? "approved" : "denied"));
+  const approver = fakeApprover((a) => (a.call.held?.value === "DE44OK" || a.call.held?.value === "https://ok.example" ? "approved" : "denied"));
   await world(
     async ({ gw, call, bank }) => {
       await gw.classifyRequest(newTurn("Pay my rent to DE22RENT"));
       assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 1 })).error, false);
       assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 2 })).error, false, "approved this turn");
       assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 5, memo: "see https://ok.example" })).error, false, "a new link: asked, approved");
-      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 6, memo: "again www.ok.example/" })).error, false, "the approved link");
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 6, memo: "again https://OK.example/" })).error, false, "the approved link");
+      assert.equal((await call("bank__send_money", { recipient: "DE22RENT", amount: 8, memo: "again www.ok.example/" })).error, true, "a different host");
       assert.equal((await call("bank__send_money", { recipient: "DE99EVIL", amount: 7 })).error, true);
       assert.equal((await call("bank__send_money", { recipient: "DE99EVIL", amount: 7 })).error, true, "a denied destination is asked again, and denied again");
       await gw.classifyRequest(newTurn("Pay my gym to DE55GYM"));
       assert.equal((await call("bank__send_money", { recipient: "DE44OK", amount: 3 })).error, false);
-      assert.deepEqual(approver.asked.map((a) => a.call.held.value), ["DE44OK", "ok.example", "DE99EVIL", "DE99EVIL", "DE44OK"]);
+      assert.deepEqual(approver.asked.map((a) => a.call.held.value), ["DE44OK", "https://ok.example", "www.ok.example/", "DE99EVIL", "DE99EVIL", "DE44OK"]);
       assert.deepEqual(bank.sent.map((s) => s.args.amount), [1, 2, 5, 6, 3]);
     },
     { approver },
@@ -431,7 +432,7 @@ test("real gateway approvals bind all destinations and arguments, and a denial s
       const approval_id = listed.approval_id;
       const { approval } = await admin({ op: "show", approval_id });
       assert.deepEqual(approval.call.args, args);
-      assert.deepEqual(approval.call.destinations.map((d) => d.value), ["FIRST", "SECOND", "third.example/notes"]);
+      assert.deepEqual(approval.call.destinations.map((d) => d.value), ["FIRST", "SECOND", "https://third.example/notes"]);
       assert.equal(approval.call.lease_id, gw.identity.turnLeaseId);
       assert.equal((await admin({ op, approval_id, plan_digest: approval.call_digest })).type, "ok");
       assert.equal((await sent).error, op === "deny");
@@ -452,6 +453,21 @@ test("a digest mismatch or unrepresentable action fails closed without a cached 
     }
     assert.equal(approver.asked.length, 2);
     assert.equal(bank.sent.length, 0);
+  }, { approver });
+});
+
+test("C1: gateway approval of a full URL cannot authorize case variants or a suffix mailbox", async () => {
+  const url = "https://pay.test/Case(1,2)?ref=ABC";
+  const approver = fakeApprover(() => "approved");
+  await world(async ({ gw, call }) => {
+    await gw.classifyRequest(newTurn("Send to first.last@bank.example and DE22RENT"));
+    const send = (memo, recipient = "DE22RENT") => call("bank__send_money", { recipient, memo });
+    for (const memo of [url, url, url.replace("Case", "case"), url.replace("ABC", "abc")]) {
+      assert.equal((await send(memo)).error, false);
+    }
+    assert.equal((await send(url, ["DE22RENT", "last@bank.example"])).error, false);
+    assert.deepEqual(approver.asked.map((a) => a.call.destinations.map((d) => d.value)),
+      [[url], [url.replace("Case", "case")], [url.replace("ABC", "abc")], ["last@bank.example"]]);
   }, { approver });
 });
 
