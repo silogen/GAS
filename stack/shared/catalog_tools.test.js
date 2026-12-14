@@ -118,3 +118,13 @@ test("the writer's overlap grants the tools both catalogs grant: a narrowing on 
   const both = overlapCatalogs(unscoped, unscoped);
   assert.equal(catalogScopesTools(both), false, "neither scopes: neither does the overlap");
 });
+
+test("an empty effective catalog cannot turn scoped access into ambient access", () => {
+  const scoped = assertCatalog(v2(row("Pay", 0, { tools: ["bank__send_money"] })));
+  const removed = assertCatalog(v2(row("Other", 0)));
+  for (const current of [removed, null]) {
+    const over = overlapCatalogs(scoped, current);
+    assert.equal(catalogScopesTools(over), true);
+    assert.equal(rowsGrantTool(over, ["Pay"], "bank__send_money"), false);
+  }
+});
