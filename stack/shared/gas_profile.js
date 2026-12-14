@@ -16,27 +16,10 @@ import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
-import { axisMode, gasProfile } from "./profile_env.js";
+import { axisMode, executionMode, gasProfile } from "./profile_env.js";
 import { selectorUid } from "./selector_owner.js";
 
-export { axisMode, gasProfile };
-
-/** Only the Linux Firecracker execution path implements the alternative modes.
- *  This validates the request; the helper and runner must independently attest it. */
-export function executionMode(env = process.env, platform = process.platform) {
-  const mode = axisMode(env);
-  if (mode === "per_call") return mode;
-  const refuse = (why) => { throw new Error(`GAS_EXPERIMENTAL_AXIS_MODE=${mode} ${why}`); };
-  if (gasProfile(env) !== "dev" || platform !== "linux" || env.SANDBOX_PROFILE !== "high_assurance"
-      || !String(env.SANDBOX_SOCKET || "").trim() || !String(env.GAS_BROKER_SOCKET || "").trim()) {
-    refuse("requires dev, high_assurance Firecracker, SANDBOX_SOCKET and GAS_BROKER_SOCKET");
-  }
-  if (!["", "on"].includes(String(env.GAS_LEASE_LIMITS ?? "").trim())) refuse("requires lease limits");
-  for (const key of ["AXIS_WRAP_AGENT", "AXIS_WRAP_REQUIRED", "GAS_NATIVE_FILE_TOOLS", "GAS_SERVICE_PORTS"]) {
-    if (!["", "0", "off", "false", "no"].includes(String(env[key] ?? "").trim())) refuse(`does not support ${key}`);
-  }
-  return mode;
-}
+export { axisMode, executionMode, gasProfile };
 
 function experimentReasons(env, check) {
   if (!Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) return [];

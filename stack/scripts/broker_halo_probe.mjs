@@ -289,6 +289,8 @@ async function main() {
             operation: "exec",
             spec: {
               sandbox_id: sandbox.handle.sandbox_id,
+              axis_mode: "per_call",
+              lease_id: lease,
               argv,
               cwd: lease,
               env: {},

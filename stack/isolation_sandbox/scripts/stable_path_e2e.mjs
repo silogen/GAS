@@ -44,7 +44,8 @@ const sandbox = await createSessionSandbox({
   workspaceSource: args.workspace,
   emptyWorkspace: true,
 });
-const run = (command, { cwd = "L1", stablePath = true, timeoutMs = 20_000 } = {}) => sandbox.exec({ command, cwd, stablePath, timeoutMs });
+const run = (command, { leaseId = "L1", cwd = leaseId, stablePath = true, timeoutMs = 20_000 } = {}) =>
+  sandbox.exec({ command, leaseId, cwd, stablePath, timeoutMs });
 try {
   await sandbox.importPath("L1");
   await sandbox.importPath("L2");
@@ -66,7 +67,7 @@ try {
   const seen = await run("cat made.txt", { stablePath: false });
   check("a file written at /work/project is in the lease", made.code === 0 && seen.stdout.trim() === "made", JSON.stringify({ made, seen }));
 
-  const l2 = await run("cat which.txt", { cwd: "L2" });
+  const l2 = await run("cat which.txt", { leaseId: "L2" });
   const l1 = await run("cat which.txt");
   check("each call gets its own lease at /work/project", l2.stdout.trim() === "L2" && l1.stdout.trim() === "L1", JSON.stringify({ l1, l2 }));
 
@@ -75,7 +76,7 @@ try {
   // A rule holds for a directory, not a path: /work/session/L1 is the lease
   // itself, so the test of a write outside {workspace} is the other lease.
   const escape = await run("echo x > /work/session/L2/escape.txt");
-  const escaped = await run("test -e escape.txt && echo there || echo absent", { cwd: "L2", stablePath: false });
+  const escaped = await run("test -e escape.txt && echo there || echo absent", { leaseId: "L2", stablePath: false });
   check(
     "AXIS still refuses a write into another lease",
     escape.code !== 0 && escaped.stdout.trim() === "absent",
@@ -88,7 +89,7 @@ try {
 
   let rootRefused = false;
   try {
-    await sandbox.exec({ command: "pwd", stablePath: true, timeoutMs: 5_000 });
+    await sandbox.exec({ command: "pwd", leaseId: "stable-path", stablePath: true, timeoutMs: 5_000 });
   } catch (e) {
     rootRefused = e instanceof SandboxError && e.kind === "invalid_request";
   }
@@ -97,7 +98,7 @@ try {
   let alternated = 0;
   for (let i = 0; i < 20; i += 1) {
     const lease = i % 2 ? "L2" : "L1";
-    const r = await run("cat which.txt", { cwd: lease });
+    const r = await run("cat which.txt", { leaseId: lease });
     if (r.code === 0 && r.stdout.trim() === lease) alternated += 1;
   }
   check("20 calls alternating two leases each saw their own, and the runner found /work/project empty after every one", alternated === 20, `${alternated} of 20`);

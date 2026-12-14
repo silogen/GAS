@@ -21,6 +21,9 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import net from "node:net";
 
+import { digestText } from "../../shared/policy_digest.js";
+import { executionMode } from "../../shared/profile_env.js";
+
 export const CONTROL_PROTOCOL_VERSION = 1;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -94,6 +97,55 @@ export class SandboxError extends Error {
   }
 }
 
+function fields(object, names, what) {
+  if (!object || typeof object !== "object" || Array.isArray(object)
+      || Object.keys(object).some((key) => !names.includes(key))) {
+    throw new SandboxError("protocol", `missing or unknown ${what} fields`);
+  }
+}
+
+function checkPin(env, socket, requested) {
+  if (executionMode(env) !== requested || (requested !== "per_call" && socket !== env.SANDBOX_SOCKET)
+      || (env !== process.env && Object.hasOwn(process.env, "GAS_EXPERIMENTAL_AXIS_MODE") && executionMode() !== requested)) {
+    throw new SandboxError("invalid_request", "AXIS mode or helper socket differs from startup");
+  }
+}
+
+function checkLeaseId(leaseId) {
+  if (typeof leaseId !== "string" || !/^[A-Za-z0-9_:-][A-Za-z0-9_.:-]{0,127}$/.test(leaseId)) {
+    throw new SandboxError("invalid_request", "an explicit leaseId is required");
+  }
+}
+
+function checkHandle(handle, mode) {
+  fields(handle, ["sandbox_id", "session_id", "axis_mode", "helper_axis_mode", "runner_axis_mode",
+    "backend", "assurance", "owner_uid", "created_at_ms", "boot_ms", "image", "enforcement", "lease",
+    "workspace_source", "receipts"], "handle");
+  const e = handle.enforcement;
+  fields(e, ["probed", "canary_blocked", "degraded", "axis_sha256", "policy_sha256", "detail"], "mode enforcement");
+  if (!handle.sandbox_id || !handle.image || handle.axis_mode !== mode || handle.helper_axis_mode !== mode
+      || handle.runner_axis_mode !== mode || !Array.isArray(e.degraded)
+      || typeof e.probed !== "boolean" || typeof e.canary_blocked !== "boolean"
+      || (mode !== "per_call" && (handle.backend !== "firecracker" || handle.assurance !== "high" || handle.receipts !== true))
+      || (mode === "none" && (e.probed || e.canary_blocked || e.degraded.length || e.axis_sha256 !== "" || e.policy_sha256 !== ""))
+      || (mode === "per_lease" && (!e.probed || !e.canary_blocked || e.degraded.length))) {
+    throw new SandboxError("protocol", "AXIS mode, helper, runner or enforcement mismatch");
+  }
+}
+
+/** A tool result is not evidence unless it names this exact operation. */
+export function checkExecution(execution, { mode, leaseId, policy, enforcing, degraded }) {
+  fields(execution, ["lease_id", "axis_mode", "policy_digest", "axis_invoked", "axis_enforced", "axis_starts"], "execution");
+  if (execution.lease_id !== leaseId || execution.axis_mode !== mode || !/^sha256:[a-f0-9]{64}$/.test(execution.policy_digest)
+      || (policy != null && execution.policy_digest !== digestText(policy))
+      || typeof execution.axis_invoked !== "boolean" || execution.axis_starts !== Number(execution.axis_invoked)
+      || (mode !== "per_lease" && execution.axis_invoked !== (mode === "per_call"))
+      || !Array.isArray(degraded) || (mode !== "per_call" && degraded.length !== 0)
+      || execution.axis_enforced !== (mode !== "none" && enforcing === true && degraded.length === 0)) {
+    throw new SandboxError("protocol", "execution identity, policy or AXIS measurements differ");
+  }
+}
+
 /** Sends one control request and resolves with the response `body`. A
  *  `payload` (the tar of import_archive) follows the request line, and this
  *  side then ends its writing. */
@@ -151,7 +203,8 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, pay
         finish(reject, new SandboxError("protocol", `bad helper response: ${e.message}`));
         return;
       }
-      if (response.status === "ok") finish(resolve, response.body);
+      if (response?.version !== CONTROL_PROTOCOL_VERSION) finish(reject, new SandboxError("protocol", "helper version mismatch"));
+      else if (response.status === "ok") finish(resolve, response.body);
       else finish(reject, new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
     });
     socket.on("error", (e) => finish(reject, new SandboxError("unavailable", e.message)));
@@ -277,15 +330,54 @@ export function stripAxisLogs(text) {
 }
 
 export class SessionSandbox {
+  #mode;
+  #active = new Set();
+  #poisoned = new Set();
+  #released = new Set();
+
   /** `tree`: { bin, root } when this process keeps the workspace source itself. */
-  constructor(socketPath, handle, { tree = null } = {}) {
+  constructor(socketPath, handle, { tree = null, env = process.env, axisMode = executionMode(env) } = {}) {
+    checkPin(env, socketPath, axisMode);
+    checkHandle(handle, axisMode);
+    this.#mode = axisMode;
     this.socketPath = socketPath;
-    this.handle = handle;
+    this.handle = Object.freeze(handle);
     this.tree = tree;
     this.closed = false;
   }
 
-  /** Runs `command` via `bash -c` inside this session's sandbox, under AXIS.
+  #perCallOnly() {
+    if (this.#mode !== "per_call") throw new SandboxError("rejected", `unsupported operation in AXIS mode ${this.#mode}`);
+  }
+
+  #exportable(path) {
+    const id = path?.split("/").find((name) => name && name !== ".");
+    if (id ? this.#active.has(id) || this.#poisoned.has(id) : this.#active.size || this.#poisoned.size) {
+      throw new SandboxError("rejected", "lease release unconfirmed; export refused");
+    }
+  }
+
+  async releaseLease(leaseId) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    checkLeaseId(leaseId);
+    if (this.#poisoned.has(leaseId)) throw new SandboxError("rejected", "lease poisoned; cannot confirm release");
+    try {
+      const body = await controlRequest(this.socketPath, {
+        operation: "release_lease", sandbox_id: this.handle.sandbox_id, lease_id: leaseId, axis_mode: this.#mode,
+      });
+      fields(body, ["kind", "lease_id", "axis_mode"], "release");
+      if (body.kind !== "lease_released" || body.lease_id !== leaseId || body.axis_mode !== this.#mode) {
+        throw new SandboxError("protocol", "lease release mismatch");
+      }
+      if (this.#mode === "per_lease") this.#released.add(leaseId);
+      this.#active.delete(leaseId);
+    } catch (error) {
+      this.#poisoned.add(leaseId);
+      throw error;
+    }
+  }
+
+  /** Runs `command` via `bash -c` in the pinned mode. `leaseId` is mandatory.
    *  `cwd` may be relative to the workspace; it is AXIS's `{workspace}`.
    *  `policy` is AXIS policy YAML for this call only (default: the baked one).
    *  `limits` ({ tasks, memory_mb, cpu_millis }) bound the call's processes;
@@ -294,8 +386,20 @@ export class SessionSandbox {
    *  redeems it, and refuses the call without one. `stablePath` runs the
    *  call with its lease at /work/project, in a mount namespace of its own;
    *  `cwd` must then be in a lease. */
-  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt, stablePath = false, signal }) {
+  async exec({ command, leaseId, axisMode = this.#mode, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt, stablePath = false, signal, ...other }) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    checkLeaseId(leaseId);
+    fields(other, [], "execution request");
+    if (axisMode !== this.#mode) throw new SandboxError("invalid_request", "AXIS mode cannot change");
+    if (this.#poisoned.has(leaseId)) throw new SandboxError("rejected", "lease poisoned");
+    if (this.#released.has(leaseId)) throw new SandboxError("rejected", "lease already released");
+    if (this.handle.receipts && (leaseId !== cwd || !receipt?.trim() || !policy?.trim())) {
+      throw new SandboxError("invalid_request", "receipted exec requires matching lease, policy and receipt");
+    }
+    if (axisMode !== "per_call") {
+      if (!limits) throw new SandboxError("invalid_request", "lease limits required");
+      this.#active.add(leaseId);
+    }
     const startedAt = Date.now();
     const body = await controlRequest(
       this.socketPath,
@@ -303,6 +407,8 @@ export class SessionSandbox {
         operation: "exec",
         spec: {
           sandbox_id: this.handle.sandbox_id,
+          lease_id: leaseId,
+          axis_mode: this.#mode,
           argv: execArgv(command),
           ...(cwd ? { cwd } : {}),
           env,
@@ -314,12 +420,29 @@ export class SessionSandbox {
         },
       },
       { timeoutMs: timeoutMs + 15_000, signal },
-    );
-    const r = body.result;
+    ).catch((error) => {
+      if (error.kind === "protocol" || /lease poisoned/i.test(error.message)) this.#poisoned.add(leaseId);
+      throw error;
+    });
+    const r = body?.result;
+    try {
+      fields(body, ["kind", "result"], "execution");
+      fields(r, ["execution", "exit_code", "stdout", "stderr", "timed_out", "degraded", "duration_ms", "reported_by"], "execution");
+      if (body.kind !== "executed" || r.reported_by !== "sandbox" || !Number.isInteger(r.exit_code)
+          || typeof r.timed_out !== "boolean" || typeof r.stdout !== "string" || typeof r.stderr !== "string") {
+        throw new SandboxError("protocol", "invalid execution result");
+      }
+      checkExecution(r.execution, { mode: this.#mode, leaseId, policy, enforcing: this.bindInfo().enforcing, degraded: r.degraded });
+    } catch (error) {
+      this.#poisoned.add(leaseId);
+      throw error;
+    }
+    const clean = this.#mode === "per_call" ? stripAxisLogs : (text) => text.trim();
     return {
+      execution: r.execution,
       code: r.exit_code,
-      stdout: stripAxisLogs(r.stdout),
-      stderr: stripAxisLogs(r.stderr),
+      stdout: clean(r.stdout),
+      stderr: clean(r.stderr),
       stdoutRaw: r.stdout,
       stderrRaw: r.stderr,
       timedOut: r.timed_out,
@@ -341,6 +464,7 @@ export class SessionSandbox {
    *  /work/project (the default cwd then), with the leases out of its sight;
    *  the helper must have the view drive. */
   async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, claudeJson, receipt, tty, view = false } = {}) {
+    if (view) this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -375,6 +499,7 @@ export class SessionSandbox {
    *  refuses the start without one. Resolves the helper's report once the
    *  service listens on its socket, within `readyMs`. */
   async startService({ serviceId, lease, argv, env = {}, policy, limits, readyMs = 30_000, receipt } = {}) {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0 || typeof policy !== "string" || !policy.trim()) {
       throw new SandboxError("invalid_request", "startService needs argv and the policy it runs under");
@@ -402,6 +527,7 @@ export class SessionSandbox {
 
   /** Stops a service: every process of its uid. */
   async stopService(serviceId) {
+    this.#perCallOnly();
     const body = await controlRequest(
       this.socketPath,
       { operation: "stop_service", sandbox_id: this.handle.sandbox_id, service_id: serviceId },
@@ -414,6 +540,7 @@ export class SessionSandbox {
    *  the helper's `ok` line is read: from there it carries the service's
    *  bytes both ways, until the server's side ends. */
   connectService(serviceId, { timeoutMs = 15_000 } = {}) {
+    this.#perCallOnly();
     if (this.closed) return Promise.reject(new SandboxError("closed", "sandbox already closed"));
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(this.socketPath);
@@ -468,8 +595,12 @@ export class SessionSandbox {
   /** What this session is bound to, for the audit record. */
   bindInfo() {
     const h = this.handle;
+    checkHandle(h, this.#mode);
     return {
       sandbox_id: h.sandbox_id,
+      axis_mode: h.axis_mode,
+      helper_axis_mode: h.helper_axis_mode,
+      runner_axis_mode: h.runner_axis_mode,
       session_id: h.session_id,
       backend: h.backend,
       assurance: h.assurance ?? null,
@@ -492,6 +623,7 @@ export class SessionSandbox {
 
   /** Copies the workspace to a fresh host directory; returns its path and what was refused. */
   async exportWorkspace() {
+    this.#exportable();
     const body = await controlRequest(
       this.socketPath,
       { operation: "export", sandbox_id: this.handle.sandbox_id },
@@ -524,6 +656,7 @@ export class SessionSandbox {
    *  hashed, skipped, duration_ms }. Paths GAS never syncs stay as they
    *  are. `hashed` counts the files read, their stat having changed. */
   async viewFill({ lease } = {}) {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
       this.socketPath,
@@ -537,6 +670,7 @@ export class SessionSandbox {
    *  it was filled from: { files, hashed, changes, skipped, duration_ms }.
    *  Never a mirror: what is only in the view stays. */
   async viewCopyBack({ lease } = {}) {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
       this.socketPath,
@@ -551,6 +685,7 @@ export class SessionSandbox {
    *  `after` is what the scan kept; `lease` is the lease's file now, which
    *  an Edit was based on while its hash is the scan's `before`. */
   async viewRead({ lease, scanId, paths = [] } = {}) {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
       this.socketPath,
@@ -571,6 +706,7 @@ export class SessionSandbox {
    *  a write AXIS refuses fails with `rejected` and a message starting
    *  `apply_refused`. */
   async viewApply({ lease, scanId, entries = [], baseline = [], reset = [], policy } = {}) {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (typeof policy !== "string" || !policy.trim()) throw new SandboxError("invalid_request", "viewApply needs the lease's policy");
     const body = await controlRequest(
@@ -598,6 +734,7 @@ export class SessionSandbox {
    *  changes: [{ path, before?, after?, refused? }], irregular: [{ path,
    *  kind }], duration_ms }. A file's state is { hash, size, executable? }. */
   async viewScan() {
+    this.#perCallOnly();
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
       this.socketPath,
@@ -611,6 +748,7 @@ export class SessionSandbox {
    *  same directory of the sandbox; `keep` entries directly below it stay as
    *  they are on the host. */
   async syncBack({ keep = [], path } = {}) {
+    this.#exportable(path);
     if (this.tree) {
       if (!path) throw new SandboxError("invalid_request", "sync_back of a kept tree needs a path");
       const { archive, retries } = await controlArchive(this.socketPath, {
@@ -663,6 +801,8 @@ export class SessionSandbox {
 export async function createSessionSandbox({
   socketPath,
   sessionId,
+  env = process.env,
+  axisMode = executionMode(env),
   lease,
   workspaceSource,
   emptyWorkspace = false,
@@ -673,22 +813,38 @@ export async function createSessionSandbox({
   if (treeBin && !(emptyWorkspace && workspaceSource)) {
     throw new SandboxError("invalid_request", "treeBin needs emptyWorkspace and a workspaceSource");
   }
-  const spec = { session_id: sessionId };
+  checkPin(env, socketPath, axisMode);
+  const spec = { session_id: sessionId, axis_mode: axisMode };
   if (lease) spec.lease = lease;
   if (workspaceSource && !treeBin) spec.workspace_source = workspaceSource;
   if (emptyWorkspace) spec.empty_workspace = true;
   if (developerSkills) spec.developer_skills = developerSkills;
   const body = await controlRequest(socketPath, { operation: "create", spec }, { timeoutMs });
-  return new SessionSandbox(socketPath, body.handle, {
-    tree: treeBin ? { bin: treeBin, root: workspaceSource } : null,
-  });
+  try {
+    fields(body, ["kind", "handle"], "create");
+    if (body.kind !== "created" || body.handle?.session_id !== sessionId) throw new SandboxError("protocol", "create identity mismatch");
+    return new SessionSandbox(socketPath, body.handle, {
+      tree: treeBin ? { bin: treeBin, root: workspaceSource } : null, env, axisMode,
+    });
+  } catch (error) {
+    if (body?.handle?.session_id === sessionId && body.handle.sandbox_id) {
+      await controlRequest(socketPath, { operation: "destroy", sandbox_id: body.handle.sandbox_id }).catch(() => {});
+    }
+    throw error;
+  }
 }
 
 /** What every sandbox of the helper at `socketPath` boots, before any exists:
  *  { backend, assurance, image }. image.skills_digest names its skill set;
  *  image.skills_refused says why a helper configured with one has none;
  *  image.developer_skills is true when its sandboxes take a developer set. */
-export async function describeHelper({ socketPath, timeoutMs = 5_000 }) {
+export async function describeHelper({ socketPath, env = process.env, axisMode = executionMode(env), timeoutMs = 5_000 }) {
+  checkPin(env, socketPath, axisMode);
   const body = await controlRequest(socketPath, { operation: "describe" }, { timeoutMs });
+  fields(body?.helper, ["axis_mode", "backend", "assurance", "image"], "helper mode");
+  if (body.kind !== "described" || body.helper.axis_mode !== axisMode
+      || (axisMode !== "per_call" && (body.helper.assurance !== "high" || body.helper.backend !== "firecracker"))) {
+    throw new SandboxError("protocol", "helper AXIS mode mismatch");
+  }
   return body.helper;
 }

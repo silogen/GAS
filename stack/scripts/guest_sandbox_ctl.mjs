@@ -8,6 +8,7 @@
 // pipe has not taken yet, everything past 64 KiB when its reader lags.
 
 import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { executionMode } from "../shared/profile_env.js";
 
 const sock = process.env.SANDBOX_SOCKET;
 if (!sock) {
@@ -30,6 +31,9 @@ if (op === "list") {
   console.error(pinned ? `no sandbox ${pinned}` : "no sandbox");
   process.exitCode = 1;
 } else if (op === "exec") {
+  const mode = executionMode();
+  if (mode !== "per_call") throw new Error("direct guest probe needs per_call mode");
+  const leaseId = rest[0] === "--lease-id" ? rest.splice(0, 2)[1] : "guest-check";
   const command = rest.join(" ");
   const cwd = process.env.GUEST_CWD || undefined;
   const body = await controlRequest(
@@ -38,6 +42,8 @@ if (op === "list") {
       operation: "exec",
       spec: {
         sandbox_id,
+        axis_mode: mode,
+        lease_id: leaseId,
         argv: ["bash", "-c", command],
         timeout_ms: Number(process.env.GUEST_TIMEOUT_MS || 30_000),
         env: {},

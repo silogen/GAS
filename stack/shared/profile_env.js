@@ -30,3 +30,20 @@ export function gasProfile(env = process.env) {
   if (PROFILES.includes(value)) return value;
   throw new Error(`GAS_PROFILE=${JSON.stringify(value)} is not a profile: set production or dev, or leave it unset for dev`);
 }
+
+/** Validate before opening a helper connection. Effective modes must still
+ *  be attested independently at create and at every execution. */
+export function executionMode(env = process.env, platform = process.platform) {
+  const mode = axisMode(env);
+  if (mode === "per_call") return mode;
+  const refuse = (why) => { throw new Error(`GAS_EXPERIMENTAL_AXIS_MODE=${mode} ${why}`); };
+  if (gasProfile(env) !== "dev" || platform !== "linux" || env.SANDBOX_PROFILE !== "high_assurance"
+      || !String(env.SANDBOX_SOCKET || "").trim() || !String(env.GAS_BROKER_SOCKET || "").trim()) {
+    refuse("requires dev, high_assurance Firecracker, SANDBOX_SOCKET and GAS_BROKER_SOCKET");
+  }
+  if (!["", "on"].includes(String(env.GAS_LEASE_LIMITS ?? "").trim())) refuse("requires lease limits");
+  for (const key of ["AXIS_WRAP_AGENT", "AXIS_WRAP_REQUIRED", "GAS_NATIVE_FILE_TOOLS", "GAS_SERVICE_PORTS"]) {
+    if (!["", "0", "off", "false", "no"].includes(String(env[key] ?? "").trim())) refuse(`does not support ${key}`);
+  }
+  return mode;
+}

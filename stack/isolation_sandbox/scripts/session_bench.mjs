@@ -71,35 +71,36 @@ const sandbox = await createSessionSandbox({
   workspaceSource: args.workspace,
 });
 const createMs = Date.now() - t0;
+const run = (spec) => sandbox.exec({ ...spec, leaseId: "bench-lease" });
 const info = sandbox.bindInfo();
 console.log(`sandbox ${info.sandbox_id} backend=${info.backend} enforcing=${info.enforcing} boot_ms=${info.boot_ms}`);
 
-const hello = await sandbox.exec({ command: "echo hello; pwd", timeoutMs: 10_000 });
+const hello = await run({ command: "echo hello; pwd", timeoutMs: 10_000 });
 check("exec returns output", hello.code === 0 && hello.stdout.startsWith("hello"), JSON.stringify(hello.stdout));
 check("result marked as reported by sandbox", hello.reportedBy === "sandbox");
 
-const persisted = await sandbox.exec({ command: "echo state > persisted.txt && cat persisted.txt", timeoutMs: 10_000 });
-const again = await sandbox.exec({ command: "cat persisted.txt", timeoutMs: 10_000 });
+const persisted = await run({ command: "echo state > persisted.txt && cat persisted.txt", timeoutMs: 10_000 });
+const again = await run({ command: "cat persisted.txt", timeoutMs: 10_000 });
 check("workspace persists across calls", persisted.code === 0 && again.stdout.trim() === "state");
 
 let envRejected = false;
 try {
-  await sandbox.exec({ command: "true", env: { LD_PRELOAD: "/tmp/x.so" }, timeoutMs: 5_000 });
+  await run({ command: "true", env: { LD_PRELOAD: "/tmp/x.so" }, timeoutMs: 5_000 });
 } catch (e) {
   envRejected = e instanceof SandboxError && e.kind === "invalid_request";
 }
 check("LD_PRELOAD is refused", envRejected);
 
-const slow = await sandbox.exec({ command: "sleep 30", timeoutMs: 500 });
+const slow = await run({ command: "sleep 30", timeoutMs: 500 });
 check("timeout kills the call", slow.timedOut === true);
 
-const alive = await sandbox.exec({ command: "echo still-alive", timeoutMs: 5_000 });
+const alive = await run({ command: "echo still-alive", timeoutMs: 5_000 });
 check("sandbox survives a timed-out call", alive.stdout.trim() === "still-alive");
 
 const samples = [];
 for (let i = 0; i < n; i += 1) {
   const start = process.hrtime.bigint();
-  const r = await sandbox.exec({ command: "echo probe && grep -c . /etc/hostname", timeoutMs: 10_000 });
+  const r = await run({ command: "echo probe && grep -c . /etc/hostname", timeoutMs: 10_000 });
   samples.push(Number(process.hrtime.bigint() - start) / 1e6);
   if (r.code !== 0) failures.push(`bench call ${i} exit ${r.code}: ${r.stderr}`);
 }
@@ -113,27 +114,28 @@ if (args.workspace) {
   const tImport = Date.now();
   const imported = await sandbox.importPath("inbox");
   const importMs = Date.now() - tImport;
-  const seen = await sandbox.exec({ command: "cat inbox/env-1.json && stat -c %U inbox/env-1.json", timeoutMs: 5_000 });
+  const seen = await run({ command: "cat inbox/env-1.json && stat -c %U inbox/env-1.json", timeoutMs: 5_000 });
   check("import lands host inbox in the sandbox", imported.files === 1 && seen.stdout.includes('"from":"L1"'), JSON.stringify({ imported, out: seen.stdout, err: seen.stderr }));
 
-  const wrote = await sandbox.exec({ command: "echo built > result.txt && echo forged > inbox/forged.json", timeoutMs: 5_000 });
-  const editors = await sandbox.exec({
+  const wrote = await run({ command: "echo built > result.txt && echo forged > inbox/forged.json", timeoutMs: 5_000 });
+  const editors = await run({
     command: "echo evil > .vscode/settings.json && echo evil > proj.code-workspace && mkdir .idea && echo evil > .idea/watcherTasks.xml && mkdir nested && echo evil > nested/new.code-workspace",
     timeoutMs: 5_000,
   });
   // An unchecked hash-based .pyc runs on the host in place of mod.py; a lone
   // legacy.pyc imports as `legacy`.
-  const bytecode = await sandbox.exec({
+  const bytecode = await run({
     command: "echo 'x = 1' > mod.py && python3 -c \"import py_compile, shutil; p = py_compile.compile('mod.py', invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH); shutil.copy(p, 'legacy.pyc')\"",
     timeoutMs: 10_000,
   });
-  const seeded = await sandbox.exec({ command: `cat ${HOST_PACKAGE[0]}`, timeoutMs: 5_000 });
+  const seeded = await run({ command: `cat ${HOST_PACKAGE[0]}`, timeoutMs: 5_000 });
   check("the host's node_modules is seeded into the sandbox", seeded.code === 0 && seeded.stdout.trimEnd() === HOST_PACKAGE[1].trimEnd(), JSON.stringify({ out: seeded.stdout, err: seeded.stderr }));
-  const packages = await sandbox.exec({
+  const packages = await run({
     command: `echo "module.exports = 'sandbox';" > ${HOST_PACKAGE[0]} && mkdir node_modules/.bin pkg pkg/node_modules pkg/node_modules/x && echo evil > node_modules/.bin/dep && echo evil > pkg/node_modules/x/index.js && echo "module.exports = 1;" > pkg/index.js`,
     timeoutMs: 5_000,
   });
   const tSync = Date.now();
+  await sandbox.releaseLease("bench-lease");
   const synced = await sandbox.syncBack({ keep: ["inbox"] });
   const syncMs = Date.now() - tSync;
   const hostHas = (p) => fs.existsSync(path.join(args.workspace, p));
@@ -168,10 +170,11 @@ if (args.workspace) {
 const tExport = Date.now();
 // AXIS 0.3.5 refuses coreutils `mkdir -p` and `ln` (EPERM), so plant with
 // single-level mkdir and python's symlink().
-const planted = await sandbox.exec({
+const planted = await run({
   command: "echo ok > notes.txt && mkdir .git && mkdir .git/hooks && echo evil > .git/hooks/pre-commit && python3 -c \"import os; os.symlink('notes.txt', 'alias'); os.symlink('/etc', 'escape')\"",
   timeoutMs: 5_000,
 });
+await sandbox.releaseLease("bench-lease");
 const exported = await sandbox.exportWorkspace();
 const exportMs = Date.now() - tExport;
 check(
@@ -191,7 +194,7 @@ const destroyMs = Date.now() - tDestroy;
 
 let gone = false;
 try {
-  await sandbox.exec({ command: "true" });
+  await run({ command: "true" });
 } catch {
   gone = true;
 }

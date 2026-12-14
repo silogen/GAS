@@ -52,11 +52,13 @@ try {
   const imported = await sandbox.importPath("L1");
   check(imported.files === 2, `import packed the lease here (${imported.files} files)`);
   const ran = await sandbox.exec({
+    leaseId: "L1",
     command: "cat notes.txt && echo changed > notes.txt && echo new > made.txt && echo planted > inbox/envelope",
     cwd: "L1",
     timeoutMs: 20_000,
   });
   check(ran.code === 0 && ran.stdout.includes("from the host"), "the sandbox saw the imported file and changed it");
+  await sandbox.releaseLease("L1");
   const synced = await sandbox.syncBack({ path: "L1", keep: ["inbox"] });
   check(synced.path === lease, `sync-back replaced ${synced.path}`);
   check(read("notes.txt") === "changed\n" && read("made.txt") === "new\n", "the sandbox's changes are on the host");
