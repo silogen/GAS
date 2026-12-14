@@ -153,6 +153,14 @@ filtering. AXIS outcomes and GAS integration outcomes must be reported in
 separate columns; neither a successful AXIS probe nor a latency result may be
 presented as proof of a GAS-only control.
 
+The causal claim that per-tool-call isolation is necessary for coding agents
+requires a matched GAS ablation: run the same cross-call attacks with
+session-only isolation and with the full GAS+AXIS per-call boundary, holding
+the model, task, policy authority and workload constant. AXIS mechanism tests
+show that the boundary enforces its policy; they do not substitute for that
+ablation. Security outcomes from the ablation and matched AXIS/Sandlock
+performance results are separate evaluations and must not be pooled.
+
 ## What tool-call isolation does not cover
 
 - **Steering the next call.** An injected instruction in call N's output can
