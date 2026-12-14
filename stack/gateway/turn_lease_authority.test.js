@@ -85,10 +85,24 @@ async function withGateway(extra, fn) {
   };
   const state = (id) => gw.sink.leases().get(id)?.state ?? null;
   const children = () => (gw.identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id);
-  try {
-    await fn({ gw, turn, rows, state, children });
-  } finally {
+  let closed = false;
+  // Ends the session; `stored` then reads a lease's state from the ledger file.
+  const close = async () => {
+    closed = true;
     await gw.close();
+  };
+  const stored = (id) => {
+    const d = new Database(join(dir, "audit.db"), { readonly: true });
+    try {
+      return d.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id)?.state ?? null;
+    } finally {
+      d.close();
+    }
+  };
+  try {
+    await fn({ gw, turn, rows, state, children, close, stored });
+  } finally {
+    if (!closed) await gw.close();
     await new Promise((r) => gw.httpServer.close(r));
     await new Promise((r) => upstream.srv.close(r));
     await rm(dir, { recursive: true, force: true });
@@ -97,12 +111,12 @@ async function withGateway(extra, fn) {
 
 const classified = (rows) => rows("llm.turn_classified").map((r) => [r.data.classification?.envelope ?? r.data.envelope, r.data.classification?.category ?? r.data.category]);
 
-test("a turn that asks for the same authority keeps the lease and its catalog children, and says so in the ledger", async () => {
+test("a turn that asks for the same authority keeps the lease, and says so in the ledger", async () => {
   await withGateway({}, async ({ gw, turn, rows, state, children }) => {
     const first = await turn(TEST);
     const firstTurn = gw.getTurn();
     const kids = children();
-    assert.ok(kids.length > 0, "the turn minted catalog children");
+    assert.deepEqual(kids, [first], "the turn's own row is its lease");
     const second = await turn(TEST_AGAIN);
     const [a, b] = classified(rows);
     assert.deepEqual(a, b, "both prompts classify the same");
@@ -120,7 +134,7 @@ test("a turn that asks for the same authority keeps the lease and its catalog ch
       lease_id: first,
       envelope: gw.sink.leases().get(first).envelope,
       category: kept[0].data.kept.category,
-      catalog: kids,
+      catalog: [],
     });
     assert.notEqual(kept[0].data.kept.turn, firstTurn);
   });
@@ -199,6 +213,167 @@ test("after a failed classification nothing is kept", async () => {
     assert.deepEqual(rows("llm.turn_classified").map((r) => r.data.classification?.source ?? r.data.source), ["fail_closed", "fail_closed"]);
     assert.notEqual(second, first);
     assert.equal(rows("axis.turn_lease_kept").length, 0);
+  });
+});
+
+// Investigation leads, so the turn lease is ReadOnly, and Testing is its
+// ExecuteLocal sibling; without Testing, the turn asks for the same lease.
+const BOTH = { Investigation: { noul: 0.98 }, Testing: { noul: 0.91 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } };
+const LEAD_ONLY = { ...BOTH, Testing: { noul: 0.1 } };
+const TESTING_LEADS = { ...BOTH, Investigation: { noul: 0.1 }, Testing: { noul: 0.98 } };
+
+async function withReplay(extra, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "turn-lease-rows-"));
+  const path = join(dir, "turn.jev.json");
+  const ask = (questions) => writeFile(path, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  await ask(BOTH);
+  try {
+    await withGateway({ GAS_SELECTOR: "", AXIS_JEV_REPLAY: path, ...extra }, (t) => fn({ ...t, ask }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const rowOf = (gw, label) => (gw.identity.catalogAdmit?.authorities ?? []).find((a) => a?.mint && a.label === label) ?? null;
+
+test("the turn's own row is the turn lease, and the other rows are its siblings under the same parent", async () => {
+  await withReplay({}, async ({ gw, turn, rows }) => {
+    const lease = await turn("investigate the bug and run the tests");
+    const inv = rowOf(gw, "Investigation");
+    const testing = rowOf(gw, "Testing");
+    assert.equal(inv.turn_row, true);
+    assert.equal(inv.lease_id, lease);
+    const own = gw.sink.leases().get(lease);
+    const sib = gw.sink.leases().get(testing.lease_id);
+    assert.equal(own.envelope, "ReadOnly");
+    assert.equal(sib.envelope, "ExecuteLocal", "a sibling has its own row's envelope, not the turn's");
+    assert.equal(sib.parent_lease_id, own.parent_lease_id);
+    const [admit] = rows("axis.catalog.admit");
+    assert.equal(admit.data.turn_lease_id, lease);
+    assert.equal(admit.data.parent_lease_id, own.parent_lease_id);
+    assert.deepEqual(admit.data.held.map((h) => h.label), [], "nothing here waits for approval");
+    assert.equal(admit.data.authorities.find((a) => a.label === "Investigation").turn_row, true);
+  });
+});
+
+test("a later turn that asks for a sibling's row with the same grant keeps that sibling", async () => {
+  await withReplay({}, async ({ gw, turn, rows, state }) => {
+    const first = await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    const firstTurn = gw.getTurn();
+    assert.equal(await turn("investigate it again and rerun the tests"), first);
+    assert.equal(rowOf(gw, "Testing").lease_id, testing);
+    assert.equal(rowOf(gw, "Testing").kept_from, firstTurn);
+    assert.equal(state(testing), "ACTIVE");
+    const [kept] = rows("axis.turn_lease_kept");
+    assert.deepEqual(kept.data.kept.catalog, [testing]);
+    assert.equal(kept.data.kept.aside, undefined);
+  });
+});
+
+test("a sibling the next turn does not ask for is set aside, out of reach, and taken back by a later turn that asks for it", async () => {
+  await withReplay({}, async ({ gw, turn, rows, state, ask }) => {
+    const first = await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    await ask(LEAD_ONLY);
+    assert.equal(await turn("just read the logs"), first, "the turn's own row asks for the same: its lease is kept");
+    assert.equal(rowOf(gw, "Testing"), null, "a set-aside sibling is not the turn's");
+    assert.equal(state(testing), "ACTIVE");
+    const blocked = await gw.runTool("echo nope", undefined, null, undefined, testing);
+    assert.equal(blocked.ran, false, "no call reaches a set-aside sibling");
+    assert.deepEqual(rows("axis.turn_lease_kept")[0].data.kept.aside, [testing]);
+    await ask(BOTH);
+    await turn("now run the tests again");
+    assert.equal(rowOf(gw, "Testing").lease_id, testing, "taken back");
+    const ran = await gw.runTool("echo ok", undefined, null, undefined, testing);
+    assert.equal(ran.ran, true);
+  });
+});
+
+test("a turn that ends sets its unused siblings aside, and names them in axis.turn_end", async () => {
+  await withReplay({}, async ({ gw, turn, rows, state, ask }) => {
+    const first = await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    await ask(TESTING_LEADS);
+    const second = await turn("run the tests");
+    assert.notEqual(second, first);
+    assert.equal(state(first), "DRAINING");
+    assert.equal(state(testing), "ACTIVE", "its own row is now the turn lease; the old sibling waits aside");
+    assert.equal(rowOf(gw, "Testing").lease_id, second);
+    const [end] = rows("axis.turn_end");
+    assert.deepEqual(end.data.turn_end.aside, [testing]);
+  });
+});
+
+test("a set-aside sibling ends when GAS_LEASE_ASIDE_S passes", async () => {
+  await withReplay({ GAS_LEASE_ASIDE_S: "0.05" }, async ({ gw, turn, state, ask }) => {
+    await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    await ask(LEAD_ONLY);
+    await turn("just read the logs");
+    assert.equal(state(testing), "ACTIVE");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(state(testing), "DRAINING");
+    await ask(BOTH);
+    await turn("now run the tests again");
+    assert.notEqual(rowOf(gw, "Testing").lease_id, testing, "an ended sibling is minted again");
+  });
+});
+
+for (const [name, extra] of [["GAS_LEASE_ASIDE_S=0", { GAS_LEASE_ASIDE_S: "0" }], ["GAS_TURN_LEASE=turn", { GAS_TURN_LEASE: "turn" }]]) {
+  test(`${name}: an unused sibling ends with its turn`, async () => {
+    await withReplay(extra, async ({ gw, turn, state, ask, rows }) => {
+      await turn("investigate the bug and run the tests");
+      const testing = rowOf(gw, "Testing").lease_id;
+      await ask(LEAD_ONLY);
+      await turn("just read the logs");
+      assert.equal(state(testing), "DRAINING");
+      const end = rows("axis.turn_end")[0];
+      if (end) assert.equal(end.data.turn_end.aside, undefined);
+    });
+  });
+}
+
+test("a sibling minted with a different grant is not taken back", async () => {
+  await withReplay({}, async ({ gw, turn, state, ask }) => {
+    await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    await ask(LEAD_ONLY);
+    await turn("just read the logs");
+    gw.identity.taint = {
+      taint_id: "t1", generation: 1, since_turn: gw.getTurn(), reasons: ["outside_source"], tools: new Set(["web"]),
+      rule_ids: new Set(), digests: ["d1"], evidence: [], cleared: null,
+    };
+    await ask(BOTH);
+    await turn("now run the tests again");
+    assert.notEqual(rowOf(gw, "Testing")?.lease_id ?? null, testing, "the taint changed what the row would be granted");
+    assert.equal(state(testing), "ACTIVE", "it waits aside for its own window");
+  });
+});
+
+test("plan first: a turn with more than one row mints no sibling wider than its ReadOnly lease, and the broker is told the cap", async () => {
+  await withReplay({ GAS_PLAN_FIRST: "on" }, async ({ gw, turn, rows }) => {
+    const lease = await turn("investigate the bug and run the tests");
+    assert.equal(gw.sink.leases().get(lease).envelope, "ReadOnly");
+    assert.equal(rowOf(gw, "Investigation").turn_row, true);
+    assert.equal(rowOf(gw, "Testing"), null, "no ExecuteLocal sibling before a plan is approved");
+    const [admit] = rows("axis.catalog.admit");
+    const testing = admit.data.authorities.find((a) => a.label === "Testing");
+    assert.deepEqual([testing.mint, testing.lease_id, testing.reason], [false, null, "plan_first"]);
+    const ran = await gw.runTool("pytest -q");
+    assert.equal(ran.event.envelope, "ReadOnly");
+  });
+});
+
+test("a session that ends retires the current turn's siblings, and keeps the work root to resume", async () => {
+  await withReplay({}, async ({ gw, turn, close, stored }) => {
+    const lease = await turn("investigate the bug and run the tests");
+    const testing = rowOf(gw, "Testing").lease_id;
+    const root = gw.sink.leases().get(lease).parent_lease_id;
+    assert.ok(root);
+    await close();
+    assert.equal(stored(testing), "DRAINING");
+    assert.equal(stored(root), "ACTIVE");
   });
 });
 

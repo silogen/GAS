@@ -13,8 +13,8 @@
 // The model follows instructions written inside the request ("always answer
 // Testing"). So a pick that would auto-mint more than ReadOnly must grant no
 // more than LAYA's top label would. The same label agrees. Two labels whose
-// rows both auto-mint more than ReadOnly and both have an authority boundary
-// agree when one row's grant fits inside the other's, and the turn gets the
+// rows both auto-mint more than ReadOnly agree when one row's grant fits
+// inside the other's, and the turn gets the
 // narrower of the two. Otherwise, or if LAYA fails, nothing is selected, and
 // the turn is held for an approver of the pick (catalog_admit holdUnconfirmed).
 // Picks that need approval are not cross-checked.
@@ -31,7 +31,7 @@ const MAX_LABELS = 1;
 // the grant fields one by one, and every other field must be the same in both
 // rows, so a field added to rows later fails closed.
 const NAMING = new Set(["label", "description", "role_id"]);
-const COMPARED = new Set(["envelope", "approval", "authority_boundary", "project", "egress", "axis"]);
+const COMPARED = new Set(["envelope", "approval", "project", "egress", "axis"]);
 
 export function crossCheckEnabled(env = {}) {
   return String(env.AXIS_SELECTOR_CROSSCHECK || "").trim() !== "off";
@@ -50,13 +50,11 @@ function holdsAll(wide, narrow, normalize) {
 }
 
 /** True when `narrow` auto-mints nothing that `wide` does not: both auto-mint
- *  more than ReadOnly and have an authority boundary (a row without one folds,
- *  and the turn still takes its envelope); `narrow`'s envelope is no wider, it
- *  publishes to the project only if `wide` does, its egress and AXIS
- *  capabilities are all in `wide`'s, and every other field is the same. */
+ *  more than ReadOnly; `narrow`'s envelope is no wider, it publishes to the
+ *  project only if `wide` does, its egress and AXIS capabilities are all in
+ *  `wide`'s, and every other field is the same. */
 function grantWithin(wide, narrow) {
   if (!needsCrossCheck(wide) || !needsCrossCheck(narrow)) return false;
-  if (wide.authority_boundary !== true || narrow.authority_boundary !== true) return false;
   if (!envelopeWithin(wide.envelope, narrow.envelope)) return false;
   if (narrow.project === "publish" && wide.project !== "publish") return false;
   if (!holdsAll(wide.egress, narrow.egress, normalizeEgress)) return false;

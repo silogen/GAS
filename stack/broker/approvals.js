@@ -134,14 +134,14 @@ export function checkTurnApproval(sink, approval_id, { session, parent, envelope
 }
 
 /**
- * Whether decision `d` (a catalog child whose row needs approval) names an
- * approval that minted `parent` as its turn lease, approved d's label, and has
- * not minted that label yet.
+ * Whether decision `d` (a catalog row that needs approval) names an approval
+ * that minted `turnLease` as its turn lease, approved d's label, and has not
+ * minted that label yet.
  */
-export function childApproved(sink, d, parent) {
+export function childApproved(sink, d, turnLease) {
   const id = text(d?.approval_id, 128);
-  if (!id || !parent) return false;
+  if (!id || !turnLease) return false;
   const rec = sink.approval(id);
-  if (!rec || rec.turn_lease_id !== parent || !rec.labels.includes(d.label)) return false;
+  if (!rec || rec.turn_lease_id !== turnLease || !rec.labels.includes(d.label)) return false;
   return !rec.children.some((c) => c.label === d.label);
 }

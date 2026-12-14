@@ -239,7 +239,7 @@ export class BrokerRemote {
     );
   }
 
-  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null } = {}) {
+  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null, turn_lease_id = null } = {}) {
     const leaseIds = {};
     if (typeof leaseIdFor === "function") {
       for (const d of decisions) {
@@ -248,7 +248,7 @@ export class BrokerRemote {
       }
     }
     const r = this.#write("commitCatalogChildren", {
-      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id },
+      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id, turn_lease_id },
     });
     if (Array.isArray(r?.result)) return r.result;
     return capMintToEnvelope(decisions, maxEnvelope).map((d) =>

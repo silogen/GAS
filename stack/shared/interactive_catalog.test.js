@@ -100,13 +100,13 @@ test("Development installs npm packages from the npm registry alone, with Node p
   assert.deepEqual(npm.prebuilt, []);
 });
 
-test("a fresh install serves web_fetch: a documentation question folds Research, with its web item, into the turn without a hold", () => {
+test("a fresh install serves web_fetch: a documentation question mints Research, with its web item, without a hold", () => {
   const catalog = loadCatalogFile(INTERACTIVE);
   assert.equal(catalogNamesWeb(catalog), true);
   const read = decideBroker({ catalog, jev: scored({ Investigation: 0.2, Development: 0.1, Research: 0.95, Publish: 0.1 }) });
   assert.deepEqual(heldLabels(read), []);
   const research = read.decisions.find((d) => d.label === "Research");
-  assert.equal(research.action, "fold");
+  assert.equal(research.action, "mint");
   assert.deepEqual(research.egress.map((e) => e.audience), ["web"]);
 });
 

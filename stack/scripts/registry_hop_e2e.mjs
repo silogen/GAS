@@ -236,7 +236,7 @@ export function registryRow(over = {}) {
 }
 
 export function writeCatalog(path, registry) {
-  const row = (role_id, label, description, envelope, egress) => ({ role_id, label, description, envelope, authority_boundary: true, project: "local", approval: "allow", egress });
+  const row = (role_id, label, description, envelope, egress) => ({ role_id, label, description, envelope, project: "local", approval: "allow", egress });
   const catalog = {
     source: "registry-hop-e2e",
     rows: [
