@@ -70,11 +70,22 @@
 //                         (head_not_synced, sandbox_lost), or while files a
 //                         session changed after outside content tainted it
 //                         are not cleared (work_tainted).
-//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//   POST /session/project/files    {"paths": [...], "generation"?: n}: those files,
+//                         as frames; of the staged head's generation n, the one
+//                         the manifest named (409 generation_gone when it never
+//                         had it).
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger,
 //                         and the files it kept, for the model.
-//                         The four, for the uid that started the session only;
+//   GET  /session/project/staging  with GAS_TURN_STAGING=on, the work's head
+//                         generation and its stagings (gateway/staging_plane.js):
+//                         { root, generation, stagings: [{ id, session, turn,
+//                         parked, open_here, base_generation, files, tainted }] }.
+//   POST /session/project/staging/release  {"id": ...}: that staging onto the
+//                         head, as the release tool would (outcome, files, text).
+//   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
+//                         409 staging_off without GAS_TURN_STAGING=on; 404 no_staging.
+//                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
@@ -133,6 +144,8 @@ const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
 // The counts and digests, and the kept files' names (project_client.js keptPaths).
 const MAX_RECEIPT_BODY = 40 * 1024;
+/** A staging's id (shared/turn_staging.js). */
+const STAGING_ID = /^[0-9a-z][0-9a-z-]{0,63}$/;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -454,9 +467,10 @@ export function projectManifest(path) {
   return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
 }
 
-/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
-export function fetchProjectFiles(path, paths, onFile, onGone) {
-  const body = JSON.stringify({ paths });
+/** Fetches `paths` from the work head, of `generation` when its manifest
+ *  named one; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone, { generation } = {}) {
+  const body = JSON.stringify(generation === undefined || generation === null ? { paths } : { paths, generation });
   return projectRequest(path, {
     method: "POST",
     route: "/session/project/files",
@@ -472,6 +486,23 @@ export function reportProjectLanded(path, receipt) {
   return projectRequest(path, {
     method: "POST",
     route: "/session/project/landed",
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: jsonOf,
+  });
+}
+
+/** GAS_TURN_STAGING=on: the work's head generation and stagings. */
+export function projectStaging(path) {
+  return projectRequest(path, { method: "GET", route: "/session/project/staging", onResponse: jsonOf });
+}
+
+/** Releases (`action` "release") or discards ("discard") staging `id`. */
+export function projectStagingAction(path, action, id) {
+  const body = JSON.stringify({ id });
+  return projectRequest(path, {
+    method: "POST",
+    route: `/session/project/staging/${action === "discard" ? "discard" : "release"}`,
     type: "application/json",
     send: (req) => req.end(body),
     onResponse: jsonOf,
@@ -715,7 +746,39 @@ export function createSessionDoor({
     "/session/project/manifest": "GET",
     "/session/project/files": "POST",
     "/session/project/landed": "POST",
+    "/session/project/staging": "GET",
+    "/session/project/staging/release": "POST",
+    "/session/project/staging/discard": "POST",
   };
+
+  async function handleStaging(req, url, reply) {
+    if (!project.staging) {
+      req.resume();
+      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is not on" });
+    }
+    if (url === "/session/project/staging") {
+      const status = project.staging.status();
+      return status ? reply(200, status) : reply(409, { error: "no_work", detail: "the session has no work yet" });
+    }
+    const raw = await readBody(req, MAX_RECEIPT_BODY);
+    let id = null;
+    try {
+      id = JSON.parse(raw ?? "").id;
+    } catch {
+      /* refused below */
+    }
+    if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
+    let r;
+    try {
+      r = url.endsWith("/release") ? project.staging.release(id) : project.staging.discard(id);
+    } catch (e) {
+      log(`session ${identity.session}: project ${url} failed: ${e.message || e}`);
+      return reply(409, { error: "staging_busy", detail: e.message || String(e) });
+    }
+    if (r.outcome === "no_work") return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    if (r.outcome === "no_staging") return reply(404, { error: "no_staging", detail: `no staging ${id}` });
+    return reply(200, r);
+  }
 
   async function handleProject(req, res, url, reply) {
     const peer = peerOf(req.socket);
@@ -734,11 +797,12 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "generation_gone", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
     };
+    if (url.startsWith("/session/project/staging")) return handleStaging(req, url, reply);
     if (url === "/session/project/landed") {
       const raw = await readBody(req, MAX_RECEIPT_BODY);
       let receipt = null;
@@ -769,20 +833,22 @@ export function createSessionDoor({
     }
     const body = await readBody(req, MAX_PATHS_BODY);
     let paths;
+    let generation;
     try {
-      paths = JSON.parse(body ?? "").paths;
+      ({ paths, generation } = JSON.parse(body ?? ""));
     } catch {
       paths = null;
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (generation !== undefined && generation !== null && !(Number.isSafeInteger(generation) && generation >= 0)) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
     try {
-      project.outReady?.();
+      project.outReady?.({ generation });
     } catch (e) {
       return refused(e);
     }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
-    await project.send(paths, res);
+    await project.send(paths, res, { generation });
     res.end();
   }
 

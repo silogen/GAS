@@ -1,0 +1,562 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// A work's head and each turn's staging (GAS_TURN_STAGING=on,
+// gateway/staging_plane.js).
+//
+// The head is what the developer pulls: a generation and a manifest
+// { rel: { sha256, size, exec } } of content under objects/. It moves only
+// when a staging is released onto it, and each release adds one to the
+// generation. A generation is never changed once written: its manifest is
+// kept under generations/, and the head moves by one rename of state.json,
+// so a release that fails leaves the head as it was, and a pull reads the
+// generation it was shown, by content, whatever was released meanwhile.
+//
+// A staging is one turn's copy: the head's manifest it started from (base,
+// base_generation) and its own (files). Content lives once, by sha256, under
+// objects/. A publish lease commits into it after each call, path by path:
+// a path commits only while the staging still holds what that lease's copy
+// was brought up to (its tracked version), else the commit is refused whole
+// and the lease's versions are kept under refused/.
+//
+// Release: nothing changed gives nothing_to_release. Head still at the base
+// generation: the staging's changes land, the generation goes up. Head moved
+// on: a path both changed differently is a conflict, and nothing lands;
+// otherwise the head's changes come into the staging (stale_base), for the
+// turn to check and release again.
+//
+// What a staging may hold (selected): what may leave a work (mayLeaveWork),
+// no credential names, nothing named .gas-*, and none of the lease-local
+// outputs below (dependencies, caches, build output). Those stay in the lease.
+//
+// On disk, beside the state root (never in a lease):
+//   <root>/<work>/head/state.json               the head
+//   <root>/<work>/generations/<n>.json          each generation's manifest
+//   <root>/<work>/turns/<id>.json               each staging
+//   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
+//   <root>/<work>/refused/<id>.json             a refused commit's versions
+//   <root>/<work>/objects/<xx>/<sha256>         content
+// A lock directory serializes releases between gateways sharing the work.
+
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+  chmodSync,
+  copyFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+import { credentialName, fileFactsAsync, LEASE_OWN, mayLeaveWork, relativeParts, scanTreeAsync } from "./project_tree.js";
+
+const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const SHA = /^[0-9a-f]{64}$/;
+const ID = /^[0-9a-z][0-9a-z-]{0,63}$/;
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 10_000;
+
+/** Directory names anywhere in a lease that are its own outputs. */
+const LOCAL_DIRS = new Set(["node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"]);
+/** Top-level directory names that are build output. */
+const LOCAL_TOP = new Set(["build", "dist"]);
+
+/** GAS_TURN_STAGING=on. */
+export function stagingOn(env = process.env) {
+  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
+}
+
+/** Whether `rel` (a directory with `isDir`) may be in a staging. */
+export function selected(rel, isDir = false) {
+  const parts = relativeParts(rel);
+  if (!parts || LEASE_OWN.includes(parts[0])) return false;
+  if (parts.some((p) => p.startsWith(".gas-"))) return false;
+  const dirs = isDir ? parts : parts.slice(0, -1);
+  if (dirs.some((p) => LOCAL_DIRS.has(p) || p.startsWith(".venv-"))) return false;
+  if (dirs.length && LOCAL_TOP.has(dirs[0])) return false;
+  if (credentialName(rel, { isDir })) return false;
+  return isDir ? !parts.some((p) => p === ".git") : mayLeaveWork(rel);
+}
+
+/** Whether two manifest entries (or their absence) are the same file. */
+export function sameFile(a, b) {
+  if (!a || !b) return !a && !b;
+  return a.sha256 === b.sha256 && Boolean(a.exec) === Boolean(b.exec);
+}
+
+/** Paths whose entries differ between two manifests, sorted. */
+export function changedPaths(from, to) {
+  const out = new Set();
+  for (const rel of Object.keys(from)) if (!sameFile(from[rel], to[rel])) out.add(rel);
+  for (const rel of Object.keys(to)) if (!sameFile(from[rel], to[rel])) out.add(rel);
+  return [...out].sort();
+}
+
+/** sha256 of a list of paths: what the ledger records instead of names. */
+export function pathsDigest(paths) {
+  const hash = createHash("sha256");
+  for (const p of [...paths].sort()) hash.update(`${p}\n`);
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/**
+ * The selected regular files below `dir`, never through a link, as a
+ * manifest. `cache` (a Map) keeps hashes by size, mtime and inode, so a
+ * rescan reads only what changed; the exec bit is always the file's now, as
+ * a chmod changes none of those.
+ */
+export async function scanSelected(dir, cache = new Map()) {
+  const listed = await scanTreeAsync(dir, { keep: (rel, isDir) => selected(rel, isDir), skipTop: LEASE_OWN, facts: false });
+  const files = {};
+  const seen = new Set();
+  for (const [rel, { size, mtimeMs, ino, exec }] of listed.files) {
+    const stamp = `${size}:${mtimeMs}:${ino}`;
+    let f = cache.get(rel);
+    if (f?.stamp !== stamp) {
+      const fresh = await fileFactsAsync(join(dir, rel));
+      if (!fresh) continue;
+      f = { ...fresh, stamp };
+      cache.set(rel, f);
+    }
+    seen.add(rel);
+    files[rel] = { sha256: f.sha256, size: f.size, exec };
+  }
+  for (const rel of cache.keys()) if (!seen.has(rel)) cache.delete(rel);
+  return files;
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+}
+
+function writeJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Each parent of `rel` below `root` is a real directory (created when
+ *  missing), never a link; throws otherwise. Returns the target path. */
+export function safeTarget(root, rel) {
+  const parts = relativeParts(rel);
+  if (!parts) throw new Error(`not a relative path: ${rel}`);
+  let cur = root;
+  for (const p of parts.slice(0, -1)) {
+    cur = join(cur, p);
+    let st = null;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    if (!st) mkdirSync(cur, { mode: 0o755 });
+    else if (!st.isDirectory()) throw new Error(`${rel}: a parent is not a directory`);
+  }
+  return join(cur, parts.at(-1));
+}
+
+/**
+ * The staging store of one work.
+ * @param {{ root: string, work: string, now?: () => number }} opts
+ *   root: the directory beside the state root (`${stateRoot}.staging`).
+ */
+export function createStagingStore({ root, work, now = Date.now }) {
+  const base = join(root, work);
+  const headPath = join(base, "head", "state.json");
+  const generationPath = (n) => {
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error(`not a generation: ${n}`);
+    return join(base, "generations", `${n}.json`);
+  };
+  const turnPath = (id) => {
+    if (!ID.test(String(id))) throw new Error(`not a staging id: ${id}`);
+    return join(base, "turns", `${id}.json`);
+  };
+  const leasePath = (lease) => join(base, "leases", `${lease}.json`);
+  const objectPath = (sha) => {
+    if (!SHA.test(String(sha))) throw new Error(`not a sha256: ${sha}`);
+    return join(base, "objects", sha.slice(0, 2), sha);
+  };
+
+  /** Copies the regular file at `path` (never through a link) into objects/.
+   *  Returns its { sha256, size, exec }, or null when it is not one. */
+  function putFile(path) {
+    let fd;
+    try {
+      fd = openSync(path, constants.O_RDONLY | NOFOLLOW);
+    } catch {
+      return null;
+    }
+    const tmp = join(base, "objects", `.in-${randomBytes(6).toString("hex")}`);
+    mkdirSync(dirname(tmp), { recursive: true, mode: 0o700 });
+    let out = null;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) return null;
+      out = openSync(tmp, "wx", 0o600);
+      const hash = createHash("sha256");
+      const buf = Buffer.alloc(1 << 20);
+      let size = 0;
+      for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) {
+        hash.update(buf.subarray(0, n));
+        writeSync(out, buf, 0, n);
+        size += n;
+      }
+      closeSync(out);
+      out = null;
+      const sha256 = hash.digest("hex");
+      const dst = objectPath(sha256);
+      mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
+      if (existsSync(dst)) unlinkSync(tmp);
+      else renameSync(tmp, dst);
+      return { sha256, size, exec: (st.mode & 0o100) !== 0 };
+    } finally {
+      if (out !== null) closeSync(out);
+      closeSync(fd);
+      rmSync(tmp, { force: true });
+    }
+  }
+
+  function hasObject(sha) {
+    try {
+      return statSync(objectPath(sha)).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Writes `entry`'s content at `rel` below `dir`: a temporary file, then a
+   *  rename, never through a link or over a directory. */
+  function writeAt(dir, rel, entry) {
+    const target = safeTarget(dir, rel);
+    let st = null;
+    try {
+      st = lstatSync(target);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    if (st?.isDirectory()) {
+      try {
+        rmdirSync(target);
+      } catch {
+        throw new Error(`${rel}: a directory is in the way`);
+      }
+    }
+    const tmp = `${target}.gas-${randomBytes(4).toString("hex")}`;
+    copyFileSync(objectPath(entry.sha256), tmp, constants.COPYFILE_EXCL);
+    chmodSync(tmp, entry.exec ? 0o755 : 0o644);
+    renameSync(tmp, target);
+  }
+
+  /** Removes the file (or link) at `rel` below `dir`; never a directory, never through a link. */
+  function removeAt(dir, rel) {
+    let target;
+    try {
+      target = safeTarget(dir, rel);
+    } catch {
+      return;
+    }
+    let st = null;
+    try {
+      st = lstatSync(target);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    if (st && !st.isDirectory()) unlinkSync(target);
+  }
+
+  function withLock(fn) {
+    const lock = join(base, "lock");
+    mkdirSync(base, { recursive: true, mode: 0o700 });
+    const until = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        mkdirSync(lock);
+        break;
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+        try {
+          if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) rmSync(lock, { recursive: true, force: true });
+        } catch {
+          /* gone meanwhile */
+        }
+        if (Date.now() > until) throw new Error("the work's head is locked by another release");
+        sleepMs(50);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+  }
+
+  function head() {
+    return readJson(headPath);
+  }
+
+  /** The manifest of `generation` of the head, or null when the head never had it. */
+  function generationFiles(generation) {
+    if (!Number.isSafeInteger(generation) || generation < 0) return null;
+    const h = head();
+    if (!h || generation > h.generation) return null;
+    if (generation === h.generation) return h.files;
+    return readJson(generationPath(generation))?.files ?? null;
+  }
+
+  /** The head moves to `state`: its generation's manifest first, then the head, each by a rename. */
+  function publish(state) {
+    writeJson(generationPath(state.generation), { work, generation: state.generation, files: state.files, at: state.at });
+    writeJson(headPath, state);
+  }
+
+  /** The head, first taken from `dir` (a lease's copy of the work): its
+   *  selected files, at generation 0. Returns the head. */
+  function initHead(dir) {
+    return withLock(() => {
+      const had = head();
+      if (had) return had;
+      const files = {};
+      const walk = (rel) => {
+        const abs = rel ? join(dir, rel) : dir;
+        let entries;
+        try {
+          entries = readdirSync(abs, { withFileTypes: true });
+        } catch (e) {
+          if (!rel && e.code === "ENOENT") return;
+          throw e;
+        }
+        for (const entry of entries) {
+          const child = rel ? `${rel}/${entry.name}` : entry.name;
+          const st = lstatSync(join(dir, child));
+          if (st.isDirectory()) {
+            if (selected(child, true)) walk(child);
+          } else if (st.isFile() && selected(child)) {
+            const f = putFile(join(dir, child));
+            if (f) files[child] = f;
+          }
+        }
+      };
+      walk("");
+      const state = { work, generation: 0, files, at: now() };
+      publish(state);
+      return state;
+    });
+  }
+
+  function get(id) {
+    return readJson(turnPath(id));
+  }
+
+  function save(state) {
+    writeJson(turnPath(state.id), state);
+    return state;
+  }
+
+  function list() {
+    let names = [];
+    try {
+      names = readdirSync(join(base, "turns")).filter((n) => n.endsWith(".json"));
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    return names.map((n) => readJson(join(base, "turns", n))).filter(Boolean).sort((a, b) => a.created_at - b.created_at);
+  }
+
+  /** A new staging from the head, for `turn` of `session`. */
+  function open({ session, turn }) {
+    const h = head();
+    if (!h) throw new Error("the work has no head yet");
+    const id = `s${now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    return save({
+      id,
+      work,
+      session,
+      turn,
+      base_generation: h.generation,
+      base: h.files,
+      files: h.files,
+      parked: false,
+      tainted: null,
+      commits: 0,
+      created_at: now(),
+    });
+  }
+
+  function changes(state) {
+    return changedPaths(state.base, state.files);
+  }
+
+  /** What the lease's copy was last brought up to, for `stagingId`, or null. */
+  function tracked(lease, stagingId = null) {
+    const t = readJson(leasePath(lease));
+    if (!t || (stagingId && t.staging_id !== stagingId)) return null;
+    return t;
+  }
+
+  function track(lease, stagingId, files) {
+    writeJson(leasePath(lease), { lease_id: lease, staging_id: stagingId, files, at: now() });
+  }
+
+  /** What bringing a copy at `have` up to the staging writes and removes. */
+  function bringUpPlan(state, have) {
+    const writes = [];
+    const deletes = [];
+    for (const rel of changedPaths(have, state.files)) {
+      if (state.files[rel]) writes.push({ path: rel, ...state.files[rel] });
+      else deletes.push(rel);
+    }
+    return { writes, deletes };
+  }
+
+  /** Writes the plan into `dir` (a lease's copy the gateway may write). */
+  function applyTo(dir, plan) {
+    for (const rel of plan.deletes) removeAt(dir, rel);
+    for (const w of plan.writes) writeAt(dir, w.path, w);
+  }
+
+  /**
+   * One publish lease's call, into the staging: `have` is what its copy was
+   * brought up to, `now` what it holds after the call (scanSelected of
+   * `dir`). Returns { committed: [paths] } or { refused: [paths], saved }.
+   * `taint`, when the session is tainted, marks the staging.
+   */
+  function commit(id, { lease, dir, have, now: after, taint = null }) {
+    const state = get(id);
+    if (!state || state.parked) throw new Error(`no open staging ${id}`);
+    const paths = changedPaths(have, after);
+    if (!paths.length) return { committed: [] };
+    const conflicts = paths.filter((rel) => !sameFile(state.files[rel], have[rel]) && !sameFile(state.files[rel], after[rel]));
+    const stored = {};
+    for (const rel of paths) {
+      if (!after[rel]) continue;
+      const f = putFile(join(dir, rel));
+      if (!f || f.sha256 !== after[rel].sha256) {
+        return { refused: [rel], reason: "changed_during_commit" };
+      }
+      stored[rel] = { ...f, exec: after[rel].exec };
+    }
+    if (conflicts.length) {
+      const saved = `r${now().toString(36)}-${randomBytes(3).toString("hex")}`;
+      writeJson(join(base, "refused", `${saved}.json`), { id: saved, staging_id: id, lease_id: lease, paths, files: stored, at: now() });
+      return { refused: conflicts, saved, reason: "changed_in_staging" };
+    }
+    const files = { ...state.files };
+    for (const rel of paths) {
+      if (stored[rel]) files[rel] = stored[rel];
+      else delete files[rel];
+    }
+    save({ ...state, files, commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    track(lease, id, { ...after });
+    return { committed: paths };
+  }
+
+  /** Release onto the head (see the top of this file). */
+  function release(id) {
+    return withLock(() => {
+      const state = get(id);
+      if (!state) return { outcome: "no_staging" };
+      const changed = changes(state);
+      if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
+      if (state.tainted) return { outcome: "tainted", tainted: state.tainted, files: changed };
+      const h = head();
+      if (h.generation !== state.base_generation) {
+        const moved = changedPaths(state.base, h.files);
+        const conflicts = moved.filter((rel) => changed.includes(rel) && !sameFile(h.files[rel], state.files[rel]));
+        if (conflicts.length) return { outcome: "conflict", files: conflicts, generation: h.generation };
+        const files = { ...state.files };
+        for (const rel of moved) {
+          if (changed.includes(rel)) continue;
+          if (h.files[rel]) files[rel] = h.files[rel];
+          else delete files[rel];
+        }
+        save({ ...state, files, base: h.files, base_generation: h.generation });
+        return { outcome: "stale_base", generation: h.generation, files: moved };
+      }
+      for (const [rel, f] of Object.entries(state.files)) {
+        if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
+      }
+      const generation = h.generation + 1;
+      publish({ ...h, generation, files: state.files, at: now(), released: { staging_id: id, session: state.session, turn: state.turn } });
+      save({ ...state, base: state.files, base_generation: generation, released_generation: generation });
+      return { outcome: "released", generation, files: changed };
+    });
+  }
+
+  function park(id) {
+    const state = get(id);
+    if (!state || state.parked) return state;
+    return save({ ...state, parked: true, parked_at: now() });
+  }
+
+  /** An open staging, carried on by a later `turn` of its session. */
+  function carry(id, { turn }) {
+    const state = get(id);
+    if (!state || state.parked) return null;
+    return save({ ...state, turn });
+  }
+
+  /** A parked staging, taken on by `turn` of `session`. */
+  function adopt(id, { session, turn }) {
+    const state = get(id);
+    if (!state) return { refused: "no_staging" };
+    if (!state.parked) return { refused: "not_parked" };
+    return { state: save({ ...state, parked: false, session, turn, adopted_at: now() }) };
+  }
+
+  /** Moves a staging out of the turns (kept under discarded/). */
+  function discard(id) {
+    const state = get(id);
+    if (!state) return null;
+    writeJson(join(base, "discarded", `${id}.json`), { ...state, discarded_at: now() });
+    rmSync(turnPath(id), { force: true });
+    return state;
+  }
+
+  return {
+    work,
+    head,
+    generationFiles,
+    initHead,
+    open,
+    get,
+    list,
+    changes,
+    tracked,
+    track,
+    bringUpPlan,
+    applyTo,
+    commit,
+    release,
+    park,
+    carry,
+    adopt,
+    discard,
+    objectPath,
+    hasObject,
+  };
+}

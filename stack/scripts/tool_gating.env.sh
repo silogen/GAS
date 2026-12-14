@@ -65,6 +65,19 @@ if [ -n "${GAS_WEBSEARCH_KEY_FILE:-}" ]; then
   esac
 fi
 
+# GAS_TURN_STAGING=on: the gateway serves release and adopt
+# (gateway/staging_plane.js); without release a turn's changes never reach
+# the head the developer pulls.
+if [ "${GAS_TURN_STAGING:-off}" = on ]; then
+  for _t in mcp__axis__release mcp__axis__adopt; do
+    case ",$AXIS_ALLOWED_TOOLS," in
+      *",$_t,"*) ;;
+      *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$_t" ;;
+    esac
+  done
+  unset _t
+fi
+
 # Disallow every built-in that can touch the machine, reach outside or spawn a
 # subagent that would bypass the connector, by its name and by each legacy name
 # Claude Code maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js),

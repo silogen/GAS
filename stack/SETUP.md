@@ -480,6 +480,38 @@ rebuild into a later turn lease routes each install on its own, by its
 ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
+With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
+staging copy of the work. A call on a lease of a `publish` row commits what it
+changed into the staging; a path the staging changed since that lease's copy
+was brought up refuses the commit, and the lease's versions are kept. Before
+each call, a lease is brought up to the staging: on the host, or, while it is
+live in the sandbox, through its `inbox/staging/` and a fixed program run as a
+call of that lease. Dependencies, caches, build output (`node_modules`,
+`.venv*`, `__pycache__`, top-level `build` and `dist`), credential names and
+`.gas-*` names stay in each lease. The developer pulls the work's head, which
+moves only when the agent calls `release` (or the developer runs
+`session_door.mjs project release ID`): `released`, `nothing_to_release`,
+`stale_base` (the head moved on; its changes came into the staging, and the
+agent checks and releases again) or `conflict` (nothing lands). Each release
+publishes a new generation that does not change afterwards, and a pull reads
+the files of the generation its manifest named, even if a release lands
+meanwhile. The agent releases and adopts only while its turn's lease is
+live; after the turn or session ended the developer can still release, but
+once the work is revoked (an approver's stop) its staging can only be
+discarded (`lease_revoked`). While the
+session is tainted no release lands, the agent's or the developer's, until an
+approver clears the taint; a staging changed under taint can only be
+discarded for now, and the refusal says so to both. A staging
+stays open for the rest of its session, so the next turn carries on what the
+last one left unreleased. A session that ends with unreleased changes parks
+its staging; the next session's first call says so, `adopt` takes it on, and
+`project status` and `project discard ID` show and set aside stagings. In a
+turn with siblings, an unnamed `run` goes to the least privileged writer of a
+`local` row, a read to the least privileged lease, and an unnamed write or
+edit to the turn's one writer of a `publish` row, so the change is kept (with
+two or more it is refused with `name_a_row`); when the turn's own lease is its
+only writer, calls stay on it. An unnamed call that changes the work's files
+on a `local` row is told they are not kept, and under which row to make them.
 Siblings get the turn's caps. In a tainted session one over the taint
 cap ends and its row is admitted again under it, even when the turn's own
 lease was within the cap. With `GAS_PLAN_FIRST` a sibling is no wider than
