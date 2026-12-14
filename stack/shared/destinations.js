@@ -72,7 +72,9 @@ export function destinationValues(v) {
 export function destinationKey(value) {
   const s = String(value ?? "").trim();
   if (!s) return "";
-  const url = /^([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+)([/?#]\S*)?$/i.exec(/^www\./i.test(s) && !s.includes("@") ? `https://${s}` : s);
+  // Only an @ before the path, query or fragment suggests a mailbox like www.name@example.org.
+  const shorthand = /^www\./i.test(s) && !s.split(/[/?#]/, 1)[0].includes("@");
+  const url = /^([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+)([/?#]\S*)?$/i.exec(shorthand ? `https://${s}` : s);
   if (url) {
     const [, scheme, authority, rest = "/"] = url;
     const host = authority.lastIndexOf("@") + 1;

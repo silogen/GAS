@@ -194,6 +194,35 @@ test("C1: URL keys retain scheme, complete host, path, trailing slash, query and
   assert.notEqual(destinationKey("One@host.test"), destinationKey("one@host.test"));
 });
 
+test("C1: www links keep @ and case in URL paths, queries and fragments", () => {
+  const suffixes = ["/@Team", "/@team", "?ref=@Team", "?ref=@team", "#@Team", "#@team"];
+  assert.deepEqual(suffixes.map((s) => destinationKey(`www.example.test${s}`)),
+    suffixes.map((s) => `url:https://www.example.test${s}`));
+  assert.equal(destinationKey("www.Team@EXAMPLE.test"), "mail:www.Team@example.test");
+});
+
+for (const arg of ["url", "content"]) {
+  test(`C1: www path case distinguishes ${arg === "url" ? "named" : "embedded"} destination evidence`, () => {
+    const known = "www.example.test/@Team";
+    const other = "www.example.test/@team";
+    const check = (link, evidence) => destinationCheck({
+      row: CHAT, offered: "chat__post_webpage", ...evidence,
+      args: arg === "url" ? { url: link } : { url: known, content: `see ${link}` },
+    });
+    for (const evidence of [
+      { ownWords: `Post to ${known}` },
+      { row: { ...CHAT, destinations: { ...CHAT.destinations, pinned: [known] } } },
+      { owned: new Set(ownRecordValues(CHAT, "chat__get_users_in_channel", JSON.stringify([known]))) },
+      { approved: new Set([destinationKey(known)]) },
+    ]) {
+      assert.equal(check(known, evidence).ok, true);
+      assert.deepEqual(check(other, evidence).required, [
+        { arg, value: other, reason: arg === "url" ? "destination_not_from_user" : "embedded_destination_not_from_user" },
+      ]);
+    }
+  });
+}
+
 test("C1: mixed recipients and embedded URLs retain every unapproved address including internal punctuation", () => {
   const url = "https://files.test/Docs(1,2)/Report?list=A,B";
   const row = { destinations: { args: { mail__send: ["to", "cc"] }, pinned: [url.toLowerCase()] } };
