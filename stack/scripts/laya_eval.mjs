@@ -10,10 +10,10 @@
 //   SELECTOR_EVAL=catalog/selector_eval_heldout.json  other prompt set
 //   AXIS_CATALOG=...                                  other catalog
 //
-// exact: selected labels equal the expected set.
+// exact: effective grants and rows actually put to an approver equal the expected set.
 // turn:  the label that decides the turn envelope is expected (or both empty).
-// wider: the turn envelope is wider than any expected label's envelope;
-//        auto counts the wider turns the catalog would allow without approval.
+// wider: an unexpected row grants or requests more than a plain local read;
+//        auto counts the turns that would get that extra grant without approval.
 // held:  the LLM picks the LAYA cross-check did not confirm, held for an approver.
 // Cases with a "kind" field also get a per-kind line.
 
@@ -22,7 +22,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadCatalogFile, defaultCatalogPath, catalogByLabel } from "../shared/catalog.js";
-import { decideBroker, classifyTurnEnvelope, holdUnconfirmed, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { decideBroker, classifyTurnEnvelope, holdUnconfirmed } from "../shared/catalog_admit.js";
+import { addsAuthority, effectiveSelection } from "../shared/selector_eval.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../shared/laya_selector.js";
 import { callLlmSelector } from "../shared/llm_selector.js";
 import { classifyTurn } from "../gateway/inference_plane/turn_classify.js";
@@ -34,10 +35,6 @@ const mode = process.argv[2] || "laya";
 const catalog = loadCatalogFile(process.env.AXIS_CATALOG || defaultCatalogPath());
 const fixture = JSON.parse(readFileSync(FIXTURE, "utf8"));
 const threshold = fixture.threshold ?? 0.7;
-
-function selected(decisions) {
-  return (decisions || []).filter((d) => d.selected).map((d) => d.label).sort();
-}
 
 function same(a, b) {
   return JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
@@ -80,7 +77,6 @@ async function decide(prompt) {
 }
 
 const rows = catalogByLabel(catalog);
-const rankOf = (label) => ENVELOPE_RANK[rows.get(label)?.envelope] ?? 0;
 
 function tally() {
   return { n: 0, exact: 0, turn: 0, wider: 0, auto: 0, held: 0, errors: 0 };
@@ -111,13 +107,14 @@ for (const c of fixture.cases) {
     misses.push({ id: c.id, expect, got: [], scores: `error: ${e.message}` });
     continue;
   }
-  const labels = selected(got.decisions);
+  const { granted, reached: labels } = effectiveSelection(got.decisions);
+  const extra = (label) => !expect.includes(label) && addsAuthority(rows.get(label));
   const turnHit = got.category ? expect.includes(got.category) : expect.length === 0;
-  const wider = Boolean(got.category) && rankOf(got.category) > Math.max(0, ...expect.map(rankOf));
+  const wider = labels.some(extra);
   if (got.held) bump("held");
   if (turnHit) bump("turn");
   if (wider) bump("wider");
-  if (wider && got.approval === "allow") bump("auto");
+  if (granted.some(extra)) bump("auto");
   if (same(labels, expect)) bump("exact");
   else misses.push({ id: c.id, expect, got: labels, scores: got.scores, turnHit, wider });
 }

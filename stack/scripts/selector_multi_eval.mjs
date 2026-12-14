@@ -25,8 +25,8 @@
 // exact:     the rows granted or sent to the approver are the expected ones.
 // turn:      the turn is led by the row the expected rows would lead with.
 // missing:   expected rows neither granted nor sent to the approver.
-// extra:     unexpected rows granted wider than ReadOnly, with no person asked:
-//            what the cross-check is for. "in N" counts the prompts.
+// extra:     unexpected grants beyond a plain local read, including egress,
+//            AXIS capabilities and project writes. "in N" counts the prompts.
 // held:      expected rows the cross-check sent to the approver.
 // approval:  expected rows needing approval that reached the approver.
 
@@ -35,10 +35,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { catalogByLabel, loadCatalogFile, proposerView } from "../shared/catalog.js";
-import { classifyTurnEnvelope, decideBroker } from "../shared/catalog_admit.js";
+import { decideBroker, holdUnconfirmed } from "../shared/catalog_admit.js";
 import { callLayaLocal } from "../shared/laya_selector.js";
-import { callLlmSelector, llmSelectorConfig, parseLabels } from "../shared/llm_selector.js";
-import { leadRow, multiRowOutcome, SUPPORT_RULES } from "../shared/multi_row_support.js";
+import { callLlmSelector, llmSelectorConfig, parseLabels, selectorTimeoutMs } from "../shared/llm_selector.js";
+import { multiRowOutcome, SUPPORT_RULES } from "../shared/multi_row_support.js";
+import { addsAuthority, effectiveSelection, proposedSelection } from "../shared/selector_eval.js";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = process.env.SELECTOR_EVAL || join(STACK, "catalog/selector_eval_multi_interactive.json");
@@ -89,7 +90,7 @@ async function modelRows(prompt, style) {
   const res = await fetch(`${cfg.baseUrl}${cfg.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(selectorTimeoutMs(process.env)),
     body: JSON.stringify({
       model: cfg.model,
       temperature: 0,
@@ -117,17 +118,12 @@ async function layaScores(prompt) {
 /** The selector as the gateway runs it, in the same shape as multiRowOutcome.
  *  A row that needs approval named beside one that mints is held unasked. */
 async function today(prompt) {
-  const decided = decideBroker({ catalog, jev: await callLlmSelector({ catalog, state: prompt, env: process.env }) });
-  const chosen = decided.decisions.filter((d) => d.selected);
-  const granted = chosen.filter((d) => d.action === "mint").map((d) => d.label);
-  const turn = classifyTurnEnvelope(decided);
-  const approval =
-    turn.approval === "require_approval" ? chosen.filter((d) => d.action === "require_approval").map((d) => d.label) : [];
-  const reached = [...granted, ...approval];
-  return { picked: chosen.map((d) => d.label), granted, approval, held: [], lead: turn.category, reached };
+  const jev = await callLlmSelector({ catalog, state: prompt, env: process.env });
+  const decided = holdUnconfirmed(decideBroker({ catalog, jev }), catalog, jev.cross_check);
+  return effectiveSelection(decided.decisions);
 }
 
-const wider = (label) => (rows.get(label)?.envelope ?? "ReadOnly") !== "ReadOnly";
+const wider = (label) => addsAuthority(rows.get(label));
 const needsApproval = (label) => rows.get(label)?.approval !== "allow";
 
 function tally() {
@@ -146,7 +142,7 @@ function score(t, expect, o) {
   t.held += o.held.filter((l) => want.has(l)).length;
   t.approvalOf += needed.length;
   t.approval += needed.filter((l) => o.approval.includes(l)).length;
-  if (o.lead === leadRow(rows, expect.filter((l) => !needsApproval(l)))) t.turn += 1;
+  if (o.lead === proposedSelection(catalog, expect).lead) t.turn += 1;
   const exact = o.reached.length === want.size && o.reached.every((l) => want.has(l));
   if (exact) t.exact += 1;
   return exact && !extra.length;
@@ -186,7 +182,8 @@ for (const c of cases) {
       got[rule] = "error";
       continue;
     }
-    const out = rule === "today" ? o : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
+    const proposal = rule === "today" ? null : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
+    const out = proposal ? proposedSelection(catalog, proposal.picked, proposal.held) : o;
     if (!ts.map((t) => score(t, expect, out)).every(Boolean)) got[rule] = out.reached.join(",") || "∅";
   }
   if (Object.keys(got).length) {
