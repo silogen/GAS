@@ -22,9 +22,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"ovmm/broker"
 )
 
 // Workspace is where the runner mounts the session workspace disk.
@@ -35,7 +38,20 @@ const runnerPort = 10240
 
 // runnerProtocol is sandbox-protocol's RUNNER_PROTOCOL_VERSION; the runner
 // refuses a request of any other version.
-const runnerProtocol = 2
+const runnerProtocol = 3
+
+// AxisMode is the only pin supported by the OpenVMM backend.
+const AxisMode = "per_call"
+
+// CheckMode runs before opening the control pipe and before standalone boots.
+func CheckMode() error {
+	mode, set := os.LookupEnv("GAS_EXPERIMENTAL_AXIS_MODE")
+	profile := strings.TrimSpace(os.Getenv("GAS_PROFILE"))
+	if set && (mode != AxisMode || os.Getenv("GAS_LAYOUT") != "user" || (profile != "" && profile != "dev")) {
+		return errors.New("GAS_EXPERIMENTAL_AXIS_MODE: OpenVMM supports only per_call, explicit only in a dev checkout")
+	}
+	return nil
+}
 
 // staleDrainIdle is how long the channel stays quiet before DrainStale
 // takes it as empty (helper.rs STALE_DRAIN_IDLE).
@@ -89,13 +105,28 @@ func (e Enforcement) Enforcing() bool {
 	return e.Probed && e.CanaryBlocked && len(e.Degraded) == 0
 }
 
+// Execution is the runner's per-call evidence. A missing boolean must
+// never decode to a valid false in a degraded or timed-out result.
+type Execution struct {
+	LeaseID      string `json:"lease_id"`
+	AxisMode     string `json:"axis_mode"`
+	PolicyDigest string `json:"policy_digest"`
+	AxisInvoked  bool   `json:"axis_invoked"`
+	AxisEnforced *bool  `json:"axis_enforced"`
+	AxisStarts   uint32 `json:"axis_starts"`
+}
+
+var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
 // Exec is the runner's Executed response.
 type Exec struct {
-	ExitCode   int      `json:"exit_code"`
-	Stdout     string   `json:"stdout"`
-	Stderr     string   `json:"stderr"`
-	Degraded   []string `json:"degraded"`
-	DurationMs uint64   `json:"duration_ms"`
+	Execution  Execution `json:"execution"`
+	TimedOut   *bool     `json:"timed_out"`
+	ExitCode   int       `json:"exit_code"`
+	Stdout     string    `json:"stdout"`
+	Stderr     string    `json:"stderr"`
+	Degraded   []string  `json:"degraded"`
+	DurationMs uint64    `json:"duration_ms"`
 }
 
 // Limits mirrors sandbox-protocol CallLimits: the runner puts the call in a
@@ -117,8 +148,10 @@ func (e *RunnerError) Error() string { return "runner " + e.Kind + ": " + e.Mess
 
 // reply is the envelope common to every runner response.
 type reply struct {
-	Status string       `json:"status"`
-	Error  *RunnerError `json:"error"`
+	Version   int          `json:"version"`
+	RequestID string       `json:"request_id"`
+	Status    string       `json:"status"`
+	Error     *RunnerError `json:"error"`
 }
 
 func (r reply) check(want string) error {
@@ -134,6 +167,7 @@ func (r reply) check(want string) error {
 // Guest is one booted VM whose runner has connected and proved enforcement.
 // Its methods serialize requests: the runner channel carries one at a time.
 type Guest struct {
+	AxisMode    string
 	Enforcement Enforcement
 	DiskMs      float64
 	BootMs      float64
@@ -152,6 +186,9 @@ type Guest struct {
 // paths are capped at 108 bytes on Windows too and OpenVMM appends a 45-byte
 // port suffix to the vsock base, so vmDir must be short.
 func Boot(img Image, vmDir string) (g *Guest, err error) {
+	if err := CheckMode(); err != nil {
+		return nil, err
+	}
 	if n := len(filepath.Join(vmDir, "vsock")) + 45; n > 107 {
 		return nil, fmt.Errorf("vsock path would be %d bytes; AF_UNIX allows 107", n)
 	}
@@ -220,7 +257,7 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 		cleanups = append(cleanups, term.Close)
 	}
 	args := []string{"-k", img.Kernel,
-		"-c", "console=ttyS0 reboot=k panic=-1 quiet ro root=/dev/vda init=/sbin/sandbox-init i8042.noaux i8042.nomux i8042.dumbkbd",
+		"-c", "console=ttyS0 reboot=k panic=-1 quiet ro root=/dev/vda init=/sbin/sandbox-init i8042.noaux i8042.nomux i8042.dumbkbd sandbox.axis_mode=" + AxisMode,
 		"-m", img.Mem, "-p", fmt.Sprint(img.VCPUs), "--no-vmbus", "--com1", "file=" + filepath.Join(vmDir, "com1.log"),
 		"--pcie-root-complex", "rc0",
 		"--pcie-root-port", "rc0:rp0", "--pcie-root-port", "rc0:rp1", "--pcie-root-port", "rc0:rp2", "--pcie-root-port", "rc0:rp3",
@@ -267,6 +304,7 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	r := bufio.NewReaderSize(conn, 1<<20)
 	var hello struct {
 		Version     int         `json:"version"`
+		AxisMode    string      `json:"axis_mode"`
 		Token       string      `json:"token"`
 		Enforcement Enforcement `json:"enforcement"`
 	}
@@ -280,23 +318,29 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	if hello.Version != runnerProtocol {
 		return nil, fmt.Errorf("runner protocol %d, helper protocol %d: install the guest image and the helper of one release", hello.Version, runnerProtocol)
 	}
+	if hello.AxisMode != AxisMode {
+		return nil, fmt.Errorf("runner AXIS mode %q, want %s", hello.AxisMode, AxisMode)
+	}
 	presented := strings.TrimRight(strings.SplitN(hello.Token, "\n", 2)[0], "\x00")
 	if subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
 		return nil, errors.New("runner hello carries the wrong token")
 	}
-	if !hello.Enforcement.Enforcing() {
+	if !hello.Enforcement.Enforcing() || hello.Enforcement.Degraded == nil {
 		return nil, fmt.Errorf("runner not enforcing: %+v", hello.Enforcement)
 	}
-	return &Guest{Enforcement: hello.Enforcement, DiskMs: diskMs, BootMs: ms(time.Since(tBoot)), Terminal: term,
+	return &Guest{AxisMode: hello.AxisMode, Enforcement: hello.Enforcement, DiskMs: diskMs, BootMs: ms(time.Since(tBoot)), Terminal: term,
 		conn: conn, r: r, cleanup: cleanup}, nil
 }
 
 // Exec runs argv in the guest under AXIS with policy (empty: the runner's default).
-func (g *Guest) Exec(argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
+func (g *Guest) Exec(leaseID string, argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
+	if leaseID == "" || g.AxisMode != AxisMode {
+		return Exec{}, errors.New("exec needs a lease ID and a per_call runner")
+	}
 	if env == nil {
 		env = map[string]string{}
 	}
-	req := map[string]any{"operation": "exec", "argv": argv, "cwd": cwd, "env": env, "timeout_ms": timeout.Milliseconds()}
+	req := map[string]any{"operation": "exec", "axis_mode": AxisMode, "lease_id": leaseID, "argv": argv, "cwd": cwd, "env": env, "timeout_ms": timeout.Milliseconds()}
 	if policy != "" {
 		req["policy"] = policy
 	}
@@ -307,14 +351,51 @@ func (g *Guest) Exec(argv []string, cwd string, env map[string]string, timeout t
 		Exec
 		reply
 	}
-	err := g.roundTrip(req, nil, timeout+30*time.Second, func(r *bufio.Reader) error { return readJSON(r, &out) })
+	err := g.roundTrip(req, nil, timeout+30*time.Second, func(r *bufio.Reader) error {
+		if err := readJSON(r, &out); err != nil {
+			return err
+		}
+		if out.Version != runnerProtocol || out.RequestID != req["request_id"] {
+			return errors.New("exec reply does not match the request")
+		}
+		if err := out.check("executed"); err != nil {
+			return err
+		}
+		e := out.Execution
+		if out.TimedOut == nil || out.Degraded == nil || e.LeaseID != leaseID || e.AxisMode != AxisMode ||
+			!e.AxisInvoked || e.AxisStarts != 1 || e.AxisEnforced == nil || *e.AxisEnforced != (g.Enforcement.Enforcing() && len(out.Degraded) == 0) ||
+			!digestPattern.MatchString(e.PolicyDigest) || (policy != "" && e.PolicyDigest != broker.PolicyDigest(policy)) {
+			return errors.New("invalid runner execution evidence")
+		}
+		return nil
+	})
 	if err != nil {
 		return Exec{}, err
 	}
-	if err := out.check("executed"); err != nil {
-		return Exec{}, err
-	}
 	return out.Exec, nil
+}
+
+// ReleaseLease confirms the runner has finished cleanup before export.
+func (g *Guest) ReleaseLease(leaseID string) error {
+	if leaseID == "" || g.AxisMode != AxisMode {
+		return errors.New("release needs a lease ID and a per_call runner")
+	}
+	req := map[string]any{"operation": "release_lease", "axis_mode": AxisMode, "lease_id": leaseID}
+	return g.roundTrip(req, nil, 30*time.Second, func(r *bufio.Reader) error {
+		var out struct {
+			reply
+			LeaseID  string `json:"lease_id"`
+			AxisMode string `json:"axis_mode"`
+		}
+		if err := readJSON(r, &out); err != nil {
+			return err
+		}
+		if out.Version != runnerProtocol || out.RequestID != req["request_id"] || out.Status != "lease_released" ||
+			out.LeaseID != leaseID || out.AxisMode != AxisMode {
+			return errors.New("release failed or reply does not match the request")
+		}
+		return nil
+	})
 }
 
 // Import extracts a tar into Workspace/dest.
@@ -474,7 +555,13 @@ func readJSON(r *bufio.Reader, v any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(bytes.TrimLeft(line, "\x00"), v)
+	line = bytes.TrimLeft(line, "\x00")
+	if !json.Valid(line) {
+		return errors.New("invalid runner reply")
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
 }
 
 func writeJSON(w io.Writer, v any) error {

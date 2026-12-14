@@ -163,12 +163,12 @@ func TestTerminalOnlyTheRunnerAnsweringTheWaitingStartIsTheTerminal(t *testing.T
 		}
 	}
 	garbage, _ := net.Dial("unix", path)
-	garbage.Write([]byte(`{"version":2}` + "\n"))
+	writeJSON(garbage, map[string]any{"version": runnerProtocol})
 	if !closedConn(garbage) {
 		t.Error("garbage was kept")
 	}
 	extra, _ := net.Dial("unix", path)
-	extra.Write([]byte(`{"version":2,"token":"secret","request_id":"r1","uid":0}` + "\n"))
+	writeJSON(extra, map[string]any{"version": runnerProtocol, "token": "secret", "request_id": "r1", "uid": 0})
 	if !closedConn(extra) {
 		t.Error("a hello with an unknown field was kept")
 	}

@@ -12,6 +12,7 @@ package broker
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +32,7 @@ type Redeem struct {
 	Session      string `json:"session"`
 	LeaseID      string `json:"lease_id"`
 	PolicySHA256 string `json:"policy_sha256"`
+	ArgvSHA256   string `json:"argv_sha256"`
 }
 
 // RedeemHarness is what the broker is asked for one harness start.
@@ -46,6 +48,15 @@ func PolicyDigest(policy string) string {
 	canonical := strings.ReplaceAll(strings.ReplaceAll(policy, "\r\n", "\n"), "\r", "\n")
 	sum := sha256.Sum256([]byte(canonical))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ExecDigest is client execDigest / sandbox-helper exec_digest.
+func ExecDigest(argv []string) string {
+	h := sha256.New()
+	for _, s := range append([]string{"exec-v1", strconv.Itoa(len(argv))}, argv...) {
+		fmt.Fprintf(h, "%d:%s", len(s), s)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // HarnessDigest is sha256:<hex> of what a start_harness runs: argv, env, cwd
@@ -125,18 +136,32 @@ func Ask(conn io.ReadWriter, op string, body any) error {
 		return &Refused{fmt.Sprintf("broker reply: %v", err)}
 	}
 	var answer struct {
-		OK    bool    `json:"ok"`
-		Error *string `json:"error"`
+		ID           int     `json:"id"`
+		OK           bool    `json:"ok"`
+		LedgerOK     *bool   `json:"ledger_ok"`
+		LeaseID      string  `json:"lease_id"`
+		PolicyDigest string  `json:"policy_digest"`
+		Envelope     *string `json:"envelope"`
+		Error        *string `json:"error"`
 	}
-	if err := json.Unmarshal(reply, &answer); err != nil {
-		return &Refused{fmt.Sprintf("broker reply: %v", err)}
+	dec := json.NewDecoder(bytes.NewReader(reply))
+	dec.DisallowUnknownFields()
+	if !json.Valid(reply) || dec.Decode(&answer) != nil || answer.ID != 1 {
+		return &Refused{"broker reply: invalid or mismatched response"}
 	}
-	if !answer.OK {
+	if !answer.OK || answer.Error != nil || (answer.LedgerOK != nil && !*answer.LedgerOK) {
 		reason := "no reason given"
 		if answer.Error != nil {
 			reason = *answer.Error
 		}
 		return &Refused{"receipt refused: " + reason}
+	}
+	if op == "receipt.redeem" {
+		exec, ok := body.(Redeem)
+		if !ok || answer.LedgerOK == nil || exec.LeaseID == "" || exec.PolicySHA256 == "" ||
+			answer.LeaseID != exec.LeaseID || answer.PolicyDigest != exec.PolicySHA256 {
+			return &Refused{"receipt refused: lease, policy or ledger mismatch"}
+		}
 	}
 	return nil
 }

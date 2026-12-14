@@ -8,6 +8,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 import { digestText } from "../../shared/policy_digest.js";
 import { createSessionSandbox, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
@@ -67,6 +70,23 @@ function fakeHelper(respond) {
 }
 
 const ok = (body) => ({ status: "ok", version: 1, body });
+
+test("AXIS mode: OpenVMM receipt checks supply an explicit per_call lease", async (t) => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "list") return ok({ kind: "listed", handles: [{ ...HANDLE, backend: "openvmm", receipts: true }] });
+    const message = op.spec.receipt ? "receipt refused" : "exec without a broker receipt";
+    return { status: "error", version: 1, error: { kind: "rejected", message } };
+  });
+  t.after(helper.close);
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../../platforms/windows/isolation_check.mjs", import.meta.url)), "receipts", "--helper", helper.socketPath,
+  ]);
+  assert.equal(helper.requests.length, 3);
+  for (const { op: { spec } } of helper.requests.slice(1)) {
+    assert.equal(spec.axis_mode, "per_call");
+    assert.equal(spec.lease_id, "isolation-check");
+  }
+});
 
 function report(mode, leaseId, policy = "baked", starts = Number(mode !== "none")) {
   return {
