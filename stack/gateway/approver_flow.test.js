@@ -1652,6 +1652,111 @@ test("gas-approve stop of the session prints how many leases were revoked and ex
   });
 });
 
+const stagingRows = (env, kind) => {
+  const db = new Database(env.AUDIT_DB, { readonly: true });
+  const rows = db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(`axis.staging.${kind}`).map((r) => JSON.parse(r.data));
+  db.close();
+  return rows;
+};
+
+test("hold puts the session's releases before an approver, is confirmed once written, and unhold lifts it", async () => {
+  await withApprover(
+    async ({ gw, env, admin, sockets, logPath }) => {
+      await gw.classifyRequest(newTurn("run the build"));
+      assert.equal((await gw.runTool("echo before")).ran, true);
+      assert.match((await admin({ op: "hold", session: env.AXIS_SESSION })).error, /a hold needs a written reason/);
+      const reply = await admin({ op: "hold", session: env.AXIS_SESSION, reason: "suspected exfiltration" });
+      assert.deepEqual(reply, { type: "ok", session: env.AXIS_SESSION, outcome: "held", gateways: 1, answered: 1, applied: 1 });
+      const [put] = stagingRows(env, "hold");
+      assert.deepEqual([put.by, put.reason], ["bob", "suspected exfiltration"]);
+      const [sent] = approverLog(logPath).filter((e) => e.type === "hold");
+      assert.equal(put.hold_id, sent.hold_id, "the gateway keeps the approver's hold id");
+      assert.equal((await admin({ op: "hold", session: env.AXIS_SESSION, reason: "and again, later" })).outcome, "already_held");
+      assert.equal((await gw.runTool("echo while held")).ran, true, "the agent keeps working");
+
+      const out = await gasApprove(sockets, "unhold", env.AXIS_SESSION, "checked, nothing left");
+      assert.equal(out.code, 0, out.stderr);
+      assert.equal(out.stdout, `lifted the hold on ${env.AXIS_SESSION}'s releases; releases already waiting still wait for their decision\n`);
+      assert.deepEqual(stagingRows(env, "unhold").map((e) => [e.hold_id, e.by, e.held_by]), [[put.hold_id, "bob", "bob"]]);
+      assert.equal((await admin({ op: "unhold", session: env.AXIS_SESSION, reason: "once more" })).outcome, "not_held");
+      assert.deepEqual(
+        approverLog(logPath).filter((e) => e.type === "hold_outcome").map((e) => e.outcome.result),
+        ["held", "already_held"],
+      );
+    },
+    {
+      env: { GAS_TURN_STAGING: "on" },
+      prepare: async (dir) => {
+        const path = join(dir, "staging.json");
+        const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+        await writeFile(path, JSON.stringify({ ...catalog, schema_version: 3 }));
+        return { AXIS_CATALOG: path };
+      },
+    },
+  );
+});
+
+test("a hold where the gateway does not stage releases, or of a session no gateway has, is an error", async () => {
+  await withApprover(async ({ gw, env, admin, sockets }) => {
+    await gw.classifyRequest(newTurn("run the build"));
+    assert.equal((await gw.runTool("echo before")).ran, true);
+    const off = await admin({ op: "hold", session: env.AXIS_SESSION, reason: "suspected exfiltration" });
+    assert.match(off.error, /does not stage releases \(GAS_TURN_STAGING\)/);
+    assert.deepEqual(off.hold, { result: "staging_off", gateways: 1, answered: 1, applied: 0 });
+    const out = await gasApprove(sockets, "hold", "SESSION", "suspected exfiltration");
+    assert.deepEqual([out.code, out.stderr], [1, "gas-approve: no gateway has session SESSION\n"]);
+  });
+});
+
+test("a failed hold leaves pending releases intact; only a confirmed hold denies earlier releases", async () => {
+  await withApprover(async ({ sockets, approver, admin, logPath }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const heard = [];
+    let applied = false;
+    readLines(socket, (m) => {
+      heard.push(m);
+      if (m.type === "hold") send(socket, { op: "holding", hold_id: m.hold_id, held: true, applied, outcome: applied ? "held" : "hold_failed" });
+    });
+    await new Promise((r) => socket.on("connect", r));
+    const changes = {
+      digest: `sha256:${"b".repeat(64)}`,
+      counts: { added: 0, modified: 1, deleted: 0 },
+      files: [{ path: "src/a.js", change: "modified", before: 2, after: 4, shown: "diff", advice: null }],
+      files_total: 1,
+      diff: "--- a/src/a.js\n+++ b/src/a.js\n-a\n+dev\n",
+      clipped: false,
+      advice: null,
+    };
+    const release = { staging_id: "s1-abc", by: "agent", from_session: "s", from_turn: 2, base_generation: 0, generation: 1, marked: false };
+    const requester = { uid: 1000, user: "alice", source: "kernel" };
+    const ask = (approval) => send(socket, { op: "request", approval: { session: "s", turn: 3, kind: "release", changes, requester, ...approval } });
+    ask({ approval_id: "before", release });
+    ask({ approval_id: "other", release, session: "t" });
+    await waitFor(() => approver.pending.size === 2);
+
+    const failed = await admin({ op: "hold", session: "s", reason: "store write fails" });
+    assert.equal(failed.hold.result, "hold_failed");
+    assert.deepEqual([...approver.pending.keys()], ["before", "other"]);
+    assert.equal(heard.some((m) => m.type === "decision"), false);
+    applied = true;
+    const reply = await admin({ op: "hold", session: "s", reason: "suspected exfiltration" });
+    assert.equal(reply.outcome, "held");
+    await waitFor(() => heard.some((m) => m.type === "decision"));
+    const denied = heard.find((m) => m.type === "decision");
+    assert.deepEqual([denied.approval_id, denied.decision, denied.reason], ["before", "denied", "held"]);
+    assert.deepEqual([...approver.pending.keys()], ["other"], "another session's release is untouched");
+
+    ask({ approval_id: "under", release: { ...release, held: true } });
+    await waitFor(() => approver.pending.has("under"));
+    const pendingLog = (id) => approverLog(logPath).find((e) => e.type === "pending" && e.approval_id === id);
+    assert.equal(pendingLog("before").self_approvable, true);
+    assert.equal(pendingLog("under").self_approvable, "session_held");
+    assert.equal(pendingLog("under").release.held, true);
+    assert.match((await gasApprove(sockets, "list")).stdout, /under {2}session=s .*\n.*the work's releases are on hold \(gas-approve hold\)/);
+    socket.destroy();
+  });
+});
+
 test("a stop for a session no gateway has is an error, revokes nothing, and gas-approve exits non-zero", async () => {
   await withApprover(async ({ gw, admin, sockets, approvalRows, logPath }) => {
     await gw.classifyRequest(newTurn("run the build"));

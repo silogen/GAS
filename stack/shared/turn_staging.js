@@ -42,6 +42,13 @@
 // of its paths changed there too (conflict). An approved landing clears the
 // mark.
 //
+// Hold: an approver may put the work's releases on hold (hold.json). It is
+// written under the release lock, so once hold returns, every release takes
+// it into account: each needs an approver (needs_approval, with the hold),
+// and an approved one lands only when it was approved under that same hold
+// (approvedUnder, its hold_id), else it is held. Lifting the hold
+// (unhold) lands nothing by itself.
+//
 // Attribution: every commit and restore has an id, and the staging and the
 // head keep, for each path, the id of the commit that last wrote it (wrote;
 // null for what the head started with).
@@ -60,6 +67,7 @@
 //   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
 //   <root>/<work>/backups/<id>.json             a refused commit's or an undone call's versions
 //   <root>/<work>/diverged.json                 the paths pulls kept the developer's version of
+//   <root>/<work>/hold.json                     an approver's hold on the work's releases
 //   <root>/<work>/objects/<xx>/<sha256>         content
 // A lock directory serializes releases between gateways sharing the work.
 
@@ -252,6 +260,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error(`not a generation: ${n}`);
     return join(base, "generations", `${n}.json`);
   };
+  const holdPath = join(base, "hold.json");
   const turnPath = (id) => {
     if (!ID.test(String(id))) throw new Error(`not a staging id: ${id}`);
     return join(base, "turns", `${id}.json`);
@@ -683,16 +692,20 @@ export function createStagingStore({ root, work, now = Date.now }) {
 
   /**
    * Release onto the head (see the top of this file). `taint`: the session's,
-   * when it is tainted. `approved`: the change set an approver approved.
-   * Released, it also gives `attribution`, each file's commit.
+   * when it is tainted. `approved`: the change set an approver approved;
+   * `approvedUnder`: the hold_id it was approved under by an approver, which
+   * it needs while the work is on hold. Released, it also gives
+   * `attribution`, each file's commit.
    */
-  function release(id, { taint = null, approved = null } = {}) {
+  function release(id, { taint = null, approved = null, approvedUnder = null } = {}) {
     return withLock(() => {
       const state = get(id);
       if (!state) return { outcome: "no_staging" };
       const changed = changes(state);
       if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
+      const onHold = held();
+      if (approved && onHold && approvedUnder !== onHold.hold_id) return { outcome: "held", files: changed, generation: h.generation, held: onHold };
       const moved = h.generation !== state.base_generation ? changedPaths(state.base, h.files) : [];
       const conflicts = moved.filter((rel) => changed.includes(rel) && !sameFile(h.files[rel], state.files[rel]));
       if (approved && !sameChanges(state, approved)) return { outcome: "approval_stale", files: changed, generation: h.generation };
@@ -709,8 +722,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
         save({ ...state, files, wrote, base: h.files, base_generation: h.generation });
         return { outcome: "stale_base", generation: h.generation, files: moved };
       }
-      if (!approved && (state.tainted || taint)) {
-        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted) };
+      if (!approved && (state.tainted || taint || onHold)) {
+        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted), held: onHold };
       }
       // Approved after the head moved on: its changes land on the head as it is now.
       const files = { ...h.files };
@@ -750,6 +763,34 @@ export function createStagingStore({ root, work, now = Date.now }) {
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
       };
+    });
+  }
+
+  /** The approver's hold on this work's releases ({ hold_id, by, reason, session, at }), or null. */
+  function held() {
+    return readJson(holdPath);
+  }
+
+  /** Puts this work's releases on hold, under the release lock: once it
+   *  returns, no release lands unless approved under this hold. A work
+   *  already on hold keeps its hold. Returns { hold, already }. */
+  function hold({ hold_id, by = null, reason = null, session = null }) {
+    if (!ID.test(String(hold_id))) throw new Error(`not a hold id: ${hold_id}`);
+    return withLock(() => {
+      const had = held();
+      if (had) return { hold: had, already: true };
+      const record = { hold_id, by, reason, session, at: now() };
+      writeJson(holdPath, record);
+      return { hold: record, already: false };
+    });
+  }
+
+  /** Lifts the hold, under the release lock. Returns the hold it lifted, or null. */
+  function unhold() {
+    return withLock(() => {
+      const had = held();
+      if (had) rmSync(holdPath, { force: true });
+      return had;
     });
   }
 
@@ -831,6 +872,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     backups,
     restore,
     release,
+    held,
+    hold,
+    unhold,
     markDiverged,
     diverged,
     park,

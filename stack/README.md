@@ -571,6 +571,20 @@ over `LEMON_CLASSIFY_MODE`. Otherwise the installer keeps the old value under
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane. In the unified gateway a session door's kernel-named user replaces it, so both planes name one person |
 
+### Holding releases without stopping work
+
+With `GAS_TURN_STAGING=on` and a v3 catalog, an approver can run
+`gas-approve hold <session> <reason>` to pause delivery without revoking the
+session's leases. A reason is required. The hold applies to the whole work
+and takes effect under the publication lock. Only after the gateway confirms
+the write does the approver deny that gateway's earlier pending releases.
+A failed hold leaves those decisions alone.
+
+While held, each release requires an approver's digest decision under that
+hold. Neither `gas-ask` (`session_held`) nor the developer's session door
+(`approver_hold`) can approve it. `gas-approve unhold <session> <reason>`
+lifts the hold; it publishes nothing and does not decide pending requests.
+
 ## Decisions
 
 - **The ledger is the record.** The planes write only the SQLite ledger.

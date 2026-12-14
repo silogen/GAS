@@ -464,8 +464,9 @@ export function buildWorkspaceSeed(identity, seed) {
  *  local lease's call undone (undo), a backup restored or refused (restore,
  *  restore_refused), a staging released onto the head, held for an approver
  *  or refused (release, release_held, release_refused), parked, adopted,
- *  discarded, or a backup exported (export). Counts, generations, commit ids
- *  and digests of paths, never names or content. */
+ *  discarded, or a backup exported (export), and an approver's hold on the
+ *  work's releases put or lifted (hold, unhold). Counts, generations, commit
+ *  ids and digests of paths, never names or content. */
 export const STAGING_EVENTS = Object.freeze([
   "head",
   "bring_up",
@@ -481,6 +482,8 @@ export const STAGING_EVENTS = Object.freeze([
   "adopt",
   "discard",
   "export",
+  "hold",
+  "unhold",
 ]);
 export function buildStagingEvent(identity, kind, fields) {
   if (!STAGING_EVENTS.includes(kind)) throw new Error(`not a staging event: ${kind}`);
