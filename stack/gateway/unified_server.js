@@ -486,7 +486,7 @@ export function createUnifiedGateway({
     stateRoot,
     log,
     onRelease: (released) => {
-      registryTool?.released(released.leaseId);
+      sessionRegistryTool?.released(released.leaseId);
       serviceTool?.released(released.leaseId, released.reason);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
     },
@@ -2605,7 +2605,7 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
-        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
+        onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => landing.kept(kept),
       })
@@ -2904,7 +2904,7 @@ export function createUnifiedGateway({
   // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
   // auto is resolved to on or off before start (run_unified.sh); one that
   // reaches here unresolved serves nothing, as the launches were planned off.
-  let registryTool = null;
+  let sessionRegistryTool = null;
   if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "auto") {
     log("GAS_REGISTRY_HOP=auto was not resolved before start (gateway/run_unified.sh does): install_packages is not offered");
   }
@@ -2912,7 +2912,7 @@ export function createUnifiedGateway({
     if (process.platform === "win32") {
       log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
     } else {
-      registryTool = createRegistryTool({
+      sessionRegistryTool = createRegistryTool({
         env,
         auditDb: cfg.auditDb,
         stateRoot,
@@ -3044,7 +3044,7 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
-    if (registryTool) await registryTool.restore(harness);
+    if (sessionRegistryTool) await sessionRegistryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (out.event?.block_reason === "authority_changed") {
@@ -3337,7 +3337,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
-          installTool: registryTool && !spec.argvRedacted ? "install_packages" : null,
+          installTool: sessionRegistryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -3743,6 +3743,9 @@ export function createUnifiedGateway({
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
     const gasToolNames = [];
+    // Installs route across catalog leases and write to the turn workspace.
+    // A lease-bound server must not offer that session-level operation.
+    const registryTool = channelLeaseId ? null : sessionRegistryTool;
     const register = mcp.tool.bind(mcp);
     mcp.tool = (name, ...rest) => {
       gasToolNames.push(name);
@@ -4268,11 +4271,11 @@ export function createUnifiedGateway({
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
-    installPackages: registryTool
+    installPackages: sessionRegistryTool
       ? async (args) => {
           await ensureSession();
           mintTurnIfNeeded(currentTurn);
-          return registryTool.installPackages(args);
+          return sessionRegistryTool.installPackages(args);
         }
       : null,
     door,
