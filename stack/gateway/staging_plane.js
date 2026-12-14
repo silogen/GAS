@@ -296,6 +296,10 @@ export function createStagingPlane({
   // What the agent has not been told yet of its held releases.
   const notes = [];
   let applied = 0;
+  // This process's mark on a lease whose call is running, and how many are,
+  // by lease: a mark from another process is a call never followed up.
+  const callToken = randomUUID();
+  const running = new Map();
 
   function storeOf(work) {
     let s = stores.get(work);
@@ -442,9 +446,12 @@ export function createStagingPlane({
       }
       const state = openStaging(store);
       // An undo still owed is the lease's, whichever staging it was owed
-      // under: done before this lease is brought up to any staging.
+      // under: done before this lease is brought up to any staging. So is
+      // one for a local call that ran and was never followed up (the
+      // gateway stopped before afterCall).
       const was = store.tracked(leaseId);
-      if (was?.unsynced) {
+      const orphaned = Boolean(was?.in_call && was.in_call !== callToken && info.project === "local");
+      if (was?.unsynced || orphaned) {
         const s = await synced(leaseId);
         if (!s.ok) return refuse(s.reason || "sync_failed");
         const under = store.get(was.staging_id) ? was.staging_id : state.id;
@@ -457,10 +464,16 @@ export function createStagingPlane({
         if (!s.ok) return refuse(s.reason || "sync_failed");
         have = await scanSelected(dir, cacheOf(leaseId), store.ignore());
       }
+      const opened = () => {
+        if ((info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+        running.set(leaseId, (running.get(leaseId) ?? 0) + 1);
+        store.markCall(leaseId, callToken);
+        return null;
+      };
       const plan = store.bringUpPlan(state, have);
       if (!plan.writes.length && !plan.deletes.length) {
         if (store.tracked(leaseId)?.staging_id !== state.id) store.track(leaseId, state.id, have);
-        return null;
+        return opened();
       }
       const w = await writePlan(leaseId, info, store, dir, plan);
       if (w.why) return refuse(w.why);
@@ -478,7 +491,7 @@ export function createStagingPlane({
         deletes: plan.deletes.length,
         digest: pathsDigest([...plan.writes.map((w) => w.path), ...plan.deletes]),
       });
-      return null;
+      return opened();
     } catch (e) {
       return refuse(e.message || String(e));
     }
@@ -529,19 +542,19 @@ export function createStagingPlane({
   };
 
   /** After a local lease's call: its changes to the work's files are undone. */
-  async function afterLocalCall(leaseId, info, store, cur, tracked) {
+  async function afterLocalCall(leaseId, info, store, stagingId, tracked) {
     const dir = workspacePath(stateRoot, leaseId);
-    const s = await synced(leaseId);
+    const s = stagingId ? await synced(leaseId) : { ok: false, reason: "its staging is gone" };
     if (!s.ok) {
-      store.track(leaseId, cur.id, tracked.files, { unsynced: true });
-      emit("undo", { lease_id: leaseId, staging_id: cur.id, refused: "not_synced" });
+      store.track(leaseId, stagingId ?? tracked.staging_id, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: stagingId ?? tracked.staging_id, refused: "not_synced" });
       return (
         `\n[staging] this call ran under a local row, and its files did not come back from the sandbox (${s.reason || "sync_failed"}): ` +
         "what it changed in the work's files is undone before this lease's next call.\n"
       );
     }
     try {
-      const u = await undoLocal(leaseId, info, store, cur.id, tracked.files, dir);
+      const u = await undoLocal(leaseId, info, store, stagingId, tracked.files, dir);
       if (!u.paths.length) return null;
       const label = info.label ? ` (${info.label})` : "";
       if (u.why) {
@@ -556,8 +569,8 @@ export function createStagingPlane({
       );
     } catch (e) {
       log(`staging: undo on ${leaseId} failed: ${e.message || e}`);
-      store.track(leaseId, cur.id, tracked.files, { unsynced: true });
-      emit("undo", { lease_id: leaseId, staging_id: cur.id, refused: "undo_failed" });
+      store.track(leaseId, stagingId, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: stagingId, refused: "undo_failed" });
       return `\n[staging] this call ran under a local row, and undoing its changes failed (${e.message || e}); they are undone before this lease's next call.\n`;
     }
   }
@@ -565,8 +578,26 @@ export function createStagingPlane({
   /** After a call that ran on `leaseId`: a publish lease's changes commit
    *  into the staging; a local lease's are undone. Returns what the model
    *  is told, or null. */
+  /** A call on `leaseId` was followed up: the last of this process's
+   *  running calls on it takes the mark off. */
+  function callEnded(leaseId) {
+    const n = (running.get(leaseId) ?? 0) - 1;
+    if (n > 0) {
+      running.set(leaseId, n);
+      return;
+    }
+    running.delete(leaseId);
+    const work = workRoot();
+    if (work) storeOf(work).markCall(leaseId, null);
+  }
+
   async function afterCall(leaseId) {
-    const note = await committed(leaseId);
+    let note;
+    try {
+      note = await committed(leaseId);
+    } finally {
+      callEnded(leaseId);
+    }
     const parked = parkedNote;
     parkedNote = null;
     return note || parked ? `${note ?? ""}${parked ?? ""}` : null;
@@ -578,9 +609,16 @@ export function createStagingPlane({
     if (!info || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
     const store = storeOf(work);
     const cur = current.get(work);
+    if (info.project === "local") {
+      // Undone against the copy it was brought up to, under that staging,
+      // even when another one opened while the call ran.
+      const own = store.tracked(leaseId);
+      if (!own || own.unsynced) return null;
+      const under = [own.staging_id, cur?.id].find((id) => id && store.get(id)) ?? null;
+      return afterLocalCall(leaseId, info, store, under, own);
+    }
     const tracked = cur ? store.tracked(leaseId, cur.id) : null;
     if (!tracked || tracked.unsynced) return null;
-    if (info.project === "local") return afterLocalCall(leaseId, info, store, cur, tracked);
     const dir = workspacePath(stateRoot, leaseId);
     const s = await synced(leaseId);
     if (!s.ok) {

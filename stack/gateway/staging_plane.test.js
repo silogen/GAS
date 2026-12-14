@@ -36,7 +36,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       live.delete(id);
     },
   };
-  const plane = createStagingPlane({
+  const make = () => createStagingPlane({
     stateRoot,
     session: "s1",
     workRoot: () => "w1",
@@ -61,8 +61,13 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     developerDecides,
     record: (kind, fields) => events.push([kind, fields]),
   });
+  let plane = make();
   return {
-    plane,
+    get plane() {
+      return plane;
+    },
+    // A new gateway process on the same state root; nothing in memory carries over.
+    restart: () => (plane = make()),
     dead,
     stateRoot,
     write,
@@ -239,6 +244,68 @@ test("an undo still owed is done before the lease is brought up to another stagi
     assert.deepEqual([backup?.files, backup?.staging_id], [["a.txt"], how === "parked" ? old.id : open.id], how);
     assert.equal(w.events.filter(([k, f]) => k === "undo" && f.via).length, 1, `${how}: undone once`);
   }
+});
+
+test("a local call the gateway stopped before following up is undone before the lease's next call after a restart; a call still running in this process is not", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  w.write("D", "a.txt", "a\n");
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "b.txt", "from dev\n");
+  await w.plane.afterCall("D");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  w.write("T", "a.txt", "edited\n");
+  assert.equal(await w.plane.beforeCall("T"), null, "a second call while the first runs");
+  assert.equal(w.read("T", "a.txt"), "edited\n", "this process's own running call is not undone under it");
+
+  w.restart();
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(w.read("T", "a.txt"), "a\n", "the edit the stopped call left is undone before the next call runs");
+  const open = w.plane.status().stagings.find((s) => s.open_here);
+  assert.deepEqual(open.files, [], "nothing of the edit reached a staging");
+  const [backup] = w.plane.status().backups.filter((b) => b.kind === "undo");
+  assert.deepEqual(backup?.files, ["a.txt"], "the edit is kept as a backup");
+  w.write("T", "a.txt", "again\n");
+  assert.match(await w.plane.afterCall("T"), /were undone \(a\.txt\)/, "the restarted process follows up its own call");
+  assert.equal(await w.plane.beforeCall("T"), null);
+  assert.equal(w.events.filter(([k, f]) => k === "undo" && f.via).length, 2, "each edit undone once");
+});
+
+test("a local call during which another staging opened is undone under the staging it was brought up to", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST } });
+  w.write("D", "a.txt", "a\n");
+  w.write("T", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "b.txt", "from dev\n");
+  await w.plane.afterCall("D");
+  await w.plane.beforeCall("T");
+  const [first] = w.plane.status().stagings;
+  w.write("T", "a.txt", "edited\n");
+  w.plane.sessionEnding();
+  await w.plane.beforeCall("D");
+  const second = w.plane.status().stagings.find((s) => s.open_here);
+  assert.notEqual(second.id, first.id, "another staging opened while the call ran");
+  assert.match(await w.plane.afterCall("T"), /were undone \(a\.txt\)/);
+  assert.equal(w.read("T", "a.txt"), "a\n");
+  const [backup] = w.plane.status().backups.filter((b) => b.kind === "undo");
+  assert.equal(backup.staging_id, first.id, "under the staging the lease was brought up to");
+  assert.deepEqual(second.files, []);
+});
+
+test("a held release does not outlive the gateway: after a restart its approval lands nothing, and releasing again asks anew under the taint as it is", async (t) => {
+  const w = await markedWorld(t, { developerDecides: true });
+  await w.plane.release("D");
+  const { ask } = w.asked[0];
+  w.restart();
+  const late = w.plane.decideRelease(ask.staging_id, { decision: "approved", digest: ask.changes.digest, by: "dev" });
+  assert.deepEqual([late.outcome, late.state], ["not_held", null], "the old approval has nothing to land on");
+  assert.equal(w.plane.head("w1").generation, 0);
+  w.taint({ taint_id: "t3", generation: 1, reasons: ["web_fetch"] });
+  const again = await w.plane.releaseById(ask.staging_id);
+  assert.equal(again.outcome, "awaiting_approval");
+  assert.equal(w.asked.length, 2);
+  assert.notEqual(w.asked[1].ask.approval_id, ask.approval_id, "a new approval");
+  assert.equal(w.plane.decideRelease(ask.staging_id, { decision: "approved", digest: ask.changes.digest, by: "dev" }).outcome, "released", "decided under the taint it was asked under");
 });
 
 test("restore: a backup into this turn's staging under a publish row, refused where the staging moved, carrying taint", async (t) => {

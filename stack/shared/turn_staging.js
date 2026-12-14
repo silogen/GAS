@@ -529,6 +529,16 @@ export function createStagingStore({ root, work, now = Date.now }) {
     writeJson(leasePath(lease), { lease_id: lease, staging_id: stagingId, files, at: now(), ...(unsynced ? { unsynced: true } : {}) });
   }
 
+  /** A call on `lease` is running in the process `token` names (`in_call`),
+   *  or none is (`token` null). A mark from another process is a call that
+   *  ran and was never followed up, so what it changed is not known. */
+  function markCall(lease, token) {
+    const t = readJson(leasePath(lease));
+    if (!t || (t.in_call ?? null) === token) return;
+    const { in_call: _was, ...rest } = t;
+    writeJson(leasePath(lease), token ? { ...rest, in_call: token } : rest);
+  }
+
   /** What bringing a copy at `have` up to the staging writes and removes. */
   function bringUpPlan(state, have) {
     const writes = [];
@@ -811,6 +821,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     releaseChanges,
     tracked,
     track,
+    markCall,
     bringUpPlan,
     undoPlan,
     applyTo,

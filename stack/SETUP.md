@@ -494,7 +494,10 @@ backup. A call on a lease of a `local` row has its changes to the staging's
 files written back after it, and kept as a backup; files it made that the
 staging does not hold (test output, a scratch file) stay in that lease. When
 that lease's files did not come back from the sandbox, the undo is owed and
-done before the lease's next call, whichever staging is open by then. The
+done before the lease's next call, whichever staging is open by then. So is
+the undo of a call the gateway stopped before following up (a crash or a
+restart mid-call), and a call during which another staging opened is undone
+against the copy it was brought up to. The
 agent's `restore` puts a backup into the staging under a `publish` row of the
 turn, unless the staging changed one of its files since, and
 `session_door.mjs project backup ID --into DIR` writes one into a new
@@ -524,7 +527,8 @@ still the developer's. Approved, they land if the staging
 still holds exactly them (else `approval_stale`) and the session's taint and
 the approver rule of its rows are as they were when it was asked (else
 `decision_stale`: nothing lands, no taint clears, and the next release asks
-again), on the head as it is then
+again; a held release lives only as long as the gateway, so after a restart
+its approval lands nothing and the next release asks anew), on the head as it is then
 unless one of their files changed there too (`conflict`), and the mark
 clears; denied, the staging is kept, still marked. The agent's next tool
 result says how its release was decided. Without an approver
