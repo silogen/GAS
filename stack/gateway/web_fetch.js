@@ -101,9 +101,9 @@ const REFUSALS = {
   row_not_held: "this turn holds no lease for that row that names sites to fetch",
 };
 
-/** The same lease, still active, holding the same web item. */
+/** Same turn, primary, effective row grant and web item, including on a redirect. */
 function sameGrant(asked, now) {
-  return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+  return Boolean(now) && now.binding === asked.binding && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
 }
 
 /** The URL as the record keeps it: its first URL_RECORD_CHARS, redacted as
@@ -187,7 +187,7 @@ export function catalogNamesWeb(catalog) {
  * @param {{ env?: object, catalog?: object|null,
  *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
  *   grantOf?: (asked: { url: string, authority?: number|string }) =>
- *     ({ lease_id: string, item: object, route?: object }|{ refused: string }|null),
+ *     ({ lease_id: string, item: object, route?: object, binding?: string }|{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
  *   onTrusted?: (digest: string, origin: string) => void,
@@ -238,9 +238,9 @@ export function createWebFetch({
     return { isError: true, content: [{ type: "text", text }] };
   }
 
-  function refuse(record, why) {
+  function refuse(record, why, sent = false) {
     emit("result", { ...record, decision: "refused", reasons: [...record.reasons, why] });
-    return ownWords(`[GAS blocked this fetch: ${REFUSALS[why]}. Nothing was sent.]`);
+    return ownWords(`[GAS blocked this fetch: ${REFUSALS[why]}. ${sent ? "The response was withheld." : "Nothing was sent."}]`);
   }
 
   async function askApprover(record, holds, shownUrl) {
@@ -290,10 +290,10 @@ export function createWebFetch({
     ];
     if (holds.length) {
       if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed", Boolean(record.hops));
       record.approval = await askApprover(record, holds, approverUrl(href));
       if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     }
-    if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
     return null;
   }
 
@@ -396,6 +396,7 @@ export function createWebFetch({
     try {
       const refused = await admit(record, startHref, grant, trace, asked);
       if (refused) return refused;
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
       leaves = true;
       record.host = new URL(startHref).host;
       emit("intent", { ...record, decision: "admitted" });
@@ -434,9 +435,11 @@ export function createWebFetch({
           record.url_digest = ingressDigest(href);
           const hopRefused = await admit(record, href, grant, trace, asked);
           if (hopRefused) return hopRefused;
+          if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed", true);
         }
         if (!res.ok) throw new FetchFailure(`the server answered HTTP ${res.status}`);
         const { bytes, contentType } = await readCapped(res, limits.page_bytes);
+        if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed", true);
         const page = pageText(bytes, contentType);
         const typeName = String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null;
         if (page.refuse) return refuse({ ...record, hops: hopHosts(), content_type: typeName, latency_ms: latency() }, page.refuse);

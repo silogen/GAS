@@ -233,6 +233,10 @@ export class BrokerRemote {
     return this.#write("outsideAuthority", { args })?.result ?? null;
   }
 
+  webAuthority(args) {
+    return this.#write("webAuthority", { args })?.result ?? null;
+  }
+
   stagingAuthority(args) {
     return this.#write("stagingAuthority", { args })?.result ?? null;
   }

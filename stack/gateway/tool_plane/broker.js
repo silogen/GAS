@@ -1251,6 +1251,45 @@ export function stagingAuthority(sink, args) {
   return typeof result?.ok === "boolean" ? result : refuse("work");
 }
 
+/** The leases a built-in web request may route over, from one writer
+ *  snapshot. A sibling never suffices without its live turn. Use the
+ *  lease's actual (possibly narrowed) egress, never the row's full list. */
+export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = process.env }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.webAuthority({ turn_id, siblings, tools });
+  if (!turn_id || !sink?.ok?.() || !sink.runInWriteTx) return null;
+  sweepAuthority(sink, env);
+  const result = sink.runInWriteTx(() => {
+    const catalog = sink.authorityCatalog?.current?.()?.catalog;
+    if (!catalog) return null;
+    const now = Date.now() / 1000;
+    const live = (id, kind) => {
+      const { ok, row } = liveLease(sink, id, { now });
+      const stamp = parseStamp(row?.authority_epoch);
+      if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+      return { row, stamp };
+    };
+    const primary = live(turn_id, STAMP_KIND.turn);
+    if (!primary || toolsAdded(primary.stamp, tools).length) return null;
+    const grants = [];
+    for (const id of [turn_id, ...siblings]) {
+      const turn = id === turn_id;
+      const candidate = turn ? primary : live(id, STAMP_KIND.child);
+      if (!candidate || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
+      const { row, stamp: { label } } = candidate;
+      const policy = catalogRow(catalog, label);
+      if (!policy) continue;
+      const authority_id = authorityId(catalog, { label: primary.stamp.label, labels: [label], tools });
+      if (!authority_id) continue;
+      grants.push({
+        lease_id: id, turn, label, authority_id,
+        grant: { envelope: row.envelope, project: policy.project ?? "publish", egress: row.egress ?? [], axis: row.axis ?? [] },
+      });
+    }
+    return grants;
+  });
+  return Array.isArray(result) ? result : null;
+}
+
 /** One writer-side read for an outside send. Repeated at dispatch, after any
  *  approval or consult. The caller supplies candidate lease ids, never their
  *  rows, their liveness, or a copy of the catalog. A proposed extension is

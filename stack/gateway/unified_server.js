@@ -145,6 +145,7 @@ import {
   siblingFits,
   stagingAuthority,
   sweepAuthority,
+  webAuthority,
 } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -2145,7 +2146,7 @@ export function createUnifiedGateway({
     return Boolean(identity.taint && !identity.taint.cleared);
   }
 
-  // The active leases of this turn a fetch, search or pull request may act
+  // The active leases of this turn a local, install or pull request may act
   // on: the turn's own and its siblings', each with its catalog row and the
   // grant it is routed by (shared/route.js). A lease with no row it can be
   // traced to counts as publishing.
@@ -2178,13 +2179,13 @@ export function createUnifiedGateway({
   // none does; { refused } when the call names a row this turn does not hold
   // with such an item, or a row that does not exist, or when no lease is
   // below the others (the call names a row instead).
-  function routeTool(itemOf, authority) {
+  function routeTool(itemOf, authority, candidates = routeCandidates()) {
     const omitted = authority === undefined || authority === null || authority === "";
     const claim = omitted ? null : claimedRow(gatewayCatalog, authority);
     const row = claim?.row ?? null;
     if (!omitted && !row) return { refused: claim.reason === AUTHORITY_MISMATCH_REASON.ambiguous_row ? "ambiguous_row" : "unknown_row" };
     const fitting = [];
-    for (const c of routeCandidates()) {
+    for (const c of candidates) {
       if (row && c.label !== row.label) continue;
       const item = itemOf(c);
       if (item) fitting.push({ ...c, item });
@@ -2199,15 +2200,15 @@ export function createUnifiedGateway({
   // limits, branches or envelope) before they are ranked: by the first of
   // `tiers` any lease fits, else among those with any such item, whose check
   // then says why it refuses.
-  function routeFitting(itemOf, tiers, authority) {
+  function routeFitting(itemOf, tiers, authority, candidates = routeCandidates()) {
     for (const fits of tiers) {
       const r = routeTool((c) => {
         const item = itemOf(c);
         return item && fits(item, c) ? item : null;
-      }, authority);
+      }, authority, candidates);
       if (r && r.refused !== "row_not_held") return r;
     }
-    return routeTool(itemOf, authority);
+    return routeTool(itemOf, authority, candidates);
   }
 
   // GAS_TURN_STAGING=on, a turn with siblings: the lease an unnamed run or
@@ -2275,6 +2276,20 @@ export function createUnifiedGateway({
     return { authority: r.pick.label, route: { by: "routed", label: r.pick.label } };
   }
 
+  // Selection and delivery use the same writer read. A lease can be
+  // retained across turns; a pending web request cannot.
+  function routedWebGrant(itemOf, tiers, authority) {
+    const turn_id = identity.turnLeaseId;
+    if (!turn_id || closing || lastMintedTurn !== currentTurn || (pendingChecks.size && !isTainted())) return null;
+    const siblings = siblingsOf(identity.catalogAdmit).map((a) => a.lease_id);
+    const grants = webAuthority(sink, { turn_id, siblings, tools: authorityTools(), env });
+    if (!Array.isArray(grants)) return null;
+    const r = routeFitting(itemOf, tiers, authority, grants);
+    if (!r || r.refused) return r;
+    const binding = JSON.stringify([identity.session, currentTurn, turn_id, r.authority_id, identity.taint?.generation ?? 0, isTainted()]);
+    return { lease_id: r.lease_id, item: r.item, route: r.route, binding };
+  }
+
   // The web item a fetch acts under (gateway/web_fetch.js), routed: one that
   // lists the URL within its own limits (and trusts the page, in a tainted
   // session) if a lease holds one, else any, which refuses the URL.
@@ -2288,8 +2303,7 @@ export function createUnifiedGateway({
     const web = (c) => c.grant.egress.find((e) => e?.audience === WEB_AUDIENCE);
     const listed = (e) => Boolean(href) && urlClass(href, e) === "green";
     const takes = (e) => listed(e) && !urlRefusal(url, fetchLimits(e)) && (!isTainted() || isTrustedPage(href, e));
-    const r = routeFitting(web, [takes, listed], authority);
-    return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
+    return routedWebGrant(web, [takes, listed], authority);
   }
 
   // The github item granting pull requests a call acts under
@@ -2314,8 +2328,7 @@ export function createUnifiedGateway({
   // whose own limits take the query if a lease holds one.
   function searchGrant({ authority, query } = {}) {
     const search = (c) => c.grant.egress.find((e) => e?.audience === SEARCH_AUDIENCE);
-    const r = routeFitting(search, [(e) => !queryRefusal(typeof query === "string" ? query : "", searchLimits(e))], authority);
-    return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
+    return routedWebGrant(search, [(e) => !queryRefusal(typeof query === "string" ? query : "", searchLimits(e))], authority);
   }
 
   function turnSource() {

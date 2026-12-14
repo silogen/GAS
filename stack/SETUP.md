@@ -511,7 +511,11 @@ row takes the call as asked are ranked: a fetch's URL under the row's sites
 `WriteCapable` lease, an install's ecosystem; when none does, all that hold
 the item are, and the one chosen says why it refuses. So a Development turn
 fetches documentation on its Research sibling's `ReadOnly` lease, and what the
-page brings in is screened, and taints, as it would on the turn's. Two leases
+page brings in is screened, and taints, as it would on the turn's. For a
+fetch or search the ledger writer checks the effective grant, the turn's
+lease, the chosen lease and their ancestors again after a wait. A new turn,
+even one keeping the leases, cannot spend the old turn's web decision.
+Two leases
 neither of which is below the other are not chosen between: the call is
 refused with `name_a_row` and names one. A fetch, search or pull request that
 names a row the turn does not hold, or whose lease does not allow it, is
