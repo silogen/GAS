@@ -788,7 +788,8 @@ export function createInferenceProxy({
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
-          await onTurnClassified(identity.session, trace.turn ?? 0, cls, { ownWords: classifyText });
+          const ownWords = userText(wire.userWords(reqBody), ingressCfg.harness);
+          await onTurnClassified(identity.session, trace.turn ?? 0, cls, { ownWords });
         }
       } catch (e) {
         console.error("[lemon-proxy] turn classify failed:", e.message || e);

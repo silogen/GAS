@@ -37,6 +37,23 @@ test("the Responses wire is in force only where its upstream is set", () => {
   assert.equal(wireFor("/v1/responses").optIn, "GAS_RESPONSES_UPSTREAM", "among every wire, it says what turns it on");
 });
 
+test("destination evidence reads only the current user's text, never a classifier fallback", () => {
+  for (const w of WIRES) {
+    const responses = w.id === "openai-responses";
+    const body = (content) => ({
+      system: "outside", instructions: "outside",
+      [responses ? "input" : "messages"]: [{ role: "user", content: "old" }, { role: "user", content }],
+    });
+    assert.equal(w.userWords(body("")), "");
+    assert.equal(w.userWords(body([{ type: "tool_result", text: "outside" }])), "");
+    assert.equal(w.userWords(body([
+      { type: "text", text: "<system-reminder>outside</system-reminder>" },
+      { type: responses ? "input_text" : "text", text: "current" },
+    ])), "current");
+    assert.equal(w.userWords({ instructions: "outside", system: "outside" }), "");
+  }
+});
+
 test("Messages and Chat read either shape, as the gateway did before wires", () => {
   const [messages, chat] = WIRES;
   assert.equal(messages.shape, MESSAGE_SHAPES);

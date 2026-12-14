@@ -18,11 +18,12 @@
 
 import { MESSAGE_SHAPES } from "../../shared/ingress.js";
 import { RESPONSES_SHAPE } from "../../shared/responses_shape.js";
-import { extractRequest, firstMessageText, historyOf, isCompactionRequest, isNewUserTurn } from "./anthropic.js";
+import { extractRequest, firstMessageText, historyOf, isCompactionRequest, isNewUserTurn, messageUserWords, userContentWords } from "./anthropic.js";
 import { firstResponsesText, isNewResponsesTurn, isResponsesCompaction, readResponsesRequest, responsesHistory } from "./responses.js";
 
 const MESSAGES_READING = Object.freeze({
   read: extractRequest,
+  userWords: messageUserWords,
   isNewTurn: isNewUserTurn,
   history: historyOf,
   isCompaction: isCompactionRequest,
@@ -38,6 +39,9 @@ export const WIRES = Object.freeze([
     paths: Object.freeze(["/v1/responses"]),
     optIn: "GAS_RESPONSES_UPSTREAM",
     read: readResponsesRequest,
+    userWords: (body) => isNewResponsesTurn(body)
+      ? userContentWords(typeof body?.input === "string" ? body.input : body?.input?.at?.(-1)?.content)
+      : "",
     isNewTurn: isNewResponsesTurn,
     history: responsesHistory,
     isCompaction: isResponsesCompaction,
