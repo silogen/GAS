@@ -51,7 +51,7 @@ const historyOf = (ledger) => (root) =>
 
 async function world(
   fn,
-  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS } = {},
+  { tainted = false, scopes = [], judge = async () => ({}), leases: extra = [], turnEnvelope = "ExecuteLocal", env: extraEnv = {}, ledger = [], session = "s1", history = historyOf(ledger), projects = PROJECTS, onApprove = () => {} } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "registry-tool-"));
   try {
@@ -115,6 +115,7 @@ async function world(
       approver: {
         request: async (a) => {
           approvals.push(a);
+          onApprove(leases);
           return { decision: "approved", approver: "bob", decided_at: Date.now() / 1000 };
         },
       },
@@ -298,6 +299,30 @@ test("the policy authority: no answer refuses; an alert holds the request for th
     },
     { judge: async () => ({ admissionEngine: { name: "defenseclaw", reachable: true, verdict: "admit", reason: "alert", rule_ids: ["PKG-TYPO"] } }) },
   );
+});
+
+test("a lease revoked or past its expiry while the approver decides, the install's own or one above the turn: refused, nothing fetched or delivered", async () => {
+  const revoke = (id) => (leases) => leases.set(id, { ...leases.get(id), state: "REVOKED" });
+  // Still ACTIVE: the expiry sweep has not run.
+  const expire = (id) => (leases) => leases.set(id, { ...leases.get(id), expiry: Date.now() / 1000 - 1 });
+  for (const [id, end] of ["L-dep", "L-turn", "L-root"].flatMap((id) => [[id, revoke], [id, expire]])) {
+    await world(
+      async ({ tool, rows, idx, approvals }) => {
+        assert.match(await tool.installPackages({ packages: ["requests"] }), /revoked or expired while it waited, so nothing is fetched or delivered/, id);
+        assert.equal(approvals.length, 1, id);
+        assert.deepEqual(rows().map((r) => [r.stage, r.decision, r.reason]), [["done", "refused", "lease_revoked"]], id);
+        assert.equal(idx.calls.filter((u) => u.endsWith(".whl")).length, 0, id);
+      },
+      {
+        judge: async () => ALERT,
+        leases: [
+          ["L-root", { lease_id: "L-root", state: "ACTIVE", egress: [] }],
+          ["L-turn", { lease_id: "L-turn", parent_lease_id: "L-root", state: "ACTIVE", envelope: "ExecuteLocal", egress: [] }],
+        ],
+        onApprove: end(id),
+      },
+    );
+  }
 });
 
 const NEXT = ["L-next", { lease_id: "L-next", state: "ACTIVE", envelope: "ExecuteLocal", egress: [] }];
