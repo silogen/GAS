@@ -92,6 +92,7 @@ const decision = (row) => ({
   egress: row.egress ?? [],
   axis: row.axis ?? [],
   authority_boundary: true,
+  project: "local",
 });
 
 // A turn of `category` with the catalog children `labels` minted under it.

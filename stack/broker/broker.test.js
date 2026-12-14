@@ -59,7 +59,7 @@ const CATALOG_DIR = mkdtempSync(join(tmpdir(), "gas-broker-catalog-"));
 after(() => rmSync(CATALOG_DIR, { recursive: true, force: true }));
 const CATALOG = join(CATALOG_DIR, "catalog.json");
 const role = (role_id, label, envelope, approval, egress) =>
-  ({ role_id, label, description: label, envelope, authority_boundary: true, approval, egress });
+  ({ role_id, label, description: label, envelope, authority_boundary: true, project: "local", approval, egress });
 writeFileSync(
   CATALOG,
   JSON.stringify({

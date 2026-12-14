@@ -149,7 +149,7 @@ test("a LAYA failure is recorded by its code or name, never its message", async 
 });
 
 test("two labels on the same grant keep the model's pick", async () => {
-  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"] } });
+  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"] } });
   for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
     const { jev, broker, envelope } = await crossChecked(cat, model, laya);
     assert.deepEqual(jev.cross_check, { label: model, laya_top: laya, agreed: false, granted: model });
@@ -160,7 +160,7 @@ test("two labels on the same grant keep the model's pick", async () => {
 
 test("when one pick's grant fits inside the other's, the turn gets the narrower", async () => {
   // Edits and tests both ExecuteLocal with no approval; only Testing has the GPU.
-  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow" } });
+  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local" } });
   for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
     const { jev, broker, envelope } = await crossChecked(edits, model, laya);
     assert.equal(jev.cross_check.granted, "Remediation", `${model} against ${laya}`);
@@ -176,11 +176,30 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
   assert.equal(envelope, "ExecuteLocal");
 });
 
+test("two picks that differ only in project: the turn gets the local one, whichever way round", async () => {
+  const cat = catalogWith({
+    Testing: { project: "local" },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"] },
+  });
+  const testing = cat.rows.find((r) => r.label === "Testing");
+  const remediation = cat.rows.find((r) => r.label === "Remediation");
+  for (const k of ["envelope", "approval", "authority_boundary", "egress", "axis"]) {
+    assert.deepEqual(remediation[k], testing[k], `the rows differ only in project, not ${k}`);
+  }
+  for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
+    const { jev, broker, envelope } = await crossChecked(cat, model, laya);
+    assert.equal(jev.cross_check.granted, "Testing", `${model} against ${laya}: a publish row is never narrower than a local one`);
+    assert.deepEqual(mintedLabels(broker), ["Testing"]);
+    assert.equal(envelope, "ExecuteLocal");
+  }
+});
+
 test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
   const cases = [
     ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" }] }],
     ["no authority boundary", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false }],
     ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
+    ["publishes to the project, where the other has the GPU", { envelope: "ExecuteLocal", approval: "allow" }],
     ["held for approval", {}],
   ];
   for (const [why, change] of cases) {

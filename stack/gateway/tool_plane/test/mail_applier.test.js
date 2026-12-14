@@ -64,6 +64,7 @@ function catalogFor(slots) {
       description: "Send an approved notice.",
       envelope: "WriteCapable",
       authority_boundary: true,
+      project: "local",
       approval: "require_approval",
       egress: [{ audience: "mail", slot, from, to, scopes: ["mail.send"] }],
     })),

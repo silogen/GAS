@@ -57,6 +57,7 @@ test("assertCatalog requires dense role_id ordinals", () => {
             description: "x",
             envelope: "ReadOnly",
             authority_boundary: true,
+            project: "local",
             approval: "allow",
             egress: [],
           },

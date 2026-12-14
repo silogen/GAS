@@ -351,10 +351,10 @@ async function withSelector(labels, fn) {
 }
 
 test("with the llm selector, the turn's record names the cross-check and the label it granted", async () => {
-  // An organisation's catalog: edits run like tests, ExecuteLocal with no approval.
+  // An organisation's catalog: edits run like tests, ExecuteLocal with no approval and local to their lease.
   const shipped = loadCatalogFile(defaultCatalogPath());
   const rows = shipped.rows.map((row) =>
-    row.label === "Remediation" ? { ...row, envelope: "ExecuteLocal", approval: "allow" } : row,
+    row.label === "Remediation" ? { ...row, envelope: "ExecuteLocal", approval: "allow", project: "local" } : row,
   );
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
   const catalogPath = join(dir, "catalog.json");
