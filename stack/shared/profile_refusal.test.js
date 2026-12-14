@@ -138,6 +138,15 @@ test("AXIS experiment refuses the brokerless VM launcher before setup", { skip: 
   }
 });
 
+test("AXIS experiment refuses the per-call broker probe before helper startup or local fallback", () => {
+  for (const mode of ["none", "per_lease", "", "bad"]) {
+    const r = start([process.execPath, "scripts/broker_halo_probe.mjs"], { GAS_EXPERIMENTAL_AXIS_MODE: mode });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /GAS_EXPERIMENTAL_AXIS_MODE/);
+    assert.doesNotMatch(r.stdout, /HELPER_BIN|backend /);
+  }
+});
+
 test("AXIS experiment cannot fall back to host AXIS with a filtered environment", async () => {
   const { runInSandbox } = await import("../gateway/tool_plane/axis.js");
   for (const mode of ["per_lease", "none"]) {
