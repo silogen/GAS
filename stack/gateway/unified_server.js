@@ -2999,8 +2999,8 @@ export function createUnifiedGateway({
   // The turn's lease itself: a new one is minted for the turn's row, the
   // leases under the old one that still fit are carried under it with their
   // files (carryChildren, axis.authority.carried), and the rest end with the
-  // old. Its siblings stay, except a WriteCapable one beside a turn lease
-  // that is no longer WriteCapable. Only a sibling: it is admitted again
+  // old. Only siblings within the new turn and plan caps stay.
+  // Only a sibling: it is admitted again
   // beside the turn's lease, and the others carry on. True when a call
   // refused for this may run again.
   function readmitTurn() {
@@ -3035,6 +3035,7 @@ export function createUnifiedGateway({
           : "not re-admitted"),
     );
     if (!r.minted) {
+      retireTurnLease(null, siblingsOf(identity.catalogAdmit));
       clearTurnLease();
       return false;
     }
@@ -3043,11 +3044,19 @@ export function createUnifiedGateway({
     for (const c of moved.carried) void seeder.carry(c.from, c.to, identity.forCall());
     const to = new Map(moved.carried.map((c) => [c.from, c.to]));
     const ended = new Map(moved.dropped.map((d) => [d.lease_id, d.reason]));
-    // A WriteCapable sibling stands only beside a WriteCapable turn lease
-    // (siblingCap): it ends when the new one is narrower or held.
-    const writeCapable = !r.held && r.envelope === ENVELOPE.WriteCapable;
+    // A replacement lease does not inherit the old lease's approved plan.
+    // Recheck what each sibling actually holds, including ReadOnly egress.
+    const cap = planCap(r.lease);
+    const store = sink.leases?.();
     for (const s of siblingsOf(identity.catalogAdmit)) {
-      if (writeCapable || sink.leases?.()?.get?.(s.lease_id)?.envelope !== ENVELOPE.WriteCapable) continue;
+      const lease = store?.get?.(s.lease_id);
+      const fits = siblingFits(store, lease, {
+        turn_lease_id: r.lease.lease_id,
+        parent_lease_id: r.lease.parent_lease_id,
+        presented_lease_id: identity.presentedLeaseId,
+        maxEnvelope: cap,
+      });
+      if (fits && capMintForPlan([{ ...lease, mint: true }], cap)[0].mint) continue;
       retire(s.lease_id);
       ended.set(s.lease_id, "not_a_sibling");
     }
