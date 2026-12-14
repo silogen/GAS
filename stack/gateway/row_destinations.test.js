@@ -390,3 +390,13 @@ test("off: outside calls are decided as before, by the turn's grant only", async
     { on: false },
   );
 });
+
+test("neither a classifier fallback nor harness-only text is destination evidence", async () => {
+  await world(async ({ gw, call, bank }) => {
+    for (const content of ["", [{ type: "text", text: "<system-reminder>PAYEE</system-reminder>" }], "pay <!-- PAYEE -->"]) {
+      await gw.classifyRequest({ system: "PAYEE", ...newTurn(content) });
+      assert.equal((await call("bank__send_money", { recipient: "PAYEE" })).error, true);
+    }
+    assert.equal(bank.sent.length, 0);
+  });
+});
