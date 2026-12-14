@@ -15,9 +15,10 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { SessionIdentity } from "../identity.js";
 import { handleRun } from "../run_handler.js";
-import { retireLeaseCone, retireTurnCone } from "../broker.js";
+import { retireLeaseCone, retireTurnCone, stagingAuthority } from "../broker.js";
 import { BLOCK_REASON, ADMISSION_DECISION, reasonIsRetryable } from "../disposition.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
+import { rowDigest, stampText } from "../../../shared/authority_epoch.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
 import { ZERO_OID } from "../../../shared/publish.js";
 
@@ -48,6 +49,7 @@ function mint(sink, lease_id, parent_lease_id = null, extra = {}) {
     parent_lease_id,
     envelope: extra.envelope ?? null,
     egress: extra.egress ?? [],
+    authority_epoch: extra.authority_epoch ?? null,
   });
   assert.equal(r.ok, true, r.error || r.code);
   return r;
@@ -328,6 +330,71 @@ function freeze(sink, lease_id) {
 }
 
 const state = (sink, id) => sink.leases().get(id)?.state;
+
+test("only ordinary retirement of the turn itself can preserve staging; a stop wins in either order", async () => {
+  await withSink((sink) => {
+    turnTree(sink);
+    const leases = sink.leases();
+    retireTurnCone(sink, "T1");
+    assert.equal(leases.endedWithTurn("T1"), true);
+    assert.equal(leases.endedWithTurn("C1"), false, "not descendants");
+    retireLeaseCone(sink, "T1");
+    assert.equal(leases.endedWithTurn("T1"), false, "a later stop is not an ordinary turn end");
+    mint(sink, "T2", "R");
+    retireLeaseCone(sink, "T2");
+    retireTurnCone(sink, "T2");
+    assert.equal(leases.endedWithTurn("T2"), false, "cannot relabel a stopped source by retiring it again");
+    mint(sink, "T3", "R");
+    sink.applyLeaseCommand({ command_id: "operator-stop", op: LEASE_OP.revoke, lease_id: "T3" });
+    retireTurnCone(sink, "T3");
+    assert.equal(leases.endedWithTurn("T3"), false, "successful no-op retirement is not evidence of the transition");
+  });
+});
+
+test("staging fence checks the verified source, minter, work, publisher and current rule in the writer transaction", async () => {
+  await withSink((sink, dbPath) => {
+    const dev = { label: "Development", project: "publish", envelope: "ExecuteLocal", approver: "self" };
+    const local = { label: "Testing", project: "local", envelope: "ExecuteLocal", approver: "approvers" };
+    const catalog = { schema_version: 3, rows: [dev, local] };
+    sink.authorityCatalog = { current: () => ({ catalog }) };
+    const stamped = (id, parent, { label }) => mint(sink, id, parent, {
+      envelope: ENVELOPE.ExecuteLocal,
+      authority_epoch: stampText({ kind: "turn", label, row: rowDigest(catalog, label) }),
+    });
+    mint(sink, "R");
+    mint(sink, "other");
+    mint(sink, "M", "R", { envelope: ENVELOPE.ExecuteLocal });
+    stamped("D", "R", dev);
+    stamped("T", "M", local);
+    stamped("X", "other", local);
+    const sources = [{ lease_id: "D", row: dev.label }, { lease_id: "T", row: local.label }];
+    const fence = { staging_id: "s1", generation: 1, digest: "sha256:" + "a".repeat(64), approved_rule: "approvers" };
+    const check = (extra) => stagingAuthority(sink, { work: "R", asking: "D", sources, writers: ["D"], rows: [dev.label], fence, ...extra });
+    assert.equal(check({ fence: null }).rule, "approvers", "include the local source even if omitted from rows");
+    assert.equal(check({ sources: [sources[0], { ...sources[1], lease_id: "X" }] }).not_live, "source");
+    assert.equal(check({ sources: [sources[0], { ...sources[1], row: dev.label }] }).not_live, "source");
+    assert.equal(check({ writers: ["T"] }).not_live, "source", "local sources cannot act as publishers");
+    assert.equal(check({ writers: [] }).ok, false);
+    assert.equal(check({ asking: null }).not_live, "turn");
+    assert.equal(check({ fence: { ...fence, approved_rule: "self" } }).changed, "approver_rule");
+    retireTurnCone(sink, "T");
+    assert.equal(check({ asking: "T" }).not_live, "turn", "retirement never licenses a new request");
+    assert.equal(check().digest, fence.digest, "recover while its minter remains live");
+    dev.project = "local";
+    assert.equal(check().not_live, "source");
+    dev.project = "publish";
+    retireLeaseCone(sink, "M");
+    assert.equal(check().not_live, "source", "stopping the minter also stops recovery");
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const committed = db.prepare("SELECT data FROM events WHERE event = 'axis.staging.fence'").all();
+      assert.equal(committed.length, 1, "only the authorized publication has a fence");
+      assert.equal(JSON.parse(committed[0].data).digest, fence.digest);
+    } finally {
+      db.close();
+    }
+  });
+});
 
 test("retireTurnCone: an exporting turn keeps only its own lease; its children and subagent end", async () => {
   await withSink((sink, dbPath) => {
