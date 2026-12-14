@@ -474,6 +474,25 @@ test("C1: gateway approval of a full URL cannot authorize case variants or a suf
   }, { approver });
 });
 
+test("C1: www approval is reused for the same @ path but not its case variant in a recipient or memo", async () => {
+  const approved = "www.example.test/@Team";
+  const other = "www.example.test/@team";
+  const approver = fakeApprover((a) => a.call.held.value === approved ? "approved" : "denied");
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices to DE22RENT"));
+    const named = (recipient) => call("bank__send_money", { recipient });
+    const embedded = (url) => call("bank__send_money", { recipient: "DE22RENT", memo: `see ${url}` });
+    assert.equal((await named(approved)).error, false);
+    assert.equal((await embedded(approved)).error, false);
+    assert.equal(approver.asked.length, 1, "the exact approved link is reusable");
+    const changed = [await named(other), await embedded(other)];
+    assert.deepEqual(approver.asked.map(({ call }) => [call.held.arg, call.held.value]),
+      [["recipient", approved], ["recipient", other], ["memo", other]]);
+    assert.deepEqual(changed.map((r) => r.error), [true, true]);
+    assert.deepEqual(bank.sent.map((s) => s.args), [{ recipient: approved }, { recipient: "DE22RENT", memo: `see ${approved}` }]);
+  }, { approver });
+});
+
 test("a reusable exception is for the uncut value and exact tool policy, not another tool or a new policy", async () => {
   const catalog = structuredClone(CATALOG);
   const pay = catalog.rows[1];
