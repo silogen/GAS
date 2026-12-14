@@ -3097,7 +3097,7 @@ export function createUnifiedGateway({
       release: (id) => staging.releaseById(id),
       discard: (id) => staging.discard(id),
       exportBackup: (id) => staging.exportBackup(id),
-      showRelease: (id) => staging.showRelease(id),
+      showRelease: (id, options) => staging.showRelease(id, options),
       decideRelease: (id, d) => staging.decideRelease(id, d),
     };
   }

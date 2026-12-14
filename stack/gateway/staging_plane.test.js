@@ -647,11 +647,12 @@ test("under dev the session door gives every file's whole diff of a held release
   assert.doesNotMatch(shown.diff, /\+new c\.txt line 1199/, "the overview leaves the last file out");
   assert.match(shown.text, new RegExp(`clipped: read every file's whole diff with project show ${id} --all \\(or --file PATH\\) before approving`));
   for (const f of shown.files) {
-    const one = w.plane.showRelease(id, { file: f });
+    assert.equal(w.plane.showRelease(id, { file: f }).outcome, "wrong_digest");
+    const one = w.plane.showRelease(id, { file: f, digest: shown.digest });
     assert.deepEqual([one.outcome, one.digest, one.file.path, one.file.shown], ["held", shown.digest, f, "whole"], "every line changed: the file as it is now");
     assert.match(one.file.body, new RegExp(`\\+new ${f.replace(".", "\\.")} line 1199\\n`), `${f}: whole`);
   }
-  assert.equal(w.plane.showRelease(id, { file: "nope.txt" }).outcome, "no_file");
+  assert.equal(w.plane.showRelease(id, { file: "nope.txt", digest: shown.digest }).outcome, "no_file");
   assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" }).outcome, "released");
 });
 

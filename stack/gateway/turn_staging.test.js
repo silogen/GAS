@@ -11,18 +11,21 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
+import { askSessionDoor, projectStagingAction } from "./session_door.js";
 import { createStagingPlane, STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone, stagingAuthority } from "./tool_plane/broker.js";
 import { startBrokerProcess } from "../broker/test_support.js";
@@ -104,7 +107,7 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, brokerTest = null, perTurn = false, afterClose = null, door = false, exec = async (command, ctx) => run(command, ctx.cwd), noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
@@ -132,19 +135,16 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
     GATEWAY_MCP_TOKEN: "test-token",
+    ...(door ? { GATEWAY_SESSION_DOOR: ipc("door"), GAS_LAYOUT: "user" } : {}),
     ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
   };
   const helper = emulatedHelper(env.AXIS_STATE_ROOT);
-  const gw = createUnifiedGateway({ env, ...(sandbox ? { createSandbox: helper.create } : { exec: async (command, ctx = {}) => run(command, ctx.cwd) }) });
+  const sessionDoor = { readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }), lookupAccount: (uid) => ({ uid, name: "alice" }) };
+  const gw = createUnifiedGateway({ env, ...(sandbox ? { createSandbox: helper.create } : { exec }), ...(door ? { sessionDoor } : {}) });
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const client = new Client({ name: "staging-test", version: "0.1.0" });
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
-      requestInit: { headers: { Authorization: "Bearer test-token" } },
-    }),
-  );
   const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).content.map((b) => b.text).join("");
   const events = (name) => {
     const db = broker ? broker.db() : new Database(env.AUDIT_DB, { readonly: true });
@@ -163,6 +163,18 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
   };
   let completed = false;
   try {
+    let token = env.GATEWAY_MCP_TOKEN;
+    if (door) {
+      await gw.door.listen();
+      const started = await askSessionDoor(gw.door.path, { start: true });
+      assert.equal(started.status, 200);
+      token = started.body.token;
+    }
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    );
     await fn({ gw, client, call, events, headFile, helper, env, admin });
     completed = true;
   } finally {
@@ -587,6 +599,75 @@ test("host AXIS: under dev, without an approver, a tainted release waits for the
     assert.equal(gw.pullTainted(), null, "the developer can pull it");
     assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the developer alice approved release/);
   }, { sandbox: false });
+});
+
+async function withClippedDoor(fn) {
+  const files = ["a.txt", "b.txt", "c.txt"];
+  const contents = (file) => Array.from({ length: 12000 }, (_, i) => `${file} line ${i}\n`).join("");
+  const exec = async (_command, { cwd }) => {
+    for (const file of files) writeFileSync(join(cwd, file), contents(file));
+    return { code: 0, stdout: "", stdoutRaw: "", stderr: "", stderrRaw: "", timedOut: false };
+  };
+  await world(async ({ gw, call, headFile }) => {
+    await gw.classifyRequest(newTurn("update the notes"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "generate notes", authority: "Development" }), /committed 3 file/);
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const door = gw.door.path;
+    const id = gw.projectDoor.staging.status().stagings[0].id;
+    const shown = await projectStagingAction(door, "show", id);
+    assert.equal(shown.clipped, true);
+    assert.deepEqual(shown.files, files);
+    assert.doesNotMatch(shown.diff, /c\.txt line 11999/);
+    const cli = (action, ...args) => promisify(execFile)(process.execPath, [
+      fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), "project", action, id, ...args, "--door", door,
+    ], { maxBuffer: 4 << 20 });
+    await fn({ gw, call, headFile, cli, id, door, shown, files, contents });
+  }, { sandbox: false, door: true, exec });
+}
+
+for (const mode of ["--file", "--all"]) {
+  test(`I5: session CLI ${mode} reads whole clipped changes through the actual gateway`, async () => {
+    await withClippedDoor(async ({ cli, shown, files, contents, headFile }) => {
+      const all = mode === "--all";
+      const { stdout, stderr } = await cli("show", ...(all ? [mode] : [mode, "c.txt"]));
+      const result = JSON.parse(stdout);
+      assert.deepEqual([result.approval_id, result.digest], [shown.approval_id, shown.digest]);
+      for (const file of all ? files : ["c.txt"]) {
+        const lines = stderr.split("\n").filter((line) => line.startsWith(`+${file} line `));
+        assert.equal(lines.length, 12000, `${file}: every line`);
+        assert.equal(`${lines.map((line) => line.slice(1)).join("\n")}\n`, contents(file));
+      }
+      if (all) {
+        assert.ok(stderr.includes(`project approve ${shown.staging_id} ${shown.digest}`));
+        assert.equal(JSON.parse((await cli("approve", result.digest)).stdout).outcome, "released");
+        assert.equal(headFile("c.txt"), contents("c.txt"));
+      } else {
+        assert.equal(result.file.path, "c.txt");
+        assert.equal(stderr.includes("+a.txt line"), false);
+        assert.equal(JSON.parse((await cli("deny", result.digest)).stdout).outcome, "denied");
+        assert.equal(headFile("c.txt"), null);
+      }
+    });
+  });
+}
+
+test("I5: real door refuses an old page pin after same-delta replacement", async () => {
+  await withClippedDoor(async ({ gw, call, door, id, shown, cli, headFile }) => {
+    gw.identity.taint = { ...gw.identity.taint, generation: 2 };
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const fresh = await projectStagingAction(door, "show", id);
+    assert.notEqual(fresh.approval_id, shown.approval_id);
+    assert.equal(fresh.changes_digest, shown.changes_digest);
+    await assert.rejects(projectStagingAction(door, "show", id, shown.digest, { file: "c.txt" }),
+      (e) => e.status === 409 && e.code === "wrong_digest");
+    await assert.rejects(cli("approve", shown.digest), (e) => e.code === 1 && e.stderr.includes("wrong_digest"));
+    assert.equal(headFile("c.txt"), null);
+    assert.notEqual(gw.pullTainted(), null);
+    const page = await projectStagingAction(door, "show", id, fresh.digest, { file: "c.txt" });
+    assert.equal(page.approval_id, fresh.approval_id);
+    assert.ok(page.file.body.includes("+c.txt line 11999\n"));
+  });
 });
 
 test("flag off: no release tool, no staging events, and the head pointer moves as before", async () => {

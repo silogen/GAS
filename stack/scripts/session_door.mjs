@@ -193,29 +193,35 @@ if (projectCmd === "backup") {
   }
 }
 
-const wholeDiff = (f) => process.stderr.write(`${f.body}${f.body.endsWith("\n") ? "" : "\n"}`);
+// The diff can exceed the pipe buffer. Finish writing each verified page
+// before printing the approval instruction or exiting.
+const writeLine = (stream, text) => new Promise((resolve, reject) =>
+  stream.write(text.endsWith("\n") ? text : `${text}\n`, (err) => err ? reject(err) : resolve()));
+const changedReview = () => Object.assign(new Error("the pending review changed: show it again"), { status: 409 });
 
-if (projectCmd === "show" && fileArg !== null) {
-  try {
-    const r = await projectStagingAction(door, "show", stagingId, null, { file: fileArg });
-    wholeDiff(r.file);
-    const { body: _body, ...file } = r.file;
-    console.log(JSON.stringify({ ...r, file }));
-    process.exit(0);
-  } catch (e) {
-    console.error(`[session-door] project show: ${e.message || e}`);
-    process.exit(e.status ? 1 : 2);
-  }
+async function wholeDiff(review, path) {
+  const page = await projectStagingAction(door, "show", stagingId, review.digest, { file: path });
+  if (page.outcome !== "held" || page.staging_id !== stagingId || page.approval_id !== review.approval_id ||
+      page.digest !== review.digest || page.file?.path !== path || typeof page.file.body !== "string") throw changedReview();
+  const { body, ...file } = page.file;
+  await writeLine(process.stderr, body);
+  return { ...page, file };
 }
 
 if (stagingCmd) {
   try {
     const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId, decisionDigest);
-    if (projectCmd === "show" && showAll && r.outcome === "held") {
-      for (const path of r.files ?? []) wholeDiff((await projectStagingAction(door, "show", stagingId, null, { file: path })).file);
-      console.error(`[session-door] project: release ${r.approval_id}: approve these changes with: project approve ${stagingId} ${r.digest}`);
+    if (projectCmd === "show" && (fileArg !== null || showAll)) {
+      if (r.outcome !== "held" || r.staging_id !== stagingId || !r.approval_id || !/^sha256:[0-9a-f]{64}$/.test(r.digest) ||
+          !Array.isArray(r.files) || !r.files.length || !r.files.every((f) => typeof f === "string" && f)) throw changedReview();
+      if (fileArg !== null) {
+        await writeLine(process.stdout, JSON.stringify(await wholeDiff(r, fileArg)));
+        process.exit(0);
+      }
+      for (const path of r.files) await wholeDiff(r, path);
+      await writeLine(process.stderr, `[session-door] project: release ${r.approval_id}: approve these changes with: project approve ${stagingId} ${r.digest}`);
       const { diff: _diff, text: _text, ...printed } = r;
-      console.log(JSON.stringify(printed));
+      await writeLine(process.stdout, JSON.stringify(printed));
       process.exit(0);
     }
     if (projectCmd === "show") {

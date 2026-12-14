@@ -1092,12 +1092,13 @@ export function createStagingPlane({
   }
 
   /** For the session door: the held release and its request-bound digest. */
-  function showRelease(id, { file = null } = {}) {
+  function showRelease(id, { file = null, digest: pin = null } = {}) {
     const h = heldAtDoor(id);
     if (h.outcome !== "held") return h;
     const { approval_id, by, changes } = h.entry;
     const { digest } = h;
     if (file !== null) {
+      if (pin !== digest) return { outcome: "wrong_digest" };
       const e = changes.entries.find((x) => x.path === file);
       if (!e) return { outcome: "no_file", path: file };
       return { outcome: "held", staging_id: id, approval_id, digest, file: { path: e.path, change: e.change, before: e.before, after: e.after, shown: e.shown, body: e.body } };

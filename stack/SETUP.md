@@ -582,7 +582,9 @@ can also use `session_door.mjs project show ID`, then `project approve ID
 DIGEST` or `project deny ID DIGEST`. Use the review `digest` from `show`,
 not the audit field `changes_digest`. It binds the pending approval UUID
 and the changes: a replacement request needs a fresh review even for
-identical bytes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
+identical bytes. For a clipped overview, `project show ID --all` reads all
+the file diffs; `--file PATH` reads one. Both pin the files to the review
+they started with and stop if it changes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
 developer decision path, such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
