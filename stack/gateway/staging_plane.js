@@ -22,22 +22,47 @@
 // staging (turn_staging.js commit). The model is told what committed, or
 // which files were refused and why.
 //
+// After each call on a lease of a `local` row, its copy is synced back and
+// what it changed in the files it was brought up to is written back to
+// those versions, the same way as a bring-up; its versions are kept as a
+// backup. Files it made that the staging does not hold stay in the lease.
+// `restore` puts a backup into the turn's staging under a publish row; the
+// developer exports one at the session door.
+//
 // A staging stays open for the rest of its session: a later turn carries on
 // what an earlier one left unreleased. The session's end parks it when it
 // holds changes no release took. `adopt` takes a parked staging on, and the
 // first call of a session that finds one says so; the developer releases or
 // discards one at the session door.
 //
+// A marked staging's release, or any release while the session is tainted,
+// goes to the approver (`askRelease`), by the agent or the developer alike:
+// the release answers awaiting_approval at once, and the approver service
+// shows the staging's changes to the head it started from (work_changes.js
+// manifestChanges) to the session's developer (gas-ask) and its approvers,
+// approved by their digest. The decision applies when it
+// arrives: approved, the changes land if the staging still holds exactly
+// them (turn_staging.js release); denied or expired, the staging is kept,
+// still marked. The agent's next tool result says how its release went
+// (tell); the session door's status shows each staging's.
+//
+// A pull's kept files are diverged (kept): the door's status lists them.
+//
 // Each step is recorded: axis.staging.{head, bring_up, commit,
-// commit_refused, release, release_refused, park, adopt, discard}, with
-// counts and digests of paths, never names or content.
+// commit_refused, undo, restore, restore_refused, release, release_held,
+// release_refused, park, adopt, discard, export}, with counts and digests of
+// paths, never names or content. A commit and a restore name their commit
+// and, per path digest, the commit they replace; a release, per path digest,
+// the commit that wrote it.
 
-import { copyFileSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { workspacePath } from "../shared/state_namespace.js";
 import { changedPaths, createStagingStore, pathsDigest, scanSelected } from "../shared/turn_staging.js";
 import { COMMAND_MAX_BYTES, PYTHON } from "./tool_plane/file_tools.js";
+import { manifestChanges } from "./work_changes.js";
 
 // It must hold no single quote: it is passed in one.
 export const STAGING_APPLY_SCRIPT = `import json,os,re,sys
@@ -116,19 +141,16 @@ const RELEASE_TEXT = {
   conflict: (r) =>
     `conflict: ${list(r.files)} changed both in this turn's staging and on the head since (generation ${r.generation}). ` +
     "Nothing was released, and the staging is kept. Tell the developer which files conflict; they can discard it at the session door.",
-  tainted: (r, by) =>
-    "release_refused: this staging was changed after the session read outside content, so it needs an approver, " +
-    "which this version of GAS cannot ask. Nothing was released, and no release of this staging can land, the agent's or at the session door. " +
-    (by === "developer"
-      ? "Discarding it (session_door.mjs project discard ID) is the only way to clear it."
-      : "Do not call release again: tell the developer which files it holds, and that discarding it at the session door is their only option."),
+  awaiting_approval: (r) =>
+    `awaiting_approval: ${heldWhy(r)}, so this release of ${r.files.length} file(s) waits for the developer or an approver (approval ${r.approval_id}), ` +
+    `who is shown its changes. Nothing is in the developer's project yet: tell them it waits for their approval (` +
+    (r.at_door ? `session_door.mjs project show ${r.staging_id}, then project approve ${r.staging_id} DIGEST` : `gas-ask show ${r.approval_id}`) +
+    "). " +
+    "Do not change this staging while it waits: a change makes the approval stale. A later tool result says how it was decided.",
+  no_approver: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and this gateway has none. Nothing was released; tell the developer.`,
+  changes_unread: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and its changes could not be compared for them (${r.why}). Nothing was released.`,
   missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
   no_staging: () => "nothing_to_release: this turn has no staging.",
-  session_tainted: (r, by) =>
-    "release_refused: the session read outside content, so a release needs an approver, which this version of GAS cannot ask. " +
-    "Nothing was released, and while the session is tainted no release lands, the agent's or at the session door. " +
-    "An approver's clear of the taint lifts that for a staging no change reached under taint; one changed under taint can only be discarded. " +
-    (by === "developer" ? "" : "Do not call release again unless the developer says the taint was cleared: tell them."),
   lease_revoked: (r, by) =>
     r.not_live === "work"
       ? "release_refused: lease_revoked: the work's authority ended (an approver's stop revokes it), so nothing it staged lands. " +
@@ -139,6 +161,49 @@ const RELEASE_TEXT = {
         "the developer can release or discard it at the session door. Do not call release again: tell the developer.",
 };
 
+const decider = (e) => `${e.decided_role === "requester" || e.decided_role === "developer" ? "the developer" : "the approver"} ${e.decided_by ?? "?"}`;
+
+const heldWhy = (r) =>
+  r.marked ? "this staging was changed while the session had read outside content" : "the session read outside content";
+
+/** What the agent is told once its held release is decided. */
+const DECIDED_TEXT = {
+  released: (r, e) =>
+    `${decider(e)} approved release ${e.approval_id}: ${r.files.length} file(s) are now the work's head (generation ${r.generation}). ` +
+    (r.cleared_taint ? "That also cleared the session's taint, until outside content taints it again. " : "") +
+    "Tell the developer they can pull them.",
+  denied: (r, e) =>
+    `${decider(e)} denied release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
+  expired: (r, e) => `nobody decided release ${e.approval_id} in time: nothing was released, and the staging is kept. Tell the developer.`,
+  unavailable: (r, e) =>
+    `the approver could not be reached for release ${e.approval_id}: nothing was released, and the staging is kept. Tell the developer.`,
+  approval_stale: (r, e) =>
+    `release ${e.approval_id} was approved, but the staging changed after the approver was shown it (approval_stale): nothing was released. ` +
+    "Call release again to ask for its changes as they are now.",
+  conflict: (r, e) =>
+    `release ${e.approval_id} was approved, but ${list(r.files)} changed on the head since (generation ${r.generation}): nothing was released, ` +
+    "and the staging is kept. Tell the developer which files conflict.",
+  no_staging: (r, e) => `release ${e.approval_id} was decided, but its staging was discarded meanwhile: nothing was released.`,
+  decision_stale: (r, e) =>
+    `release ${e.approval_id} was approved, but ${r.changed === "taint" ? "the session's taint" : "the approver rule of the rows that committed into it"} changed after it was asked ` +
+    "(decision_stale): nothing was released. Call release again to ask for it as things are now.",
+  lease_revoked: (r, e) =>
+    `release ${e.approval_id} was approved, but ${r.not_live === "work" ? "the work's authority ended meanwhile" : "this turn's lease is no longer live"}: ` +
+    "nothing was released, and the staging is kept. Tell the developer.",
+};
+
+// A ledger record names at most this many files one by one.
+const LISTED = 200;
+
+/** [{ path, commit }] as the ledger keeps it: each path by its digest. */
+function byCommit(pairs) {
+  const listed = pairs.slice(0, LISTED).map((p) => ({ path: pathsDigest([p.path]), commit: p.commit }));
+  return pairs.length > LISTED ? { listed, unlisted: pairs.length - LISTED } : { listed };
+}
+
+/** The most a backup export at the session door carries. */
+const EXPORT_MAX_BYTES = 32 * 1024 * 1024;
+
 function list(files, max = 10) {
   const shown = files.slice(0, max).join(", ");
   return files.length > max ? `${shown} and ${files.length - max} more` : shown;
@@ -147,8 +212,11 @@ function list(files, max = 10) {
 export const STAGING_INSTRUCTIONS =
   "GAS keeps this turn's file changes in a staging copy. Changes made under a publish row commit to it after each call. " +
   "They reach the developer only when you call release. Before your final answer, if you changed files the developer " +
-  "should get, call release and report what it returned (released, nothing_to_release, stale_base or conflict). " +
-  "If a call says a commit was refused, say so too. What you leave unreleased carries on into your next turn in this session.";
+  "should get, call release and report what it returned (released, nothing_to_release, stale_base, conflict or " +
+  "awaiting_approval, which is not released yet). " +
+  "If a call says a commit was refused, say so too. Changes made under a local row are undone after each call; " +
+  "GAS keeps them as a backup, and restore puts one into the staging under a publish row. " +
+  "What you leave unreleased carries on into your next turn in this session.";
 
 /**
  * @param {{
@@ -159,14 +227,33 @@ export const STAGING_INSTRUCTIONS =
  *   executor?: { holds?: Function, fresh?: Function, syncLease?: Function, release?: Function } | null,
  *   leaseInfo: (leaseId: string) => ({ project: "local"|"publish", envelope: string|null, label: string|null } | null),
  *   taint?: () => object | null,
+ *   publishRows?: () => string[],
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
  *   leaseLive?: ((leaseId: string) => boolean) | null,
+ *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
+ *   approverRule?: (rows: string[]) => string | null,
+ *   onApproved?: (entry: object) => { cleared: boolean } | null,
+ *   developerDecides?: boolean,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
  *   leaseLive: whether a lease and every lease above it are ACTIVE. The
  *   agent's release and adopt need the turn's lease live; any release needs
  *   the work's. Without it, nothing is released or taken on.
+ *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
+ *   turn, session, base_generation, generation, marked, mark, rows,
+ *   approver_rule, changes) and calls `apply` with the decision when it
+ *   comes; null when no approver. rows: the catalog rows whose leases
+ *   committed into the staging.
+ *   approverRule: who may decide a release those rows committed into, under
+ *   the catalog now (self | approvers). With the session's taint, it binds a
+ *   held release: a decision taken under another lands nothing.
+ *   onApproved: called once an approved release landed, with its entry
+ *   (approval_id, digest, decided_by, decided_role); what it returns says
+ *   whether it cleared the session's taint.
+ *   developerDecides (GAS_PROFILE=dev): a held release also waits for the
+ *   session's developer at the session door (showRelease, decideRelease),
+ *   with an approver or without one, where it would be refused no_approver.
  */
 export function createStagingPlane({
   stateRoot,
@@ -176,8 +263,13 @@ export function createStagingPlane({
   executor = null,
   leaseInfo,
   taint = () => null,
+  publishRows = () => [],
   runApply,
   leaseLive = null,
+  askRelease = null,
+  approverRule = () => null,
+  onApproved = () => null,
+  developerDecides = false,
   record = () => {},
   log = () => {},
 }) {
@@ -198,7 +290,16 @@ export function createStagingPlane({
   // the line it is told at its next call.
   const toldParked = new Set();
   let parkedNote = null;
+  // Each staging's latest held release, by staging id: { approval_id, set,
+  // digest, by, state, decided_by, decided_role, decided_at, at }.
+  const asks = new Map();
+  // What the agent has not been told yet of its held releases.
+  const notes = [];
   let applied = 0;
+  // This process's mark on a lease whose call is running, and how many are,
+  // by lease: a mark from another process is a call never followed up.
+  const callToken = randomUUID();
+  const running = new Map();
 
   function storeOf(work) {
     let s = stores.get(work);
@@ -293,6 +394,32 @@ export function createStagingPlane({
     return `inbox/staging/${name}`;
   }
 
+  /** Writes `plan` into the lease's copy: on the host when the sandbox does
+   *  not hold it, else through its inbox and the apply program. A live
+   *  ReadOnly lease leaves the sandbox first. Returns { via } or { why }. */
+  async function writePlan(leaseId, info, store, dir, plan) {
+    let via = "host";
+    if (executor && executor.fresh && !executor.fresh(leaseId)) {
+      if ((info.envelope ?? "ReadOnly") === "ReadOnly") {
+        await executor.release(leaseId, { reason: "staging" });
+        if (!executor.fresh(leaseId)) return { why: "the lease did not leave the sandbox" };
+      } else {
+        via = "inbox";
+      }
+    }
+    if (via === "host") {
+      store.applyTo(dir, plan);
+      return { via };
+    }
+    const rel = writeInbox(store, dir, plan);
+    const out = await runApply(leaseId, stagingApplySpec(rel, plan));
+    if (!out?.ran || out.result?.code !== 0) {
+      const why = out?.ran ? `the apply program exited ${out.result?.code}` : String(out?.mcpText || "the apply program did not run").trim();
+      return { why: why.slice(0, 300) };
+    }
+    return { via };
+  }
+
   /**
    * Brings `leaseId` up to its turn's staging. Null when it was brought up
    * or has no part in it; { refused, why } when the call must not run.
@@ -312,40 +439,45 @@ export function createStagingPlane({
       if (!store.head()) {
         const s = await synced(leaseId);
         if (!s.ok) return refuse(s.reason || "sync_failed");
-        const head = store.initHead(dir);
+        // The work-root's own copy is what the developer brought in.
+        const held = Object.keys(await scanSelected(workspacePath(stateRoot, work)));
+        const head = store.initHead(dir, { held });
         emit("head", { lease_id: leaseId, generation: head.generation, files: Object.keys(head.files).length, digest: pathsDigest(Object.keys(head.files)) });
       }
       const state = openStaging(store);
+      // An undo still owed is the lease's, whichever staging it was owed
+      // under: done before this lease is brought up to any staging. So is
+      // one for a local call that ran and was never followed up (the
+      // gateway stopped before afterCall).
+      const was = store.tracked(leaseId);
+      const orphaned = Boolean(was?.in_call && was.in_call !== callToken && info.project === "local");
+      if (was?.unsynced || orphaned) {
+        const s = await synced(leaseId);
+        if (!s.ok) return refuse(s.reason || "sync_failed");
+        const under = store.get(was.staging_id) ? was.staging_id : state.id;
+        const u = await undoLocal(leaseId, info, store, under, was.files, dir);
+        if (u.why) return refuse(u.why);
+      }
       let have = store.tracked(leaseId)?.files ?? null;
       if (!have) {
         const s = await synced(leaseId);
         if (!s.ok) return refuse(s.reason || "sync_failed");
-        have = await scanSelected(dir, cacheOf(leaseId));
+        have = await scanSelected(dir, cacheOf(leaseId), store.ignore());
       }
+      const opened = () => {
+        if ((info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+        running.set(leaseId, (running.get(leaseId) ?? 0) + 1);
+        store.markCall(leaseId, callToken);
+        return null;
+      };
       const plan = store.bringUpPlan(state, have);
       if (!plan.writes.length && !plan.deletes.length) {
         if (store.tracked(leaseId)?.staging_id !== state.id) store.track(leaseId, state.id, have);
-        return null;
+        return opened();
       }
-      let via = "host";
-      if (executor && executor.fresh && !executor.fresh(leaseId)) {
-        if ((info.envelope ?? "ReadOnly") === "ReadOnly") {
-          await executor.release(leaseId, { reason: "staging" });
-          if (!executor.fresh(leaseId)) return refuse("the lease did not leave the sandbox");
-        } else {
-          via = "inbox";
-        }
-      }
-      if (via === "host") {
-        store.applyTo(dir, plan);
-      } else {
-        const rel = writeInbox(store, dir, plan);
-        const out = await runApply(leaseId, stagingApplySpec(rel, plan));
-        if (!out?.ran || out.result?.code !== 0) {
-          const why = out?.ran ? `the apply program exited ${out.result?.code}` : String(out?.mcpText || "the apply program did not run").trim();
-          return refuse(why.slice(0, 300));
-        }
-      }
+      const w = await writePlan(leaseId, info, store, dir, plan);
+      if (w.why) return refuse(w.why);
+      const via = w.via;
       const next = { ...have };
       for (const w of plan.writes) next[w.path] = { sha256: w.sha256, size: w.size, exec: w.exec };
       for (const rel of plan.deletes) delete next[rel];
@@ -359,19 +491,113 @@ export function createStagingPlane({
         deletes: plan.deletes.length,
         digest: pathsDigest([...plan.writes.map((w) => w.path), ...plan.deletes]),
       });
-      return null;
+      return opened();
     } catch (e) {
       return refuse(e.message || String(e));
     }
   }
 
+  /** Undoes what a local lease's call changed in the files its copy was
+   *  brought up to (`have`), keeping its versions as a backup. Files `have`
+   *  does not hold stay. When the copy cannot be written, it is tracked as
+   *  it is, so its next bring-up writes them back. Returns { paths, backup,
+   *  via } or, when they are not undone yet, { paths, backup, why }. */
+  async function undoLocal(leaseId, info, store, stagingId, have, dir) {
+    const after = await scanSelected(dir, cacheOf(leaseId), store.ignore());
+    const plan = store.undoPlan(have, after);
+    const paths = plan.writes.map((w) => w.path);
+    if (!paths.length) {
+      store.track(leaseId, stagingId, have);
+      return { paths };
+    }
+    const t = taint();
+    const backup = store.backupLease(stagingId, { lease: leaseId, row: info.label ?? null, dir, paths, taint: t });
+    let w;
+    try {
+      w = await writePlan(leaseId, info, store, dir, plan);
+    } catch (e) {
+      w = { why: e.message || String(e) };
+    }
+    const fields = { lease_id: leaseId, staging_id: stagingId, backup: backup.id, files: paths.length, digest: pathsDigest(paths), ...(t ? { tainted: true } : {}) };
+    if (w.why) {
+      const left = { ...have };
+      for (const rel of paths) {
+        if (after[rel]) left[rel] = after[rel];
+        else delete left[rel];
+      }
+      store.track(leaseId, stagingId, left);
+      emit("undo", { ...fields, refused: w.why });
+      return { paths, backup, why: w.why };
+    }
+    store.track(leaseId, stagingId, have);
+    emit("undo", { ...fields, via: w.via });
+    return { paths, backup, via: w.via };
+  }
+
+  const restoreHint = (id) => {
+    const rows = publishRows();
+    return rows.length
+      ? `restore(backup="${id}", authority="${rows[0]}") puts them into this turn's staging`
+      : "restore puts them into a turn's staging under a publish row, which this turn does not hold";
+  };
+
+  /** After a local lease's call: its changes to the work's files are undone. */
+  async function afterLocalCall(leaseId, info, store, stagingId, tracked) {
+    const dir = workspacePath(stateRoot, leaseId);
+    const s = stagingId ? await synced(leaseId) : { ok: false, reason: "its staging is gone" };
+    if (!s.ok) {
+      store.track(leaseId, stagingId ?? tracked.staging_id, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: stagingId ?? tracked.staging_id, refused: "not_synced" });
+      return (
+        `\n[staging] this call ran under a local row, and its files did not come back from the sandbox (${s.reason || "sync_failed"}): ` +
+        "what it changed in the work's files is undone before this lease's next call.\n"
+      );
+    }
+    try {
+      const u = await undoLocal(leaseId, info, store, stagingId, tracked.files, dir);
+      if (!u.paths.length) return null;
+      const label = info.label ? ` (${info.label})` : "";
+      if (u.why) {
+        return (
+          `\n[staging] this call ran under a local row${label}; its changes to ${u.paths.length} of the work's file(s) (${list(u.paths)}) ` +
+          `could not be undone now (${u.why}) and are undone before this lease's next call. GAS keeps them as backup ${u.backup.id}; ${restoreHint(u.backup.id)}.\n`
+        );
+      }
+      return (
+        `\n[staging] this call ran under a local row${label}: its changes to ${u.paths.length} of the work's file(s) were undone (${list(u.paths)}). ` +
+        `GAS keeps them as backup ${u.backup.id}; ${restoreHint(u.backup.id)}. New files it made stay in this lease.\n`
+      );
+    } catch (e) {
+      log(`staging: undo on ${leaseId} failed: ${e.message || e}`);
+      store.track(leaseId, stagingId, tracked.files, { unsynced: true });
+      emit("undo", { lease_id: leaseId, staging_id: stagingId, refused: "undo_failed" });
+      return `\n[staging] this call ran under a local row, and undoing its changes failed (${e.message || e}); they are undone before this lease's next call.\n`;
+    }
+  }
+
   /** After a call that ran on `leaseId`: a publish lease's changes commit
-   *  into the staging. A call that named no row (`unnamed`) and changed the
-   *  work's files on a local lease is told they are not kept, and which of
-   *  `publish` (the turn's publish rows) keeps them. Returns what the model
+   *  into the staging; a local lease's are undone. Returns what the model
    *  is told, or null. */
-  async function afterCall(leaseId, { unnamed = false, publish = [] } = {}) {
-    const note = (await committed(leaseId)) ?? (unnamed ? await notKept(leaseId, publish) : null);
+  /** A call on `leaseId` was followed up: the last of this process's
+   *  running calls on it takes the mark off. */
+  function callEnded(leaseId) {
+    const n = (running.get(leaseId) ?? 0) - 1;
+    if (n > 0) {
+      running.set(leaseId, n);
+      return;
+    }
+    running.delete(leaseId);
+    const work = workRoot();
+    if (work) storeOf(work).markCall(leaseId, null);
+  }
+
+  async function afterCall(leaseId) {
+    let note;
+    try {
+      note = await committed(leaseId);
+    } finally {
+      callEnded(leaseId);
+    }
     const parked = parkedNote;
     parkedNote = null;
     return note || parked ? `${note ?? ""}${parked ?? ""}` : null;
@@ -380,11 +606,19 @@ export function createStagingPlane({
   async function committed(leaseId) {
     const work = workRoot();
     const info = work ? leaseInfo(leaseId) : null;
-    if (!info || info.project !== "publish" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
+    if (!info || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
     const store = storeOf(work);
     const cur = current.get(work);
+    if (info.project === "local") {
+      // Undone against the copy it was brought up to, under that staging,
+      // even when another one opened while the call ran.
+      const own = store.tracked(leaseId);
+      if (!own || own.unsynced) return null;
+      const under = [own.staging_id, cur?.id].find((id) => id && store.get(id)) ?? null;
+      return afterLocalCall(leaseId, info, store, under, own);
+    }
     const tracked = cur ? store.tracked(leaseId, cur.id) : null;
-    if (!tracked) return null;
+    if (!tracked || tracked.unsynced) return null;
     const dir = workspacePath(stateRoot, leaseId);
     const s = await synced(leaseId);
     if (!s.ok) {
@@ -392,50 +626,33 @@ export function createStagingPlane({
       return `\n[staging] this call's changes did not commit: the lease's files did not come back from the sandbox (${s.reason || "sync_failed"}).\n`;
     }
     try {
-      const after = await scanSelected(dir, cacheOf(leaseId));
+      const after = await scanSelected(dir, cacheOf(leaseId), store.ignore());
       if (!changedPaths(tracked.files, after).length) return null;
       const t = taint();
-      const r = store.commit(cur.id, { lease: leaseId, dir, have: tracked.files, now: after, taint: t });
+      const r = store.commit(cur.id, { lease: leaseId, row: info.label ?? null, dir, have: tracked.files, now: after, taint: t });
       if (r.committed) {
-        emit("commit", { lease_id: leaseId, staging_id: cur.id, files: r.committed.length, digest: pathsDigest(r.committed), ...(t ? { tainted: true } : {}) });
+        emit("commit", {
+          lease_id: leaseId,
+          staging_id: cur.id,
+          commit_id: r.commit_id,
+          files: r.committed.length,
+          digest: pathsDigest(r.committed),
+          replaces: byCommit(r.replaced),
+          ...(t ? { tainted: true } : {}),
+        });
         const under = info.label ? ` under ${info.label}` : "";
         return `\n[staging] committed ${r.committed.length} file(s)${under} to this turn's staging. Call release before your final answer to give them to the developer.\n`;
       }
       emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: r.reason, files: r.refused.length, digest: pathsDigest(r.refused), saved: r.saved ?? null });
       return (
         `\n[staging] this call's changes did not commit (${r.reason}): ${list(r.refused)} changed in this turn's staging since this lease's copy was brought up. ` +
-        "This lease's versions are kept by GAS; its next call brings the staging's versions in.\n"
+        `GAS keeps this lease's versions as backup ${r.saved}; ${restoreHint(r.saved)} where it still holds what it held then. ` +
+        "This lease's next call brings the staging's versions in.\n"
       );
     } catch (e) {
       log(`staging: commit of ${leaseId} failed: ${e.message || e}`);
       emit("commit_refused", { lease_id: leaseId, staging_id: cur.id, reason: "commit_failed" });
       return `\n[staging] this call's changes did not commit: ${e.message || e}.\n`;
-    }
-  }
-
-  async function notKept(leaseId, publish) {
-    const work = workRoot();
-    const info = work ? leaseInfo(leaseId) : null;
-    if (!info || info.project !== "local" || (info.envelope ?? "ReadOnly") === "ReadOnly") return null;
-    const cur = current.get(work);
-    const tracked = cur ? storeOf(work).tracked(leaseId, cur.id) : null;
-    if (!tracked) return null;
-    try {
-      if (!(await synced(leaseId)).ok) return null;
-      const after = await scanSelected(workspacePath(stateRoot, leaseId), cacheOf(leaseId));
-      const changed = changedPaths(tracked.files, after).filter((rel) => Object.hasOwn(tracked.files, rel));
-      if (!changed.length) return null;
-      const row = info.label ?? "this lease's row";
-      const keep = publish.length
-        ? `To keep them, make them again with authority ${publish.map((l) => `"${l}"`).join(" or ")}.`
-        : "This turn holds no publish row, so they cannot reach the developer from this turn; tell the developer if they should.";
-      return (
-        `\n[staging] GAS ran this under ${row}, a local row, and it changed ${changed.length} file(s) of the work: ${list(changed)}. ` +
-        `A local row's changes stay in its own copy and never reach the developer. ${keep}\n`
-      );
-    } catch (e) {
-      log(`staging: checking ${leaseId}'s changes failed: ${e.message || e}`);
-      return null;
     }
   }
 
@@ -470,32 +687,182 @@ export function createStagingPlane({
     for (const work of [...current.keys()]) park(work, "session_end");
   }
 
-  /** A release by `by` (agent | developer) of staging `id` of `work`;
-   *  `asking`: the agent's turn lease. */
-  function releaseOutcome(store, id, by, work, asking = undefined) {
-    const notLive = asking !== undefined && !live(asking) ? "turn" : !live(work) ? "work" : null;
-    if (notLive) {
-      emit("release_refused", { staging_id: id, by, reason: "lease_revoked", not_live: notLive });
-      return { outcome: "lease_revoked", not_live: notLive };
-    }
-    if (taint()) {
-      emit("release_refused", { staging_id: id, by, reason: "session_tainted" });
-      return { outcome: "session_tainted" };
-    }
-    const r = store.release(id);
-    const fields = { staging_id: id, by, ...(r.generation !== undefined ? { generation: r.generation } : {}), files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) };
+  function recordRelease(id, by, r, approval = null) {
+    const fields = {
+      staging_id: id,
+      by,
+      ...(r.generation !== undefined ? { generation: r.generation } : {}),
+      files: r.files?.length ?? 0,
+      ...(r.files ? { digest: pathsDigest(r.files) } : {}),
+      ...(r.attribution ? { attribution: byCommit(r.attribution) } : {}),
+      ...(r.not_live ? { not_live: r.not_live } : {}),
+      ...(r.changed ? { changed: r.changed } : {}),
+      ...(approval
+        ? { approval_id: approval.approval_id, approved_by: approval.decided_by ?? null, approved_role: approval.decided_role ?? null, changes_digest: approval.digest }
+        : {}),
+      ...(r.cleared_mark ? { cleared_mark: true } : {}),
+      ...(r.cleared_taint ? { cleared_taint: true } : {}),
+    };
     if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });
     else emit("release_refused", { ...fields, reason: r.outcome });
+  }
+
+  const sameSet = (a, b) => {
+    const ka = Object.keys(a);
+    if (ka.length !== Object.keys(b).length) return false;
+    const same = (x, y) => (!x || !y ? !x && !y : x.sha256 === y.sha256 && Boolean(x.exec) === Boolean(y.exec));
+    return ka.every((rel) => b[rel] && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
+  };
+
+  /** What a held release of `state` is asked under: the session's taint (by
+   *  its id and generation) and the approver rule of the rows that committed
+   *  into it. A decision answers only that: under another it lands nothing. */
+  const holdKey = (state) => {
+    const t = taint();
+    return { taint: t ? `${t.taint_id}:${t.generation}` : null, rule: approverRule(state?.rows ?? []) ?? null };
+  };
+  const sameKey = (a, b) => a?.taint === b?.taint && a?.rule === b?.rule;
+
+  /** Why a release by the turn lease `asking` (undefined: the developer's)
+   *  of `work` may not land now: "turn", "work", or null. */
+  const notLiveFor = (work, asking) => (asking !== undefined && !live(asking) ? "turn" : !live(work) ? "work" : null);
+
+  /** A release by `by` (agent | developer) of staging `id` of `work`;
+   *  `asking`: the agent's turn lease. */
+  async function releaseOutcome(store, id, by, work, asking = undefined) {
+    const notLive = notLiveFor(work, asking);
+    if (notLive) {
+      const r = { outcome: "lease_revoked", not_live: notLive };
+      recordRelease(id, by, r);
+      return r;
+    }
+    const r = store.release(id, { taint: taint() });
+    if (r.outcome !== "needs_approval") {
+      recordRelease(id, by, r);
+      return r;
+    }
+    const state = store.get(id);
+    const set = store.releaseChanges(state);
+    const held = { ...r, marked: Boolean(state.tainted) };
+    const bound = holdKey(state);
+    const had = asks.get(id);
+    if (had?.state === "pending" && sameSet(had.set, set) && sameKey(had.bound, bound)) return { ...held, outcome: "awaiting_approval", approval_id: had.approval_id };
+    const refuse = (reason, extra = {}) => {
+      recordRelease(id, by, { ...held, outcome: reason });
+      return { ...held, ...extra, outcome: reason };
+    };
+    if (!askRelease && !developerDecides) return refuse("no_approver");
+    let changes;
+    try {
+      const side = (key) => Object.fromEntries(Object.entries(set).filter(([, e]) => e[key]).map(([rel, e]) => [rel, e[key]]));
+      changes = await manifestChanges({ before: side("before"), after: side("after"), pathOf: (_side, _rel, f) => store.objectPath(f.sha256) });
+    } catch (e) {
+      return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
+    }
+    const entry = { approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, state: "pending", decided_by: null, decided_at: null, at: Date.now() };
+    asks.set(id, entry);
+    let asked = null;
+    try {
+      asked = askRelease && await askRelease(
+        {
+          approval_id: entry.approval_id,
+          staging_id: id,
+          by,
+          turn: state.turn,
+          session: state.session,
+          base_generation: state.base_generation,
+          generation: r.generation,
+          marked: held.marked,
+          mark: state.tainted ?? null,
+          rows: state.rows ?? [],
+          approver_rule: bound.rule,
+          changes,
+        },
+        (d) => decided(store, id, entry, d),
+      );
+    } catch (e) {
+      log(`staging: asking to release ${id} failed: ${e.message || e}`);
+    }
+    if (!asked && !developerDecides) {
+      if (asks.get(id) === entry) asks.delete(id);
+      return refuse("no_approver");
+    }
+    emit("release_held", {
+      staging_id: id,
+      by,
+      approval_id: entry.approval_id,
+      generation: r.generation,
+      files: r.files.length,
+      digest: pathsDigest(r.files),
+      changes_digest: changes.digest,
+      ...(held.marked ? { marked: true } : {}),
+      ...(asked ? {} : { approver: "none" }),
+    });
+    return { ...held, outcome: "awaiting_approval", approval_id: entry.approval_id, staging_id: id, at_door: developerDecides };
+  }
+
+  /** The approver's decision on a held release: approved, it lands if the
+   *  staging still holds exactly what was shown. Returns the outcome. A
+   *  release already decided, at the door or by the approver, stays so. */
+  function decided(store, id, entry, d) {
+    if (entry.state !== "pending") return { outcome: entry.state, already: true };
+    entry.decided_by = d?.approver ?? null;
+    entry.decided_role = d?.approver_role ?? null;
+    entry.decided_at = d?.decided_at ?? Date.now() / 1000;
+    if (asks.get(id) !== entry) {
+      entry.state = "superseded";
+      return { outcome: "superseded" };
+    }
+    let r;
+    const notLive = d?.decision === "approved" ? notLiveFor(entry.work, entry.asking) : null;
+    const now = d?.decision === "approved" ? holdKey(store.get(id)) : null;
+    if (d?.decision !== "approved") {
+      const outcome = d?.decision === "expired" || d?.decision === "unavailable" ? d.decision : "denied";
+      r = { outcome, files: Object.keys(entry.set) };
+    } else if (notLive) {
+      r = { outcome: "lease_revoked", not_live: notLive, files: Object.keys(entry.set) };
+    } else if (!sameKey(entry.bound, now)) {
+      r = { outcome: "decision_stale", changed: entry.bound.taint !== now.taint ? "taint" : "approver_rule", files: Object.keys(entry.set) };
+    } else {
+      try {
+        r = store.release(id, { taint: taint(), approved: entry.set });
+      } catch (e) {
+        log(`staging: approved release of ${id} failed: ${e.message || e}`);
+        r = { outcome: "release_failed", files: [] };
+      }
+      if (r.outcome === "released") {
+        let c = null;
+        try {
+          c = onApproved(entry);
+        } catch (e) {
+          log(`staging: after release ${entry.approval_id}: ${e.message || e}`);
+        }
+        if (c?.cleared) r = { ...r, cleared_taint: true };
+      }
+    }
+    entry.state = r.outcome;
+    recordRelease(id, entry.by, r, entry);
+    if (entry.by === "agent") {
+      const text = (DECIDED_TEXT[r.outcome] ?? ((x, e) => `release ${e.approval_id}: ${x.outcome}.`))(r, entry);
+      notes.push(`[staging] ${text}`);
+    }
     return r;
   }
 
+  /** `text` (a tool result) with what the agent has not been told of its held releases. */
+  function tell(text) {
+    if (!notes.length || typeof text !== "string") return text;
+    const told = notes.splice(0);
+    return `${text}${text && !text.endsWith("\n") ? "\n" : ""}${told.join("\n")}\n`;
+  }
+
   /** The release tool: this turn's staging onto the head; `asking`: the turn's lease. */
-  function release(asking = null) {
+  async function release(asking = null) {
     const work = workRoot();
     const cur = work ? current.get(work) : null;
     if (!cur) return RELEASE_TEXT.no_staging();
     const store = storeOf(work);
-    const r = releaseOutcome(store, cur.id, "agent", work, asking);
+    const r = await releaseOutcome(store, cur.id, "agent", work, asking);
     const text = (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "agent");
     const parked = r.outcome === "nothing_to_release" ? parkedOf(store) : [];
     return parked.length ? `${text} But ${parkedText(store, parked)}` : text;
@@ -525,6 +892,65 @@ export function createStagingPlane({
     return `adopted: staging ${pick.id} from turn ${pick.turn} is this turn's, with ${changed.length} unreleased file(s): ${list(changed)}. Your leases get them at their next call.`;
   }
 
+  /** The restore tool: backup `id`'s versions into this turn's staging,
+   *  under `pick` ({ lease_id, label }), a publish row's lease of the turn. */
+  function restore(id, pick) {
+    const work = workRoot();
+    if (!work) return "restore_refused: the session has no work yet.";
+    const store = storeOf(work);
+    const b = store.getBackup(id);
+    if (!b) return `restore_refused: no backup ${id} of this work.`;
+    if (!store.head()) return "restore_refused: this work has no staging yet.";
+    const state = openStaging(store);
+    const r = store.restore(state.id, id, { lease: pick.lease_id, row: pick.label ?? null, taint: taint() });
+    const base = { staging_id: state.id, backup: id, kind: b.kind, lease_id: pick.lease_id };
+    if (r.refused) {
+      emit("restore_refused", { ...base, reason: r.refused, files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) });
+      if (r.refused === "changed_in_staging") {
+        return `restore_refused: changed_in_staging: ${list(r.files)} changed in this turn's staging since the backup; nothing was restored.`;
+      }
+      return `restore_refused: ${r.refused}.`;
+    }
+    if (!r.restored.length) return `restored: this turn's staging already holds backup ${id}; nothing changed.`;
+    emit("restore", {
+      ...base,
+      commit_id: r.commit_id,
+      files: r.restored.length,
+      digest: pathsDigest(r.restored),
+      replaces: byCommit(r.replaced),
+      ...(r.tainted ? { tainted: true } : {}),
+    });
+    return (
+      `restored: backup ${id} is in this turn's staging under ${pick.label ?? "the publish row"}: ${r.restored.length} file(s): ${list(r.restored)}. ` +
+      "Your leases get them at their next call; call release to give them to the developer." +
+      (r.tainted ? " This staging holds content from while the session had read outside content, so its release needs an approver." : "")
+    );
+  }
+
+  /** For the session door: one backup's files, for the developer to keep. */
+  function exportBackup(id, maxBytes = EXPORT_MAX_BYTES) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const store = storeOf(work);
+    const b = store.getBackup(id);
+    if (!b) return { outcome: "no_backup" };
+    const files = [];
+    let total = 0;
+    for (const rel of Object.keys(b.files).sort()) {
+      const f = b.files[rel];
+      if (!f) {
+        files.push({ path: rel, deleted: true });
+        continue;
+      }
+      total += f.size;
+      if (total > maxBytes) return { outcome: "too_large", bytes: total };
+      if (!store.hasObject(f.sha256)) return { outcome: "missing_content", path: rel };
+      files.push({ path: rel, exec: Boolean(f.exec), sha256: f.sha256, content: readFileSync(store.objectPath(f.sha256)).toString("base64") });
+    }
+    emit("export", { backup: id, kind: b.kind, by: "developer", files: files.length, digest: pathsDigest(files.map((f) => f.path)) });
+    return { outcome: "exported", id, kind: b.kind, lease_id: b.lease_id, staging_id: b.staging_id, files };
+  }
+
   /** For the session door: the head and every staging of the work. */
   function status() {
     const work = workRoot();
@@ -532,31 +958,110 @@ export function createStagingPlane({
     const store = storeOf(work);
     const head = store.head();
     const mine = current.get(work)?.id ?? null;
+    const diverged = store.diverged();
     return {
       root: work,
       generation: head?.generation ?? null,
-      stagings: store.list().map((s) => ({
-        id: s.id,
-        session: s.session,
-        turn: s.turn,
-        parked: s.parked,
-        open_here: s.id === mine,
-        base_generation: s.base_generation,
-        files: store.changes(s),
-        tainted: Boolean(s.tainted),
-        created_at: s.created_at,
+      diverged: diverged.map((d) => ({ path: d.path, reason: d.reason, generation: d.generation })),
+      diverged_count: diverged.length,
+      stagings: store.list().map((s) => {
+        const a = asks.get(s.id);
+        return {
+          id: s.id,
+          session: s.session,
+          turn: s.turn,
+          parked: s.parked,
+          open_here: s.id === mine,
+          base_generation: s.base_generation,
+          files: store.changes(s),
+          tainted: Boolean(s.tainted),
+          created_at: s.created_at,
+          release: a ? { approval_id: a.approval_id, state: a.state, by: a.by, decided_by: a.decided_by, decided_role: a.decided_role ?? null, decided_at: a.decided_at } : null,
+        };
+      }),
+      backups: store.backups().map((b) => ({
+        id: b.id,
+        kind: b.kind,
+        lease_id: b.lease_id,
+        staging_id: b.staging_id,
+        turn: b.turn,
+        files: Object.keys(b.files).sort(),
+        tainted: Boolean(b.tainted),
+        at: b.at,
       })),
     };
   }
 
   /** The developer's release of a staging at the session door. */
-  function releaseById(id) {
+  async function releaseById(id) {
     const work = workRoot();
     if (!work) return { outcome: "no_work" };
     const store = storeOf(work);
     if (!store.get(id)) return { outcome: "no_staging" };
-    const r = releaseOutcome(store, id, "developer", work);
+    const r = await releaseOutcome(store, id, "developer", work);
     return { ...r, text: (RELEASE_TEXT[r.outcome] ?? (() => r.outcome))(r, "developer").trim() };
+  }
+
+  /** A held release of staging `id` as the developer at the door decides it:
+   *  { outcome: "held", ... } or why there is none to decide. */
+  function heldAtDoor(id) {
+    if (!developerDecides) return { outcome: "not_dev" };
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const store = storeOf(work);
+    if (!store.get(id)) return { outcome: "no_staging" };
+    const entry = asks.get(id);
+    if (!entry || entry.state !== "pending") return { outcome: "not_held", state: entry?.state ?? null };
+    return { outcome: "held", store, entry };
+  }
+
+  /** For the session door: a held release's changes and their digest. */
+  function showRelease(id, { file = null } = {}) {
+    const h = heldAtDoor(id);
+    if (h.outcome !== "held") return h;
+    const { approval_id, digest, by, changes } = h.entry;
+    if (file !== null) {
+      const e = changes.entries.find((x) => x.path === file);
+      if (!e) return { outcome: "no_file", path: file };
+      return { outcome: "held", staging_id: id, approval_id, digest, file: { path: e.path, change: e.change, before: e.before, after: e.after, shown: e.shown, body: e.body } };
+    }
+    const clipped = Boolean(changes.clipped);
+    return {
+      outcome: "held",
+      staging_id: id,
+      approval_id,
+      by,
+      digest,
+      counts: changes.counts,
+      files: changes.entries.map((e) => e.path),
+      diff: changes.diff,
+      clipped,
+      text:
+        (clipped ? `the diff above is clipped: read every file's whole diff with project show ${id} --all (or --file PATH) before approving. ` : "") +
+        `release ${approval_id}: approve these changes with: project approve ${id} ${digest}`,
+    };
+  }
+
+  /** The developer's decision at the session door on staging `id`'s held
+   *  release: approved only with its changes' digest, as they were shown. */
+  function decideRelease(id, { decision, digest = null, by = null }) {
+    const h = heldAtDoor(id);
+    if (h.outcome !== "held") return h;
+    if (decision === "approved" && digest !== h.entry.digest) return { outcome: "wrong_digest" };
+    const r = decided(h.store, id, h.entry, { decision: decision === "approved" ? "approved" : "denied", approver: by, approver_role: "developer", decided_at: Date.now() / 1000 });
+    const text = (DECIDED_TEXT[r.outcome] ?? ((x, e) => `release ${e.approval_id}: ${x.outcome}.`))(r, h.entry);
+    return { ...r, approval_id: h.entry.approval_id, text };
+  }
+
+  /** A pull's kept files ([{ path, reason }]): diverged from the head. */
+  function kept(files) {
+    const work = workRoot();
+    if (!work || !Array.isArray(files) || !files.length) return;
+    try {
+      storeOf(work).markDiverged(files);
+    } catch (e) {
+      log(`staging: recording diverged files failed: ${e.message || e}`);
+    }
   }
 
   /** The developer's discard of a staging at the session door. */
@@ -582,5 +1087,5 @@ export function createStagingPlane({
     return h ? { generation: h.generation, files: h.files, at: (n) => store.generationFiles(n), objectPath: (sha) => store.objectPath(sha) } : null;
   }
 
-  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, status, releaseById, discard, head };
+  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, restore, status, releaseById, showRelease, decideRelease, discard, exportBackup, head, kept, tell };
 }

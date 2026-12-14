@@ -15,6 +15,7 @@
 //   gas-approve show <approval_id> <file> [page]   one changed file's whole diff, page by page
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
+//   gas-approve approve <approval_id> <changes digest>   a held release: its changes' digest show printed
 //   gas-approve approve <approval_id> [<digest>] [<changes digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints; on a held
@@ -37,6 +38,7 @@
 
 import { userInfo } from "node:os";
 
+import { adviceLine, fileLine, printFiles, printPage, printReleaseChanges } from "./changes_view.js";
 import { requestOnce } from "./protocol.js";
 import { hasUnshown, shown } from "./show.js";
 
@@ -80,6 +82,18 @@ function printProposal(p, { whole = false } = {}) {
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
     return true;
   }
+  if (p.kind === "release") {
+    const r = p.release;
+    const by = r.by === "developer" ? "the developer" : "the agent";
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} release of staging ${r.staging_id} by ${by} waiting ${age(p.requested_at)}`);
+    console.log(
+      `    onto the work's head at generation ${r.generation ?? "?"} (started from ${r.base_generation ?? "?"}); ` +
+        (r.marked ? "the staging was changed while its session had read outside content" : "its session has read outside content"),
+    );
+    printRequester(p.requester);
+    printChanges(p.changes, p.approval_id, { whole, release: true });
+    return true;
+  }
   if (p.kind === "packages") {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} packages from ${shown(p.registry)} (${p.stage}) waiting ${age(p.requested_at)}`);
     const listed = whole ? p.packages : p.packages.slice(0, 20);
@@ -115,39 +129,12 @@ const CARRIED = {
   unknown: "changed after taint: not recorded, so taken as yes",
 };
 
-// DefenseClaw reads what the changes add and advises; whether to clear is
-// the approver's, and both are recorded with the decision.
-function adviceLine(a) {
-  if (!a) return "DefenseClaw on these changes: not configured, so nothing read them";
-  const read = `${a.read} changed file(s) read${a.unread ? `, ${a.unread} not (binary or too large)` : ""}${a.truncated ? ", the rest past its scan limit not" : ""}`;
-  if (!a.reachable || a.class === "unreachable" || a.class === "unavailable") {
-    return `DefenseClaw on these changes: no answer${a.reason ? ` (${shown(a.reason)})` : ""}, so nothing was checked`;
-  }
-  if (a.class === "clean") return `DefenseClaw on these changes: no concerns found (${read})`;
-  const rules = a.rule_ids?.length ? ` [${a.rule_ids.join(",")}]` : "";
-  const where = a.flagged?.length ? ` in ${a.flagged.map(shown).join(", ")}` : "";
-  return `DefenseClaw on these changes: concerns, ${a.class}${rules}${where} (${read})`;
-}
-
-// DefenseClaw on one changed file: what it found there, if anything.
-function fileVerdict(f) {
-  const a = f.advice;
-  if (!a) return f.change === "deleted" ? "nothing added" : "not read by DefenseClaw";
-  if (a.class === "clean") return "DefenseClaw: no concerns";
-  if (a.class === "unread") return "DefenseClaw: not read (binary, too large or past its scan limit)";
-  if (a.class === "unreachable" || a.class === "unavailable") return "DefenseClaw: no answer";
-  return `DefenseClaw: CONCERNS ${a.class}${a.rule_ids?.length ? ` [${a.rule_ids.join(",")}]` : ""}`;
-}
-
-const SHOWN_AS = { whole: ", shown as it is now", listed: ", listed only" };
-const fileLine = (f) =>
-  `${String(f.change).padEnd(8)} ${shown(f.path)} (${f.before ?? "-"} -> ${f.after ?? "-"} bytes${SHOWN_AS[f.shown] ?? ""})  ${fileVerdict(f)}`;
-
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
-function printChanges(c, id, { whole = false, planDigest = null } = {}) {
+function printChanges(c, id, { whole = false, planDigest = null, release = false } = {}) {
   if (!c) return;
+  if (release) return printReleaseChanges(c, id, { whole, cmd: "gas-approve" });
   if (c.error) {
     console.log(`    the work's files changed under the taint, and were not compared: ${shown(c.error)}`);
     console.log("    so this request cannot clear the taint: approve or deny it without --clear-taint");
@@ -212,28 +199,6 @@ function printTurn(p, { whole = false } = {}) {
   if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole });
 }
 
-// One page of one changed file's diff, and where the next one is.
-function printPage(id, r) {
-  console.log(`${fileLine(r)}  page ${r.page} of ${r.pages}`);
-  console.log(indent(String(r.text).replace(/\n$/, ""), Infinity));
-  if (r.page < r.pages) console.log(`    next page: gas-approve show ${id} ${shown(r.path)} ${r.page + 1}`);
-  else console.log(`    end of ${shown(r.path)}; every changed file: gas-approve files ${id}`);
-}
-
-function printFiles(id, files) {
-  if (!files.length) {
-    console.log("no page of any changed file reached the approver service; the list and diff in show are all there is");
-    return;
-  }
-  const flagged = files.filter((f) => f.advice && !["clean", "unread", "unreachable", "unavailable"].includes(f.advice.class));
-  console.log(`${files.length} changed file(s); DefenseClaw found concerns in ${flagged.length}`);
-  for (const f of files) {
-    const missing = f.received < f.pages ? `, ${f.pages - f.received} not received` : "";
-    console.log(`  ${fileLine(f)}  ${f.pages} page(s)${missing}`);
-  }
-  console.log(`  read one: gas-approve show ${id} <file> [page]`);
-}
-
 let msg;
 if (cmd === "list") msg = { op: "list" };
 else if (cmd === "files" && arg) msg = { op: "files", approval_id: arg };
@@ -267,8 +232,8 @@ try {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
   }
-  if (reply.type === "page") printPage(arg, reply);
-  else if (cmd === "files" && reply.type === "list") printFiles(arg, reply.pending);
+  if (reply.type === "page") printPage(arg, reply, "gas-approve");
+  else if (cmd === "files" && reply.type === "list") printFiles(arg, reply.pending, "gas-approve");
   else if (reply.type === "approval") {
     const a = reply.approval;
     if (printProposal(a, { whole: true })) {

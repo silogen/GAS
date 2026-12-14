@@ -461,10 +461,27 @@ export function buildWorkspaceSeed(identity, seed) {
 /** staging.<kind> — GAS_TURN_STAGING=on (gateway/staging_plane.js): the work's
  *  head taken (head), a lease brought up to its turn's staging (bring_up), a
  *  publish lease's call committed or refused (commit, commit_refused), a
- *  staging released onto the head or refused (release, release_refused),
- *  parked, adopted or discarded. Counts, generations and digests of paths,
- *  never names or content. */
-export const STAGING_EVENTS = Object.freeze(["head", "bring_up", "commit", "commit_refused", "release", "release_refused", "park", "adopt", "discard"]);
+ *  local lease's call undone (undo), a backup restored or refused (restore,
+ *  restore_refused), a staging released onto the head, held for an approver
+ *  or refused (release, release_held, release_refused), parked, adopted,
+ *  discarded, or a backup exported (export). Counts, generations, commit ids
+ *  and digests of paths, never names or content. */
+export const STAGING_EVENTS = Object.freeze([
+  "head",
+  "bring_up",
+  "commit",
+  "commit_refused",
+  "undo",
+  "restore",
+  "restore_refused",
+  "release",
+  "release_held",
+  "release_refused",
+  "park",
+  "adopt",
+  "discard",
+  "export",
+]);
 export function buildStagingEvent(identity, kind, fields) {
   if (!STAGING_EVENTS.includes(kind)) throw new Error(`not a staging event: ${kind}`);
   const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);

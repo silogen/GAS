@@ -433,7 +433,11 @@ digest. Below
 `WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
 catalog of your own may say `self` only on a Publish row whose work leaving
 the host is all pushes, never a mail. A tainted session and a hold from a
-policy engine still go to an approver. A catalog at `schema_version` 2 needs its authority
+policy engine still go to an approver. The production catalog is at
+`schema_version` 2 too, with one rule: Remediation says `approvers`, so its
+held turns and plans are an approver's whatever `--self-approve` says, and
+under the production profile so is the release of a staging it committed
+into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 needs its authority
 manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
 installer, and the gateway under the production profile, refuse it under a
 manifest at 1, which a GAS from before the field would read without the rule.
@@ -481,31 +485,70 @@ ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
 With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
-staging copy of the work. A call on a lease of a `publish` row commits what it
+staging copy of the work. Staging enforces each row's `project`, so it needs
+a catalog at `schema_version` 3 (read as version 2, but a GAS from before
+version 3 refuses it rather than ignore `project`), signed into an authority
+manifest at 3. The shipped catalogs are at 2: set `"schema_version": 3` in a
+copy, sign over the copy and install with `--catalog <copy>` and that pair.
+Under any other catalog the installer refuses `--env GAS_TURN_STAGING=on`
+before it changes anything, and the gateway does not start, in dev too. A call on a lease of a `publish` row commits what it
 changed into the staging; a path the staging changed since that lease's copy
-was brought up refuses the commit, and the lease's versions are kept. Before
+was brought up refuses the commit, and the lease's versions are kept as a
+backup. A call on a lease of a `local` row has its changes to the staging's
+files written back after it, and kept as a backup; files it made that the
+staging does not hold (test output, a scratch file) stay in that lease. When
+that lease's files did not come back from the sandbox, the undo is owed and
+done before the lease's next call, whichever staging is open by then. So is
+the undo of a call the gateway stopped before following up (a crash or a
+restart mid-call), and a call during which another staging opened is undone
+against the copy it was brought up to. The
+agent's `restore` puts a backup into the staging under a `publish` row of the
+turn, unless the staging changed one of its files since, and
+`session_door.mjs project backup ID --into DIR` writes one into a new
+directory for the developer. Before
 each call, a lease is brought up to the staging: on the host, or, while it is
 live in the sandbox, through its `inbox/staging/` and a fixed program run as a
 call of that lease. Dependencies, caches, build output (`node_modules`,
 `.venv*`, `__pycache__`, top-level `build` and `dist`), credential names and
-`.gas-*` names stay in each lease. The developer pulls the work's head, which
+`.gas-*` names stay in each lease, and so does what the work's top-level
+`.gitignore` leaves out, except a file the developer brought in: the first
+head keeps every one of those, so a pull never deletes it. The developer
+pulls the work's head, which
 moves only when the agent calls `release` (or the developer runs
 `session_door.mjs project release ID`): `released`, `nothing_to_release`,
 `stale_base` (the head moved on; its changes came into the staging, and the
-agent checks and releases again) or `conflict` (nothing lands). Each release
+agent checks and releases again) or `conflict` (nothing lands). A staging
+committed to while the session was tainted is marked, and keeps the mark when
+parked and adopted; its release, and any release while the session is
+tainted, answers `awaiting_approval` and goes to the approver service. The
+session's developer (`gas-ask list`, on the requester socket) or an approver
+(`gas-approve list`) is shown its changes to the head file by file and
+approves them with the digest `show` gives; the developer may, whatever
+`APPROVER_SELF_APPROVE` says. Under `GAS_PROFILE=production`, a row whose
+lease committed into the staging that says `approver: approvers` (catalog
+`schema_version` 2) keeps the release for an approver; under `dev` it is
+still the developer's. Approved, they land if the staging
+still holds exactly them (else `approval_stale`) and the session's taint and
+the approver rule of its rows are as they were when it was asked (else
+`decision_stale`: nothing lands, no taint clears, and the next release asks
+again; a held release lives only as long as the gateway, so after a restart
+its approval lands nothing and the next release asks anew), on the head as it is then
+unless one of their files changed there too (`conflict`), and the mark
+clears; denied, the staging is kept, still marked. The agent's next tool
+result says how its release was decided. Without an approver
+(`APPROVER_GATEWAY_SOCKET`), such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
 meanwhile. The agent releases and adopts only while its turn's lease is
 live; after the turn or session ended the developer can still release, but
 once the work is revoked (an approver's stop) its staging can only be
-discarded (`lease_revoked`). While the
-session is tainted no release lands, the agent's or the developer's, until an
-approver clears the taint; a staging changed under taint can only be
-discarded for now, and the refusal says so to both. A staging
-stays open for the rest of its session, so the next turn carries on what the
+discarded (`lease_revoked`), even if an approval of its release lands later.
+A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and
-`project status` and `project discard ID` show and set aside stagings. In a
+`project status` and `project discard ID` show and set aside stagings;
+`project status` also lists each file a pull kept your version of
+(diverged), until the head's version of it changes. In a
 turn with siblings, an unnamed `run` goes to the least privileged writer of a
 `local` row, a read to the least privileged lease, and an unnamed write or
 edit to the turn's one writer of a `publish` row, so the change is kept (with
@@ -558,11 +601,12 @@ the other way once a writer loads the file. The gateway and the broker list,
 at start, any two rows the routing order cannot compare (the same envelope and
 `project`, and egress or capabilities neither of which holds the other's).
 
-A reader from before the field ignores `project`: the catalog's
-`schema_version` (1 or 2) and the manifest signed over it do not make such a
-reader refuse a catalog that relies on it. Until they do, `project` is checked
-and stamped but not enforced, and the change that enforces it brings that
-format gate with it.
+A reader from before the field ignores `project`: a catalog at
+`schema_version` 1 or 2, and the manifest signed over it, do not make such a
+reader refuse a catalog that relies on it. Only `GAS_TURN_STAGING=on`
+enforces `project`, and it needs a catalog at `schema_version` 3 and a
+manifest at 3, which such a reader refuses (above). Without staging,
+`project` is checked and stamped but not enforced.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes

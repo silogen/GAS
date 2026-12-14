@@ -201,6 +201,17 @@ test("an installed catalog from before project is refused before --publish-* pin
   assert.doesNotMatch(advice(0).stdout, /publish-repo/);
 });
 
+test("--env GAS_TURN_STAGING=on, kept or given, is refused before any change under a catalog below schema_version 3", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const check = text.indexOf('if [ "$(extra_env_value GAS_TURN_STAGING)" = on ]; then');
+  assert.ok(check > 0, "the installer checks it");
+  assert.ok(check > text.indexOf('EXTRA_ENV=(${KEPT[@]+"${KEPT[@]}"} ${NEW_ENV[@]+"${NEW_ENV[@]}"})'), "after the kept settings join the new ones");
+  assert.ok(check < text.indexOf('say "accounts"'), "before any account or file is written");
+  const block = text.slice(check, text.indexOf("\nfi\n", check));
+  assert.match(block, /stagingCatalogRefusal\(loadCatalogFile\(process\.argv\[1\] \|\| defaultCatalogPath\(\)\)\)/, "the catalog the gateway would run: the kept or given one, else its own");
+  assert.match(block, /keep_pinned "\$kept_catalog"; die "--env GAS_TURN_STAGING=on needs a catalog at schema_version 3: [^\n]*re-run with --catalog <copy>/);
+});
+
 test("a refusal asking for a signature over the pinned catalog keeps that catalog past the run", { skip }, () => {
   const text = readFileSync(INSTALL, "utf8");
   const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];

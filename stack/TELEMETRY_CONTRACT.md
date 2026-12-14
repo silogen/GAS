@@ -966,7 +966,12 @@ A turn's leases share one staging copy of the work, and only a release moves
 the head the developer pulls (`gateway/staging_plane.js`,
 `shared/turn_staging.js`). Each event carries lineage fields of the session,
 `identity`, and counts, generations and digests of paths (`digest`: sha256
-of the sorted paths), never names or content.
+of the sorted paths), never names or content. Commits (and restores, which
+are commits too) have ids (`c…`); the staging and the head keep, for each
+path, the commit that last wrote it. Where an event attributes files one by
+one, it lists them as `{ listed: [{ path, commit }], unlisted? }`: `path` the
+sha256 of that one path, `commit` a commit id or null for what the head
+started with, at most 200, `unlisted` counting the rest.
 
 - `axis.staging.head`: the work's head was first taken from a lease's copy:
   `lease_id`, `generation` (0), `files`, `digest`.
@@ -979,24 +984,70 @@ of the sorted paths), never names or content.
   and the call is blocked (`block_reason=workspace_not_seeded`, the reason
   starting `staging_not_brought_up`).
 - `axis.staging.commit`: a call on a lease of a `publish` row committed into
-  the staging: `lease_id`, `staging_id`, `files`, `digest`, and `tainted:
+  the staging: `lease_id`, `staging_id`, `commit_id`, `files`, `digest`,
+  `replaces` (per path, the commit whose version it replaced), and `tainted:
   true` when the session was tainted, which marks the staging.
 - `axis.staging.commit_refused`: it did not: `lease_id`, `staging_id`,
   `reason` (`changed_in_staging`: a path changed in the staging since the
-  lease's copy was brought up, with `files`, `digest` and `saved`, the id under
-  which the lease's versions are kept; `changed_during_commit`; `not_synced`:
-  the lease's files did not come back from the sandbox; `commit_failed`).
+  lease's copy was brought up, with `files`, `digest` and `saved`, the id of
+  the backup that keeps the lease's versions; `changed_during_commit`;
+  `not_synced`: the lease's files did not come back from the sandbox;
+  `commit_failed`).
+- `axis.staging.undo`: a call on a lease of a `local` row changed files its
+  copy was brought up to, and they were written back to those versions:
+  `lease_id`, `staging_id`, `backup` (the id that keeps the lease's
+  versions), `files`, `digest`, `via` (`host` or `inbox`, as for a bring-up),
+  and `tainted: true` when the session was tainted, which the backup keeps.
+  `refused` instead of `via` when they were not written back yet (they are
+  before that lease's next call): why, `not_synced` (the call's files did
+  not come back from the sandbox; no backup yet) or `undo_failed`.
+- `axis.staging.restore`: the `restore` tool put a backup into the turn's
+  staging: `staging_id`, `backup`, `kind` (`undo` or `refused_commit`),
+  `lease_id` (the lease of the `publish` row it was restored under),
+  `commit_id`, `files`, `digest`, `replaces`, and `tainted: true` when the
+  staging is marked by it.
+- `axis.staging.restore_refused`: `staging_id`, `backup`, `kind`,
+  `lease_id`, `reason` (`changed_in_staging`: the staging changed one of its
+  files since the backup, with `files` and `digest`; `missing_content`;
+  `no_staging`). A restore refused for its row (`not_a_publish_row`,
+  `row_not_held`, `no_publish_row`, `name_a_row`, `unknown_row`) or an
+  unknown backup is in the tool result only.
 - `axis.staging.release`: a release that moved the head or did not need to:
   `staging_id`, `by` (`agent`, the `release` tool, or `developer`, the
   session door), `outcome` (`released`, `nothing_to_release`, or `stale_base`:
   the head had moved on and its changes came into the staging), `generation`,
-  `files`, `digest`.
-- `axis.staging.release_refused`: `staging_id`, `by`, `reason`
-  (`session_tainted`, `tainted`: the staging was changed under taint,
-  `conflict`, `missing_content`, or `lease_revoked` with `not_live`: `turn`
-  when the agent's turn lease is no longer live, `work` when the work was
-  revoked), `generation`, `files`, `digest`. An agent's `adopt` while its turn
-  lease is not live is refused with no event.
+  `files`, `digest`; released, `attribution` (per path, the commit that wrote
+  it). One that was approved also carries `approval_id`, `approved_by`,
+  `approved_role` (`requester`: the session's developer, on the requester
+  socket; `developer`: the session's developer, at the session door, under
+  `GAS_PROFILE=dev`; `approver`), `changes_digest` (what they were shown),
+  `cleared_mark: true` when it cleared the staging's mark, and
+  `cleared_taint: true` when, under `GAS_PROFILE=dev`, it also cleared the
+  session's taint (an `axis.taint` row with `cleared` naming the approval,
+  as `--clear-taint` writes).
+- `axis.staging.release_held`: a release of a marked staging (one committed
+  to while the session was tainted), or any release while the session is
+  tainted, went to the approver instead (`axis.approval.pending` with `kind`
+  `release`): `staging_id`, `by`, `approval_id`, `generation`, `files`,
+  `digest`, `changes_digest`, `marked: true` for a marked staging, and
+  `approver: "none"` when, under `GAS_PROFILE=dev`, no approver service took
+  it and it waits for the developer at the session door alone (then there is
+  no `axis.approval.pending`). Its decision is applied when it comes: an
+  `axis.staging.release` as above, or an `axis.staging.release_refused`.
+- `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
+  `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
+  turn lease is no longer live, `work` when the work was revoked, also when
+  an approval lands after; for a held release, `no_approver`, `changes_unread`,
+  `denied`, `expired`, `unavailable` (the approver could not be reached),
+  `approval_stale` (the staging changed after the approver was shown it),
+  `decision_stale` with `changed` (`taint`: the session's taint, by its id
+  and generation, or `approver_rule`: the approver rule of the rows that
+  committed into it, changed after it was asked; the decision lands nothing
+  and clears no taint),
+  `no_staging` or `release_failed`, with `approval_id` once asked),
+  `generation`, `files`, `digest`.
+  An agent's `adopt` while its turn lease is not live is refused with no
+  event.
 - `axis.staging.park`: the session ended (`reason` `session_end`) with changes
   no release took: `staging_id`, `turn` (the last turn that carried it on),
   `files`, `digest`. A later turn of the same session carries the staging on,
@@ -1005,6 +1056,8 @@ of the sorted paths), never names or content.
   `staging_id`, `from_session`, `from_turn`, `files`, `digest`.
 - `axis.staging.discard`: the developer set a staging aside at the session
   door: `staging_id`, `by`, `files`, `digest`.
+- `axis.staging.export`: the developer took a backup's files at the session
+  door: `backup`, `kind`, `by` (`developer`), `files`, `digest`.
 
 With `GAS_TURN_STAGING=on`, an unnamed `run` or file call in a turn with
 siblings is routed as `route` on `axis.toolcall` says (`by: "routed"` and the
@@ -1117,6 +1170,18 @@ row holds when that row says `approver: self`, on the requester socket, within
   DefenseClaw's verdict on that file (`gas-approve files`), and clears only
   with `digest`, which `gas-approve show` gives (on a plan, after the plan's
   own digest). The pages and the per-file verdicts are not on this row.
+  With `kind` `release` (`GAS_TURN_STAGING=on`, §3.9.6): a staging's release
+  held for an approver, with `release` (`staging_id`, `by` `agent` \|
+  `developer`, `from_session` and `from_turn` (the staging's), `base_generation`,
+  `generation` (the head's when asked), `marked`, `rows`: the catalog rows
+  whose leases committed into the staging), `approver_rule` (the narrowest of
+  those rows' `approver`, `approvers` for a row the catalog lacks, null when
+  none says), `requester`, `taint` (the session's, or, when it is not tainted,
+  the staging's mark), and `changes` as above, without `base_lease_id` and
+  `head_lease_id`: the staging's changes to the head it started from. It is
+  approved only with their `digest` (`gas-approve show`, or `gas-ask show` for
+  its requester, unless `approver_rule` is `approvers` under
+  `GAS_PROFILE=production`), and it clears no taint.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
   could not be reached or refused the request, `reason` saying why),
@@ -1138,7 +1203,12 @@ row holds when that row says `approver: self`, on the requester socket, within
   the approved call's `command.seq`. A turn or plan whose pending row had `changes`
   adds `changes_digest` and `advice_class`, the changes and DefenseClaw's
   advice the decision answered, and `cleared_taint`, whether it cleared: who
-  decided what, on which changes, with which advice, in one row.
+  decided what, on which changes, with which advice, in one row. A `release`
+  adds `staging_id`, `changes_digest`, `advice_class`, and `outcome` and
+  `generation` from applying it (`released`, `approval_stale`, `conflict`,
+  `denied`, `expired`, `unavailable`, `superseded` when a later release of
+  the same staging asked again first, `no_staging`, `missing_content`,
+  `release_failed`).
 - **carried:** a new turn kept the current turn's lease and approval instead
   of ending them: it asked for no wider envelope, no other category and no
   other egress, the session is not tainted, its classifier did not fail, the

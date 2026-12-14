@@ -99,6 +99,7 @@ const approver = await startApprover({
   requesterSocket,
   requesterGid: gid(env.APPROVER_REQUESTER_GID),
   selfApprove,
+  profile,
   gatewayUid: gatewayUid ? Number(gatewayUid) : null,
   timeoutS: Number.isFinite(timeoutS) && timeoutS > 0 ? timeoutS : 600,
   logPath: env.APPROVER_LOG || "/var/log/gas-approver/decisions.jsonl",
