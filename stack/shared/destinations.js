@@ -21,6 +21,8 @@
 // An e-mail address or URL in a sending call's other arguments (a link in a
 // message body) is a destination too, unless GAS_EMBEDDED_DESTINATIONS=off.
 
+import { isAlias, isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
+
 const TOOL = /^[a-z][a-z0-9-]{0,31}__[A-Za-z0-9_-]{1,62}$/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const VALUE_MAX = 256;
@@ -209,8 +211,8 @@ export function addressValues(text) {
 
 /**
  * The destinationKey values a result of `offered` holds in the fields `row`
- * declares as own records. The result is text: key: value lines (YAML) or
- * "key": "value" pairs (JSON); "*" takes list items.
+ * declares as own records. Accept one record or a list in block YAML or
+ * JSON. Look at direct fields only; "*" names direct scalar list items.
  */
 export function ownRecordValues(row, offered, text) {
   let d;
@@ -221,20 +223,32 @@ export function ownRecordValues(row, offered, text) {
   }
   const fields = d?.own_records?.[offered];
   if (!fields?.length) return [];
-  const out = new Set();
-  const body = String(text ?? "");
-  const unquote = (s) => s.trim().replace(/^["']|["'],?$/g, "").replace(/["']$/, "").trim();
-  for (const line of body.split(/\r?\n/)) {
-    if (fields.includes("*")) {
-      const item = /^\s*-\s+([^:#]+?)\s*$/.exec(line);
-      if (item) out.add(destinationKey(unquote(item[1])));
-    }
-    for (const f of fields) {
-      if (f === "*") continue;
-      const m = new RegExp(`^\\s*(?:-\\s+)?["']?${f}["']?\\s*:\\s*(.+?)\\s*$`).exec(line);
-      if (m && !/^[[{]/.test(m[1])) out.add(destinationKey(unquote(m[1])));
-    }
+  if (typeof text !== "string") return [];
+  let root;
+  try {
+    // Don't reinterpret malformed JSON as permissive YAML. Use the YAML
+    // syntax tree for both so duplicate keys are detected before conversion.
+    if (/^\s*[[{]/.test(text)) JSON.parse(text);
+    const doc = parseDocument(text, { strict: true, uniqueKeys: true, schema: "core" });
+    if (doc.errors.length || doc.warnings.length) return [];
+    visit(doc, (_, node) => {
+      if (isAlias(node) || node?.anchor || node?.tag) throw new Error("indirect own record");
+    });
+    root = doc.contents;
+  } catch {
+    return [];
   }
-  out.delete("");
-  return [...out].filter((v) => v.length <= VALUE_MAX);
+  const out = new Set();
+  const take = (node) => {
+    if (!isScalar(node) || node.type === "BLOCK_LITERAL" || node.type === "BLOCK_FOLDED") return;
+    const v = node.value;
+    if (typeof v !== "string" && !(Number.isSafeInteger(v) && node.source === String(v))) return;
+    if (String(v).length <= VALUE_MAX && destinationKey(v)) out.add(destinationKey(v));
+  };
+  for (const item of isSeq(root) ? root.items : [root]) {
+    if (isMap(item)) {
+      for (const field of fields) if (field !== "*") take(item.get(field, true));
+    } else if (isSeq(root) && fields.includes("*")) take(item);
+  }
+  return [...out];
 }

@@ -601,9 +601,12 @@ export function createOutsideMcp({
       if (tooLarge) {
         return { isError: true, content: [{ type: "text", text: `[GAS did not pass on ${entry.server}'s result: it was longer than ${MAX_RESULT_CHARS} characters.]` }] };
       }
-      if (admission?.observe && res.isError !== true) {
+      // The audit rendering joins blocks and stringifies non-text results.
+      // Only one complete text document can supply own-record evidence.
+      if (admission?.observe && res.isError !== true && Array.isArray(res.content) && res.content.length === 1 &&
+          res.content[0]?.type === "text" && typeof res.content[0].text === "string") {
         try {
-          admission.observe(text);
+          admission.observe(res.content[0].text);
         } catch {
           log(`outside MCP ${offered}: result observer failed`);
         }
