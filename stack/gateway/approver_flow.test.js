@@ -13,7 +13,7 @@ import { statSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import net from "node:net";
@@ -26,6 +26,7 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { COMMAND_CHARS, PAGES_BYTES, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 import { hasUnshown, shown } from "../approver/show.js";
+import { canonicalJson } from "../shared/canonical_json.js";
 import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
 import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
@@ -1598,6 +1599,63 @@ const gasApprove = (sockets, ...args) =>
     (r) => ({ code: 0, ...r }),
     (e) => ({ code: e.code, stdout: e.stdout, stderr: e.stderr }),
   );
+
+test("the real approver refuses unknown kinds and incomplete or misbound outside actions", async () => {
+  await withApprover(async ({ sockets }) => {
+    for (const kind of ["unknown", null, "outside_call"]) {
+      const approval = { approval_id: randomUUID(), session: "s", kind, turn: 1 };
+      const reply = await requestOnce(sockets.gateway, { op: "request", approval });
+      assert.equal(reply.type, "error", `kind ${kind} must not become a turn`);
+    }
+  });
+});
+
+test("outside approval over both sockets: show the entire action, require its digest, and log no arguments", async () => {
+  await withApprover(async ({ sockets, env, admin, approver, logPath }) => {
+    const client = approvalClientFromEnv(env);
+    const digest = (data) => `sha256:${createHash("sha256").update(canonicalJson(data)).digest("hex")}`;
+    const to = "test-recipient";
+    const call = {
+      offered: "example__send", server: "example", tool: "send", tool_digest: digest("tool"),
+      row: "Send", lease_id: "lease-1", catalog_digest: digest("catalog"), reason: "destination_held",
+      args: { to, memo: `${"a".repeat(1400)}\u202ecomplete-action` },
+      destinations: [{ arg: "to", value: to, reason: "destination_not_from_user" }],
+    };
+    const action = { approval_id: randomUUID(), session: "s", turn: 1, call };
+    const approval = { ...action, kind: "outside_call", call_digest: digest(action) };
+    try {
+      const decision = client.request(approval);
+      await waitFor(() => approver.pending.size === 1);
+      const [listed] = (await admin({ op: "list" })).pending;
+      assert.equal(listed.kind, "outside_call");
+      assert.equal(listed.call_digest, undefined);
+      assert.equal(listed.call.args, undefined);
+      const id = action.approval_id;
+      const show = await gasApprove(sockets, "show", id);
+      assert.equal(show.code, 0);
+      for (const s of [call.offered, "Send", to, "complete-action", "rest of this turn", approval.call_digest]) {
+        assert.ok(show.stdout.includes(s), `show should include ${s}`);
+      }
+      assert.doesNotMatch(show.stdout, /\u202e/);
+      for (const plan_digest of [undefined, digest("other")]) {
+        assert.equal((await admin({ op: "approve", approval_id: id, plan_digest })).type, "error");
+      }
+      assert.equal((await gasApprove(sockets, "approve", id, approval.call_digest)).code, 0);
+      const reply = await decision;
+      assert.deepEqual([reply.decision, reply.call_digest], ["approved", approval.call_digest]);
+      const tampered = { ...approval, call: { ...call, args: { to: "changed" } } };
+      assert.equal((await requestOnce(sockets.gateway, { op: "request", approval: tampered })).type, "error");
+      const again = { ...action, approval_id: randomUUID() };
+      const denied = client.request({ ...again, kind: "outside_call", call_digest: digest(again) });
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal((await gasApprove(sockets, "deny", again.approval_id)).code, 0);
+      assert.equal((await denied).decision, "denied");
+      assert.doesNotMatch(JSON.stringify(approverLog(logPath)), /test-recipient|complete-action/);
+    } finally {
+      client.close();
+    }
+  });
+});
 
 test("stop revokes the session's leases, says how many, and the next call refuses", async () => {
   await withApprover(async ({ gw, env, admin, approvalRows, logPath }) => {

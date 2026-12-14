@@ -5,9 +5,33 @@
 // Line-delimited JSON over a local socket, shared by the approver service,
 // the gateway's approval client, and the gas-approve CLI.
 
+import { createHash } from "node:crypto";
 import net from "node:net";
+import { canonicalJson } from "../shared/canonical_json.js";
 
 const MAX_LINE = 64 * 1024;
+
+// The gateway and the approver independently bind the entire reviewed
+// action, including its authority and the request it answers. Leave room on
+// the wire for the request/response envelope. Never approve a prefix.
+export function outsideCallDigest({ approval_id, session, turn, call }) {
+  const text = (x) => typeof x === "string" && x.length > 0;
+  const sha = (x) => text(x) && /^sha256:[0-9a-f]{64}$/.test(x);
+  if (!text(approval_id) || approval_id.length > 128 || !text(session) || session.length > 256 || !Number.isSafeInteger(turn) ||
+      !text(call?.server) || !text(call.tool) || call.offered !== `${call.server}__${call.tool}` ||
+      !text(call.row) || !text(call.lease_id) || !sha(call.tool_digest) || !sha(call.catalog_digest) ||
+      !call.args || typeof call.args !== "object" || Array.isArray(call.args) ||
+      !["not_in_row", "destination_held"].includes(call.reason) ||
+      !Array.isArray(call.destinations) || (call.reason === "destination_held" && !call.destinations.length) ||
+      !call.destinations.every((d) => text(d?.arg) && text(d.value) && text(d.reason))) return null;
+  try {
+    const action = canonicalJson({ approval_id, session, turn, call });
+    if (Buffer.byteLength(action) > MAX_LINE - 8192) return null;
+    return `sha256:${createHash("sha256").update(action).digest("hex")}`;
+  } catch {
+    return null;
+  }
+}
 
 // An approval releases the catalog rows its labels name, so the labels are
 // shown whole: a request with more, or with one longer, is refused, never cut.
