@@ -494,6 +494,22 @@ test("C1: www approval is reused for the same @ path but not its case variant in
   }, { approver });
 });
 
+test("R2-1: the gateway reuses an ambiguous www mailbox approval only for the exact recipient", async () => {
+  const known = "www.Team/ops@example.test";
+  const other = "www.team/ops@example.test";
+  const approver = fakeApprover((a) => a.call.held.value === known ? "approved" : "denied");
+  await world(async ({ gw, call, bank }) => {
+    await gw.classifyRequest(newTurn("Pay invoices"));
+    const send = (recipient) => call("bank__send_money", { recipient });
+    assert.equal((await send(known)).error, false);
+    assert.equal((await send(known)).error, false);
+    const changed = await send(other);
+    assert.deepEqual(approver.asked.map((a) => a.call.held.value), [known, other]);
+    assert.equal(changed.error, true);
+    assert.deepEqual(bank.sent.map((s) => s.args.recipient), [known, known]);
+  }, { approver });
+});
+
 test("a reusable exception is for the uncut value and exact tool policy, not another tool or a new policy", async () => {
   const catalog = structuredClone(CATALOG);
   const pay = catalog.rows[1];

@@ -223,6 +223,28 @@ for (const arg of ["url", "content"]) {
   });
 }
 
+test("R2-1: an ambiguous www mailbox keeps both sides of @ exact and distinct from an explicit URL", () => {
+  for (const separator of ["/", "?", "#"]) {
+    const recipient = `www.Team${separator}ops@example.test`;
+    const key = destinationKey(recipient);
+    assert.notEqual(key, destinationKey(recipient.toLowerCase()));
+    assert.notEqual(key, destinationKey(recipient.replace("@example", "@EXAMPLE")));
+    assert.notEqual(key, destinationKey(`https://${recipient}`));
+  }
+});
+
+for (const source of ["pin", "approved key"]) {
+  test(`R2-1: a named recipient must match the exact ambiguous www spelling of its ${source}`, () => {
+    const known = "www.Team/ops@example.test";
+    const other = "www.team/ops@example.test";
+    const row = { destinations: { args: { mail__send: ["recipient"] }, pinned: source === "pin" ? [known] : [] } };
+    const approved = source === "approved key" ? new Set([destinationKey(known)]) : undefined;
+    const check = (recipient) => destinationCheck({ row, offered: "mail__send", args: { recipient }, approved });
+    assert.equal(check(known).ok, true);
+    assert.deepEqual(check(other).required, [{ arg: "recipient", value: other, reason: "destination_not_from_user" }]);
+  });
+}
+
 test("C1: mixed recipients and embedded URLs retain every unapproved address including internal punctuation", () => {
   const url = "https://files.test/Docs(1,2)/Report?list=A,B";
   const row = { destinations: { args: { mail__send: ["to", "cc"] }, pinned: [url.toLowerCase()] } };
