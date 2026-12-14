@@ -194,7 +194,7 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
 test("two picks that differ only in project: the turn gets the local one, whichever way round", async () => {
   const cat = catalogWith({
     Testing: { project: "local" },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"] },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"], ...NO_APPROVER },
   });
   const testing = cat.rows.find((r) => r.label === "Testing");
   const remediation = cat.rows.find((r) => r.label === "Remediation");
