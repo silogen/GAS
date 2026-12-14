@@ -289,6 +289,30 @@ test("a staging keeps the catalog rows that committed into it, a restored backup
   assert.deepEqual(store.get(st.id).rows, ["Development", "Release"], "restoring carries the backup's row");
 });
 
+test("restore and adoption retain both source leases for writes and deletions, not just the restoring row", async (t) => {
+  const { lease, store } = world(t);
+  const dir = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(dir);
+  const st = store.open({ session: "s", turn: 1 });
+  write(dir, "a.txt", "local\n");
+  rmSync(join(dir, "b.txt"));
+  const backup = store.backupLease(st.id, { lease: "l1", row: "Testing", dir, paths: ["a.txt", "b.txt"] });
+  const restored = store.restore(st.id, backup.id, { lease: "dev", row: "Development" });
+  store.park(st.id);
+  const { state } = store.adopt(st.id, { session: "next", turn: 2 });
+  assert.equal(state.committed_by?.[restored.commit_id]?.backup?.id, backup.id);
+  assert.deepEqual(store.stagedBy(state), {
+    sources: [{ lease_id: "dev", row: "Development" }, { lease_id: "l1", row: "Testing" }],
+    unattributed: [],
+  });
+  assert.deepEqual(store.stagedBy({ ...state, committed_by: {} }).unattributed, ["a.txt", "b.txt"]);
+  const have = await scanSelected(dir);
+  write(dir, "a.txt", "replaced\n");
+  store.commit(st.id, { lease: "later", row: "Development", dir, have, now: await scanSelected(dir) });
+  assert.deepEqual(store.stagedBy(store.get(st.id)).sources.map((s) => s.lease_id), ["dev", "l1", "later"],
+    "the deletion still depends on both leases");
+});
+
 test("release after the head moved: other paths come in (stale_base), the same path is a conflict", async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });

@@ -495,12 +495,31 @@ export function createStagingStore({ root, work, now = Date.now }) {
       parked: false,
       tainted: null,
       commits: 0,
+      committed_by: {},
       created_at: now(),
     });
   }
 
   function changes(state) {
     return changedPaths(state.base, state.files);
+  }
+
+  /** Only the last writer of each *changed* path counts, deletions too.
+   *  A restore has two sources: the caller and the original backup. Both
+   *  survive parking, adoption and replacement of unrelated paths. */
+  function stagedBy(state) {
+    const sources = new Map();
+    const unattributed = [];
+    for (const rel of changes(state)) {
+      const writer = state.committed_by?.[state.wrote?.[rel]];
+      const contributors = writer?.backup ? [writer, writer.backup] : [writer];
+      if (contributors.some((c) => !c?.lease_id)) {
+        unattributed.push(rel);
+        continue;
+      }
+      for (const { lease_id, row } of contributors) sources.set(JSON.stringify([lease_id, row]), { lease_id, row });
+    }
+    return { sources: [...sources.values()].sort((a, b) => a.lease_id.localeCompare(b.lease_id)), unattributed };
   }
 
   /** What a release of `state` would land: { rel: { before, after } }, the
@@ -640,7 +659,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of restored) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
+    const backup = { id: b.id, lease_id: b.lease_id, row: b.row, staging_id: b.staging_id };
+    const committed_by = { ...state.committed_by, [commitId]: { lease_id: lease, row, backup } };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
     return { restored, tainted: Boolean(tainted), commit_id: commitId, replaced: replaced(state, restored) };
   }
 
@@ -684,8 +705,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     }
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
-    for (const rel of paths) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    for (const rel of paths) if (!sameFile(state.files[rel], files[rel])) wrote[rel] = commitId;
+    const committed_by = { ...state.committed_by, [commitId]: { lease_id: lease, row } };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
     track(lease, id, { ...after });
     return { committed: paths, commit_id: commitId, replaced: replaced(state, paths) };
   }
@@ -859,6 +881,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     get,
     list,
     changes,
+    stagedBy,
     releaseChanges,
     tracked,
     track,
