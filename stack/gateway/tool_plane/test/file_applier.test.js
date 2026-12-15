@@ -47,6 +47,7 @@ function catalogFor(roots) {
       description: "Write a file.",
       envelope: "WriteCapable",
       authority_boundary: true,
+      project: "local",
       approval: "require_approval",
       egress: [{ audience: "file", slot, dest_root, scopes: ["file.write"] }],
     })),

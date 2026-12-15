@@ -630,6 +630,26 @@ case "$CATALOG" in
       || die "no shipped catalog $CATALOG"
     ;;
 esac
+sign_cmd(){ # CATALOG
+  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+}
+# An installed catalog from before every row said its project. Kept, it keeps
+# what the desk configured (a GitHub App's pinned repository_id among it); a
+# shipped one has no repository_id, so on an App desk it needs --publish-* too.
+legacy_catalog_advice(){ # CATALOG CRED
+  printf '%s' "$1 is not a catalog this GAS loads: every row now says \"project\": \"local\" or \"publish\". To keep it, copy it, add \"project\" to each row of the copy (\"publish\" only on a row whose work changes the project's files, never on a ReadOnly row; \"local\" on every other), sign over the copy: $(sign_cmd "<copy>"), and re-run with --catalog <copy> and that --authority-manifest/--authority-anchors pair"
+  if [ "$2" = 1 ]; then
+    printf '%s' ". The copy keeps this desk's GitHub App destination; --catalog interactive|production would replace the catalog with one that has none, so give it only with --publish-repo, --publish-repository-id and --publish-ref to pin it again"
+  else
+    printf '%s' ". Or replace it with a shipped one: --catalog interactive|production"
+  fi
+}
+# The upgrade keeps the installed catalog unless --catalog names another: this
+# GAS must load it, before --publish-* pins it.
+if [ -z "$CATALOG" ] && [ -s "$ETC/catalog.json" ]; then
+  "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$ETC/catalog.json" \
+    || die "$(legacy_catalog_advice "$ETC/catalog.json" "$CRED")"
+fi
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
@@ -745,9 +765,6 @@ keep_pinned(){ # CATALOG
     trap - EXIT
     pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
   fi
-}
-sign_cmd(){ # CATALOG
-  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
 }
 # A catalog at schema_version 2 (a row's approver) is signed into a manifest at
 # 2, which a broker or gateway from before that version refuses.

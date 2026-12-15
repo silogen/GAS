@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { authorityConfigured, authorityDigest, loadAuthority } from "./authority_manifest.js";
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
-import { catalogSchemaVersion, defaultCatalogPath, loadCatalogFile } from "./catalog.js";
+import { catalogSchemaVersion, defaultCatalogPath, incomparableRows, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
@@ -102,6 +102,10 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
       if (isProduction(env)) throw new Error(msg);
       log(msg);
       if (authorityConfigured(env)) return null;
+    }
+    const pairs = incomparableRows(catalog);
+    if (pairs.length) {
+      log(`catalog rows the routing order cannot compare (a call with no row named between two of them, in one turn, must name one): ${pairs.map(([a, b]) => `${a} and ${b}`).join("; ")}`);
     }
     return catalog;
   } catch (e) {

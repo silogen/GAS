@@ -17,6 +17,7 @@ const row = (extra = {}) => ({
   description: "d",
   envelope: "ExecuteLocal",
   authority_boundary: true,
+  project: "local",
   approval: "allow",
   egress: [],
   ...extra,
