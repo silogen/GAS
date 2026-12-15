@@ -122,6 +122,17 @@ test("turns chain in order, a delegate call starts the subagent's session, and i
   const first = selectDag(dag, { trace: "t1" });
   assert.ok(!first.nodes.some((n) => n.id === `T:${S}:t2`), "not the turns after it");
   assert.equal(selectDag(dag, { session: CHILD }).nodes.filter((n) => n.session === S).length, 0);
+
+  const whole = selectDag(dag, { session: S });
+  const ids = new Set(whole.nodes.map((n) => n.id));
+  assert.ok(ids.has(`T:${S}:t1`) && ids.has(`T:${S}:t2`), "a session's cut has every turn of it, not only the first");
+  assert.ok(ids.has(`R:${CHILD}:1`), "and the work of the turns after the first, a subagent's with it");
+  assert.ok(has(whole, `T:${S}:t1`, `T:${S}:t2`, "next_turn"));
+  assert.deepEqual(
+    dag.nodes.filter((n) => n.session === S || n.session === CHILD).map((n) => n.id).filter((id) => !ids.has(id)),
+    [],
+    "nothing of the session or its subagent is left out",
+  );
 });
 
 test("a call no key links hangs off its turn, and a result a later call cited points at it", async () => {

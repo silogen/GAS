@@ -833,12 +833,15 @@ function finish(nodeList, edges) {
 
 /**
  * The part of the graph under the given nodes: a session with its turns and
- * its subagents' sessions, or one turn without the turns after it.
+ * its subagents' sessions, or one turn without the turns after it. `follow`
+ * names edges of CROSS to walk too: a session's cut follows `next_turn`, as
+ * only its first turn hangs off it.
  */
-export function subDag(dag, rootIds) {
+export function subDag(dag, rootIds, { follow = [] } = {}) {
+  const walk = new Set(follow);
   const out = new Map();
   for (const e of dag.edges) {
-    if (CROSS.has(e.kind)) continue;
+    if (CROSS.has(e.kind) && !walk.has(e.kind)) continue;
     if (!out.has(e.from)) out.set(e.from, []);
     out.get(e.from).push(e.to);
   }
@@ -869,7 +872,7 @@ export function selectDag(dag, { session = null, trace = null } = {}) {
   const roots = dag.nodes
     .filter((n) => (trace ? n.kind === "turn" && n.trace_id === trace : n.kind === "session" && n.session === session))
     .map((n) => n.id);
-  return subDag(dag, roots);
+  return subDag(dag, roots, { follow: trace ? [] : ["next_turn"] });
 }
 
 /**
