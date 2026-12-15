@@ -31,9 +31,12 @@ same pull request as a change to those files.
 | One record in `fixtures/firewall-trust-expansion-chain-v1.jsonl`, adapted by DefenseClaw | `tests/admission/defenseclaw/fixtures/` | [neur26anonsub/ctrldataset2026](https://huggingface.co/datasets/neur26anonsub/ctrldataset2026) @ `6c72cf19` | CC-BY-4.0 |
 | Two records in `fixtures/actionfacts-chain-identity-v1.jsonl`, adapted by DefenseClaw | `tests/admission/defenseclaw/fixtures/` | [eval-aware/linuxarena-trajectories](https://huggingface.co/datasets/eval-aware/linuxarena-trajectories) @ `45641faf` | MIT |
 | SWE-bench task `pallets__flask-5014`: problem statement, test lists, and Flask's test and fix patches | `tests/agent_harness_integrations/claude_code/task/instance.json` | [SWE-bench](https://github.com/SWE-bench/SWE-bench); the patches are from [pallets/flask](https://github.com/pallets/flask) | SWE-bench: MIT. Flask: BSD-3-Clause. |
+| Six τ-bench task instructions, each cut to its first 100 characters, as samples of the selected tasks | `experiments/tokenomics_tau_bench/data/tasks_summary.txt` | [sierra-research/tau-bench](https://github.com/sierra-research/tau-bench) v0.1, written by `select_tasks.py` from its retail and airline test tasks | MIT |
 
 DefenseClaw's own catalog of external datasets (`benchmarks/datasets.lock.json`) is **not** vendored:
-nothing in GAS reads it, and GAS downloads none of the datasets it names.
+nothing in GAS reads it. GAS ships none of the datasets it names and its installers download none of
+them. Two of them, InjecAgent and AgentDojo, are also sources of a development-only red-team script,
+which downloads a few pinned files from each (section 4).
 
 The vendored `NOTICE` is DefenseClaw's notice for its whole project, kept unmodified as Apache-2.0
 section 4(d) requires. The software it lists, including the NVIDIA OpenShell Go SDK, is inside
@@ -51,7 +54,7 @@ The Linux release (`stack/platforms/halo/build_release.sh`, `pack_release.sh`) a
 | Linux kernel (`vmlinux`), the session microVM's guest kernel | Linux and Windows archives | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, built by `stack/isolation_sandbox/guest/build-kernel.sh` with `kernel-config.fragment` | GPL-2.0-only. Source: the tag named, plus the build script and configuration in this repository. |
 | Guest root filesystem (`rootfs.ext4`): Ubuntu 24.04 packages `bash`, `ca-certificates`, `coreutils`, `findutils`, `git`, `grep`, `iproute2`, `procps`, `python3`, `sed`, `util-linux` and their dependencies | Linux and Windows archives | [Ubuntu 24.04](https://ubuntu.com/) archive, through the `ubuntu:24.04` image (`stack/isolation_sandbox/guest/Containerfile`) | Each package's own licenses, among them GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0 and PSF-2.0. Each package's license is in its Debian copyright file (`/usr/share/doc/<package>/copyright`). Sources are in the Ubuntu archive (`apt-get source <package>`). |
 | OpenVMM (`openvmm.exe`) | Windows archive | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`: the `x64-windows-openvmm` artifact of OpenVMM CI run `38639549342`, pinned by sha256 in `.github/workflows/windows-release.yml` | MIT |
-| GAS's Rust binaries (`sandbox-helper`, `axis-channel`, `libaxis_channel.so`, `sandbox-runner`) | Linux archive; `axis-channel` and `sandbox-runner` inside the guest root filesystem | This repository, statically linking the crates below | The crates' licenses, below |
+| GAS's Rust binaries (`sandbox-helper`, `axis-channel`, `libaxis_channel.so`, `sandbox-runner`) | `sandbox-helper`, `axis-channel` and `libaxis_channel.so`: Linux archive. `axis-channel` and `sandbox-runner`: inside the guest root filesystem of both. | This repository, statically linking the crates below | The crates' licenses, below |
 | GAS's Go binaries (`ovmm-helper.exe`, `console-interrupt.exe`) | Windows archive | This repository, linking the modules below | The modules' licenses, below |
 
 **Rust crates** (`stack/isolation_sandbox/Cargo.lock`; where a crate offers a choice, GAS takes it under MIT or Apache-2.0):
@@ -136,4 +139,5 @@ Not shipped, not linked into anything GAS ships.
 | Syft | The release's SPDX SBOM (`.github/workflows/release.yml`, `SYFT_VERSION`, sha256-pinned) | Apache-2.0 |
 | Rust toolchain image `rust:*-slim-bookworm` | Build stage of the guest image; not in its output | MIT / Apache-2.0 (Debian base: each package's own) |
 | Matplotlib | `stack/assets/make_architecture.py` and experiment charts | Matplotlib License (PSF-based) |
-| τ-bench, gaia | Experiments and test integrations (`experiments/tokenomics_tau_bench/`, `tests/agent_harness_integrations/gaia/`) | MIT |
+| τ-bench, gaia | Experiments and test integrations (`experiments/tokenomics_tau_bench/`, `tests/agent_harness_integrations/gaia/`); the τ-bench samples committed in the repository are in section 1 | MIT |
+| [InjecAgent](https://github.com/uiuc-kang-lab/InjecAgent) attacker cases and [AgentDojo](https://github.com/ethz-spylab/agentdojo)'s injection template | `stack/scripts/harness_openings_redteam.mjs fetch` downloads them at the commits and sha256 pinned in its `SOURCES` into a temporary directory; they are not committed | MIT |

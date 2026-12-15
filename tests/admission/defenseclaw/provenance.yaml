@@ -16,8 +16,8 @@ files:
 not vendored: >
   benchmarks/datasets.lock.json, DefenseClaw's catalog of external datasets.
   Nothing in GAS reads it, and it names datasets under licenses GAS does not
-  use (among them Elastic-2.0 and CC-BY-NC-4.0). BENCHMARKS-README.md still
-  links to it; it is at the revision above in DefenseClaw's repository.
+  use. BENCHMARKS-README.md still links to it; it is at the revision above in
+  DefenseClaw's repository.
 notice: >
   NOTICE is DefenseClaw's notice for its whole project, kept unmodified as
   Apache-2.0 section 4(d) requires. The third-party software it lists (among

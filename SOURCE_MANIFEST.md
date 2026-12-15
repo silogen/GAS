@@ -20,14 +20,15 @@ media asset, a vendored file or a dependency.
 | Repository | [github.com/silogen/GAS](https://github.com/silogen/GAS) |
 | Version | Releases are git tags (`v0.1.0` is the first). This file describes the commit it is in. |
 | License | MIT ([`LICENSE`](./LICENSE)), Copyright © Advanced Micro Devices, Inc., or its affiliates |
-| Release contents | Each release's archive holds the tagged commit (`git archive`) and the built files under `prebuilt/` (section 4). The Linux release also publishes an SPDX SBOM of its archive (`gas-<version>-linux-x86_64.spdx.json`, made by Syft in `.github/workflows/release.yml`). |
+| Release contents | The Linux archive holds the tagged commit (`git archive`) and the built files under `prebuilt/` and `stack/isolation_sandbox/target/release/` (section 4); the Linux release also publishes an SPDX SBOM of it (`gas-<version>-linux-x86_64.spdx.json`, made by Syft in `.github/workflows/release.yml`). The Windows release has no source files: `gas-windows-host-<tag>.tar.gz` holds the host executables and `gas-guest-<tag>.tar.gz` the guest image (`stack/platforms/windows/pack_release.sh`; section 4). |
 
 ## 2. Files
 
 Every tracked file is first-party, MIT, with the AMD copyright and `SPDX-License-Identifier: MIT`
 header, except those listed in section 3 (third-party) and section 7 (files that cannot carry a header).
+"In the Linux archive" refers to the Linux release only; the Windows archives carry none of these files.
 
-| Path | What it is | In a release | Needed at run time |
+| Path | What it is | In the Linux archive | Needed at run time |
 |------|------------|--------------|--------------------|
 | `install.sh` | Installer from a clone | Yes | Yes |
 | `stack/` | The product: gateway, broker, approver, sandbox and its Rust crates, catalogs, platform installers (`platforms/halo`, `platforms/windows`), Splunk app, scripts and demos | Yes | Yes, except `stack/demos/`, the `*.test.*` files and the e2e and demo scripts in `stack/scripts/` |
@@ -43,7 +44,7 @@ header, except those listed in section 3 (third-party) and section 7 (files that
 `redteam/`, `experiments/` (except the folder named above), `stack/demos/`, `.github/`, `.agents/`,
 `.claude/`, the contributor files above, and the build files `stack/Makefile`,
 `stack/isolation_sandbox/Cargo.toml`, `Cargo.lock`, `stack/isolation_sandbox/guest/Containerfile` and
-the `build-*.sh` and `pack_release.sh` scripts. They are in the release archive because it is the
+the `build-*.sh` and `pack_release.sh` scripts. They are in the Linux archive because it is the
 tagged commit, unmodified.
 
 ## 3. Third-party content in the repository
@@ -54,6 +55,7 @@ tagged commit, unmodified.
 | One record in `fixtures/firewall-trust-expansion-chain-v1.jsonl` | `tests/admission/defenseclaw/fixtures/` | [neur26anonsub/ctrldataset2026](https://huggingface.co/datasets/neur26anonsub/ctrldataset2026) | `6c72cf19` | CC-BY-4.0 |
 | Two records in `fixtures/actionfacts-chain-identity-v1.jsonl` | `tests/admission/defenseclaw/fixtures/` | [eval-aware/linuxarena-trajectories](https://huggingface.co/datasets/eval-aware/linuxarena-trajectories) | `45641faf` | MIT |
 | SWE-bench task `pallets__flask-5014` | `tests/agent_harness_integrations/claude_code/task/instance.json` | [SWE-bench](https://github.com/SWE-bench/SWE-bench), patches from [pallets/flask](https://github.com/pallets/flask) | The task's pinned commit, in the file | SWE-bench: MIT. Flask: BSD-3-Clause. |
+| Six τ-bench task instructions, each cut to its first 100 characters | `experiments/tokenomics_tau_bench/data/tasks_summary.txt` | [sierra-research/tau-bench](https://github.com/sierra-research/tau-bench) retail and airline test tasks | v0.1 (`experiments/tokenomics_tau_bench/RESULTS.md`) | MIT |
 
 No other third-party source is copied into the repository.
 
@@ -71,7 +73,8 @@ No other third-party source is copied into the repository.
 | `prebuilt/microvm/vmlinux`; `vmlinux-6.18` | Linux; Windows | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, unmodified source, configured by `stack/isolation_sandbox/guest/kernel-config.fragment`; GPL-2.0-only |
 | `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS, and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
 | `workspace.ext4` | Windows | An empty ext4 file system made by `stack/platforms/windows/pack_release.sh`; no third-party content |
-| `stack/isolation_sandbox/target/release/{sandbox-helper,axis-channel,libaxis_channel.so,sandbox-runner}` | Linux | This repository (`stack/isolation_sandbox/`); MIT, with the crates in `Cargo.lock` |
+| `stack/isolation_sandbox/target/release/{sandbox-helper,axis-channel,libaxis_channel.so}` | Linux | This repository (`stack/isolation_sandbox/`); MIT, with the crates in `Cargo.lock` |
+| `/usr/local/bin/{sandbox-runner,axis-channel}` inside `rootfs.ext4` | Linux; Windows | This repository (`stack/isolation_sandbox/`), built by `stack/isolation_sandbox/guest/Containerfile`; MIT, with the crates in `Cargo.lock` |
 | `openvmm.exe` | Windows | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`, pinned by sha256 in `.github/workflows/windows-release.yml`; MIT |
 | `ovmm-helper.exe`, `console-interrupt.exe` | Windows | This repository (`experiments/windows_native/ovmm/`); MIT, with the modules in `go.sum` |
 
@@ -85,6 +88,7 @@ No other third-party source is copied into the repository.
 | Go modules | `experiments/windows_native/ovmm/go.mod` | `experiments/windows_native/ovmm/go.sum` (proxy.golang.org) | [Notices, section 2](./THIRD_PARTY_NOTICES.md#2-in-the-release-archives) |
 | Components the installers download (Node.js and nvm, DefenseClaw, Claude Code, Go, AXIS, Firecracker, the guest kernel, Lemonade, the optional vLLM Semantic Router, `huggingface_hub` and router models) | `stack/platforms/halo/versions.env`, `stack/platforms/windows/versions.json` and the scripts named in the notices | the same files: each component's version or commit, download location and, where pinned, sha256 | [Notices, section 3](./THIRD_PARTY_NOTICES.md#3-installed-on-the-users-machine) |
 | Development and CI tools (not shipped) | `.github/workflows/` | the same files | [Notices, section 4](./THIRD_PARTY_NOTICES.md#4-development-and-ci-only) |
+| Red-team source data downloaded during development (InjecAgent, AgentDojo; not shipped or committed) | `SOURCES` in `stack/scripts/harness_openings_redteam.mjs` | the same file: each source's commit, raw GitHub location and per-file sha256 | [Notices, section 4](./THIRD_PARTY_NOTICES.md#4-development-and-ci-only) |
 
 ## 6. Media assets
 
