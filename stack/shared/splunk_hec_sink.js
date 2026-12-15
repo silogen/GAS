@@ -38,6 +38,9 @@
 
 import { randomUUID } from "node:crypto";
 
+/** The authority log's copy (ledger_shipper.js shipAuthorityLog), beside the events in their index. */
+export const AUTHORITY_LOG_SOURCETYPE = "axis:authority_log";
+
 /** Sourcetype per event family. Kept stable so saved Splunk searches survive. */
 export function sourcetypeFor(eventName) {
   const name = String(eventName ?? "");

@@ -33,10 +33,10 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 
 import { GENESIS_PREV, verifyAuthorityRows } from "./authority_log.js";
-import { SplunkHecSink } from "./splunk_hec_sink.js";
+import { AUTHORITY_LOG_SOURCETYPE, SplunkHecSink } from "./splunk_hec_sink.js";
 import { LAYERS, layerOf } from "./trace_layers.js";
 
-export const AUTHORITY_LOG_SOURCETYPE = "axis:authority_log";
+export { AUTHORITY_LOG_SOURCETYPE };
 
 export function watermarkPath(dbPath) {
   return `${dbPath}.splunk-shipped`;

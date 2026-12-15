@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SqliteSink } from "../../../shared/sqlite_sink.js";
-import { SplunkHecSink } from "../../../shared/splunk_hec_sink.js";
+import { AUTHORITY_LOG_SOURCETYPE, SplunkHecSink } from "../../../shared/splunk_hec_sink.js";
 import {
   SqliteAuditReader,
   SplunkAuditReader,
@@ -52,7 +52,13 @@ const EVENTS = [
   ev(6, { event: "axis.session_end", trace: null }),
 ];
 
-async function bothStores() {
+// Authority log records as ship_ledger.mjs sends them to the same index,
+// timed between the events, so a search that counted them would differ.
+const AUTHORITY = [0, 2, 3, 5].map((i) => ({
+  stream: "authority_log", seq: i + 1, time: 1_700_000_000 + i + 0.5, lease_id: `L${i}`, state: "ACTIVE",
+}));
+
+async function bothStores({ authority = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "audit-reader-"));
   const dbPath = join(dir, "audit.db");
   const hec = await startFakeHec({ tokens: { tok: { indexes: ["axis"] } }, searchToken: "read-tok" });
@@ -72,6 +78,15 @@ async function bothStores() {
     await Promise.all([ledger.close(), splunk.close()]);
     assert.equal(ledger.ok(), true);
     assert.equal(splunk.ok(), true, JSON.stringify(splunk.health()));
+    if (authority) {
+      const log = new SplunkHecSink({
+        url: hec.url, token: "tok", index: "axis", log: () => {}, sourcetype: AUTHORITY_LOG_SOURCETYPE, source: "authority_log",
+      });
+      for (const r of AUTHORITY) log.emit(r);
+      await log.close();
+      assert.equal(log.ok(), true, JSON.stringify(log.health()));
+      assert.equal(hec.events("axis").length, EVENTS.length + AUTHORITY.length);
+    }
   } catch (e) {
     await cleanup();
     throw e;
@@ -109,6 +124,17 @@ test("SQLite and Splunk answer every query with the same events, in the same ord
   }
 });
 
+test("the authority log in the same index is not read as events: a broad, time-only or limited search answers as SQLite does", async () => {
+  const { sqlite, splunk, cleanup } = await bothStores({ authority: true });
+  try {
+    for (const q of [{}, { limit: 2 }, { limit: 4 }, { since: 1_700_000_002 }, { since: 1_700_000_002, limit: 2 }]) {
+      assert.deepEqual(await splunk.query(q), await sqlite.query(q), `divergence for ${JSON.stringify(q)}`);
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
 test("SqliteAuditReader filters, orders and limits", async () => {
   const { sqlite, cleanup } = await bothStores();
   try {
@@ -136,10 +162,10 @@ test("SqliteAuditReader refuses a database that does not exist rather than creat
 test("the SPL puts filters in the base search and quotes every value", () => {
   assert.equal(
     splunkSearchFor("axis", { session: 's"1', event: "axis.toolcall", limit: 5 }),
-    'search index="axis" identity.session="s\\"1" event="axis.toolcall" | sort 0 _time | head 5',
+    'search index="axis" sourcetype!="axis:authority_log" identity.session="s\\"1" event="axis.toolcall" | sort 0 _time | head 5',
   );
   assert.equal(splunkQuote("a\\b"), '"a\\\\b"');
-  assert.equal(splunkSearchFor("axis_cc_hook"), 'search index="axis_cc_hook" | sort 0 _time');
+  assert.equal(splunkSearchFor("axis_cc_hook"), 'search index="axis_cc_hook" sourcetype!="axis:authority_log" | sort 0 _time');
 });
 
 test("SplunkAuditReader authenticates with a token or a username and password", async () => {
