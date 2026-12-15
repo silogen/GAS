@@ -128,8 +128,8 @@ async function receiver() {
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       got.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
-      const [status, body] = answer(got.length);
-      res.writeHead(status, { "content-type": "application/json" }).end(body);
+      const [status, body, headers = {}] = answer(got.length);
+      res.writeHead(status, { "content-type": "application/json", ...headers }).end(body);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -305,6 +305,68 @@ test("while the receiver fails, nothing is marked sent: 5xx is retried, 401 is f
     assert.match(partial.error, /1 span\(s\) rejected: Group 0: Run not found/);
     assert.deepEqual(await shipOtlp({ dbPath, otlp, spans }), { spans: 0, untraced: 0, rejected: 0, watermark: 5, error: null });
   } finally {
+    await cleanup();
+  }
+});
+
+// ExportTraceServiceResponse { partial_success = 1 { rejected_spans = 1; error_message = 2 } },
+// written byte by byte from the wire format.
+function binaryPartialSuccess(rejected, message) {
+  const msg = Buffer.from(message, "utf8");
+  const inner = Buffer.concat([Buffer.from([0x08, rejected]), Buffer.from([0x12, msg.length]), msg]);
+  return Buffer.concat([Buffer.from([0x0a, inner.length]), inner]);
+}
+const PROTOBUF = { "content-type": "application/x-protobuf" };
+
+test("a binary answer's partial_success is read: rejected spans are counted and reported, not resent; an empty one rejects none", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const spans = "all";
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    rx.answer(() => [200, binaryPartialSuccess(1, "span 2: name too long"), PROTOBUF]);
+    const partial = await shipOtlp({ dbPath, otlp, spans, retryBaseMs: 1 });
+    assert.deepEqual([partial.spans, partial.rejected, partial.watermark], [3, 1, 3]);
+    assert.match(partial.error, /1 span\(s\) rejected: span 2: name too long/);
+    assert.equal(rx.got.length, 1, "a partial success is not retried");
+
+    commit(dbPath, TURN().slice(3, 5));
+    rx.answer(() => [200, Buffer.alloc(0), PROTOBUF]);
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, spans }), { spans: 2, untraced: 0, rejected: 0, watermark: 5, error: null });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a 2xx answer that is not an OTLP response leaves the page unshipped, as which spans were taken is not known", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    rx.answer(() => [200, Buffer.from([0x0a, 0x40, 0x01]), PROTOBUF]);
+    const r = await shipOtlp({ dbPath, otlp, spans: "all", retryBaseMs: 1 });
+    assert.deepEqual([r.spans, r.watermark], [0, 0]);
+    assert.match(r.error, /200, but its answer is not an OTLP response/);
+    rx.answer(() => [200, "<html>ok</html>", { "content-type": "text/html" }]);
+    assert.match((await shipOtlp({ dbPath, otlp, spans: "all", retryBaseMs: 1 })).error, /not an OTLP response/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a redirect is not followed: nothing reaches where it points, the key with it, and the page stays unshipped", async () => {
+  const { rx, dbPath, otlp, cleanup } = await fixture();
+  const elsewhere = await receiver();
+  try {
+    commit(dbPath, TURN().slice(0, 3));
+    for (const status of [301, 307, 308]) {
+      rx.answer(() => [status, "", { location: elsewhere.url }]);
+      const r = await shipOtlp({ dbPath, otlp, spans: "all", retryBaseMs: 1 });
+      assert.deepEqual([r.spans, r.watermark], [0, 0], `${status}`);
+      assert.match(r.error, new RegExp(`redirected \\(${status} to ${elsewhere.url.replace(/[.]/g, "\\.")}\\)`));
+    }
+    assert.equal(elsewhere.got.length, 0, "the redirect's target got no request, and no key");
+    assert.equal(rx.got.length, 3, "a redirect is not retried");
+  } finally {
+    await elsewhere.close();
     await cleanup();
   }
 });

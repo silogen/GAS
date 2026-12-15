@@ -303,6 +303,8 @@ export class SplunkHecSink {
         },
         body,
         signal: ctrl.signal,
+        // A redirect is final: following it would leave a collector's host.
+        redirect: "manual",
       });
     } finally {
       clearTimeout(timer);

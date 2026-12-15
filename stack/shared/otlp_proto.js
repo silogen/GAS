@@ -5,7 +5,8 @@
 // OTLP's ExportTraceServiceRequest in protobuf's binary encoding, written by
 // hand so the stack needs no OpenTelemetry or protobuf package. Only what
 // otlp_spans.js produces is encoded: resources, scopes, spans with their
-// attributes, links and status. Field numbers are those of
+// attributes, links and status; and of the receiver's answer, only its
+// partial_success is read. Field numbers are those of
 // opentelemetry/proto/{collector/trace,trace,resource,common}/v1.
 //
 // A span here is { traceId, spanId, parentSpanId, name, kind, startNs, endNs,
@@ -82,6 +83,62 @@ function span(s) {
     parts.push(len(15, Buffer.concat(status)));
   }
   return Buffer.concat(parts);
+}
+
+function readVarint(buf, at) {
+  let v = 0n;
+  for (let shift = 0n; shift < 70n; shift += 7n) {
+    if (at >= buf.length) throw new Error("truncated varint");
+    const b = buf[at++];
+    v |= BigInt(b & 0x7f) << shift;
+    if (b < 0x80) return [v, at];
+  }
+  throw new Error("varint longer than 10 bytes");
+}
+
+// The fields of one message, unknown ones included, as [field, wire, value].
+function readFields(buf) {
+  const out = [];
+  let at = 0;
+  while (at < buf.length) {
+    let t;
+    [t, at] = readVarint(buf, at);
+    const field = Number(t >> 3n);
+    const wire = Number(t & 7n);
+    if (wire === VARINT) {
+      let v;
+      [v, at] = readVarint(buf, at);
+      out.push([field, wire, v]);
+    } else if (wire === FIXED64 || wire === 5) {
+      const n = wire === FIXED64 ? 8 : 4;
+      if (at + n > buf.length) throw new Error("truncated fixed field");
+      out.push([field, wire, buf.subarray(at, (at += n))]);
+    } else if (wire === LEN) {
+      let n;
+      [n, at] = readVarint(buf, at);
+      if (at + Number(n) > buf.length) throw new Error("truncated field");
+      out.push([field, wire, buf.subarray(at, (at += Number(n)))]);
+    } else {
+      throw new Error(`wire type ${wire}`);
+    }
+  }
+  return out;
+}
+
+/** ExportTraceServiceResponse in the binary encoding: its partial_success
+ *  ({ rejectedSpans, errorMessage }), or null when the receiver sent none.
+ *  Throws on bytes that are not a protobuf message. */
+export function decodeExportTraceResponse(bytes) {
+  let partial = null;
+  for (const [field, wire, value] of readFields(Buffer.from(bytes))) {
+    if (field !== 1 || wire !== LEN) continue;
+    partial ??= { rejectedSpans: 0, errorMessage: "" };
+    for (const [f, w, v] of readFields(value)) {
+      if (f === 1 && w === VARINT) partial.rejectedSpans = Number(BigInt.asIntN(64, v));
+      if (f === 2 && w === LEN) partial.errorMessage = v.toString("utf8");
+    }
+  }
+  return partial;
 }
 
 /** The binary body of POST /v1/traces for

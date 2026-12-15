@@ -20,14 +20,18 @@
 // set is refused too.
 //
 // Network errors, timeouts, 5xx and 429 are retried; any other status is
-// final, and the page stays unshipped. A receiver can accept a page and still
-// reject spans of it (OTLP's partialSuccess): those are counted and reported,
-// not resent, since the same spans would be rejected again.
+// final, and the page stays unshipped. A redirect is not followed (it would
+// carry the key's header to another host, and a collector's on this host
+// would not stay there): it is final too. A receiver can accept a page and
+// still reject spans of it (OTLP's partial_success, in the binary or JSON
+// answer): those are counted and reported, not resent, since the same spans
+// would be rejected again. A 2xx answer that is neither encoding is final,
+// as which spans were taken is not known.
 
 import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
-import { encodeExportTraceRequest } from "./otlp_proto.js";
+import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
 import { groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
@@ -37,10 +41,29 @@ export function otlpWatermarkPath(dbPath) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The partial_success of a 2xx answer, from its JSON or binary encoding (by
+// content type; a body of neither is tried as both). Throws when the body is
+// neither, as then whether spans were rejected is not known.
+function partialSuccess(contentType, bytes) {
+  if (!bytes.length) return null;
+  const json = () => JSON.parse(bytes.toString("utf8"))?.partialSuccess ?? null;
+  if (/json/i.test(contentType ?? "")) return json();
+  try {
+    return decodeExportTraceResponse(bytes);
+  } catch (binary) {
+    if (/protobuf/i.test(contentType ?? "")) throw binary;
+    try {
+      return json();
+    } catch {
+      throw binary;
+    }
+  }
+}
+
 async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, requestTimeoutMs }) {
   for (let attempt = 0; ; attempt += 1) {
     let res;
-    let text = "";
+    let bytes = Buffer.alloc(0);
     let failure;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), requestTimeoutMs);
@@ -50,21 +73,27 @@ async function post({ url, headers, body, fetchImpl, maxRetries, retryBaseMs, re
         headers: { ...headers, "content-type": "application/x-protobuf" },
         body,
         signal: ctrl.signal,
+        redirect: "manual",
       });
-      text = await res.text();
+      bytes = Buffer.from(await res.arrayBuffer());
     } catch (e) {
       failure = { retryable: true, error: `OTLP receiver unreachable: ${e.message || e}` };
     } finally {
       clearTimeout(timer);
     }
+    const text = bytes.toString("utf8");
+    if (!failure && (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400))) {
+      const to = res.headers?.get?.("location");
+      return { ok: false, error: `OTLP receiver redirected (${res.status || "3xx"}${to ? ` to ${to}` : ""}); redirects are not followed, so nothing was sent` };
+    }
     if (!failure && res.status >= 200 && res.status < 300) {
-      let partial = null;
+      let partial;
       try {
-        partial = JSON.parse(text)?.partialSuccess ?? null;
-      } catch {
-        /* a protobuf or empty body: nothing said to be rejected */
+        partial = partialSuccess(res.headers?.get?.("content-type"), bytes);
+      } catch (e) {
+        return { ok: false, error: `OTLP receiver ${res.status}, but its answer is not an OTLP response (${e.message}), so which spans it took is not known` };
       }
-      return { ok: true, rejected: Number(partial?.rejectedSpans) || 0, message: partial?.errorMessage || null };
+      return { ok: true, rejected: Math.max(0, Number(partial?.rejectedSpans) || 0), message: partial?.errorMessage || null };
     }
     failure ??= {
       retryable: res.status >= 500 || res.status === 429,

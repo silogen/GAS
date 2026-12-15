@@ -8,6 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
 import {
   SplunkHecSink,
@@ -172,6 +173,30 @@ test("a rejected token is final: one request, then a drop", async () => {
     assert.match(sink.health().lastError, /HEC 403 code 4: Invalid token/);
   } finally {
     await sink.close();
+    await hec.close();
+  }
+});
+
+test("a redirect is final and not followed: the HEC it points at gets nothing", async () => {
+  const hec = await startFakeHec({ tokens: { [TOKEN]: { indexes: [INDEX] } } });
+  let asked = 0;
+  const redirector = createServer((req, res) => {
+    asked += 1;
+    req.resume();
+    res.writeHead(307, { location: `${hec.url}${req.url}` }).end();
+  });
+  await new Promise((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+  const sink = new SplunkHecSink({ url: `http://127.0.0.1:${redirector.address().port}`, token: TOKEN, index: INDEX, log: () => {}, ...FAST });
+  try {
+    sink.emit(sampleEvent());
+    await sink.flush();
+    assert.equal(asked, 1, "a redirect is not retried");
+    assert.equal(hec.eventRequests(), 0, "nor followed");
+    assert.equal(sink.ok(), false);
+    assert.match(sink.health().lastError, /HEC 307/);
+  } finally {
+    await sink.close();
+    await new Promise((resolve) => redirector.close(resolve));
     await hec.close();
   }
 });
