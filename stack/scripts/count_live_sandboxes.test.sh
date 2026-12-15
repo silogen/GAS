@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Invalid-negative for the leak check: empty/garbage must *not* become 0.
+# Invalid-negative for the leak check: empty/malformed input must *not* become 0.
 # Deliberately skip a real list JSON — the parser must fail the job.
 
 set -euo pipefail
@@ -38,8 +38,8 @@ out="$(printf 'no sandbox\n' | "${PY[@]}" 2>/tmp/count-live-err)"
 rc=$?
 err="$(cat /tmp/count-live-err)"
 set -e
-[ "$rc" -ne 0 ] || fail "garbage stdin rc=0"
-printf '%s' "$err" | grep -q 'unparseable' || fail "garbage message missing: $err"
+[ "$rc" -ne 0 ] || fail "malformed stdin rc=0"
+printf '%s' "$err" | grep -q 'unparseable' || fail "malformed-input message missing: $err"
 ok "unparseable list fails"
 
 rc=0

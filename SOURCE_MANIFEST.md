@@ -1,0 +1,111 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Source repository manifest
+
+What this repository contains, where each third-party part comes from, and what a release needs.
+Package-level detail (every npm package, Rust crate and Go module, with its version and license) is
+in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md); this file points to it rather than repeating
+it. Update this file in the same pull request as a change that adds a top-level folder, a binary, a
+media asset, a vendored file or a dependency.
+
+## 1. Application
+
+| | |
+|-|-|
+| Name | GAS (AMD Deskside Agent Gateway) |
+| Repository | [github.com/silogen/GAS](https://github.com/silogen/GAS) |
+| Version | Releases are git tags (`v0.1.0` is the first). This file describes the commit it is in. |
+| License | MIT ([`LICENSE`](./LICENSE)), Copyright © Advanced Micro Devices, Inc., or its affiliates |
+| Release contents | Each release's archive holds the tagged commit (`git archive`) and the built files under `prebuilt/` (section 4). The Linux release also publishes an SPDX SBOM of its archive (`gas-<version>-linux-x86_64.spdx.json`, made by Syft in `.github/workflows/release.yml`). |
+
+## 2. Files
+
+Every tracked file is first-party, MIT, with the AMD copyright and `SPDX-License-Identifier: MIT`
+header, except those listed in section 3 (third-party) and section 7 (files that cannot carry a header).
+
+| Path | What it is | In a release | Needed at run time |
+|------|------------|--------------|--------------------|
+| `install.sh` | Installer from a clone | Yes | Yes |
+| `stack/` | The product: gateway, broker, approver, sandbox and its Rust crates, catalogs, platform installers (`platforms/halo`, `platforms/windows`), Splunk app, scripts and demos | Yes | Yes, except `stack/demos/`, the `*.test.*` files and the e2e and demo scripts in `stack/scripts/` |
+| `README.md`, `SECURITY.md`, `THREAT_MODEL.md`, `ARCHITECTURE_SEATS.md`, `CAPABILITY_DEMO.md`, `THIRD_PARTY_NOTICES.md`, `SOURCE_MANIFEST.md`, `LICENSE` | Documentation and notices | Yes | No (documentation) |
+| `tests/` | Integration, admission and developer-journey tests | Yes | No, except `tests/router_test/config.yaml`, the optional router's default configuration |
+| `redteam/` | Red-team probes and scoring | Yes | No |
+| `experiments/` | Measurements and prototypes | Yes | No, except `experiments/windows_native/ovmm/`, the source of the Windows release's Go binaries (section 4) |
+| `.github/` | CI and release workflows | Yes | No (build and CI) |
+| `.agents/skills/`, `.claude/skills` (a link to it), `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `TESTING_TODO.md` | Contributor and coding-agent instructions | Yes | No (development) |
+| `.gitattributes`, `.gitignore`, `experiments/defenseclaw_judge/.gitignore` | Git configuration | Yes | No |
+
+**Internal-only content** (not required to run a release): `tests/` (except the file named above),
+`redteam/`, `experiments/` (except the folder named above), `stack/demos/`, `.github/`, `.agents/`,
+`.claude/`, the contributor files above, and the build files `stack/Makefile`,
+`stack/isolation_sandbox/Cargo.toml`, `Cargo.lock`, `stack/isolation_sandbox/guest/Containerfile` and
+the `build-*.sh` and `pack_release.sh` scripts. They are in the release archive because it is the
+tagged commit, unmodified.
+
+## 3. Third-party content in the repository
+
+| Content | Path | Original location | Version | License |
+|---------|------|-------------------|---------|---------|
+| DefenseClaw benchmark fixtures, schemas and security-suite corpora, unmodified | `tests/admission/defenseclaw/` | [cisco-ai-defense/defenseclaw](https://github.com/cisco-ai-defense/defenseclaw) | `be69263d` and `7dca866a` ([`provenance.yaml`](./tests/admission/defenseclaw/provenance.yaml)); each file pinned in `SHA256SUMS` and checked in CI | Apache-2.0, with its `LICENSE` and `NOTICE` beside it |
+| One record in `fixtures/firewall-trust-expansion-chain-v1.jsonl` | `tests/admission/defenseclaw/fixtures/` | [neur26anonsub/ctrldataset2026](https://huggingface.co/datasets/neur26anonsub/ctrldataset2026) | `6c72cf19` | CC-BY-4.0 |
+| Two records in `fixtures/actionfacts-chain-identity-v1.jsonl` | `tests/admission/defenseclaw/fixtures/` | [eval-aware/linuxarena-trajectories](https://huggingface.co/datasets/eval-aware/linuxarena-trajectories) | `45641faf` | MIT |
+| SWE-bench task `pallets__flask-5014` | `tests/agent_harness_integrations/claude_code/task/instance.json` | [SWE-bench](https://github.com/SWE-bench/SWE-bench), patches from [pallets/flask](https://github.com/pallets/flask) | The task's pinned commit, in the file | SWE-bench: MIT. Flask: BSD-3-Clause. |
+
+No other third-party source is copied into the repository.
+
+## 4. Binaries
+
+**In the repository:** none. The only non-text files are the two images in section 6.
+
+**In the release archives**, built in CI. Source, version and license of each are in
+[`THIRD_PARTY_NOTICES.md`, section 2](./THIRD_PARTY_NOTICES.md#2-in-the-release-archives).
+
+| Binary | Archive | Built from |
+|--------|---------|------------|
+| `prebuilt/axis/{axis,axisd,axis-seccomp-launcher,axis-netns-helper}` | Linux | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` (`stack/platforms/halo/versions.env`); Apache-2.0 |
+| `prebuilt/microvm/firecracker` | Linux | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION`; Apache-2.0 |
+| `prebuilt/microvm/vmlinux`; `vmlinux-6.18` | Linux; Windows | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, unmodified source, configured by `stack/isolation_sandbox/guest/kernel-config.fragment`; GPL-2.0-only |
+| `prebuilt/microvm/rootfs.ext4`; `rootfs.ext4` | Linux; Windows | Ubuntu 24.04 packages, AXIS, and this repository's `guest/` files and Rust binaries (`stack/isolation_sandbox/guest/Containerfile`); each package's own license |
+| `workspace.ext4` | Windows | An empty ext4 file system made by `stack/platforms/windows/pack_release.sh`; no third-party content |
+| `stack/isolation_sandbox/target/release/{sandbox-helper,axis-channel,libaxis_channel.so,sandbox-runner}` | Linux | This repository (`stack/isolation_sandbox/`); MIT, with the crates in `Cargo.lock` |
+| `openvmm.exe` | Windows | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`, pinned by sha256 in `.github/workflows/windows-release.yml`; MIT |
+| `ovmm-helper.exe`, `console-interrupt.exe` | Windows | This repository (`experiments/windows_native/ovmm/`); MIT, with the modules in `go.sum` |
+
+## 5. Dependencies
+
+| Kind | Declared in | Resolved in (name, version, location) | Licenses |
+|------|-------------|---------------------------------------|----------|
+| npm packages, including those `npm ci` pulls at install time | `stack/package.json` | `stack/package-lock.json` (registry.npmjs.org) | [Notices, section 3](./THIRD_PARTY_NOTICES.md#3-installed-on-the-users-machine) |
+| Prebuilt native libraries pulled by `better-sqlite3` and `onnxruntime-node` at install time | their npm packages' install scripts | `better-sqlite3`: its GitHub release for the locked version (`prebuild-install`). `onnxruntime-node`: NuGet, when it needs a build its package does not include | MIT |
+| Rust crates | `stack/isolation_sandbox/Cargo.toml` and `crates/*/Cargo.toml` | `stack/isolation_sandbox/Cargo.lock` (crates.io) | [Notices, section 2](./THIRD_PARTY_NOTICES.md#2-in-the-release-archives) |
+| Go modules | `experiments/windows_native/ovmm/go.mod` | `experiments/windows_native/ovmm/go.sum` (proxy.golang.org) | [Notices, section 2](./THIRD_PARTY_NOTICES.md#2-in-the-release-archives) |
+| Components the installers download (Node.js and nvm, DefenseClaw, Claude Code, Go, AXIS, Firecracker, the guest kernel, Lemonade, the optional vLLM Semantic Router, `huggingface_hub` and router models) | `stack/platforms/halo/versions.env`, `stack/platforms/windows/versions.json` and the scripts named in the notices | the same files: each component's version or commit, download location and, where pinned, sha256 | [Notices, section 3](./THIRD_PARTY_NOTICES.md#3-installed-on-the-users-machine) |
+| Development and CI tools (not shipped) | `.github/workflows/` | the same files | [Notices, section 4](./THIRD_PARTY_NOTICES.md#4-development-and-ci-only) |
+
+## 6. Media assets
+
+| File | Origin | License |
+|------|--------|---------|
+| `stack/assets/architecture.png` | Drawn by `stack/assets/make_architecture.py` (this repository) with Matplotlib; no third-party artwork, icons or logos | MIT |
+| `experiments/gpu_telemetry/results/20261008T180721Z/timeline.png` | The chart `experiments/gpu_telemetry/analyze.mjs` draws as `timeline.svg` (900 × 698) from AMD's own measurement run, saved as PNG; no third-party artwork, icons or logos | MIT |
+
+No other image, font, audio or video file is in the repository.
+
+## 7. Files that cannot carry a header
+
+These are first-party (MIT, under the root `LICENSE`) unless section 3 says otherwise. They have no
+header because the format has no comments or because their bytes are compared exactly.
+
+| Files | Why |
+|-------|-----|
+| `*.json`, `*.jsonl` | JSON has no comment syntax |
+| `stack/catalog/*.digest` | One-line `sha256:` pins, read as the whole file |
+| `stack/isolation_sandbox/Cargo.lock`, `experiments/windows_native/ovmm/go.sum` | Generated by Cargo and Go |
+| `experiments/windows_native/ovmm/guest/testdata/term_filter_golden.txt` | Expected test output, compared byte for byte |
+| `tests/admission/defenseclaw/` (section 3) | Third-party, kept unmodified and pinned by `SHA256SUMS` |
+| `.claude/skills` | A symbolic link to `.agents/skills` |
+| `LICENSE` | The license itself |

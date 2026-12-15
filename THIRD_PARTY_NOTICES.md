@@ -9,7 +9,8 @@ SPDX-License-Identifier: MIT
 GAS is released under the MIT License ([`LICENSE`](./LICENSE)). It uses, bundles or installs the
 third-party software and data listed here, each under its own license. This file says what each one
 is, how it reaches a user, and under which license. It does not reproduce the license texts or
-NOTICE files; those are in the package or repository named.
+NOTICE files; those are in the package or repository named. [`SOURCE_MANIFEST.md`](./SOURCE_MANIFEST.md)
+maps every file in the repository and every binary in a release.
 
 | Section | How it reaches a user |
 |---------|-----------------------|
@@ -31,9 +32,12 @@ same pull request as a change to those files.
 | Two records in `fixtures/actionfacts-chain-identity-v1.jsonl`, adapted by DefenseClaw | `tests/admission/defenseclaw/fixtures/` | [eval-aware/linuxarena-trajectories](https://huggingface.co/datasets/eval-aware/linuxarena-trajectories) @ `45641faf` | MIT |
 | SWE-bench task `pallets__flask-5014`: problem statement, test lists, and Flask's test and fix patches | `tests/agent_harness_integrations/claude_code/task/instance.json` | [SWE-bench](https://github.com/SWE-bench/SWE-bench); the patches are from [pallets/flask](https://github.com/pallets/flask) | SWE-bench: MIT. Flask: BSD-3-Clause. |
 
-`tests/admission/defenseclaw/datasets.lock.json` also names about 80 datasets that are **not** in
-this repository. They are marked `download-only` or `aggregate-only`, and GAS does not download them.
-Their entries are metadata only.
+DefenseClaw's own catalog of external datasets (`benchmarks/datasets.lock.json`) is **not** vendored:
+nothing in GAS reads it, and GAS downloads none of the datasets it names.
+
+The vendored `NOTICE` is DefenseClaw's notice for its whole project, kept unmodified as Apache-2.0
+section 4(d) requires. The software it lists, including the NVIDIA OpenShell Go SDK, is inside
+DefenseClaw's own binaries, which GAS does not ship (section 3); none of it is in this repository.
 
 ## 2. In the release archives
 

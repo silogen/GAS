@@ -162,10 +162,10 @@ func TestTerminalOnlyTheRunnerAnsweringTheWaitingStartIsTheTerminal(t *testing.T
 			t.Errorf("hello %v was kept", hello)
 		}
 	}
-	garbage, _ := net.Dial("unix", path)
-	garbage.Write([]byte(`{"version":2}` + "\n"))
-	if !closedConn(garbage) {
-		t.Error("garbage was kept")
+	malformed, _ := net.Dial("unix", path)
+	malformed.Write([]byte(`{"version":2}` + "\n"))
+	if !closedConn(malformed) {
+		t.Error("the malformed connection was kept")
 	}
 	extra, _ := net.Dial("unix", path)
 	extra.Write([]byte(`{"version":2,"token":"secret","request_id":"r1","uid":0}` + "\n"))

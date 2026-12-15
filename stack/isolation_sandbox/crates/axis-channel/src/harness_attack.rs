@@ -591,7 +591,7 @@ mod tests {
         let open = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nrest";
         assert_eq!(complete_response(open, false).unwrap(), None);
         assert_eq!(complete_response(open, true).unwrap(), Some((200, b"rest".to_vec())));
-        assert!(complete_response(b"garbage\r\n\r\n", true).is_err());
+        assert!(complete_response(b"malformed\r\n\r\n", true).is_err());
     }
 
     #[test]
