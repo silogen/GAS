@@ -451,8 +451,8 @@ This two-process seam is locked at the code level by
 | `SPLUNK_AO_REALM` | _(unset)_ | Splunk Observability Cloud; spans go to `https://ingest.<realm>.observability.splunkcloud.com/v2/trace/otlp` |
 | `SPLUNK_AO_API_KEY_FILE` | _(unset)_ | file holding the API key, sent as `Splunk-AO-API-Key` (never the key itself) |
 | `SPLUNK_AO_O11Y_TOKEN_FILE` | _(unset)_ | file holding an Observability Cloud token, sent as `X-SF-Token` |
-| `SPLUNK_AO_PROJECT`, `SPLUNK_AO_AGENT_STREAM` | _(unset)_ | sent as `project` and `agentstream`; both required |
-| `SPLUNK_AO_VIA_COLLECTOR` | `0` | `1`: `SPLUNK_AO_OTLP_URL` is the Splunk OpenTelemetry Collector on this host (`platforms/halo/install_collector.sh`), which holds the key and adds `project` and `agentstream`; the key file and those two are then not needed, and a URL off this host is refused |
+| `SPLUNK_AO_PROJECT`, `SPLUNK_AO_AGENT_STREAM` | _(unset)_ | sent as `project` and `logstream`; both required |
+| `SPLUNK_AO_VIA_COLLECTOR` | `0` | `1`: `SPLUNK_AO_OTLP_URL` is the Splunk OpenTelemetry Collector on this host (`platforms/halo/install_collector.sh`), which holds the key and adds `project` and `logstream`; the key file and those two are then not needed, and a URL off this host is refused |
 | `SPLUNK_AO_LAYERS` | `all` | the layers of the record to send, as `SPLUNK_SHIP_LAYERS` |
 | `SPLUNK_AO_SPANS` | `genai` | `genai`: only the span types Agent Observability documents (the turn's agent span, model calls, tool calls); `all`: also every other traced row (results, turn ends, sessions, the authority layer) as a workflow span. Changing it for a ledger already shipped is refused (TELEMETRY_CONTRACT §14) |
 

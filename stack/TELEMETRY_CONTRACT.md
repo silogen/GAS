@@ -2850,7 +2850,8 @@ ledger, which stays the record.
   `SPLUNK_AO_REALM`'s `https://ingest.<realm>.observability.splunkcloud.com/v2/trace/otlp`.
   The key from a file: `SPLUNK_AO_API_KEY_FILE` (header `Splunk-AO-API-Key`)
   or `SPLUNK_AO_O11Y_TOKEN_FILE` (`X-SF-Token`). `SPLUNK_AO_PROJECT` and
-  `SPLUNK_AO_AGENT_STREAM` go as `project` and `agentstream`.
+  `SPLUNK_AO_AGENT_STREAM` go as `project` and `logstream`, the headers Agent
+  Observability routes by.
 - **Through the Splunk OpenTelemetry Collector.** `platforms/halo/install_collector.sh`
   runs the collector on `127.0.0.1` and a timer that runs `ship_otlp.mjs` as
   `gas-broker` with `SPLUNK_AO_VIA_COLLECTOR=1` and `SPLUNK_AO_OTLP_URL` on

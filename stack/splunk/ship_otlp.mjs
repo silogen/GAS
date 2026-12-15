@@ -20,7 +20,7 @@
 //   SPLUNK_AO_API_KEY_FILE     sent as Splunk-AO-API-Key
 //   SPLUNK_AO_O11Y_TOKEN_FILE  sent as X-SF-Token (Observability Cloud)
 // SPLUNK_AO_PROJECT and SPLUNK_AO_AGENT_STREAM are sent as `project` and
-// `agentstream`. SPLUNK_AO_VIA_COLLECTOR=1: SPLUNK_AO_OTLP_URL is an
+// `logstream`, the headers Agent Observability routes by. SPLUNK_AO_VIA_COLLECTOR=1: SPLUNK_AO_OTLP_URL is an
 // OpenTelemetry Collector on this host (platforms/halo/install_collector.sh),
 // which holds the key and adds those headers itself, so none of the three is
 // needed here; a URL off this host is refused. SPLUNK_AO_LAYERS: the layers of the record to send
@@ -74,7 +74,7 @@ for (const [name, header] of keys) {
 if (!viaCollector && !keys.some(([name]) => env[name])) {
   problems.push("set SPLUNK_AO_API_KEY_FILE or SPLUNK_AO_O11Y_TOKEN_FILE; the key is read from a file, never from the environment");
 }
-for (const [name, header] of [["SPLUNK_AO_PROJECT", "project"], ["SPLUNK_AO_AGENT_STREAM", "agentstream"]]) {
+for (const [name, header] of [["SPLUNK_AO_PROJECT", "project"], ["SPLUNK_AO_AGENT_STREAM", "logstream"]]) {
   if (env[name]) headers[header] = env[name];
   else if (!viaCollector) problems.push(`${name} is not set`);
 }

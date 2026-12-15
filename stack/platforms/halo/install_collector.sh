@@ -124,7 +124,7 @@ case "$TARGET" in
     ENDPOINT="${SPLUNK_AO_CONSOLE_URL%/}/otel/v1/traces"
     HEADERS="      Splunk-AO-API-Key: \${file:$ETC/splunk.token}
       project: $SPLUNK_AO_PROJECT
-      agentstream: $SPLUNK_AO_AGENT_STREAM" ;;
+      logstream: $SPLUNK_AO_AGENT_STREAM" ;;
   otlp)
     url_ok "${COLLECTOR_OTLP_URL:-}" || die "set COLLECTOR_OTLP_URL to an http(s) traces URL"
     ENDPOINT="$COLLECTOR_OTLP_URL"

@@ -147,7 +147,7 @@ async function fixture() {
   const rx = await receiver();
   return {
     dir, rx, dbPath: join(dir, "audit.db"),
-    otlp: { url: rx.url, headers: { "splunk-ao-api-key": "k", project: "gas", agentstream: "desk" } },
+    otlp: { url: rx.url, headers: { "splunk-ao-api-key": "k", project: "gas", logstream: "desk" } },
     cleanup: async () => {
       await rx.close();
       await rm(dir, { recursive: true, force: true });
@@ -256,7 +256,7 @@ test("every traced row reaches the receiver as protobuf with the key, project an
     for (const r of rx.got) {
       assert.equal(r.url, "/otel/v1/traces");
       assert.equal(r.headers["content-type"], "application/x-protobuf");
-      assert.deepEqual([r.headers["splunk-ao-api-key"], r.headers.project, r.headers.agentstream], ["k", "gas", "desk"]);
+      assert.deepEqual([r.headers["splunk-ao-api-key"], r.headers.project, r.headers.logstream], ["k", "gas", "desk"]);
     }
     const spans = rx.spans();
     assert.deepEqual(spans.map((s) => s.attributes["gas.ledger.row"]).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 9]);
@@ -412,7 +412,7 @@ test("through a collector on this host, ship_otlp.mjs needs no key, project or a
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stderr, /sent 3 span\(s\)/);
     const { headers } = rx.got.at(-1);
-    assert.deepEqual([headers["splunk-ao-api-key"], headers["x-sf-token"], headers.project, headers.agentstream], [undefined, undefined, undefined, undefined],
+    assert.deepEqual([headers["splunk-ao-api-key"], headers["x-sf-token"], headers.project, headers.logstream, headers.agentstream], [undefined, undefined, undefined, undefined, undefined],
       "the collector adds them");
   } finally {
     await cleanup();
