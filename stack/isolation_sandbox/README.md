@@ -41,8 +41,13 @@ against the broker's one-use receipt, independently of its directory.
 The other two modes require high-assurance Firecracker, broker receipts and
 lease limits. Neither supports the staged view or services. `per_lease` starts
 one `setpriv … axis run --policy <P> -- sandbox-runner --lease-supervisor`
-per lease in a dedicated cgroup. Private pipes carry commands; the guest
-checks the immutable binding and removes command descendants between calls.
+per lease in a dedicated cgroup. The pinned native Linux AXIS launcher writes
+its `started, pid=` line to the same pipe as the supervisor's `Ready` frame.
+Either can arrive first. The guest waits for both, checks that their PIDs
+match and verifies cgroup membership before sending the first command.
+A different launcher or log format that does not provide this handshake
+fails startup. Private pipes carry commands; the guest checks the immutable
+binding and removes command descendants between calls.
 Release stops and reaps the supervisor before export. A dead supervisor,
 broken protocol or unverified cleanup prevents reuse and export. `none` skips
 the AXIS probe and runs commands through the same privilege drop, cgroup and

@@ -80,6 +80,17 @@ if [ -e "$root/bad-ipc" ]; then echo not-json; exit 1; fi
 [ "$1" = run ] && [ "$2" = --policy ] && [ -r "$3" ] && [ "$4" = -- ] || exit 5
 shift 4
 if [ "${{2-}}" = --lease-supervisor ]; then
+  if [ -e "$root/ready-first" ]; then
+    printf '{{"kind":"ready","pid":%s}}\n' "$$"
+    printf 'INFO axis_sandbox::linux: sandbox test started, pid=%s\n' "$$"
+    read -r request
+    echo '{{"kind":"finished","sequence":1,"result":{{"Ok":{{"exit_code":0,"stdout":[111,107],"stderr":[]}}}}}}'
+    read -r request
+    exit 1
+  fi
+  pid=$$
+  if [ -e "$root/mismatched-pid" ]; then pid=1; fi
+  printf 'INFO axis_sandbox::linux: sandbox test started, pid=%s\n' "$pid"
   shift
   exec '{}' "$@"
 fi
@@ -159,6 +170,22 @@ async fn axis_mode_two_calls_start_twice_once_or_never_and_every_call_runs() {
         assert_eq!(g.starts().len(), (first + next) as usize);
         assert!(matches!(g.send(g.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
     }
+}
+
+#[tokio::test]
+async fn axis_mode_ready_before_axis_start_is_not_invalid_supervisor_ipc() {
+    let mut guest = Guest::new(AxisMode::PerLease).await;
+    fs::write(guest.root.join("ready-first"), "").unwrap();
+    assert_eq!(guest.exec("L1", "printf ok", 1).await, "ok");
+    assert!(matches!(guest.send(guest.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
+}
+
+#[tokio::test]
+async fn axis_mode_mismatched_startup_pid_refuses_before_command() {
+    let mut guest = Guest::new(AxisMode::PerLease).await;
+    fs::write(guest.root.join("mismatched-pid"), "").unwrap();
+    guest.refused(guest.request("L1", "touch unexpected"), "poison").await;
+    assert!(!guest.root.join("workspace/L1/unexpected").exists());
 }
 
 #[tokio::test]

@@ -180,8 +180,38 @@ impl Supervisor {
     }
 
     async fn ready(&mut self) -> Result<(), RunnerError> {
-        let Response::Ready { pid } = self.read(LOG_LIMIT).await? else {
-            return Err(refuse("expected supervisor readiness"));
+        // Native AXIS logs its child's PID on stdout *after* spawning it and
+        // installing the parent guard. The child can write Ready first. Drain
+        // both before sampling the group or sending the first command.
+        let mut started = None;
+        let mut ready = None;
+        let pid = loop {
+            let frame = self.read_line(LOG_LIMIT).await?;
+            let text = String::from_utf8_lossy(&frame);
+            if text.starts_with('{') {
+                let Ok(Response::Ready { pid }) = serde_json::from_slice(&frame) else {
+                    return Err(refuse("expected supervisor readiness"));
+                };
+                if ready.replace(pid).is_some() {
+                    return Err(refuse("duplicate supervisor readiness"));
+                }
+            } else if text.contains("axis_sandbox::") || text.contains("axis_proxy::") || text.starts_with("AXIS:") {
+                record_log(&mut self.logs, &frame)?;
+                if let Some((prefix, value)) = text.rsplit_once(" started, pid=") {
+                    let pid = value.parse::<i32>().map_err(|_| refuse("invalid AXIS startup pid"))?;
+                    if !prefix.contains("axis_sandbox::linux") || started.replace(pid).is_some() {
+                        return Err(refuse("unexpected AXIS startup banner"));
+                    }
+                }
+            } else {
+                return Err(refuse("invalid supervisor IPC"));
+            }
+            if let (Some(axis_pid), Some(pid)) = (started, ready) {
+                if axis_pid != pid {
+                    return Err(refuse("AXIS and supervisor startup pids differ"));
+                }
+                break pid;
+            }
         };
         self.trusted = members(&self.group)?;
         let wrapper = self.child.id().and_then(|pid| i32::try_from(pid).ok()).ok_or_else(|| refuse("AXIS exited"))?;
@@ -198,32 +228,21 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Only the AXIS startup banner may precede the first frame. Keep both
-    /// streams bounded and refuse degradation before admitting a command.
-    async fn read(&mut self, limit: usize) -> Result<Response, RunnerError> {
+    /// Keep the same pending line read across diagnostic writes.
+    async fn read_line(&mut self, limit: usize) -> Result<Vec<u8>, RunnerError> {
         let mut buf = [0; 4096];
+        let line = read_json_line(&mut self.rx, limit);
+        tokio::pin!(line);
         loop {
-            let line = read_json_line(&mut self.rx, limit);
-            tokio::pin!(line);
-            let frame = loop {
-                tokio::select! {
-                    biased;
-                    n = self.stderr.read(&mut buf) => {
-                        let n = n.map_err(io_error)?;
-                        if n == 0 { return Err(refuse("supervisor diagnostic pipe closed")); }
-                        record_log(&mut self.logs, &buf[..n])?;
-                    }
-                    result = &mut line => break result.map_err(io_error)?,
+            tokio::select! {
+                biased;
+                n = self.stderr.read(&mut buf) => {
+                    let n = n.map_err(io_error)?;
+                    if n == 0 { return Err(refuse("supervisor diagnostic pipe closed")); }
+                    record_log(&mut self.logs, &buf[..n])?;
                 }
-            };
-            if self.sequence == 0 {
-                let text = String::from_utf8_lossy(&frame);
-                if text.contains("axis_sandbox::") || text.contains("axis_proxy::") || text.starts_with("AXIS:") {
-                    record_log(&mut self.logs, &frame)?;
-                    continue;
-                }
+                result = &mut line => return result.map_err(io_error),
             }
-            return serde_json::from_slice(&frame).map_err(|_| refuse("invalid supervisor IPC"));
         }
     }
 
@@ -237,7 +256,8 @@ impl Supervisor {
         let cmd = Command { sequence: self.sequence, argv, env, timeout_ms, max_output };
         let exchange = async {
             write_frame(&mut self.tx, &cmd).await?;
-            self.read(max_output.saturating_mul(4).saturating_add(LOG_LIMIT)).await
+            let frame = self.read_line(max_output.saturating_mul(4).saturating_add(LOG_LIMIT)).await?;
+            serde_json::from_slice(&frame).map_err(|_| refuse("invalid supervisor IPC"))
         };
         let response = timeout(Duration::from_millis(timeout_ms) + IPC_GRACE, exchange).await
             .map_err(|_| refuse("supervisor IPC deadline"))??;
