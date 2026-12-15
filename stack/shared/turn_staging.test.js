@@ -190,6 +190,29 @@ test("a release's guard runs under the work's lock on the staging it publishes; 
   assert.equal(store.release(st.id, { guard: () => null }).outcome, "released");
 });
 
+test("a guard that allows the staging, then refuses when asked again, publishes nothing", async (t) => {
+  const { dir, lease, store } = world(t);
+  const l1 = lease("l1", { "a.txt": "a\n" });
+  store.initHead(l1);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(l1);
+  write(l1, "a.txt", "later\n");
+  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  const seen = [];
+  const refused = store.release(st.id, {
+    guard: (state) => {
+      seen.push({ locked: existsSync(join(dir, "state.staging", "w1", "lock")), files: store.changes(state) });
+      return seen.length === 1 ? null : { not_live: "agent", revoked: ["l1"] };
+    },
+  });
+  assert.deepEqual(seen, [
+    { locked: true, files: ["a.txt"] },
+    { locked: true, files: ["a.txt"] },
+  ]);
+  assert.deepEqual([refused.outcome, refused.not_live, refused.revoked], ["lease_revoked", "agent", ["l1"]]);
+  assert.equal(store.head().generation, 0, "the second read is the one immediately before the head moves");
+});
+
 test("a restore's change is attributed to the restoring lease and to the lease whose backup it was", async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n" });

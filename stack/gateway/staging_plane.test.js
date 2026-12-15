@@ -920,6 +920,23 @@ test("whether a lease is live is read under the work's lock, on the staging the 
   assert.deepEqual(reads.filter(([, locked]) => !locked), [], "none before the lock");
 });
 
+test("a stop recorded while the release holds the lock, after its first liveness read, refuses the publish", async (t) => {
+  const w = await committedWorld(t, { parents: { D: "R1" } });
+  const lock = join(`${w.stateRoot}.staging`, "w1", "lock");
+  let lockedReads = 0;
+  w.dead.has = () => {
+    if (!existsSync(lock)) return false;
+    lockedReads += 1;
+    // The first pass (the turn, the work, the lease above D) still sees the agent live.
+    if (lockedReads > 3) w.revoke("R1");
+    return false;
+  };
+  assert.match(await w.plane.release("TURN"), /^release_refused: lease_revoked: the agent that made these changes was revoked/);
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.ok(lockedReads > 3, "liveness was read again before the head moved");
+  assert.deepEqual(refusals(w).map((r) => r.slice(2)), [["agent", ["D"]]]);
+});
+
 test("a turn's end revokes its own leases; its staging still lands by the developer", async (t) => {
   const w = await committedWorld(t);
   w.revoke("D");
@@ -939,6 +956,23 @@ test("an approval decided after the agent was stopped lands nothing, and the age
   assert.equal(w.plane.head("w1").generation, 0);
   assert.match(w.plane.tell(""), /was approved, but the agent that made its changes was revoked meanwhile \(lease_revoked\): nothing was released/);
   assert.deepEqual(refusals(w).at(-1), ["agent", "lease_revoked", "agent", ["D"]]);
+});
+
+test("an approval whose release is stopped while it holds the lock lands nothing", async (t) => {
+  const w = await markedWorld(t, { parents: { D: "R1" } });
+  assert.match(await w.plane.release("TURN"), /^awaiting_approval:/);
+  const lock = join(`${w.stateRoot}.staging`, "w1", "lock");
+  let lockedReads = 0;
+  w.dead.has = () => {
+    if (!existsSync(lock)) return false;
+    lockedReads += 1;
+    if (lockedReads > 3) w.revoke("R1");
+    return false;
+  };
+  const r = w.asked[0].decide({ decision: "approved", approver: "alice", decided_at: 5 });
+  assert.equal(r.outcome, "lease_revoked");
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.ok(lockedReads > 3, "the approved publish read liveness again under the lock");
 });
 
 test("a hold sends every release to an approver alone; the developer's approval lands nothing", async (t) => {

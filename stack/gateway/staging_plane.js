@@ -63,8 +63,9 @@
 // accounts for counts as not live. A restore keeps the lease whose backup it
 // puts back beside the restoring one, so both are checked, and a backup whose
 // lease was minted under one no longer live is not restored. The check runs
-// under the work's lock, on the staging the release publishes, with nothing
-// between it and the publish: a revoke the ledger has before it refuses the
+// under the work's lock, on the staging the release publishes: once before
+// the release is asked or refused, and again with nothing between it and the
+// publish. A revoke the ledger has before that second read refuses the
 // release, and one it records after comes after the release.
 //
 // A pull's kept files are diverged (kept): the door's status lists them.

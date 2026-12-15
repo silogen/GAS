@@ -726,16 +726,23 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * `approvedUnder`: the hold_id it was approved under by an approver, which
    * it needs while the work is on hold. Released, it also gives
    * `attribution`, each file's commit. `guard`, run under the lock on the
-   * staging as it is then, with nothing between it and the publish that
-   * could let another step in, refuses it (lease_revoked) when it returns a
-   * reason ({ not_live, revoked }).
+   * staging this release would publish. It is asked before any other
+   * decision, and again once the head to publish is in hand, with nothing
+   * between that read and the publish. A reason ({ not_live, revoked })
+   * refuses it (lease_revoked) and publishes nothing: a revoke the ledger
+   * has before that second read refuses the release, and one it records
+   * after comes after the release.
    */
   function release(id, { taint = null, approved = null, approvedUnder = null, guard = null } = {}) {
     return withLock(() => {
       const state = get(id);
       if (!state) return { outcome: "no_staging" };
-      const refused = guard?.(state) ?? null;
-      if (refused) return { outcome: "lease_revoked", ...refused, files: changes(state) };
+      const refusedNow = () => {
+        const refused = guard?.(state) ?? null;
+        return refused ? { outcome: "lease_revoked", ...refused, files: changes(state) } : null;
+      };
+      const early = refusedNow();
+      if (early) return early;
       const changed = changes(state);
       if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
@@ -771,6 +778,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
       for (const [rel, f] of Object.entries(files)) {
         if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
       }
+      // The publication itself. The staging `guard` sees is the one whose
+      // changed paths are copied onto the head just below.
+      const atPublish = refusedNow();
+      if (atPublish) return atPublish;
       const generation = h.generation + 1;
       publish({
         ...h,
