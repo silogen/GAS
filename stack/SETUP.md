@@ -124,7 +124,11 @@ the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
 `/etc/gas/otelcol/splunk.token`, and a timer that runs `ship_otlp.mjs` every
 30 seconds as `gas-broker` (`SHIP_INTERVAL`, `SPLUNK_AO_SPANS`,
 `SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
-a private home. `--remove` takes it out and keeps the watermark.
+a private home, with a `NODE` that `gas-broker` can run and that the
+checkout's `node_modules` were built for: it refuses one that cannot open the
+ledger with them. The collector's binary goes in `/usr/local/lib/gas-otelcol`,
+not `/opt/gas`, so a desk upgrade (which replaces `/opt/gas`) leaves it
+running. `--remove` takes it out and keeps the watermark.
 
 The same script installs the HEC copy when asked, and leaves it off
 otherwise: `GAS_SPLUNK_HEC=collector` sends it through the collector (its HEC

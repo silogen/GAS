@@ -35,7 +35,9 @@
 #
 # Creates:
 #   user  gas-otelcol (no login) runs the collector
-#   /opt/gas/otelcol/otelcol-<version>  the release binary, sha256 pinned in versions.env
+#   /usr/local/lib/gas-otelcol/otelcol-<version>  the release binary, sha256
+#                                       pinned in versions.env; outside /opt/gas,
+#                                       which a desk upgrade replaces whole
 #   /etc/gas/otelcol/collector.yaml     root:gas-otelcol 0640
 #   /etc/gas/otelcol/splunk.token       root:gas-otelcol 0640, the key without its line end
 #   systemd units gas-otelcol.service, gas-ship-otlp.service and gas-ship-otlp.timer
@@ -74,7 +76,8 @@ source "$HALO_DIR/versions.env"
 say(){ printf '\n\033[1;36m[collector]\033[0m %s\n' "$*"; }
 die(){ echo "FATAL: $*" >&2; exit 2; }
 
-OPT=/opt/gas/otelcol
+OPT=/usr/local/lib/gas-otelcol
+OLD_OPT=/opt/gas/otelcol
 ETC=/etc/gas/otelcol
 HEC_ETC=/etc/gas/ship-hec
 UNITS=/etc/systemd/system
@@ -89,7 +92,7 @@ if [ "${1:-}" = "--remove" ]; then
   systemctl disable --now gas-ship-otlp.timer gas-ship-otlp.service gas-otelcol.service 2>/dev/null || true
   rm -f "$UNITS/gas-ship-otlp.timer" "$UNITS/gas-ship-otlp.service" "$UNITS/gas-otelcol.service"
   systemctl daemon-reload
-  rm -rf "$ETC" "$OPT"
+  rm -rf "$ETC" "$OPT" "$OLD_OPT"
   echo "removed the collector and the timers; the watermarks beside the ledger are kept, so a reinstall resumes from them"
   exit 0
 fi
@@ -158,6 +161,13 @@ id gas-broker >/dev/null 2>&1 || die "no gas-broker user: install the broker fir
 [ -n "$NODE" ] && [ -x "$NODE" ] || die "no node: set NODE to the node binary gas-broker should run"
 sudo -u gas-broker test -x "$NODE" || die "gas-broker cannot run $NODE: set NODE to one outside a private home"
 sudo -u gas-broker test -r "$STACK/splunk/ship_otlp.mjs" || die "gas-broker cannot read $STACK: install from a checkout outside a private home"
+# The shipper opens the ledger with this checkout's better-sqlite3, built for
+# one node ABI: a node of another refuses it at every tick, not here.
+(cd "$STACK" && sudo -u gas-broker "$NODE" --input-type=module -e '
+  import Database from "better-sqlite3";
+  new Database(process.argv[1], { readonly: true, fileMustExist: true }).close();
+' "$DB") >/dev/null 2>&1 \
+  || die "gas-broker cannot open $DB with $NODE ($("$NODE" --version 2>/dev/null), ABI $("$NODE" -p process.versions.modules 2>/dev/null)) and $STACK's better-sqlite3: set NODE to the node its node_modules were built with, outside a private home"
 ports=("$PORT" "$HEALTH_PORT" "$METRICS_PORT")
 [ "$HEC" = collector ] && ports+=("$HEC_PORT")
 for p in "${ports[@]}"; do
@@ -173,7 +183,7 @@ case "$(uname -m)" in
   *) die "no collector release for $(uname -m)" ;;
 esac
 BIN="$OPT/otelcol-$OTELCOL_VERSION"
-install -d -o root -g root -m 0755 /opt/gas "$OPT"
+install -d -o root -g root -m 0755 "$OPT"
 if [ ! -x "$BIN" ] || [ "$(sha256sum "$BIN" | cut -d' ' -f1)" != "$want" ]; then
   tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp/$asset" "$OTELCOL_RELEASES/download/v$OTELCOL_VERSION/$asset"
@@ -387,6 +397,7 @@ systemctl restart gas-otelcol.service
 for _ in $(seq 1 30); do curl -fsS -m 2 "http://127.0.0.1:$HEALTH_PORT/" >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS -m 2 "http://127.0.0.1:$HEALTH_PORT/" >/dev/null 2>&1 \
   || { journalctl -u gas-otelcol.service -n 30 --no-pager; die "the collector did not become healthy"; }
+rm -rf "$OLD_OPT"
 WM="$DB.splunk-ao-shipped"
 [ -f "$WM" ] && echo "watermark $WM: $(cat "$WM") (ship_otlp refuses another span set or layers than it names)"
 systemctl start gas-ship-otlp.service || true

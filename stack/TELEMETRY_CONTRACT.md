@@ -3169,7 +3169,8 @@ ledger, which stays the record.
 - **Through the Splunk OpenTelemetry Collector.** `platforms/halo/install_collector.sh`
   runs the collector on `127.0.0.1` and a timer that runs `ship_otlp.mjs` as
   `gas-broker` with `SPLUNK_AO_VIA_COLLECTOR=1` and `SPLUNK_AO_OTLP_URL` on
-  this host. The collector holds the key and adds the headers above itself;
+  this host. Its binary is kept outside `/opt/gas`, which a desk upgrade
+  replaces. The collector holds the key and adds the headers above itself;
   the shipper needs none of them, and refuses a collector URL off this host.
   The collector is configured to pass each request through (no queue, no
   batching, no retry of its own), so its receiver answers only once Splunk
