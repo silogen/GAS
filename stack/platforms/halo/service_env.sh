@@ -138,6 +138,8 @@ default_harness(){ # STACK
     GAS_SERVICE_PORTS="$(extra_env_value GAS_SERVICE_PORTS)"
     # shellcheck disable=SC2034
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
+    # shellcheck disable=SC2034
+    GAS_TURN_STAGING="$(extra_env_value GAS_TURN_STAGING)"
     GAS_HARNESS_TOOLS="$(extra_env_value GAS_HARNESS_TOOLS)"
     GAS_HARNESS_PROMPT="$(extra_env_value GAS_HARNESS_PROMPT)"
     GAS_PROJECT_MEMORY=off
