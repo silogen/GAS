@@ -1373,7 +1373,7 @@ export function siblingCap(store, { parent_lease_id, turn_lease_id }) {
   if (!turn || turn.state !== LEASE_STATE.ACTIVE || turn.parent_lease_id !== parent_lease_id) return false;
   const parent = store.get(parent_lease_id)?.envelope ?? null;
   const own = turn.envelope === ENVELOPE.WriteCapable ? ENVELOPE.WriteCapable : ENVELOPE.ExecuteLocal;
-  return parent && envelopeWithin(parent, own) ? parent : own;
+  return envelopeWithin(parent, own) ? own : parent;
 }
 
 /**

@@ -266,6 +266,32 @@ test("plan first with more than one row: siblings wait for the plan, then hold n
   }
 });
 
+test("plan first: re-admitting the primary as ReadOnly also retires the earlier plan's ExecuteLocal sibling", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "planning-readmit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = join(dir, "rows.json");
+  const replay = join(dir, "turn.json");
+  const row = (label, role_id, envelope) => ({ label, role_id, description: label, approval: "allow", envelope, project: "local", egress: [] });
+  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
+  change("ExecuteLocal");
+  writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Build: { noul: 0.98 }, Testing: { noul: 0.91 } } }));
+  await withPlanning(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("build and test"));
+    const sibling = () => gw.identity.catalogAdmit.authorities.find((a) => a.label === "Testing" && a.mint);
+    assert.equal(sibling(), undefined);
+    const plan = gw.submitPlan({ plan: "Build and test", needs: "ExecuteLocal" });
+    await waitFor(() => approver.pending.size === 1);
+    await approvePlan(admin, [...approver.pending.keys()][0]);
+    assert.equal((await plan).outcome, "approved");
+    const id = sibling().lease_id;
+    assert.equal(gw.sink.leases().get(id).envelope, "ExecuteLocal");
+    change("ReadOnly");
+    assert.equal((await gw.runTool("echo now")).event.envelope, "ReadOnly");
+    assert.equal(sibling(), undefined);
+    assert.notEqual(gw.sink.leases().get(id).state, "ACTIVE");
+  }, { env: { GAS_PLAN_FIRST: "on", GAS_SELECTOR: "", AXIS_JEV_REPLAY: replay, AXIS_CATALOG: catalog } });
+});
+
 test("a denied plan, an expired one, and one with no approver leave the turn's lease as it was", async () => {
   await withPlanning(
     async ({ gw, approver, admin }) => {
