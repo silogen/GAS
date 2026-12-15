@@ -109,7 +109,8 @@ async function withFetch(fn, { pages = "allow", trusted = null, limits = null, a
       ...(limits ? { limits } : {}),
     };
     const catalogPath = shipped ? shippedCatalogPath(shipped) : join(dir, "catalog.json");
-    if (!shipped) await writeFile(catalogPath, JSON.stringify(catalog ? catalog(item) : catalogFor(web ? item : null)));
+    // Staging, on by default, runs only under a catalog at schema_version 3.
+    if (!shipped) await writeFile(catalogPath, JSON.stringify({ schema_version: 3, ...(catalog ? catalog(item) : catalogFor(web ? item : null)) }));
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_WORKSPACE: dir,
