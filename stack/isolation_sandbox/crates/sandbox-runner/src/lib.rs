@@ -2274,9 +2274,15 @@ async fn execute(
     execute_under(spec, max_output_bytes, timeout_ms, None, None).await
 }
 
-/// All tools and the lease supervisor start with the same clean environment,
-/// process group, pipes and mount setup. Commands never inherit the IPC pipes.
+/// A new outer command owns its process group, including the AXIS wrapper.
 fn prepare_command(spec: &ToolCommandSpec, stdin: Stdio) -> Result<Command, RunnerError> {
+    let mut command = command_with_stdio(spec, stdin)?;
+    command.process_group(0);
+    Ok(command)
+}
+
+/// Share environment, pipes and mount setup with children already inside AXIS.
+fn command_with_stdio(spec: &ToolCommandSpec, stdin: Stdio) -> Result<Command, RunnerError> {
     // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
     // under the working directory the call runs in. A harness with the view
     // keeps /tmp, so nothing of its own lands in the view.
@@ -2300,9 +2306,6 @@ fn prepare_command(spec: &ToolCommandSpec, stdin: Stdio) -> Result<Command, Runn
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Own process group so a timeout or output overflow terminates the
-        // whole tool process tree, not just the direct child.
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(project) = &spec.project {
         project::install(&mut command, project)?;
@@ -2336,6 +2339,9 @@ async fn execute_under(
         });
     }
     let output = collect_child_output(&mut child, max_output_bytes, timeout_ms).await;
+    if output.is_err() {
+        kill_and_reap(&mut child).await;
+    }
     // Background members of the group outlive a clean exit too.
     if let Some(group) = group {
         let _ = nix::sys::signal::killpg(Pid::from_raw(group), Signal::SIGKILL);
@@ -2409,10 +2415,7 @@ async fn collect_child_output(
             }
             Event::TimedOut => Err(RunnerError::TimedOut),
         };
-        if let Err(error) = result {
-            kill_and_reap(child).await;
-            return Err(error);
-        }
+        result?;
     }
     Ok(CommandOutput {
         exit_code: status.and_then(|value| value.code()).unwrap_or(-1),

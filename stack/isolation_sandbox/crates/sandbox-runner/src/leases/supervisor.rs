@@ -24,7 +24,7 @@ use tokio::{
 
 use super::refuse;
 use crate::{
-    degradation_markers, execute_under, kill_and_reap, prepare_command, read_json_line, reap_orphans,
+    collect_child_output, command_with_stdio, degradation_markers, kill_and_reap, prepare_command, read_json_line, reap_orphans,
     write_frame, CommandOutput, RunnerConfig, RunnerError, ToolCommandSpec, DEFAULT_MAX_REQUEST_BYTES,
 };
 
@@ -79,10 +79,24 @@ pub async fn run_supervisor() -> Result<(), RunnerError> {
             env: cmd.env,
             project: None, // inherited from the supervisor, including the stable bind
         };
-        let result = execute_under(&spec, cmd.max_output, cmd.timeout_ms, None, None).await;
+        let result = execute_in_lease(&spec, cmd.max_output, cmd.timeout_ms).await;
         write_frame(&mut output, &Response::Finished { sequence, result }).await?;
     }
     Err(refuse("supervisor sequence exhausted"))
+}
+
+/// AXIS already owns this group. Keep the command in it: a new group is
+/// forbidden, and signalling the inherited group would kill the supervisor.
+/// The outer runner verifies the entire lease cgroup after every response.
+async fn execute_in_lease(spec: &ToolCommandSpec, max_output: usize, timeout_ms: u64) -> Result<CommandOutput, RunnerError> {
+    let mut child = command_with_stdio(spec, Stdio::null())?
+        .spawn()
+        .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
+    let output = collect_child_output(&mut child, max_output, timeout_ms).await;
+    if output.is_err() && child.id().is_some() {
+        child.kill().await.map_err(io_error)?;
+    }
+    output
 }
 
 /// Read the kernel's membership, never the tool's claim about its children.

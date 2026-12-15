@@ -162,6 +162,19 @@ async fn axis_mode_two_calls_start_twice_once_or_never_and_every_call_runs() {
 }
 
 #[tokio::test]
+async fn axis_mode_lease_commands_stay_in_the_supervisors_process_group() {
+    let mut guest = Guest::new(AxisMode::PerLease).await;
+    // AXIS owns the process group. The real guest refuses a new group here.
+    let group = r#"read -r pid name state parent pgid rest < /proc/self/stat; echo "$pgid""#;
+    let first = guest.exec("L1", group, 1).await;
+    let second = guest.exec("L1", group, 0).await;
+    let supervisor = guest.starts()[0];
+    assert!(matches!(guest.send(guest.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
+    assert_eq!(first.trim(), supervisor.to_string());
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
 async fn axis_mode_each_lease_has_its_own_live_supervisor_until_release() {
     let mut g = Guest::new(AxisMode::PerLease).await;
     let one = g.exec("L1", "echo $PPID", 1).await;
@@ -289,7 +302,17 @@ async fn axis_mode_timeout_output_and_background_cleanup_do_not_restart_a_superv
         let out = g.send(req).await;
         assert!(matches!(out, RunnerResponse::Executed { timed_out:true, exit_code:-1, .. }), "{out:?}");
         g.refused(g.request("L1", "yes"), "output exceeded").await;
-        g.exec("L1", "(sleep 0.2; touch leaked) >/dev/null 2>&1 &", 0).await;
+        // Our stand-in cgroup is a plain file, so it cannot automatically
+        // register a fork. Give restore_members the real background PID.
+        let background = "(sleep 0.2; touch leaked) >/dev/null 2>&1 &";
+        if mode == AxisMode::PerLease {
+            let register = format!(r#"{background} echo "$!" >> ../../cg/call-L1/cgroup.procs"#);
+            g.exec("L1", &register, 0).await;
+            assert_eq!(fs::read_to_string(g.root.join("cg/call-L1/cgroup.procs")).unwrap().lines().count(), 2);
+            fs::write(g.root.join("cg/call-L1/cgroup.procs"), format!("{}\n", g.starts()[0])).unwrap();
+        } else {
+            g.exec("L1", background, 0).await;
+        }
         g.exec("L1", "sleep 0.3; test ! -e leaked", 0).await;
         assert_eq!(g.starts().len(), usize::from(mode == AxisMode::PerLease));
         assert!(matches!(g.send(g.release("L1")).await, RunnerResponse::LeaseReleased { .. }));
