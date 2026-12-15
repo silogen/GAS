@@ -775,12 +775,16 @@ export function createUnifiedGateway({
   function retireTurnLease(leaseId) {
     const { revoked, kept } = retireTurnCone(sink, leaseId, [...exported]);
     for (const id of revoked) {
+      hostCalls.end(id);
       void leaseCgroups?.release(id);
       leaseApprover.delete(id);
     }
     if (!kept.length) return { revoked, kept };
     keptTurns.add(leaseId);
-    for (const id of kept) void leaseCgroups?.release(id);
+    for (const id of kept) {
+      hostCalls.end(id);
+      void leaseCgroups?.release(id);
+    }
     const gone = new Set(kept);
     if (Array.isArray(identity.catalogAdmit?.authorities)) {
       identity.catalogAdmit = {

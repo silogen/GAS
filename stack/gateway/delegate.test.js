@@ -364,6 +364,44 @@ test(
   },
 );
 
+test(
+  "on host AXIS, a call queued behind a running one of its turn never starts once the next turn ended the turn",
+  { skip: process.platform === "win32" && "the stand-in for axis is a shell script" },
+  async () => {
+    const bin = await mkdtemp(join(tmpdir(), "delegate-axis-"));
+    const axis = join(bin, "axis");
+    await writeFile(axis, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+    try {
+      await withDelegation(
+        async ({ gw, env, post }) => {
+          await post(conversation("run the tests"));
+          const turn = gw.identity.turnLeaseId;
+          const started = join(bin, "started");
+          const release = join(bin, "release");
+          const running = gw.runTool(`touch '${started}'; while [ ! -e '${release}' ]; do sleep 0.05; done`);
+          let queued;
+          try {
+            for (let i = 0; i < 400 && !existsSync(started); i++) await new Promise((r) => setTimeout(r, 25));
+            assert.ok(existsSync(started), "the turn's first command started");
+            queued = gw.runTool("echo late > late.txt");
+            await post(conversation("run the build"));
+            assert.notEqual(gw.identity.turnLeaseId, turn, "the next turn has its own lease");
+          } finally {
+            await writeFile(release, "");
+          }
+          await running;
+          const out = await queued;
+          assert.match(out.result.stderr, /lease_ended/);
+          assert.equal(existsSync(join(env.AXIS_STATE_ROOT, turn, "late.txt")), false, "nothing ran in the ended turn's lease");
+        },
+        { exec: null, env: { AXIS_BIN: axis, GAS_LEASE_LIMITS: "off", GAS_TURN_LEASE: "turn" } },
+      );
+    } finally {
+      await rm(bin, { recursive: true, force: true });
+    }
+  },
+);
+
 test("changes come back level by level: what a subagent takes from its own subagent reaches the turn above it", async () => {
   await withDelegation(
     async ({ gw, env, post }) => {
