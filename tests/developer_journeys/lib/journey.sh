@@ -187,8 +187,10 @@ e2e_checkout_unchanged() { # FILE...: as the seed has them
 # authority is the catalog row's position, so it differs between the catalogs;
 # the catalog's profile names both rows, and run.sh checks them against the
 # installed catalog. The export prompt is one plain request and names no row:
-# as numbered steps, or with the word "push" in it, the cross-check does not
-# confirm the write row and the turn runs ReadOnly (J10-2).
+# as numbered steps, or with the word "push" in it, the llm selector's
+# cross-check used to leave the write row unconfirmed, so the turn ran
+# ReadOnly (J10-2). The selector no longer cross-checks; J10's numbered-steps
+# and push-word cells check that such a request now exports.
 e2e_write_row() { echo "authority $CATALOG_WRITE_ROW, $CATALOG_WRITE_LABEL"; }
 e2e_push_row() { echo "authority $CATALOG_PUSH_ROW, $CATALOG_PUSH_LABEL"; }
 e2e_export_prompt() { # FILE LINE
