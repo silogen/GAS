@@ -48,11 +48,19 @@ export function pullRequestDest(item) {
   return { ok: true, reason: null, repo, base, refs: item.refs, repository_id };
 }
 
+/** Why a pull request from `head` into `base` does not fit `dest`, or null:
+ *  what a row decides before any commit. */
+export function pullRequestBranchRefusal(dest, { head, base } = {}) {
+  if (!dest?.ok) return dest?.reason || "no_pull_request_scope";
+  if (base !== dest.base) return "base_not_allowed";
+  if (head === dest.base || !pushRefsAllow(dest.refs, head)) return "head_not_allowed";
+  return null;
+}
+
 /** Why `ask` ({head, head_sha, base, title, body}) does not fit `dest`, or null. */
 export function pullRequestRefusal(dest, ask) {
-  if (!dest?.ok) return dest?.reason || "no_pull_request_scope";
-  if (ask.base !== dest.base) return "base_not_allowed";
-  if (ask.head === dest.base || !pushRefsAllow(dest.refs, ask.head)) return "head_not_allowed";
+  const branch = pullRequestBranchRefusal(dest, ask);
+  if (branch) return branch;
   if (!isHeadSha(ask.head_sha)) return "bad_head_sha";
   return pullRequestTextRefusal(ask);
 }

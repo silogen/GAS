@@ -103,12 +103,12 @@ import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from 
 import { CLOSE_SERVICE_DESCRIPTION, OPEN_SERVICE_DESCRIPTION, createServiceTool, servicePortsOn } from "./service_tool.js";
 import { createWebFetch } from "./web_fetch.js";
 import { OPEN_PULL_REQUEST_TOOL, createPullRequestTool } from "./pull_request.js";
-import { grantsPullRequests } from "../shared/pull_request.js";
-import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
+import { grantsPullRequests, pullRequestBranchRefusal, pullRequestDest } from "../shared/pull_request.js";
+import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, fetchLimits, fetchUrl, isTrustedPage, isWebFetchTool, urlClass, urlRefusal } from "../shared/web_fetch.js";
 import { credentialTicketSock, deskHeadersHttp, openPullRequestHttp, personTokenHttp } from "../shared/credential_proxy.js";
 import { signinCommandFor } from "../shared/person_auth.js";
 import { createWebSearch } from "./web_search.js";
-import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL } from "../shared/web_search.js";
+import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLimits } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -187,7 +187,8 @@ import {
 import { enforceLayout } from "../shared/gas_layout.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
-import { catalogSessionView } from "../shared/run_authority.js";
+import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
+import { leastPrivileged } from "../shared/route.js";
 import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -467,6 +468,15 @@ export function createUnifiedGateway({
     nativeBaseline = loadNativeBaseline(nativeBaselinePath(catalogPath), { catalogSource: gatewayCatalog.source, required: isProduction(env) });
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
+  // web_fetch, web_search and open_pull_request: the row a call acts under.
+  const routeArg = () =>
+    z
+      .union([z.number(), z.string()])
+      .optional()
+      .describe(
+        `Leave it out: GAS uses the least privileged of this turn's rows that allows the call. Give a row's role_id ordinal, as a number, or its exact label (${roleHelp || "authored catalog"}) ` +
+          "to use that row, when GAS asks you to name one. Not a lease id.",
+      );
   // What did not reach the developer's checkout: the model's next tool result
   // and the session door say it.
   const landing = createLandingNotes();
@@ -477,7 +487,7 @@ export function createUnifiedGateway({
     stateRoot,
     log,
     onRelease: (released) => {
-      registryTool?.released(released.leaseId);
+      sessionRegistryTool?.released(released.leaseId);
       serviceTool?.released(released.leaseId, released.reason);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
     },
@@ -1811,50 +1821,112 @@ export function createUnifiedGateway({
     return Boolean(identity.taint && !identity.taint.cleared);
   }
 
-  // The web item this turn holds (gateway/web_fetch.js): on its lease, while
-  // that lease is active. A fetch names no row, so it acts on the turn's
-  // lease, never a sibling's: a turn whose lease runs code does not fetch.
-  function webGrant() {
+  // The active leases of this turn a fetch, search or pull request may act
+  // on: the turn's own and its siblings', each with its catalog row and the
+  // grant it is routed by (shared/route.js). A lease with no row it can be
+  // traced to counts as publishing.
+  function routeCandidates() {
     const leases = sink.leases?.();
-    for (const id of [identity.turnLeaseId]) {
-      const lease = id ? leases?.get?.(id) : null;
+    const admit = identity.catalogAdmit;
+    const turnId = identity.turnLeaseId;
+    const turnLabel = (admit?.authorities ?? []).find((a) => a?.turn_row && a.lease_id === turnId)?.label ?? null;
+    const rows = new Map((gatewayCatalog?.rows ?? []).map((r) => [r.label, r]));
+    const out = [];
+    for (const a of [{ lease_id: turnId, label: turnLabel, turn: true }, ...siblingsOf(admit)]) {
+      const lease = a.lease_id ? leases?.get?.(a.lease_id) : null;
       if (lease?.state !== LEASE_STATE.ACTIVE) continue;
-      const item = (lease.egress ?? []).find((e) => e?.audience === WEB_AUDIENCE);
-      if (item) return { lease_id: id, item };
+      if (lease.expiry && Number(lease.expiry) <= Date.now() / 1000) continue;
+      const row = a.label ? rows.get(a.label) ?? null : null;
+      out.push({
+        lease_id: a.lease_id,
+        label: a.label ?? null,
+        turn: a.turn === true,
+        lease,
+        row,
+        grant: { envelope: lease.envelope, project: row?.project ?? "publish", egress: lease.egress ?? [], axis: lease.axis ?? a.axis ?? [] },
+      });
     }
-    return null;
+    return out;
   }
 
-  // The github item granting pull requests that this turn holds
-  // (gateway/pull_request.js), with its lease's catalog row: a catalog
-  // child's label, else the one row that grants pull requests.
-  function pullRequestGrant() {
-    const leases = sink.leases?.();
-    const held = [{ lease_id: identity.turnLeaseId, label: null }, ...(identity.catalogAdmit?.authorities ?? [])];
+  // The lease a call acts on, and the item of it `itemOf` finds: the row the
+  // call names, else the least privileged lease that holds one. null when
+  // none does; { refused } when the call names a row this turn does not hold
+  // with such an item, or a row that does not exist, or when no lease is
+  // below the others (the call names a row instead).
+  function routeTool(itemOf, authority) {
+    const omitted = authority === undefined || authority === null || authority === "";
+    const claim = omitted ? null : claimedRow(gatewayCatalog, authority);
+    const row = claim?.row ?? null;
+    if (!omitted && !row) return { refused: claim.reason === AUTHORITY_MISMATCH_REASON.ambiguous_row ? "ambiguous_row" : "unknown_row" };
+    const fitting = [];
+    for (const c of routeCandidates()) {
+      if (row && c.label !== row.label) continue;
+      const item = itemOf(c);
+      if (item) fitting.push({ ...c, item });
+    }
+    if (row) return fitting.length ? { ...fitting[0], route: { by: "named", label: row.label } } : { refused: "row_not_held" };
+    const least = leastPrivileged(fitting);
+    if (!least || least.refused) return least;
+    return { ...least.pick, route: { by: least.pick.turn ? "turn" : "routed", label: least.pick.label } };
+  }
+
+  // Routed among the leases whose item fits the request as it is (its own
+  // limits, branches or envelope) before they are ranked: by the first of
+  // `tiers` any lease fits, else among those with any such item, whose check
+  // then says why it refuses.
+  function routeFitting(itemOf, tiers, authority) {
+    for (const fits of tiers) {
+      const r = routeTool((c) => {
+        const item = itemOf(c);
+        return item && fits(item, c) ? item : null;
+      }, authority);
+      if (r && r.refused !== "row_not_held") return r;
+    }
+    return routeTool(itemOf, authority);
+  }
+
+  // The web item a fetch acts under (gateway/web_fetch.js), routed: one that
+  // lists the URL within its own limits (and trusts the page, in a tainted
+  // session) if a lease holds one, else any, which refuses the URL.
+  function webGrant({ url, authority } = {}) {
+    let href = null;
+    try {
+      href = url ? fetchUrl(url) : null;
+    } catch {
+      href = null;
+    }
+    const web = (c) => c.grant.egress.find((e) => e?.audience === WEB_AUDIENCE);
+    const listed = (e) => Boolean(href) && urlClass(href, e) === "green";
+    const takes = (e) => listed(e) && !urlRefusal(url, fetchLimits(e)) && (!isTainted() || isTrustedPage(href, e));
+    const r = routeFitting(web, [takes, listed], authority);
+    return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
+  }
+
+  // The github item granting pull requests a call acts under
+  // (gateway/pull_request.js), routed, with its lease's catalog row: a
+  // lease's own row, else the one row that grants pull requests. A lease
+  // that is not WriteCapable, or whose row does not take `head` into `base`,
+  // is passed over for one that does.
+  function pullRequestGrant({ authority, head, base } = {}) {
     const granting = (gatewayCatalog?.rows ?? []).filter((r) => (r.egress ?? []).some(grantsPullRequests));
-    for (const a of held) {
-      const lease = a?.lease_id ? leases?.get?.(a.lease_id) : null;
-      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
-      const item = (lease.egress ?? []).find(grantsPullRequests);
-      if (!item) continue;
-      const row = a.label ? granting.find((r) => r.label === a.label) : granting.length === 1 ? granting[0] : null;
-      if (!row) continue;
-      return { lease_id: a.lease_id, item, envelope: lease.envelope, egress: lease.egress ?? [], label: row.label, approver_rule: rowApprover(row) };
-    }
-    return null;
+    const rowOf = (c) => (c.row && granting.includes(c.row) ? c.row : !c.label && granting.length === 1 ? granting[0] : null);
+    const fits = (item, c) => {
+      const dest = pullRequestDest(item);
+      return c.lease.envelope === ENVELOPE.WriteCapable && !pullRequestBranchRefusal(dest, { head, base: base ?? dest.base });
+    };
+    const r = routeFitting((c) => (rowOf(c) ? c.grant.egress.find(grantsPullRequests) : null), [fits], authority);
+    if (!r || r.refused) return r;
+    const row = rowOf(r);
+    return { lease_id: r.lease_id, item: r.item, envelope: r.lease.envelope, egress: r.grant.egress, label: row.label, approver_rule: rowApprover(row), route: r.route };
   }
 
-  // The search item this turn holds (gateway/web_search.js): on its lease,
-  // while that lease is active; as a fetch, a search acts on the turn's lease.
-  function searchGrant() {
-    const leases = sink.leases?.();
-    for (const id of [identity.turnLeaseId]) {
-      const lease = id ? leases?.get?.(id) : null;
-      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
-      const item = (lease.egress ?? []).find((e) => e?.audience === SEARCH_AUDIENCE);
-      if (item) return { lease_id: id, item };
-    }
-    return null;
+  // The search item a search acts under (gateway/web_search.js), routed: one
+  // whose own limits take the query if a lease holds one.
+  function searchGrant({ authority, query } = {}) {
+    const search = (c) => c.grant.egress.find((e) => e?.audience === SEARCH_AUDIENCE);
+    const r = routeFitting(search, [(e) => !queryRefusal(typeof query === "string" ? query : "", searchLimits(e))], authority);
+    return r?.refused ? r : r ? { lease_id: r.lease_id, item: r.item, route: r.route } : null;
   }
 
   function turnSource() {
@@ -2534,7 +2606,7 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
-        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
+        onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => landing.kept(kept),
       })
@@ -2833,7 +2905,7 @@ export function createUnifiedGateway({
   // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
   // auto is resolved to on or off before start (run_unified.sh); one that
   // reaches here unresolved serves nothing, as the launches were planned off.
-  let registryTool = null;
+  let sessionRegistryTool = null;
   if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "auto") {
     log("GAS_REGISTRY_HOP=auto was not resolved before start (gateway/run_unified.sh does): install_packages is not offered");
   }
@@ -2841,7 +2913,7 @@ export function createUnifiedGateway({
     if (process.platform === "win32") {
       log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
     } else {
-      registryTool = createRegistryTool({
+      sessionRegistryTool = createRegistryTool({
         env,
         auditDb: cfg.auditDb,
         stateRoot,
@@ -2857,6 +2929,7 @@ export function createUnifiedGateway({
         requester,
         runTool,
         fresh: (leaseId) => sandboxing.executor?.fresh?.(leaseId) ?? false,
+        route: (itemOf, authority) => routeTool(itemOf, authority),
         fetchImpl: registryFetch,
         log,
       });
@@ -2972,7 +3045,7 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
-    if (registryTool) await registryTool.restore(harness);
+    if (sessionRegistryTool) await sessionRegistryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (out.event?.block_reason === "authority_changed") {
@@ -3274,7 +3347,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
-          installTool: registryTool && !spec.argvRedacted ? "install_packages" : null,
+          installTool: sessionRegistryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -3692,6 +3765,9 @@ export function createUnifiedGateway({
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
     const gasToolNames = [];
+    // Installs route across catalog leases and write to the turn workspace.
+    // A lease-bound server must not offer that session-level operation.
+    const registryTool = channelLeaseId ? null : sessionRegistryTool;
     const register = mcp.tool.bind(mcp);
     mcp.tool = (name, ...rest) => {
       gasToolNames.push(name);
@@ -3716,9 +3792,9 @@ export function createUnifiedGateway({
           .union([z.number(), z.string()])
           .optional()
           .describe(
-            `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
-              "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
-              "Not a label and not a lease id.",
+            `Leave it out to act with this turn's own authority. Give a catalog row's role_id ordinal or its exact label (${roleHelp || "authored catalog"}) ` +
+              "only to act as that row: a row this turn holds runs under that row's lease, on its own copy of the files; " +
+              "a row it does not hold runs under this turn's own lease instead. Not a lease id.",
           ),
       },
       async ({ command, authority }, extra) => {
@@ -3745,6 +3821,7 @@ export function createUnifiedGateway({
           packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3"; for npm "is-odd", "is-odd@^3".'),
           lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt, or a package-lock.json."),
           environment: z.string().optional().describe("Python only: the virtual environment to install into, .venv (the default) or .venv-<name>."),
+          authority: routeArg(),
         },
         async (args, extra) => {
           await ensureSession();
@@ -3911,12 +3988,13 @@ export function createUnifiedGateway({
                 "A cut result names the next start. With no page kept for this url (after a gateway restart, say), " +
                 "a start fetches it as a call without start does, under the same checks, and reads from start.",
             ),
+          authority: routeArg(),
         },
-        async ({ url, start }, extra) => {
+        async ({ url, start, authority }, extra) => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return webFetch.call({ url, start }, {
+          return webFetch.call({ url, start, authority }, {
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });
@@ -3941,12 +4019,13 @@ export function createUnifiedGateway({
           title: z.string().describe("One line, at most 256 characters."),
           body: z.string().optional().describe("The description, in Markdown."),
           base: z.string().optional().describe("The branch to merge into. Omit it: only the branch the row names is allowed."),
+          authority: routeArg(),
         },
-        async ({ head, head_sha, title, body, base }, extra) => {
+        async ({ head, head_sha, title, body, base, authority }, extra) => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return pullRequests.call({ head, head_sha, title, body: body ?? "", base }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
+          return pullRequests.call({ head, head_sha, title, body: body ?? "", base, authority }, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
         },
       );
     }
@@ -3957,12 +4036,12 @@ export function createUnifiedGateway({
           "in a release. Returns titles, links and snippets as text, written by the sites, not by GAS. The query leaves " +
           "this machine for a search provider: never put secrets, credentials, customer or internal project names, or " +
           `code in it. One query of at most ${SEARCH_LIMITS.query_chars} characters, with no URL.`,
-        { query: z.string().describe(`What to search for: at most ${SEARCH_LIMITS.query_chars} characters, no URL.`) },
-        async ({ query }, extra) => {
+        { query: z.string().describe(`What to search for: at most ${SEARCH_LIMITS.query_chars} characters, no URL.`), authority: routeArg() },
+        async ({ query, authority }, extra) => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return webSearch.call({ query }, {
+          return webSearch.call({ query, authority }, {
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
             trace: infProxy.traceState.ensure(),
           });
@@ -4214,11 +4293,11 @@ export function createUnifiedGateway({
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
-    installPackages: registryTool
+    installPackages: sessionRegistryTool
       ? async (args) => {
           await ensureSession();
           mintTurnIfNeeded(currentTurn);
-          return registryTool.installPackages(args);
+          return sessionRegistryTool.installPackages(args);
         }
       : null,
     door,
