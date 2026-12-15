@@ -328,7 +328,7 @@ export function createProjectDoor({
     const from = safeLeaseId(base) || work;
     const staged = stagedHead?.(work);
     if (staged) {
-      const c = await workChanges({ baseDir: workspacePath(root, from), headDir: staged.dir, baseLease: from, headLease: work });
+      const c = await workChanges({ baseDir: workspacePath(root, from), headFiles: staged.files, headPath: staged.objectPath, baseLease: from, headLease: work });
       return { ...c, head_generation: staged.generation };
     }
     const lease = await freshHead(work, { force: true });
