@@ -217,7 +217,6 @@ import { ENVELOPE, assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPo
 import { authorityCatalog, leaseRows, parseStamp, toolId } from "../shared/authority_epoch.js";
 import { policyTracker, rulesDigest, rulesPathFromEnv } from "../shared/policy_versions.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
-import { liveLease } from "../broker/checks.js";
 import {
   ensureLeaseWorkspace,
   safeLeaseId,
