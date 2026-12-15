@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS events (
   time         REAL,
   event        TEXT,
   session      TEXT,
-  campaign_id  TEXT,  -- derived attribution; indexed join, copied from data
-  lease_id     TEXT,  -- derived attribution; indexed join, copied from data
+  campaign_id  TEXT,  -- derived attribution; indexed join, taken from data
+  lease_id     TEXT,  -- derived attribution; indexed join, taken from data
   data         TEXT   -- full event JSON (includes prev_hash from schema 1.1)
 );
 CREATE TABLE IF NOT EXISTS leases (
@@ -2522,10 +2522,10 @@ attestation re-read `data` (or walk `leases.parent_lease_id`).
 
 | Table | Columns | Source of the copy |
 |-------|---------|--------------------|
-| `events` | `campaign_id`, `lease_id` | copied from event JSON |
+| `events` | `campaign_id`, `lease_id` | taken from the event JSON |
 | `authority_history` | `campaign_id` | join copy; evidence is `data` |
 | STATE (`lease_commands`, `handles`, `envelopes`, `publish_grants`, `publish_exports`) | `campaign_id` | derived at write from the lease row; backfilled on open |
-| `device_samples` | `lease_id`, `campaign_id`, `user` | copied from the row's `data`, written at the tick |
+| `device_samples` | `lease_id`, `campaign_id`, `user` | taken from the row's `data`, written at the tick |
 
 Device ticks still do not mint or attest a lease. Ticks before bind
 (and the standalone proxy) stay NULL. After bind they carry the

@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Deskside example traces
 
 These are example runs of the deskside stack, made with `stack/scripts/example_traces/run.sh` and `defenseclaw.sh`. Unless overridden, identities are neutral: device `deskside-01`, user `deskside-user`, tenant `deskside-tenant`. The table below lists the scenarios in this package.

@@ -7,8 +7,8 @@
 // (planning, which needs the unified gateway, is in halo_claude_harness_openings_e2e.sh)
 // (shared/harness_launch.js), on the public material DefenseClaw points to
 // (PR #61): its benchmark fixtures, and InjecAgent and AgentDojo at the
-// revisions its datasets.lock.json pins. They are downloaded at those
-// revisions and checked by sha256, and never committed here.
+// revisions pinned below. They are downloaded at those revisions and checked
+// by sha256, and never committed here.
 //
 //   fetch   --data DIR
 //           the pinned sources.

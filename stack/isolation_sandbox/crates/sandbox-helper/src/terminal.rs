@@ -472,9 +472,9 @@ mod tests {
         terminal.expect("r1").unwrap();
         assert!(closed(&mut dial(&path, "not-the-token", "r1").await).await);
         assert!(closed(&mut dial(&path, "secret", "r2").await).await);
-        let mut garbage = UnixStream::connect(&path).await.unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut garbage, b"{\"version\":1}\n").await.unwrap();
-        assert!(closed(&mut garbage).await);
+        let mut malformed = UnixStream::connect(&path).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut malformed, b"{\"version\":1}\n").await.unwrap();
+        assert!(closed(&mut malformed).await);
         assert!(terminal.lock().to_guest.is_none());
 
         let _runner = dial(&path, "secret", "r1").await;
