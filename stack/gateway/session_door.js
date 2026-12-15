@@ -40,6 +40,9 @@
 //                         revoke, its expiry or its completion), the answer has
 //                         `work_ended` { lease_id, state, stopped? }: the
 //                         session takes no other work.
+//   GET  /session/start   check whether a start can be attempted, without
+//                         binding the session or starting work. Both methods
+//                         answer 503 session_ending during shutdown.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Once started,
 //                         only the uid that started it sees the state; any
@@ -67,10 +70,47 @@
 //                         (head_not_synced, sandbox_lost), or while files a
 //                         session changed after outside content tainted it
 //                         are not cleared (work_tainted).
-//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//   POST /session/project/files    {"paths": [...], "generation"?: n}: those files,
+//                         as frames; of the staged head's generation n, the one
+//                         the manifest named (409 generation_gone when it never
+//                         had it).
 //   POST /session/project/landed   what one pull did in the checkout, as the
-//                         client reports it (counts and digests), for the ledger.
-//                         The four, for the uid that started the session only;
+//                         client reports it (counts and digests), for the ledger,
+//                         and the files it kept, for the model.
+//   GET  /session/project/staging  with GAS_TURN_STAGING=on, the work's head
+//                         generation and its stagings (gateway/staging_plane.js):
+//                         { root, generation, diverged: [{ path, reason,
+//                         generation }], diverged_count, stagings: [{ id,
+//                         session, turn, parked, open_here, base_generation,
+//                         files, tainted, release: { approval_id, state, by,
+//                         decided_by, decided_role, decided_at } | null }], backups: [{ id,
+//                         kind, lease_id, staging_id, turn, files, tainted, at }] }.
+//                         diverged: the files a pull kept your version of.
+//   POST /session/project/staging/release  {"id": ...}: that staging onto the
+//                         head, as the release tool would (outcome, files, text);
+//                         a marked one, or any while the session is tainted,
+//                         answers awaiting_approval (approval_id) and waits for
+//                         an approver.
+//                         Under GAS_PROFILE=dev it waits for the session's
+//                         developer too, with no approver service as well:
+//   POST /session/project/staging/show     {"id": ...}: its held release's
+//                         changes and a digest binding them to this request;
+//                         with "file": that file's whole diff (404 no_file).
+//   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
+//                         release, landing if the staging still holds exactly
+//                         those changes (approval_stale otherwise); 409
+//                         wrong_digest for any other digest.
+//   POST /session/project/staging/deny     {"id": ..., "digest": ...}: that release refused;
+//                         the staging is kept. These three answer 403 not_dev
+//                         under production and 409 not_held when no release
+//                         of that staging waits.
+//   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
+//   POST /session/project/staging/export   {"id": ...}: that backup's files
+//                         ({ path, exec, sha256, content (base64) } or
+//                         { path, deleted }); 413 too_large past 32 MiB.
+//                         409 staging_off without GAS_TURN_STAGING=on; 404
+//                         no_staging, no_backup.
+//                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
@@ -88,6 +128,20 @@
 // So the session's user sees the hold without the model; holdLine words it
 // (scripts/session_door.mjs status | watch).
 //
+// Both answers say `ends_with_harness: true` when the session ends once the
+// harness on the door's terminal exits (GAS_SESSION_ENDS_WITH_HARNESS): the
+// next start then reaches a new gateway, with a new session.
+//
+// They also carry `services` [{ service_id, url, lease_id, opened_at }]: the
+// services open_service opened (gateway/service_tool.js), each with its link,
+// which carries the service's token. Only the uid that started the session
+// gets it; the model never does. An attached terminal says each link once.
+//
+// And `not_landed` [{ path, why }]: what the agent changed that no sync-back
+// brought out of the session (.envrc, a link, ...; gateway/landing_notes.js),
+// which the model is told in its next tool result. An attached terminal says
+// each once.
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may open the door; the kernel's uid is who they are; the desk-user list is
 // which of them may start the session.
@@ -97,10 +151,10 @@
 // one answers on, a door its gateway left behind, it replaces. close() removes
 // the path only while it is still this door's socket.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -109,11 +163,15 @@ import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { readFrames, writeFrames } from "../shared/project_tree.js";
+import { safeTarget } from "../shared/turn_staging.js";
 
 const MAX_BODY = 1024;
 const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
-const MAX_RECEIPT_BODY = 4096;
+// The counts and digests, and the kept files' names (project_client.js keptPaths).
+const MAX_RECEIPT_BODY = 40 * 1024;
+/** A staging's id (shared/turn_staging.js). */
+const STAGING_ID = /^[0-9a-z][0-9a-z-]{0,63}$/;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -201,8 +259,10 @@ export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""}
  * What an attached terminal says of the session's state `body` that it has
  * not said yet (`seen`, from the last call): why the turn runs ReadOnly when
  * no catalog row made it so, once a turn, and each new decision on the turn's
- * hold; on attach (`first`) only a hold still waiting, not one decided before.
- * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null } }}
+ * hold; on attach (`first`) only a hold still waiting, not one decided before;
+ * each service's link once, while it is open; and each file the agent
+ * changed that did not come out of the session, once.
+ * @returns {{ notices: string[], seen: { classification: string|null, hold: string|null, services: string[], notLanded: string[] } }}
  */
 export function doorNotices(body, seen = null, { first = false } = {}) {
   const classification = body?.classification ?? null;
@@ -211,7 +271,15 @@ export function doorNotices(body, seen = null, { first = false } = {}) {
   const notices = [];
   if (classification && classification !== seen?.classification) notices.push(classification);
   if (held && hold !== seen?.hold && (!first || held.state === "pending")) notices.push(holdLine(held));
-  return { notices, seen: { classification, hold } };
+  const open = Array.isArray(body?.services) ? body.services.filter((s) => typeof s?.url === "string") : [];
+  for (const s of open) {
+    if (!seen?.services?.includes(s.url)) notices.push(`service ${s.service_id} is open: ${s.url}`);
+  }
+  const notLanded = Array.isArray(body?.not_landed) ? body.not_landed.filter((f) => typeof f?.path === "string") : [];
+  for (const f of notLanded) {
+    if (!seen?.notLanded?.includes(f.path)) notices.push(`not in your checkout: ${f.path} (${f.why})`);
+  }
+  return { notices, seen: { classification, hold, services: open.map((s) => s.url), notLanded: notLanded.map((f) => f.path) } };
 }
 
 /** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
@@ -223,13 +291,13 @@ export function keptLine(conflicts, log) {
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
- * newWork for new work or resume for a lease to resume), GET /session/work
- * (work: true) or GET /session.
+ * newWork for new work or resume for a lease to resume), GET /session/start
+ * (checkStart: true), GET /session/work (work: true) or GET /session.
  * Resolves { status, body }; rejects when the door cannot be reached or does
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+export function askSessionDoor(path, { start = false, checkStart = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
   const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
@@ -239,12 +307,13 @@ export function askSessionDoor(path, { start = false, work = false, newWork = fa
         // One connection per ask: a pooled one outlives a gateway restarted at the same path.
         agent: false,
         method: start ? "POST" : "GET",
-        path: start ? "/session/start" : work ? "/session/work" : "/session",
+        path: start || checkStart ? "/session/start" : work ? "/session/work" : "/session",
         ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
       },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
         res.on("end", () => {
           let body = null;
           try {
@@ -424,9 +493,10 @@ export function projectManifest(path) {
   return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
 }
 
-/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
-export function fetchProjectFiles(path, paths, onFile, onGone) {
-  const body = JSON.stringify({ paths });
+/** Fetches `paths` from the work head, of `generation` when its manifest
+ *  named one; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone, { generation } = {}) {
+  const body = JSON.stringify(generation === undefined || generation === null ? { paths } : { paths, generation });
   return projectRequest(path, {
     method: "POST",
     route: "/session/project/files",
@@ -446,6 +516,43 @@ export function reportProjectLanded(path, receipt) {
     send: (req) => req.end(body),
     onResponse: jsonOf,
   });
+}
+
+/** GAS_TURN_STAGING=on: the work's head generation and stagings. */
+export function projectStaging(path) {
+  return projectRequest(path, { method: "GET", route: "/session/project/staging", onResponse: jsonOf });
+}
+
+/** Releases (`action` "release") or discards ("discard") staging `id`,
+ *  exports ("export") backup `id`, or shows ("show", one `file`'s whole
+ *  diff with it), approves or denies its held release by the `digest`
+ *  returned for that request. */
+export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
+  const body = JSON.stringify(action === "approve" || action === "deny" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
+  return projectRequest(path, {
+    method: "POST",
+    route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: jsonOf,
+  });
+}
+
+/** Writes an exported backup's files below `into` (created if missing):
+ *  each new, never through a link, each checked against its sha256. The
+ *  removed ones are not written. Returns the paths written. */
+export function writeBackup(into, files) {
+  mkdirSync(into, { recursive: true, mode: 0o755 });
+  const written = [];
+  for (const f of files) {
+    if (f.deleted) continue;
+    const bytes = Buffer.from(String(f.content ?? ""), "base64");
+    if (createHash("sha256").update(bytes).digest("hex") !== f.sha256) throw new Error(`${f.path}: content does not match its sha256`);
+    const target = safeTarget(into, f.path);
+    writeFileSync(target, bytes, { flag: "wx", mode: f.exec ? 0o755 : 0o644 });
+    written.push(f.path);
+  }
+  return written;
 }
 
 /** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not both. */
@@ -537,6 +644,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // The session's start (ensureSession), asked again on a later start; resolves
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
  *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
+ *   isEnding?: () => boolean, // shutdown has begun; the caller can retry on a new gateway
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   // The session's terminal (gateway/door_terminal.js), or null without one:
  *   // open() refuses with an error, or gives what runs the switched connection.
@@ -551,6 +659,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ status?: number, body?: object }>)|null,
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // why the turn runs ReadOnly without a row or a hold, for `classification`
+ *   unlanded?: () => { path: string, why: string }[], // for `not_landed`
  *   // The session's bearer for /mcp and model calls, in a start's answer only:
  *   // only the account that started the session gets one.
  *   sessionToken?: () => string|null,
@@ -570,6 +679,7 @@ export function createSessionDoor({
   config,
   identity,
   start,
+  isEnding = () => false,
   onBound = () => {},
   terminal = null,
   project = null,
@@ -577,10 +687,13 @@ export function createSessionDoor({
   signinRequired = () => [],
   deskMcp = null,
   hold = () => null,
+  services = () => [],
   classification = () => null,
+  unlanded = () => [],
   sessionToken = () => null,
   listWork = () => null,
   workEnded = () => null,
+  endsWithHarness = false,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -610,6 +723,8 @@ export function createSessionDoor({
     const signin = signinRequired();
     const held = hold();
     const note = classification();
+    const open = services();
+    const notLanded = unlanded();
     const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
@@ -623,6 +738,9 @@ export function createSessionDoor({
       ...(signin.length ? { signin_required: signin } : {}),
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
+      ...(open?.length ? { services: open } : {}),
+      ...(notLanded?.length ? { not_landed: notLanded } : {}),
+      ...(endsWithHarness ? { ends_with_harness: true } : {}),
     };
   }
 
@@ -674,7 +792,64 @@ export function createSessionDoor({
     "/session/project/manifest": "GET",
     "/session/project/files": "POST",
     "/session/project/landed": "POST",
+    "/session/project/staging": "GET",
+    "/session/project/staging/release": "POST",
+    "/session/project/staging/discard": "POST",
+    "/session/project/staging/export": "POST",
+    "/session/project/staging/show": "POST",
+    "/session/project/staging/approve": "POST",
+    "/session/project/staging/deny": "POST",
   };
+
+  async function handleStaging(req, url, reply) {
+    if (!project.staging) {
+      req.resume();
+      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is not on" });
+    }
+    if (url === "/session/project/staging") {
+      const status = project.staging.status();
+      return status ? reply(200, status) : reply(409, { error: "no_work", detail: "the session has no work yet" });
+    }
+    const raw = await readBody(req, MAX_RECEIPT_BODY);
+    let id = null;
+    let digest = null;
+    let file = null;
+    try {
+      ({ id, digest = null, file = null } = JSON.parse(raw ?? ""));
+    } catch {
+      /* refused below */
+    }
+    if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
+    if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
+    if ((url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
+      return reply(400, { error: "bad_body", detail: "a decision takes the review digest from show" });
+    }
+    const unheld = { outcome: "not_dev" };
+    let r;
+    try {
+      if (url.endsWith("/release")) r = await project.staging.release(id);
+      else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
+      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file }) : unheld;
+      else if (url.endsWith("/approve") || url.endsWith("/deny")) {
+        r = project.staging.decideRelease
+          ? project.staging.decideRelease(id, { decision: url.endsWith("/approve") ? "approved" : "denied", digest, by: startedBy.user })
+          : unheld;
+      } else r = project.staging.discard(id);
+    } catch (e) {
+      log(`session ${identity.session}: project ${url} failed: ${e.message || e}`);
+      return reply(409, { error: "staging_busy", detail: e.message || String(e) });
+    }
+    if (r.outcome === "no_work") return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    if (r.outcome === "no_staging") return reply(404, { error: "no_staging", detail: `no staging ${id}` });
+    if (r.outcome === "no_backup") return reply(404, { error: "no_backup", detail: `no backup ${id}` });
+    if (r.outcome === "no_file") return reply(404, { error: "no_file", detail: `the held release of ${id} does not change ${r.path}` });
+    if (r.outcome === "too_large") return reply(413, { error: "too_large", detail: `backup ${id} holds ${r.bytes} bytes or more` });
+    if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
+    if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
+    if (r.outcome === "not_held") return reply(409, { error: "not_held", detail: `staging ${id} has no release waiting${r.state ? ` (it was ${r.state})` : ""}` });
+    if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this pending release: show it again" });
+    return reply(200, r);
+  }
 
   async function handleProject(req, res, url, reply) {
     const peer = peerOf(req.socket);
@@ -693,11 +868,12 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_ambiguous", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "generation_gone", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
     };
+    if (url.startsWith("/session/project/staging")) return handleStaging(req, url, reply);
     if (url === "/session/project/landed") {
       const raw = await readBody(req, MAX_RECEIPT_BODY);
       let receipt = null;
@@ -728,20 +904,22 @@ export function createSessionDoor({
     }
     const body = await readBody(req, MAX_PATHS_BODY);
     let paths;
+    let generation;
     try {
-      paths = JSON.parse(body ?? "").paths;
+      ({ paths, generation } = JSON.parse(body ?? ""));
     } catch {
       paths = null;
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (generation !== undefined && generation !== null && !(Number.isSafeInteger(generation) && generation >= 0)) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
     try {
-      project.outReady?.();
+      project.outReady?.({ generation });
     } catch (e) {
       return refused(e);
     }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
-    await project.send(paths, res);
+    await project.send(paths, res, { generation });
     res.end();
   }
 
@@ -803,21 +981,16 @@ export function createSessionDoor({
       if (peer?.uid !== startedBy.uid) return reply(200, { started: true, you });
       return reply(200, { started: true, ...sessionView(), you });
     }
-    if (req.method !== "POST") return reply(405, { error: "method_not_allowed" });
+    const checking = req.method === "GET";
+    if (!checking && req.method !== "POST") return reply(405, { error: "method_not_allowed" });
     if (body === null) return reply(413, { error: "body_too_large" });
-    const ask = startAsk(body);
+    const ask = checking ? {} : startAsk(body);
     if (ask.error) return reply(400, { error: ask.error });
     const why = refusalFor(peer, account);
-    if (why) {
-      const refused = { reason: why, peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
-      log(`session door refused uid ${refused.peer_uid ?? "?"} (pid ${refused.peer_pid ?? "?"}): ${why}`);
-      try {
-        record(refused);
-      } catch (e) {
-        log("session door record failed:", e.message || e);
-      }
-      return reply(403, { error: why });
-    }
+    if (why) return deny(why);
+    // This is a safe retry only before the request can bind or start work.
+    if (isEnding()) return reply(503, { error: "session_ending" });
+    if (checking) return reply(200, {});
     const sameWork = ask.resume && [identity.lineage.campaign_id, identity.lineage.lease_id].includes(ask.resume);
     if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });

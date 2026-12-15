@@ -4,239 +4,100 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
-import { launcherChild, launcherWorkChild, runCatalogAdmit } from "../catalog_session.js";
-import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { commitLineageStart } from "../broker.js";
+import { commitTurnCatalogAdmit } from "../catalog_session.js";
+import { mintTurnChild } from "../turn_lease.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
+import { assertNoRemovedSettings, removedSettingsReasons } from "../../../shared/gas_profile.js";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const JEV_REPLAY = join(HERE, "../../../demos/jev_broker_poster/jev.replay.json");
+const CATALOG = loadCatalogFile(defaultCatalogPath());
+const TESTING = { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: [] };
+const INVESTIGATION = { label: "Investigation", mint: true, envelope: "ReadOnly", egress: [], axis: [] };
+const REMEDIATION = { label: "Remediation", mint: false, action: "require_approval", envelope: "WriteCapable", egress: [], axis: [] };
 
-function identity(dir, extra = {}) {
-  return new SessionIdentity({
-    AXIS_SESSION: "jev-wired",
-    AXIS_USER: "alice",
-    AXIS_TENANT: "t",
-    AXIS_DEVICE_ID: "d",
-    AXIS_LEASE_ID: "L101",
-    AXIS_CAMPAIGN_ID: "L101",
-    AXIS_NODE_ID: "N101",
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    ...extra,
-  });
+async function withSession(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-session-"));
+  const dbPath = join(dir, "audit.db");
+  const sink = new SqliteEventSink({ dbPath });
+  const identity = new SessionIdentity({ AXIS_SESSION: "s", AXIS_USER: "alice" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  try {
+    await fn({ sink, identity, dbPath });
+  } finally {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
-test("AXIS_TASK unset skips Jev", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-skip-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
+function turnOf(sink, identity, envelope) {
+  return mintTurnChild({
+    sink, identity, turn: 1, env: {}, catalog: CATALOG,
+    envelopeSource: () => ({ envelope, category: null, approval: "allow", egress: [] }),
+  }).lease;
+}
+
+test("a turn's catalog children are minted under the turn lease", async () => {
+  await withSession(({ sink, identity, dbPath }) => {
+    const turn = turnOf(sink, identity, "ExecuteLocal");
+    const out = commitTurnCatalogAdmit({
+      sink, identity, decisions: [INVESTIGATION, TESTING, REMEDIATION], parent_lease_id: turn.lease_id, maxEnvelope: "ExecuteLocal", env: {},
     });
-    const out = await runCatalogAdmit({ sink, identity: id, env: {} });
-    assert.equal(out.skipped, true);
-    assert.equal(out.reason, "no_AXIS_TASK");
+    assert.equal(out.task_source, "chat");
+    const [investigation, testing, remediation] = out.authorities;
+    assert.equal(sink.leases().get(investigation.lease_id).parent_lease_id, turn.lease_id);
+    assert.equal(sink.leases().get(testing.lease_id).parent_lease_id, turn.lease_id);
+    assert.equal(remediation.lease_id, null, "a row that needs approval is not minted here");
     const db = new Database(dbPath, { readonly: true });
-    const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
-    assert.equal(n, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE event='axis.catalog.admit'").get().n, 1);
     db.close();
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  });
 });
 
-test("AXIS_TASK without replay or live returns error, mints nothing extra", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-miss-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
-    });
-    const out = await runCatalogAdmit({
-      sink,
-      identity: id,
-      env: { AXIS_TASK: "Investigate a production regression" },
-    });
-    assert.equal(out.skipped, false);
-    assert.match(out.error, /AXIS_TASK requires/);
-    const db = new Database(dbPath, { readonly: true });
-    const ids = db.prepare("SELECT lease_id FROM leases").all().map((r) => r.lease_id);
-    assert.deepEqual(ids, ["L101"]);
-    db.close();
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("a row wider than its turn is not minted under it", async () => {
+  await withSession(({ sink, identity }) => {
+    const turn = turnOf(sink, identity, "ReadOnly");
+    const [testing, investigation] = commitTurnCatalogAdmit({
+      sink, identity, decisions: [TESTING, INVESTIGATION], parent_lease_id: turn.lease_id, maxEnvelope: "ReadOnly", env: {},
+    }).authorities;
+    assert.equal(testing.lease_id, null);
+    assert.ok(investigation.lease_id);
+  });
 });
 
-test("replay on session start: mint Investigation+Testing; hold Remediation", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-admit-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
-    });
-    const out = await runCatalogAdmit({
-      sink,
-      identity: id,
-      env: {
-        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-        AXIS_JEV_REPLAY: JEV_REPLAY,
-        AXIS_CATALOG_LEASE_MAP: JSON.stringify({
-          Investigation: "L102",
-          Testing: "L103",
-        }),
-      },
-    });
-    assert.equal(out.skipped, false);
-    assert.equal(out.error, undefined);
-    const minted = out.authorities.filter((a) => a.mint).map((a) => a.label);
-    const held = out.authorities.filter((a) => a.action === "require_approval").map((a) => a.label);
-    const folded = out.authorities.filter((a) => a.action === "fold").map((a) => a.label);
-    assert.deepEqual(minted, ["Investigation", "Testing"]);
-    assert.ok(held.includes("Remediation"));
-    assert.deepEqual(folded, ["Research"]);
-    assert.equal(out.authorities.find((a) => a.label === "Remediation").lease_id, null);
-    assert.equal(out.authorities.find((a) => a.label === "Investigation").lease_id, "L102");
-    assert.deepEqual(launcherWorkChild(out), { lease_id: "L103" }, "Testing is the one child that may change files");
-    assert.equal(launcherChild(out, "L102"), true);
-    assert.equal(launcherChild(out, "L101"), false);
-    const db = new Database(dbPath, { readonly: true });
-    const ids = db.prepare("SELECT lease_id FROM leases ORDER BY lease_id").all().map((r) => r.lease_id);
-    assert.deepEqual(ids, ["L101", "L102", "L103"]);
-    const admit = db
-      .prepare("SELECT COUNT(*) AS n FROM events WHERE event='axis.catalog.admit'")
-      .get().n;
-    assert.equal(admit, 1);
-    db.close();
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+test("LEMON_CLASSIFY, AXIS_TASK and AXIS_SELECTOR were removed: a start that sets one is refused", () => {
+  assert.deepEqual(removedSettingsReasons({}), []);
+  assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY: " ", AXIS_TASK: "" }), [], "an empty value sets nothing");
+  for (const [key, value] of [["LEMON_CLASSIFY", "on"], ["LEMON_CLASSIFY", "off"], ["AXIS_TASK", "fix it"], ["AXIS_SELECTOR", "laya"]]) {
+    const [reason, ...rest] = removedSettingsReasons({ [key]: value });
+    assert.match(reason, new RegExp(`^${key} was removed: .*; unset it$`));
+    assert.deepEqual(rest, []);
+    assert.throws(() => assertNoRemovedSettings({ [key]: value }), new RegExp(`refused to start: ${key} was removed`));
   }
+  assert.equal(removedSettingsReasons({ LEMON_CLASSIFY: "on", AXIS_TASK: "x", AXIS_SELECTOR: "llm" }).length, 3);
+  assert.doesNotThrow(() => assertNoRemovedSettings({ GAS_SELECTOR: "llm" }));
 });
 
-test("a given catalog is admitted instead of AXIS_CATALOG; a null one mints nothing", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-given-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
-    });
-    const env = {
-      AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-      AXIS_JEV_REPLAY: JEV_REPLAY,
-      AXIS_CATALOG: join(dir, "missing.catalog.json"),
-    };
-    const none = await runCatalogAdmit({ sink, identity: id, env, catalog: null });
-    assert.ok(none.error);
-    assert.equal(none.authorities.length, 0);
-    const out = await runCatalogAdmit({ sink, identity: id, env, catalog: loadCatalogFile(defaultCatalogPath()) });
-    assert.equal(out.error, undefined);
-    assert.deepEqual(out.authorities.filter((a) => a.mint).map((a) => a.label), ["Investigation", "Testing"]);
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
+test("LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: a start that sets the old name is refused, naming the new", () => {
+  assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: "  " }), [], "an empty value sets nothing");
+  assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: "keyword", GAS_SELECTOR: "laya" }), [
+    "LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: GAS_SELECTOR is already set; unset LEMON_CLASSIFY_MODE",
+  ]);
+  for (const value of ["llm", "keyword", "laya"]) {
+    assert.deepEqual(removedSettingsReasons({ LEMON_CLASSIFY_MODE: value }), [
+      `LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR: set GAS_SELECTOR=${value} instead; unset it`,
+    ]);
+    assert.throws(() => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: value }), /refused to start: LEMON_CLASSIFY_MODE was renamed GAS_SELECTOR/);
+    assert.throws(
+      () => assertNoRemovedSettings({ LEMON_CLASSIFY_MODE: value, GAS_SELECTOR: value }),
+      /LEMON_CLASSIFY_MODE was renamed/,
+      "the old name is refused even beside the new one",
+    );
   }
-});
-
-test("replay whose state does not match AXIS_TASK mints nothing", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-stale-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
-    });
-    const out = await runCatalogAdmit({
-      sink,
-      identity: id,
-      env: {
-        AXIS_TASK: "a completely different prompt",
-        AXIS_JEV_REPLAY: JEV_REPLAY,
-      },
-    });
-    assert.match(out.error || "", /does not match prompt/);
-    const db = new Database(dbPath, { readonly: true });
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM leases").get().n, 1);
-    db.close();
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("consult veto on AXIS_TASK mints no children", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "jev-veto-"));
-  try {
-    const dbPath = join(dir, "audit.db");
-    const sink = new SqliteEventSink({ dbPath });
-    const id = identity(dir);
-    sink.applyLeaseCommand({
-      command_id: "mint:L101",
-      op: LEASE_OP.mint,
-      lease_id: "L101",
-    });
-    const out = await runCatalogAdmit({
-      sink,
-      identity: id,
-      env: {
-        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-        AXIS_JEV_REPLAY: JEV_REPLAY,
-      },
-      consult: { replay: true, class: "malicious" },
-    });
-    assert.equal(out.outcome, "refuse_all");
-    assert.equal(out.authorities.length, 0);
-    const db = new Database(dbPath, { readonly: true });
-    const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
-    assert.equal(n, 1);
-    db.close();
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("launcherWorkChild: the one minted AXIS_TASK child whose envelope may change files", () => {
-  const admit = (authorities, task_source = "launcher") => ({ task_source, authorities });
-  const child = (lease_id, envelope, extra = {}) => ({ mint: true, lease_id, envelope, ...extra });
-  assert.equal(launcherWorkChild(admit([child("L102", "ReadOnly")])), null);
-  assert.equal(launcherWorkChild(admit([child("L102", "bogus")])), null, "an unknown envelope is ReadOnly");
-  assert.deepEqual(launcherWorkChild(admit([child("L102", "ReadOnly"), child("L103", "WriteCapable")])), { lease_id: "L103" });
-  assert.deepEqual(launcherWorkChild(admit([child("L103", "ExecuteLocal"), child("L104", "WriteCapable")])), { ambiguous: ["L103", "L104"] });
-  assert.deepEqual(
-    launcherWorkChild(admit([child("L103", "ExecuteLocal"), child(null, "WriteCapable", { mint: false, action: "require_approval" })])),
-    { lease_id: "L103" },
-    "a held row has no lease",
-  );
-  assert.equal(launcherWorkChild(admit([child("L103", "ExecuteLocal")], "chat")), null, "only the session's AXIS_TASK admit");
-  assert.equal(launcherWorkChild({ skipped: true }), null);
 });

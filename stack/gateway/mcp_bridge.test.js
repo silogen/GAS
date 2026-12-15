@@ -35,7 +35,6 @@ test("a stdio MCP host (gaia-class) drives the unified gateway via the stdio->HT
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gaia-via-bridge",
     AXIS_USER: "test",
-    LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "bridge-token-xyz",
   };
   const gw = createUnifiedGateway({ env, exec: echoExec });

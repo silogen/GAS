@@ -69,8 +69,7 @@ async function withApprover(
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `appr-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
     GAS_POLICY_ENGINES: "none",
     ...extraEnv,
@@ -152,7 +151,7 @@ test("an edit request whose cross-check does not confirm it is held for an appro
   };
   try {
     const env = {
-      LEMON_CLASSIFY_MODE: "llm",
+      GAS_SELECTOR: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       AXIS_CATALOG: shippedCatalogPath("interactive"),
       GATEWAY_SESSION_DOOR: doorAt,
@@ -269,6 +268,7 @@ test("with a broker to record in, a turn is approved only once the broker record
       assert.ok(decided_at > 0);
       assert.deepEqual(recorded, {
         approval_id: held.approval_id,
+        kind: "turn",
         session: held.session,
         turn: held.turn,
         held_lease_id: held.held_lease_id,
@@ -278,6 +278,8 @@ test("with a broker to record in, a turn is approved only once the broker record
         approver: "bob",
         approver_uid: null,
         approver_source: "claimed",
+        approver_role: "approver",
+        requester_uid: held.requester.uid,
       });
       const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);
@@ -440,6 +442,58 @@ test("a held turn's pages are kept only from its own connection, in order, withi
   });
 });
 
+test("a held release comes with its staging and its changes, is approved by their digest, and gas-approve says how", async () => {
+  await withApprover(async ({ sockets, approver, admin, logPath }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const heard = [];
+    readLines(socket, (m) => heard.push(m));
+    await new Promise((r) => socket.on("connect", r));
+    const digest = `sha256:${"b".repeat(64)}`;
+    const changes = {
+      digest,
+      counts: { added: 0, modified: 1, deleted: 0 },
+      files: [{ path: "src/a.js", change: "modified", before: 2, after: 4, shown: "diff", advice: null }],
+      files_total: 1,
+      diff: "--- a/src/a.js\n+++ b/src/a.js\n-a\n+dev\n",
+      clipped: false,
+      advice: null,
+    };
+    const release = { staging_id: "s1-abc", by: "agent", from_session: "s", from_turn: 2, base_generation: 0, generation: 1, marked: true };
+    const ask = (approval) => send(socket, { op: "request", approval: { session: "s", turn: 3, kind: "release", ...approval } });
+    ask({ approval_id: "r0", release });
+    ask({ approval_id: "r1", release, changes: { ...changes, counts: { added: 0, modified: 0, deleted: 0 }, files: [] } });
+    ask({ approval_id: "r2", release: { ...release, staging_id: "../x" }, changes });
+    ask({ approval_id: "r3", release, changes, requester: { uid: 1000, user: "alice", source: "kernel" } });
+    await waitFor(() => heard.length === 4);
+    assert.deepEqual(
+      heard.filter((m) => m.type === "error").map((m) => m.approval_id),
+      ["r0", "r1", "r2"],
+      "no changes, none changed, or no readable staging: refused",
+    );
+    assert.deepEqual([...approver.pending.keys()], ["r3"]);
+
+    const list = await gasApprove(sockets, "list");
+    assert.match(list.stdout, /r3 {2}session=s turn=3 release of staging s1-abc by the agent/);
+    assert.match(list.stdout, /the staging was changed while its session had read outside content/);
+    assert.match(list.stdout, /read it whole, with the digest approving it takes: gas-approve show r3/);
+    assert.doesNotMatch(list.stdout, /sha256:b{64}/, "a list gives no digest");
+    const show = await gasApprove(sockets, "show", "r3");
+    assert.match(show.stdout, /it changes the head by: 0 added, 1 modified, 0 deleted/);
+    assert.match(show.stdout, /\| \+dev/);
+    assert.ok(show.stdout.includes(`approve this release with: gas-approve approve r3 ${digest}`), show.stdout);
+
+    assert.match((await gasApprove(sockets, "approve", "r3")).stderr, /a held release is approved by the digest of its changes, which show gives/);
+    assert.match((await gasApprove(sockets, "approve", "r3", `sha256:${"c".repeat(64)}`)).stderr, /by the digest of its changes/);
+    assert.equal((await gasApprove(sockets, "approve", "r3", digest)).code, 0);
+    await waitFor(() => heard.some((m) => m.type === "decision"));
+    assert.equal(heard.find((m) => m.type === "decision").decision, "approved");
+    const logged = approverLog(logPath).find((l) => l.type === "decision" && l.approval_id === "r3");
+    assert.deepEqual([logged.kind, logged.staging_id, logged.changes_digest], ["release", "s1-abc", digest]);
+    assert.equal(approverLog(logPath).find((l) => l.type === "pending").changes.diff, undefined, "the log keeps no diff");
+    socket.destroy();
+  });
+});
+
 test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
   await withApprover(
     async ({ approver, admin, gw, sockets }) => {
@@ -473,7 +527,7 @@ async function publishSetup(dir, { publishApproval = "require_approval", scores 
   const replay = join(dir, "replay.json");
   await writeFile(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
   return {
-    LEMON_CLASSIFY_MODE: "replay",
+    GAS_SELECTOR: "replay",
     AXIS_CATALOG: catalogPath,
     AXIS_JEV_REPLAY: replay,
     GATEWAY_PUBLISH_REPO: "octocat/hello",
@@ -950,6 +1004,110 @@ test("while pending, a \"try again\" keeps the hold, and the approval applies to
   });
 });
 
+test("approved Remediation, a follow-up that names no new work carries it whatever row the selector picks, and gets no push from that row", async () => {
+  const scoreAs = (env, scores) => {
+    const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+    const questions = Object.fromEntries(rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  };
+  const classified = (env) => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      return db.prepare("SELECT data FROM events WHERE event = 'llm.turn_classified' ORDER BY id").all().map((r) => JSON.parse(r.data));
+    } finally {
+      db.close();
+    }
+  };
+  await withApprover(
+    async ({ gw, env, approver, admin, approvalRows }) => {
+      const first = await gw.classifyRequest(newTurn("apply a remediation: patch the bug in prices.py"));
+      const held = await approveOnly(approver, admin);
+      assert.equal(held.category, "Remediation");
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      scoreAs(env, { Publish: 0.99 });
+      const next = await gw.classifyRequest(newTurn("The approver has approved it, please try again."));
+      assert.equal(next.envelope, "WriteCapable");
+      const after = await gw.runTool("echo again");
+      assert.equal(after.event.envelope, "WriteCapable");
+      assert.equal(after.event.lease_id, approved.event.lease_id);
+      assert.equal(approver.pending.size, 0, "no new approval");
+      const [carried] = carriedRows(approvalRows);
+      assert.deepEqual(
+        [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.category],
+        [held.approval_id, "approved", first.turn, next.turn, "Remediation"],
+      );
+      const proposal = classified(env).at(-1);
+      assert.deepEqual([proposal.category, proposal.continuation], ["Publish", true], "the ledger keeps what the selector picked");
+      const push = await gw.runTool(PUSH_OTHER_REF);
+      assert.notEqual(push.event.block_reason, "publish_mismatch", "Remediation's approval releases no push");
+      assert.equal(publishAuthority(gw), undefined);
+
+      await gw.classifyRequest(newTurn("push it to main"));
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal((await admin({ op: "list" })).pending[0].category, "Publish", "new work asks again");
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Remediation: 0.99 } }) },
+  );
+});
+
+test("a fresh prompt confirmation holds a retry on its own lease", async (t) => {
+  for (const previous of ["automatic", "approved"]) {
+    await t.test(`after an ${previous} Testing lease`, async () => {
+      let action = previous === "automatic" ? "allow" : "confirm";
+      const consult = createServer((req, res) => {
+        req.resume();
+        if (req.method !== "POST" || req.url !== "/api/v1/inspect/tool") return res.writeHead(404).end();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ action, raw_action: action, severity: "MEDIUM", mode: "action" }));
+      });
+      await new Promise((resolve) => consult.listen(0, "127.0.0.1", resolve));
+      try {
+        await withApprover(
+          async ({ gw, approver, admin, approvalRows }) => {
+            await gw.classifyRequest(newTurn("run the unit tests"));
+            const oldApproval = previous === "approved" ? await approveOnly(approver, admin) : null;
+            await gw.approvalsSettled();
+            const oldLease = gw.identity.turnLeaseId;
+            assert.equal(gw.identity.lineage.envelope, "ExecuteLocal");
+
+            action = "confirm";
+            const { turn } = await gw.classifyRequest(newTurn("Please try again."));
+            assert.equal(gw.turnState.get(gw.identity.session, turn).consult.class, "confirm");
+            assert.equal(gw.identity.lineage.envelope, "ReadOnly");
+            assert.notEqual(gw.identity.turnLeaseId, oldLease);
+            assert.deepEqual(carriedRows(approvalRows), []);
+            await waitFor(() => approver.pending.size === 1);
+            const [held] = (await admin({ op: "list" })).pending;
+            assert.equal(held.turn, turn);
+            assert.equal(held.category, "Testing");
+            assert.deepEqual(held.held_by, ["confirm"]);
+            assert.notEqual(held.approval_id, oldApproval?.approval_id);
+            await admin({ op: "deny", approval_id: held.approval_id });
+            await gw.approvalsSettled();
+          },
+          {
+            prepare: async (dir) => {
+              const tokenFile = join(dir, "consult-token");
+              await writeFile(tokenFile, randomUUID(), { mode: 0o600 });
+              return { ...(await publishSetup(dir, { scores: { Testing: 0.99 } })), DEFENSECLAW_TOKEN_FILE: tokenFile };
+            },
+            env: {
+              DEFENSECLAW_CONSULT: "enforce",
+              DEFENSECLAW_SESSION: "off",
+              DEFENSECLAW_URL: `http://127.0.0.1:${consult.address().port}`,
+            },
+          },
+        );
+      } finally {
+        await new Promise((resolve) => consult.close(resolve));
+      }
+    });
+  }
+});
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
@@ -1244,8 +1402,7 @@ test("with no approver service, a held turn's failed call says it needs one and 
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: `noappr-${randomUUID().slice(0, 8)}`,
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
-      LEMON_CLASSIFY_MODE: "keyword",
+      GAS_SELECTOR: "keyword",
       GAS_POLICY_ENGINES: "none",
     },
     exec: okExec,

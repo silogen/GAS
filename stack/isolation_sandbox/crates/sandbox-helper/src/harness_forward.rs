@@ -5,7 +5,7 @@
 //! Byte-splice from the harness vsock (Firecracker `<uds>_<PORT>`) to the
 //! gateway HTTP unix socket. No HTTP parse here — the gateway owns the
 //! request syntax. The helper still sees attacker-controlled bytes; tests
-//! below hammer the splice with garbage, floods, and short reads.
+//! below send the splice malformed bytes, floods, and short reads.
 
 use std::path::{Path, PathBuf};
 
@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn garbage_from_guest_is_spliced_not_parsed() {
+    async fn malformed_bytes_from_guest_are_spliced_not_parsed() {
         let (mut guest, helper_guest, dir) = pair().await;
         let (mut gw_server, helper_gw, dir2) = pair().await;
         let join = tokio::spawn(async move { splice_limited(helper_guest, helper_gw, 1024).await });

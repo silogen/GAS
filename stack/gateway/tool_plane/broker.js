@@ -32,6 +32,8 @@ import {
 } from "../../shared/lease_authority.js";
 import {
   HARNESS_RECEIPT_PREFIX,
+  SERVICE_RECEIPT_PREFIX,
+  SERVICES_AUDIENCE,
   attachTerminal as attachTerminalChecked,
   checkTerminal as checkTerminalChecked,
   detachTerminal as detachTerminalChecked,
@@ -45,7 +47,7 @@ import {
   grantsWithin,
   turnGrantFromCatalog,
 } from "../../shared/catalog_admit.js";
-import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
+import { egressHasAudience, normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
@@ -795,6 +797,54 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
   });
 }
 
+/**
+ * A receipt to start one service in the session's sandbox, from the lease
+ * the session is bound to. That lease must be ACTIVE with its whole chain, at
+ * the epoch the gateway holds, and hold the catalog's `services` egress. The
+ * receipt names that lease and the digest of exactly what will start (client
+ * serviceDigest); the helper redeems it, once, right before start_service,
+ * with the policy the service runs under.
+ *
+ * @returns {{ok:boolean, reason:string|null, command_id:string|null}}
+ */
+export function commitServiceStart(sink, { identity, service_sha256 } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitServiceStart({ identity, service_sha256 });
+  const refused = (reason) => ({ ok: false, reason, command_id: null });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return refused(LEASE_CODE.store_unavailable);
+  const lease_id = identity?.lineage?.lease_id;
+  const digest = String(service_sha256 || "").toLowerCase();
+  if (!identity?.session || !lease_id || !HARNESS_DIGEST.test(digest)) return refused(LEASE_CODE.invalid_op);
+  return sink.runInWriteTx(() => {
+    const live = liveLease(sink, lease_id);
+    if (!live.ok) return refused(live.reason);
+    const lease_epoch = Number(live.row.lease_epoch);
+    if (Number(identity.lineage.lease_epoch) !== lease_epoch) return refused("stale_epoch");
+    if (!egressHasAudience(live.row.egress, SERVICES_AUDIENCE)) return refused("no_services_egress");
+    const command_id = `${SERVICE_RECEIPT_PREFIX}${identity.session}:${randomUUID()}`;
+    const handle_id = sink.insertHandleNested({
+      handle_id: randomUUID(),
+      lease_id,
+      tenant: identity.tenant,
+      fingerprint: digest,
+      command_id,
+      lease_epoch,
+      session: identity.session,
+    });
+    sink.insertEvent({
+      event: "axis.service.intent",
+      time: Date.now() / 1000,
+      command_id,
+      handle_id,
+      lease_id,
+      campaign_id: identity.lineage.campaign_id,
+      lease_epoch,
+      identity: identity.identityBlock(),
+      service_sha256: digest,
+    });
+    return { ok: true, reason: null, command_id };
+  });
+}
+
 /** The lease a terminal is attached under: the work's root, which every turn's lease is under. */
 function terminalLease(identity) {
   return identity?.lineage?.campaign_id || identity?.lineage?.lease_id || null;
@@ -1252,7 +1302,7 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
 
 /**
  * Apply catalog mint decisions. Selector scores are not a grant.
- * require_approval and fold never get a lease_id. Broker allocates ids.
+ * require_approval never gets a lease_id. Broker allocates ids.
  */
 /** Revoke a lease and every descendant. Next admit on those ids refuses. */
 export function retireLeaseCone(sink, lease_id) {
@@ -1313,9 +1363,50 @@ export function retireTurnCone(sink, lease_id, keep = []) {
 }
 
 /**
+ * How wide a sibling of `turn_lease_id` may be minted under `parent_lease_id`:
+ * no wider than the parent, and WriteCapable only beside a turn lease that is
+ * (the broker grants that only with an approver). False when the turn lease
+ * is not an ACTIVE lease under that parent.
+ */
+export function siblingCap(store, { parent_lease_id, turn_lease_id }) {
+  const turn = turn_lease_id ? store?.get?.(turn_lease_id) ?? null : null;
+  if (!turn || turn.state !== LEASE_STATE.ACTIVE || turn.parent_lease_id !== parent_lease_id) return false;
+  const parent = store.get(parent_lease_id)?.envelope ?? null;
+  const own = turn.envelope === ENVELOPE.WriteCapable ? ENVELOPE.WriteCapable : ENVELOPE.ExecuteLocal;
+  return envelopeWithin(parent, own) ? own : parent;
+}
+
+/**
+ * Whether `lease`, a sibling an earlier turn minted, may stand beside
+ * `turn_lease_id` as it is now: ACTIVE under `parent_lease_id`, within
+ * siblingCap and `maxEnvelope`, and within the lease the session presented
+ * (`presented_lease_id`) when that has an envelope, as a new sibling would be.
+ */
+export function siblingFits(store, lease, { parent_lease_id, turn_lease_id, maxEnvelope = null, presented_lease_id = null } = {}) {
+  if (!lease || lease.state !== LEASE_STATE.ACTIVE || lease.parent_lease_id !== parent_lease_id) return false;
+  const envelope = lease.envelope ?? ENVELOPE.ReadOnly;
+  const cap = siblingCap(store, { parent_lease_id, turn_lease_id });
+  if (cap === false || !envelopeWithin(cap, envelope)) return false;
+  if (maxEnvelope && !envelopeWithin(maxEnvelope, envelope)) return false;
+  if (!presented_lease_id) return true;
+  const presented = store?.get?.(presented_lease_id) ?? null;
+  if (!presented) return false;
+  if (!presented.envelope) return true;
+  const egress = lease.egress ?? [];
+  const axis = lease.axis ?? [];
+  return (
+    envelopeWithin(presented.envelope, envelope) &&
+    grantsWithin(presented.egress, egress, normalizeEgress).length === egress.length &&
+    grantsWithin(presented.axis, axis, normalizeAxis).length === axis.length
+  );
+}
+
+/**
  * With `presented_lease_id` (the lease the session presented), every child
  * holds no more than that lease when it has an envelope (a subagent's), and a
- * lease the ledger does not have mints nothing.
+ * lease the ledger does not have mints nothing. With `turn_lease_id` the
+ * children are that turn lease's siblings, minted beside it under
+ * `parent_lease_id` and capped by siblingCap, not by the turn's envelope.
  */
 export function commitCatalogChildren(sink, {
   parent_lease_id,
@@ -1323,17 +1414,21 @@ export function commitCatalogChildren(sink, {
   leaseIdFor = null,
   maxEnvelope = null,
   presented_lease_id = null,
+  turn_lease_id = null,
   env = process.env,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
   if (sink?.brokerRemote) {
-    return sink.brokerRemote.commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor, maxEnvelope, presented_lease_id });
+    return sink.brokerRemote.commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor, maxEnvelope, presented_lease_id, turn_lease_id });
   }
+  const refuseAll = (reason) =>
+    decisions.map((d) => (d?.mint ? { ...d, mint: false, lease_id: null, reason } : { ...d, lease_id: null }));
   const presented = presented_lease_id ? sink?.leases?.()?.get(presented_lease_id) ?? null : null;
-  if (presented_lease_id && !presented) {
-    return decisions.map((d) =>
-      d?.mint ? { ...d, mint: false, lease_id: null, reason: "unknown_presented_lease" } : { ...d, lease_id: null },
-    );
+  if (presented_lease_id && !presented) return refuseAll("unknown_presented_lease");
+  if (turn_lease_id) {
+    const cap = siblingCap(sink?.leases?.(), { parent_lease_id, turn_lease_id });
+    if (cap === false) return refuseAll("not_a_sibling");
+    maxEnvelope = maxEnvelope && envelopeWithin(cap, maxEnvelope) ? maxEnvelope : cap;
   }
   sweepAuthority(sink, env);
   // After an edit narrowed the catalog, each child gets no more than its narrowed row.

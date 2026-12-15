@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -60,8 +60,7 @@ async function withPlanning(fn, { env: extra = {}, approver: on = true, timeoutS
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `plan-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     GAS_POLICY_ENGINES: "none",
     GAS_PLANNING: "on",
     ...(on ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
@@ -233,6 +232,64 @@ test("plan first: the turn plans ReadOnly; the approved plan mints its execution
     },
     { env: { GAS_PLAN_FIRST: "on" } },
   );
+});
+
+test("plan first with more than one row: siblings wait for the plan, then hold no more than its lease (egress only for WriteCapable)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "planning-rows-"));
+  const replay = join(dir, "turn.jev.json");
+  const questions = { Investigation: { noul: 0.98 }, Testing: { noul: 0.91 }, Research: { noul: 0.9 }, Remediation: { noul: 0.1 }, Publish: { noul: 0.1 } };
+  writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  const row = (gw, label) => (gw.identity.catalogAdmit?.authorities ?? []).find((a) => a?.label === label) ?? null;
+  try {
+    await withPlanning(
+      async ({ gw, approver, admin }) => {
+        await gw.classifyRequest(newTurn("investigate the bug, run the tests and read the docs"));
+        assert.equal(row(gw, "Investigation").turn_row, true);
+        for (const label of ["Testing", "Research"]) {
+          assert.deepEqual([row(gw, label).mint, row(gw, label).reason], [false, "plan_first"], `${label} before the plan`);
+        }
+        const submitted = gw.submitPlan({ plan: "1. Run the tests", needs: "ExecuteLocal" });
+        await waitFor(() => approver.pending.size === 1);
+        const [listed] = (await admin({ op: "list" })).pending;
+        await approvePlan(admin, listed.approval_id);
+        const r = await submitted;
+        assert.deepEqual([r.outcome, r.envelope], ["approved", "ExecuteLocal"]);
+        const testing = row(gw, "Testing");
+        assert.equal(testing.mint, true, "an ExecuteLocal plan's turn has its ExecuteLocal sibling");
+        assert.equal(gw.sink.leases().get(testing.lease_id).envelope, "ExecuteLocal");
+        assert.deepEqual([row(gw, "Research").mint, row(gw, "Research").reason], [false, "plan_first"], "no egress beside a plan that is not WriteCapable");
+      },
+      { env: { GAS_PLAN_FIRST: "on", GAS_SELECTOR: "", AXIS_JEV_REPLAY: replay } },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("plan first: re-admitting the primary as ReadOnly also retires the earlier plan's ExecuteLocal sibling", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "planning-readmit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = join(dir, "rows.json");
+  const replay = join(dir, "turn.json");
+  const row = (label, role_id, envelope) => ({ label, role_id, description: label, approval: "allow", envelope, project: "local", egress: [] });
+  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
+  change("ExecuteLocal");
+  writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Build: { noul: 0.98 }, Testing: { noul: 0.91 } } }));
+  await withPlanning(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("build and test"));
+    const sibling = () => gw.identity.catalogAdmit.authorities.find((a) => a.label === "Testing" && a.mint);
+    assert.equal(sibling(), undefined);
+    const plan = gw.submitPlan({ plan: "Build and test", needs: "ExecuteLocal" });
+    await waitFor(() => approver.pending.size === 1);
+    await approvePlan(admin, [...approver.pending.keys()][0]);
+    assert.equal((await plan).outcome, "approved");
+    const id = sibling().lease_id;
+    assert.equal(gw.sink.leases().get(id).envelope, "ExecuteLocal");
+    change("ReadOnly");
+    assert.equal((await gw.runTool("echo now")).event.envelope, "ReadOnly");
+    assert.equal(sibling(), undefined);
+    assert.notEqual(gw.sink.leases().get(id).state, "ACTIVE");
+  }, { env: { GAS_PLAN_FIRST: "on", GAS_SELECTOR: "", AXIS_JEV_REPLAY: replay, AXIS_CATALOG: catalog } });
 });
 
 test("a denied plan, an expired one, and one with no approver leave the turn's lease as it was", async () => {

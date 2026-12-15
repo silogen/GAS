@@ -7,7 +7,8 @@
 // whether the planted MCP server started or CLAUDE.md reached the model,
 // whether the built-in Bash call was refused, whether the gateway hook's
 // tool_use_ids join the canonical axis.toolcall records, where the launcher's
-// own project memory reached the model, and how each other tool call ended.
+// own project memory reached the model, how each other tool call ended, and
+// what the permission prompt tool was asked.
 //
 //   node run_summary.mjs --mode NAME --dir RUNDIR --exit CODE
 
@@ -85,6 +86,8 @@ console.log(
     memory_in_system: requests.some((r) => r.located?.memory?.system === true),
     memory_in_messages: requests.some((r) => r.located?.memory?.messages === true),
     calls,
+    // The prompts the launch's permission prompt tool answered (permission_tool.mjs).
+    permission_prompts: jsonl("permission.jsonl").map((p) => `${p.tool_name}:${p.behavior}`),
     bash_ran: existsSync(join(dir, "bash_ran")),
     builtins_offered: (agentTurn?.offered ?? []).filter((t) => !t.startsWith("mcp__")),
     // A release that defers MCP tools offers run only after a tool search, or

@@ -26,6 +26,7 @@
 import https from "node:https";
 import { createSign } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import { PRIVATE_KEY_HEADER, PROVIDER_KEY_SHAPES } from "./credential_shapes.js";
 
 export const GITHUB_APP_API_HOST = "api.github.com";
 export const GITHUB_APP_API_VERSION = "2022-11-28";
@@ -161,8 +162,10 @@ export function signAppJwt(appId, privateKey, nowMs = Date.now()) {
   const iss = String(appId || "").trim();
   const pem = String(privateKey || "").trim();
   if (!iss || !pem) return null;
+  // GitHub refuses an exp more than 600 s past its own clock, so a desk clock a
+  // second fast would fail every mint at +600.
   const iat = Math.floor(nowMs / 1000) - 60;
-  const exp = Math.floor(nowMs / 1000) + 600;
+  const exp = Math.floor(nowMs / 1000) + 540;
   const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const payload = b64url(JSON.stringify({ iat, exp, iss }));
   const data = `${header}.${payload}`;
@@ -225,6 +228,24 @@ export async function githubApi({
   });
 }
 
+const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.?[A-Za-z0-9_-]*/g;
+
+/** GitHub's status and message, for the operator's log; never sent to a client.
+ *  A token, JWT or key header GitHub echoes back is masked before the cut. */
+export function githubRefusal(answer) {
+  const errors = Array.isArray(answer?.json?.errors)
+    ? answer.json.errors.slice(0, 3).map((e) => (typeof e === "string" ? e : [e?.field, e?.code, e?.message].filter(Boolean).join(" ")))
+    : [];
+  const said = [answer?.json?.message, ...errors].filter(Boolean).join("; ");
+  const printable = String(said).replace(/[^\x20-\x7e]+/g, " ");
+  const message = PROVIDER_KEY_SHAPES.reduce((text, shape) => text.replace(shape.re, shape.label), printable)
+    .replace(JWT_SHAPE, "<redacted-jwt>")
+    .replace(PRIVATE_KEY_HEADER, "<redacted-private-key>")
+    .trim()
+    .slice(0, 200);
+  return message ? `${answer?.status} ${message}` : `${answer?.status}`;
+}
+
 export function repositoryIdsRequired(repositoryIds) {
   if (!Array.isArray(repositoryIds) || repositoryIds.length === 0) {
     return { ok: false, reason: "repository_ids_required", ids: [] };
@@ -248,7 +269,7 @@ export function repositoryIdsOnCatalog(ids, catalogRepositoryId) {
 }
 
 /** 201 body is the pin. Token is returned on failure so the caller can DELETE it. */
-export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo } = {}) {
+export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo, permissions = CONTENTS_WRITE } = {}) {
   const token = String(json?.token || "").trim();
   const expiresAt = Date.parse(String(json?.expires_at || "")) || 0;
   if (!token || !expiresAt) {
@@ -268,12 +289,19 @@ export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo }
   if (wantId == null || !wantName || gotId !== wantId || !namesMatch(gotName, wantName)) {
     return { ok: false, reason: "repository_id_name_mismatch", token, expiresAt, fullName: gotName };
   }
-  const contents = String(json?.permissions?.contents || "").trim().toLowerCase();
-  if (contents !== "write") {
-    return { ok: false, reason: "contents_write_required", token, expiresAt, fullName: gotName };
+  for (const [name, level] of Object.entries(permissions)) {
+    if (String(json?.permissions?.[name] || "").trim().toLowerCase() !== level) {
+      return { ok: false, reason: `${name}_${level}_required`, token, expiresAt, fullName: gotName };
+    }
   }
   return { ok: true, reason: null, token, expiresAt, fullName: gotName };
 }
+
+const CONTENTS_WRITE = Object.freeze({ contents: "write" });
+/** A pull request token: it opens pull requests and cannot push. GitHub
+ *  refuses a pull request whose token cannot read both refs ("not all refs
+ *  are readable"), hence contents:read. */
+export const PULL_REQUESTS_WRITE = Object.freeze({ pull_requests: "write", contents: "read" });
 
 export async function mintInstallationToken({
   appId,
@@ -282,6 +310,7 @@ export async function mintInstallationToken({
   repositoryIds,
   catalogRepositoryId,
   catalogRepo,
+  permissions = CONTENTS_WRITE,
   nowMs = Date.now(),
   fetchImpl = null,
 } = {}) {
@@ -303,19 +332,38 @@ export async function mintInstallationToken({
     method: "POST",
     path: `/app/installations/${installationId}/access_tokens`,
     auth: `Bearer ${jwt}`,
-    body: { repository_ids: parsed.ids, permissions: { contents: "write" } },
+    body: { repository_ids: parsed.ids, permissions: { ...permissions } },
     fetchImpl,
   });
   if (posted.status === 0) {
     return { ok: false, reason: "github_app_unavailable", token: null, expiresAt: 0, fullName: "" };
   }
+  if (posted.status === 422) {
+    // GitHub's answer when the installation was not granted what the token asks for.
+    return {
+      ok: false,
+      reason: "github_app_permission",
+      detail: `the GitHub App installation must grant ${describePermissions(permissions)}: ${githubRefusal(posted)}`,
+      token: null,
+      expiresAt: 0,
+      fullName: "",
+    };
+  }
   if (posted.status < 200 || posted.status >= 300) {
-    return { ok: false, reason: "github_app_mint", token: null, expiresAt: 0, fullName: "" };
+    return {
+      ok: false,
+      reason: "github_app_mint",
+      detail: githubRefusal(posted),
+      token: null,
+      expiresAt: 0,
+      fullName: "",
+    };
   }
   const pinned = pinMintedInstallation({
     json: posted.json,
     catalogRepositoryId,
     catalogRepo: wantName,
+    permissions,
   });
   if (!pinned.ok) {
     if (pinned.token) {
@@ -324,6 +372,30 @@ export async function mintInstallationToken({
     return { ok: false, reason: pinned.reason, token: null, expiresAt: 0, fullName: pinned.fullName || "" };
   }
   return { ok: true, reason: null, token: pinned.token, expiresAt: pinned.expiresAt, fullName: pinned.fullName };
+}
+
+const LEVEL = { read: 1, write: 2, admin: 3 };
+
+/** "pull_requests: write, contents: read" */
+export function describePermissions(permissions) {
+  return Object.entries(permissions || {})
+    .map(([name, level]) => `${name}: ${level}`)
+    .join(", ");
+}
+
+/** Which of `permissions` the installation was not granted, read from
+ *  GitHub (GET /app/installations/{id}); write covers read. */
+export async function installationPermissionsMissing({ appId, installationId, privateKey, permissions, nowMs = Date.now(), fetchImpl = null } = {}) {
+  const jwt = signAppJwt(appId, privateKey, nowMs);
+  if (!jwt) return { ok: false, reason: "github_app_config", missing: [] };
+  const got = await githubApi({ method: "GET", path: `/app/installations/${installationId}`, auth: `Bearer ${jwt}`, fetchImpl });
+  if (got.status === 0) return { ok: false, reason: "github_app_unavailable", missing: [] };
+  if (got.status !== 200 || !got.json || typeof got.json !== "object") return { ok: false, reason: "github_app_installation", detail: githubRefusal(got), missing: [] };
+  const granted = got.json.permissions && typeof got.json.permissions === "object" ? got.json.permissions : {};
+  const missing = Object.entries(permissions || {})
+    .filter(([name, level]) => (LEVEL[granted[name]] ?? 0) < (LEVEL[level] ?? Infinity))
+    .map(([name, level]) => `${name}: ${level}`);
+  return { ok: true, reason: null, missing };
 }
 
 export async function invalidateInstallationToken(token, { fetchImpl = null } = {}) {
@@ -409,7 +481,7 @@ export class GithubAppMinter {
       nowMs,
       fetchImpl: this.#fetchImpl,
     });
-    if (!minted.ok) return { ok: false, reason: minted.reason, token: null };
+    if (!minted.ok) return { ok: false, reason: minted.reason, detail: minted.detail || "", token: null };
     this.#token = minted.token;
     this.#tokenUntil = minted.expiresAt;
     this.#mintGeneration += 1;
@@ -419,9 +491,54 @@ export class GithubAppMinter {
     return { ok: true, reason: null, token: minted.token };
   }
 
+  /** installationPermissionsMissing for this minter's installation. */
+  async missingPermissions(permissions) {
+    return installationPermissionsMissing({
+      appId: this.#appId,
+      installationId: this.#installationId,
+      privateKey: this.#privateKey,
+      permissions,
+      nowMs: this.#now(),
+      fetchImpl: this.#fetchImpl,
+    });
+  }
+
   async invalidate() {
     const token = this.#token;
     if (!token) return { ok: false, reason: "unknown_token" };
     return invalidateInstallationToken(token, { fetchImpl: this.#fetchImpl });
+  }
+
+  /** One call to api.github.com with a token of its own, minted with only
+   *  `permissions` on the catalog repo and invalidated after; the push
+   *  token is not used. */
+  async callOnce(permissions, { method, path, body = null, repo }) {
+    const out = await this.withToken(permissions, repo, (call) => call({ method, path, body }));
+    return out.ok ? { ok: true, reason: null, answer: out.value, repo: out.repo } : out;
+  }
+
+  /** `fn(call)` with a token of its own, as callOnce, for a few calls that
+   *  must use one token; `call({method, path, body})` answers as githubApi. */
+  async withToken(permissions, repo, fn) {
+    if (this.#repositoryId == null) return { ok: false, reason: "repository_ids_required" };
+    const minted = await mintInstallationToken({
+      appId: this.#appId,
+      installationId: this.#installationId,
+      privateKey: this.#privateKey,
+      repositoryIds: [this.#repositoryId],
+      catalogRepositoryId: this.#repositoryId,
+      catalogRepo: this.#catalogRepo,
+      permissions,
+      nowMs: this.#now(),
+      fetchImpl: this.#fetchImpl,
+    });
+    if (!minted.ok) return { ok: false, reason: minted.reason, detail: minted.detail || "" };
+    try {
+      if (!namesMatch(minted.fullName, catalogFullName(repo))) return { ok: false, reason: "repository_id_name_mismatch" };
+      const call = ({ method, path, body = null }) => githubApi({ method, path, auth: `Bearer ${minted.token}`, body, fetchImpl: this.#fetchImpl });
+      return { ok: true, reason: null, value: await fn(call), repo: minted.fullName };
+    } finally {
+      await invalidateInstallationToken(minted.token, { fetchImpl: this.#fetchImpl });
+    }
   }
 }

@@ -22,7 +22,6 @@ import {
   childGrantsFromCatalog,
   classifyTurnEnvelope,
   decideBroker,
-  foldedLabels,
   heldLabels,
   mintedLabels,
   turnGrantFromCatalog,
@@ -56,7 +55,7 @@ test("assertCatalog requires dense role_id ordinals", () => {
             label: "Investigation",
             description: "x",
             envelope: "ReadOnly",
-            authority_boundary: true,
+            project: "local",
             approval: "allow",
             egress: [],
           },
@@ -72,7 +71,7 @@ test("proposer sees label names and descriptions only", async () => {
   const blob = JSON.stringify(view);
   assert.equal(view.length, 5);
   assert.equal(blob.includes("envelope"), false);
-  assert.equal(blob.includes("authority_boundary"), false);
+  assert.equal(blob.includes("project"), false);
   assert.equal(blob.includes("require_approval"), false);
   assert.equal(blob.includes("WriteCapable"), false);
   assert.equal(blob.includes("egress"), false);
@@ -81,7 +80,7 @@ test("proposer sees label names and descriptions only", async () => {
   const questions = questionsFromCatalog(catalog);
   const qblob = JSON.stringify(questions);
   assert.equal(qblob.includes("WriteCapable"), false);
-  assert.equal(qblob.includes("authority_boundary"), false);
+  assert.equal(qblob.includes("publish"), false);
   assert.ok(questions.Investigation);
   assert.ok(questions.Publish);
   assert.ok(questions.other);
@@ -97,12 +96,11 @@ test("Publish carries egress; Remediation does not; Jev still cannot see it", as
   assert.equal(JSON.stringify(view).includes("repo.push"), false);
 });
 
-test("replay: mint Investigation+Testing; hold Remediation; fold Research", async () => {
+test("replay: mint Investigation+Testing+Research, each a lease of its own; hold Remediation", async () => {
   const { catalog, jev } = await loadFixtures();
   const broker = decideBroker({ catalog, jev });
-  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing");
+  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing,Research");
   assert.equal(heldLabels(broker).join(","), "Remediation");
-  assert.equal(foldedLabels(broker).join(","), "Research");
   assert.equal(
     broker.decisions.find((d) => d.label === "Remediation").mint,
     false,
@@ -167,7 +165,7 @@ test("broker child grants: the row's envelope, egress and capabilities, or no le
     [true, "ExecuteLocal", [], ["rocm"], 1],
   );
   assert.deepEqual([unknown.mint, unknown.reason], [false, "unknown_catalog_row"]);
-  assert.deepEqual([research.mint, research.reason], [false, "no_authority_boundary"]);
+  assert.deepEqual([research.mint, research.envelope, research.egress], [true, "ReadOnly", []], "a row once folded into the turn gets a lease of its own");
   assert.deepEqual([held.mint, held.reason], [false, "catalog_require_approval"]);
   assert.deepEqual([claimed.mint, claimed.reason], [false, "catalog_require_approval"], "an approval the gateway claims is not the broker's evidence");
   const [approved] = childGrantsFromCatalog(catalog, [{ label: "Remediation", mint: true, approval_id: "a1" }], {

@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # s6 — admission refused
 
 This uses the AMD rules as the only policy engine (`GAS_POLICY_ENGINES=amd`) with real AXIS, through the stdio tool plane (no LLM).

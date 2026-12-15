@@ -21,6 +21,7 @@ import { startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { startFakeRouter } from "../shared/testing/fake_router.js";
+import { shippedCatalogPath } from "../shared/catalog.js";
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -88,8 +89,7 @@ async function withGateway(fn, { approver: withApprover = false, env: extra = {}
     AXIS_SESSION: `ingress-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
     GAS_POLICY_ENGINES: "none",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     LEMON_UPSTREAM: up.url,
     LEMON_TRANSLATE_LOCAL: "0",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
@@ -180,6 +180,47 @@ test("an outside result taints the session even when clean: the write turn it ar
     },
     { env: { GATEWAY_APPROVER: "ops" } },
   );
+});
+
+test("a taint with only a sibling over the cap: the turn's lease stays, the sibling ends, and its row comes back under the cap", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ingress-rows-"));
+  const replay = join(dir, "turn.jev.json");
+  const questions = { Investigation: { noul: 0.98 }, Development: { noul: 0.91 }, Research: { noul: 0.1 }, Publish: { noul: 0.1 } };
+  await writeFile(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  const sibling = (gw, label) => (gw.identity.catalogAdmit?.authorities ?? []).find((a) => a?.mint && a.label === label && !a.turn_row) ?? null;
+  const lockfileOnly = (e) => e.audience === "registry" && JSON.stringify(e.scopes) === JSON.stringify(["lockfile"]);
+  try {
+    await withGateway(
+      async ({ gw, post, rows }) => {
+        const ask = "investigate the bug and install the dependencies";
+        assert.equal(await post(conversation(ask)), 200);
+        const turnLease = gw.identity.turnLeaseId;
+        const leases = gw.sink.leases();
+        assert.equal(leases.get(turnLease).envelope, "ReadOnly");
+        const before = sibling(gw, "Development");
+        assert.ok(before, "Development is a sibling of the Investigation turn");
+        assert.ok(leases.get(before.lease_id).egress.some((e) => e.audience === "registry" && !lockfileOnly(e)), "its registry claim is over the cap");
+
+        const calls = [{ id: "toolu_q", tool: "mcp__qa__ask", text: "Anchor the regex at both ends." }];
+        assert.equal(await post(conversation(ask, calls)), 200);
+        assert.equal(gw.identity.turnLeaseId, turnLease, "the turn's lease was within the cap");
+        assert.notEqual(leases.get(before.lease_id).state, "ACTIVE");
+        const after = sibling(gw, "Development");
+        assert.ok(after && after.lease_id !== before.lease_id);
+        const egress = leases.get(after.lease_id).egress;
+        assert.ok(egress.length > 0 && egress.every(lockfileOnly), "admitted again with its claim narrowed to the lockfile");
+        const [taint] = rows("axis.taint");
+        assert.deepEqual(taint.taint.narrowed, {
+          from: null,
+          to: null,
+          siblings: [{ from: before.lease_id, label: "Development", to: after.lease_id }],
+        });
+      },
+      { env: { AXIS_CATALOG: shippedCatalogPath("interactive"), GAS_SELECTOR: "", AXIS_JEV_REPLAY: replay } },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a vetoed workspace result never reaches the model, and the write turn it arrives in is narrowed", async () => {

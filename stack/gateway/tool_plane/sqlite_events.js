@@ -17,7 +17,8 @@
 //                         attestation.lease_limits_digest?,
 //                         harness_launch? { version, tools[], project_memory? }
 //                         (shared/harness_launch.js: what the launch opened of
-//                         the harness, as its launcher recorded it) }
+//                         the harness, as its launcher recorded it),
+//                         profile? (production | dev) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -124,7 +125,8 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `defenseclaw_session`: "on" when GAS reports the session's
  *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise.
  *  Optional `delegated_by` ({ trace_id, span_id }): a subagent's session links
- *  to the delegating session's axis.subagent.start span. */
+ *  to the delegating session's axis.subagent.start span.
+ *  Optional `profile`: "production" or "dev", the GAS_PROFILE in force. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -139,6 +141,7 @@ export function buildSessionStart(identity, {
   session_door,
   native_file_tools,
   delegated_by,
+  profile,
 } = {}) {
   const links = delegated_by?.span_id
     ? [{ trace_id: delegated_by.trace_id, span_id: delegated_by.span_id, attributes: { "gas.link.type": "delegated_by" } }]
@@ -186,6 +189,7 @@ export function buildSessionStart(identity, {
   // The process that started the session at the session door; its uid is identity.uid.
   if (session_door) ev.session_door = session_door;
   if (native_file_tools) ev.native_file_tools = native_file_tools;
+  if (profile) ev.profile = profile;
   return ev;
 }
 
@@ -330,6 +334,7 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   if (native) ev.native = native;
+  if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
   // the ReadOnly policy they ran under. policy_digest_reason says why a call
@@ -463,6 +468,43 @@ export function buildWorkspaceSeed(identity, seed) {
     head_advanced: seed.head_advanced ?? false,
     ...(seed.carried ? { carried: true } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** staging.<kind> — GAS_TURN_STAGING=on (gateway/staging_plane.js): the work's
+ *  head taken (head), a lease brought up to its turn's staging (bring_up), a
+ *  publish lease's call committed or refused (commit, commit_refused), a
+ *  local lease's call undone (undo), a backup restored or refused (restore,
+ *  restore_refused), a staging released onto the head, held for an approver
+ *  or refused (release, release_held, release_refused), parked, adopted,
+ *  discarded, or a backup exported (export). Counts, generations, commit ids
+ *  and digests of paths, never names or content. */
+export const STAGING_EVENTS = Object.freeze([
+  "head",
+  "bring_up",
+  "commit",
+  "commit_refused",
+  "undo",
+  "restore",
+  "restore_refused",
+  "release",
+  "release_held",
+  "release_refused",
+  "park",
+  "adopt",
+  "discard",
+  "export",
+]);
+export function buildStagingEvent(identity, kind, fields) {
+  if (!STAGING_EVENTS.includes(kind)) throw new Error(`not a staging event: ${kind}`);
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: `axis.staging.${kind}`,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    ...fields,
   };
 }
 
@@ -648,12 +690,32 @@ export function buildFetchEvent(identity, phase, record, links = null) {
   return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record, links);
 }
 
+/** axis.pull_request.intent, written once a pull request is approved and
+ *  before the credential proxy is asked to open it, and axis.pull_request,
+ *  how the call ended, refused ones included (gateway/pull_request.js).
+ *  Repo, base, head, the digest of what it says and the sizes of its title
+ *  and body, never their text; the approval; the number and URL opened. */
+export function buildPullRequestEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.pull_request.intent" : "axis.pull_request", identity, "pull_request", record);
+}
+
 /** axis.search.intent, written before a query leaves, and axis.search, how
  *  the call ended, refused ones included (gateway/web_search.js). The query
  *  redacted as a command is, with its digest; the results' links and the
  *  digest of their text, never the text. */
 export function buildSearchEvent(identity, phase, record, links = null) {
   return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record, links);
+}
+
+export const SERVICE_EVENTS = Object.freeze(["open", "traffic", "close"]);
+
+/** axis.service_open, axis.service_traffic and axis.service_close: one
+ *  service (gateway/service_tool.js), as opened, as counted (requests,
+ *  bytes, status classes) and as ended. The command redacted and the env's
+ *  names, never a path, header or body of its traffic. */
+export function buildServiceEvent(identity, kind, record) {
+  if (!SERVICE_EVENTS.includes(kind)) throw new Error(`unknown service event ${kind}`);
+  return outsideEvent(`axis.service_${kind}`, identity, "service", record);
 }
 
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
@@ -717,10 +779,11 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 }
 
 /** axis.turn_lease_kept: a new turn asked for the authority the current
- *  turn's lease was minted under, and kept that lease and its catalog
- *  children instead of ending them. On the new turn's trace; `kept` names the
- *  turn, the turn that minted the lease, the lease, its envelope and
- *  category, and the catalog children kept with it. */
+ *  turn's lease was minted under, and kept that lease instead of ending it.
+ *  On the new turn's trace; `kept` names the turn, the turn that minted the
+ *  lease, the lease, its envelope and category, the siblings the new turn
+ *  has (`catalog`), those set aside (`aside`) and those that ended
+ *  (`revoked`). */
 export function buildTurnLeaseKept(identity, trace, kept) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()

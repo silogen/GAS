@@ -21,12 +21,15 @@
 # FRONTIER_MODEL (claude-opus-4-8). ANTHROPIC_BASE_URL plus
 # ANTHROPIC_CUSTOM_HEADERS="<header>: <key>" also work.
 # Other env: SMOKE_PORT (13470), SCENARIOS ("local router frontier").
+# Exit status: 0 when every setting run passed, 1 when one failed, 2 when every
+# setting was skipped.
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"
 source "$HALO_DIR/env.sh"
+source "$HALO_DIR/netfs.sh"
 PORT="${SMOKE_PORT:-13470}"
 SCENARIOS="${SCENARIOS:-local router frontier}"
 OUT="$HALO_TOOLS/smoke/$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$OUT"
@@ -71,6 +74,7 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
         echo "DefenseClaw did not start; to smoke-test without it: GAS_POLICY_ENGINES=amd bash $0"
         exit 1
       fi
+      netfs_show_warnings "$out"
       DC_STARTED=1
     fi ;;
 esac
@@ -84,7 +88,7 @@ run_scenario(){ # NAME EXPECT [ENV...]
   GATEWAY_MCP_TOKEN="$token" env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" \
     HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
     LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
-    LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
+    GAS_SELECTOR=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
     LEMON_ROUTER=off LEMON_FORCE_FRONTIER=0 "$@" \
     bash "$STACK/gateway/run_unified.sh" >"$OUT/$name.gateway.log" 2>&1 &
   GW_PID=$!
@@ -119,6 +123,13 @@ for s in $SCENARIOS; do
 done
 
 echo; echo "== SUMMARY ($OUT) =="
-rc=0
-for s in $SCENARIOS; do printf '  %-9s %s\n' "$s" "${result[$s]:-?}"; [ "${result[$s]:-}" = FAIL ] && rc=1; done
+rc=0 passed=0
+for s in $SCENARIOS; do
+  printf '  %-9s %s\n' "$s" "${result[$s]:-?}"
+  case "${result[$s]:-}" in FAIL) rc=1 ;; PASS) passed=1 ;; esac
+done
+if [ "$rc" = 0 ] && [ "$passed" = 0 ]; then
+  echo "  nothing was tested: every setting was skipped"
+  rc=2
+fi
 exit $rc

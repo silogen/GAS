@@ -1,3 +1,6 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # Provenance for the vendored DefenseClaw benchmark fixtures.
 schema_version: 1
 name: DefenseClaw benchmark fixtures
@@ -7,10 +10,20 @@ license: Apache-2.0
 files:
   fixtures/: benchmarks/fixtures/ (all datasets, manifests and per-dataset locks, unmodified)
   schema/: benchmarks/schema/
-  datasets.lock.json: benchmarks/datasets.lock.json
   BENCHMARKS-README.md: benchmarks/README.md
   LICENSE: LICENSE
   NOTICE: NOTICE
+not vendored: >
+  benchmarks/datasets.lock.json, DefenseClaw's catalog of external datasets.
+  Nothing in GAS reads it, and it names datasets under licenses GAS does not
+  use. BENCHMARKS-README.md still links to it; it is at the revision above in
+  DefenseClaw's repository.
+notice: >
+  NOTICE is DefenseClaw's notice for its whole project, kept unmodified as
+  Apache-2.0 section 4(d) requires. The third-party software it lists (among
+  it the NVIDIA OpenShell Go SDK and a macOS e2fsprogs build) is in
+  DefenseClaw's own binaries; none of it is in this directory or elsewhere in
+  this repository.
 security_suite:
   revision: 7dca866aba9777e378c893a37dc2d635102ff3a5
   files:

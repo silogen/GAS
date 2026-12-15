@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { MIN_SUBAGENT_MS, delegationConfig, describeChanges, subagentGatewayEnv, subagentTimeout } from "./subagent.js";
+import { MIN_SUBAGENT_MS, delegationConfig, describeChanges, harnessEnv, subagentGatewayEnv, subagentTimeout } from "./subagent.js";
 
 test("a gateway offers delegate while its level is under GAS_DELEGATE_DEPTH", () => {
   assert.equal(delegationConfig({ GAS_DELEGATE: "on" }).offered, true);
@@ -80,6 +80,16 @@ test("a subagent's gateway leaves the ledger's checkpoints to the parent's", () 
   const env = subagentGatewayEnv({ LEDGER_SIGNER: "software", AUDIT_DB: "/l/audit.db" }, args);
   assert.equal(env.LEDGER_CHECKPOINTS, "off", "a second checkpointer on the parent's ledger would fork the witnessed chain");
   assert.equal(env.AUDIT_DB, "/l/audit.db", "the same ledger");
+});
+
+test("a subagent's harness is told which of the file tools and install_packages its gateway serves, not the parent's settings", () => {
+  const args = { baseUrl: "http://127.0.0.1:1", mcpUrl: "http://127.0.0.1:1/mcp", token: "t", task: "x", session: "p.sub-1", lease: "L" };
+  const parent = { GAS_FILE_TOOLS: "on", GAS_REGISTRY_HOP: "on", PATH: "/bin" };
+  const off = harnessEnv(parent, args);
+  assert.deepEqual([off.GAS_FILE_TOOLS, off.GAS_REGISTRY_HOP], ["off", "off"], "a gateway that serves neither: the parent's on does not carry");
+  const on = harnessEnv({ PATH: "/bin" }, { ...args, fileTools: true, installPackages: true });
+  assert.deepEqual([on.GAS_FILE_TOOLS, on.GAS_REGISTRY_HOP], ["on", "on"]);
+  assert.equal(on.PATH, "/bin");
 });
 
 test("a result names what the subagent changed and how to take it, and says when the files did not come", () => {

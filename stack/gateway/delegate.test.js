@@ -10,17 +10,18 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import Database from "better-sqlite3";
 
+import { LEASE_OP } from "../shared/lease_authority.js";
 import { askSessionDoor } from "./session_door.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
 import { inSandboxDir } from "./tool_plane/session_sandbox.js";
-import { conversation, FIX, fileExec, withDelegation } from "./delegate_testing.js";
+import { conversation, done, FIX, fileExec, withDelegation } from "./delegate_testing.js";
 import { traceDag } from "../shared/trace_dag.js";
 
 test("delegate mints the subagent's lease under the turn, runs it on a gateway of its own, and returns its answer", async () => {
@@ -279,6 +280,62 @@ test("a subagent starts from the delegating turn's files, and the files it chang
       assert.deepEqual([here("app.py"), here("tests/test_app.py")], ["v2", "ok"]);
     },
     { exec: fileExec },
+  );
+});
+
+test("the delegating turn revoked after the subagent's last call, before it answers: none of its changes come back", async () => {
+  const at = {};
+  // Revokes the turn's own row only: the subagent's row stays ACTIVE, so
+  // only a walk up its parents sees the revoke.
+  const exec = async (command, opts) => {
+    if (command !== "revoke the turn") return fileExec(command, opts);
+    const r = at.sink.applyLeaseCommand({ command_id: `revoke:${at.turn}`, op: LEASE_OP.revoke, lease_id: at.turn });
+    return done(`revoked ${r.ok}`);
+  };
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      Object.assign(at, { sink: gw.sink, turn: gw.identity.turnLeaseId });
+
+      const out = await gw.delegate("run the tests RUN<<write app.py v2>> RUN<<revoke the turn>>");
+      assert.match(JSON.parse(out.answer).runs[1].text, /revoked true/, "the subagent answered after the revoke committed");
+      assert.equal(out.outcome, "revoked", out.text);
+      assert.equal(out.changes, null);
+      assert.equal(rows("axis.subagent.end")[0].subagent.outcome, "revoked");
+      const inbox = join(env.AXIS_STATE_ROOT, at.turn, "inbox");
+      assert.deepEqual(existsSync(inbox) ? readdirSync(inbox) : [], [], "nothing was delivered to the turn");
+    },
+    { exec },
+  );
+});
+
+test("in a session sandbox, the delegating turn revoked while its files sync back for delivery: none of the subagent's changes come back", async () => {
+  const at = {};
+  // The subagent's own sync back comes after its last call; the turn's next
+  // one is the sync before delivery, and the revoke lands in it.
+  const onSyncBack = (path) => {
+    if (!at.turn) return;
+    if (!path.endsWith(at.turn)) at.armed = true;
+    else if (at.armed) {
+      at.armed = false;
+      at.revoked = at.sink.applyLeaseCommand({ command_id: `revoke:${at.turn}`, op: LEASE_OP.revoke, lease_id: at.turn }).ok;
+    }
+  };
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      Object.assign(at, { sink: gw.sink, turn: gw.identity.turnLeaseId });
+      const out = await gw.delegate("run the tests RUN<<write app.py v2>>");
+      assert.equal(at.revoked, true, "the revoke landed in the sync before delivery");
+      assert.equal(out.outcome, "revoked", out.text);
+      assert.equal(out.changes, null);
+      assert.equal(rows("axis.subagent.end")[0].subagent.outcome, "revoked");
+      const inbox = join(env.AXIS_STATE_ROOT, at.turn, "inbox");
+      assert.deepEqual(existsSync(inbox) ? readdirSync(inbox) : [], [], "nothing was delivered to the turn");
+    },
+    { sandboxed: true, onSyncBack },
   );
 });
 

@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
 import { createRuntimeHealth, runtimeHealthConfig } from "../runtime_health.js";
 
@@ -93,6 +94,26 @@ test("a body that is not JSON still counts as up", async () => {
   const r = await h.refresh();
   assert.equal(r.lemonade_up, 1);
   assert.equal(r.lemonade_model, null);
+});
+
+test("a Lemonade on the selector's port that AXIS_SELECTOR_UID does not answer is down, and is not asked", { skip: process.platform !== "linux" && "reads /proc/net/tcp" }, async () => {
+  const asked = [];
+  const server = createServer((req, res) => (asked.push(req.url), res.end('{"status":"ok","model_loaded":"m"}')));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const env = { LEMON_UPSTREAM: url, AXIS_SELECTOR_URL: url };
+    const fetchImpl = async () => assert.fail("the selector's port is not probed with fetch");
+    const other = await createRuntimeHealth({ env: { ...env, AXIS_SELECTOR_UID: String(process.getuid() + 1) }, fetchImpl }).refresh();
+    assert.deepEqual([other.lemonade_up, other.lemonade_model], [0, null]);
+    assert.deepEqual(asked, []);
+    const own = await createRuntimeHealth({ env: { ...env, AXIS_SELECTOR_UID: String(process.getuid()) }, fetchImpl }).refresh();
+    assert.deepEqual([own.lemonade_up, own.lemonade_model], [1, "m"]);
+    assert.deepEqual(asked, ["/api/v1/health"]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
 });
 
 test("a body that stalls past the timeout is down, though the headers came", async () => {

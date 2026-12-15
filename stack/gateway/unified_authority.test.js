@@ -7,12 +7,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
@@ -23,7 +26,6 @@ import { askSessionDoor, projectManifest } from "./session_door.js";
 import { bringIn, pull } from "./project_client.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const JEV_REPLAY = join(HERE, "../demos/jev_broker_poster/jev.replay.json");
 const CATALOG = join(HERE, "../catalog/deskside.catalog.json");
 
 const okExec = async () => ({
@@ -36,63 +38,78 @@ const okExec = async () => ({
   durationMs: 1,
 });
 
-test("unified: catalog ordinal binds for the call; revoke Testing; Investigation continues", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
-  const env = {
+// A turn that asks to investigate and run the tests: Testing scores highest, so
+// the turn lease is Testing's, ExecuteLocal, and Investigation and Research
+// are minted beside it; Remediation asks for approval.
+function turnReplay(dir) {
+  const path = join(dir, "turn.jev.json");
+  writeFileSync(path, JSON.stringify({
+    replay: true,
+    threshold: 0.7,
+    questions: { Investigation: { noul: 0.91 }, Testing: { noul: 0.98 }, Remediation: { noul: 0.82 }, Research: { noul: 0.75 } },
+  }));
+  return path;
+}
+const TURN = { messages: [{ role: "user", content: "Investigate the regression and run the tests" }] };
+
+function turnEnv(dir, session, extra = {}) {
+  return {
     AUDIT_DB: join(dir, "audit.db"),
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: "sibling-revoke",
+    AXIS_SESSION: session,
     AXIS_USER: "alice",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_JEV_REPLAY: turnReplay(dir),
     AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "off",
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Research: "L103" }),
     GAS_POLICY_ENGINES: "none",
+    ...extra,
   };
+}
+
+test("unified: a turn's catalog ordinal binds for the call; revoke Investigation; the turn continues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
+  const env = turnEnv(dir, "sibling-revoke");
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {
-    await gw.ensureSession();
+    assert.equal((await gw.classifyRequest(TURN)).envelope, "ExecuteLocal");
+    const turnLease = gw.identity.turnLeaseId;
     const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
+    const research = minted.find((a) => a.label === "Research")?.lease_id;
     assert.deepEqual(
       minted.map((a) => `${a.role_id}:${a.label}:${a.lease_id}`).sort(),
-      ["0:Investigation:L102", "1:Testing:L103"],
+      ["0:Investigation:L102", `1:Testing:${turnLease}`, `3:Research:${research}`],
     );
-    const holder = gw.identity.lineage.lease_id;
-    assert.notEqual(holder, "L102");
-    assert.notEqual(holder, "L103");
+    assert.equal(minted.find((a) => a.label === "Testing").turn_row, true, "the turn's own row is the turn lease");
+    const parent = gw.sink.leases().get(turnLease).parent_lease_id;
+    for (const id of ["L102", research]) assert.equal(gw.sink.leases().get(id).parent_lease_id, parent, "the other rows stand beside the turn lease");
 
-    const testing = await gw.runTool("echo notes", undefined, null, 1);
-    assert.equal(testing.ran, true);
-    assert.equal(testing.event.lease_id, "L103");
-    assert.equal(testing.mcpText.includes("SECRET_FROM_TESTING"), false, "a bound call returns hashes, not output");
-    assert.equal(gw.identity.lineage.lease_id, holder);
+    const inv = await gw.runTool("echo notes", undefined, null, 0);
+    assert.equal(inv.ran, true);
+    assert.equal(inv.event.lease_id, "L102");
+    assert.equal(inv.mcpText.includes("SECRET_FROM_TESTING"), false, "a bound call returns hashes, not output");
+    assert.equal(gw.identity.lineage.lease_id, turnLease);
     const unbound = await gw.runTool("echo notes");
+    assert.equal(unbound.event.lease_id, turnLease);
     assert.ok(unbound.mcpText.includes("SECRET_FROM_TESTING"), "an unbound call returns its output");
 
     const revoked = gw.sink.applyLeaseCommand({
-      command_id: "revoke:L103",
+      command_id: "revoke:L102",
       op: LEASE_OP.revoke,
-      lease_id: "L103",
+      lease_id: "L102",
     });
     assert.equal(revoked.ok, true);
 
-    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 1);
+    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 0);
     assert.equal(after.ran, false);
     assert.equal(after.event.block_reason, "lease_revoked");
-    assert.equal(after.event.lease_id, "L103");
+    assert.equal(after.event.lease_id, "L102");
     assert.equal(after.durable.sqliteOk, true);
-    assert.equal(gw.identity.lineage.lease_id, holder);
+    assert.equal(gw.identity.lineage.lease_id, turnLease);
 
-    const inv = await gw.runTool("ls", undefined, null, 0);
-    assert.equal(inv.ran, true);
-    assert.equal(inv.event.lease_id, "L102");
-    assert.equal(gw.identity.lineage.lease_id, holder);
-
-    const mislabeled = await gw.runTool("ls", undefined, null, "Testing");
-    assert.equal(mislabeled.ran, true);
-    assert.equal(mislabeled.event.lease_id, "L102");
+    const testing = await gw.runTool("ls", undefined, null, 1);
+    assert.equal(testing.ran, true);
+    assert.equal(testing.event.lease_id, turnLease, "the turn's own row acts on the turn lease");
 
     const catalog = loadCatalogFile(defaultCatalogPath());
     const view = catalogSessionView(
@@ -100,104 +117,24 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
       (id) => gw.sink.leases().get(id),
       catalog,
     );
-    const testingRow = view.authorities.find((a) => a.role_id === 1);
-    assert.equal(testingRow.state, "DRAINING");
+    assert.equal(view.authorities.find((a) => a.role_id === 0).state, "DRAINING");
 
     const db = new Database(env.AUDIT_DB, { readonly: true });
-    const mismatch = db.prepare(`SELECT COUNT(*) AS n FROM events WHERE event='axis.lineage.authority_mismatch'`).get().n;
-    assert.ok(mismatch >= 1);
     const refused = db
       .prepare(
         `SELECT COUNT(*) AS n FROM events WHERE event='axis.toolcall'
-         AND json_extract(data,'$.lease_id')='L103'
+         AND json_extract(data,'$.lease_id')='L102'
          AND json_extract(data,'$.admission.reason')='lease_revoked'`,
       )
       .get().n;
     assert.equal(refused, 1);
+    const admit = JSON.parse(db.prepare(`SELECT data FROM events WHERE event='axis.catalog.admit' ORDER BY id LIMIT 1`).get().data);
+    assert.deepEqual(admit.held.map((h) => h.label), ["Remediation"], "a row waiting for approval is a held record, not a lease");
+    assert.equal(admit.authorities.some((a) => a.label === "Remediation"), false);
+    assert.equal(admit.turn_lease_id, turnLease);
     db.close();
   } finally {
     gw.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("unified: with LEMON_CLASSIFY=off, the catalog children work on the checkout and Testing's edits come back to it", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
-  const env = {
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: "project-catalog",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
-    AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "off",
-    GAS_POLICY_ENGINES: "none",
-    GAS_LAYOUT: "user",
-    DEVICE_SAMPLE_INTERVAL_MS: "0",
-    GATEWAY_SESSION_DOOR:
-      process.platform === "win32" ? `\\\\.\\pipe\\gas-project-catalog-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock"),
-  };
-  // `cat <rel>` reads and `edit <rel> <text>` writes the call's directory.
-  const fileExec = async (command, ctx = {}) => {
-    const [verb, rel, ...text] = command.split(" ");
-    const path = join(ctx.cwd, rel);
-    if (verb === "edit") writeFileSync(path, `${text.join(" ")}\n`);
-    const stdout = existsSync(path) ? readFileSync(path, "utf8") : "";
-    return { code: stdout ? 0 : 1, stdout, stderr: "", stderrRaw: "", stdoutRaw: stdout, timedOut: false, durationMs: 1 };
-  };
-  const gw = createUnifiedGateway({
-    env,
-    exec: fileExec,
-    sessionDoor: { readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }), lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null) },
-  });
-  const checkout = join(dir, "checkout");
-  mkdirSync(join(checkout, "src"), { recursive: true });
-  writeFileSync(join(checkout, "src/main.c"), "int main(void) { return 0; }\n");
-  const clientEnv = { XDG_STATE_HOME: join(dir, "xdg") };
-  try {
-    await gw.door.listen();
-    assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
-    await bringIn(gw.door.path, checkout, { env: clientEnv });
-    const root = gw.identity.lineage.lease_id;
-    assert.equal(readFileSync(join(env.AXIS_STATE_ROOT, root, "src/main.c"), "utf8"), "int main(void) { return 0; }\n");
-
-    const inv = await gw.runTool("cat src/main.c", undefined, null, 0);
-    assert.equal(inv.ran, true);
-    assert.equal(inv.event.lease_id, "L102");
-    assert.equal(inv.result.stdout, "int main(void) { return 0; }\n");
-    assert.equal(readHead(env.AXIS_STATE_ROOT, root), null, "a ReadOnly child does not take the head");
-    const testing = await gw.runTool("edit src/main.c int main(void) { return 1; }", undefined, null, 1);
-    assert.equal(testing.event.lease_id, "L103");
-    assert.equal(testing.result.stdout, "int main(void) { return 1; }\n", "Testing started from the checkout's files");
-    assert.equal(readHead(env.AXIS_STATE_ROOT, root), "L103", "Testing, the one child that may change files, holds the work's edits");
-    const unclaimed = await gw.runTool("cat src/main.c");
-    assert.equal(unclaimed.event.lease_id, "L102");
-    assert.equal(unclaimed.result.stdout, "int main(void) { return 0; }\n", "a child is a copy taken at its first call");
-
-    const pulled = await pull(gw.door.path, checkout, { env: clientEnv });
-    assert.deepEqual([pulled.lease_id, pulled.written], ["L103", ["src/main.c"]]);
-    assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
-
-    const db = new Database(env.AUDIT_DB, { readonly: true });
-    const seeds = db
-      .prepare("SELECT data FROM events WHERE event='axis.workspace_seed' ORDER BY id")
-      .all()
-      .map((r) => JSON.parse(r.data));
-    db.close();
-    assert.deepEqual(
-      seeds.map((s) => [s.lease_id, s.source_lease_id, s.files, s.head_advanced]),
-      [["L102", root, 1, false], ["L103", root, 1, true]],
-    );
-
-    // A session whose AXIS_TASK minted two children that may change files.
-    const admit = gw.identity.catalogAdmit;
-    admit.authorities = [...admit.authorities, { label: "Remediation", mint: true, lease_id: "L104", envelope: "WriteCapable" }];
-    await assert.rejects(pull(gw.door.path, checkout, { env: clientEnv }), (e) => e.status === 409 && e.code === "work_ambiguous" && /L103, L104/.test(e.message));
-    assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
-  } finally {
-    await gw.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -212,7 +149,6 @@ test("unified: a second desk user's checkout comes into work of their own and ba
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_USER: "alice",
     GATEWAY_DESK_USERS_FILE: deskUsers,
-    LEMON_CLASSIFY: "off",
     GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
@@ -247,10 +183,9 @@ test("unified: a second desk user's checkout comes into work of their own and ba
       env: {
         ...base,
         AXIS_SESSION: "desk-bob",
-        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-        AXIS_JEV_REPLAY: JEV_REPLAY,
+        AXIS_JEV_REPLAY: turnReplay(dir),
         AXIS_CATALOG: CATALOG,
-        AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+        AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Research: "L103" }),
         GATEWAY_SESSION_DOOR: doorPath("desk-bob"),
       },
       exec: fileExec,
@@ -274,11 +209,13 @@ test("unified: a second desk user's checkout comes into work of their own and ba
     assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobRoot, "src/main.c"), "utf8"), "int main(void) { return 0; }\n");
 
     as(1002);
+    assert.equal((await gw.classifyRequest(TURN)).envelope, "ExecuteLocal");
+    const bobTurn = gw.identity.turnLeaseId;
     const edited = await gw.runTool("edit src/main.c int main(void) { return 1; }", undefined, null, 1);
-    assert.equal(edited.event.lease_id, "L103");
-    assert.equal(readHead(base.AXIS_STATE_ROOT, bobRoot), "L103");
+    assert.equal(edited.event.lease_id, bobTurn);
+    assert.equal(readHead(base.AXIS_STATE_ROOT, bobRoot), bobTurn);
     const pulled = await pull(gw.door.path, bobCheckout, { env: bobEnv });
-    assert.deepEqual([pulled.lease_id, pulled.written, pulled.receipt], ["L103", ["src/main.c"], "recorded"]);
+    assert.deepEqual([pulled.lease_id, pulled.written, pulled.receipt], [bobTurn, ["src/main.c"], "recorded"]);
     assert.equal(readFileSync(join(bobCheckout, "src/main.c"), "utf8"), "int main(void) { return 1; }\n");
     assert.equal(readFileSync(join(aliceCheckout, "src/main.c"), "utf8"), "int alice(void) { return 0; }\n");
     open.splice(open.indexOf(gw), 1);
@@ -303,7 +240,7 @@ test("unified: a second desk user's checkout comes into work of their own and ba
     assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, aliceRoot, "src/main.c"), "utf8"), "int alice(void) { return 0; }\n");
     assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobRoot, "src/main.c"), "utf8"), "int main(void) { return 0; }\n", "bob's work-root is untouched");
     assert.deepEqual(Object.keys((await projectManifest(gw2.door.path)).files), ["src/main.c"]);
-    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, "L103", "src/main.c"), "utf8"), "int main(void) { return 1; }\n", "nor are bob's edits");
+    assert.equal(readFileSync(join(base.AXIS_STATE_ROOT, bobTurn, "src/main.c"), "utf8"), "int main(void) { return 1; }\n", "nor are bob's edits");
     open.splice(open.indexOf(gw2), 1);
     await gw2.close();
 
@@ -313,7 +250,7 @@ test("unified: a second desk user's checkout comes into work of their own and ba
       return [r.principal_user, r.principal_uid, r.principal_source];
     };
     assert.deepEqual(owner(bobRoot), ["bob", 1002, "kernel"], "bob's root is his, not AXIS_USER's");
-    assert.deepEqual(owner("L103"), ["bob", 1002, "kernel"]);
+    assert.deepEqual(owner(bobTurn), ["bob", 1002, "kernel"]);
     assert.deepEqual(owner(aliceRoot), ["alice", 1001, "kernel"]);
     const project = db
       .prepare("SELECT event, data FROM events WHERE event IN ('axis.project_in', 'axis.project_out', 'axis.project_landed') ORDER BY id")
@@ -323,8 +260,8 @@ test("unified: a second desk user's checkout comes into work of their own and ba
       project.map((e) => [e.event, e.lease_id, e.identity.user, e.identity.uid, e.identity.user_source]),
       [
         ["axis.project_in", bobRoot, "bob", 1002, "kernel"],
-        ["axis.project_out", "L103", "bob", 1002, "kernel"],
-        ["axis.project_landed", "L103", "bob", 1002, "kernel"],
+        ["axis.project_out", bobTurn, "bob", 1002, "kernel"],
+        ["axis.project_landed", bobTurn, "bob", 1002, "kernel"],
         ["axis.project_in", aliceRoot, "alice", 1001, "kernel"],
       ],
     );
@@ -346,30 +283,20 @@ test("unified: a second desk user's checkout comes into work of their own and ba
 
 test("unified: a turn that rebinds the session mid-call neither changes the call's lease nor is undone by it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-auth-race-"));
-  const env = {
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: "rebind-race",
-    AXIS_USER: "alice",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
-    AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "off",
-    GAS_POLICY_ENGINES: "none",
-  };
+  const env = turnEnv(dir, "rebind-race");
   let gw;
+  let rebind = false;
   const nextTurn = { lease_id: "L-NEXT-TURN", parent_lease_id: null, lease_epoch: 1, envelope: "ReadOnly" };
   const rebindingExec = async () => {
-    gw.identity.bindLease(nextTurn);
+    if (rebind) gw.identity.bindLease(nextTurn);
     return okExec();
   };
   gw = createUnifiedGateway({ env, exec: rebindingExec });
   try {
-    await gw.ensureSession();
-    const out = await gw.runTool("echo notes", undefined, null, 1);
-    assert.equal(out.event.lease_id, "L103", "the call keeps the lease it started with");
+    await gw.classifyRequest(TURN);
+    rebind = true;
+    const out = await gw.runTool("echo notes", undefined, null, 0);
+    assert.equal(out.event.lease_id, "L102", "the call keeps the lease it started with");
     assert.equal(gw.identity.lineage.lease_id, "L-NEXT-TURN", "the call's catalog bind does not undo the new turn");
     assert.equal(gw.identity.lineage.envelope, "ReadOnly");
   } finally {
@@ -380,29 +307,16 @@ test("unified: a turn that rebinds the session mid-call neither changes the call
 
 test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces bind", async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-lease-ch-"));
-  const env = {
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: "lease-channel",
-    AXIS_USER: "alice",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
-    AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "off",
-    HARNESS_IN_VM: "1",
-    GAS_POLICY_ENGINES: "none",
-  };
-  const gw = createUnifiedGateway({ env, exec: okExec });
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "lease-channel", { HARNESS_IN_VM: "1" }), exec: okExec });
   try {
-    await gw.ensureSession();
-    const forged = await gw.runTool("echo SESSION_CLAIM", undefined, null, 1);
+    await gw.classifyRequest(TURN);
+    const turnLease = gw.identity.turnLeaseId;
+    const forged = await gw.runTool("echo SESSION_CLAIM", undefined, null, 0);
     assert.equal(forged.ran, true);
-    assert.equal(forged.event.lease_id, "L102", "session socket must not honor guest Testing ordinal");
-    const testing = await gw.runTool("echo ON_L103", undefined, null, 0, "L103");
-    assert.equal(testing.ran, true);
-    assert.equal(testing.event.lease_id, "L103");
+    assert.equal(forged.event.lease_id, turnLease, "session socket must not honor guest Investigation ordinal");
+    const bound = await gw.runTool("echo ON_L102", undefined, null, 1, "L102");
+    assert.equal(bound.ran, true);
+    assert.equal(bound.event.lease_id, "L102", "the lease socket binds, whatever ordinal the guest claims");
     const missing = await gw.runTool("echo NOPE", undefined, null, 1, "L999");
     assert.equal(missing.ran, false);
     assert.equal(missing.event.block_reason, "unknown_lease");
@@ -410,8 +324,10 @@ test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces
       const ch = join(dir, "channel");
       mkdirSync(ch, { recursive: true, mode: 0o700 });
       await gw.bindLeaseChannels(ch);
+      const research = gw.identity.catalogAdmit.authorities.find((a) => a.mint && a.label === "Research").lease_id;
       assert.equal(existsSync(leaseChannelSock(ch, "L102")), true);
-      assert.equal(existsSync(leaseChannelSock(ch, "L103")), true);
+      assert.equal(existsSync(leaseChannelSock(ch, research)), true);
+      assert.equal(existsSync(leaseChannelSock(ch, turnLease)), false, "the turn lease is the session socket's");
     }
   } finally {
     gw.close();
@@ -419,13 +335,293 @@ test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces
   }
 });
 
-test("in-flight Testing finishes after revoke; next admit is lease_revoked (not a stop button)", { timeout: 15_000 }, async () => {
+test("I4: install_packages is listed and callable only on the session socket", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "registry-channel-"));
+  const env = turnEnv(dir, "registry-channel", { GAS_REGISTRY_HOP: "on", GATEWAY_MCP_TOKEN: "test-token" });
+  const gw = createUnifiedGateway({ env, exec: okExec, registryFetch: async () => assert.fail("no registry fetch") });
+  const invoke = (socketPath, method, params) => new Promise((resolve, reject) => {
+    const req = request({ socketPath, method: "POST", path: "/mcp", agent: false, headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${env.GATEWAY_MCP_TOKEN}`,
+    } }, (res) => {
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve(data));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  });
+  const session = join(dir, "session.sock");
+  try {
+    await new Promise((resolve) => gw.httpServer.listen(session, resolve));
+    await gw.classifyRequest(TURN);
+    await gw.bindLeaseChannels(dir);
+    const bound = leaseChannelSock(dir, "L102");
+    const install = { name: "install_packages", arguments: { authority: "Research", packages: ["sample"] } };
+    assert.match(await invoke(session, "tools/list"), /"name":"install_packages"/);
+    assert.match(await invoke(session, "tools/call", install), /install_packages refused:/, "session reached the registry router");
+    const listed = await invoke(bound, "tools/list");
+    assert.match(listed, /"name":"run"/);
+    const result = await invoke(bound, "tools/call", install);
+    assert.match(result, /Tool install_packages not found/);
+    assert.doesNotMatch(listed, /"name":"install_packages"/);
+  } finally {
+    await new Promise((resolve) => gw.httpServer.close(resolve));
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("lease channels bound at session start follow each turn's catalog children", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-lease-follow-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { recursive: true, mode: 0o700 });
+  const gw = createUnifiedGateway({
+    env: turnEnv(dir, "lease-follow", { HARNESS_IN_VM: "1", AXIS_CATALOG_LEASE_MAP: "" }),
+    exec: okExec,
+  });
+  const children = () => (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id && !a.turn_row).map((a) => a.lease_id);
+  const of = (label) => gw.identity.catalogAdmit.authorities.find((a) => a.mint && a.label === label).lease_id;
+  const until = async (ok) => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 20));
+    return ok();
+  };
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const first = children();
+    assert.equal(first.length, 2);
+    assert.equal(await until(() => first.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the turn's siblings get a channel each");
+
+    const again = [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Now run the tests again" }];
+    await gw.classifyRequest({ messages: again });
+    assert.deepEqual(children(), first, "a turn asking for the same authority keeps the siblings");
+    assert.equal(first.every((id) => existsSync(leaseChannelSock(ch, id))), true, "and their channels");
+
+    const inv = of("Investigation");
+    const research = of("Research");
+    assert.equal(gw.sink.applyLeaseCommand({ command_id: `revoke:${inv}`, op: LEASE_OP.revoke, lease_id: inv }).ok, true);
+    await gw.classifyRequest({ messages: [...again, { role: "assistant", content: "done" }, { role: "user", content: "Once more" }] });
+    const second = children();
+    assert.equal(second.length, 2);
+    assert.notEqual(of("Investigation"), inv, "a revoked sibling is minted again");
+    assert.equal(of("Research"), research, "a sibling that still fits is kept, row by row");
+    assert.equal(await until(() => second.every((id) => existsSync(leaseChannelSock(ch, id)))), true, "the next turn's siblings get theirs");
+    assert.equal(await until(() => !existsSync(leaseChannelSock(ch, inv))), true, "the revoked sibling's channel closes");
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed channel bind does not prevent a sibling channel and is visible in session_info", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-bind-"));
+  const ch = join(dir, "channel");
+  const failed = leaseChannelSock(ch, "L102");
+  const sibling = leaseChannelSock(ch, "L103");
+  mkdirSync(ch, { mode: 0o700 });
+  mkdirSync(failed);
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "lease-bind", { GATEWAY_MCP_TOKEN: "test-token" }), exec: okExec });
+  const client = new Client({ name: "channel-test", version: "1" });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    assert.equal(statSync(sibling).isSocket(), true);
+    assert.equal(statSync(sibling).mode & 0o777, 0o600);
+    assert.equal(statSync(failed).isDirectory(), true, "GAS does not replace the non-socket path");
+    await new Promise((resolve) => gw.httpServer.listen(0, "127.0.0.1", resolve));
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
+      requestInit: { headers: { Authorization: "Bearer test-token" } },
+    }));
+    const channelError = async () => {
+      const result = await client.callTool({ name: "session_info", arguments: {} });
+      return JSON.parse(result.content[0].text).catalog.authorities.find((a) => a.lease_id === "L102").channel_error;
+    };
+    assert.equal(await channelError(), "lease_channel_unavailable");
+    await rm(failed, { recursive: true });
+    const turn = gw.identity.turnLeaseId;
+    await gw.classifyRequest({
+      messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Run the checks again" }],
+    });
+    assert.equal(gw.identity.turnLeaseId, turn, "the next turn kept the same lease");
+    assert.equal(statSync(failed).isSocket(), true);
+    assert.equal(await channelError(), undefined);
+  } finally {
+    await client.close();
+    await gw.close();
+    await new Promise((resolve) => gw.httpServer.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ending a turn closes its channels even when the next lease cannot be minted", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-mint-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const env = turnEnv(dir, "lease-mint");
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    await gw.classifyRequest(TURN);
+    await gw.bindLeaseChannels(ch);
+    const channels = ["L102", "L103"].map((id) => leaseChannelSock(ch, id));
+    assert.ok(channels.every((sock) => existsSync(sock)));
+    const apply = gw.sink.applyLeaseCommand.bind(gw.sink);
+    gw.sink.applyLeaseCommand = (cmd) => cmd.op === LEASE_OP.mint ? { ok: false, code: "mint_failed" } : apply(cmd);
+    writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions: {} }));
+    await gw.classifyRequest({ messages: [...TURN.messages, { role: "assistant", content: "done" }, { role: "user", content: "Summarize your findings" }] });
+    assert.equal(gw.identity.turnLeaseId, null);
+    assert.ok(channels.every((sock) => !existsSync(sock)));
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a changed catalog channel stays refused and the gateway reconciles its socket", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-channel-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const rows = JSON.parse(readFileSync(CATALOG, "utf8"));
+  writeFileSync(catalog, JSON.stringify(rows));
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "lease-change", { AXIS_CATALOG: catalog }), exec: okExec });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const old = leaseChannelSock(ch, "L102");
+    const sibling = leaseChannelSock(ch, "L103");
+    assert.ok(existsSync(old) && existsSync(sibling));
+    rows.rows.find((row) => row.label === "Investigation").approval = "require_approval";
+    writeFileSync(catalog, JSON.stringify(rows));
+    const result = await gw.runTool("echo status", undefined, null, undefined, "L102");
+    assert.equal(result.ran, false);
+    assert.equal(result.event.block_reason, "authority_changed");
+    assert.equal(result.event.lease_id, "L102");
+    assert.equal(existsSync(old), false);
+    assert.equal(existsSync(sibling), true);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("replacing a parent removes its already-revoked child's channel", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-parent-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  writeFileSync(catalog, JSON.stringify(data));
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "parent-change", { AXIS_CATALOG: catalog }), exec: okExec });
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = gw.identity.turnLeaseId;
+    const retired = leaseChannelSock(ch, "L102");
+    assert.equal(existsSync(retired), true);
+    assert.equal(gw.sink.applyLeaseCommand({ command_id: "revoke-investigation", op: LEASE_OP.revoke, lease_id: "L102" }).ok, true);
+    data.rows.find((row) => row.label === "Testing").envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    await gw.runTool("echo status");
+    assert.ok(gw.identity.turnLeaseId && gw.identity.turnLeaseId !== before, "the turn received a replacement");
+    assert.equal(existsSync(retired), false);
+    const child = gw.identity.catalogAdmit.authorities.find((a) => a.label === "Investigation");
+    assert.equal(child.mint, false);
+    assert.equal(child.lease_id, null);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a replacement child channel is used only by a separate request", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-child-change-"));
+  const ch = join(dir, "channel");
+  mkdirSync(ch, { mode: 0o700 });
+  const catalog = join(dir, "catalog.json");
+  const data = JSON.parse(readFileSync(CATALOG, "utf8"));
+  const row = data.rows.find((r) => r.label === "Investigation");
+  row.envelope = "ExecuteLocal";
+  writeFileSync(catalog, JSON.stringify(data));
+  const env = turnEnv(dir, "child-change", { AXIS_CATALOG: catalog, AXIS_CATALOG_LEASE_MAP: "" });
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const child = () => gw.identity.catalogAdmit.authorities.find((a) => a.label === row.label).lease_id;
+  try {
+    await gw.bindLeaseChannels(ch);
+    await gw.classifyRequest(TURN);
+    const before = child();
+    assert.ok(before);
+    row.envelope = "ReadOnly";
+    writeFileSync(catalog, JSON.stringify(data));
+    const refused = await gw.runTool("echo status", undefined, null, undefined, before);
+    assert.equal(refused.ran, false);
+    assert.equal(refused.event.lease_id, before);
+    const after = child();
+    assert.ok(after && after !== before);
+    assert.equal(existsSync(leaseChannelSock(ch, before)), false);
+    assert.equal(existsSync(leaseChannelSock(ch, after)), true);
+    const accepted = await gw.runTool("echo status", undefined, null, undefined, after);
+    assert.equal(accepted.ran, true);
+    assert.equal(accepted.event.lease_id, after);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a new catalog sibling sees project files without taking the checkout head", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-child-work-"));
+  // Investigation leads: the turn lease is ReadOnly, and Testing is an
+  // ExecuteLocal sibling beside it.
+  const replay = join(dir, "investigate.jev.json");
+  writeFileSync(replay, JSON.stringify({
+    replay: true,
+    threshold: 0.7,
+    questions: { Investigation: { noul: 0.98 }, Testing: { noul: 0.91 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } },
+  }));
+  const env = turnEnv(dir, "lease-work", { AXIS_JEV_REPLAY: replay, AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Testing: "L103" }) });
+  const seen = [];
+  const gw = createUnifiedGateway({
+    env,
+    exec: async (command, { cwd }) => {
+      const file = join(cwd, "main.txt");
+      seen.push(existsSync(file) ? readFileSync(file, "utf8") : null);
+      if (command === "echo child > main.txt") writeFileSync(file, "child\n");
+      return okExec();
+    },
+  });
+  try {
+    await gw.ensureSession();
+    const root = gw.identity.lineage.lease_id;
+    const checkout = join(env.AXIS_STATE_ROOT, root);
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(join(checkout, "main.txt"), "checkout\n");
+    assert.equal((await gw.classifyRequest(TURN)).envelope, "ReadOnly");
+    const child = await gw.runTool("cat main.txt", undefined, null, undefined, "L103");
+    assert.equal(child.event.lease_id, "L103");
+    assert.equal(child.ran, true);
+    const edited = await gw.runTool("echo child > main.txt", undefined, null, undefined, "L103");
+    assert.equal(edited.event.lease_id, "L103");
+    assert.equal(edited.ran, true);
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), null, "a child is never the project head");
+    assert.equal((await gw.runTool("cat main.txt")).ran, true);
+    assert.deepEqual(seen, ["checkout\n", "checkout\n", "checkout\n"], "the turn follows the checkout, not a child's private edits");
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), gw.identity.turnLeaseId);
+  } finally {
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an in-flight call finishes after its lease is revoked; the next is lease_revoked (not a stop button)", { timeout: 15_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-inflight-"));
   let releaseExec;
   const started = new Promise((resolve) => {
     releaseExec = resolve;
   });
+  let delay = false;
   const delayedExec = async () => {
+    if (!delay) return okExec();
+    delay = false;
     releaseExec();
     await new Promise((r) => setTimeout(r, 400));
     return {
@@ -438,71 +634,42 @@ test("in-flight Testing finishes after revoke; next admit is lease_revoked (not 
       durationMs: 400,
     };
   };
-  const env = {
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: "inflight-revoke",
-    AXIS_USER: "alice",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
-    AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "off",
-    GAS_POLICY_ENGINES: "none",
-  };
-  const gw = createUnifiedGateway({ env, exec: delayedExec });
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "inflight-revoke"), exec: delayedExec });
   try {
-    await gw.ensureSession();
-    const running = gw.runTool("sleep-inflight", undefined, null, 1);
+    await gw.classifyRequest(TURN);
+    const turnLease = gw.identity.turnLeaseId;
+    delay = true;
+    const running = gw.runTool("sleep-inflight", undefined, null, 0);
     await started;
     const revoked = gw.sink.applyLeaseCommand({
-      command_id: "revoke:L103:inflight",
+      command_id: "revoke:L102:inflight",
       op: LEASE_OP.revoke,
-      lease_id: "L103",
+      lease_id: "L102",
     });
     assert.equal(revoked.ok, true);
     const inflight = await running;
     assert.equal(inflight.ran, true, "in-flight AXIS must finish after revoke");
-    assert.equal(inflight.event.lease_id, "L103");
+    assert.equal(inflight.event.lease_id, "L102");
     assert.equal(inflight.event.block_reason, null);
 
-    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 1);
+    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 0);
     assert.equal(after.ran, false);
     assert.equal(after.event.block_reason, "lease_revoked");
 
-    const sibling = await gw.runTool("echo SIBLING_OK", undefined, null, 0);
+    const sibling = await gw.runTool("echo SIBLING_OK", undefined, null, 1);
     assert.equal(sibling.ran, true);
-    assert.equal(sibling.event.lease_id, "L102");
+    assert.equal(sibling.event.lease_id, turnLease);
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-function classifiedEnv(dir, session, extra = {}) {
-  return {
-    AUDIT_DB: join(dir, "audit.db"),
-    AXIS_WORKSPACE: dir,
-    AXIS_STATE_ROOT: join(dir, "state"),
-    AXIS_SESSION: session,
-    AXIS_USER: "alice",
-    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
-    AXIS_JEV_REPLAY: JEV_REPLAY,
-    AXIS_CATALOG: CATALOG,
-    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
-    GAS_POLICY_ENGINES: "none",
-    ...extra,
-  };
-}
-
-test("a classified Testing turn keeps its own row on the turn lease, and a revoked child refuses", async () => {
+test("a classified Testing turn keeps its own row on the turn lease, and a revoked sibling refuses", async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-turn-row-"));
-  const gw = createUnifiedGateway({ env: classifiedEnv(dir, "turn-row"), exec: okExec });
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "turn-row"), exec: okExec });
   try {
-    await gw.classifyRequest({ messages: [{ role: "user", content: "run the pytest suite and build the project" }] });
+    await gw.classifyRequest(TURN);
     const turnLease = gw.identity.turnLeaseId;
     assert.ok(turnLease);
     assert.notEqual(turnLease, "L103");
@@ -514,13 +681,16 @@ test("a classified Testing turn keeps its own row on the turn lease, and a revok
 
     const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
     assert.equal(channel.ran, true);
-    assert.equal(channel.event.lease_id, "L103", "the lease channel stays on its minted child");
-    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false, "a child returns hashes, not output");
+    assert.equal(channel.event.lease_id, "L103", "the lease channel stays on its minted sibling");
+    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false, "a sibling returns hashes, not output");
 
     const revoked = gw.sink.applyLeaseCommand({ command_id: "revoke:L103:turn", op: LEASE_OP.revoke, lease_id: "L103" });
     assert.equal(revoked.ok, true);
 
-    const afterClaim = await gw.runTool("echo SHOULD_STOP", undefined, null, 1);
+    const own = await gw.runTool("echo notes", undefined, null, 1);
+    assert.equal(own.ran, true, "revoking a sibling leaves the turn lease");
+    assert.equal(own.event.lease_id, turnLease);
+    const afterClaim = await gw.runTool("echo SHOULD_STOP", undefined, null, 3);
     assert.equal(afterClaim.ran, false);
     assert.equal(afterClaim.event.block_reason, "lease_revoked");
     assert.equal(afterClaim.event.lease_id, "L103");
@@ -536,12 +706,9 @@ test("a classified Testing turn keeps its own row on the turn lease, and a revok
 
 test("HARNESS_IN_VM classified turn: the lease channel stays on its child", async () => {
   const dir = await mkdtemp(join(tmpdir(), "unified-turn-row-vm-"));
-  const gw = createUnifiedGateway({
-    env: classifiedEnv(dir, "turn-row-vm", { HARNESS_IN_VM: "1" }),
-    exec: okExec,
-  });
+  const gw = createUnifiedGateway({ env: turnEnv(dir, "turn-row-vm", { HARNESS_IN_VM: "1" }), exec: okExec });
   try {
-    await gw.classifyRequest({ messages: [{ role: "user", content: "run the pytest suite and build the project" }] });
+    await gw.classifyRequest(TURN);
     const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
     assert.equal(channel.ran, true);
     assert.equal(channel.event.lease_id, "L103");

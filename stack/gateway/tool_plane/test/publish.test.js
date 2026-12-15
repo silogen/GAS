@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
 import {
   argvMatchesGrant,
+  buildPublishCommit,
   canExportFromLease,
   commitManifest,
   copyExportPaths,
@@ -24,6 +25,7 @@ import {
   nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
+  pushDestFor,
   pushGrantedSha,
   relExportPath,
   skippedCoversPath,
@@ -116,6 +118,117 @@ test("publishDestFrom uses catalog dest; env must agree and is not a dest source
   assert.equal(argvMatchesGrant({ remote: "origin", ref: "other", argvRemote: true, argvRef: true }, { remote: "origin", ref: "main" }), false);
 });
 
+test("publishDestFrom carries the row's refs pattern; GATEWAY_PUBLISH_REF pins one ref and drops it", () => {
+  const lease = {
+    egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main", refs: "agent/*" }],
+  };
+  assert.deepEqual(publishDestFrom(lease, {}), { ok: true, reason: null, repo: "amd/foo", remote: "origin", ref: "main", refs: "agent/*" });
+  assert.deepEqual(publishDestFrom(lease, { GATEWAY_PUBLISH_REF: "main" }), {
+    ok: true,
+    reason: null,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+  });
+  for (const refs of ["*", "main/*", "agent/x", ["agent/*"]]) {
+    const bad = { egress: [{ ...lease.egress[0], refs }] };
+    assert.equal(publishDestFrom(bad, {}).reason, "bad_dest", JSON.stringify(refs));
+  }
+});
+
+test("pushDestFor: a branch the refs pattern allows becomes the dest, based on the catalog ref; anything else is refused", () => {
+  const dest = { ok: true, reason: null, repo: "amd/foo", remote: "origin", ref: "main", refs: "agent/*" };
+  const push = (remote, ref) => ({ remote, ref, argvRemote: Boolean(remote), argvRef: Boolean(ref) });
+
+  const branch = pushDestFor(dest, push("origin", "agent/fix-1"));
+  assert.deepEqual(branch, { ...dest, ref: "agent/fix-1", base: "main" });
+  assert.equal(argvMatchesGrant(push("origin", "agent/fix-1"), branch), true);
+
+  assert.equal(pushDestFor(dest, push("", "")), dest, "a bare git push lands on the catalog ref");
+  assert.equal(pushDestFor(dest, push("origin", "main")), dest);
+  assert.equal(argvMatchesGrant(push("origin", "main"), dest), true);
+
+  for (const ref of ["other", "agent/", "agent/../main", "HEAD:agent/x", "refs/heads/agent/x", "agentx/y"]) {
+    const out = pushDestFor(dest, push("origin", ref));
+    assert.equal(out, dest, ref);
+    assert.equal(argvMatchesGrant(push("origin", ref), out), false, ref);
+  }
+  const other = pushDestFor(dest, push("upstream", "agent/fix-1"));
+  assert.equal(argvMatchesGrant(push("upstream", "agent/fix-1"), other), false, "the remote must still be the catalog's");
+
+  const { refs: _refs, ...oneRef } = dest;
+  assert.equal(pushDestFor(oneRef, push("origin", "agent/fix-1")), oneRef, "without refs a row has one ref, as before");
+  assert.equal(argvMatchesGrant(push("origin", "agent/fix-1"), oneRef), false);
+  const failed = { ok: false, reason: "no_dest", repo: "", remote: "", ref: "" };
+  assert.equal(pushDestFor(failed, push("origin", "agent/fix-1")), failed);
+});
+
+test("buildPublishCommit: a new branch is parented on the base's tip, must not exist, and fails closed without a base", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-branch-"));
+  const missing = { code: 1, stdout: "", stderr: "fatal: couldn't find remote ref refs/heads/agent/fix-1" };
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    await writeFile(join(ws, "MARKER"), "vm-only\n");
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const baseTip = plantDestTip(repo);
+    const copied = copyExportPaths({ workspace: ws, paths: ["MARKER"], repoDir: repo });
+    assert.equal(copied.ok, true);
+    const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "agent/fix-1", refs: "agent/*", base: "main" };
+    const fetched = [];
+    const fetchDest = async (ctx) => {
+      fetched.push(ctx.ref);
+      if (ctx.ref !== "main") return missing;
+      execFileSync("git", ["-C", repo, "update-ref", ctx.tipRef, baseTip]);
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const built = await buildPublishCommit({ repoDir: repo, dest, command_id: "C-BR", paths: copied.copied, fetchDest });
+    assert.equal(built.ok, true);
+    assert.deepEqual(fetched, ["agent/fix-1", "main"]);
+    assert.equal(built.parent, baseTip);
+    assert.equal(built.precondition, ZERO_OID, "the branch must not exist when the push lands");
+    assert.equal(execFileSync("git", ["-C", repo, "rev-parse", `${built.sha}^`], { encoding: "utf8" }).trim(), baseTip);
+    const changed = execFileSync("git", ["-C", repo, "diff", "--name-status", baseTip, built.sha], { encoding: "utf8" });
+    assert.equal(changed.trim(), "A\tMARKER");
+
+    const noBase = await buildPublishCommit({
+      repoDir: repo,
+      dest,
+      command_id: "C-NOBASE",
+      paths: copied.copied,
+      fetchDest: async () => missing,
+    });
+    assert.deepEqual([noBase.ok, noBase.reason], [false, "dest_fetch"], "a base that is not there is not an orphan");
+    const baseAuth = await buildPublishCommit({
+      repoDir: repo,
+      dest,
+      command_id: "C-BASEAUTH",
+      paths: copied.copied,
+      fetchDest: async (ctx) => (ctx.ref === "main" ? { code: 128, stdout: "", stderr: "fatal: Authentication failed" } : missing),
+    });
+    assert.deepEqual([baseAuth.ok, baseAuth.reason], [false, "dest_fetch"]);
+
+    const existing = [];
+    const onTip = await buildPublishCommit({
+      repoDir: repo,
+      dest,
+      command_id: "C-EXISTS",
+      paths: copied.copied,
+      fetchDest: async (ctx) => {
+        existing.push(ctx.ref);
+        execFileSync("git", ["-C", repo, "update-ref", ctx.tipRef, built.sha]);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(onTip.ok, true);
+    assert.deepEqual(existing, ["agent/fix-1"], "an existing branch is its own parent; the base is not fetched");
+    assert.equal(onTip.precondition, built.sha);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("canExportFromLease is Testing/Remediation only; Publish is not a source", () => {
   assert.equal(canExportFromLease({ lease_id: "T", envelope: ENVELOPE.ExecuteLocal, egress: [] }), true);
   assert.equal(canExportFromLease({ lease_id: "R", envelope: ENVELOPE.WriteCapable, egress: [] }), true);
@@ -142,7 +255,7 @@ test("relExportPath refuses sibling and absolute paths", async () => {
     assert.equal(relExportPath(ws, "../L-PUB/MARKER").ok, false);
     assert.equal(relExportPath(ws, "/etc/passwd").ok, false);
     await mkdir(join(ws, ".git"), { recursive: true });
-    await writeFile(join(ws, ".git", "index"), "garbage");
+    await writeFile(join(ws, ".git", "index"), "malformed");
     assert.equal(relExportPath(ws, ".git/index").ok, false);
     assert.equal(relExportPath(ws, ".GIT/index").ok, false);
   } finally {
@@ -666,13 +779,13 @@ test("campaign export leaves out what a landed push carried, not what a stale on
       remote: "origin",
       ref: "main",
       approval: "approved",
-      named_approver: "alice@amd.com",
+      named_approver: "alice@example.com",
       manifest: first,
       commit_sha: commit.repeat(40),
       precondition: ZERO_OID,
     });
     assert.equal(sink.recordPublishGrant(grantFor("P1", "a")).ok, true);
-    assert.equal(sink.publishGrant("P1").named_approver, "alice@amd.com");
+    assert.equal(sink.publishGrant("P1").named_approver, "alice@example.com");
     assert.equal(sink.consumePublishGrant("P1", { status: APPLY_STATUS.stale }).ok, true);
     assert.deepEqual(sink.campaignPublishExport("L-ROOT").manifest, first, "a stale push carried nothing");
 

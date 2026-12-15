@@ -61,7 +61,6 @@ test("the unified gateway admits through the broker process and never opens the 
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-broker",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
     AXIS_JEV_REPLAY: replay,
   };
   const contexts = [];
@@ -140,7 +139,6 @@ test("a subagent's gateway mints its turns under its own lease: never wider, and
     AXIS_PARENT_LEASE_ID: turn,
     AXIS_CAMPAIGN_ID: root,
     AXIS_ENVELOPE: "ReadOnly",
-    LEMON_CLASSIFY: "on",
     AXIS_JEV_REPLAY: replay,
   };
   const gw = createUnifiedGateway({ env, exec: async () => ok });
@@ -195,8 +193,7 @@ test("through a broker with an approver socket, an approved turn and its approve
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: `gw-approval-${records}`,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
-        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_SELECTOR: "keyword",
         APPROVER_GATEWAY_SOCKET: sockets.gateway,
       },
       exec: async () => ok,
@@ -259,8 +256,7 @@ test("through a broker with an approver socket, a pick the cross-check did not c
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-crosscheck",
       AXIS_USER: "alice",
-      LEMON_CLASSIFY: "on",
-      LEMON_CLASSIFY_MODE: "llm",
+      GAS_SELECTOR: "llm",
       AXIS_SELECTOR_URL: `http://127.0.0.1:${selector.address().port}`,
       APPROVER_GATEWAY_SOCKET: sockets.gateway,
     },
@@ -306,8 +302,7 @@ test("through a broker with an approver socket, a plan-first turn on a row that 
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: `gw-plan-${records}-${needs}`,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
-        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_SELECTOR: "keyword",
         GAS_PLANNING: "on",
         GAS_PLAN_FIRST: "on",
         APPROVER_GATEWAY_SOCKET: sockets.gateway,
@@ -350,11 +345,12 @@ test("through a broker with an approver socket, a plan-first turn on a row that 
   }
 });
 
-test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a held turn's plan is not theirs", async (t) => {
+test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a Remediation turn's plan is not theirs", async (t) => {
   const DEV = 4242;
   for (const [ask, refused] of [
     ["run the unit tests", null],
-    ["apply the fix and patch the production file", "held"],
+    // Held, and on the shipped Remediation row, which says approver: approvers.
+    ["apply the fix and patch the production file", "row_approvers"],
   ]) {
     const broker = await startBrokerProcess(t, {}, { approver: true });
     const dir = await mkdtemp(join(tmpdir(), "unified-broker-selfplan-"));
@@ -383,8 +379,7 @@ test("through a broker with an approver socket, the developer's own approval of 
         AXIS_STATE_ROOT: join(dir, "state"),
         AXIS_SESSION: session,
         AXIS_USER: "alice",
-        LEMON_CLASSIFY: "on",
-        LEMON_CLASSIFY_MODE: "keyword",
+        GAS_SELECTOR: "keyword",
         GAS_PLANNING: "on",
         GAS_PLAN_FIRST: "on",
         APPROVER_GATEWAY_SOCKET: sockets.gateway,
@@ -402,7 +397,7 @@ test("through a broker with an approver socket, the developer's own approval of 
     const { approval } = await requestOnce(sockets.requester, { op: "show", approval_id: listed.approval_id });
     const answer = await requestOnce(sockets.requester, { op: "approve", approval_id: listed.approval_id, plan_digest: approval.plan_digest });
     const db = broker.db();
-    const recorded = db.prepare("SELECT approver, approver_uid, envelope FROM approvals WHERE approval_id = ?").get(listed.approval_id);
+    const recorded = db.prepare("SELECT approver, approver_uid, approver_role, envelope FROM approvals WHERE approval_id = ?").get(listed.approval_id);
     db.close();
     if (refused) {
       assert.equal(listed.self_approvable, refused);
@@ -415,7 +410,7 @@ test("through a broker with an approver socket, the developer's own approval of 
     const r = await submitted;
     const after = await gw.runTool("echo after");
     assert.deepEqual([r.outcome, r.envelope, after.event.envelope], ["approved", "ExecuteLocal", "ExecuteLocal"]);
-    assert.deepEqual({ ...recorded }, { approver: "alice", approver_uid: DEV, envelope: "ExecuteLocal" });
+    assert.deepEqual({ ...recorded }, { approver: "alice", approver_uid: DEV, approver_role: "requester", envelope: "ExecuteLocal" });
   }
 });
 

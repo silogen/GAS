@@ -9,8 +9,9 @@
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
 # CRED_PORT, PERSON, DESK, HARNESS, HARNESS_ARGV, HARNESS_ARGV_DEFAULT,
-# HARNESS_LAUNCH, LOCAL_MODEL, AUTHORITY_MANIFEST, AUTHORITY_ANCHORS, APPROVERS
-# and EXTRA_ENV, and its uid_of and gid_of.
+# HARNESS_LAUNCH, LOCAL_MODEL, SELECTOR_UID, AUTHORITY_MANIFEST,
+# AUTHORITY_ANCHORS, APPROVERS, DESK_USERS, REGISTRY_HOP and EXTRA_ENV, and its
+# uid_of, gid_of, NODE and STACK.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
 # group gas-channel-socket) connects to http.sock there; private/ (0700, the
@@ -23,7 +24,13 @@ CHANNEL_DIR=/run/gas-channel
 KEPT_MARK="# Kept across re-runs: the --env settings, and lines added below this one."
 
 # $1: an env file; $2: a key. Its value as systemd reads it (the last line).
-env_last(){ sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
+env_last(){ sed -n "s/^[[:blank:]]*$2[[:blank:]]*=[[:blank:]]*//p" "$1" 2>/dev/null | tail -1; }
+
+# The installer writes one assignment per line. Reject ambiguous CLI keys
+# before checking which settings the operator is allowed to set.
+env_assignment_ok(){
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
 
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
@@ -48,6 +55,33 @@ reserved_env(){
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY|GAS_HARNESS_LAUNCH|GAS_AUTHORITY_MANIFEST|GAS_AUTHORITY_ANCHORS) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+# Settings GAS no longer reads (shared/gas_profile.js): the gateway refuses to
+# start while one is set. Tests keep this list in sync with startup validation.
+REMOVED_ENV_KEYS=(LEMON_CLASSIFY AXIS_TASK AXIS_SELECTOR AXIS_SUBAGENT_TASK LAYA)
+removed_env(){
+  case " ${REMOVED_ENV_KEYS[*]} " in
+    *" ${1%%=*} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A setting GAS reads under another name (shared/gas_profile.js
+# RENAMED_SETTINGS): prints the new name. The gateway refuses the old one.
+renamed_env(){
+  case "${1%%=*}" in
+    LEMON_CLASSIFY_MODE) echo GAS_SELECTOR ;;
+    *) return 1 ;;
+  esac
+}
+
+removed_env_notice(){
+  case "${1%%=*}" in
+    LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;
+    AXIS_SELECTOR) echo "removed from GAS; use GAS_SELECTOR to choose the classifier" ;;
+    *) echo "removed from GAS; each user turn is classified" ;;
   esac
 }
 
@@ -83,29 +117,45 @@ HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
 # exports with it (GAS_HARNESS_LAUNCH, empty when the launch opens nothing),
 # which the gateway writes on axis.session_start. The installer's own
 # environment chooses neither: the tool lists and the system prompt follow the
-# --env settings the gateway reads, and project memory, the work pin, a
-# skill set and the developer's skills stay off. A launch with GAS's prompt, the default, has a record
-# even when it opens no tool. gateway.env
+# --env settings the gateway reads, install_packages follows REGISTRY_HOP (the
+# GAS_REGISTRY_HOP gateway.env gets, on or off), and project memory, a skill
+# set and the developer's skills stay off. The plan runs in an empty directory,
+# so the record pins no work of the installer's. A launch with GAS's prompt,
+# the default, has a record even when it opens no tool. gateway.env
 # holds both single-quoted, and GAS's prompt in the argv has apostrophes: each
 # goes in as \u0027, the same JSON once parsed.
 default_harness(){ # STACK
   (
     unset AXIS_ALLOWED_TOOLS AXIS_DISALLOWED_TOOLS GAS_HARNESS_LAUNCH GAS_REGISTRY_HOP \
       GAS_SKILLS GAS_SKILLS_DIR GAS_SKILLS_DIGEST GAS_SYSTEM_PROMPT_FILE GAS_DEVELOPER_SKILLS
+    # tool_gating.env.sh runs `node`, and sudo's PATH has none or another one;
+    # NODE may also be named otherwise (node22).
+    # shellcheck disable=SC2329 # tool_gating.env.sh calls it
+    [ -z "${NODE:-}" ] || node(){ "$NODE" "$@"; }
     # shellcheck disable=SC2034 # tool_gating.env.sh reads them
     GAS_DELEGATE="$(extra_env_value GAS_DELEGATE)"
     # shellcheck disable=SC2034
+    GAS_SERVICE_PORTS="$(extra_env_value GAS_SERVICE_PORTS)"
+    # shellcheck disable=SC2034
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
+    # shellcheck disable=SC2034
+    GAS_TURN_STAGING="$(extra_env_value GAS_TURN_STAGING)"
     GAS_HARNESS_TOOLS="$(extra_env_value GAS_HARNESS_TOOLS)"
     GAS_HARNESS_PROMPT="$(extra_env_value GAS_HARNESS_PROMPT)"
     GAS_PROJECT_MEMORY=off
-    export GAS_HARNESS_TOOLS GAS_HARNESS_PROMPT GAS_PROJECT_MEMORY
-    sq="'" esc='\u0027'
+    GAS_REGISTRY_HOP="${REGISTRY_HOP:-off}"
+    export GAS_HARNESS_TOOLS GAS_HARNESS_PROMPT GAS_PROJECT_MEMORY GAS_REGISTRY_HOP
+    WORKDIR="$(mktemp -d)" || exit 1
+    export WORKDIR
+    sq="'" esc='\u0027' rc=0
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
       && axis_guest_claude_tty_argv default >/dev/null \
       && launch="${GAS_HARNESS_LAUNCH:-}" \
-      && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}"
+      && printf '%s\n%s' "${HARNESS_ARGV//"$sq"/"$esc"}" "${launch//"$sq"/"$esc"}" \
+      || rc=$?
+    rm -rf "$WORKDIR"
+    exit "$rc"
   )
 }
 default_harness_argv(){ # STACK
@@ -154,13 +204,24 @@ model_id_ok(){
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]]
 }
 
-# The value the last --env $1=... gives, or nothing.
+# The value the last --env $1=... gives, or nothing. Trim blank padding
+# outside the value, as systemd does; keep the contents within quotes.
 extra_env_value(){
   local kv v=""
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
   done
-  printf '%s' "$v"
+  v="${v#"${v%%[![:blank:]]*}"}"
+  printf '%s' "${v%"${v##*[![:blank:]]}"}"
+}
+
+# Whether some --env sets $1, even to nothing.
+extra_env_given(){
+  local kv
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    [ "${kv%%=*}" != "$1" ] || return 0
+  done
+  return 1
 }
 
 # Why the --env settings cannot go together, or nothing. GAS_HARNESS_TOOLS=
@@ -279,6 +340,9 @@ gateway_env(){
   fi
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
+  # The registry hop as the installer resolved it for this catalog: the default
+  # harness above lists install_packages by the same value.
+  [ -z "${REGISTRY_HOP:-}" ] || echo "GAS_REGISTRY_HOP=$REGISTRY_HOP"
   [ -z "$servers" ] || echo "GAS_MCP_SERVERS=$servers"
   # The git hop is the App's; the ticket socket also hands out people's tokens
   # and their desk servers' header values.
@@ -293,6 +357,7 @@ gateway_env(){
   # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
   echo "LEMON_TRANSLATE_LOCAL=1"
   if [ -n "${LOCAL_MODEL:-}" ] && model_id_ok "$LOCAL_MODEL"; then echo "LEMON_MODEL=$LOCAL_MODEL"; fi
+  [ -z "${SELECTOR_UID:-}" ] || echo "AXIS_SELECTOR_UID=$SELECTOR_UID"
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -304,10 +369,10 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 DESK=1 PROFILE=production HARNESS=host LOCAL_MODEL=model SELECTOR_UID=0 REGISTRY_HOP=off
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
-    HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
+    HARNESS=vm HARNESS_ARGV='["claude"]' HARNESS_LAUNCH='{}' NO_DC=0
     gateway_env catalog token servers
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
@@ -323,10 +388,12 @@ kept_env(){
   awk -v mark="$KEPT_MARK" -v owned="$(installer_keys | tr '\n' ' ')" -v servers="$ETC/mcp-servers.json" '
     BEGIN { n = split(owned, o, " "); for (i = 1; i <= n; i++) own[o[i]] = 1 }
     $0 == mark { below = 1; marked = 1; next }
-    /^[A-Za-z_][A-Za-z0-9_]*=/ {
-      k = substr($0, 1, index($0, "=") - 1)
+    /^[[:blank:]]*[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/ {
+      eq = index($0, "=")
+      k = substr($0, 1, eq - 1)
+      sub(/^[[:blank:]]+/, "", k); sub(/[[:blank:]]+$/, "", k)
       if (!(k in seen)) keys[++count] = k
-      seen[k]++; last[k] = $0
+      seen[k]++; last[k] = k substr($0, eq)
       if (below) mine[k] = 1
     }
     END {
@@ -347,6 +414,70 @@ lemonade_loaded_model(){
     | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null)" \
     || true
   if model_id_ok "$model"; then printf '%s' "$model"; fi
+}
+
+# Read these single-line settings the same way after an upgrade keeps their
+# quotes in EXTRA_ENV. Mode and uid callers also ignore padding inside quotes.
+selector_env_value(){
+  local v
+  v="$(extra_env_value "$1")"
+  case "$v" in \'*\'|\"*\") v="${v:1:${#v}-2}" ;; esac
+  if [ "${2:-}" = trim ]; then
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+  fi
+  printf '%s' "$v"
+}
+
+# The HTTP port the gateway's LLM selector asks, as llmSelectorConfig reads it:
+# --env AXIS_SELECTOR_URL, else LEMONADE_BASE_URL, else 127.0.0.1:LEMONADE_PORT.
+selector_port(){
+  local url port
+  url="$(selector_env_value AXIS_SELECTOR_URL)"
+  url="${url:-$(selector_env_value LEMONADE_BASE_URL)}"
+  port="$(selector_env_value LEMONADE_PORT)"
+  "$NODE" -e '
+    const [url, port] = process.argv.slice(1);
+    const u = new URL(url || `http://127.0.0.1:${(port || "13305").trim()}`);
+    if (u.protocol !== "http:") process.exit(1);
+    console.log(u.port || 80);' "$url" "$port" 2>/dev/null
+}
+
+# Whether the gateway asks the LLM selector: --env GAS_SELECTOR=llm, or
+# none under the production profile, whose default it is (turn_classify.js).
+selector_is_llm(){
+  local mode
+  mode="$(selector_env_value GAS_SELECTOR trim)"
+  [ "$mode" = llm ] || { [ -z "$mode" ] && [ "$PROFILE" = production ]; }
+}
+
+# The uids listening on TCP port $1, one per line, as the gateway reads them
+# (shared/selector_owner.js, from /proc/net/tcp and tcp6): ss prints no uid
+# for root's sockets. Fails when the tables cannot be read.
+listener_uids(){
+  "$NODE" --input-type=module -e '
+    const [mod, port] = process.argv.slice(1);
+    const { pathToFileURL } = await import("node:url");
+    const { listenerUids } = await import(pathToFileURL(mod).href);
+    for (const uid of [...listenerUids(Number(port))].sort((a, b) => a - b)) console.log(uid);' \
+    "$STACK/shared/selector_owner.js" "$1"
+}
+
+# Why the gateway must not take the selector's answers from uid $1, or nothing:
+# a uid with no account, one of GAS's own accounts or a desk user, whose
+# processes include the agent's and the developer's, or any login account
+# (UID_MIN and up).
+selector_uid_refusal(){
+  local uid="$1" name min u
+  [[ "$uid" =~ ^[0-9]+$ ]] || { echo "AXIS_SELECTOR_UID=$uid, which is not a uid"; return 0; }
+  name="$({ getent passwd "$uid" || true; } | cut -d: -f1)"
+  [ -n "$name" ] || { echo "uid $uid, which has no account"; return 0; }
+  case "$name" in gas|gas-*) echo "uid $uid ($name), one of GAS's own accounts"; return 0 ;; esac
+  for u in ${DESK_USERS[@]+"${DESK_USERS[@]}"}; do
+    [ "$name" != "$u" ] || { echo "uid $uid ($name), a desk user"; return 0; }
+  done
+  min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
+  [ "$uid" -lt "${min:-1000}" ] || echo "uid $uid ($name), a login account"
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):
@@ -372,6 +503,17 @@ cred_env(){
     echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
     echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   fi
+}
+
+# Prints gas-approver when the approver unit $1 serves its requester socket to
+# the group whose gid is $2, the two lines install_approver.sh writes; then
+# gas-approver belongs in that group. Anything else prints nothing.
+approver_requester_member(){ # UNIT GID
+  [ -n "$2" ] \
+    && grep -qx "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock" "$1" 2>/dev/null \
+    && grep -qx "Environment=APPROVER_REQUESTER_GID=$2" "$1" 2>/dev/null \
+    && echo gas-approver
+  return 0
 }
 
 # Names in a desk-users file: one account per line, # comments and blank lines

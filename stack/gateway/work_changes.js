@@ -12,6 +12,9 @@
 // bring into the developer's checkout counts (mayLeaveWork). A digest names
 // the whole change set: names, sizes, content hashes and execute bits on both
 // sides. A clear names that digest, so it answers the changes shown.
+// manifestChanges compares two manifests the same way: a marked staging's
+// release (gateway/staging_plane.js) shows its approver the staging's changes
+// to the head it started from, and is approved by their digest.
 //
 // The approver gets two views. The request carries an overview: the first
 // LISTED_FILES files and a unified diff clipped at `diffBytes` as sent. Each
@@ -53,11 +56,11 @@ const byPath = (x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0);
 
 const isScript = (path, exec, text) => Boolean(exec) || SCRIPT_EXT.test(path) || String(text ?? "").startsWith("#!");
 
-async function textOf(dir, rel, size) {
+async function textOf(path, size) {
   if (size > TEXT_BYTES) return null;
   let buf;
   try {
-    buf = await readFile(join(dir, rel));
+    buf = await readFile(path);
   } catch {
     return null;
   }
@@ -100,6 +103,24 @@ function bodyOf(f, was, now) {
 export async function workChanges({ baseDir, headDir, baseLease, headLease, diffBytes = DIFF_BYTES }) {
   const scan = async (dir) => (await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN })).files;
   const [before, after] = await Promise.all([scan(baseDir), scan(headDir)]);
+  const c = await manifestChanges({
+    before,
+    after,
+    pathOf: (side, rel) => join(side === "before" ? baseDir : headDir, rel),
+    diffBytes,
+  });
+  return { base_lease_id: baseLease, head_lease_id: headLease, ...c };
+}
+
+/**
+ * The changes from manifest `before` to `after` (Maps or objects of
+ * { size, sha256, exec }), each side's content read at pathOf(side, rel).
+ * Returns { digest, counts, entries, diff, clipped, added }, as workChanges.
+ */
+export async function manifestChanges({ before: b0, after: a0, pathOf, diffBytes = DIFF_BYTES }) {
+  const asMap = (m) => (m instanceof Map ? m : new Map(Object.entries(m ?? {})));
+  const before = asMap(b0);
+  const after = asMap(a0);
   const changed = [];
   for (const [path, a] of after) {
     const b = before.get(path);
@@ -117,8 +138,8 @@ export async function workChanges({ baseDir, headDir, baseLease, headLease, diff
   const entries = [];
   for (const f of changed) {
     counts[f.change] += 1;
-    const was = f.before ? await textOf(baseDir, f.path, f.before.size) : "";
-    const now = f.after ? await textOf(headDir, f.path, f.after.size) : "";
+    const was = f.before ? await textOf(pathOf("before", f.path, f.before), f.before.size) : "";
+    const now = f.after ? await textOf(pathOf("after", f.path, f.after), f.after.size) : "";
     const { body, shown } = bodyOf(f, was, now);
     if (f.after && now !== null) {
       const text = f.change === "added" ? now : (addedLines(was ?? "", now) ?? now);
@@ -137,7 +158,7 @@ export async function workChanges({ baseDir, headDir, baseLease, headLease, diff
     }
     diff += piece;
   }
-  return { base_lease_id: baseLease, head_lease_id: headLease, digest, counts, entries, diff, clipped, added };
+  return { digest, counts, entries, diff, clipped, added };
 }
 
 /** What the request carries of `entries`: the first LISTED_FILES, each with its advice. */

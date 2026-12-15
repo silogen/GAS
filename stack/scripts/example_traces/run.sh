@@ -66,7 +66,7 @@ gateway() { # with_key(0|1) session ledger log [env...]
       HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
       GATEWAY_MCP_TOKEN="$GW_TOKEN" AXIS_POLICY="$STACK/platforms/halo/axis-policy-readonly.yaml" \
       LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
-      LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
+      GAS_SELECTOR=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
       FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' "$@"
     exec bash "$STACK/gateway/run_unified.sh"
   ) >>"$log" 2>&1 &

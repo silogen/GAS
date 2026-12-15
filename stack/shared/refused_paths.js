@@ -9,7 +9,8 @@
 // `commondir` or modules), a `.git` file (a `gitdir:` redirect), direnv,
 // agent or editor configs that start commands, the registry hop's virtual
 // environments (`.venv`, `.venv-*`), whose `.pth` files an editor would run,
-// and Python bytecode (`__pycache__`, `*.pyc`, `*.pyo`): host Python runs an
+// `node_modules` directories, whose code host `node`, `npm test` and editors
+// run, and Python bytecode (`__pycache__`, `*.pyc`, `*.pyo`): host Python runs an
 // unchecked hash-based `.pyc` in place of the source beside it, and a lone
 // `mod.pyc` where no `mod.py` is. The gateway refuses a native write to one at
 // the hold, so it never appears in the view announced.
@@ -37,7 +38,7 @@ export function isRefusedPath(path) {
   ) {
     return true;
   }
-  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part) || part === ".venv" || part.startsWith(".venv-") || part === "__pycache__")) return true;
+  if (parts.some((part) => TOOL_CONFIG_DIRS.includes(part) || part === ".venv" || part.startsWith(".venv-") || part === "node_modules" || part === "__pycache__")) return true;
   return parts.some((part, i) => part === ".git" && i + 1 < parts.length && !FOLDED_GIT_DATA.has(parts[i + 1]));
 }
 

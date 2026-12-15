@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Sub-demo, not D4: selector scores + catalog → mint | fold | require_approval,
+// Sub-demo, not D4: selector scores + catalog → mint | require_approval,
 // then revoke(Testing) while Investigation continues on the ledger broker.
 // Default: labelled replay. --live / JEV_LIVE=1: Simple Jev (or TypeSafe).
 // Selector still does not mint.
@@ -21,7 +21,6 @@ import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import {
   decideBroker,
-  foldedLabels,
   heldLabels,
   mintedLabels,
 } from "../shared/catalog_admit.js";
@@ -35,6 +34,7 @@ const CATALOG_PATH = join(HERE, "..", "catalog", "deskside.catalog.json");
 const CHILD_LEASE = {
   Investigation: "L102",
   Testing: "L103",
+  Research: "L104",
 };
 
 const okExec = async () => ({
@@ -102,9 +102,6 @@ function assertCatalogInvariants(broker) {
   if (minted.includes("Remediation")) {
     throw new Error("Remediation must never mint (catalog require_approval)");
   }
-  if (minted.includes("Research")) {
-    throw new Error("Research must never mint (no authority_boundary)");
-  }
   if (minted.includes("other")) {
     throw new Error("other must never mint");
   }
@@ -141,18 +138,14 @@ async function main() {
 
   const minted = mintedLabels(broker);
   const held = heldLabels(broker);
-  const folded = foldedLabels(broker);
   assertCatalogInvariants(broker);
 
   if (!live) {
-    if (minted.join(",") !== "Investigation,Testing") {
-      throw new Error(`expected mint Investigation+Testing, got ${minted.join(",")}`);
+    if (minted.join(",") !== "Investigation,Testing,Research") {
+      throw new Error(`expected mint Investigation+Testing+Research, got ${minted.join(",")}`);
     }
     if (held.join(",") !== "Remediation") {
       throw new Error(`expected hold Remediation, got ${held.join(",")}`);
-    }
-    if (folded.join(",") !== "Research") {
-      throw new Error(`expected fold Research, got ${folded.join(",")}`);
     }
     const other = broker.decisions.find((d) => d.label === "other");
     if (!other || other.action !== "skip") {
@@ -186,6 +179,12 @@ async function main() {
     command_id: "mint:L103",
     op: LEASE_OP.mint,
     lease_id: "L103",
+    parent_lease_id: "L101",
+  });
+  sink.applyLeaseCommand({
+    command_id: "mint:L104",
+    op: LEASE_OP.mint,
+    lease_id: "L104",
     parent_lease_id: "L101",
   });
   const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
@@ -269,7 +268,7 @@ async function main() {
 
   const db = new Database(dbPath, { readonly: true });
   const leaseIds = db.prepare("SELECT lease_id FROM leases ORDER BY lease_id").all().map((r) => r.lease_id);
-  if (leaseIds.includes("L104") || leaseIds.some((id) => /remediation/i.test(id))) {
+  if (leaseIds.some((id) => /remediation/i.test(id))) {
     throw new Error("Remediation must not have a lease row");
   }
   if (!leaseIds.includes("L101")) {

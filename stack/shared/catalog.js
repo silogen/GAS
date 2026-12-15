@@ -16,7 +16,7 @@ import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 import { SEARCH_AUDIENCE, normalizeSearchEgress } from "./web_search.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
-function parseRepositoryId(value) {
+export function parseRepositoryId(value) {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
     return value;
@@ -37,6 +37,159 @@ function catalogFullName(value) {
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** A row's `project`: whether what its leases change in the project's files
+ *  may become part of the project (`publish`) or is undone after each call
+ *  (`local`). Every row says which; a ReadOnly row cannot publish. A reader
+ *  at schema_version 1 or 2 from before the field ignores it, so only a
+ *  catalog at STAGING_CATALOG_VERSION may have it enforced. */
+export const PROJECT_MODES = Object.freeze(["local", "publish"]);
+
+/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
+ *  and `limits`, and refuses a row field it does not know. Version 3 is
+ *  version 2 whose rows' `project` is enforced, which a reader from before
+ *  refuses. */
+export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
+
+/** The catalog version GAS_TURN_STAGING=on needs: a row's `project` decides
+ *  whether its changes may reach the work's head. */
+export const STAGING_CATALOG_VERSION = 3;
+
+/** Why GAS_TURN_STAGING=on cannot run under `catalog`, or null. */
+export function stagingCatalogRefusal(catalog) {
+  if (!catalog) return "GAS_TURN_STAGING=on needs a catalog: a row's project decides whether its changes may reach the work's head";
+  const v = catalogSchemaVersion(catalog);
+  if (v >= STAGING_CATALOG_VERSION) return null;
+  return (
+    `GAS_TURN_STAGING=on needs a catalog at schema_version ${STAGING_CATALOG_VERSION}, not ${v}: ` +
+    `a GAS that reads schema_version ${v} ignores a row's project, which decides whether its changes may reach the work's head`
+  );
+}
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits"]);
+
+/** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
+export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
+
+/** A row's `limits` ({ cpus?, memory_mb?, tasks? }, at least one), checked;
+ *  null when the row has none. Throws on any other shape. They only lower
+ *  the platform's limits for the row's envelope (gateway/tool_plane/lease_cgroups.js). */
+export function normalizeRowLimits(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("limits must be an object of cpus, memory_mb and tasks");
+  const keys = Object.keys(raw);
+  if (keys.length === 0) throw new Error("limits names none of cpus, memory_mb and tasks");
+  const unknown = keys.find((k) => !ROW_LIMIT_KEYS.includes(k));
+  if (unknown) throw new Error(`limits ${unknown} is not one of cpus, memory_mb and tasks`);
+  const out = {};
+  for (const key of ROW_LIMIT_KEYS) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const v = raw[key];
+    // A call's CPU limit goes to the sandbox in thousandths (session_sandbox.js callLimits): less than 0.01 is too near none.
+    const ok = key === "cpus" ? typeof v === "number" && Number.isFinite(v) && v >= 0.01 : Number.isInteger(v) && v > 0;
+    if (!ok) throw new Error(`limits ${key} must be ${key === "cpus" ? "a number of at least 0.01" : "a positive integer"}`);
+    out[key] = v;
+  }
+  return out;
+}
+
+/** A loaded row's limits, or null. */
+export function rowLimits(row) {
+  try {
+    return normalizeRowLimits(row?.limits);
+  } catch {
+    return null;
+  }
+}
+
+function assertRowLimits(row, version) {
+  if (!Object.hasOwn(row, "limits")) return;
+  if (version === 1) throw new Error(`catalog ${row.label} limits needs schema_version 2`);
+  try {
+    row.limits = normalizeRowLimits(row.limits);
+  } catch (e) {
+    throw new Error(`catalog ${row.label}: ${e.message}`);
+  }
+}
+
+/** A row's `approver`: who may approve what the row holds and plans. Absent,
+ *  the host's APPROVER_SELF_APPROVE alone decides, as before version 2. */
+export const APPROVER_RULES = Object.freeze(["self", "approvers"]);
+
+/** Egress whose purpose is an effect outside the host. A row that holds such
+ *  work for approval is its requester's to approve only when all of it is a
+ *  push to a repository the row names (publishRow, pushesOnlyToNamedRepo). */
+const EFFECT_AUDIENCES = new Set(["github", "mail"]);
+
+export function catalogSchemaVersion(catalog) {
+  return catalog && Object.hasOwn(catalog, "schema_version") ? catalog.schema_version : 1;
+}
+
+/** A row that holds, for a person, work that leaves the host: a push, a mail. */
+export function publishRow(row) {
+  return row?.approval === "require_approval" && normalizeEgress(row.egress).some((e) => EFFECT_AUDIENCES.has(e.audience));
+}
+
+/** Whether `egress` (a request's, as the approver is shown it) makes an effect outside the host. */
+export function egressLeavesHost(egress) {
+  return Array.isArray(egress) && egress.some((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience));
+}
+
+/** Whether every item of `egress` that leaves the host is a github push, and
+ *  there is at least one. */
+export function pushesOnly(egress) {
+  if (!egressLeavesHost(egress)) return false;
+  return egress.filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience)).every((e) => e?.audience === "github");
+}
+
+/** Whether every item of `egress` that leaves the host is a github push naming
+ *  its repo, remote, ref and repository_id, and there is at least one. */
+export function pushesOnlyToNamedRepo(egress) {
+  if (!pushesOnly(egress)) return false;
+  return egress
+    .filter((e) => EFFECT_AUDIENCES.has(typeof e === "string" ? e : e?.audience))
+    .every((e) => Boolean(e.repo && e.remote && e.ref) && e.repository_id != null);
+}
+
+/** A row's approver rule: "self", "approvers", or null when the row has none. */
+export function rowApprover(row) {
+  return APPROVER_RULES.includes(row?.approver) ? row.approver : null;
+}
+
+const RULE_WIDTH = { approvers: 0, null: 1, self: 2 };
+
+/** The narrower of two approver rules: approvers, then none, then self. */
+export function narrowerApprover(a, b) {
+  return RULE_WIDTH[a ?? null] <= RULE_WIDTH[b ?? null] ? (a ?? null) : (b ?? null);
+}
+
+/**
+ * The approver rule for a request that involves `labels` of `catalog`: the
+ * narrowest of their rows'. A label the catalog lacks is approvers'; no label
+ * at all is no rule.
+ */
+export function approverRuleFor(catalog, labels) {
+  const rows = new Map((catalog?.rows ?? []).map((r) => [r.label, r]));
+  const named = [...new Set((labels ?? []).filter(Boolean))];
+  if (named.length === 0) return null;
+  return named.map((l) => (rows.has(l) ? rowApprover(rows.get(l)) : "approvers")).reduce(narrowerApprover);
+}
+
+function assertRowApprover(row, version) {
+  if (version === 1) {
+    if (Object.hasOwn(row, "approver")) throw new Error(`catalog ${row.label} approver needs schema_version 2`);
+    return;
+  }
+  const unknown = Object.keys(row).find((k) => !V2_ROW_FIELDS.has(k));
+  if (unknown) throw new Error(`catalog ${row.label}: ${unknown} is not a row field`);
+  if (!Object.hasOwn(row, "approver")) return;
+  if (!APPROVER_RULES.includes(row.approver)) throw new Error(`catalog ${row.label} approver must be self|approvers`);
+  // A push row may say self before it names its repository (the shipped
+  // interactive catalog, which the installer pins); until it does, the
+  // approver and the broker keep its push an approver's (pushesOnlyToNamedRepo).
+  if (row.approver === "self" && publishRow(row) && !pushesOnly(normalizeEgress(row.egress))) {
+    throw new Error(`catalog ${row.label} holds work that leaves the host for approval, and not all of it is a push, so its approver cannot be self`);
+  }
+}
+
 const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
 const SQL_PARAM_TYPES = new Set(["text", "int"]);
 
@@ -50,11 +203,40 @@ export function isPinnedDestRoot(path) {
   return false;
 }
 
+/** The only branches a github item's `refs` pattern may name: under `agent/`,
+ *  so no pattern reaches `main` or a person's branch. */
+export const PUSH_REFS_PREFIX = "agent/";
+const BRANCH_PART = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
+const BRANCH_MAX = 200;
+
+function branchPartsOk(name) {
+  return name.split("/").every((p) => BRANCH_PART.test(p) && !p.includes("..") && !p.endsWith(".lock"));
+}
+
+/** `agent/*`, or a deeper prefix such as `agent/fixes/*`; anything else is not a pattern. */
+export function isPushRefsPattern(value) {
+  const s = typeof value === "string" ? value : "";
+  return s.startsWith(PUSH_REFS_PREFIX) && s.endsWith("/*") && branchPartsOk(s.slice(0, -2));
+}
+
+/** Whether `ref`, a plain branch name, is one more path under `pattern`'s prefix. */
+export function pushRefsAllow(pattern, ref) {
+  if (!isPushRefsPattern(pattern) || typeof ref !== "string" || ref.length > BRANCH_MAX) return false;
+  const prefix = pattern.slice(0, -1);
+  return ref.startsWith(prefix) && ref.length > prefix.length && branchPartsOk(ref);
+}
+
 function githubDestFields(item) {
   const dest = {};
   for (const key of ["repo", "remote", "ref"]) {
     const v = String(item?.[key] || "").trim();
     if (v) dest[key] = v;
+  }
+  if (item?.refs != null && item.refs !== "") {
+    if (!isPushRefsPattern(item.refs)) {
+      throw new Error(`catalog github refs must be ${PUSH_REFS_PREFIX}* or a deeper prefix ending /*`);
+    }
+    dest.refs = item.refs;
   }
   const hasId = item?.repository_id != null && item?.repository_id !== "";
   const repository_id = hasId ? parseRepositoryId(item.repository_id) : null;
@@ -67,6 +249,7 @@ function githubDestFields(item) {
     if (!nwo) throw new Error("catalog github repo");
     dest.repo = nwo;
   }
+  // `refs` is a pattern, not a dest: a row may carry it before its repo is pinned.
   const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
   if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
     throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
@@ -121,7 +304,15 @@ const REGISTRY_FIELDS = new Set([
   "amber",
   "allow_pth",
   "limits",
+  "lock_hashes",
+  "allow_scripts",
+  "prebuilt",
 ]);
+// The Node release an npm row pins comes from here, and the row must name it.
+const NODE_HOST = "nodejs.org";
+const NODE_PLATFORMS = ["linux-x64", "linux-arm64"];
+const NPM_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+const isNpmName = (n) => typeof n === "string" && n.length <= 214 && NPM_NAME.test(n);
 const REGISTRY_LIMITS = Object.freeze({ max_bytes: 64 * 1024 * 1024, timeout_ms: 60_000 });
 const REGISTRY_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?$/;
 
@@ -163,13 +354,31 @@ function registryInstaller(value, slot) {
   return { name: "pip", version, sha256 };
 }
 
-function registryNames(value, slot, field) {
+/** An npm row's installer: a Node release (its npm with it) by exact version, and the sha256 of its tarball per sandbox platform. */
+function nodeInstaller(value, slot) {
+  const fields = Object.keys(value && typeof value === "object" ? value : {});
+  const version = String(value?.version || "").trim();
+  const sha = value?.sha256 && typeof value.sha256 === "object" && !Array.isArray(value.sha256) ? value.sha256 : null;
+  const platforms = Object.keys(sha ?? {});
+  if (
+    value?.name !== "node" ||
+    !/^\d+\.\d+\.\d+$/.test(version) ||
+    !platforms.length ||
+    platforms.some((p) => !NODE_PLATFORMS.includes(p) || !/^[0-9a-f]{64}$/.test(String(sha[p]).trim().toLowerCase())) ||
+    fields.some((k) => !["name", "version", "sha256"].includes(k))
+  ) {
+    throw new Error(`catalog registry installer must pin node by exact version and the sha256 of its ${NODE_PLATFORMS.join(" or ")} tarball (${slot})`);
+  }
+  return { name: "node", version, sha256: Object.fromEntries(platforms.sort().map((p) => [p, String(sha[p]).trim().toLowerCase()])) };
+}
+
+function registryNames(value, slot, field, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return [];
   if (!Array.isArray(value)) throw new Error(`catalog registry ${field} must be a list (${slot})`);
   for (const n of value) {
-    if (!isValidName(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
+    if (!valid(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
   }
-  return [...new Set(value.map(normalizeName))];
+  return [...new Set(value.map(normalize))];
 }
 
 function registryAllow(value, slot) {
@@ -202,7 +411,7 @@ function registryLimit(value, fallback, what, slot) {
   return value;
 }
 
-function registryLimits(value, slot) {
+function registryLimits(value, slot, { valid = isValidName, normalize = normalizeName } = {}) {
   if (value == null) return { ...REGISTRY_LIMITS, packages: {} };
   const only = (obj, keys, what) => {
     if (!obj || typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).some((k) => !keys.includes(k))) {
@@ -214,9 +423,9 @@ function registryLimits(value, slot) {
   const timeout_ms = registryLimit(value.timeout_ms, REGISTRY_LIMITS.timeout_ms, "limits.timeout_ms", slot);
   const packages = {};
   for (const [name, limit] of Object.entries(value.packages ?? {})) {
-    if (!isValidName(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
+    if (!valid(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
     only(limit, ["max_bytes", "timeout_ms"], `limits.packages.${name}`);
-    packages[normalizeName(name)] = {
+    packages[normalize(name)] = {
       max_bytes: registryLimit(limit.max_bytes, max_bytes, `limits.packages.${name}.max_bytes`, slot),
       timeout_ms: registryLimit(limit.timeout_ms, timeout_ms, `limits.packages.${name}.timeout_ms`, slot),
     };
@@ -229,11 +438,15 @@ function normalizeRegistry(item, scopes) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) throw new Error("catalog registry slot required");
   const unknown = Object.keys(item).find((k) => !REGISTRY_FIELDS.has(k));
   if (unknown) throw new Error(`catalog registry ${unknown} is not a registry field (${slot})`);
-  if (item.ecosystem !== "pypi") throw new Error(`catalog registry ecosystem must be pypi (${slot})`);
+  if (item.ecosystem !== "pypi" && item.ecosystem !== "npm") throw new Error(`catalog registry ecosystem must be pypi or npm (${slot})`);
   const index = registryIndex(item.index, slot);
   if (item.file_hosts != null && !Array.isArray(item.file_hosts)) throw new Error(`catalog registry file_hosts must be a list (${slot})`);
   const amber = item.amber ?? "approver";
   if (amber !== "approver" && amber !== "refuse") throw new Error(`catalog registry amber is approver or refuse (${slot})`);
+  if (item.ecosystem === "npm") return normalizeNpmRegistry(item, scopes, { slot, index, amber });
+  for (const k of ["lock_hashes", "allow_scripts", "prebuilt"]) {
+    if (item[k] != null) throw new Error(`catalog registry ${k} is for an npm row (${slot})`);
+  }
   return {
     audience: "registry",
     scopes,
@@ -246,6 +459,105 @@ function normalizeRegistry(item, scopes) {
     amber,
     allow_pth: registryNames(item.allow_pth, slot, "allow_pth"),
     limits: registryLimits(item.limits, slot),
+  };
+}
+
+/**
+ * An npm row installs a work's package-lock.json, or packages by name.
+ * `allow`: the names that install without asking, by name or as a
+ * dependency of one (npm names, no versions: npm picks them, and each is
+ * checked against the sha512 the index publishes). `lock_hashes`: strict
+ * (every package pinned by the lockfile's sha512) or registry (with none, the
+ * sha512 the index publishes). `allow_scripts`: the packages whose install
+ * scripts run without asking.
+ */
+function npmAllowNames(value, slot) {
+  if (!Array.isArray(value)) return value;
+  return value.map((e) => {
+    if (typeof e === "string") return e;
+    // A normalized row again.
+    if (e && Object.keys(e).every((k) => ["name", "key", "versions"].includes(k)) && !e.versions && (e.key ?? e.name) === e.name) return e.name;
+    throw new Error(`catalog registry allow of an npm row names packages, with no versions (${slot})`);
+  });
+}
+
+// Node's module ABI by major release (node-abi's abi_registry.json): what a
+// prebuilt binary for the node runtime is built against.
+const NODE_ABI = { 18: 108, 20: 115, 22: 127, 24: 137, 25: 141, 26: 147 };
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `prebuilt`: binaries that a package's install script fetches with
+ * prebuild-install, each pinned by its release URL and sha256, for the
+ * platform and the pinned Node's ABI (or a Node-API version) its file name
+ * says. The hop fetches one only for a package of that version whose install
+ * script runs, and puts it where prebuild-install looks before it downloads.
+ */
+function npmPrebuilt(value, slot, { file_hosts, node }) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error(`catalog registry prebuilt must be a list (${slot})`);
+  const abi = NODE_ABI[Number(node.version.split(".")[0])];
+  const seen = new Set();
+  return value.map((e) => {
+    const fields = Object.keys(e && typeof e === "object" && !Array.isArray(e) ? e : {});
+    if (!fields.length || fields.some((k) => !["name", "version", "platform", "url", "sha256"].includes(k))) {
+      throw new Error(`catalog registry prebuilt entries have name, version, platform, url and sha256 only (${slot})`);
+    }
+    const { name, version, platform } = e;
+    const sha256 = String(e.sha256 ?? "").trim().toLowerCase();
+    if (!isNpmName(name)) throw new Error(`catalog registry prebuilt names something that is not a package (${slot})`);
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(version))) throw new Error(`catalog registry prebuilt ${name} needs an exact version (${slot})`);
+    if (!NODE_PLATFORMS.includes(platform)) throw new Error(`catalog registry prebuilt ${name} platform is ${NODE_PLATFORMS.join(" or ")} (${slot})`);
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`catalog registry prebuilt ${name} needs the sha256 of its file (${slot})`);
+    let url;
+    try {
+      url = new URL(String(e.url ?? ""));
+    } catch {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL (${slot})`);
+    }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      throw new Error(`catalog registry prebuilt ${name} url must be an https URL, without credentials, query or fragment (${slot})`);
+    }
+    if (!file_hosts.includes(url.host)) throw new Error(`catalog registry prebuilt ${name} comes from ${url.host}, which file_hosts does not name (${slot})`);
+    const file = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+    const arch = platform.slice("linux-".length);
+    const m = new RegExp(`^${escapeRe(name.replace(/^@[^/]+\//, ""))}-v${escapeRe(version)}-(node|napi)-v(\\d+)-linux-${arch}\\.tar\\.gz$`).exec(file);
+    if (!m) throw new Error(`catalog registry prebuilt ${name}: ${file} is not the file prebuild-install looks for, ${name.replace(/^@[^/]+\//, "")}-v${version}-node-v<abi>-linux-${arch}.tar.gz (${slot})`);
+    if (m[1] === "node" && Number(m[2]) !== abi) {
+      throw new Error(`catalog registry prebuilt ${name}: ${file} is for Node ABI ${m[2]}, and node ${node.version} is ${abi ?? "an ABI this catalog does not know"} (${slot})`);
+    }
+    const key = `${name}@${version} ${platform}`;
+    if (seen.has(key)) throw new Error(`catalog registry prebuilt names ${key} twice (${slot})`);
+    seen.add(key);
+    return { name, version, platform, url: url.href, sha256 };
+  });
+}
+
+function normalizeNpmRegistry(item, scopes, { slot, index, amber }) {
+  if (item.allow_pth != null && !(Array.isArray(item.allow_pth) && item.allow_pth.length === 0)) {
+    throw new Error(`catalog registry allow_pth is not taken by an npm row (${slot})`);
+  }
+  const lock_hashes = item.lock_hashes ?? "strict";
+  if (lock_hashes !== "strict" && lock_hashes !== "registry") throw new Error(`catalog registry lock_hashes is strict or registry (${slot})`);
+  const file_hosts = [...new Set([new URL(index).host, ...(item.file_hosts ?? []).map((h) => registryHost(h, slot))])];
+  if (!file_hosts.includes(NODE_HOST)) throw new Error(`catalog registry file_hosts must name ${NODE_HOST}, where the pinned node comes from (${slot})`);
+  const names = { valid: isNpmName, normalize: (n) => n };
+  const installer = nodeInstaller(item.installer, slot);
+  return {
+    audience: "registry",
+    scopes,
+    slot,
+    ecosystem: "npm",
+    index,
+    file_hosts,
+    installer,
+    allow: registryNames(npmAllowNames(item.allow, slot), slot, "allow", names).map((name) => ({ name, key: name, versions: "" })),
+    amber,
+    allow_pth: [],
+    lock_hashes,
+    allow_scripts: registryNames(item.allow_scripts, slot, "allow_scripts", names),
+    prebuilt: npmPrebuilt(item.prebuilt, slot, { file_hosts, node: installer }),
+    limits: registryLimits(item.limits, slot, names),
   };
 }
 
@@ -274,6 +586,9 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (scopes.includes("repo.pull_request") && audience !== "github") {
+      throw new Error(`catalog repo.pull_request is a github scope, not ${audience}`);
+    }
     if (audience === "file") {
       const slot = String(item?.slot || "").trim();
       const dest_root = String(item?.dest_root || "").trim();
@@ -340,6 +655,14 @@ export function normalizeEgress(raw) {
     }
     if (audience === SEARCH_AUDIENCE) {
       out.push({ audience, scopes, ...normalizeSearchEgress(item) });
+      continue;
+    }
+    // Services: servers the turn leaves running in its sandbox, which only
+    // the session's owner reaches. Nothing leaves the sandbox through them.
+    if (audience === "services") {
+      const unknown = Object.keys(item).find((k) => k !== "audience" && k !== "scopes");
+      if (unknown) throw new Error(`catalog services egress takes no ${unknown}`);
+      out.push({ audience, scopes });
       continue;
     }
     const dest = audience === "github" ? githubDestFields(item) : {};
@@ -583,9 +906,28 @@ export function assertHeldCatalogDests(catalog) {
   return catalog;
 }
 
+let authorityBoundaryWarned = false;
+
+/** `authority_boundary` is accepted and ignored: every row a turn needs gets a
+ *  lease of its own, so `false` no longer folds a row into its turn's lease.
+ *  Said once per process, however many catalogs carry it. */
+function warnAuthorityBoundary(row) {
+  if (authorityBoundaryWarned) return;
+  authorityBoundaryWarned = true;
+  console.error(
+    `[catalog] DEPRECATED: authority_boundary (first on row ${row.label}) is ignored and will be refused in a later release. ` +
+      "Every row a turn needs now gets a lease of its own; a row with authority_boundary: false is no longer folded into its turn's lease. " +
+      "Remove the field from the catalog.",
+  );
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
+  }
+  const version = catalogSchemaVersion(catalog);
+  if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
+    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${CATALOG_SCHEMA_VERSIONS.at(-1)}, not ${JSON.stringify(version)}`);
   }
   const seen = new Set();
   const seenRole = new Set();
@@ -610,13 +952,22 @@ export function assertCatalog(catalog) {
     if (!row.envelope) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
-    if (typeof row.authority_boundary !== "boolean") {
-      throw new Error(`catalog ${row.label} needs authority_boundary`);
+    if (Object.hasOwn(row, "authority_boundary")) {
+      warnAuthorityBoundary(row);
+      delete row.authority_boundary;
     }
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
+    if (!PROJECT_MODES.includes(row.project)) {
+      throw new Error(`catalog ${row.label} project must be local|publish`);
+    }
+    if (row.project === "publish" && row.envelope === "ReadOnly") {
+      throw new Error(`catalog ${row.label} is ReadOnly, so its project cannot be publish`);
+    }
     row.egress = normalizeEgress(row.egress);
+    assertRowApprover(row, version);
+    assertRowLimits(row, version);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
       if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);
@@ -655,7 +1006,64 @@ export function assertCatalog(catalog) {
   return catalog;
 }
 
-/** What Jev may see. No envelope, no authority_boundary, no approval. */
+const ROUTING_ENVELOPES = ["ReadOnly", "ExecuteLocal", "WriteCapable"];
+
+function compareRanks(a, b) {
+  if (a < 0 || b < 0) return null;
+  return Math.sign(a - b);
+}
+
+// -1, 0 or 1 when one set of items holds the other (or they are equal); null
+// when neither does. Items are equal when their normalized forms are.
+function compareSets(a, b) {
+  const x = new Set(a.map((i) => JSON.stringify(i)));
+  const y = new Set(b.map((i) => JSON.stringify(i)));
+  const xInY = [...x].every((i) => y.has(i));
+  const yInX = [...y].every((i) => x.has(i));
+  if (xInY && yInX) return 0;
+  if (xInY) return -1;
+  if (yInX) return 1;
+  return null;
+}
+
+/**
+ * The order an unnamed call is routed by, between two rows' grants: envelope
+ * (ReadOnly < ExecuteLocal < WriteCapable), then project (local < publish),
+ * then egress, then AXIS capabilities (a set held in the other is smaller).
+ * The first dimension that differs decides. -1 when `a` is less privileged,
+ * 1 when `b` is, 0 when they grant the same, null when the first dimension
+ * that differs is two sets neither of which holds the other, or an envelope
+ * the order does not know.
+ */
+export function compareGrants(a, b) {
+  const dims = [
+    () => compareRanks(ROUTING_ENVELOPES.indexOf(a?.envelope), ROUTING_ENVELOPES.indexOf(b?.envelope)),
+    () => compareRanks(PROJECT_MODES.indexOf(a?.project), PROJECT_MODES.indexOf(b?.project)),
+    () => compareSets(normalizeEgress(a?.egress), normalizeEgress(b?.egress)),
+    () => compareSets(normalizeAxis(a?.axis), normalizeAxis(b?.axis)),
+  ];
+  for (const dim of dims) {
+    const c = dim();
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+/** The pairs of a loaded catalog's rows that compareGrants cannot order, as
+ *  [label, label] in catalog order. An unnamed call between two such leases
+ *  of one turn names a row instead of being routed. */
+export function incomparableRows(catalog) {
+  const rows = Array.isArray(catalog?.rows) ? catalog.rows : [];
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      if (compareGrants(rows[i], rows[j]) === null) out.push([rows[i].label, rows[j].label]);
+    }
+  }
+  return out;
+}
+
+/** What Jev may see. No envelope, no project, no approval. */
 export function proposerView(catalog) {
   assertCatalog(catalog);
   return catalog.rows.map((row) => ({
@@ -694,7 +1102,7 @@ export function catalogByLabel(catalog) {
   return new Map(catalog.rows.map((row) => [row.label, row]));
 }
 
-/** Ordinal → row. The model-facing PIP argument is this integer, not a label. */
+/** Ordinal → row. The model-facing PIP argument is this integer or the row's exact label. */
 export function catalogByRoleId(catalog) {
   assertCatalog(catalog);
   return new Map(catalog.rows.map((row) => [row.role_id, row]));

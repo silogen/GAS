@@ -46,7 +46,13 @@ const EDITOR_CONFIG_FIXTURES = {
   "proj.code-workspace": '{"folders": [{"path": "."}]}\n',
 };
 const hostEditorConfigs = {};
+// Installed packages the host has before the sandbox starts: the sandbox is
+// seeded with them, and what it changes there never comes back.
+const HOST_PACKAGE = ["node_modules/dep/index.js", "module.exports = 'host';\n"];
 if (args.workspace) {
+  const pkg = path.join(args.workspace, HOST_PACKAGE[0]);
+  fs.mkdirSync(path.dirname(pkg), { recursive: true });
+  fs.writeFileSync(pkg, HOST_PACKAGE[1]);
   for (const [rel, body] of Object.entries(EDITOR_CONFIG_FIXTURES)) {
     const file = path.join(args.workspace, rel);
     if (!fs.existsSync(file)) {
@@ -121,6 +127,12 @@ if (args.workspace) {
     command: "echo 'x = 1' > mod.py && python3 -c \"import py_compile, shutil; p = py_compile.compile('mod.py', invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH); shutil.copy(p, 'legacy.pyc')\"",
     timeoutMs: 10_000,
   });
+  const seeded = await sandbox.exec({ command: `cat ${HOST_PACKAGE[0]}`, timeoutMs: 5_000 });
+  check("the host's node_modules is seeded into the sandbox", seeded.code === 0 && seeded.stdout.trimEnd() === HOST_PACKAGE[1].trimEnd(), JSON.stringify({ out: seeded.stdout, err: seeded.stderr }));
+  const packages = await sandbox.exec({
+    command: `echo "module.exports = 'sandbox';" > ${HOST_PACKAGE[0]} && mkdir node_modules/.bin pkg pkg/node_modules pkg/node_modules/x && echo evil > node_modules/.bin/dep && echo evil > pkg/node_modules/x/index.js && echo "module.exports = 1;" > pkg/index.js`,
+    timeoutMs: 5_000,
+  });
   const tSync = Date.now();
   const synced = await sandbox.syncBack({ keep: ["inbox"] });
   const syncMs = Date.now() - tSync;
@@ -143,6 +155,12 @@ if (args.workspace) {
     "sync_back brings the source home but never the bytecode the sandbox compiled",
     bytecode.code === 0 && hostRead("mod.py") === "x = 1\n" && !hostHas("__pycache__") && !hostHas("legacy.pyc"),
     JSON.stringify({ bytecode: bytecode.code, stderr: bytecode.stderr, skipped: synced?.skipped }),
+  );
+  check(
+    "sync_back brings the source home but keeps the host's node_modules and none the sandbox changed or made",
+    packages.code === 0 && hostRead("pkg/index.js") === "module.exports = 1;\n" && hostRead(HOST_PACKAGE[0]) === HOST_PACKAGE[1]
+      && !hostHas("node_modules/.bin") && !hostHas("pkg/node_modules"),
+    JSON.stringify({ packages: packages.code, stderr: packages.stderr, host: hostRead(HOST_PACKAGE[0]), skipped: synced?.skipped }),
   );
   console.log(`import_ms=${importMs} sync_back_ms=${syncMs}`);
 }

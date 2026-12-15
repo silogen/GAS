@@ -10,17 +10,22 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { authorityConfigured, authorityDigest, loadAuthority } from "./authority_manifest.js";
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
-import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
+import { catalogSchemaVersion, defaultCatalogPath, incomparableRows, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { gasProfile } from "./profile_env.js";
+import { selectorUid } from "./selector_owner.js";
+
+export { gasProfile };
 
 const require = createRequire(import.meta.url);
 
+/** Throws on a GAS_PROFILE that is neither production nor dev (profile_env.js). */
 export function isProduction(env = process.env) {
-  return String(env.GAS_PROFILE || "").trim() === "production";
+  return gasProfile(env) === "production";
 }
 
 function flag(env, key) {
@@ -83,12 +88,24 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
   const catalogPath = catalogPathFromEnv(env, path);
   try {
     const catalog = loadCatalogFile(catalogPath);
+    const authority = authorityConfigured(env) ? loadAuthority(env) : null;
+    if (authority?.ok && authority.schema_version < catalogSchemaVersion(catalog)) {
+      // A process from before the catalog's version accepts this manifest, and would drop or ignore what it does not know.
+      const msg = `catalog schema_version ${catalogSchemaVersion(catalog)} needs an authority manifest at schema_version ${catalogSchemaVersion(catalog)}, not ${authority.schema_version}`;
+      if (isProduction(env)) throw new Error(msg);
+      log(msg);
+      return null;
+    }
     const pin = verifyCatalogPin(catalogPath, { required: isProduction(env), env });
     if (pin.abort) {
       const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
       if (isProduction(env)) throw new Error(msg);
       log(msg);
       if (authorityConfigured(env)) return null;
+    }
+    const pairs = incomparableRows(catalog);
+    if (pairs.length) {
+      log(`catalog rows the routing order cannot compare (a call with no row named between two of them, in one turn, must name one): ${pairs.map(([a, b]) => `${a} and ${b}`).join("; ")}`);
     }
     return catalog;
   } catch (e) {
@@ -104,8 +121,17 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function llmSelectorReasons(env) {
   const reasons = [];
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
-  const host = loopbackHost(llmSelectorConfig(env).baseUrl);
+  const { baseUrl } = llmSelectorConfig(env);
+  const host = loopbackHost(baseUrl);
   if (!LOOPBACK_HOSTS.has(host)) reasons.push(`llm selector URL must be loopback; got ${host || "invalid"}`);
+  else if (new URL(baseUrl).protocol !== "http:") reasons.push("llm selector URL must use http for the owner check");
+  // Loopback is not who answers: the selector is asked only while its port is this uid's.
+  const needUid = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
+  try {
+    if (selectorUid(env) === null) reasons.push(needUid);
+  } catch {
+    reasons.push(needUid);
+  }
   if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
   else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");
   return reasons;
@@ -149,17 +175,21 @@ function consultReasons(env) {
   return reasons;
 }
 
+/** The turn classifier `env` names in GAS_SELECTOR; "" when it is unset.
+ *  Its old name, LEMON_CLASSIFY_MODE, is refused at start (RENAMED_SETTINGS). */
+export function selectorSetting(env = process.env) {
+  return String(env.GAS_SELECTOR || "").trim();
+}
+
 /**
  * @returns {{ ok: boolean, reasons: string[], selector: string }}
  */
 export function productionGuard(env = process.env) {
   if (!isProduction(env)) {
-    return { ok: true, reasons: [], selector: String(env.LEMON_CLASSIFY_MODE || "").trim() || "dev" };
+    return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
   const reasons = [];
-  if (env.LEMON_CLASSIFY === "off") reasons.push("LEMON_CLASSIFY=off");
-
-  const mode = String(env.LEMON_CLASSIFY_MODE || "llm").trim() || "llm";
+  const mode = selectorSetting(env) || "llm";
   if (mode === "keyword") reasons.push("keyword selector");
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
   if (String(env.AXIS_CONSULT_REPLAY || "").trim()) reasons.push("AXIS_CONSULT_REPLAY");
@@ -210,6 +240,46 @@ export function productionGuard(env = process.env) {
   if (pin.abort) reasons.push(`catalog pin ${pin.reason}`);
 
   return { ok: reasons.length === 0, reasons, selector: mode };
+}
+
+// Settings GAS no longer reads. Every user turn is classified, so a session
+// that names one is refused rather than run without what it asked for.
+const REMOVED_SETTINGS = {
+  LEMON_CLASSIFY: "every user turn is classified (GAS_SELECTOR picks the classifier)",
+  AXIS_TASK: "a session's authority comes from its classified turns, not a launch task",
+  AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
+  AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
+  LAYA: "set GAS_SELECTOR=laya to select LAYA",
+};
+
+export function removedSettingKeys() {
+  return Object.keys(REMOVED_SETTINGS);
+}
+
+// Settings GAS reads under another name. The old name is refused rather than
+// read, so no session runs on a value its operator meant for the other.
+export const RENAMED_SETTINGS = {
+  LEMON_CLASSIFY_MODE: "GAS_SELECTOR",
+};
+
+/** @returns {string[]} one reason per removed or renamed setting `env` still sets. */
+export function removedSettingsReasons(env = process.env) {
+  const set = (key) => String(env[key] ?? "").trim() !== "";
+  return [
+    ...Object.entries(REMOVED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, why]) => `${key} was removed: ${why}; unset it`),
+    ...Object.entries(RENAMED_SETTINGS)
+      .filter(([key]) => set(key))
+      .map(([key, now]) => set(now)
+        ? `${key} was renamed ${now}: ${now} is already set; unset ${key}`
+        : `${key} was renamed ${now}: set ${now}=${String(env[key]).trim()} instead; unset it`),
+  ];
+}
+
+export function assertNoRemovedSettings(env = process.env) {
+  const reasons = removedSettingsReasons(env);
+  if (reasons.length) throw new Error(`refused to start: ${reasons.join("; ")}`);
 }
 
 /**

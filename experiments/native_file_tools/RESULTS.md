@@ -44,8 +44,8 @@ What the design took from Phase 0:
 - **The model's retry after a denial.** It retried its Edit when the error
   said "Make the same call again".
 
-Not this plan's: `llm-api.amd.com`'s claude-sonnet-4.6 refuses two things
-2.1.317 sends, `output_config.effort` and `role: system` messages. A gateway
+Not this plan's: claude-sonnet-4.6, behind an Anthropic-compatible model
+gateway, refuses two things 2.1.317 sends, `output_config.effort` and `role: system` messages. A gateway
 in front of 2.1.317 has to translate both (#87, P1-10).
 
 ## Phase 1a: the stable path for tool calls (`3fe7ef6`)
@@ -514,8 +514,8 @@ and with BLAKE3 across both vCPUs instead of single-threaded SHA-256.
 
 ## Batch E, with the real model (`check_batch_e.sh`, at `116f2bc`)
 
-claude-sonnet-4.6 through `llm-api.amd.com`, Claude Code under the hook-safe
-flags with Read, Edit and Write offered, one task: make `greet.py` return
+claude-sonnet-4.6 through an Anthropic-compatible model gateway, Claude Code
+under the hook-safe flags with Read, Edit and Write offered, one task: make `greet.py` return
 "hi, " instead of "hello, ".
 
 On 2.1.121:

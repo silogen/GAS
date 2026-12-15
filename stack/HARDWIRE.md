@@ -212,9 +212,9 @@ Guest `axis-channel guest-proxy` listens on `127.0.0.1:13400` and dials
 vsock CID 2 port `HARNESS_VSOCK_PORT` (10241). Helper `harness_forward`
 splices to the gateway unix HTTP socket when `harness_http_unix` is set. No
 HTTP parse. The helper terminating vsock is host-side governance TCB: it
-parses hostile bytes from inside the boundary. The dumb splice moved the
-parse to the gateway HTTP stack; it did not remove it. Splice tests hammer
-garbage, empty close, and a flood cap (`MAX_HARNESS_BYTES`). Standing fuzz
+parses hostile bytes from inside the boundary. The byte-for-byte splice moved the
+parse to the gateway HTTP stack; it did not remove it. Splice tests send
+malformed bytes, an empty close, and a flood cap (`MAX_HARNESS_BYTES`). Standing fuzz
 (`standing_fuzz_random_payloads_copy_exactly_upto_max`, both directions)
 is owned by `isolation_sandbox`.
 
@@ -268,19 +268,22 @@ on that revoked lease's file — not planted L-A; Phase C must not pass on M1
 alone. Three of those look like demo failures; asserting them is what makes
 them design. Session-granularity claim of Testing on the session `http.sock`
 (`authority=1`, forged `lease_id` on the body stripped) is closed by Phase D
-per-lease channels: that ordinal must bind Investigation (L102), not Testing.
+per-lease channels: that ordinal must not bind Testing's child (L103).
 
 **Proven (Phase D, Halo, 2026-10-22).** Session `http.sock` `--authority 1`
 `--claim-lease L103` bound Investigation (`SESSION_STEAL bound L102`).
 `lease.L102.sock` ignored a guest Testing ordinal. Testing leftover writes
 went through `lease.L103.sock`. Phase C four-way still held (`duration_ms=6023`,
 `llm.request` 2→3). Local `npm test` 658/658 (F20 A2 writer ACTIVE; guest
-cannot raise assurance). `standing_fuzz` 2 passed.
+cannot raise assurance). `standing_fuzz` 2 passed. Since every user turn is
+classified, L102 and L103 are minted under the guest's first turn, and
+`halo_claude_harness_vm_e2e.sh` expects that call on the turn's own lease
+(`SESSION_STEAL bound the turn lease`).
 
 **Authority granularity (Phase D).** A no-parse splice still cannot tag
 per-lease, so the host listens `lease.{id}.sock` bound to that minted child.
-`HARNESS_IN_VM` session `http.sock` ignores guest `authority` (fallback
-narrowest ACTIVE minted). `--claim-lease` on the body stays guest-controlled
+`HARNESS_IN_VM` session `http.sock` ignores guest `authority`: the call acts
+on the turn's own lease. `--claim-lease` on the body stays guest-controlled
 and is stripped. Cost of leaving this open was session-granularity authority
 on the harness channel.
 

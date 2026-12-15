@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,7 @@ import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { harnessLaunchFromEnv } from "./harness_launch.js";
 import { HARNESS_TODO_TOOLS } from "./ingress.js";
-import { layaResolvable } from "./gas_profile.js";
+import { layaResolvable, removedSettingKeys, removedSettingsReasons } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
 
@@ -32,13 +32,14 @@ const UNSIGNED = "GAS_AUTHORITY_MANIFEST unset";
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, harnessLaunch = "", localModel = "", manifest = "", anchors = "", registryHop = "", selectorUid = "999" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} HARNESS_LAUNCH=${q(harnessLaunch)} LOCAL_MODEL=${q(localModel)} SELECTOR_UID=${q(selectorUid)}
+REGISTRY_HOP=${q(registryHop)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -89,6 +90,61 @@ function kept(text) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("renamed_env names GAS_SELECTOR for LEMON_CLASSIFY_MODE, and nothing for a current setting", { skip }, () => {
+  assert.equal(sh("renamed_env LEMON_CLASSIFY_MODE=llm").trim(), "GAS_SELECTOR");
+  assert.equal(sh("renamed_env GAS_SELECTOR=llm || echo none").trim(), "none");
+  assert.equal(sh("renamed_env LEMON_CLASSIFY=on || echo none").trim(), "none", "a removed setting is not a renamed one");
+});
+
+test("an upgrade keeps LEMON_CLASSIFY_MODE as GAS_SELECTOR, and --env refuses the old name", () => {
+  const text = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const rename = text.indexOf('if now="$(renamed_env "$kv")"; then');
+  const kept = text.indexOf('KEPT+=("$kv")');
+  assert.ok(rename > 0 && rename < kept, "a kept line is renamed before it is kept");
+  assert.match(text, /kv="\$now=\$\{kv#\*=\}" k="\$now"/);
+  assert.match(text, /DROPPED\+=\("\$k \(renamed \$now, which is set\)"\)/, "the old line goes when the new name is set too");
+  assert.match(text, /now="\$\(renamed_env "\$kv"\)" && die "--env \$\{kv%%=\*\} was renamed \$now: give --env \$now=\$\{kv#\*=\}"/);
+});
+
+function selectorUpgrade(t, text, { unset = [], extra = [] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-selector-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "gateway.env");
+  writeFileSync(file, text);
+  const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const plan = installer.match(/^NEW_ENV=[\s\S]*?(?=^from_env\(\))/m)?.[0];
+  assert.ok(plan, "run the actual installer's environment plan without installing services");
+  const output = sh(`
+    die(){ echo "$*" >&2; exit 2; }
+    OLD_GW=${q(file)} NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("../", import.meta.url)))}
+    UNSET=(${unset.map(q).join(" ")}) EXTRA_ENV=(${extra.map(q).join(" ")})
+    ${plan}
+    printf '%s\\n' "\${#EXTRA_ENV[@]}" "\${EXTRA_ENV[@]}"
+  `);
+  const [count, ...values] = output.slice(0, -1).split("\n");
+  assert.equal(values.length, Number(count));
+  return values;
+}
+
+test("the upgrade preserves an effective legacy selector when the current name is blank", { skip }, (t) => {
+  for (const blank of ["", " \t", "'  '", '" "', "\\ ", "\\\t"]) {
+    assert.deepEqual(selectorUpgrade(t, `GAS_SELECTOR=${blank}\n  LEMON_CLASSIFY_MODE \t= 'laya'\n`), ["GAS_SELECTOR= 'laya'"]);
+    assert.deepEqual(selectorUpgrade(t, `LEMON_CLASSIFY_MODE=laya\nGAS_SELECTOR=${blank}\n`), ["GAS_SELECTOR=laya"]);
+  }
+});
+
+test("a selector upgrade honors a set new value and explicit installer choices", { skip }, (t) => {
+  const old = "LEMON_CLASSIFY_MODE=laya\n";
+  assert.deepEqual(selectorUpgrade(t, ""), []);
+  assert.deepEqual(selectorUpgrade(t, "", { unset: ["GAS_SELECTOR"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old), ["GAS_SELECTOR=laya"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR=llm\n`), ["GAS_SELECTOR=llm"]);
+  assert.deepEqual(selectorUpgrade(t, `${old}GAS_SELECTOR= \n`, { unset: ["LEMON_CLASSIFY_MODE"] }), ["GAS_SELECTOR= "]);
+  assert.deepEqual(selectorUpgrade(t, old, { extra: ["GAS_SELECTOR=keyword"] }), ["GAS_SELECTOR=keyword"]);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["LEMON_CLASSIFY_MODE"] }), []);
+  assert.deepEqual(selectorUpgrade(t, old, { unset: ["GAS_SELECTOR"] }), []);
+});
 
 test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
   const keys = sh("installer_keys").split("\n").filter(Boolean);
@@ -151,6 +207,52 @@ test("a second re-run changes nothing: it writes the same settings and keeps the
   const second = generated({ extra: keep1 }).gatewayText;
   assert.deepEqual(envOf(second), envOf(withHand));
   assert.deepEqual(kept(second), keep1);
+});
+
+test("the upgrade drops retired settings and LAYA tells the operator what to choose", { skip }, () => {
+  const legacy = ["LEMON_CLASSIFY=off", "AXIS_TASK=Run tests", "AXIS_SELECTOR=laya", "AXIS_SUBAGENT_TASK=Inspect", "LAYA=1"];
+  const { gatewayText } = generated({ profile: "dev", extra: [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"] });
+  const env = envOf(gatewayText);
+  const lines = kept(gatewayText);
+  assert.deepEqual(lines, [...legacy, "AXIS_SELECTOR_MODEL=Qwen3"]);
+  const dropped = sh(`for kv in ${lines.map(q).join(" ")}; do if removed_env "$kv"; then printf '%s\\n' "\${kv%%=*}"; fi; done`).trim().split("\n");
+  assert.deepEqual(dropped, legacy.map((kv) => kv.split("=")[0]));
+  const reasons = removedSettingsReasons(env);
+  assert.deepEqual(reasons.map((r) => r.split(" ")[0]), dropped, "startup and upgrade reject the same settings");
+  assert.deepEqual(sh('printf "%s\\n" "${REMOVED_ENV_KEYS[@]}"').trim().split("\n"), removedSettingKeys());
+  assert.match(sh("removed_env_notice LAYA=1"), /GAS_SELECTOR=laya/);
+  assert.match(reasons.find((r) => r.startsWith("LAYA ")) ?? "", /GAS_SELECTOR=laya/);
+});
+
+test("the environment preflight names settings startup no longer accepts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-retired-"));
+  try {
+    const file = join(dir, "gateway.env");
+    for (const profile of ["dev", "production"]) {
+      writeFileSync(file, `GAS_PROFILE=${profile}\n  LEMON_CLASSIFY \t= off\nAXIS_SUBAGENT_TASK=Investigate\n`);
+      const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stdout, /LEMON_CLASSIFY was removed/);
+      assert.match(r.stdout, /AXIS_SUBAGENT_TASK was removed/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("installer upgrades recognize whitespace around keys; new options require KEY=VALUE on one line", { skip }, () => {
+  const file = "  LAYA \t=1\n\tAXIS_SELECTOR_MODEL = Qwen3 \t\nLAYA=0\n";
+  const lines = kept(file);
+  assert.deepEqual(lines, ["LAYA=0", "AXIS_SELECTOR_MODEL= Qwen3 \t"]);
+  assert.equal(sh(`EXTRA_ENV=(${lines.map(q).join(" ")}); model="$(extra_env_value AXIS_SELECTOR_MODEL)"; model_id_ok "$model"; printf '%s' "$model"`), "Qwen3");
+  const legacy = kept("  LAYA \t=1\n");
+  assert.deepEqual(legacy, ["LAYA=1"]);
+  assert.equal(sh(`removed_env ${q(legacy[0])}; removed_env_notice ${q(legacy[0])}`).trim(),
+    "removed from GAS; set GAS_SELECTOR=laya to select LAYA");
+  for (const arg of [" KEY=value", "KEY =value", "KEY", "KEY=value\r", "KEY=value\nnext line"]) {
+    assert.equal(sh(`if env_assignment_ok ${q(arg)}; then echo accepted; else echo refused; fi`).trim(), "refused");
+  }
+  assert.equal(sh("env_assignment_ok 'KEY=some words=a value'; echo accepted").trim(), "accepted");
 });
 
 test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
@@ -493,9 +595,11 @@ test("a harness that is not a -p run starts on a terminal, under refuse, and --e
 
 test("installer_keys has the terminal's settings, so a re-run writes them again rather than keeping the last ones", { skip }, () => {
   const keys = sh("installer_keys").split("\n");
-  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL"]) assert.ok(keys.includes(k), k);
-  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]) }).gatewayText;
-  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS)=/.test(kv)), "not kept from the installer's own lines");
+  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL", "GAS_HARNESS_LAUNCH"]) assert.ok(keys.includes(k), k);
+  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]), harnessLaunch: '{"version":1,"tools":[]}' }).gatewayText;
+  assert.match(text, /^GAS_HARNESS_LAUNCH=/m);
+  // Kept, the upgrade's plan would list the launch record it writes again as dropped.
+  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS|GAS_HARNESS_LAUNCH)=/.test(kv)), "not kept from the installer's own lines");
   const marked = `${text}GAS_UNGOVERNED_TOOLS=refuse\n`;
   assert.ok(kept(marked).includes("GAS_UNGOVERNED_TOOLS=refuse"), "an --env line below the mark is kept");
 });
@@ -524,6 +628,27 @@ function defaultLaunchText(extra = [], env = {}) {
 }
 const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
 
+test("the default harness is made with the installer's NODE, whatever node sudo's PATH finds", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-path-node-"));
+  writeFileSync(join(dir, "node"), "#!/bin/sh\necho 'not the installer node' >&2\nexit 1\n", { mode: 0o755 });
+  try {
+    const env = { PATH: `${dir}:${process.env.PATH}` };
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); default_harness_argv ${q(STACK)}`], {
+      encoding: "utf8",
+      env: { ...process.env, ...env, NODE: "" },
+    });
+    assert.notEqual(r.status, 0, "without NODE, the node on PATH makes it, and this one fails");
+    assert.deepEqual(defaultArgv([], { ...env, NODE: process.execPath }), defaultArgv(), "with NODE, the same argv as with Node on PATH");
+    const named = join(dir, "versioned");
+    mkdirSync(named);
+    symlinkSync(process.execPath, join(named, "node22"));
+    writeFileSync(join(named, "node"), "#!/bin/sh\necho 'not the installer node either' >&2\nexit 1\n", { mode: 0o755 });
+    assert.deepEqual(defaultArgv([], { ...env, NODE: join(named, "node22") }), defaultArgv(), "NODE itself, under another name, beside another node");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("without --harness-argv, --harness vm starts Claude Code's own interface from the harness drive, on a terminal, with GAS's tool lists", { skip }, () => {
   const argv = defaultArgv();
   assert.equal(argv[0], "/harness/bin/claude");
@@ -540,6 +665,10 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   for (const t of ["Bash", "Read", "Write", "Task", "WebFetch"]) assert.ok(flag(argv, "--disallowedTools").includes(t), t);
   assert.ok(!flag(defaultArgv(["GAS_FILE_TOOLS=off"]), "--allowedTools").includes("mcp__axis__read"), "--env GAS_FILE_TOOLS=off: as the gateway serves");
   assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
+  assert.ok(!flag(argv, "--allowedTools").includes("mcp__axis__release"));
+  for (const t of ["mcp__axis__release", "mcp__axis__adopt", "mcp__axis__restore"]) {
+    assert.ok(flag(defaultArgv(["GAS_TURN_STAGING=on"]), "--allowedTools").includes(t), `--env GAS_TURN_STAGING=on: ${t}`);
+  }
   assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");
 
   const prompt = argv[argv.indexOf("--system-prompt") + 1];
@@ -573,6 +702,25 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
   assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");
+});
+
+test("REGISTRY_HOP=on: the default harness lists install_packages, GAS's prompt names it, and gateway.env gets the same value", { skip }, () => {
+  const off = defaultArgv();
+  assert.ok(!flag(off, "--allowedTools").includes("mcp__axis__install_packages"), "off, the default: not offered");
+  assert.ok(!off[off.indexOf("--system-prompt") + 1].includes("install_packages"));
+  const on = defaultArgv([], { REGISTRY_HOP: "on" });
+  assert.ok(flag(on, "--allowedTools").includes("mcp__axis__install_packages"));
+  assert.ok(on[on.indexOf("--system-prompt") + 1].includes("mcp__axis__install_packages"), "the prompt tells the model to install with it");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "off" }), off);
+  const record = JSON.parse(defaultLaunchText([], { REGISTRY_HOP: "on" }));
+  assert.deepEqual(record.work_pin, { reason: "not_a_repository" }, "the plan pins no work of the installer's: it runs in an empty directory");
+  assert.deepEqual(defaultArgv([], { REGISTRY_HOP: "on", GAS_REGISTRY_HOP: "off" }), on, "the installer's own environment does not choose it");
+
+  assert.equal(generated({ registryHop: "on" }).gateway.GAS_REGISTRY_HOP, "on");
+  assert.equal(generated({ registryHop: "off" }).gateway.GAS_REGISTRY_HOP, "off");
+  assert.equal(generated().gateway.GAS_REGISTRY_HOP, undefined);
+  assert.equal(generated({ registryHop: "on", extra: ["GAS_REGISTRY_HOP=off"] }).gateway.GAS_REGISTRY_HOP, "off", "an --env line, below the installer's, wins");
+  assert.ok(sh("installer_keys").split("\n").includes("GAS_REGISTRY_HOP"), "the installer's own line: a re-run writes it again rather than keeping the old one");
 });
 
 test("choose_harness_argv: --harness-argv, else the last install's own argv, else the default, which a re-run makes again", { skip }, () => {
@@ -656,6 +804,44 @@ test("the desk-users file keeps one account per line, and a bad line or a symlin
   }
 });
 
+test("the probe expects gas-approver in gas-session only when the approver unit serves that group its requester socket", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "approver-unit-"));
+  const unit = join(dir, "gas-approver.service");
+  const SOCKET = "Environment=APPROVER_REQUESTER_SOCKET=/run/gas-approver/requester.sock";
+  const probe = readFileSync(fileURLToPath(new URL("../platforms/halo/probe_service_accounts.sh", import.meta.url)), "utf8");
+  const groupCheck = probe.match(/^members\(\)\{.*\nexpect_group\(\)\{.*\n.*; \}$/m)?.[0];
+  assert.ok(groupCheck, "the probe's members and expect_group");
+  const lookup = probe.match(/^mapfile -t session_also < <\(approver_requester_member .*\\\n.*\)$/m)?.[0];
+  assert.ok(lookup, "the probe's gas-session lookup");
+  assert.equal((probe.match(/expect_group gas-session gas \$\{session_also\[@\]\+"\$\{session_also\[@\]\}"\} /g) || []).length, 2, "both gas-session checks add only that");
+  // The probe's own lines, on this unit and a gas-session (gid 963) that holds `held`.
+  const check = (lines, held, gid = "963") => {
+    if (lines) writeFileSync(unit, ["[Service]", ...lines, "ExecStart=/opt/gas/bin/node approver.mjs", ""].join("\n"));
+    else rmSync(unit, { force: true });
+    return sh(`ok(){ echo "PASS $*"; }; bad(){ echo "FAIL $*"; }
+getent(){ [ "$2" = gas-session ] && echo "gas-session:x:${gid}:${held}"; }
+${groupCheck}
+${lookup.replace("/etc/systemd/system/gas-approver.service", q(unit))}
+expect_group gas-session gas \${session_also[@]+"\${session_also[@]}"} alice`).trim();
+  };
+  const GID = "Environment=APPROVER_REQUESTER_GID=963";
+  const withApprover = "gas,gas-approver,alice";
+  try {
+    assert.match(check([SOCKET, GID], withApprover), /^PASS /, "both lines install_approver.sh writes, with gas-session's gid");
+    assert.match(check([GID], withApprover), /^FAIL /, "no requester socket");
+    assert.match(check([SOCKET], withApprover), /^FAIL /, "no gid");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID=964"], withApprover), /^FAIL /, "another group's gid");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID=9630"], withApprover), /^FAIL /, "a gid that only starts with it");
+    assert.match(check([`${SOCKET}.old`, GID], withApprover), /^FAIL /, "another socket");
+    assert.match(check(null, withApprover), /^FAIL /, "gas-approver in the group with no approver unit");
+    assert.match(check([SOCKET, "Environment=APPROVER_REQUESTER_GID="], withApprover, ""), /^FAIL /, "no gas-session gid");
+    assert.match(check(null, "gas,alice"), /^PASS /, "no approver: gas and the desk users");
+    assert.match(check([SOCKET, GID], "gas,gas-approver,alice,mallory"), /^FAIL /, "anyone else still fails");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("--harness vm without an argv, or with one that is not a JSON array of strings, is refused by the gateway's own check", { skip }, () => {
   assert.deepEqual(harnessCheck(generated({ harness: "vm" }).gatewayText), {
     code: 1,
@@ -693,4 +879,107 @@ test("--env cannot move the gateway's channel or turn it off; only --harness cho
   );
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
+});
+
+test("the gateway is told who serves the selector's port, and the installer owns the line", { skip }, () => {
+  assert.equal(generated({ selectorUid: "999" }).gateway.AXIS_SELECTOR_UID, "999");
+  assert.equal(generated({ selectorUid: "" }).gateway.AXIS_SELECTOR_UID, undefined);
+  assert.match(sh("installer_keys"), /^AXIS_SELECTOR_UID$/m);
+});
+
+test("the selector's answers are not taken from a uid with no account, GAS's accounts, a desk user or a login account", { skip }, () => {
+  const why = (uid, passwd = "") =>
+    sh(`getent(){ [ -z ${q(passwd)} ] || echo ${q(passwd)}; }
+DESK_USERS=(alice)
+selector_uid_refusal ${q(uid)}`).trim();
+  assert.equal(why("999", "lemonade:x:999:999::/var/lib/lemonade:/usr/sbin/nologin"), "");
+  assert.equal(why("0", "root:x:0:0::/root:/bin/bash"), "");
+  assert.equal(why("777"), "uid 777, which has no account");
+  assert.match(why("990", "gas:x:990:990::/var/lib/gas:/usr/sbin/nologin"), /GAS's own accounts/);
+  assert.match(why("991", "gas-broker:x:991:991::/:/usr/sbin/nologin"), /GAS's own accounts/);
+  assert.match(why("998", "alice:x:998:998::/home/alice:/bin/bash"), /a desk user/);
+  assert.match(why("60000", "someone:x:60000:60000::/home/someone:/bin/bash"), /a login account/);
+  assert.match(why("lemonade"), /not a uid/);
+});
+
+test("listener_uids reads the port's listeners as the gateway does, root's too", { skip }, async () => {
+  const { createServer } = await import("node:net");
+  const server = createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const r = spawnSync("bash", ["-c", `set -euo pipefail
+. ${q(SERVICE_ENV)}
+NODE=${q(process.execPath)} STACK=${q(fileURLToPath(new URL("..", import.meta.url)))}
+listener_uids ${port}; echo end; listener_uids 1`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, `${process.getuid()}\nend\n`);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("the installer pins the account listening on the selector's port, and refuses what it must not trust", { skip }, () => {
+  const installer = readFileSync(fileURLToPath(new URL("../platforms/halo/install_service_accounts.sh", import.meta.url)), "utf8");
+  const start = installer.indexOf("# The gateway takes the LLM selector's answers only from");
+  const end = installer.indexOf("\nfi\n", installer.indexOf('why="$(selector_uid_refusal'));
+  assert.ok(start > 0 && end > start, "the installer's selector block");
+  const block = installer.slice(start, end + 4);
+  const run = ({ listening = "", extra = [], profile = "production" }) =>
+    spawnSync(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+. ${q(SERVICE_ENV)}
+NODE=${q(process.execPath)}
+die(){ echo "$1" >&2; exit 1; }
+listener_uids(){ [ ${q(listening)} != unreadable ] || return 1; local u; for u in ${listening}; do echo "$u"; done; }
+getent(){ case "$2" in 999) echo "lemonade:x:999:999::/:/usr/sbin/nologin" ;; 60000) echo "test:x:60000:60000::/home/test:/bin/bash" ;; esac; }
+declare -A FROM=()
+PROFILE=${q(profile)} DESK_USERS=(test) EXTRA_ENV=(${extra.map(q).join(" ")})
+${block}
+echo "\${SELECTOR_PORT:-none} \${SELECTOR_UID:-none} \${FROM[SELECTOR_UID]:-}"`,
+      ],
+      { encoding: "utf8" },
+    );
+  const ok = (args) => {
+    const r = run(args);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const refused = (args, pattern) => {
+    const r = run(args);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, pattern);
+  };
+  assert.equal(ok({ listening: "999" }), "13305 999 listening");
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env");
+  assert.equal(ok({ listening: "999", extra: ['AXIS_SELECTOR_UID=" 999 "'] }), "13305 999 env");
+  assert.equal(ok({ extra: ["AXIS_SELECTOR_UID=999"] }), "13305 999 env", "given, with Lemonade stopped");
+  assert.equal(ok({ extra: ['LEMONADE_PORT=" 8000 "', 'GAS_SELECTOR=" llm "'], profile: "dev" }), "8000 none", "dev llm with nothing listening");
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_URL='http://localhost:9000'"] }), "9000 999 listening");
+  assert.equal(ok({ listening: "999", extra: ["GAS_SELECTOR='  '"] }), "13305 999 listening", "blank uses the production default");
+  assert.equal(ok({ extra: ["GAS_SELECTOR=laya"] }), "none none", "production LAYA needs no listener");
+  // A dev install whose gateway does not ask the llm selector checks nothing,
+  // so Lemonade under the developer's own account (run_lemonade.sh) is fine.
+  assert.equal(ok({ listening: "60000", profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["AXIS_SELECTOR_UID=60000"], profile: "dev" }), "none none");
+  assert.equal(ok({ listening: "60000", extra: ["GAS_SELECTOR=keyword"], profile: "dev" }), "none none");
+  refused({ listening: "60000", extra: ["GAS_SELECTOR=llm"], profile: "dev" }, /uid 60000 \(test\), a desk user/);
+  refused({ listening: "999", extra: ["AXIS_SELECTOR_URL=https://localhost:9000"] }, /selector's URL must use http/);
+  refused({}, /nothing listens on the selector's port 13305/);
+  refused({ listening: "60000" }, /uid 60000 \(test\), a desk user/);
+  refused({ listening: "999 60000" }, /more than one account/);
+  refused({ listening: "60000", extra: ["AXIS_SELECTOR_UID=999"] }, /held by uid 60000, not --env AXIS_SELECTOR_UID=999/);
+  refused({ extra: ["AXIS_SELECTOR_UID=lemonade"] }, /not a uid/);
+  refused({ extra: ["AXIS_SELECTOR_UID=777"] }, /uid 777, which has no account/);
+  refused({ listening: "unreadable" }, /cannot read who listens on the selector's port 13305/);
+  // An empty value would be written after the installer's line and win.
+  for (const profile of ["production", "dev"]) {
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID="], profile }, /--env AXIS_SELECTOR_UID= is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID=999", "AXIS_SELECTOR_UID="], profile }, /is empty/);
+    refused({ listening: "999", extra: ["AXIS_SELECTOR_UID='  '"], profile }, /is empty/);
+  }
+  assert.equal(ok({ listening: "999", extra: ["AXIS_SELECTOR_UID=", "AXIS_SELECTOR_UID=999"] }), "13305 999 env", "a later value wins");
 });

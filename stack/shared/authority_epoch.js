@@ -27,7 +27,9 @@
 //
 // Envelope policies, AXIS capability definitions and lease limits are read
 // on every call (envelope_policy.js, lease_cgroups.js), and the admission
-// rules judge every call, so none of them is part of a stamp.
+// rules judge every call, so none of them is part of a stamp. A row's own
+// `limits` are read on every call too, from the catalog in force, so a
+// lease's fit does not depend on them; they are in the row's digest.
 //
 // Three numbers are easy to mix up. `lease_epoch` (leases) is the version of
 // a lease's authority since its work started, and fences its receipts. A
@@ -40,14 +42,20 @@
 
 import { createHash } from "node:crypto";
 
-import { loadCatalogFile, normalizeAxis, normalizeEgress } from "./catalog.js";
+import { loadCatalogFile, narrowerApprover, normalizeAxis, normalizeEgress, rowApprover, rowLimits } from "./catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
 
 const MAX_TOOLS = 512;
 const TOOL_ID = /^[A-Za-z0-9_.:-]{1,220}@[0-9a-f]{16}$/;
-const STAMP_VERSION = 2;
+// Version 3 is the sibling lease model: a turn's other rows are minted
+// beside its lease, not under it. A version 2 stamp is read so that its
+// lease is revoked (leaseFits, lease_model_changed), not passed over as
+// unstamped.
+const STAMP_VERSION = 3;
+const PRE_SIBLING_VERSION = 2;
+const STAMP_VERSIONS = new Set([PRE_SIBLING_VERSION, STAMP_VERSION]);
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export const STAMP_KIND = Object.freeze({ turn: "turn", child: "child", subagent: "subagent" });
@@ -107,9 +115,10 @@ export function parseStamp(text) {
   if (typeof text !== "string" || !text) return null;
   try {
     const s = JSON.parse(text);
-    if (s?.v !== STAMP_VERSION || !KINDS.has(s.kind)) return null;
+    if (!STAMP_VERSIONS.has(s?.v) || !KINDS.has(s.kind)) return null;
     const label = typeof s.label === "string" && s.label ? s.label : null;
     return {
+      v: s.v,
       kind: s.kind,
       label,
       row: label && typeof s.row === "string" && DIGEST.test(s.row) ? s.row : null,
@@ -140,15 +149,48 @@ function safeList(normalize, raw) {
   }
 }
 
-/** What a row grants, the fields a lease's fit depends on. */
+/** What a row grants, the fields a lease's fit depends on, and its limits.
+ *  A row without an approver rule or limits digests as it did before rows
+ *  had them. */
 function rowGrant(row) {
+  const approver = rowApprover(row);
+  const limits = rowLimits(row);
   return {
     envelope: Object.hasOwn(ENVELOPE_RANK, row?.envelope ?? "") ? row.envelope : "ReadOnly",
     egress: safeList(normalizeEgress, row?.egress),
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
-    authority_boundary: row?.authority_boundary === true,
+    ...(row?.project === "publish" ? { project: "publish" } : {}),
+    ...(approver ? { approver } : {}),
+    ...(limits ? { limits } : {}),
   };
+}
+
+/** Each limit either sets, at the lower value where both do; null when neither sets any. */
+export function lowerLimits(a, b) {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  const out = { ...a };
+  for (const [key, v] of Object.entries(b)) out[key] = Object.hasOwn(out, key) ? Math.min(out[key], v) : v;
+  return out;
+}
+
+/**
+ * The rows `catalog` has for `lease_id` and each lease above it, as their
+ * stamps name them, nearest first. A lease without a label (a subagent's,
+ * or a turn no row matched) adds none; neither does a label `catalog` no
+ * longer has, which leaseFits refuses on its own.
+ */
+export function leaseRows(store, catalog, lease_id) {
+  const rows = rowsByLabel(catalog);
+  const out = [];
+  let lease = lease_id ? (store?.get?.(lease_id) ?? null) : null;
+  for (let hops = 0; lease && hops < 64; hops += 1) {
+    const label = parseStamp(lease.authority_epoch)?.label;
+    if (label && rows.has(label)) out.push(rows.get(label));
+    lease = lease.parent_lease_id ? (store.get(lease.parent_lease_id) ?? null) : null;
+  }
+  return out;
 }
 
 /** A digest of what the row `label` grants in `catalog`, or null when there is no such row. */
@@ -177,19 +219,20 @@ function egressWithin(items, granted) {
 /**
  * Does `lease` (a lease row) still fit what `catalog` grants, given its
  * stamp? A lease without a stamp or a row is not checked here: it is held by
- * the lease above it. A null catalog (none loaded) checks nothing. Not ok,
- * `changed` names the field that no longer fits, what the lease holds
- * (`granted`) and what the row grants now (`current`).
- * @returns {{ ok: boolean, reason: null|"row_removed"|"no_authority_boundary"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
+ * the lease above it. A lease stamped under the lease model before siblings
+ * (version 2) fits nothing. A null catalog (none loaded) checks nothing
+ * else. Not ok, `changed` names the field that no longer fits, what the
+ * lease holds (`granted`) and what the row grants now (`current`).
+ * @returns {{ ok: boolean, reason: null|"lease_model_changed"|"row_removed"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
  *   changed?: { field: string, granted: unknown, current: unknown } }}
  */
 export function leaseFits(lease, stamp, catalog) {
-  if (!lease || !stamp?.label || !catalog) return { ok: true, reason: null };
   const unfit = (reason, field, granted, current) => ({ ok: false, reason, changed: { field, granted, current } });
+  if (lease && stamp?.v === PRE_SIBLING_VERSION) return unfit("lease_model_changed", "stamp", stamp.v, STAMP_VERSION);
+  if (!lease || !stamp?.label || !catalog) return { ok: true, reason: null };
   const row = rowsByLabel(catalog).get(stamp.label);
   if (!row) return unfit("row_removed", "row", stamp.label, null);
   const g = rowGrant(row);
-  if (stamp.kind === STAMP_KIND.child && !g.authority_boundary) return unfit("no_authority_boundary", "authority_boundary", true, false);
   if (g.approval === "require_approval" && !stamp.approved) return unfit("approval_required", "approval", "allow", g.approval);
   const envelope = lease.envelope ?? "ReadOnly";
   if (!envelopeWithin(g.envelope, envelope)) return unfit("envelope_narrowed", "envelope", envelope, g.envelope);
@@ -224,13 +267,18 @@ export function overlapCatalogs(a, b) {
     .map((row) => {
       const mine = rowGrant(row);
       const other = rowGrant(theirs.get(row.label));
+      const { approver: _approver, limits: _limits, ...rest } = row;
+      const approver = narrowerApprover(mine.approver, other.approver);
+      const limits = lowerLimits(mine.limits, other.limits);
       return {
-        ...row,
+        ...rest,
+        ...(approver ? { approver } : {}),
+        ...(limits ? { limits } : {}),
         envelope: narrower(mine.envelope, other.envelope),
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),
         approval: mine.approval === "require_approval" || other.approval === "require_approval" ? "require_approval" : row.approval,
-        authority_boundary: mine.authority_boundary && other.authority_boundary,
+        project: mine.project && other.project ? "publish" : "local",
       };
     });
   return { ...a, rows };

@@ -42,7 +42,7 @@ test("sql/file/mail descriptors stamp from the registry; unknown stays closed", 
   assert.equal(requiresNamedHuman(FILE_WRITE_DESCRIPTOR), false);
   assert.equal(descriptorFor("smtp.send"), null);
   assert.equal(isNamedHuman("ops"), false);
-  assert.equal(isNamedHuman("alice@amd.com"), true);
+  assert.equal(isNamedHuman("alice@example.com"), true);
 });
 
 test("canonical dest refuses DSNs and git-shaped sql rows", () => {
@@ -101,10 +101,10 @@ test("canonical dest refuses DSNs and git-shaped sql rows", () => {
     { slot: "ops-notice" },
   );
   assert.equal(
-    canonicalDest({ dest: { slot: "ops-notice", to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }),
+    canonicalDest({ dest: { slot: "ops-notice", to: "alice@example.com" }, effect_type: EFFECT_TYPE.mailSend }),
     null,
   );
-  assert.equal(canonicalDest({ dest: { to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }), null);
+  assert.equal(canonicalDest({ dest: { to: "alice@example.com" }, effect_type: EFFECT_TYPE.mailSend }), null);
   assert.equal(destLooksLikeSecret("postgres://u:p@h/db"), true);
   assert.equal(destLooksLikeSecret("orders"), false);
   assert.equal(destLooksLikeSecret("gho_standingtoken"), true);
@@ -156,8 +156,8 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
           {
             audience: "mail",
             slot: "ops-notice",
-            from: "gas@amd.com",
-            to: "alice@amd.com",
+            from: "gas@example.com",
+            to: "alice@example.com",
             scopes: ["mail.send"],
           },
         ],
@@ -246,7 +246,7 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
         writer_lease_id: "L-TEST",
         dest: { slot: "other-notice" },
         approval: "approved",
-        named_approver: "alice@amd.com",
+        named_approver: "alice@example.com",
         manifest: [{ path: "message", hash: "sha256:" + "c".repeat(64) }],
         precondition: "0".repeat(40),
         effect_type: EFFECT_TYPE.mailSend,
@@ -259,14 +259,14 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
       writer_lease_id: "L-TEST",
       dest: { slot: "ops-notice" },
       approval: "approved",
-      named_approver: "alice@amd.com",
+      named_approver: "alice@example.com",
       manifest: [{ path: "message", hash: "sha256:" + "c".repeat(64) }],
       precondition: "0".repeat(40),
       effect_type: EFFECT_TYPE.mailSend,
     });
     assert.equal(mail.ok, true);
     assert.equal(mail.grant.verifiability, VERIFIABILITY.attribution);
-    assert.equal(mail.grant.named_approver, "alice@amd.com");
+    assert.equal(mail.grant.named_approver, "alice@example.com");
     const files = [{ path: "bytes", hash: "sha256:" + "d".repeat(64) }];
     assert.equal(
       sink.recordPublishGrant({
@@ -406,7 +406,7 @@ test("file apply refuses dest_root; sql refuses caller SQL and dest_root; mail m
     assert.equal(mailFrozen.ok, true);
     const mailOut = await applyMail({
       dest: { slot: "ops-notice" },
-      named_approver: "alice@amd.com",
+      named_approver: "alice@example.com",
       subject: "pub",
       body: "ok",
       ticket: "tkt_mail",

@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Catalog role_id on `run` is a claim. The broker maps it to a minted child.
-// The model is PIP; this module is PDP. Never throws. Never stores the claim
-// as the acting lease. A string label is not a lookup.
+// A catalog row named on `run` (its role_id, or exactly its label) is a
+// claim. It maps to the lease the turn holds for that row. The model is PIP;
+// this module is PDP. Never throws. Never stores the claim as the acting lease.
 
 import { catalogByRoleId } from "./catalog.js";
 import { ENVELOPE_RANK } from "./catalog_admit.js";
@@ -14,10 +14,10 @@ export const AUTHORITY_MISMATCH_REASON = {
   omitted: "omitted",
   not_integer: "not_integer",
   out_of_range: "out_of_range",
+  ambiguous_row: "ambiguous_row",
   unknown_catalog_row: "unknown_catalog_row",
   not_minted: "not_minted",
   catalog_require_approval: "catalog_require_approval",
-  folded: "folded",
   none_active: "none_active",
 };
 
@@ -121,10 +121,56 @@ function failClosed({ claimed, reason, fallback, leaseGet }) {
   };
 }
 
+// A claim that is exactly a row's label names that row.
+function rowByLabel(catalog, raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  return (catalog?.rows ?? []).find((r) => r?.label === raw) ?? null;
+}
+
+/**
+ * The row of `catalog` a claim names: { row, claimed }, or { row: null,
+ * claimed, reason }. A claim that reads as an integer (a number, or a string
+ * of digits) is a role_id, as it was before rows could be named by label;
+ * one that is also the label of a row other than that role_id's names
+ * neither (`ambiguous_row`), and a number given as a number never is. Any
+ * other claim is an exact label.
+ */
+export function claimedRow(catalog, raw) {
+  const parsed = parseRoleId(raw);
+  const byLabel = rowByLabel(catalog, raw);
+  if (!parsed.ok) {
+    if (byLabel) return { row: byLabel, claimed: byLabel.label };
+    return { row: null, claimed: parsed.claimed, reason: parsed.reason };
+  }
+  let byId = null;
+  try {
+    byId = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
+  } catch {
+    byId = null;
+  }
+  if (byLabel && byLabel !== byId) return { row: null, claimed: parsed.claimed, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row };
+  if (!byId) return { row: null, claimed: parsed.claimed, reason: AUTHORITY_MISMATCH_REASON.out_of_range };
+  return { row: byId, claimed: parsed.claimed };
+}
+
+/** The row of `catalog` a claim names (claimedRow); null when it names none. */
+export function namedRow(catalog, raw) {
+  return claimedRow(catalog, raw).row;
+}
+
+/** How a resolved call came to its lease, as the ledger records it: the row
+ *  it named, the turn's own lease when it named none, or the fallback for
+ *  a claim that did not hold, with why. */
+export function routeOfResolved(resolved) {
+  const why = resolved?.mismatch?.reason ?? null;
+  if (resolved?.reason === "no_catalog_session" || why === AUTHORITY_MISMATCH_REASON.omitted) return { by: "turn" };
+  if (why) return { by: "fallback", reason: why };
+  return { by: "named", reason: resolved?.reason ?? null };
+}
+
 function holdReason(row) {
   if (!row) return AUTHORITY_MISMATCH_REASON.unknown_catalog_row;
   if (row.approval === "require_approval") return AUTHORITY_MISMATCH_REASON.catalog_require_approval;
-  if (row.authority_boundary !== true) return AUTHORITY_MISMATCH_REASON.folded;
   return AUTHORITY_MISMATCH_REASON.not_minted;
 }
 
@@ -171,24 +217,10 @@ export function resolveRunAuthority({
         policy_digest: fallbackLease.policy_digest ?? null,
       }
     : narrowestActiveMinted(authorities, leaseGet);
-  const parsed = parseRoleId(claimedRaw);
-  if (!parsed.ok) {
-    return failClosed({ claimed: parsed.claimed, reason: parsed.reason, fallback, leaseGet });
-  }
-
-  let row = null;
-  try {
-    row = catalogByRoleId(catalog).get(parsed.claimed) ?? null;
-  } catch {
-    row = null;
-  }
+  const parsed = claimedRow(catalog, claimedRaw);
+  const row = parsed.row;
   if (!row) {
-    return failClosed({
-      claimed: parsed.claimed,
-      reason: AUTHORITY_MISMATCH_REASON.out_of_range,
-      fallback,
-      leaseGet,
-    });
+    return failClosed({ claimed: parsed.claimed, reason: parsed.reason, fallback, leaseGet });
   }
 
   // By label: a child's role_id is its position in the catalog it was minted
@@ -204,8 +236,8 @@ export function resolveRunAuthority({
   }
 
   // The turn lease was minted for this row too, with its envelope and egress,
-  // and it holds the work; the catalog child beside it is not seeded with the
-  // work. A claim for the turn's own row acts on the turn lease, as an
+  // and it holds the project head; the catalog child has its own files.
+  // A claim for the turn's own row acts on the turn lease, as an
   // unbound call does, while that child is still ACTIVE. Once it is revoked
   // the claim stays on the child, so the refusal is the child's.
   const child = typeof leaseGet === "function" ? leaseGet(minted.lease_id) : null;

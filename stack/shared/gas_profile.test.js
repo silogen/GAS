@@ -14,11 +14,13 @@ import {
   assertProductionReady,
   assertSessionSeam,
   brokerProductionGuard,
+  gasProfile,
   isProduction,
   layaResolvable,
   loadPinnedCatalog,
   platformGuard,
   productionGuard,
+  selectorSetting,
   sessionSeamReasons,
   verifyCatalogPin,
 } from "./gas_profile.js";
@@ -50,12 +52,28 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, work taint off, model auth off, missing sandbox or broker", () => {
+test("GAS_PROFILE is production or dev; unset is dev and any other value refuses", () => {
+  assert.equal(gasProfile({}), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "" }), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "dev" }), "dev");
+  assert.equal(gasProfile({ GAS_PROFILE: "production" }), "production");
+  assert.equal(gasProfile({ GAS_PROFILE: " production\n" }), "production");
+  assert.equal(isProduction({ GAS_PROFILE: "dev" }), false);
+  for (const v of ["Production", "PRODUCTION", "prod", "prodution", "development", "test", "1"]) {
+    assert.throws(() => gasProfile({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => isProduction({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => productionGuard({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => assertProductionReady({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => brokerProductionGuard({ GAS_PROFILE: v }), /is not a profile/, v);
+    assert.throws(() => sessionSeamReasons({ GAS_PROFILE: v }), /is not a profile/, v);
+  }
+});
+
+test("production refuses replay, keyword, self-approval, no policy check, ingress off, work taint off, model auth off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
     GATEWAY_MODEL_AUTH: "off",
-    LEMON_CLASSIFY: "off",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
     AXIS_CONSULT_REPLAY: "/tmp/consult.json",
     GATEWAY_APPROVER: "ops",
@@ -65,7 +83,6 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
     GAS_WORK_TAINT: "off",
   });
   assert.equal(g.ok, false);
-  assert.ok(g.reasons.includes("LEMON_CLASSIFY=off"));
   assert.ok(g.reasons.includes("keyword selector"));
   assert.ok(g.reasons.includes("AXIS_JEV_REPLAY"));
   assert.ok(g.reasons.includes("AXIS_CONSULT_REPLAY"));
@@ -77,6 +94,15 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GATEWAY_MODEL_AUTH=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
+});
+
+test("the selector is GAS_SELECTOR; its old name LEMON_CLASSIFY_MODE is not read", () => {
+  assert.equal(selectorSetting({}), "");
+  assert.equal(selectorSetting({ GAS_SELECTOR: " keyword " }), "keyword");
+  assert.equal(selectorSetting({ LEMON_CLASSIFY_MODE: "keyword" }), "");
+  assert.equal(selectorSetting({ GAS_SELECTOR: " ", LEMON_CLASSIFY_MODE: "keyword" }), "", "blank is unset");
+  assert.equal(productionGuard({ GAS_SELECTOR: "laya" }).selector, "laya");
+  assert.ok(productionGuard({ GAS_PROFILE: "production", GAS_SELECTOR: "keyword" }).reasons.includes("keyword selector"));
 });
 
 test("production needs both policy engines, however the setting lists them", () => {
@@ -131,12 +157,13 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
   assert.equal(ok.reasons.some((r) => r.startsWith("DEFENSECLAW")), false);
 });
 
-test("production allows llm only with a pinned model, a loopback URL, and the LAYA cross-check", () => {
+test("production allows llm only with a pinned model, a loopback URL, its port's owner, and the LAYA cross-check", () => {
   const base = {
     GAS_PROFILE: "production",
-    LEMON_CLASSIFY_MODE: "llm",
+    GAS_SELECTOR: "llm",
     SANDBOX_SOCKET: "/run/s.sock",
     GAS_BROKER_SOCKET: "/run/gas-broker/gateway.sock",
+    AXIS_SELECTOR_UID: "999",
     ...CONSULT,
   };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
@@ -154,6 +181,17 @@ test("production allows llm only with a pinned model, a loopback URL, and the LA
 
   const remote = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_URL: "https://llm.example.com" });
   assert.ok(remote.reasons.includes("llm selector URL must be loopback; got llm.example.com"));
+
+  const https = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_URL: "https://localhost:9000" });
+  assert.ok(https.reasons.includes("llm selector URL must use http for the owner check"));
+
+  const OWNER = "llm selector needs AXIS_SELECTOR_UID, the uid of the account serving its port";
+  for (const uid of [undefined, "", "lemonade", "-1", "4294967295", "9007199254740993"]) {
+    const unowned = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: uid });
+    assert.ok(unowned.reasons.includes(OWNER), `AXIS_SELECTOR_UID=${uid}`);
+  }
+  assert.equal(productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_UID: "0" }).reasons.includes(OWNER), false);
+  assert.equal(productionGuard({ GAS_PROFILE: "dev", GAS_SELECTOR: "llm" }).ok, true, "dev asks without the check");
 });
 
 test("production defaults to the llm selector and refuses it without a pinned model", () => {

@@ -519,7 +519,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, onSynced, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -555,6 +555,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onRelease,
         onSyncFailed,
         onViewCopyBack,
+        onSynced,
         stablePath: staged,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
@@ -600,13 +601,15 @@ export class SessionSandboxExecutor {
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, syncError: string }) => void,
-   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void }} opts
+   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void,
+   *   onSynced?: (r: { leaseId: string, dir: string, skipped: string[] }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
    *   onViewCopyBack gets what a call on the view's lease changed, copied
-   *   into the view (fillView). stablePath runs every call with its lease at
+   *   into the view (fillView). onSynced gets each sync-back that reached the
+   *   host, with the directory it wrote and what it left in the sandbox. stablePath runs every call with its lease at
    *   /work/project, where the harness sees its view
    *   (GAS_NATIVE_FILE_TOOLS=staged), so a path and a traceback name the
    *   file the harness edits.
@@ -636,6 +639,7 @@ export class SessionSandboxExecutor {
     onRelease = () => {},
     onSyncFailed = () => {},
     onViewCopyBack = () => {},
+    onSynced = () => {},
     stablePath = false,
     harnessInVm = false,
     harnessLaunch = null,
@@ -659,6 +663,7 @@ export class SessionSandboxExecutor {
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
     this.onViewCopyBack = onViewCopyBack;
+    this.onSynced = onSynced;
     this.stablePath = stablePath;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
@@ -675,6 +680,8 @@ export class SessionSandboxExecutor {
     this.closing = false;
     this.lastActivity = Date.now();
     this.idleTimer = null;
+    /** @type {Map<string, string>} running services: service id → the lease it runs from */
+    this.services = new Map();
   }
 
   /**
@@ -758,6 +765,7 @@ export class SessionSandboxExecutor {
     if (this.syncEach) {
       await sandbox
         .syncBack({ path: dir, keep: HOST_AUTHORITATIVE })
+        .then((synced) => this.#synced(leaseId, dir, synced))
         .catch((e) => this.log(`sync-back of ${leaseId} failed: ${e.message}`));
     }
     const info = this.#info(sandbox);
@@ -806,6 +814,73 @@ export class SessionSandboxExecutor {
   async terminalSandbox() {
     if (this.closing || !this.harnessInVm || !this.harnessLaunch?.tty) return null;
     return (await this.#sandbox())?.handle?.sandbox_id ?? null;
+  }
+
+  /**
+   * Starts a service from `lease`'s directory (`workspace`) in the session
+   * sandbox, under the policy file `policyPath`, which must be readable: a
+   * service never falls back to the floor. `receipt` is the broker's. Resolves
+   * { ok: true, report } or { ok: false, kind, message }.
+   */
+  startService({ serviceId, lease, workspace, command, env = {}, policyPath, limits = null, readyMs, receipt = null }) {
+    const dir = this.#leaseDir(lease, workspace);
+    if (!dir) return Promise.resolve({ ok: false, kind: "no_lease_workspace", message: "the service needs its lease's directory" });
+    if (this.closing) return Promise.resolve({ ok: false, kind: "closing", message: "the session is ending" });
+    let policy = null;
+    try {
+      policy = policyPath ? this.readPolicy(policyPath) : null;
+    } catch (e) {
+      this.log(`cannot read AXIS policy ${policyPath}: ${e.message}`);
+    }
+    if (!policy) return Promise.resolve({ ok: false, kind: "policy_unavailable", message: "the lease's AXIS policy is not readable" });
+    return this.#serial(async () => {
+      let sandbox;
+      try {
+        sandbox = await this.#sandbox();
+        if (!this.leases.has(lease.lease_id) && !this.unsynced.has(lease.lease_id) && this.#held(lease.lease_id)) {
+          return { ok: false, kind: SANDBOX_LOST, message: SANDBOX_LOST_TEXT };
+        }
+        await this.#bringIn(sandbox, lease.lease_id, dir);
+        const report = await sandbox.startService({
+          serviceId,
+          lease: dir,
+          argv: execArgv(command),
+          env,
+          policy,
+          limits: callLimits(limits),
+          readyMs,
+          ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
+        });
+        this.services.set(serviceId, lease.lease_id);
+        return { ok: true, report };
+      } catch (e) {
+        if (sandbox && DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
+        this.log(`service ${serviceId} not started: ${e.message}`);
+        return { ok: false, kind: errorKind(e), message: e.message };
+      }
+    });
+  }
+
+  /** Stops a service, if the sandbox still has it. Not queued behind calls. */
+  async stopService(serviceId) {
+    if (!this.services.delete(serviceId)) return false;
+    const sandbox = this.ready ? await this.ready.catch(() => null) : null;
+    if (!sandbox) return false;
+    try {
+      await sandbox.stopService(serviceId);
+      return true;
+    } catch (e) {
+      this.log(`service ${serviceId} stop: ${e.message}`);
+      return false;
+    }
+  }
+
+  /** One connection to a running service (SessionSandbox.connectService).
+   *  Not queued behind calls: a browser's request does not wait for a tool. */
+  async connectService(serviceId) {
+    if (!this.services.has(serviceId) || !this.ready) throw new SandboxError("not_found", `no service ${serviceId}`);
+    const sandbox = await this.ready;
+    return sandbox.connectService(serviceId);
   }
 
   /** Boots the session sandbox ahead of its first call. Returns its
@@ -909,6 +984,7 @@ export class SessionSandboxExecutor {
     }
     try {
       const synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
+      this.#synced(leaseId, lease.dir, synced);
       return {
         ok: true,
         synced,
@@ -961,6 +1037,7 @@ export class SessionSandboxExecutor {
   async #syncBack(sandbox, leaseId, dir) {
     try {
       const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
+      this.#synced(leaseId, dir, synced);
       return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false };
     } catch (e) {
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
@@ -1022,6 +1099,7 @@ export class SessionSandboxExecutor {
    *  exports the workspace before it deletes it. */
   close({ reason = "session_end" } = {}) {
     this.closing = true;
+    this.services.clear();
     this.#disarmIdle();
     return this.#serial(async () => {
       const ready = this.ready;
@@ -1053,6 +1131,11 @@ export class SessionSandboxExecutor {
   async #idleClose() {
     this.idleTimer = null;
     if (this.closing || !this.ready) return;
+    // A running service is the session's own: the service tool closes it when idle.
+    if (this.services.size) {
+      this.#armIdle(this.idleCloseMs);
+      return;
+    }
     const idle = Date.now() - this.lastActivity;
     if (idle < this.idleCloseMs) {
       this.#armIdle(this.idleCloseMs - idle);
@@ -1116,6 +1199,7 @@ export class SessionSandboxExecutor {
     if (!ready) return false;
     this.ready = null;
     this.viewLeaseId = null;
+    this.services.clear();
     this.#disarmIdle();
     let sandbox;
     try {
@@ -1169,6 +1253,7 @@ export class SessionSandboxExecutor {
     if (!this.ready) return;
     this.ready = null;
     this.viewLeaseId = null;
+    this.services.clear();
     this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
@@ -1189,6 +1274,16 @@ export class SessionSandboxExecutor {
       });
     } catch (e) {
       this.log(`release hook for ${leaseId}: ${e.message}`);
+    }
+  }
+
+  #synced(leaseId, dir, synced) {
+    const skipped = Array.isArray(synced?.skipped) ? synced.skipped : [];
+    if (!skipped.length) return;
+    try {
+      this.onSynced({ leaseId, dir: resolve(this.stateRoot, dir), skipped });
+    } catch (e) {
+      this.log(`synced hook for ${leaseId}: ${e.message}`);
     }
   }
 

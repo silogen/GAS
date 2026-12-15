@@ -119,11 +119,20 @@ export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
 // content that taints it taints the delegating session itself. The registry
 // hop's answer is the gateway's account of what it installed; like run's
 // output, what it quotes from the sandbox (pip's last lines) is still screened.
+// So are a service's: open_service quotes its log's end when it did not start.
+// open_pull_request answers in GAS's words, with the number and URL GitHub gave.
+// So do release, adopt and restore (GAS_TURN_STAGING), naming the work's own files.
 export const WORKSPACE_GATEWAY_TOOLS = Object.freeze([
   "run",
   "delegate",
   "session_info",
   "install_packages",
+  "open_service",
+  "close_service",
+  "open_pull_request",
+  "release",
+  "adopt",
+  "restore",
   ...PLANNING_TOOLS,
   ...FILE_TOOLS,
 ]);

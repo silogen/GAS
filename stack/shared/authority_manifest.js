@@ -25,6 +25,8 @@ import { createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { gasProfile } from "./profile_env.js";
+
 export const MANIFEST_KIND = "gas.authority-manifest";
 export const ANCHORS_KIND = "gas.authority-anchors";
 export const SIGNED_PREFIX = "gas-authority-manifest/1\n";
@@ -36,6 +38,11 @@ export const REQUIRED_FILES = Object.freeze([
   "envelope/WriteCapable",
 ]);
 export const OPTIONAL_FILES = Object.freeze(["axis-capabilities", "lease-limits"]);
+// A manifest naming a catalog at schema_version 2 or 3 is itself at that
+// version, which a process from before catalogs had it refuses: it would read
+// the catalog and drop what it does not know, such as a row's approver, or
+// not enforce what it ignores, such as a row's project.
+export const MANIFEST_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
 
 const KNOWN_FILES = new Set([...REQUIRED_FILES, ...OPTIONAL_FILES]);
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -130,8 +137,8 @@ export function parseManifest(bytes) {
   const reason = "manifest_invalid";
   const doc = parseObject(bytes, "manifest", reason);
   onlyKeys(doc, ["schema_version", "kind", "version", "created_at", "created_by", "files"], "manifest", reason);
-  if (doc.schema_version !== 1 || doc.kind !== MANIFEST_KIND) {
-    refuse(reason, `want schema_version 1 and kind ${MANIFEST_KIND}`);
+  if (!MANIFEST_SCHEMA_VERSIONS.includes(doc.schema_version) || doc.kind !== MANIFEST_KIND) {
+    refuse(reason, `want schema_version ${MANIFEST_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${MANIFEST_SCHEMA_VERSIONS.at(-1)} and kind ${MANIFEST_KIND}`);
   }
   if (!Number.isSafeInteger(doc.version) || doc.version < 1) refuse(reason, "version must be a positive whole number");
   if (typeof doc.created_at !== "string" || Number.isNaN(Date.parse(doc.created_at))) {
@@ -150,7 +157,7 @@ export function parseManifest(bytes) {
   for (const name of REQUIRED_FILES) {
     if (!files.has(name)) refuse(reason, `files: ${name} is required`);
   }
-  return { version: doc.version, created_at: doc.created_at, created_by: doc.created_by, files };
+  return { schema_version: doc.schema_version, version: doc.version, created_at: doc.created_at, created_by: doc.created_by, files };
 }
 
 /** { key_id, alg, sig: Buffer }. Throws an AuthorityRefusal. */
@@ -284,7 +291,7 @@ function readAuthority(paths, env, floor) {
     }
   };
   if (!paths.anchors) refuse("anchors_unset", "GAS_AUTHORITY_ANCHORS is not set");
-  const anchors = parseAnchors(readAnchors(paths.anchors, String(env?.GAS_PROFILE || "").trim() === "production"));
+  const anchors = parseAnchors(readAnchors(paths.anchors, gasProfile(env) === "production"));
   const manifestBytes = read(paths.manifest, "manifest_unreadable");
   const signatureBytes = read(`${paths.manifest}.sig`, "signature_unreadable");
   return verifyAuthority({ manifestBytes, signatureBytes, anchors, floor });
@@ -300,7 +307,13 @@ const kept = new Map();
 export function loadAuthority(env = process.env, { floor = null } = {}) {
   const paths = configuredPaths(env);
   if (!paths.manifest) return { ok: false, configured: false, reason: "manifest_unset" };
-  const key = `${paths.manifest}\n${paths.anchors}\n${String(env?.GAS_PROFILE || "").trim()}`;
+  let profile;
+  try {
+    profile = gasProfile(env);
+  } catch (e) {
+    return { ok: false, configured: true, reason: "profile_invalid", error: e.message };
+  }
+  const key = `${paths.manifest}\n${paths.anchors}\n${profile}`;
   if (!floor && kept.has(key)) return kept.get(key);
   let result;
   try {

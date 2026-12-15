@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
 import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { classifyTurnEnvelope, decideBroker, heldLabels, mintedLabels } from "./catalog_admit.js";
@@ -37,9 +38,24 @@ function fakeLaya(top, calls = []) {
   };
 }
 
-/** The shipped catalog with some rows changed, as an organisation's might be. */
+/** The shipped catalog with some rows changed, as an organisation's might be;
+ *  a field changed to undefined is dropped. */
 function catalogWith(changes) {
-  return { ...catalog, rows: catalog.rows.map((row) => ({ ...row, ...(changes[row.label] || {}) })) };
+  const changed = (row) => {
+    const out = { ...row, ...(changes[row.label] || {}) };
+    for (const [k, v] of Object.entries(changes[row.label] || {})) if (v === undefined) delete out[k];
+    return out;
+  };
+  return { ...catalog, rows: catalog.rows.map(changed) };
+}
+
+// The shipped Remediation row's approver rule, dropped where a test makes it another Testing.
+const NO_APPROVER = { approver: undefined };
+
+/** `cat` at schema_version 1, which keeps a row field GAS does not know (version 2 refuses it). */
+function atVersion1(cat) {
+  const { schema_version: _v, ...rest } = cat;
+  return { ...rest, rows: cat.rows.map(({ approver: _a, ...row }) => row) };
 }
 
 async function crossChecked(cat, model, laya) {
@@ -148,7 +164,7 @@ test("a LAYA failure is recorded by its code or name, never its message", async 
 });
 
 test("two labels on the same grant keep the model's pick", async () => {
-  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"] } });
+  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"], ...NO_APPROVER } });
   for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
     const { jev, broker, envelope } = await crossChecked(cat, model, laya);
     assert.deepEqual(jev.cross_check, { label: model, laya_top: laya, agreed: false, granted: model });
@@ -159,7 +175,7 @@ test("two labels on the same grant keep the model's pick", async () => {
 
 test("when one pick's grant fits inside the other's, the turn gets the narrower", async () => {
   // Edits and tests both ExecuteLocal with no approval; only Testing has the GPU.
-  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow" } });
+  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", ...NO_APPROVER } });
   for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
     const { jev, broker, envelope } = await crossChecked(edits, model, laya);
     assert.equal(jev.cross_check.granted, "Remediation", `${model} against ${laya}`);
@@ -168,48 +184,55 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
     assert.equal(envelope, "ExecuteLocal");
   }
   // A steered WriteCapable pick gets only what LAYA's ExecuteLocal pick grants.
-  const wider = catalogWith({ Remediation: { approval: "allow", axis: ["rocm"] } });
+  const wider = catalogWith({ Remediation: { approval: "allow", axis: ["rocm"], ...NO_APPROVER } });
   const { jev, broker, envelope } = await crossChecked(wider, "Remediation", "Testing");
   assert.equal(jev.cross_check.granted, "Testing");
   assert.deepEqual(mintedLabels(broker), ["Testing"]);
   assert.equal(envelope, "ExecuteLocal");
 });
 
+test("two picks that differ only in project: the turn gets the local one, whichever way round", async () => {
+  const cat = catalogWith({
+    Testing: { project: "local" },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"], ...NO_APPROVER },
+  });
+  const testing = cat.rows.find((r) => r.label === "Testing");
+  const remediation = cat.rows.find((r) => r.label === "Remediation");
+  for (const k of ["envelope", "approval", "authority_boundary", "egress", "axis"]) {
+    assert.deepEqual(remediation[k], testing[k], `the rows differ only in project, not ${k}`);
+  }
+  for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
+    const { jev, broker, envelope } = await crossChecked(cat, model, laya);
+    assert.equal(jev.cross_check.granted, "Testing", `${model} against ${laya}: a publish row is never narrower than a local one`);
+    assert.deepEqual(mintedLabels(broker), ["Testing"]);
+    assert.equal(envelope, "ExecuteLocal");
+  }
+});
+
 test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
   const cases = [
     ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" }] }],
-    ["no authority boundary", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false }],
-    ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
+    ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }, atVersion1],
+    ["publishes to the project, where the other has the GPU", { envelope: "ExecuteLocal", approval: "allow" }],
     ["held for approval", {}],
+    ["an approver rule the other lacks", { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"] }],
   ];
-  for (const [why, change] of cases) {
-    const cat = catalogWith({ Remediation: change });
+  for (const [why, change, at = (c) => c] of cases) {
+    const cat = at(catalogWith({ Remediation: change }));
     const { jev, broker, envelope } = await crossChecked(cat, "Testing", "Remediation");
     assert.equal(jev.cross_check.granted, null, why);
     assert.deepEqual(mintedLabels(broker), [], why);
     assert.equal(envelope, "ReadOnly", why);
   }
-  const same = catalogWith({
-    Testing: { hosts: ["docs.example.com"] },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] },
-  });
+  const same = atVersion1(
+    catalogWith({
+      Testing: { hosts: ["docs.example.com"] },
+      Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] },
+    }),
+  );
   assert.equal((await crossChecked(same, "Testing", "Remediation")).jev.cross_check.granted, "Testing");
   const { jev } = await crossChecked(catalog, "Testing", "Investigation");
   assert.equal(jev.cross_check.granted, null, "a ReadOnly label from LAYA is not a grant to switch to");
-});
-
-test("two rows without an authority boundary still drop the turn to ReadOnly", async () => {
-  const cat = catalogWith({
-    Testing: { authority_boundary: false },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false },
-  });
-  for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
-    const { jev, envelope } = await crossChecked(cat, model, laya);
-    assert.equal(jev.cross_check.granted, null, `${model} against ${laya}`);
-    assert.equal(envelope, "ReadOnly", `${model} against ${laya}`);
-  }
-  const { jev } = await crossChecked(cat, "Testing", "Testing");
-  assert.equal(jev.cross_check.granted, "Testing", "the same label from both stands, as before");
 });
 
 test("ReadOnly and approval-gated picks skip the cross-check; AXIS_SELECTOR_CROSSCHECK=off skips it in dev", async () => {
@@ -238,6 +261,66 @@ test("HTTP errors and unparseable replies throw (callers fail closed)", async ()
   const bad = async () => ({ ok: false, status: 503, json: async () => ({}) });
   await assert.rejects(() => callLlmSelector({ catalog, state: "x", fetchImpl: bad }), /HTTP 503/);
   await assert.rejects(() => callLlmSelector({ catalog, state: "x", fetchImpl: fakeFetch("no idea") }), /no JSON/);
+});
+
+/** A selector on 127.0.0.1 run by this process's account; `bodies` are the requests it got. */
+async function withSelector(fn) {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d)).on("end", () => {
+      bodies.push(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"labels":["Testing"]}' } }] }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    return await fn({ url: `http://127.0.0.1:${server.address().port}`, bodies });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+}
+
+const procNet = { skip: process.platform !== "linux" && "reads /proc/net/tcp" };
+const neverFetch = async () => assert.fail("fetchImpl is not used with AXIS_SELECTOR_UID set");
+
+test("a selector answered by another account is never sent the prompt: the real check", procNet, async () => {
+  await withSelector(async ({ url, bodies }) => {
+    const env = { AXIS_SELECTOR_UID: String(process.getuid() + 1), AXIS_SELECTOR_URL: url };
+    await assert.rejects(
+      () => callLlmSelector({ catalog, state: "secret plan", env, fetchImpl: neverFetch }),
+      (e) => e.code === "selector_owner" && new RegExp(`answered by uid ${process.getuid()}, not AXIS_SELECTOR_UID=${process.getuid() + 1}`).test(e.message),
+    );
+    assert.deepEqual(bodies, []);
+  });
+});
+
+test("a selector answered by AXIS_SELECTOR_UID's account is asked, through the real check", procNet, async () => {
+  await withSelector(async ({ url, bodies }) => {
+    const env = { AXIS_SELECTOR_UID: String(process.getuid()), AXIS_SELECTOR_URL: ` ${url} `, AXIS_SELECTOR_CROSSCHECK: "off" };
+    const jev = await callLlmSelector({ catalog, state: "run the tests", env, fetchImpl: neverFetch });
+    assert.equal(jev.questions.Testing.noul, 1);
+    assert.equal(bodies.length, 1);
+    assert.match(JSON.parse(bodies[0]).messages[1].content, /run the tests/);
+  });
+});
+
+test("production without AXIS_SELECTOR_UID, or with one that is not a uid, does not ask", async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => (sent.push(init.body), fakeFetch('{"labels":["Testing"]}')(url, init));
+  await assert.rejects(
+    () => callLlmSelector({ catalog, state: "secret plan", env: { GAS_PROFILE: "production" }, fetchImpl }),
+    (e) => e.code === "selector_owner" && /production asks the selector only with AXIS_SELECTOR_UID/.test(e.message),
+  );
+  await assert.rejects(
+    () => callLlmSelector({ catalog, state: "secret plan", env: { AXIS_SELECTOR_UID: "lemonade" }, fetchImpl }),
+    (e) => e.code === "selector_owner" && /is not a uid/.test(e.message),
+  );
+  assert.deepEqual(sent, []);
+  const dev = await callLlmSelector({ catalog, state: "run the tests", env: { AXIS_SELECTOR_CROSSCHECK: "off" }, fetchImpl });
+  assert.equal(dev.questions.Testing.noul, 1, "dev without AXIS_SELECTOR_UID asks unchecked");
 });
 
 test("config honours AXIS_SELECTOR_URL, LEMONADE_PORT and AXIS_SELECTOR_MODEL", () => {

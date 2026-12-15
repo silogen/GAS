@@ -4,8 +4,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, fstatSync, openSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, openSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import {
@@ -176,6 +176,69 @@ test("with a manifest, a policy or the catalog rewritten together with its .dige
   );
 });
 
+test("a manifest is read at schema_version 1, 2 or 3 and no other", () => {
+  const key = keyPair();
+  const anchors = parseAnchors(anchorsFor([{ key_id: "k1", alg: "ed25519", publicKey: key.publicKey }]));
+  for (const v of [1, 2, 3]) assert.equal(verifyAuthority({ ...signed(1, key, "k1", { top: { schema_version: v } }), anchors }).schema_version, v);
+  for (const v of [0, 4, "2", null]) {
+    assert.equal(refusal(() => verifyAuthority({ ...signed(1, key, "k1", { top: { schema_version: v } }), anchors })), "manifest_invalid", String(v));
+  }
+});
+
+test("a catalog at schema_version 2 is signed into a manifest at 2, and is not used under one at 1", (t) => {
+  const f = authorityFixture(t, { version: 2 });
+  assert.equal(loadAuthority(f.env).schema_version, 2, "the shipped catalog is at 2");
+  f.tamperCatalog((doc) => {
+    delete doc.schema_version;
+    for (const r of doc.rows) delete r.approver;
+  });
+  f.sign({ version: 3 });
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).schema_version, 1, "a catalog without a schema_version signs at 1");
+  f.tamperCatalog((doc) => {
+    doc.schema_version = 2;
+    doc.rows.find((r) => r.label === "Testing").approver = "self";
+  });
+  f.sign({ version: 4 });
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).schema_version, 2);
+  assert.equal(loadPinnedCatalog(f.env)?.schema_version, 2);
+
+  // The same files under a manifest at 1, which a process from before catalog version 2 accepts.
+  const doc = JSON.parse(readFileSync(f.manifest, "utf8"));
+  const old = Buffer.from(`${JSON.stringify({ ...doc, schema_version: 1, version: 5 }, null, 2)}\n`);
+  writeFileSync(f.manifest, old);
+  writeFileSync(`${f.manifest}.sig`, JSON.stringify(signManifest(old, createPrivateKey(readFileSync(f.keyPath)), TEST_KEY_ID)));
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).ok, true);
+  assert.equal(authorityDigest("catalog", f.env), doc.files.catalog, "it names the catalog as it is");
+  const logged = [];
+  assert.equal(loadPinnedCatalog(f.env, { log: (m) => logged.push(m) }), null);
+  assert.match(logged.join("\n"), /catalog schema_version 2 needs an authority manifest at schema_version 2, not 1/);
+});
+
+test("a catalog at schema_version 3 is signed into a manifest at 3, and is not used under one at 2", (t) => {
+  const f = authorityFixture(t, { version: 2 });
+  f.tamperCatalog((doc) => {
+    doc.schema_version = 3;
+  });
+  f.sign({ version: 3 });
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).schema_version, 3);
+  assert.equal(loadPinnedCatalog(f.env)?.schema_version, 3);
+
+  // The same files under a manifest at 2, which a process that ignores a row's project accepts.
+  const doc = JSON.parse(readFileSync(f.manifest, "utf8"));
+  const old = Buffer.from(`${JSON.stringify({ ...doc, schema_version: 2, version: 4 }, null, 2)}\n`);
+  writeFileSync(f.manifest, old);
+  writeFileSync(`${f.manifest}.sig`, JSON.stringify(signManifest(old, createPrivateKey(readFileSync(f.keyPath)), TEST_KEY_ID)));
+  forgetAuthority();
+  assert.equal(loadAuthority(f.env).ok, true);
+  const logged = [];
+  assert.equal(loadPinnedCatalog(f.env, { log: (m) => logged.push(m) }), null);
+  assert.match(logged.join("\n"), /catalog schema_version 3 needs an authority manifest at schema_version 3, not 2/);
+});
+
 test("a refused manifest refuses every file it would name, in dev too", (t) => {
   const f = authorityFixture(t, { version: 2 });
   writeFileSync(`${f.manifest}.sig`, JSON.stringify({ key_id: TEST_KEY_ID, alg: "ed25519", sig: Buffer.alloc(64).toString("base64") }));
@@ -263,4 +326,15 @@ test("the signing script refuses a version that does not go up; the start gate c
   assert.equal(g.ok, false);
   assert.match(g.problems.join("\n"), /envelope\/ExecuteLocal mismatch/);
   assert.equal(startGate({ AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog }).ok, true);
+});
+
+test("a GAS_PROFILE that is neither production nor dev refuses the manifest and the start gate", (t) => {
+  const f = authorityFixture(t);
+  assert.equal(loadAuthority({ ...f.env, GAS_PROFILE: "dev" }).ok, true);
+  const a = loadAuthority({ ...f.env, GAS_PROFILE: "Production" });
+  assert.equal(a.ok, false);
+  assert.equal(a.reason, "profile_invalid");
+  const g = startGate({ AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog, GAS_PROFILE: "prod" });
+  assert.equal(g.ok, false);
+  assert.match(g.problems.join("\n"), /GAS_PROFILE="prod" is not a profile/);
 });

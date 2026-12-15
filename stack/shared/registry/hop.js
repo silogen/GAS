@@ -98,11 +98,25 @@ const row = (p) => ({
   required_by: p.requiredBy ?? null,
 });
 
+/** A rebuild's files, key → { version, sha256 }: every one named, versioned and hashed, or refused. */
+function exactFiles(list) {
+  const out = new Map();
+  for (const f of Array.isArray(list) ? list : []) {
+    if (typeof f?.name !== "string" || typeof f.version !== "string" || !/^[0-9a-f]{64}$/.test(f.sha256 ?? "")) {
+      throw refuse("restore_unpinned", "the work's record of this install does not name each file it installed, so the rebuild installs nothing");
+    }
+    out.set(normalizeName(f.name), { version: f.version, sha256: f.sha256 });
+  }
+  if (!out.size) throw refuse("restore_unpinned", "the work's record of this install does not name the files it installed, so the rebuild installs nothing");
+  return out;
+}
+
 /**
  * @param {{ packages?: string[], lockfile?: string, environment?: string }} args the model's request
  * @param {object} deps registry (the catalog's row), scope ("full" | "lockfile"), tainted, guest(),
  *   readLockfile(path), index, quarantine, consult(command), approve({ stage, items }),
- *   receipt(summary), dropDir(id), install(command), record(rec)
+ *   receipt(summary), dropDir(id), install(command), record(rec), and for a rebuild by name
+ *   `exact`: [{ name, version, sha256 }], the files the work installed, each taken as it was
  * @returns {Promise<{ ok: boolean, text: string, record: object }>}
  */
 export async function runRegistryHop(args, deps) {
@@ -143,6 +157,7 @@ export async function runRegistryHop(args, deps) {
 
     let requests = [];
     let entries = [];
+    let exact = null;
     if (kind === "names") {
       if (args.packages.length > MAX_NAMES) throw refuse("bad_request", `at most ${MAX_NAMES} packages in one request`);
       requests = args.packages.map((p) => {
@@ -153,6 +168,7 @@ export async function runRegistryHop(args, deps) {
         }
       });
       rec.requested = requests.map(specOf);
+      if (deps.exact !== undefined) exact = exactFiles(deps.exact);
     } else {
       if (!REPO_PATH.test(args.lockfile)) throw refuse("bad_request", `the lockfile is a path in the repository: ${args.lockfile}`);
       const text = await deps.readLockfile(args.lockfile);
@@ -186,7 +202,7 @@ export async function runRegistryHop(args, deps) {
     // Only the index's published metadata: no file is fetched before the receipt.
     const resolved =
       kind === "names"
-        ? await resolveNames(requests, { registry, guest, index, metadataOf: (file) => index.metadata(file) })
+        ? await resolveNames(requests, { registry, guest, index, exact, metadataOf: (file) => index.metadata(file) })
         : await resolveLockfile(entries, { registry, guest, index });
     const installer = await resolveInstaller({ registry, guest, index });
     rec.resolved = resolved.map(row);

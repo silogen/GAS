@@ -49,18 +49,6 @@
 // its first turn starts from the work's head, its later turns from its own,
 // and the work's head stays with the parent, so the parent's next turn never
 // starts from a subagent's retired lease.
-//
-// A session with no turn leases (LEMON_CLASSIFY=off) runs its calls on the
-// catalog children AXIS_TASK minted at its start. Each is seeded before its
-// first call from the work's head, or from the work-root when that head is
-// another work's. A child that takes the head is refused when that head is no
-// longer ACTIVE, as for a turn lease (source_lost, source_not_active), so the
-// earlier edits stay the head and a later pull cannot write the original files
-// back. A ReadOnly child never takes the head, so the same refusal does not
-// stop it: it starts from the work-root. A head the session sandbox runs stays
-// in it. Only the one child whose envelope may change files takes the head, so
-// the work's edits stay in one place. A refused seed is tried again on the
-// child's next call, since no next turn would.
 
 import { createHash } from "node:crypto";
 import {
@@ -237,10 +225,10 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 }
 
 /**
- * Seeds each turn lease's directory once, before its first call.
+ * Seeds a turn or catalog child's directory once, before its first call.
  *
  * @param {{ sink: object, stateRoot: string,
- *   executor?: { settle: (leaseId: string, o?: { reason?: string }) =>
+ *   executor?: { settle: (leaseId: string, o?: { reason?: string, keep?: boolean }) =>
  *     Promise<{ current: boolean, inSandbox: boolean, error?: string }> } | null,
  *   record?: (identity: object, seed: object) => void,
  *   log?: (...a: unknown[]) => void }} opts
@@ -253,16 +241,20 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
   const retired = new Set();
   const seeded = new Map();
-  // Lease → the lease its files were copied from, once its seed gave it the
-  // work's files (the work-root when there was nothing to copy).
-  const sources = new Map();
-  // Leases whose seed left them without the work's files, the session
-  // catalog children excepted: those try again on their next call.
+  // Review bases for leases that advanced the checkout. A private snapshot
+  // can copy an active turn; that turn can still change and is not a base.
+  const reviewBases = new Map();
+  // Leases whose seed left them without the work's files.
   const unseeded = new Set();
-  const track = (target, seeding) => {
+  const track = (target, seeding, { retryBusy = false } = {}) => {
     seeded.set(target, seeding);
     seeding.then((s) => {
-      if (unseededReason(s) && seeded.get(target) === seeding) unseeded.add(target);
+      if (seeded.get(target) !== seeding) return;
+      if (unseededReason(s)) unseeded.add(target);
+      else unseeded.delete(target);
+      // Nothing was taken from a busy source. The failed call is refused,
+      // but a later call to the same child can take a fresh snapshot.
+      if (retryBusy && s?.refused === "source_busy" && !s.carried) seeded.delete(target);
     });
     return seeding;
   };
@@ -305,7 +297,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     return seedRecord;
   }
 
-  async function seed(identity, target, { catalogChild = false, takeHead = !catalogChild } = {}) {
+  async function seed(identity, target, { takeHead = true, keepSource = false } = {}) {
     const row = get(target);
     // A root runs in its own directory, which outlives its sessions.
     if (!row?.parent_lease_id) return null;
@@ -315,15 +307,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (!dst || !holdsNoWork(dst)) return null;
     const key = headKey || root;
     const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
-    let head = pointed && pointed !== target ? pointed : root;
-    // Another work's head is not this work's files. A child that takes the
-    // head is refused below when that head is no longer ACTIVE, so its edits
-    // stay the head. A ReadOnly child never takes the head, so the same
-    // refusal does not stop it: it starts from the work-root.
-    if (catalogChild && head !== root) {
-      const why = refusal(head, root);
-      if (why === "cross_work" || (why && !takeHead)) head = root;
-    }
+    const head = pointed && pointed !== target ? pointed : root;
     const seedRecord = {
       lease_id: target,
       source_lease_id: head,
@@ -336,7 +320,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       seedRecord.refused = refused;
     } else {
       let settled = executor
-        ? await executor.settle(head, catalogChild ? { reason: "turn_end", keep: true } : { reason: "turn_end" })
+        ? await executor.settle(head, keepSource ? { reason: "catalog_snapshot", keep: true } : { reason: "turn_end" })
         : { current: true, inSandbox: false };
       // Until released, no host call of `head` starts and changes what is copied.
       const release = settled.release ?? (() => {});
@@ -373,7 +357,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
-    else sources.set(target, head);
+    else if (seedRecord.head_advanced) reviewBases.set(target, head);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -411,7 +395,6 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       release();
     }
     if (seedRecord.refused) log(`workspace carry for ${target} from ${source} refused: ${seedRecord.refused}`);
-    else sources.set(target, source);
     try {
       record(identity, seedRecord);
     } catch (e) {
@@ -446,40 +429,38 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       const source = safeLeaseId(from);
       const target = safeLeaseId(to);
       if (!source || !target) return Promise.resolve(null);
-      if (!seeded.has(target)) track(target, handover(identity, source, target).catch((e) => failed(identity, target, e)));
+      const before = seeded.get(source);
+      // A child that never received a workspace has no private work to
+      // carry. Its successor will seed from the checkout on its first call.
+      if (!before || unseeded.has(source)) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        const copy = before.then((s) => unseededReason(s)
+          ? seed(identity, target, { takeHead: false, keepSource: true })
+          : handover(identity, source, target));
+        track(target, copy.catch((e) => failed(identity, target, e)), { retryBusy: true });
+      }
       return seeded.get(target);
     },
-    /** The lease `leaseId`'s files were seeded from, or null before its seed
-     *  gave it the work's files (or when this seeder did not seed it). */
+    /** The checkout review base, or null for a private copy or unknown base. */
     sourceOf(leaseId) {
-      return sources.get(safeLeaseId(leaseId)) ?? null;
+      return reviewBases.get(safeLeaseId(leaseId)) ?? null;
     },
     /** True once `leaseId` is seeded or being seeded: its calls wait for it. */
     tracks(leaseId) {
       return seeded.has(safeLeaseId(leaseId));
     },
-    /** True when `leaseId`'s seed left it without the work's files, so every
-     *  call on it is refused (workspace_not_seeded) and only a new lease,
-     *  seeded again, can run the work. */
+    /** True when the lease is still without its work files after a refusal. */
     refused(leaseId) {
       return unseeded.has(safeLeaseId(leaseId));
     },
     /** Seeds the call's lease once; every call of that lease waits for it.
-     *  With `catalogChild`, a session catalog child with no turn lease above
-     *  it: it takes the head only with `takeHead`, and a refusal is not kept. */
-    ensure(identity, { catalogChild = false, takeHead = !catalogChild } = {}) {
+     *  Without `takeHead`, the work's head stays where it was.
+     *  With `keepSource`, sync the source without releasing its workspace. */
+    ensure(identity, { takeHead = true, keepSource = false } = {}) {
       const target = safeLeaseId(identity?.lineage?.lease_id);
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
-        const seeding = seed(identity, target, { catalogChild, takeHead }).catch((e) => failed(identity, target, e));
-        if (catalogChild) {
-          seeded.set(target, seeding);
-          seeding.then((s) => {
-            if (unseededReason(s) && seeded.get(target) === seeding) seeded.delete(target);
-          });
-        } else {
-          track(target, seeding);
-        }
+        track(target, seed(identity, target, { takeHead, keepSource }).catch((e) => failed(identity, target, e)), { retryBusy: keepSource && !takeHead });
       }
       return seeded.get(target);
     },

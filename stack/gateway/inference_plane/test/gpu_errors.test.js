@@ -15,7 +15,7 @@ const AER_COR = "RxErr 0\nBadTLP 2\nBadDLLP 1\nRollover 0\nTimeout 0\nNonFatalEr
 test("parseRasCount reads ue / ce; junk is null", () => {
   assert.deepEqual(parseRasCount("ue: 2\nce: 7\n"), { ue: 2, ce: 7 });
   assert.deepEqual(parseRasCount("ce: 1\n"), { ue: 0, ce: 1 });
-  assert.equal(parseRasCount("garbage"), null);
+  assert.equal(parseRasCount("malformed"), null);
   assert.equal(parseRasCount(null), null);
 });
 

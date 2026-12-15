@@ -62,6 +62,8 @@ import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
+import { llmSelectorConfig } from "../../shared/llm_selector.js";
+import { selectorPortFetch } from "../../shared/selector_owner.js";
 import { assertIngressReadable, createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
@@ -77,13 +79,13 @@ import {
   withNativeFileTools,
 } from "../../shared/ingress.js";
 import { toolNaming, userText } from "../../shared/harness_profile.js";
-import { assertSessionSeam, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
+import { assertNoRemovedSettings, assertSessionSeam, gasProfile, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { createReleaseGate, refusalMessage } from "../../shared/harness_release.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
 
-await applyUpstreamTimeout();
+const upstreamTimeoutMs = (await applyUpstreamTimeout()) ?? undefined;
 
 function parseJsonEnv(v) {
   if (!v) return {};
@@ -210,6 +212,7 @@ export function createInferenceProxy({
   nativeSync = null,
   onNativeCalls = null,
 } = {}) {
+  assertNoRemovedSettings(env);
   assertSessionSeam(env);
   assertIngressReadable(env);
   const cfg = {
@@ -221,7 +224,6 @@ export function createInferenceProxy({
     forceFrontier: env.LEMON_FORCE_FRONTIER === "1",
     routerClassifyInput: env.LEMON_ROUTER_CLASSIFY_INPUT === "last_user" ? "last_user" : "full",
     routerClassifyTimeoutMs: Number(env.ROUTER_CLASSIFY_TIMEOUT_MS || 0) || undefined,
-    classifyEnabled: env.LEMON_CLASSIFY === "on",
     translateLocal: env.LEMON_TRANSLATE_LOCAL === "1",
     lemonadeOpenAIPath: env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions",
     localModel: env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF",
@@ -257,6 +259,9 @@ export function createInferenceProxy({
   }
   if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
   const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
+  // A local model on the selector's port gets the conversation: it is called
+  // only while that port's AXIS_SELECTOR_UID answers, as the selector is.
+  const upstreamFetch = selectorPortFetch(env, llmSelectorConfig(env).baseUrl, undefined, { timeoutMs: upstreamTimeoutMs });
 
   function requestLineage() {
     if (typeof lineageOf !== "function") return null;
@@ -785,7 +790,7 @@ export function createInferenceProxy({
     // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
     // in-memory seam). Classify the LAST user message, not the full prompt (whose
     // harness boilerplate would drown out the user's ask). Fail-closed.
-    if (cfg.classifyEnabled && newTurn) {
+    if (newTurn) {
       try {
         const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
@@ -906,17 +911,14 @@ export function createInferenceProxy({
     if (routed.complexity) routeHeaders["x-lemon-complexity"] = routed.complexity;
     if (routed.fallbackReason) routeHeaders["x-lemon-fallback-reason"] = routed.fallbackReason;
 
-    let upstream;
-    try {
-      upstream = await fetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
-    } catch (err) {
+    const failUpstream = (err) => {
       const durationMs = Date.now() - started;
       emitLlmRequest({
         identity, seq,
         model: servedModel,
         requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
         messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
-        decision: "unknown", result: { status: 502, durationMs },
+        decision: "unknown", result: { status: res.headersSent ? res.statusCode : 502, durationMs },
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs),
         lineage: requestLineage(),
@@ -925,9 +927,19 @@ export function createInferenceProxy({
         retryOfTurn: retryOf,
         release: placed.release,
       });
-      res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
-      res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
-      return;
+      const body = JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } });
+      if (res.headersSent) res.end(`event: error\ndata: ${body}\n\n`);
+      else {
+        res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
+        res.end(body);
+      }
+    };
+
+    let upstream;
+    try {
+      upstream = await upstreamFetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
+    } catch (err) {
+      return failUpstream(err);
     }
 
     const resHeaders = { ...routeHeaders };
@@ -976,8 +988,14 @@ export function createInferenceProxy({
         res.writeHead(upstream.status, resHeaders);
         keepalive = sseKeepalive(res);
       }
-      const oaiRaw = await upstream.text().catch(() => "");
-      keepalive.stop();
+      let oaiRaw;
+      try {
+        oaiRaw = await upstream.text();
+      } catch (err) {
+        return failUpstream(err);
+      } finally {
+        keepalive.stop();
+      }
       let clientBody;
       if (upstreamIsSSE) {
         const meta = {};
@@ -1219,7 +1237,7 @@ export function createInferenceProxy({
 
   async function proxyPassthrough(req, res, url, bodyBuf) {
     try {
-      const upstream = await fetch(`${cfg.upstream}${url}`, {
+      const upstream = await upstreamFetch(`${cfg.upstream}${url}`, {
         method: req.method,
         headers: forwardReqHeaders(req, LEMONADE_REQ).headers,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf.length ? bodyBuf : undefined,
@@ -1296,7 +1314,9 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  let profile;
   try {
+    profile = gasProfile();
     enforceLayout({ env: process.env, component: "lemonade-proxy", userOnly: true });
   } catch (e) {
     console.error(e.message || e);
@@ -1333,7 +1353,7 @@ if (invokedAsMain()) {
       : "off";
     process.stderr.write(
       `[lemonade-proxy] listening on http://127.0.0.1:${bound} -> ${c.upstream} ` +
-        `(audit_db=${c.auditDb}, router=${routerDesc}, force_frontier=${c.forceFrontier}, ` +
+        `(audit_db=${c.auditDb}, profile=${profile}, router=${routerDesc}, force_frontier=${c.forceFrontier}, ` +
         `classify=${c.routerClassifyInput}, translate_local=${c.translateLocal}, session=${_default.identity.session})\n`,
     );
     process.stdout.write(`LEMON_PROXY_URL=http://127.0.0.1:${bound}\n`);

@@ -878,6 +878,143 @@ test("handleRun: existing dest tip is parent; the push keeps the paths it did no
   }
 });
 
+test("handleRun: a push to a branch the row's refs allow lands there, new from the catalog ref's tip, with a fresh fetch ticket", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-branch-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  const fetched = [];
+  let tickets = 0;
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const baseTip = plantDestTip(repo);
+    const out = await handleRun({
+      command: "git push origin agent/fix-1",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir, { GATEWAY_PUBLISH_REF: "" }),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      issueTicket: async (_handle, scope) => {
+        tickets += 1;
+        assert.equal(scope.purpose === "fetch" || scope.purpose === "push", true);
+        return { ok: true, ticket: `tkt_${tickets}` };
+      },
+      destFetch: async (ticket, ctx) => {
+        fetched.push([ticket, ctx.ref]);
+        if (ctx.ref === "main") return destFetchPlanted(repo, baseTip)(ticket, ctx);
+        return destFetchMissing()(ticket, ctx);
+      },
+      egressForward: async (_ticket, ctx) => {
+        forwarded += 1;
+        assert.equal(ctx.ref, "agent/fix-1");
+        assert.equal(ctx.expected_old, ZERO_OID);
+        return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+      },
+    });
+    assert.equal(out.ran, true, out.mcpText);
+    assert.equal(forwarded, 1);
+    assert.deepEqual(
+      fetched.map(([, ref]) => ref),
+      ["agent/fix-1", "main"],
+    );
+    assert.notEqual(fetched[0][0], fetched[1][0], "the base fetch has its own ticket");
+    const grant = sink.publishGrant(out.receipt.command_id);
+    assert.equal(grant.ref, "agent/fix-1");
+    assert.equal(grant.precondition, ZERO_OID);
+    assert.equal(execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], { encoding: "utf8" }).trim(), baseTip);
+    assert.match(execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" }), /old\.txt/);
+    // GAS pushes a commit of its own: open_pull_request needs this one, not the workspace's HEAD.
+    assert.notEqual(grant.commit_sha, baseTip);
+    assert.ok(out.mcpText.endsWith(`\n[GAS pushed commit ${grant.commit_sha} to agent/fix-1 on ${grant.repo}.]`), out.mcpText);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant.repo, ref: "agent/fix-1" }), grant.commit_sha);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant.repo, ref: "agent/other" }), null);
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-OTHER", repo: grant.repo, ref: "agent/fix-1" }), null, "another session's push is not this one's");
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: a push the remote rejects names no commit, and is no session's last push", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-branch-rejected-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+    assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
+    const baseTip = plantDestTip(repo);
+    const out = await handleRun({
+      command: "git push origin agent/fix-1",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir, { GATEWAY_PUBLISH_REF: "" }),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      issueTicket: async () => ({ ok: true, ticket: "tkt_1" }),
+      destFetch: async (ticket, ctx) => (ctx.ref === "main" ? destFetchPlanted(repo, baseTip)(ticket, ctx) : destFetchMissing()(ticket, ctx)),
+      egressForward: async () => ({ code: 1, stdout: "", stderr: "! [rejected] (fetch first)", stdoutRaw: "", stderrRaw: "! [rejected] (fetch first)" }),
+    });
+    assert.doesNotMatch(out.mcpText ?? "", /GAS pushed commit/);
+    const grant = out.receipt ? sink.publishGrant(out.receipt.command_id) : null;
+    assert.equal(sink.lastAppliedPush({ campaign_id: "L-ROOT", repo: grant?.repo ?? githubDest[0].repo, ref: "agent/fix-1" }), null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: with refs, a branch outside the pattern, or a refs row under GATEWAY_PUBLISH_REF, is argv_dest and mints nothing", async () => {
+  for (const [command, extra] of [
+    ["git push origin feature/x", { GATEWAY_PUBLISH_REF: "" }],
+    ["git push origin agent", { GATEWAY_PUBLISH_REF: "" }],
+    ["git push origin agent/fix-1", {}],
+  ]) {
+    const dir = await mkdtemp(join(tmpdir(), "egress-branch-no-"));
+    const stateRoot = join(dir, "state");
+    let forwarded = 0;
+    try {
+      const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+      mintCampaign(sink, { publishEgress: [{ ...githubDest[0], refs: "agent/*" }] });
+      assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
+      const out = await handleRun({
+        command,
+        identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir, extra),
+        stateRoot,
+        approver: "ops",
+        exec: noExec,
+        egressForward: async () => {
+          forwarded += 1;
+          return { code: 0, stdout: "pushed", stderr: "" };
+        },
+      });
+      assert.equal(out.ran, false, command);
+      assert.equal(forwarded, 0, command);
+      assert.equal(out.event.publish_mismatch, "argv_dest", command);
+      sink.close();
+      const db = new Database(join(dir, "audit.db"));
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM publish_grants").get().n, 0, command);
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 function mintWriter(sink, lease_id) {
   sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -914,7 +1051,7 @@ function pushFromPub(dir, sink, stateRoot, seq, destFetch) {
     fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-pub.jsonl") }),
     env: publishEnv(dir),
     stateRoot,
-    approver: "alice@amd.com",
+    approver: "alice@example.com",
     exec: noExec,
     destFetch,
     egressForward: async () => ({ code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" }),
@@ -934,7 +1071,7 @@ test("handleRun: a second turn's export pushes in the same session, on top of th
     const first = await pushFromPub(dir, sink, stateRoot, 0, destFetchPlanted(repo, destTip));
     assert.equal(first.ran, true, first.mcpText);
     const firstGrant = sink.publishGrant(first.receipt.command_id);
-    assert.equal(firstGrant.named_approver, "alice@amd.com");
+    assert.equal(firstGrant.named_approver, "alice@example.com");
 
     assert.equal((await exportFrom(dir, sink, stateRoot, "L-TEST2", "second.txt")).ran, true);
     const second = await pushFromPub(dir, sink, stateRoot, 1, destFetchPlanted(repo, firstGrant.commit_sha));
@@ -943,7 +1080,7 @@ test("handleRun: a second turn's export pushes in the same session, on top of th
     assert.equal(grant.writer_lease_id, "L-TEST2");
     assert.deepEqual(grant.manifest.map((m) => m.path), ["second.txt"]);
     assert.equal(grant.precondition, firstGrant.commit_sha);
-    assert.equal(grant.named_approver, "alice@amd.com");
+    assert.equal(grant.named_approver, "alice@example.com");
     const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], { encoding: "utf8" });
     assert.deepEqual(tree.trim().split("\n").sort(), ["first.txt", "old.txt", "second.txt"]);
 
@@ -1888,6 +2025,47 @@ test("refusals: a command that ran and failed ends with its envelope; one that s
   }
 });
 
+test("refusals: where the gateway serves install_packages, any failed command outside a ReadOnly turn names it, whatever the command", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-install-tool-"));
+  try {
+    const run = ({ code = 1, command = "pip install requests", envelope = ENVELOPE.ExecuteLocal, taint = null, held = null, installTool = "install_packages" } = {}) => {
+      const id = identity("sess-install-tool");
+      id.lineage.envelope = envelope;
+      if (taint) id.taint = taint;
+      if (held) id.held = held;
+      const stderr = code ? "Could not resolve host" : "";
+      return handleRun({
+        command,
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        installTool,
+        exec: async () => ({ code, stdout: "out", stderr, stdoutRaw: "out", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    const last = async (opts) => (await run(opts)).mcpText.split("\n").at(-1);
+    const hint = "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages]";
+    for (const command of ["pip install requests", "python -m pytest", "apt-get install -y jq"]) assert.equal(await last({ command }), hint, command);
+    assert.equal(await last({ envelope: ENVELOPE.WriteCapable }), "[envelope WriteCapable: no network; install_packages installs Python and npm packages]");
+    assert.equal(
+      await last({ taint: taintBy("mcp__qa__ask", ["outside_source"]) }),
+      "[envelope ExecuteLocal: no network; install_packages installs Python and npm packages; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
+    );
+    // Refused cases: no note where the tool would be refused or is not served, and none on success.
+    assert.equal(await last({ envelope: ENVELOPE.ReadOnly }), "[envelope ReadOnly: read-only workspace, no network]", "a ReadOnly turn's install_packages is refused");
+    assert.equal(
+      await last({ envelope: ENVELOPE.ReadOnly, held: { turn: 3, envelope: "WriteCapable", category: null, state: "denied", since: 1793768891.5 } }),
+      "[envelope ReadOnly: read-only workspace, no network; turn 3 asked for WriteCapable, and the approver denied it: the turn stays ReadOnly]",
+    );
+    assert.equal(await last({ installTool: null }), "[envelope ExecuteLocal: no network]", "without the registry hop nothing is named");
+    assert.equal((await run({ code: 0 })).mcpText, "out\n[exit 0]");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: in a held turn a failed command names the hold, and says to wait only while it is pending", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-held-turn-"));
   try {
@@ -1989,7 +2167,7 @@ test("describeClassification: each other way a turn ends up ReadOnly without a r
   assert.equal(says({ why: "failed" }), "turn 5: classification failed, so this turn is ReadOnly");
   assert.equal(
     says({ why: "unset" }),
-    "turn 5: no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
+    "turn 5: no turn classifier is set (GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE), so this turn is ReadOnly",
   );
   assert.equal(says({ why: "empty" }), "turn 5: the request had no text to classify, so this turn is ReadOnly");
   assert.equal(says({ why: "consult_veto" }), "turn 5: the prompt check vetoed what was asked, so this turn is ReadOnly");

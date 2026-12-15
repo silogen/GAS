@@ -6,10 +6,10 @@
 // catalog at AXIS_CATALOG, and the envelope policies, AXIS capabilities and
 // lease limits in AXIS_POLICY_DIR (shared/authority_manifest.js).
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 import { capabilitiesPath } from "./axis_capabilities.js";
-import { defaultCatalogPath } from "./catalog.js";
+import { catalogSchemaVersion, defaultCatalogPath } from "./catalog.js";
 import { ENVELOPE, policyDir, policyPathForEnvelope } from "./envelope_policy.js";
 import { leaseLimitsPath } from "./lease_limits.js";
 import { digestFile } from "./policy_digest.js";
@@ -60,6 +60,7 @@ export function buildManifest(env, { version, created_by, created_at = new Date(
     else if (!OPTIONAL_FILES.includes(name)) missing.push(`${name} (${path})`);
   }
   if (missing.length) throw new Error(`cannot sign: missing ${missing.join(", ")}`);
-  const manifest = { schema_version: 1, kind: MANIFEST_KIND, version, created_at, created_by, files };
+  const catalog = JSON.parse(readFileSync(authorityFilePaths(env).get("catalog"), "utf8"));
+  const manifest = { schema_version: catalogSchemaVersion(catalog), kind: MANIFEST_KIND, version, created_at, created_by, files };
   return `${JSON.stringify(manifest, null, 2)}\n`;
 }

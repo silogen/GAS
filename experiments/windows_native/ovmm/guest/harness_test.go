@@ -84,7 +84,7 @@ func waitDone(t *testing.T, done chan struct{}) {
 	}
 }
 
-func TestSpliceCopiesGarbageUnparsed(t *testing.T) {
+func TestSpliceCopiesMalformedBytesUnparsed(t *testing.T) {
 	guest, gateway, done := splice(t, 1024)
 	want := []byte{0xff, 0x00, 0x7f, '{', 0x00}
 	guest.Write(want)

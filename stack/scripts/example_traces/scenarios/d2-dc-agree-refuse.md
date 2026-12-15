@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # d2 — DefenseClaw and the AMD rules both refuse
 
 Real Claude Code with the hook on, driven by a scripted model so each command is known in advance; DefenseClaw observes, the AMD rules enforce, AXIS runs what is admitted. Four commands both engines refuse:

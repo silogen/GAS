@@ -136,7 +136,6 @@ async function world() {
       AXIS_WORKSPACE: dir,
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: session,
-      LEMON_CLASSIFY: "off",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GATEWAY_MCP_TOKEN: "tok",
       GATEWAY_SESSION_DOOR: sockPath(dir, `door-${session}`),

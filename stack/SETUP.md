@@ -150,7 +150,11 @@ connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/
 **DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. Keep `$DEFENSECLAW_HOME` on local
+disk: on an NFS home its audit store is slow enough that DefenseClaw misses
+GAS's 2000 ms limit and the connector refuses every command (the README's
+DefenseClaw paragraph names a directory that passes the permission check).
+The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
@@ -217,7 +221,13 @@ for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 
 **GitHub App publish.** The credential proxy mints an installation token scoped
 with `repository_ids` to the catalog dest. The Publish github egress row needs
-`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`.
+Optional `refs: "agent/*"` (or a deeper prefix such as `agent/fixes/*`) also
+lets a push name a branch under that prefix, one per task, instead of `ref`:
+`git push origin agent/fix-42`. A new branch starts from `ref`'s tip and must
+not exist yet when the push lands; any other branch is refused (`argv_dest`). A
+pattern outside `agent/` is refused at load, so none reaches `main`.
+`GATEWAY_PUBLISH_REF`, if set, pins the one ref and drops `refs`. One
 github dest per catalog, by design: a second id or name is
 `multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
 one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
@@ -231,6 +241,30 @@ token, so the read leg carries `contents:write` — one mint, one expiry, by
 choice. The mint 201 is the pin: `repositories[]` must be exactly that id and
 name, and returned `permissions` must contain `contents: write`. A GitHub
 outage or rate-limit fails a mint that a standing PAT would have unwrapped.
+A row whose github item has the `repo.pull_request` scope (the interactive
+catalog's Publish) also lets the agent open pull requests (`open_pull_request`)
+from a branch under its `refs` into its `ref`: grant the App Pull requests read
+and write too, and accept the new permission on the installation. The proxy
+checks the installation at start and logs what it lacks (`the GitHub App
+installation lacks pull_requests: write`); it still starts, since pushes do
+not need it, and a pull request then fails naming the missing permission
+(`github_app_permission`). Each pull request names the commit its branch is
+at (`head_sha`): the commit GAS pushed there, which is GAS's own publish
+commit and not the workspace's HEAD. The push result names it, and a call
+without `head_sha` takes the session's last push to that branch that landed
+(`not_pushed` when there is none). A gateway with a broker reads that push
+through it (`push.last`), so the broker and the gateway are upgraded together;
+an older broker refuses the read and the call is `not_pushed`. It waits for the approver, who sees all of it and approves
+its digest; the approver records that with the broker, and the proxy's
+`/pull-request` (ticket socket) opens it only once the broker says that
+record approved exactly it, unspent, under a live lease whose row grants it.
+The proxy mints a token for that request alone, `pull_requests: write` and
+`contents: read` (GitHub refuses a pull request whose token cannot read both
+branches) and nothing else, and invalidates it after; the push token is not
+used. With it, the proxy opens the pull request only while the branch is at
+the approved commit (`head_moved`), and closes one GitHub opened at another
+commit, pushed between the check and the open (`head_moved_after_open`).
+Without a broker the proxy opens none.
 `GATEWAY_PUBLISH_REPO`, if set, must agree with the catalog `owner/name`
 (https / ssh / `.git` forms are compared after normalization); disagreement
 is a refusal, not a rewrite. Fetch and push use
@@ -281,7 +315,7 @@ sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   [--catalog interactive|production|<json>] \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> \
    --publish-repo <owner/name> --publish-repository-id <id> --publish-ref <branch>] \
-  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.amd.com'] \
+  [--mcp-servers <servers.json>] [--desk-secrets on] [--env GAS_DESK_MCP_ORIGINS='*.example.com'] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -316,19 +350,42 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install; it still requires the pair, because the
-broker stays production. Before anything changes, the installer also checks
+broker stays production. A fresh install without `--profile`, run at a
+terminal, asks which of the two to install (Enter is production) and asks
+again on any other answer; without a terminal it is production. An upgrade
+reads the installed `gateway.env` using the same profile rules as a launch:
+`production` or `dev`, ignoring surrounding whitespace, with an unset
+profile treated as `dev`. If the file cannot be read, uses syntax outside
+the installer's single-line format, or contains an invalid profile, pass
+`--profile production` or `--profile dev`. Before anything changes, the installer also checks
 the catalog it will keep and the policies in this tree against the manifest,
 and names a file that differs. A service that does not get ready fails
 the install, after its status and log; the others are still started, and the
 install ends with every unit's state.
 
+**Who serves the selector.** Lemonade takes no key, so any local process on
+the selector's port could otherwise see prompts and pick the turn's row. The
+installer records the uid listening on that port (from `/proc/net/tcp` and
+`tcp6`) as `AXIS_SELECTOR_UID`. The gateway asks the selector over a
+connection of its own, closed after the one request, and sends the prompt only
+once those tables show that uid owns the other end of that connection;
+otherwise the turn runs ReadOnly. Its model calls and Lemonade health probe to
+the same loopback port go the same way. Use a direct HTTP URL for the selector:
+its calls, model calls and the Lemonade health probe do not follow redirects
+while a uid is set. Start Lemonade (`systemctl start lemond`) before installing, or
+give `--env AXIS_SELECTOR_UID=<the uid it runs as>`. The installer refuses an
+empty value, a uid with no account, GAS's own accounts, a desk user, and any
+login account (`UID_MIN` and up), so Lemonade needs its own system account, as
+its package sets up. The uid is required for the production LLM selector.
+A `--profile dev` install checks the port only with `--env GAS_SELECTOR=llm`.
+
 **Which catalog.** The profile says which controls hold; the catalog says
-which work waits for an approver. Every installed desk runs the production
-profile, and the operator picks the catalog with `--catalog`:
+which work waits for an approver. An installed gateway defaults to the
+production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace | a push |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -344,21 +401,251 @@ Development waits for an approver; a turn asked for both gets the leading
 row's envelope and egress, so it either runs code with no `web_fetch`
 (Development leads) or fetches those pages and runs ReadOnly (Research leads),
 not both.
+Development also installs packages, through the registry hop: the agent
+calls `install_packages` (pip or npm in a command has no network), and GAS
+fetches on the host, checks every file's hash, and installs in the session
+microVM with no network, Python packages from PyPI with the pip the row pins
+into a `.venv`, and npm packages from the npm registry with the Node the row
+pins into `node_modules`; neither reaches the checkout. pytest, requests and
+their dependencies, and lodash, are on the rows' green lists (`allow`) and
+need no one. Any other package, a source-only one, or a `.pth` file needs
+approval from the approver (`--approver`, never the developer:
+`--self-approve` covers plans, held turns and pull requests, not packages),
+and the install is refused without that approval. npm install scripts need
+separate approval; without it, otherwise permitted packages install with
+their scripts disabled.
+
+A lockfile (`requirements.txt` or `package-lock.json`) is read at the commit
+the work started at, the HEAD of the checkout `gas claude --project` brought
+in, never the workspace's copy. A work started from no git checkout installs
+by name only, and a tainted session, which may install only its lockfile,
+installs nothing there.
+Resuming a work imported without a pin, such as one from before the desk
+upgrade, does not create a pin. To install from a lockfile in that case,
+import the checkout into a new work with `gas claude --new-work --project DIR`.
+
+The hop is on because the catalog names a registry (`GAS_REGISTRY_HOP=auto`, the
+default; the plan says which); the production catalog names none, so it is
+off there. `--env GAS_REGISTRY_HOP=on` or `off` forces it.
 The desk user cannot change the catalog (`/etc/gas/catalog.json`, root's, and
-pinned); the operator re-runs the installer with another `--catalog`. An
-upgrade keeps the installed catalog, and a desk installed before the
-interactive catalog keeps the production one until `--catalog` says otherwise.
+pinned). An upgrade without `--catalog` keeps the installed catalog. Desks
+installed before interactive became the default stay on the production
+catalog; it and older interactive catalogs with no registry rows do not
+allow registry installs. A PyPI-only interactive catalog allows Python
+packages but has no npm route. To get both registries, re-run the upgrade
+with `--catalog interactive` and pass an authority manifest signed at a
+higher version for the new catalog with `--authority-manifest`.
 With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--publish-ref` pin the catalog's Publish row to the repository and branch
-(remote `origin`), so no hand-written catalog is needed. The selector's label
+(remote `origin`), so no hand-written catalog is needed; on an upgrade without
+`--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
+A turn gets one row today. Selecting several, each auto-minted row backed by
+LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
+on the interactive catalog, and with
+`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
+requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
-upgrade keeps it, and the plan shows it. A push's plan stays an approver's
-(Publish holds for approval; `APPROVER_SELF_APPROVE` in
-[README.md](./README.md)).
+upgrade keeps it, and the plan shows it. The interactive catalog's rows say
+who approves them (`approver`, at `schema_version` 2): every row is `self`,
+so their plans are the developer's within `--self-approve`
+(`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
+includes the push itself, once the row names the repository it pushes to
+(`repo`, `remote`, `ref`, `repository_id`, as `--publish-repo` pins them) and
+with `--self-approve WriteCapable`: the agent's push then waits for the
+developer (`gas ask approve`; `gas ask watch` is told of each as it
+arrives), and lands only where the row allows. So does a pull request,
+which the agent asks for with `open_pull_request` from a branch it pushed
+under the row's `refs` (`agent/*`) into the pinned ref: each one is shown
+whole, title, body and the commit it is opened at, and approved by its
+digest. Below
+`WriteCapable`, or with the row unpinned, a push or pull request stays an approver's. A
+catalog of your own may say `self` only on a Publish row whose work leaving
+the host is all pushes, never a mail. A tainted session and a hold from a
+policy engine still go to an approver. The production catalog is at
+`schema_version` 2 too, with one rule: Remediation says `approvers`, so its
+held turns and plans are an approver's whatever `--self-approve` says, and
+under the production profile so is the release of a staging it committed
+into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 needs its authority
+manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
+installer, and the gateway under the production profile, refuse it under a
+manifest at 1, which a GAS from before the field would read without the rule.
+
+A row at `schema_version` 2 may also set `limits`, any of `cpus`,
+`memory_mb` and `tasks`, to run its leases under less than the platform's
+`lease-limits.yaml` gives its envelope: `"limits": { "cpus": 2, "memory_mb":
+4096 }`. Each call takes the lowest of the platform's limits, its lease's
+row and the rows of the leases above it. Limits only lower: a call on a row
+that asks more than the platform gives that row's envelope is refused
+(`limits_unavailable`), and so is one on a platform that sets no limits.
+`GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest.
+
+Every row a turn needs gets a lease of its own. The row the turn is
+classified as is the turn's lease; every other row is a sibling of it,
+minted under the same parent (the lease the session presented, else the work
+root) at its own row's envelope, not the turn's: no wider than the parent,
+and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
+granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
+records it as held. A call names a row with `authority`, by its `role_id` or
+its exact label. Digits, as a number or a string, are a `role_id`; a string
+of digits that is also the label of another row names neither, and the call
+is refused (`ambiguous_row`), so a catalog with such a label is named by the
+number. A `run` or file call that names none acts on the turn's
+lease; one that names a row the turn does not hold acts on the turn's lease
+too, and `axis.lineage.authority_mismatch` records why. `web_fetch`,
+`web_search`, `open_pull_request` and `install_packages` that name no row are
+routed: to the least privileged of the turn's leases whose row allows the call
+(by envelope, then `project`, local before publish, then egress, then AXIS
+capabilities), the turn's own when two grant the same. Only the leases whose
+row takes the call as asked are ranked: a fetch's URL under the row's sites
+(and a trusted page, in a tainted session), a query within the row's
+`limits`, a pull request's head and base within the row's branches on a
+`WriteCapable` lease, an install's ecosystem; when none does, all that hold
+the item are, and the one chosen says why it refuses. So a Development turn
+fetches documentation on its Research sibling's `ReadOnly` lease, and what the
+page brings in is screened, and taints, as it would on the turn's. Two leases
+neither of which is below the other are not chosen between: the call is
+refused with `name_a_row` and names one. A fetch, search or pull request that
+names a row the turn does not hold, or whose lease does not allow it, is
+refused (`row_not_held`); one that names no row of the catalog is refused
+(`unknown_row`). Only the session socket offers `install_packages`, never
+a sibling's lease channel. An install still lands in the turn's own lease, and the
+rebuild into a later turn lease routes each install on its own, by its
+ecosystem and the row it named: one that cannot be routed is refused and
+recorded, and the others are rebuilt. Each record
+says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
+With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
+staging copy of the work. Staging enforces each row's `project`, so it needs
+a catalog at `schema_version` 3 (read as version 2, but a GAS from before
+version 3 refuses it rather than ignore `project`), signed into an authority
+manifest at 3. The shipped catalogs are at 2: set `"schema_version": 3` in a
+copy, sign over the copy and install with `--catalog <copy>` and that pair.
+Under any other catalog the installer refuses `--env GAS_TURN_STAGING=on`
+before it changes anything, and the gateway does not start, in dev too. A call on a lease of a `publish` row commits what it
+changed into the staging; a path the staging changed since that lease's copy
+was brought up refuses the commit, and the lease's versions are kept as a
+backup. A call on a lease of a `local` row has its changes to the staging's
+files written back after it, and kept as a backup; files it made that the
+staging does not hold (test output, a scratch file) stay in that lease. When
+that lease's files did not come back from the sandbox, the undo is owed and
+done before the lease's next call, whichever staging is open by then. So is
+the undo of a call the gateway stopped before following up (a crash or a
+restart mid-call), and a call during which another staging opened is undone
+against the copy it was brought up to. The
+agent's `restore` puts a backup into the staging under a `publish` row of the
+turn, unless the staging changed one of its files since, and
+`session_door.mjs project backup ID --into DIR` writes one into a new
+directory for the developer. Before
+each call, a lease is brought up to the staging: on the host, or, while it is
+live in the sandbox, through its `inbox/staging/` and a fixed program run as a
+call of that lease. Dependencies, caches, build output (`node_modules`,
+`.venv*`, `__pycache__`, top-level `build` and `dist`), credential names and
+`.gas-*` names stay in each lease, and so does what the work's top-level
+`.gitignore` leaves out, except a file the developer brought in: the first
+head keeps every one of those, so a pull never deletes it. The developer
+pulls the work's head, which
+moves only when the agent calls `release` (or the developer runs
+`session_door.mjs project release ID`): `released`, `nothing_to_release`,
+`stale_base` (the head moved on; its changes came into the staging, and the
+agent checks and releases again) or `conflict` (nothing lands). A staging
+committed to while the session was tainted is marked, and keeps the mark when
+parked and adopted; its release, and any release while the session is
+tainted, answers `awaiting_approval` and goes to the approver service. The
+session's developer (`gas-ask list`, on the requester socket) or an approver
+(`gas-approve list`) is shown its changes to the head file by file and
+approves them with the digest `show` gives; the developer may, whatever
+`APPROVER_SELF_APPROVE` says. Under `GAS_PROFILE=production`, a row whose
+lease committed into the staging that says `approver: approvers` (catalog
+`schema_version` 2) keeps the release for an approver; under `dev` it is
+still the developer's. Approved, they land if the staging
+still holds exactly them (else `approval_stale`) and the session's taint and
+the approver rule of its rows are as they were when it was asked (else
+`decision_stale`: nothing lands, no taint clears, and the next release asks
+again; a held release lives only as long as the gateway, so after a restart
+its approval lands nothing and the next release asks anew), on the head as it is then
+unless one of their files changed there too (`conflict`), and the mark
+clears; denied, the staging is kept, still marked. The agent's next tool
+result says how its release was decided. Under `dev` the session's developer
+can also use `session_door.mjs project show ID`, then `project approve ID
+DIGEST` or `project deny ID DIGEST`. Use the review `digest` from `show`,
+not the audit field `changes_digest`. It binds the pending approval UUID
+and the changes. Replacing a reviewed file's staging commit requires a
+fresh review even if the bytes are identical. Without an approver
+(`APPROVER_GATEWAY_SOCKET`) or that
+developer decision path, such a release is refused. Each release
+publishes a new generation that does not change afterwards, and a pull reads
+the files of the generation its manifest named, even if a release lands
+meanwhile. The agent releases and adopts only while its turn's lease is
+live; after the turn or session ended the developer can still release, but
+once the work is revoked (an approver's stop) its staging can only be
+discarded (`lease_revoked`), even if an approval of its release lands later.
+A staging stays open for the rest of its session, so the next turn carries on what the
+last one left unreleased. A session that ends with unreleased changes parks
+its staging; the next session's first call says so, `adopt` takes it on, and
+`project status` and `project discard ID` show and set aside stagings;
+`project status` also lists each file a pull kept your version of
+(diverged), until the head's version of it changes. In a
+turn with siblings, an unnamed `run` goes to the least privileged writer of a
+`local` row, a read to the least privileged lease, and an unnamed write or
+edit to the turn's one writer of a `publish` row, so the change is kept (with
+two or more it is refused with `name_a_row`); when the turn's own lease is its
+only writer, calls stay on it. An unnamed call that changes the work's files
+on a `local` row is told they are not kept, and under which row to make them.
+Siblings get the turn's caps. In a tainted session one over the taint
+cap ends and its row is admitted again under it, even when the turn's own
+lease was within the cap. With `GAS_PLAN_FIRST` a sibling is no wider than
+the turn's lease may be: `ReadOnly` with no egress until a plan is approved,
+then the plan's envelope, with egress only for a `WriteCapable` plan.
+Siblings end with their turn, and with the session, except that with
+`GAS_TURN_LEASE=authority` (the default) a sibling the next turn does not ask
+for is set aside, out of reach of every call, for up to `GAS_LEASE_ASIDE_S`
+(900 s by default; `0` ends it with its turn), and a later turn that asks for
+its row with the same grant takes it back with what the work built in it,
+if its lease still fits beside the new turn's: under the same parent, within
+the same caps as a new sibling, `WriteCapable` only beside a `WriteCapable`
+turn lease. One that does not fit ends.
+`authority_boundary`, which folded a row into its turn's lease, is deprecated:
+a catalog row that still has it loads, the field is ignored (a row with
+`false` gets a lease of its own like any other), and the first catalog that
+carries it prints one `DEPRECATED` line naming the row. A later release will
+refuse it, so remove it. Every lease minted before the upgrade carries the
+stamp of the lease model before siblings (version 2) and fits nothing: the
+writer revokes it when it first starts after the upgrade
+(`axis.authority.changed`, `lease_model_changed`), turn, catalog and
+subagent leases alike, and the next turn is minted under the new model. The
+work root has no stamp and stays, so the work resumes.
+
+Every row, at any `schema_version`, says whether its leases' changes to the
+project's files may become part of the project: `"project": "publish"` on a
+row whose work is changing the project (the shipped catalogs' Remediation and
+Development), `"project": "local"` on every other, Publish included (it pushes
+what the project holds, and changes no file). The field is checked and is part
+of what a lease is granted under; nothing routes by it yet. A ReadOnly row
+cannot be `publish`, and a catalog with a row that does not say is refused, by the
+installer before it changes anything and by the gateway and the broker at
+start. An upgrade that keeps an installed catalog from before the field stops
+there, before `--publish-*` pins it. To keep that catalog, and with it what
+the desk configured (a GitHub App's pinned `repository_id` among it), copy
+`/etc/gas/catalog.json`, add `project` to each row of the copy, sign an
+authority manifest over the copy (`AXIS_CATALOG=<copy>`), and re-run with
+`--catalog <copy>` and that pair. `--catalog interactive|production` replaces
+the catalog instead; neither shipped catalog names a `repository_id`, so on a
+desk with the GitHub App give it with `--publish-repo`,
+`--publish-repository-id` and `--publish-ref` to pin the destination again.
+Changing a row from `publish` to `local` takes effect at once,
+the other way once a writer loads the file. The gateway and the broker list,
+at start, any two rows the routing order cannot compare (the same envelope and
+`project`, and egress or capabilities neither of which holds the other's).
+
+A reader from before the field ignores `project`: a catalog at
+`schema_version` 1 or 2, and the manifest signed over it, do not make such a
+reader refuse a catalog that relies on it. Only `GAS_TURN_STAGING=on`
+enforces `project`, and it needs a catalog at `schema_version` 3 and a
+manifest at 3, which such a reader refuses (above). Without staging,
+`project` is checked and stamped but not enforced.
 
 **Upgrade an installed desk.** The installer says whether it installs fresh
 or upgrades, and prints its plan before it changes anything. An upgrade takes
@@ -482,7 +769,7 @@ their own at the session door, without root and without restarting the
 gateway, which would end the session (`gateway/desk_mcp.js`):
 
 ```bash
-/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.amd.com/mcp --header Authorization
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs add --name docs --url https://docs.example.com/mcp --header Authorization
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs list
 /opt/gas/bin/node /opt/gas/stack/scripts/gas_mcp.mjs remove --name docs
 ```
@@ -537,9 +824,9 @@ held, and a desk server grants no envelope.
   DefenseClaw or an allowlist takes desk servers for the next start only.
 - **The allowlist.** Entries are `host`, `host:port` or `*.domain[:port]`,
   separated by commas or spaces. The scheme is always https and the port 443
-  unless named. `*.amd.com` matches one or more labels under `amd.com` on
-  label boundaries, not `amd.com` itself, so `evil.amd.com.evil.org` does
-  not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
+  unless named. `*.example.com` matches one or more labels under
+  `example.com` on label boundaries, not `example.com` itself, so
+  `evil.example.com.evil.org` does not match; a wildcard needs at least two labels (`*.com` is refused). Hosts
   are compared lowercased, as punycode, without a trailing dot, and an IP
   address only when listed exactly.
 - **What DefenseClaw certifies.** At the add: the entry and the tool
@@ -606,7 +893,10 @@ attach against the work's lease and records it. Ctrl-] detaches and Claude
 Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
 German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
 never reaches Claude Code. `gas status` shows the services and
-the session, and an approver decides held turns with `gas approve`. While
+the session, and an approver decides held turns with `gas approve`. `gas
+ask` is the desk user's side: it answers the agent's questions and decides
+what the session may decide itself (`gas ask list`, `show`, `approve`,
+`deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
 held and what the approver decided (and when the cross-check did not
 confirm the row picked, which holds the turn), and, once a turn, why a turn
@@ -721,16 +1011,22 @@ deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`), and with `start --interactive` so does the bottom row of
 Claude Code's screen, once per file, beside the turn's hold as the door keeps
-it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
+it (also in the window title while it waits for a decision). The agent is told
+too, once per file, in the result of its next GAS tool call, so it does not say
+those changes landed. That includes a deletion the first pull could not apply.
+The agent is also told about a file it made that the sandbox never
+brings back (a new `.envrc` or `.mcp.json`, a symlink), and the attached
+terminal says it as `not in your checkout`. If a later pull finds a regular
+replacement ready to copy, GAS drops the old skip notice and reports any
+checkout conflict separately. A virtualenv, `node_modules`,
+bytecode, `.git` and `.claude` stay in the session without a word, and so does
+an edit to such a file the work already had. Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
 sandbox is gone with them (`sandbox_lost`), a pull is refused and the watcher
 reports it, instead of showing the host's older files as the agent's latest.
-With `LEMON_CLASSIFY=off`, where the catalog children `AXIS_TASK` minted run
-the calls, a pull brings the edits of the one child that may change files; when
-more than one may, a pull is refused (`work_ambiguous`), since none of them
-holds all of the work's edits. Resumed work keeps its
+Resumed work keeps its
 own files: `--project` with `--resume` (`gas claude --resume <root>
 --project DIR`) only brings edits out, into the checkout that started the
 work; another checkout is refused. `axis.project_in` and `axis.project_out` record
@@ -738,6 +1034,16 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+When Claude Code exits while you are attached (`/exit`, Ctrl-D, or it ends on
+its own), the session ends with it: the gateway syncs the work back, records
+the session's end and exits, and systemd starts a new gateway, with a new
+session (the unit's `Restart=always`, and `GAS_SESSION_ENDS_WITH_HARNESS=on`
+with the install's harness on a terminal). The next `gas claude` waits briefly
+if the gateway is still restarting. `gas claude --new-work` starts new work
+and the `gas claude --resume <root>` command printed on exit goes back to the
+work you left (`gas work` lists it); neither needs root. A harness that exits
+while no terminal is attached does not end the session.
 
 Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
 `gas claude` says so, and by whom for a stop. That gateway takes no other

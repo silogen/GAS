@@ -229,11 +229,18 @@ test("previous_response_id or conversation: history the provider keeps is refuse
 });
 
 test("a turn opens on the user's message, not on a handed-back output", async () => {
-  await withResponses({ LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" }, async ({ post, events }) => {
+  await withResponses({ GAS_SELECTOR: "keyword" }, async ({ post, events }) => {
     await post({ model: "gpt-5", input: prompt("run the unit tests") });
     await post({ model: "gpt-5", input: called() });
     await post({ model: "gpt-5", input: [...called(), { type: "message", role: "user", content: [{ type: "input_text", text: "now fix it" }] }] });
     assert.equal(events.filter((e) => e.event === "llm.turn_classified").length, 2);
+  });
+});
+
+test("a new turn is classified with nothing set to ask for it", async () => {
+  await withResponses({ GAS_SELECTOR: "keyword" }, async ({ post, events }) => {
+    await post({ model: "gpt-5", input: prompt("run the unit tests") });
+    assert.equal(events.filter((e) => e.event === "llm.turn_classified").length, 1);
   });
 });
 

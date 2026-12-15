@@ -25,7 +25,8 @@
 # status, so a failed run (a refused key, a crash) shows in that output only.
 #
 # Needs: npm ci in stack/; install_microvm.sh's artifacts in MICROVM_ARTIFACTS
-# (firecracker, vmlinux, rootfs.ext4, claude-harness); /dev/kvm; cargo; and a
+# (firecracker, vmlinux, rootfs.ext4, claude-harness); /dev/kvm; cargo, except
+# in a release, which brings the helper and axis-channel built; and a
 # model: Lemonade at LEMON_UPSTREAM (http://127.0.0.1:13305) with a model
 # loaded, or LEMON_FORCE_FRONTIER=1 with FRONTIER_UPSTREAM, FRONTIER_AUTH_HEADER
 # and FRONTIER_AUTH_KEY. With DefenseClaw among GAS_POLICY_ENGINES (the
@@ -54,8 +55,14 @@ case "${1:-}" in
   *) die "usage: run_vm_gateway.sh [--prompt \"<task>\"]" ;;
 esac
 
+# A release is this tree's prebuilt/, as env.sh decides; the helper and
+# axis-channel this script starts are this tree's too.
+PREBUILT=""
+[ -d "$STACK/../prebuilt" ] && PREBUILT="$(cd "$STACK/../prebuilt" && pwd)"
+{ [ -z "${GAS_PREBUILT:-}$PREBUILT" ] || { [ -n "${GAS_PREBUILT:-}" ] && [ -n "$PREBUILT" ] && [ "$GAS_PREBUILT" -ef "$PREBUILT" ]; }; } \
+  || die "GAS_PREBUILT is ${GAS_PREBUILT:-unset}, not this tree's (${PREBUILT:-none}): source $HALO/env.sh"
 command -v node >/dev/null || die "no node on PATH: source stack/platforms/halo/env.sh"
-command -v cargo >/dev/null || die "no cargo on PATH: source stack/platforms/halo/env.sh"
+[ -n "$PREBUILT" ] || command -v cargo >/dev/null || die "no cargo on PATH: source stack/platforms/halo/env.sh"
 [ -d "$STACK/node_modules/better-sqlite3" ] || die "no $STACK/node_modules: run npm ci in $STACK"
 if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
   die "/dev/kvm is not readable and writable by $(id -un) (the kvm group)"
@@ -87,10 +94,18 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
 esac
 
 SBX="$STACK/isolation_sandbox"
-echo "[vm-gateway] building sandbox-helper and axis-channel (cargo, incremental)" >&2
-cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper --bin axis-channel </dev/null
-BIN="$(cargo metadata --manifest-path "$SBX/Cargo.toml" --format-version 1 --no-deps \
-  | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>process.stdout.write(JSON.parse(s).target_directory))')/release"
+if [ -n "$PREBUILT" ]; then
+  # A release: the helper and axis-channel it was packed with, still unchanged.
+  . "$HALO/prebuilt.sh"
+  prebuilt_verify "$PREBUILT" || die "the release's sandbox-helper or axis-channel changed since it was packed"
+  BIN="$SBX/target/release"
+  echo "[vm-gateway] release: sandbox-helper and axis-channel from $BIN" >&2
+else
+  echo "[vm-gateway] building sandbox-helper and axis-channel (cargo, incremental)" >&2
+  cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper --bin axis-channel </dev/null
+  BIN="$(cargo metadata --manifest-path "$SBX/Cargo.toml" --format-version 1 --no-deps \
+    | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>process.stdout.write(JSON.parse(s).target_directory))')/release"
+fi
 
 if [ "${LEMON_FORCE_FRONTIER:-}" != 1 ]; then
   # Claude Code asks for a claude-* model, which Lemonade does not serve: the

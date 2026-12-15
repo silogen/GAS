@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +72,24 @@ test("a file is fetched into the cache once, checked against its sha256, and kep
     await assert.rejects(q.admit(wrong, { registry: registry() }), { reason: "hash_mismatch" });
     assert.ok(!existsSync(join(q.dirs.cache, "0".repeat(64))), "nothing is cached under a hash it does not have");
     assert.deepEqual(readdirSync(q.dirs.incoming), [], "and nothing is left behind");
+  });
+});
+
+test("a cached file that is not the one its sha256 names is refused and set aside, and the next install fetches it again", async () => {
+  await withQuarantine(async ({ idx, q }) => {
+    const pipPkg = pkg("pip", { name: "pip", version: "26.3", requiresDist: [] });
+    for (const [p, w] of [[pkg("demo"), WHEELS.demo], [pipPkg, WHEELS.pip]]) {
+      const first = await q.admit(p, { registry: registry() });
+      // The same name, version and dependencies, so only the hash tells them apart.
+      const changed = wheel(p.key, p.version, p.requiresDist, { files: [[`${p.key}/changed.py`, "x = 1\n"]] });
+      writeFileSync(first.path, changed.bytes);
+      await assert.rejects(q.admit(p, { registry: registry() }), { reason: "cache_mismatch" });
+      assert.ok(!existsSync(first.path), `${p.key}: the changed file is not left where the next install would take it`);
+      const again = await q.admit(p, { registry: registry() });
+      assert.equal(again.fetched, true, `${p.key}: the next install fetches the published file again`);
+      assert.equal(sha256Hex(readFileSync(again.path)), sha256Hex(w.bytes));
+    }
+    assert.equal(idx.calls.filter((u) => u.endsWith(WHEELS.pip.filename)).length, 2);
   });
 });
 

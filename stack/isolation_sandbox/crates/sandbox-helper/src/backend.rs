@@ -33,7 +33,7 @@ use tokio::{
 
 use crate::{
     config::{BackendConfig, FirecrackerConfig, HugePages, LocalDevConfig, OciConfig, Profile},
-    oci, sha256_file, HelperError,
+    oci, service::ServiceRoute, sha256_file, HelperError,
 };
 
 /// Guest path of the session workspace for microVM backends.
@@ -265,6 +265,16 @@ impl Backend {
         match self {
             Self::Firecracker { image, .. } | Self::Oci { image, .. } => image.clone(),
             Self::LocalDev { .. } => ImageRef::default(),
+        }
+    }
+
+    /// How this backend's services are reached; a container has no service port.
+    #[must_use]
+    pub(crate) const fn service_route(&self) -> Option<ServiceRoute> {
+        match self {
+            Self::Firecracker { .. } => Some(ServiceRoute::Vsock),
+            Self::LocalDev { .. } => Some(ServiceRoute::Local),
+            Self::Oci { .. } => None,
         }
     }
 

@@ -36,3 +36,7 @@ docs/
 # tests/lib/, so re-include them.
 !tests/lib/
 !tests/lib/*.sh
+
+# Developer journeys: a desk's contract and a run's evidence (tests/developer_journeys)
+tests/developer_journeys/desk.env
+gas-e2e-results/

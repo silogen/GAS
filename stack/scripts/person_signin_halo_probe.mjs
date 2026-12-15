@@ -140,7 +140,6 @@ async function serve(dir) {
         AXIS_SESSION: `ms-${name}-${process.pid}`,
         AXIS_WORKSPACE: dir,
         AXIS_STATE_ROOT: join(dir, "state"),
-        LEMON_CLASSIFY: "off",
         DEVICE_SAMPLE_INTERVAL_MS: "0",
         GATEWAY_MCP_TOKEN: TOKEN,
         GATEWAY_SESSION_DOOR: door,

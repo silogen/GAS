@@ -47,6 +47,7 @@ import {
   expectedOldFromParent,
   parseWorkspaceExport,
   publishDestFrom,
+  pushDestFor,
   publishRepoPath,
   pushGrantedSha,
   readExportFiles,
@@ -160,7 +161,7 @@ export function describeHold(held) {
 
 const READ_ONLY_WHY = {
   timed_out: "classification did not answer in time",
-  unset: "no turn classifier is set (LEMON_CLASSIFY_MODE, AXIS_JEV_REPLAY or JEV_LIVE)",
+  unset: "no turn classifier is set (GAS_SELECTOR, AXIS_JEV_REPLAY or JEV_LIVE)",
   empty: "the request had no text to classify",
   failed: "classification failed",
   consult_veto: "the prompt check vetoed what was asked",
@@ -278,8 +279,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint, held, classification = null }, outside = []) {
+function failedRunText(text, result, { envelope, taint, held, classification = null, installTool = null }, outside = []) {
   if (result?.code === 0) return text;
+  // Whatever the command was: its text says nothing reliable about why it
+  // failed. A ReadOnly turn's install_packages is refused, so it is not named.
+  const limit = installTool && envelope !== ENVELOPE.ReadOnly ? `${ENVELOPE_LIMIT[envelope]}; ${installTool} installs Python and npm packages` : ENVELOPE_LIMIT[envelope];
   const where = outside.length
     ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox${held ? ", and no approval changes that" : ""}: ` +
       "each call runs in this work's workspace, its current directory, and not in the harness's own working directory: " +
@@ -288,7 +292,7 @@ function failedRunText(text, result, { envelope, taint, held, classification = n
   // Waiting on the hold would not help a call that named such a path.
   if (outside.length) held = null;
   if (!envelope) return `${text}${where}`;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
+  return `${text}\n[envelope ${envelope}: ${limit}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
 }
 
 // The same inside the sandbox as outside it, so naming one is no host path.
@@ -404,6 +408,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   rulesDigest?: string | null,
  *   native?: { tool: string, toolUseId: string, argvSha256: string } | null,
  *   timeoutMs?: number | null,
+ *   installTool?: string | null,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
  *   A file tool call (file_tools.js) brings the argv the ledger records for it
@@ -423,6 +428,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   the exact command and the argv the helper will run (argvSha256,
  *   session_sandbox.js sandboxArgvDigest); without such a receipt nothing
  *   runs, and an export or a push is left to the run tool.
+ *   installTool is install_packages when the gateway serves it: a command
+ *   that fails outside a ReadOnly turn says that it installs Python and npm packages.
  */
 export async function handleRun({
   command,
@@ -455,6 +462,7 @@ export async function handleRun({
   rulesDigest = null,
   native = null,
   timeoutMs = null,
+  installTool = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const launch = harnessLaunchFromEnv(env);
@@ -970,7 +978,7 @@ export async function handleRun({
     return refuseEgress(hop.reason === "parse" ? "parse" : lease?.egress?.length ? "no_push_egress" : "no_egress");
   }
   if (hop.action === "inject") {
-    const dest = publishDestFrom(lease, env);
+    const dest = pushDestFor(publishDestFrom(lease, env), hop.parsed);
     const commandId = receipt?.command_id || `run:${identity.session}:${seq}`;
     const campaign_id = identity.lineage.campaign_id || lease?.lease_id;
     const repoDir = publishRepoPath(stateRoot, env);
@@ -1015,23 +1023,35 @@ export async function handleRun({
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
     const testSeam = Boolean(destFetch || egressForward);
     // Fetch only: the broker checks this run's frozen export and live writer.
-    const fetchIssued = await resolveApplyTicket(handle, env, {
-      issueTicket,
-      testSeam,
-      scope: { purpose: "fetch", command_id: commandId, campaign_id },
-    });
+    const fetchTicket = () =>
+      resolveApplyTicket(handle, env, {
+        issueTicket,
+        testSeam,
+        scope: { purpose: "fetch", command_id: commandId, campaign_id },
+      });
+    const fetchIssued = await fetchTicket();
     if (!fetchIssued.ok) {
       return refuseEgress(fetchIssued.reason === "no_proxy" || fetchIssued.reason === "no_ticket_sock" ? "no_credential" : null);
     }
     const proxyUrl = credentialProxyUrl(env) || undefined;
     const ticketSock = credentialTicketSock(env) || undefined;
+    // A ticket ends with its git call; a new branch's base fetch asks for another.
+    let unusedTicket = fetchIssued.ticket;
     const built = await buildPublishCommit({
       repoDir,
       dest,
       command_id: commandId,
       paths: frozen.manifest,
-      fetchDest: (ctx) =>
-        (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl, ticketSock }),
+      fetchDest: async (ctx) => {
+        let ticket = unusedTicket;
+        unusedTicket = null;
+        if (!ticket) {
+          const again = await fetchTicket();
+          if (!again.ok) return { code: 1, stdout: "", stderr: "no fetch ticket", stdoutRaw: "", stderrRaw: "no fetch ticket" };
+          ticket = again.ticket;
+        }
+        return (destFetch || githubFetchRef)(ticket, { ...ctx, proxyUrl, ticketSock });
+      },
       trailers: {
         "GAS-Command": commandId,
         "GAS-Publish-Lease": lease.lease_id,
@@ -1145,7 +1165,10 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result, { bodies: resultBodies }),
+      // The commit GAS built and pushed, not the workspace's HEAD: open_pull_request takes this one.
+      mcpText:
+        formatToolResult(result, { bodies: resultBodies }) +
+        (result.code === 0 ? `\n[GAS pushed commit ${grant.commit_sha} to ${grant.ref} on ${grant.repo}.]` : ""),
     };
   }
 
@@ -1212,6 +1235,6 @@ export async function handleRun({
     durable,
     receipt,
     outside,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder, outside),
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, { ...ranUnder, installTool }, outside),
   };
 }

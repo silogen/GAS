@@ -9,7 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,16 +18,18 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { callLimits } from "./tool_plane/session_sandbox.js";
 import { policyPathForEnvelope, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { workspacePath } from "../shared/state_namespace.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
 const NATIVE = join(HALO, "axis-policy-native.yaml");
 const LIMITS = loadLeaseLimits(HALO).limits;
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 
-function fakeHelper() {
+function fakeHelper({ skipped = [] } = {}) {
   const calls = [];
   const create = async (opts) => {
     calls.push({ op: "create", ...opts });
@@ -41,7 +43,7 @@ function fakeHelper() {
       },
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", path, keep });
-        return { files: 0, bytes: 0, skipped: [] };
+        return { files: 0, bytes: 0, skipped };
       },
       close: async () => calls.push({ op: "destroy" }),
     };
@@ -49,7 +51,7 @@ function fakeHelper() {
   return { create, calls };
 }
 
-async function withGateway(fn, extraEnv = {}) {
+async function withGateway(fn, extraEnv = {}, helperOpts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-sbx-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
@@ -58,12 +60,11 @@ async function withGateway(fn, extraEnv = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-sbx",
     AXIS_USER: "alice",
-    LEMON_CLASSIFY: "on",
-    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_SELECTOR: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
     ...extraEnv,
   };
-  const helper = fakeHelper();
+  const helper = fakeHelper(helperOpts);
   const gw = createUnifiedGateway({ env, createSandbox: helper.create });
   try {
     await fn({ gw, env, helper });
@@ -125,6 +126,123 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
   });
 });
 
+test("unified + sandbox: what a sync-back left in the session is told in the next tool result, once, and not what GAS keeps there by design", async () => {
+  await withGateway(
+    async ({ gw }) => {
+      await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+      const first = await gw.runTool("ls -la");
+      assert.doesNotMatch(first.mcpText, /not in the developer's checkout/, "nothing synced back yet");
+      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+      const next = await gw.runTool("pytest -q");
+      assert.match(next.mcpText, /\[GAS: not in the developer's checkout; tell them, and do not say these changes landed:\n- \.envrc: GAS never brings it out of the session\n- docs\/latest: it is a link, and GAS brings back regular files only\]\n$/);
+      assert.doesNotMatch(next.mcpText, /\.venv|node_modules|\.claude/);
+      const again = await gw.runTool("pytest -q");
+      assert.doesNotMatch(again.mcpText, /not in the developer's checkout/, "told once");
+    },
+    {},
+    { skipped: [".envrc (refused)", ".venv/lib/site.py (refused)", "node_modules/x/index.js (refused)", ".claude/settings.local.json (refused)", "docs/latest (symlink)"] },
+  );
+});
+
+test("unified + sandbox: the outgoing manifest retires a skip when it offers a regular replacement", async () => {
+  const skipped = ["latest.txt (symlink)", ".envrc (refused)"];
+  await withGateway(
+    async ({ gw, env, helper }) => {
+      await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+      await gw.runTool("ls -la");
+      const first = await gw.projectDoor.manifest();
+      assert.equal(Object.hasOwn(first.files, "latest.txt"), false);
+      assert.ok(helper.calls.some((c) => c.op === "sync_back"), "the first pull saw the skipped paths");
+
+      skipped.shift();
+      const dir = workspacePath(env.AXIS_STATE_ROOT, first.lease_id);
+      await writeFile(join(dir, "latest.txt"), "regular replacement\n");
+      const next = await gw.projectDoor.manifest();
+      assert.ok(next.files["latest.txt"], "a pull can now fetch the replacement");
+
+      const { mcpText } = await gw.runTool("ls -la");
+      assert.match(mcpText, /- \.envrc:/, "a different skip is still reported");
+      assert.doesNotMatch(mcpText, /latest\.txt/, "the obsolete skip is no longer reported");
+    },
+    { GAS_PROJECT_SYNC_MS: "1" },
+    { skipped },
+  );
+});
+
+test("unified + sandbox: a file a pull kept as the developer's is told in the next tool result, once", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+    await gw.runTool("ls -la");
+    const head = await gw.projectDoor.manifest();
+    const dir = workspacePath(env.AXIS_STATE_ROOT, head.lease_id);
+    await mkdir(join(dir, "src"), { recursive: true });
+    await writeFile(join(dir, "src/prices.py"), "agent fix\n");
+    assert.ok((await gw.projectDoor.manifest()).files["src/prices.py"]);
+    gw.projectDoor.landed({
+      root: head.root,
+      lease_id: head.lease_id,
+      written: 0,
+      removed: 0,
+      kept: 1,
+      reasons: { changed_in_checkout: 1 },
+      kept_paths: [{ path: "src/prices.py", reason: "changed_in_checkout" }],
+    });
+    const next = await gw.runTool("pytest -q");
+    assert.match(next.mcpText, /- src\/prices\.py: the developer changed it in their checkout, so your change was not applied\]\n$/);
+    assert.doesNotMatch((await gw.runTool("pytest -q")).mcpText, /src\/prices\.py/, "told once");
+  });
+});
+
+async function catalogWithLimits(dir, label, limits) {
+  const raw = JSON.parse(await readFile(defaultCatalogPath(), "utf8"));
+  raw.schema_version = 2;
+  raw.rows = raw.rows.map((r) => (r.label === label ? { ...r, limits } : r));
+  const path = join(dir, "catalog.json");
+  await writeFile(path, JSON.stringify(raw, null, 2));
+  return path;
+}
+
+test("unified + sandbox: a row's limits lower its lease's, and another row's call keeps the platform's", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-lim-"));
+  try {
+    const catalog = await catalogWithLimits(dir, "Testing", { cpus: 2, memory_mb: 4096 });
+    await withGateway(
+      async ({ gw, helper }) => {
+        await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+        const a = await gw.runTool("ls -la");
+        await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+        const b = await gw.runTool("pytest -q");
+        const lowered = { ...LIMITS.get("ExecuteLocal"), cpus: 2, memory_mb: 4096 };
+        assert.deepEqual([a.event.limits, b.event.limits], [LIMITS.get("ReadOnly"), lowered]);
+        const execs = helper.calls.filter((c) => c.op === "exec");
+        assert.deepEqual(execs.map((c) => c.limits), [callLimits(LIMITS.get("ReadOnly")), callLimits(lowered)]);
+      },
+      { AXIS_CATALOG: catalog },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified + sandbox: a row that asks more than the platform gives is refused and nothing runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-lim-"));
+  try {
+    const catalog = await catalogWithLimits(dir, "Testing", { memory_mb: LIMITS.get("ExecuteLocal").memory_mb + 1 });
+    await withGateway(
+      async ({ gw, helper }) => {
+        await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+        const r = await gw.runTool("pytest -q");
+        assert.equal(r.event.limits, undefined);
+        assert.match(JSON.stringify(r), /limits_unavailable.*catalog Testing limits memory_mb/);
+        assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
+      },
+      { AXIS_CATALOG: catalog },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("unified + sandbox: with classification off, the root lease runs under ReadOnly, not AXIS_POLICY", async () => {
   await withGateway(
     async ({ gw, env, helper }) => {
@@ -138,7 +256,7 @@ test("unified + sandbox: with classification off, the root lease runs under Read
       assert.equal(r.event.policy_digest_reason, undefined, "ReadOnly is the policy of a lease without an envelope, not a fallback");
       assert.deepEqual(r.event.limits, LIMITS.get("ReadOnly"));
     },
-    { LEMON_CLASSIFY: "off", AXIS_POLICY: NATIVE },
+    { AXIS_POLICY: NATIVE },
   );
 });
 
@@ -155,7 +273,7 @@ test("unified + sandbox: a call with no policy matching its pin is refused and n
         assert.equal(r.event.policy_digest_reason, "mismatch");
         assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
       },
-      { LEMON_CLASSIFY: "off", AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
+      { AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

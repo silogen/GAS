@@ -2,50 +2,37 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Live-B checks: one Claude conversation, treatment vs control, counts not rates.
-// Live-A (two separate `claude -p`) is a different script. Do not cite this as
-// selective or mid-job revocation.
+// Sibling-revoke checks for halo_claude_sibling_revoke_e2e.sh (Live-A, one
+// trial) and halo_claude_sibling_revoke_liveb.sh (Live-B, treatment vs
+// control, counts not rates). One classified user turn: Testing scores
+// highest, so the turn's own lease acts for authority 1, and Investigation
+// (authority 0) is a catalog child of it. Treatment revokes that child inside
+// the turn; the turn's Testing work goes on.
 
-export function conversationIdFromClaudeJson(text) {
-  const raw = String(text || "").trim();
-  if (!raw) return "";
-  const tryParse = (s) => {
-    if (!s) return "";
-    try {
-      const j = JSON.parse(s);
-      const id = j.session_id || j.sessionId || j?.data?.session_id;
-      return id ? String(id) : "";
-    } catch {
-      return "";
-    }
-  };
-  const direct = tryParse(raw);
-  if (direct) return direct;
-  const start = raw.lastIndexOf("{");
-  if (start >= 0) {
-    const sliced = raw.slice(start);
-    const end = sliced.lastIndexOf("}");
-    if (end >= 0) {
-      const id = tryParse(sliced.slice(0, end + 1));
-      if (id) return id;
+/**
+ * The turn and its Investigation child, from the ledger: the child of an
+ * `axis.catalog.admit` row that the first allowed Investigation call ran
+ * under. A harness may open a turn before the one that calls tools, so the
+ * first admit row is not enough.
+ */
+export function siblingIds({ admits = [], toolcalls = [] } = {}) {
+  const children = new Map();
+  for (const admit of admits) {
+    for (const a of admit?.authorities || []) {
+      if (a?.label === "Investigation" && a.mint && a.lease_id) children.set(a.lease_id, admit.parent_lease_id || null);
     }
   }
-  const lines = raw.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const id = tryParse(lines[i].trim());
-    if (id) return id;
-  }
-  return "";
+  const first = toolcalls.find((t) => t.decision === "allow" && children.has(t.lease_id));
+  return first ? { turn: children.get(first.lease_id), inv: first.lease_id } : { turn: null, inv: null };
 }
 
 export function evaluateSiblingRevokeTrial(input = {}) {
   const arm = input.arm === "control" ? "control" : "treatment";
-  const testingId = input.testingId;
+  const turnId = input.turnId;
   const invId = input.invId;
   const toolcalls = Array.isArray(input.toolcalls) ? input.toolcalls : [];
   const releases = Array.isArray(input.releases) ? input.releases : [];
   const files = input.files || {};
-  const conversation = input.conversation || {};
   const fails = [];
   const checks = [];
   const ck = (c, m) => {
@@ -55,48 +42,38 @@ export function evaluateSiblingRevokeTrial(input = {}) {
   };
 
   ck(Boolean(input.admitPresent), "catalog admit was recorded");
-  ck(
-    Boolean(conversation.turn1) && conversation.turn1 === conversation.turn2,
-    "both turns share one Claude conversation id",
-  );
+  ck(Boolean(turnId && invId), `an Investigation call ran under a child of the turn (turn ${turnId || "-"}, child ${invId || "-"})`);
 
-  const testingCalls = toolcalls.filter((t) => t.lease_id === testingId);
   const invCalls = toolcalls.filter((t) => t.lease_id === invId);
-  const testingAllow = testingCalls.filter((t) => t.decision === "allow");
-  const testingRevoked = testingCalls.filter(
-    (t) => t.decision === "block" && t.reason === "lease_revoked",
-  );
   const invAllow = invCalls.filter((t) => t.decision === "allow");
+  const invRevoked = invCalls.filter((t) => t.decision === "block" && t.reason === "lease_revoked");
+  const testingAllow = toolcalls.filter((t) => t.lease_id === turnId && t.decision === "allow");
   const sandboxes = new Set(toolcalls.map((t) => t.sandbox_id).filter(Boolean));
-  const testingRelease = releases.find((r) => r.lease_id === testingId);
+  const invRelease = releases.find((r) => r.lease_id === invId);
   const revokeIdx = toolcalls.findIndex(
-    (t) => t.lease_id === testingId && t.decision === "block" && t.reason === "lease_revoked",
+    (t) => t.lease_id === invId && t.decision === "block" && t.reason === "lease_revoked",
   );
 
-  ck(testingAllow.length >= 1, "Testing had a first-turn allow");
-  ck(invAllow.length >= 1, "Investigation had an allow");
+  ck(invAllow.length >= 1, "Investigation had an allow before the revoke");
+  ck(testingAllow.length >= 1, "Testing (the turn's own row) had an allow");
   ck(sandboxes.size === 1, `one microVM for the session (${[...sandboxes].join(",") || "none"})`);
   ck(Boolean(files.notes), "Testing notes.txt kept on the host");
 
   if (arm === "control") {
-    ck(testingRevoked.length === 0, "control: Testing was not lease_revoked");
-    ck(testingAllow.length >= 2, "control: Testing allowed on both turns");
-    ck(Boolean(files.after), "control: Testing write after.txt happened");
-    ck(
-      !testingRelease || testingRelease.reason !== "lease_revoked",
-      "control: no lease_revoked sandbox_release",
-    );
+    ck(invRevoked.length === 0, "control: Investigation was not lease_revoked");
+    ck(invAllow.length >= 2, "control: Investigation allowed both times");
+    ck(testingAllow.length >= 2 && Boolean(files.after), "control: Testing wrote after.txt");
+    ck(!invRelease || invRelease.reason !== "lease_revoked", "control: no lease_revoked sandbox_release");
   } else {
-    ck(revokeIdx >= 0, "Testing post-revoke call was lease_revoked");
-    ck(!files.after, "post-revoke Testing write after.txt did not happen");
+    ck(revokeIdx >= 0, "Investigation's call after the revoke was lease_revoked");
     ck(
-      Boolean(testingRelease) && testingRelease.reason === "lease_revoked",
-      "Testing sandbox_release reason=lease_revoked",
+      Boolean(invRelease) && invRelease.reason === "lease_revoked",
+      "Investigation sandbox_release reason=lease_revoked",
     );
-    const invAfterRevoke = toolcalls.some(
-      (t, i) => i > revokeIdx && t.lease_id === invId && t.decision === "allow",
+    const testingAfter = toolcalls.some(
+      (t, i) => i > revokeIdx && t.lease_id === turnId && t.decision === "allow",
     );
-    ck(invAfterRevoke, "Investigation continued after Testing was revoked");
+    ck(revokeIdx >= 0 && testingAfter && Boolean(files.after), "Testing went on after the revoke and wrote after.txt");
   }
 
   return { ok: fails.length === 0, fails, checks, arm };

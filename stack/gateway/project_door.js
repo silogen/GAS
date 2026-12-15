@@ -5,7 +5,8 @@
 // The gateway's side of a developer's checkout (GAS #103, shared/project_tree.js),
 // reached only through the session door by the account that started the session.
 //
-//   receive(stream)  the checkout's files, into the work-root's directory, once:
+//   receive(stream)  the checkout's files, into the work-root's directory, once
+//                    (then onReceived(work, dir): the registry hop pins the work):
 //                    refused (409) without bound work, after a turn's lease was
 //                    seeded (work_started), or when the directory holds files
 //                    (work_not_empty). Written to a directory beside the state
@@ -22,33 +23,40 @@
 //                    reports why, instead of passing the host's older files
 //                    off as the agent's latest.
 //   send(paths, out) those files from the head, as frames.
-//                    Both are refused (409, work_ambiguous) while `outRefused()`
-//                    names a reason: with LEMON_CLASSIFY=off, more than one of
-//                    the session's catalog children may change files, so its
-//                    edits have no one head. And refused (409, work_tainted)
-//                    while `outTainted()` names one: a session changed the
-//                    work's files after it read outside content, and no
-//                    approver has cleared that taint (shared/work_taint.js).
+//                    Both are refused (409, work_tainted) while `outTainted()`
+//                    names a reason: a session changed the work's files after
+//                    it read outside content, and no approver has cleared that
+//                    taint (shared/work_taint.js).
 //   changes(base)    what a pull would bring that differs from lease `base`:
 //                    the list, a clipped diff and a digest (work_changes.js),
 //                    for the approver deciding on that taint, so not refused for it.
 //   landed(receipt)  what one pull did in the checkout, as the client reports
 //                    it (counts and digests): recorded, axis.project_landed.
+//                    The files it kept (`kept_paths` [{ path, reason }]) go
+//                    to `onKept`, so the model is told they did not land.
+//                    Only paths the work offered or took in initially count.
 //
 // The head is the lease the work's next turn would be seeded from
-// (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
+// (tool_plane/workspace_seed.js): the head pointer, else the work-root.
+// With GAS_TURN_STAGING=on, once the work has a staged head (`stagedHead`,
+// gateway/staging_plane.js), it is that head, which only a release moves:
+// the manifest names the work-root as its lease_id and adds the head's
+// generation, a send of that generation reads its files by content (never a
+// tree a later release changes), and a receive is refused (work_started). Each
 // receive, send and receipt is recorded (axis.project_in, axis.project_out,
 // axis.project_landed) with counts and digests of names, sizes and hashes,
 // never content.
 
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { safeLeaseId, workspacePath } from "../shared/state_namespace.js";
 import {
   LANDED_REASONS,
   LEASE_OWN,
+  credentialName,
   fileFactsAsync,
   inPlaceSink,
   mayLeaveWork,
@@ -83,18 +91,27 @@ export class ProjectRefused extends Error {
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
  *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number,
- *   outRefused?: () => string | null, outTainted?: () => string | null }} opts
+ *   outTainted?: () => string | null,
+ *   onOffered?: (files: Record<string, { sha256: string, size: number, exec: boolean }>) => void,
+ *   onKept?: (kept: { path: string, reason: string }[]) => void,
+ *   onReceived?: (work: string, dir: string) => void,
+ *   stagedHead?: ((work: string) => { generation: number, files: Record<string, { sha256: string, size: number, exec: boolean }>,
+ *     at: (generation: number) => Record<string, { sha256: string, size: number, exec: boolean }> | null,
+ *     objectPath: (sha256: string) => string } | null) | null }} opts
  */
 export function createProjectDoor({
   stateRoot,
   identity,
   executor = null,
   record = () => {},
+  onOffered = () => {},
+  onKept = () => {},
   log = () => {},
   env = process.env,
   now = Date.now,
-  outRefused = () => null,
   outTainted = () => null,
+  onReceived = () => {},
+  stagedHead = null,
 }) {
   const root = resolve(stateRoot);
   const maxBytes = intFromEnv(env.GAS_PROJECT_MAX_BYTES, DEFAULT_MAX_BYTES);
@@ -105,6 +122,13 @@ export function createProjectDoor({
   let lastSync = { lease: null, at: 0, failed: Promise.resolve(null) };
   // Hashes of head files by name, size, mtime and inode: a poll rehashes only what changed.
   const facts = new Map();
+  // Every path a manifest of the work offered, whatever its head lease: a
+  // pull keeps only those (and removals of those), so a receipt names no other.
+  const offered = new Map();
+  // The initial checkout is also the client's baseline. Keep its eligible
+  // names separately: a path can be deleted before the first outgoing manifest.
+  // After restart, recover the names from the original work tree, not the head.
+  const imported = new Map();
 
   function workRoot() {
     if (!identity.lineageBound) return null;
@@ -125,21 +149,36 @@ export function createProjectDoor({
 
   function needOut() {
     const work = need();
-    const why = outRefused();
-    if (why) throw new ProjectRefused("work_ambiguous", why);
     const tainted = outTainted();
     if (tainted) throw new ProjectRefused("work_tainted", tainted);
     return work;
   }
 
+  /** The staged head's manifest a send reads: of `generation`, the one the
+   *  pull's manifest named, else the head's now. Null without a staged head. */
+  function stagedFiles(work, generation) {
+    const staged = stagedHead?.(work);
+    if (!staged) return null;
+    if (generation === undefined || generation === null) return staged;
+    const files = staged.at(generation);
+    if (!files) throw new ProjectRefused("generation_gone", `the work's head has no generation ${generation}`);
+    return { ...staged, generation, files };
+  }
+
+  /** Before a send answers: refused as the send would be. */
+  function outReady({ generation } = {}) {
+    stagedFiles(needOut(), generation);
+  }
+
   async function receive(readable) {
     const work = need();
-    if (headOf(work) !== work || executor?.holds?.(work)) throw new ProjectRefused("work_started", "a turn of this work already started from its files");
+    if (headOf(work) !== work || executor?.holds?.(work) || stagedHead?.(work)) throw new ProjectRefused("work_started", "a turn of this work already started from its files");
     const dir = workspacePath(root, work);
     if (!holdsNoWork(dir)) throw new ProjectRefused("work_not_empty", "the work already has files");
     const staging = join(`${root}.project`, `${work}-${randomBytes(4).toString("hex")}`);
     mkdirSync(staging, { recursive: true, mode: 0o700 });
     const skipped = [];
+    const paths = new Set();
     try {
       const got = await readFrames(readable, {
         maxBytes,
@@ -149,16 +188,27 @@ export function createProjectDoor({
             skipped.push(`${path} (the gateway's own name)`);
             return null;
           }
-          return inPlaceSink(staging, path, { exec, onDone: () => {} });
+          return inPlaceSink(staging, path, {
+            exec,
+            onDone: () => {
+              if (mayLeaveWork(path)) paths.add(path);
+            },
+          });
         },
       });
       if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
       mkdirSync(dir, { recursive: true });
       for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
+      imported.set(work, { paths });
       const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
       record("in", result);
+      try {
+        onReceived(work, dir);
+      } catch (e) {
+        log("project in: after receiving:", e?.message || e);
+      }
       return result;
     } finally {
       rmSync(staging, { recursive: true, force: true });
@@ -195,15 +245,59 @@ export function createProjectDoor({
     return lease;
   }
 
+  function recoverImport(work) {
+    const saved = imported.get(work);
+    if (saved) return saved.ready;
+    const state = { paths: new Set(), ready: null };
+    imported.set(work, state);
+    state.ready = (async () => {
+      try {
+        const dir = workspacePath(root, work);
+        const stat = await lstat(dir).catch((e) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        });
+        if (!stat?.isDirectory()) return;
+        const { files } = await scanTreeAsync(dir, {
+          keep: (rel, isDir) => mayLeaveWork(rel) && !credentialName(rel, { isDir }),
+          skipTop: LEASE_OWN,
+          facts: false,
+        });
+        for (const path of files.keys()) {
+          if (state.paths.size >= maxFiles) break;
+          state.paths.add(path);
+        }
+      } catch (e) {
+        // A path may have changed during the scan. Retry on the next manifest.
+        if (imported.get(work) === state) imported.delete(work);
+        if (e.code !== "ENOENT") log(`project: could not recover the initial paths for ${work} (${e.code ?? "unknown error"})`);
+      } finally {
+        state.ready = null;
+      }
+    })();
+    return state.ready;
+  }
+
   // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
     const work = needOut();
+    const staged = stagedHead?.(work);
+    if (staged) {
+      await recoverImport(work);
+      const files = Object.fromEntries(Object.entries(staged.files).filter(([rel]) => mayLeaveWork(rel)));
+      const paths = offered.get(work) ?? new Set();
+      for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+      offered.set(work, paths);
+      onOffered(files);
+      return { root: work, lease_id: work, generation: staged.generation, files };
+    }
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
+    if (lease !== work) await recoverImport(work);
     const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
-    for (const [rel, { size, mtimeMs, ino }] of listed.files) {
+    for (const [rel, { size, mtimeMs, ino, exec }] of listed.files) {
       const key = `${lease}\0${rel}`;
       const stamp = `${size}:${mtimeMs}:${ino}`;
       let f = facts.get(key);
@@ -214,9 +308,13 @@ export function createProjectDoor({
         facts.set(key, f);
       }
       seen.add(key);
-      files[rel] = { sha256: f.sha256, size: f.size, exec: f.exec };
+      files[rel] = { sha256: f.sha256, size: f.size, exec };
     }
     for (const key of facts.keys()) if (!seen.has(key)) facts.delete(key);
+    const paths = offered.get(work) ?? new Set();
+    for (const rel of Object.keys(files)) if (paths.size < maxFiles) paths.add(rel);
+    offered.set(work, paths);
+    onOffered(files);
     return { root: work, lease_id: lease, files };
   }
 
@@ -232,11 +330,13 @@ export function createProjectDoor({
     return workChanges({ baseDir: workspacePath(root, from), headDir: workspacePath(root, lease), baseLease: from, headLease: lease });
   }
 
-  async function send(paths, out) {
+  async function send(paths, out, { generation } = {}) {
     const work = needOut();
-    const lease = headOf(work);
-    const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p));
-    const sent = await writeFrames(out, workspacePath(root, lease), rels);
+    const staged = stagedFiles(work, generation);
+    const lease = staged ? work : headOf(work);
+    const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p) && (!staged || Object.hasOwn(staged.files, p)));
+    const from = staged ? (rel) => ({ path: staged.objectPath(staged.files[rel].sha256), exec: Boolean(staged.files[rel].exec) }) : null;
+    const sent = await writeFrames(out, staged ? null : workspacePath(root, lease), rels, { from });
     if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
     return sent;
   }
@@ -261,6 +361,14 @@ export function createProjectDoor({
       if (!LANDED_REASONS.includes(reason)) bad(`unknown reason ${reason}`);
       count(n);
     }
+    const keptPaths = receipt.kept_paths ?? [];
+    if (!Array.isArray(keptPaths) || keptPaths.length > count(receipt.kept)) bad("kept_paths is not a list of at most kept");
+    const paths = offered.get(work);
+    const initial = imported.get(work)?.paths;
+    const kept = keptPaths.filter(
+      (k) => k && typeof k.path === "string" && LANDED_REASONS.includes(k.reason) &&
+        mayLeaveWork(k.path) && (paths?.has(k.path) || initial?.has(k.path)),
+    );
     const fields = {
       lease_id: lease,
       written: count(receipt.written),
@@ -272,8 +380,9 @@ export function createProjectDoor({
       kept_digest: digest(receipt.kept_digest ?? null),
     };
     record("landed", fields);
+    if (kept.length) onKept(kept.map(({ path, reason }) => ({ path, reason })));
     return { ok: true };
   }
 
-  return { receive, manifest, changes, send, landed, workRoot, headOf, outReady: needOut };
+  return { receive, manifest, changes, send, landed, workRoot, headOf, outReady };
 }

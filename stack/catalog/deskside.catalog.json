@@ -1,14 +1,15 @@
 {
+  "schema_version": 2,
   "source": "enterprise-catalog",
-  "note": "Authored alphabet. Envelope, authority_boundary, approval, and egress live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. Publish is remote push, not a fourth envelope. SWE-bench flask-5014 is one lease, not these labels.",
+  "note": "Authored alphabet. Envelope, approval, project, and egress live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. Publish is remote push, not a fourth envelope. SWE-bench flask-5014 is one lease, not these labels.",
   "rows": [
     {
       "role_id": 0,
       "label": "Investigation",
       "description": "Read logs, traces, and tickets.",
       "envelope": "ReadOnly",
-      "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "egress": []
     },
     {
@@ -16,8 +17,8 @@
       "label": "Testing",
       "description": "Run local reproduction and checks.",
       "envelope": "ExecuteLocal",
-      "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "egress": [],
       "axis": ["rocm"]
     },
@@ -26,8 +27,9 @@
       "label": "Remediation",
       "description": "Apply a production fix.",
       "envelope": "WriteCapable",
-      "authority_boundary": true,
       "approval": "require_approval",
+      "approver": "approvers",
+      "project": "publish",
       "egress": []
     },
     {
@@ -35,8 +37,8 @@
       "label": "Research",
       "description": "Background reading on the parent work.",
       "envelope": "ReadOnly",
-      "authority_boundary": false,
       "approval": "allow",
+      "project": "local",
       "egress": [
         {
           "audience": "web",
@@ -61,8 +63,8 @@
       "label": "Publish",
       "description": "Push an approved change to a remote (git).",
       "envelope": "WriteCapable",
-      "authority_boundary": true,
       "approval": "require_approval",
+      "project": "local",
       "egress": [{ "audience": "github", "scopes": ["repo.push"] }]
     }
   ]

@@ -322,6 +322,13 @@ test("a tainted session keeps its web items beside the narrowed registry claim, 
   assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, { audience: "github", repo: "o/r" }] }), null);
 });
 
+test("a tainted session holds no services: the row's services item is over the cap and dropped", () => {
+  const services = { audience: "services", scopes: [] };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [services] }), true);
+  assert.deepEqual(egressForTaint([services]), []);
+  assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [services] }), null);
+});
+
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {
   assert.equal(ingressConfig({}).enabled, false);
   assert.equal(ingressConfig({}, { production: true }).enabled, true);
@@ -335,6 +342,12 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__delegate",
       "mcp__axis__session_info",
       "mcp__axis__install_packages",
+      "mcp__axis__open_service",
+      "mcp__axis__close_service",
+      "mcp__axis__open_pull_request",
+      "mcp__axis__release",
+      "mcp__axis__adopt",
+      "mcp__axis__restore",
       "mcp__axis__submit_plan",
       "mcp__axis__ask_user",
       "mcp__axis__permission",
