@@ -77,8 +77,8 @@ function catalogFor(web) {
   return {
     source: "test",
     rows: [
-      { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", authority_boundary: true, project: "local", approval: "allow", egress: [] },
-      { role_id: 1, label: "Research", description: "Background reading.", envelope: "ReadOnly", authority_boundary: false, project: "local", approval: "allow", egress: web ? [web] : [] },
+      { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
+      { role_id: 1, label: "Research", description: "Background reading.", envelope: "ReadOnly", project: "local", approval: "allow", egress: web ? [web] : [] },
     ],
   };
 }

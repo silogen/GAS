@@ -197,7 +197,6 @@ test("two picks that differ only in project: the turn gets the local one, whiche
 test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
   const cases = [
     ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" }] }],
-    ["no authority boundary", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false }],
     ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
     ["publishes to the project, where the other has the GPU", { envelope: "ExecuteLocal", approval: "allow" }],
     ["held for approval", {}],
@@ -216,20 +215,6 @@ test("labels whose grants differ otherwise still drop the turn to ReadOnly", asy
   assert.equal((await crossChecked(same, "Testing", "Remediation")).jev.cross_check.granted, "Testing");
   const { jev } = await crossChecked(catalog, "Testing", "Investigation");
   assert.equal(jev.cross_check.granted, null, "a ReadOnly label from LAYA is not a grant to switch to");
-});
-
-test("two rows without an authority boundary still drop the turn to ReadOnly", async () => {
-  const cat = catalogWith({
-    Testing: { authority_boundary: false },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false },
-  });
-  for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
-    const { jev, envelope } = await crossChecked(cat, model, laya);
-    assert.equal(jev.cross_check.granted, null, `${model} against ${laya}`);
-    assert.equal(envelope, "ReadOnly", `${model} against ${laya}`);
-  }
-  const { jev } = await crossChecked(cat, "Testing", "Testing");
-  assert.equal(jev.cross_check.granted, "Testing", "the same label from both stands, as before");
 });
 
 test("ReadOnly and approval-gated picks skip the cross-check; AXIS_SELECTOR_CROSSCHECK=off skips it in dev", async () => {

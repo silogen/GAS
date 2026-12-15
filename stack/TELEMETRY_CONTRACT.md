@@ -479,7 +479,7 @@ its rows as the copy the model was shown.
 ```
 
 `reason` is one of: `omitted`, `not_integer`, `out_of_range`,
-`unknown_catalog_row`, `not_minted`, `catalog_require_approval`, `folded`,
+`unknown_catalog_row`, `not_minted`, `catalog_require_approval`,
 `none_active`.
 
 ### 3.3.3 `axis.lineage.principal_mismatch`
@@ -585,7 +585,11 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress).
+the turn and its siblings were already within the cap (ExecuteLocal or
+narrower, no egress). When only siblings were over it, `from` and `to` are
+`null` and `siblings` lists each that ended: `from` (its lease), `label`,
+and `to` (the lease its row was admitted again with under the cap, or
+`null`).
 The retire keeps a lease of the turn that froze an export, as the turn's end
 does (§3.16): `narrowed.kept` names those, and is absent when nothing was
 kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
@@ -970,12 +974,21 @@ closed it) and `github_app_permission` (the installation lacks
 ### 3.10 `axis.catalog.admit`
 
 Turn admission of catalog roles (`tool_plane/catalog_session.js`): which roles
-the selector proposed for a user turn and what the broker minted for them under
-the turn's lease. A session is never admitted at its start.
-`parent_lease_id` (the lease the children hang off), `campaign_id`,
-`task_digest`, `task_source`, `jev_source`, `replay`, `live`, and
-`authorities`, one per role: `role_id`, `label`, `action`, `mint`, `lease_id`
-(the child, or null), `envelope`, `reason`. Never the task text.
+the selector proposed for a user turn and what the broker minted for them.
+Every row a turn needs gets one lease. The turn's own row is the turn lease;
+every other row is a sibling of it, minted under the same parent at its own
+row's envelope: no wider than the parent, and `WriteCapable` only beside a
+`WriteCapable` turn lease, which an approver granted (`not_a_sibling`
+otherwise). A session is never admitted at its start. `parent_lease_id` (the
+lease the siblings hang off: the presented lease, else the work root),
+`turn_lease_id`, `campaign_id`, `task_digest`, `task_source`, `jev_source`,
+`replay`, `live`, `authorities`, one per role that is not waiting for
+approval: `role_id`, `label`, `action`, `mint`, `lease_id` (the turn lease
+for the turn's row, with `turn_row: true`; the sibling; or null), `envelope`,
+`reason` (`plan_first` for a sibling wider than a plan-first turn's lease
+may be, §3.5 for the taint cap), and `kept_from` (the turn whose sibling a
+later turn took back, §3.16), and `held`, one per row waiting for approval: `role_id`, `label`,
+`reason`. A held row has no lease. Never the task text.
 
 ### 3.11 `axis.lineage.authority_mismatch`
 
@@ -1153,9 +1166,11 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.authority.changed`:** the ledger's writer revoked a lease because
   it no longer fits what is in force (§17, lease stamp). `lease_id`,
   `campaign_id`, `lease_epoch` (unchanged: a revoke does not bump it),
-  `reason` (`row_removed` \| `no_authority_boundary` \| `approval_required`
+  `reason` (`lease_model_changed` \| `row_removed` \| `approval_required`
   \| `envelope_narrowed` \| `egress_narrowed` \| `axis_narrowed` \|
-  `tools_added`), `kind` and `label` (the stamp's), `granted` (the row
+  `tools_added`; `lease_model_changed` is a lease minted under the lease
+  model before siblings, stamp version 2, with `changed`
+  `{field: "stamp", granted: 2, current: 3}`), `kind` and `label` (the stamp's), `granted` (the row
   version the lease was minted under) and `current` (that row's version in
   force now, null once removed), `catalog` (the digest of the catalog file in
   force), `changed` (`{field, granted, current}`: the field that no longer
@@ -1299,8 +1314,15 @@ the door opened is the broker's `axis.terminal.attach` (§3.14).
 ### 3.16 `axis.turn_end` (unified gateway)
 
 Emitted when the next turn revokes the previous turn's lease and everything
-under it: its catalog children, any subagent's lease minted under it, and
-that subagent's own turns. It is the turn's end, so it carries the ended
+under it, any subagent's lease minted under it and that subagent's own turns,
+with the turn's siblings (§3.10) the next turn does not keep. With
+`GAS_TURN_LEASE=authority`, a sibling the next turn does not ask for stays
+ACTIVE, out of reach of every call, for up to `GAS_LEASE_ASIDE_S` (900 s by
+default), for a later turn whose decision for the row has the same grant (the
+row's envelope, egress and AXIS capabilities after the taint cap, and the same
+taint), which takes it back (`kept_from`, §3.10); `aside` names those, and is
+absent when none was set aside. A sibling minted on an approval is never set
+aside; `GAS_LEASE_ASIDE_S=0` ends every sibling with its turn. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
 ended turn), `lease_id` (its lease), `reason` (`next_turn`, or `carry_expired` below), `next_turn`, and
@@ -1332,14 +1354,16 @@ work and is recorded by `axis.approval.stop`.
 
 With `GAS_TURN_LEASE=authority` (the default), a lease lasts as long as its
 authority, not one turn. A new turn that asks for exactly what the current
-turn's lease was minted under keeps that lease and its catalog children,
-and with them what the work built in its directory: a virtual environment
-the registry hop installed, which sync-back never brings to the host
-(`axis.registry_call`). The same authority is the same envelope, category, approval and
-egress after the taint and plan-first caps, the same catalog decisions
-(each row's label, action, envelope, egress and AXIS capabilities), and the
-same taint. The lease and every catalog child it keeps must be ACTIVE and
-unexpired, and the lease must still fit what is in force (§17). A lease
+turn's lease was minted under keeps that lease, and with it what the work
+built in its directory: a virtual environment the registry hop installed,
+which sync-back never brings to the host (`axis.registry_call`). The same
+authority is the same envelope, category, approval and egress after the
+taint and plan-first caps, the same catalog decision for the turn's own row
+(its label, action, envelope, egress and AXIS capabilities), and the same
+taint. Its siblings are kept row by row: each row the new turn asks for with
+the same grant keeps its sibling, the others are set aside as at a turn's
+end. The lease must be ACTIVE and unexpired, and still fit what is in force
+(§17). A lease
 that was held, approved, re-minted within its turn or minted for a plan is
 never kept this way; nor is one after a classifier that failed, nor one
 whose seed was refused (§3.9, `workspace_not_seeded`), so the next turn
@@ -1349,8 +1373,10 @@ other authority, and background processes live on across them. A turn that
 asks for more or for less ends the turn as before. `axis.turn_lease_kept`,
 on the new turn's trace and the kept lease's lineage, records it. `kept`
 carries `turn` (the new turn), `from_turn` (the turn that minted the lease),
-`lease_id`, its `envelope` and `category`, and `catalog`, the catalog
-children kept with it. `GAS_TURN_LEASE=turn` mints a lease for every turn.
+`lease_id`, its `envelope` and `category`, `catalog` (the new turn's
+siblings), `aside` (those set aside) and `revoked` (those that ended), the
+last two absent when empty. `GAS_TURN_LEASE=turn` mints a lease for every
+turn, and ends every sibling with its turn.
 
 ```json
 {

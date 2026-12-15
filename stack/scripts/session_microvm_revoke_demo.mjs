@@ -28,7 +28,7 @@ import { RELEASE_ON, SessionSandboxExecutor } from "../gateway/tool_plane/sessio
 import { handleRun } from "../gateway/tool_plane/run_handler.js";
 import { SqliteEventSink, buildSandboxRelease } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
-import { decideBroker, foldedLabels, heldLabels, mintedLabels } from "../shared/catalog_admit.js";
+import { decideBroker, heldLabels, mintedLabels } from "../shared/catalog_admit.js";
 import { policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
 
@@ -78,8 +78,8 @@ async function main() {
   const consult = JSON.parse(await readFile(join(DEMO, "consult.replay.json"), "utf8"));
   const jev = JSON.parse(await readFile(join(DEMO, "jev.replay.json"), "utf8"));
   const broker = decideBroker({ catalog, jev, consult });
-  if (mintedLabels(broker).join(",") !== "Investigation,Testing") {
-    throw new Error(`expected mint Investigation+Testing, got ${mintedLabels(broker).join(",")}`);
+  if (mintedLabels(broker).join(",") !== "Investigation,Testing,Research") {
+    throw new Error(`expected mint Investigation+Testing+Research, got ${mintedLabels(broker).join(",")}`);
   }
 
   const sink = new SqliteEventSink({ dbPath });
@@ -147,8 +147,8 @@ async function main() {
     console.log("session-microvm revoke demo: one Firecracker microVM per session, a policy per lease");
     console.log("  replay: yes (same broker input as jev-broker poster)");
     console.log(
-      `  broker: mint ${mintedLabels(broker).map((l) => `${l}→${CHILD_LEASE[l]}`).join(", ")}; ` +
-        `hold ${heldLabels(broker).join(",")}; fold ${foldedLabels(broker).join(",")}`,
+      `  broker: mint ${mintedLabels(broker).map((l) => `${l}→${CHILD_LEASE[l] ?? "not run here"}`).join(", ")}; ` +
+        `hold ${heldLabels(broker).join(",")}`,
     );
     for (const [id, parent] of [["L101"], ["L102", "L101"], ["L103", "L101"]]) {
       sink.applyLeaseCommand({ command_id: `mint:${id}`, op: LEASE_OP.mint, lease_id: id, ...(parent ? { parent_lease_id: parent } : {}) });

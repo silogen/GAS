@@ -704,10 +704,11 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 }
 
 /** axis.turn_lease_kept: a new turn asked for the authority the current
- *  turn's lease was minted under, and kept that lease and its catalog
- *  children instead of ending them. On the new turn's trace; `kept` names the
- *  turn, the turn that minted the lease, the lease, its envelope and
- *  category, and the catalog children kept with it. */
+ *  turn's lease was minted under, and kept that lease instead of ending it.
+ *  On the new turn's trace; `kept` names the turn, the turn that minted the
+ *  lease, the lease, its envelope and category, the siblings the new turn
+ *  has (`catalog`), those set aside (`aside`) and those that ended
+ *  (`revoked`). */
 export function buildTurnLeaseKept(identity, trace, kept) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()

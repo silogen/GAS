@@ -47,7 +47,7 @@ export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`
  *  and `limits`, and refuses a row field it does not know. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "project", "egress", "axis", "limits"]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
 export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
@@ -889,6 +889,21 @@ export function assertHeldCatalogDests(catalog) {
   return catalog;
 }
 
+let authorityBoundaryWarned = false;
+
+/** `authority_boundary` is accepted and ignored: every row a turn needs gets a
+ *  lease of its own, so `false` no longer folds a row into its turn's lease.
+ *  Said once per process, however many catalogs carry it. */
+function warnAuthorityBoundary(row) {
+  if (authorityBoundaryWarned) return;
+  authorityBoundaryWarned = true;
+  console.error(
+    `[catalog] DEPRECATED: authority_boundary (first on row ${row.label}) is ignored and will be refused in a later release. ` +
+      "Every row a turn needs now gets a lease of its own; a row with authority_boundary: false is no longer folded into its turn's lease. " +
+      "Remove the field from the catalog.",
+  );
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
@@ -920,8 +935,9 @@ export function assertCatalog(catalog) {
     if (!row.envelope) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
-    if (typeof row.authority_boundary !== "boolean") {
-      throw new Error(`catalog ${row.label} needs authority_boundary`);
+    if (Object.hasOwn(row, "authority_boundary")) {
+      warnAuthorityBoundary(row);
+      delete row.authority_boundary;
     }
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
@@ -1030,7 +1046,7 @@ export function incomparableRows(catalog) {
   return out;
 }
 
-/** What Jev may see. No envelope, no authority_boundary, no approval. */
+/** What Jev may see. No envelope, no project, no approval. */
 export function proposerView(catalog) {
   assertCatalog(catalog);
   return catalog.rows.map((row) => ({

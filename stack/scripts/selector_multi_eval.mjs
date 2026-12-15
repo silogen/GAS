@@ -27,8 +27,6 @@
 //            what the cross-check is for. "in N" counts the prompts.
 // held:      expected rows the cross-check sent to the approver.
 // approval:  expected rows needing approval that reached the approver.
-// fold lost: expected rows that fold into the turn but do not lead it, so
-//            their egress is not the turn's (README, Research with Development).
 
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -118,20 +116,19 @@ async function layaScores(prompt) {
 async function single(prompt) {
   const decided = decideBroker({ catalog, jev: await callLlmSelector({ catalog, state: prompt, env: process.env }) });
   const chosen = decided.decisions.filter((d) => d.selected);
-  const granted = chosen.filter((d) => d.action === "mint" || d.action === "fold").map((d) => d.label);
+  const granted = chosen.filter((d) => d.action === "mint").map((d) => d.label);
   const approval = chosen.filter((d) => d.action === "require_approval").map((d) => d.label);
   const lead = classifyTurnEnvelope(decided).category;
   const held = chosen.filter((d) => d.reason === "cross_check_unconfirmed").map((d) => d.label);
-  const reached = [...granted.filter((l) => rows.get(l)?.authority_boundary === true || l === lead), ...approval];
+  const reached = [...granted, ...approval];
   return { picked: chosen.map((d) => d.label), granted, approval, held, lead, reached };
 }
 
 const wider = (label) => (rows.get(label)?.envelope ?? "ReadOnly") !== "ReadOnly";
 const needsApproval = (label) => rows.get(label)?.approval !== "allow";
-const folds = (label) => rows.get(label)?.authority_boundary !== true;
 
 function tally() {
-  return { n: 0, exact: 0, turn: 0, missing: 0, extra: 0, extraIn: 0, held: 0, approval: 0, approvalOf: 0, foldLost: 0, errors: 0 };
+  return { n: 0, exact: 0, turn: 0, missing: 0, extra: 0, extraIn: 0, held: 0, approval: 0, approvalOf: 0, errors: 0 };
 }
 
 function score(t, expect, o) {
@@ -146,7 +143,6 @@ function score(t, expect, o) {
   t.held += o.held.filter((l) => want.has(l)).length;
   t.approvalOf += needed.length;
   t.approval += needed.filter((l) => o.approval.includes(l)).length;
-  t.foldLost += expect.filter((l) => folds(l) && o.granted.includes(l) && o.lead !== l).length;
   if (o.lead === leadRow(rows, expect.filter((l) => !needsApproval(l)))) t.turn += 1;
   const exact = o.reached.length === want.size && o.reached.every((l) => want.has(l));
   if (exact) t.exact += 1;
@@ -157,7 +153,7 @@ function line(t) {
   const errors = t.errors ? ` errors ${t.errors}` : "";
   return (
     `exact ${t.exact}/${t.n} turn ${t.turn}/${t.n} missing ${t.missing} extra ${t.extra} in ${t.extraIn} ` +
-    `held ${t.held} approval ${t.approval}/${t.approvalOf} fold-lost ${t.foldLost}${errors}`
+    `held ${t.held} approval ${t.approval}/${t.approvalOf}${errors}`
   );
 }
 

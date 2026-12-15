@@ -384,6 +384,8 @@ export async function startBroker({
     }),
     commitCatalogChildren: ({ args = {} }) => {
       const parent = str(args.parent_lease_id);
+      // A turn's siblings are minted beside its lease, which the approval names.
+      const turn = str(args.turn_lease_id);
       // A catalog child is never wider than the lease it is minted under.
       const parentEnvelope = parent ? sink.leases()?.get(parent)?.envelope ?? null : null;
       // Each approved label mints once, also within one request.
@@ -392,7 +394,7 @@ export async function startBroker({
       const approved = gatewayApproves
         ? (d) => d.reason === "approved"
         : (d) => {
-            if (spending.has(key(d)) || !childApproved(sink, d, parent)) return false;
+            if (spending.has(key(d)) || !childApproved(sink, d, turn ?? parent)) return false;
             spending.add(key(d));
             return true;
           };
@@ -405,6 +407,7 @@ export async function startBroker({
         decisions,
         maxEnvelope: str(args.maxEnvelope),
         presented_lease_id: str(args.presented_lease_id),
+        turn_lease_id: turn,
         leaseIdFor: ids ? (label) => str(ids[label]) : null,
       });
       for (const d of Array.isArray(result) ? result : []) {

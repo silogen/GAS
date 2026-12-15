@@ -7,7 +7,7 @@
 // to a URL on a site the turn's catalog row names. No credentials and no
 // cookies. Each redirect is checked again from the first step.
 //
-//   lease     the turn's lease, or one of its catalog children, carries a
+//   lease     the turn's lease, never a sibling's, carries a
 //             `web` egress item (shared/web_fetch.js). None: no fetch.
 //             The same lease must still hold the same item once the checks
 //             and the approver have answered, or nothing is sent.

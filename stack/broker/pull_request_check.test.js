@@ -27,7 +27,6 @@ const row = (role_id, label, extra = {}) => ({
   label,
   description: label,
   envelope: "WriteCapable",
-  authority_boundary: true,
   project: "local",
   approval: "require_approval",
   egress: [NAMED],
