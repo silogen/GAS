@@ -21,9 +21,12 @@ import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
 import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
+import { selfApprovable, startApprover } from "../approver/server.js";
+import { requestOnce } from "../approver/protocol.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -92,6 +95,7 @@ function emulatedHelper(stateRoot) {
 
 const CATALOG = {
   source: "test",
+  schema_version: 3,
   rows: [
     { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", project: "local", approval: "allow", egress: [] },
     { role_id: 1, label: "Testing", description: "Run the tests.", envelope: "ExecuteLocal", project: "local", approval: "allow", egress: [] },
@@ -99,8 +103,14 @@ const CATALOG = {
   ],
 };
 
-async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
+async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, approver = false, noul = { Investigation: 0.1, Testing: 0.9, Development: 0.95 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-"));
+  const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-staging-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
+  const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
+  const approverService = approver
+    ? await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30, logPath: join(dir, "decisions.jsonl") })
+    : null;
+  const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const catalogPath = join(dir, "catalog.json");
   await writeFile(catalogPath, JSON.stringify(catalog));
   const jev = join(dir, "jev.json");
@@ -120,6 +130,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, no
     GATEWAY_MCP_TOKEN: "test-token",
     ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
+    ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
   };
   const helper = emulatedHelper(env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env, ...(sandbox ? { createSandbox: helper.create } : { exec: async (command, ctx = {}) => run(command, ctx.cwd) }) });
@@ -147,17 +158,57 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, no
     return f ? readFileSync(join(work, "objects", f.sha256.slice(0, 2), f.sha256), "utf8") : null;
   };
   try {
-    await fn({ gw, client, call, events, headFile, helper, env });
+    await fn({ gw, client, call, events, headFile, helper, env, admin });
   } finally {
     await client.close().catch(() => {});
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
+    await approverService?.close();
     helper.cleanup();
     await rm(dir, { recursive: true, force: true });
   }
 }
 
 const leaseOf = (gw, label) => gw.identity.catalogAdmit.authorities.find((a) => a.label === label)?.lease_id;
+
+test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-staging-gate-"));
+  try {
+    const env = (catalog, staging) => {
+      const path = join(dir, `catalog-${randomUUID().slice(0, 8)}.json`);
+      if (catalog) writeFileSync(path, JSON.stringify(catalog));
+      return {
+        AUDIT_DB: join(dir, `${randomUUID().slice(0, 8)}.db`),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: "uni-staging-gate",
+        AXIS_USER: "alice",
+        AXIS_CATALOG: path,
+        GATEWAY_MCP_TOKEN: "test-token",
+        ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+      };
+    };
+    const exec = async () => run("read nothing", dir);
+    const { schema_version: _v, ...v1 } = CATALOG;
+    for (const [why, catalog, at] of [["version 2", { ...CATALOG, schema_version: 2 }, 2], ["no schema_version", v1, 1]]) {
+      assert.throws(
+        () => createUnifiedGateway({ env: env(catalog, true), exec }),
+        new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
+        why,
+      );
+      const off = createUnifiedGateway({ env: env(catalog, false), exec });
+      assert.ok(!off.projectDoor.staging, `${why}: staging off starts`);
+      await off.close();
+    }
+    assert.throws(() => createUnifiedGateway({ env: env(null, true), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
+    const on = createUnifiedGateway({ env: env(CATALOG, true), exec });
+    assert.ok(on.projectDoor.staging, "at version 3 it starts");
+    await on.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("the apply program is one single-quoted argument", () => {
   assert.equal(STAGING_APPLY_SCRIPT.includes("'"), false);
@@ -195,7 +246,13 @@ test("sandbox: a publish row's change commits, an unnamed run goes to the local 
     const apply = events("axis.toolcall").find((e) => e.attributes["tool.name"] === "staging_apply");
     assert.equal(apply?.lease_id, testing, "the apply program ran as a call of that lease, on the ledger");
 
-    assert.match(await call("run", { command: "write scratch.txt local only" }), /^(?![\s\S]*\[staging\])/, "a local row's change does not commit");
+    assert.match(await call("run", { command: "write scratch.txt local only" }), /^(?![\s\S]*\[staging\])/, "a local row's new file stays in its lease");
+    const undone = await call("run", { command: "write src/a.txt from testing" });
+    assert.match(undone, /\[staging\] this call ran under a local row \(Testing\): its changes to 1 of the work's file\(s\) were undone \(src\/a\.txt\)/);
+    assert.equal(events("axis.staging.undo").at(-1).via, "inbox");
+    assert.equal(events("axis.staging.undo").at(-1).lease_id, testing);
+    const reread = await call("run", { command: "read src/a.txt" });
+    assert.ok(reread.includes(`[stdout_sha256 ${sha256("from dev\n")}]`), "the undo wrote the staging's version back in the sandbox");
 
     const released = await call("release");
     assert.match(released, /^released: 1 file\(s\) are now the work's head \(generation 1\)/);
@@ -261,15 +318,183 @@ test("host AXIS: once the work is revoked, the agent's release is refused and th
   }, { sandbox: false });
 });
 
-test("host AXIS: an unnamed run that changes the work's files on the local row is told to make them under the publish row", async () => {
-  await world(async ({ gw, call, events }) => {
+test("host AXIS: a local row's write is undone and kept; restore puts it in under the publish row, and release lands it", async () => {
+  await world(async ({ gw, call, events, headFile }) => {
     await gw.classifyRequest(newTurn("fix the bug and run the tests"));
-    assert.match(await call("run", { command: "write a.txt one", authority: "Development" }), /committed 1 file/);
-    const out = await call("run", { command: "write a.txt from sed" });
-    assert.equal(events("axis.toolcall").at(-1).lease_id, leaseOf(gw, "Testing"));
-    assert.match(out, /\[staging\] GAS ran this under Testing, a local row, and it changed 1 file\(s\) of the work: a\.txt\. .*make them again with authority "Development"\./);
-    assert.doesNotMatch(await call("run", { command: "write a.txt named", authority: "Testing" }), /\[staging\]/, "a call that names its row is not told");
+    const dev = leaseOf(gw, "Development");
+    await call("run", { command: "write a.txt base", authority: "Development" });
     assert.match(await call("release"), /^released: 1 file/);
+    const out = await call("run", { command: "write a.txt from testing", authority: "Testing" });
+    assert.match(out, /were undone \(a\.txt\)/);
+    const id = /backup (b[0-9a-z-]+)/.exec(out)[1];
+    assert.match(out, new RegExp(`restore\\(backup="${id}", authority="Development"\\)`));
+    assert.equal(events("axis.staging.undo").at(-1).via, "host");
+
+    assert.match(await call("restore", { backup: id, authority: "Testing" }), /^restore_refused: not_a_publish_row/);
+    assert.match(await call("restore", { backup: id, authority: "Nope" }), /^restore_refused: unknown_row/);
+    assert.match(await call("restore", { backup: "bnone" }), /^restore_refused: no backup bnone/);
+    assert.match(await call("restore", { backup: id }), /^restored: backup \S+ is in this turn's staging under Development: 1 file\(s\): a\.txt/);
+    assert.match(await call("release"), /^released: 1 file\(s\) are now the work's head \(generation 2\)/);
+    assert.equal(headFile("a.txt"), "from testing\n");
+    assert.equal(events("axis.staging.restore").at(-1).lease_id, dev);
+    assert.doesNotMatch(JSON.stringify(events("axis.staging.undo")), /a\.txt/, "digests, never names");
+  }, { sandbox: false });
+});
+
+const TAINT = {
+  taint_id: "t-web",
+  generation: 1,
+  since_turn: 1,
+  reasons: ["outside_source"],
+  tools: ["web_fetch"],
+  rule_ids: [],
+  digests: [],
+  evidence: [],
+  cleared: null,
+};
+
+test("host AXIS: a staging changed under taint is released only once an approver approves its diff by digest; the agent is told", async () => {
+  await world(async ({ gw, call, events, headFile, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt clean", authority: "Development" }), /committed 1 file/);
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write b.txt from the page", authority: "Development" }), /committed 1 file/);
+    gw.identity.taint = null;
+
+    const held = await call("release");
+    assert.match(held, /^awaiting_approval: this staging was changed while the session had read outside content, so this release of 2 file\(s\) waits for the developer or an approver \(approval (\S+)\)/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(held)[1];
+    assert.equal(headFile("b.txt"), null);
+    assert.match(await call("release"), new RegExp(`approval ${id}`), "the same approval while it waits");
+
+    const listed = (await admin({ op: "list" })).pending.find((p) => p.approval_id === id);
+    assert.deepEqual([listed.kind, listed.release.marked, listed.release.by, listed.changes.digest], ["release", true, "agent", undefined], "a list gives no digest");
+    assert.equal(listed.taint.taint_id, "t-web", "the approver is shown where the mark came from");
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.deepEqual(shown.changes.counts, { added: 2, modified: 0, deleted: 0 });
+    assert.match(shown.changes.diff, /\+from the page/);
+    const files = (await admin({ op: "files", approval_id: id })).pending;
+    assert.deepEqual(files.map((f) => f.path), ["a.txt", "b.txt"]);
+    assert.match((await admin({ op: "approve", approval_id: id })).error, /a held release is approved by the digest of its changes/);
+    assert.match((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest, clear_taint: { reason: "read the page, it is fine" } })).error, /this is a held release/);
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+
+    assert.equal(headFile("b.txt"), "from the page\n");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the approver bob approved release \S+: 2 file\(s\) are now the work's head \(generation 1\)/);
+    const pending = events("axis.approval.pending").find((e) => e.approval.approval_id === id).approval;
+    assert.equal(pending.kind, "release");
+    assert.equal(pending.changes.files, undefined, "the ledger keeps digests and counts");
+    assert.doesNotMatch(JSON.stringify(pending), /b\.txt/);
+    const decided = events("axis.approval.decided").find((e) => e.approval.approval_id === id).approval;
+    assert.deepEqual([decided.kind, decided.outcome, decided.generation, decided.changes_digest], ["release", "released", 1, shown.changes.digest]);
+    const rel = events("axis.staging.release").at(-1);
+    assert.deepEqual([rel.approval_id, rel.approved_by, rel.cleared_mark, rel.attribution.listed.length], [id, "bob", true, 2]);
+    assert.equal(events("axis.staging.release_held").length, 1);
+    assert.deepEqual(new Set(rel.attribution.listed.map((a) => a.commit)), new Set(events("axis.staging.commit").map((e) => e.commit_id)));
+  }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: under dev, an approved release clears the session's taint, so the developer can pull what it released", async () => {
+  await world(async ({ gw, call, events, headFile, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    assert.match(gw.pullTainted() ?? "", /changed the work's files after it read outside content/, "a pull is refused before");
+
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.equal(gw.pullTainted(), null, "the released files can be pulled");
+    assert.deepEqual([gw.identity.taint.cleared.by, gw.identity.taint.cleared.approval_id], ["bob", id]);
+    assert.match(gw.identity.taint.cleared.reason, new RegExp(`GAS_PROFILE=dev: release ${id} approved by its changes' digest ${shown.changes.digest}`));
+    assert.equal(events("axis.staging.release").at(-1).cleared_taint, true);
+    assert.equal(events("axis.taint").at(-1).taint.cleared?.approval_id, id, "the clear is on the ledger, as --clear-taint's is");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /That also cleared the session's taint/);
+  }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: a denied release clears nothing", async () => {
+  await world(async ({ gw, call, events, admin }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+    assert.equal((await admin({ op: "deny", approval_id: id, reason: "no" })).type, "ok");
+    await gw.approvalsSettled();
+    assert.equal(gw.identity.taint.cleared, null);
+    assert.notEqual(gw.pullTainted(), null);
+    assert.equal(events("axis.staging.release_refused").at(-1).cleared_taint, undefined);
+  }, { sandbox: false, approver: true });
+});
+
+test("host AXIS: a held release names the rows that committed into it, and under production a row that says approver: approvers keeps it from the developer", async () => {
+  const rows = (approver) => ({
+    ...CATALOG,
+    rows: CATALOG.rows.map((r) => (r.label === "Development" && approver ? { ...r, approver } : r)),
+  });
+  for (const [approver, rule, self] of [[undefined, null, true], ["self", "self", true], ["approvers", "approvers", "row_approvers"]]) {
+    await world(async ({ gw, call, admin }) => {
+      await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+      gw.identity.taint = { ...TAINT };
+      assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+      const id = /approval ([0-9a-f-]+)\)/.exec(await call("release"))[1];
+      const shown = (await admin({ op: "show", approval_id: id })).approval;
+      assert.deepEqual([shown.release.rows, shown.approver_rule], [["Development"], rule], String(approver));
+      assert.equal(selfApprovable(shown, "off", "production") ?? true, self, String(approver));
+      assert.equal(selfApprovable(shown, "off", "dev"), null, `${approver}: under dev, the developer's`);
+    }, { sandbox: false, approver: true, catalog: rows(approver) });
+  }
+});
+
+test("C2: a stale developer approval cannot publish or clear a newer taint generation on identical bytes", async () => {
+  await world(async ({ gw, call, headFile, events }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT, generation: 1 };
+    assert.match(await call("run", { command: "write a.txt same bytes", authority: "Development" }), /committed 1 file/);
+    const door = gw.projectDoor.staging;
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const id = door.status().stagings[0].id;
+    const shown = door.showRelease(id);
+    gw.identity.taint = { ...gw.identity.taint, generation: 2 };
+    assert.match(await call("release"), /^awaiting_approval:/);
+    const again = door.showRelease(id);
+    assert.notEqual(again.approval_id, shown.approval_id);
+    assert.equal(again.diff, shown.diff);
+    const approve = (digest) => door.decideRelease(id, { decision: "approved", digest, by: "alice" });
+    assert.equal(approve(shown.digest).outcome, "wrong_digest");
+    assert.equal(headFile("a.txt"), null);
+    assert.equal(door.status().generation, 0);
+    assert.equal(gw.identity.taint.generation, 2);
+    assert.notEqual(gw.pullTainted(), null);
+    assert.equal(events("axis.staging.release").length, 0);
+    assert.equal(approve(again.digest).outcome, "released");
+    assert.equal(headFile("a.txt"), "same bytes\n");
+    assert.equal(gw.pullTainted(), null);
+  }, { sandbox: false });
+});
+
+test("host AXIS: under dev, without an approver, a tainted release waits for the developer at the door, who approves it by digest and can then pull it", async () => {
+  await world(async ({ gw, call, headFile }) => {
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    gw.identity.taint = { ...TAINT };
+    assert.match(await call("run", { command: "write a.txt from the page", authority: "Development" }), /committed 1 file/);
+    const held = await call("release");
+    const id = gw.projectDoor.staging.status().stagings[0].id;
+    assert.match(held, new RegExp(`^awaiting_approval: .*session_door\\.mjs project show ${id}, then project approve ${id} DIGEST`));
+    assert.equal(headFile("a.txt"), null);
+    assert.notEqual(gw.pullTainted(), null);
+
+    const shown = gw.projectDoor.staging.showRelease(id);
+    assert.deepEqual(shown.files, ["a.txt"]);
+    const r = gw.projectDoor.staging.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" });
+    assert.deepEqual([r.outcome, r.cleared_taint], ["released", true]);
+    assert.equal(headFile("a.txt"), "from the page\n");
+    assert.equal(gw.pullTainted(), null, "the developer can pull it");
+    assert.match(await call("run", { command: "read a.txt", authority: "Development" }), /\[staging\] the developer alice approved release/);
   }, { sandbox: false });
 });
 
@@ -279,6 +504,7 @@ test("flag off: no release tool, no staging events, and the head pointer moves a
     const tools = (await client.listTools()).tools.map((t) => t.name);
     assert.equal(tools.includes("release"), false);
     assert.equal(tools.includes("adopt"), false);
+    assert.equal(tools.includes("restore"), false);
     const out = await call("run", { command: "write a.txt one", authority: "Development" });
     assert.doesNotMatch(out, /\[staging\]/);
     for (const kind of ["head", "bring_up", "commit"]) assert.equal(events(`axis.staging.${kind}`).length, 0);

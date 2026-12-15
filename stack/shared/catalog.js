@@ -40,13 +40,30 @@ const APPROVALS = new Set(["allow", "require_approval"]);
 /** A row's `project`: whether what its leases change in the project's files
  *  may become part of the project (`publish`) or is undone after each call
  *  (`local`). Every row says which; a ReadOnly row cannot publish. A reader
- *  at schema_version 1 or 2 from before the field ignores it, so nothing may
- *  enforce it until the catalog format makes such a reader refuse. */
+ *  at schema_version 1 or 2 from before the field ignores it, so only a
+ *  catalog at STAGING_CATALOG_VERSION may have it enforced. */
 export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 
 /** A catalog without schema_version is 1. Version 2 adds a row's `approver`
- *  and `limits`, and refuses a row field it does not know. */
-export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
+ *  and `limits`, and refuses a row field it does not know. Version 3 is
+ *  version 2 whose rows' `project` is enforced, which a reader from before
+ *  refuses. */
+export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
+
+/** The catalog version GAS_TURN_STAGING=on needs: a row's `project` decides
+ *  whether its changes may reach the work's head. */
+export const STAGING_CATALOG_VERSION = 3;
+
+/** Why GAS_TURN_STAGING=on cannot run under `catalog`, or null. */
+export function stagingCatalogRefusal(catalog) {
+  if (!catalog) return "GAS_TURN_STAGING=on needs a catalog: a row's project decides whether its changes may reach the work's head";
+  const v = catalogSchemaVersion(catalog);
+  if (v >= STAGING_CATALOG_VERSION) return null;
+  return (
+    `GAS_TURN_STAGING=on needs a catalog at schema_version ${STAGING_CATALOG_VERSION}, not ${v}: ` +
+    `a GAS that reads schema_version ${v} ignores a row's project, which decides whether its changes may reach the work's head`
+  );
+}
 const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
@@ -910,7 +927,7 @@ export function assertCatalog(catalog) {
   }
   const version = catalogSchemaVersion(catalog);
   if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
-    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.join(" or ")}, not ${JSON.stringify(version)}`);
+    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${CATALOG_SCHEMA_VERSIONS.at(-1)}, not ${JSON.stringify(version)}`);
   }
   const seen = new Set();
   const seenRole = new Set();

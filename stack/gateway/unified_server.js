@@ -193,7 +193,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
 import { liveLease } from "../broker/checks.js";
-import { approverRuleFor, catalogRoleHelp, rowApprover } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
@@ -532,6 +532,11 @@ export function createUnifiedGateway({
   // GAS_TURN_STAGING=on: the turn's leases share a staging, and a release
   // moves the work's head (gateway/staging_plane.js). The apply program
   // runs as a call of the lease it brings up, on that lease's channel.
+  // Not under a catalog whose readers may ignore a row's project, in dev too.
+  if (stateRoot && stagingOn(env)) {
+    const refused = stagingCatalogRefusal(gatewayCatalog);
+    if (refused) throw new Error(refused);
+  }
   const staging =
     stateRoot && stagingOn(env)
       ? createStagingPlane({
@@ -542,8 +547,26 @@ export function createUnifiedGateway({
           executor: sandboxing.executor,
           leaseInfo: stagingLeaseInfo,
           taint: () => (isTainted() ? taintSummary(identity.taint) : null),
+          publishRows: () => publishWriters().map((c) => c.label).filter(Boolean),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           leaseLive: (id) => liveLease(sink, id).ok,
+          askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
+          approverRule: (rows) => approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
+          // Under dev the session's developer is its release's approver too,
+          // at the session door, with an approver service or without one.
+          developerDecides: !isProduction(env),
+          // Under dev, a release approved by its changes' digest is the
+          // review --clear-taint stands for, so the developer can pull it.
+          onApproved: (e) =>
+            isProduction(env)
+              ? null
+              : clearTaint(
+                  { turn: currentTurn, approval_id: e.approval_id },
+                  {
+                    approver: e.decided_by,
+                    clear_taint: { reason: `GAS_PROFILE=dev: release ${e.approval_id} approved by its changes' digest ${e.digest}` },
+                  },
+                ),
           record: (kind, fields) =>
             emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildStagingEvent(identity, kind, fields) }),
           log,
@@ -553,13 +576,6 @@ export function createUnifiedGateway({
   function stagingLeaseInfo(leaseId) {
     const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
     return c ? { project: c.grant.project, envelope: c.lease.envelope ?? null, label: c.label } : null;
-  }
-  // The labels of this turn's writers of a publish row.
-  function stagingPublishRows() {
-    if (!identity.turnLeaseId) return [];
-    return routeCandidates()
-      .filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly" && c.grant.project !== "local" && c.label)
-      .map((c) => c.label);
   }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
@@ -1951,6 +1967,25 @@ export function createUnifiedGateway({
     return publish.length ? name() : leastPrivileged(local);
   }
 
+  // The turn's leases of a `publish` row that may write.
+  function publishWriters() {
+    return routeCandidates().filter((c) => (c.lease.envelope ?? "ReadOnly") !== "ReadOnly" && c.grant.project !== "local");
+  }
+
+  // The lease a restore commits under: the publish row it names, else the
+  // turn's only one. { pick } or { refused, labels? }.
+  function restoreLease(authority) {
+    const omitted = authority === undefined || authority === null || authority === "";
+    const claim = omitted ? null : claimedRow(gatewayCatalog, authority);
+    const row = claim?.row ?? null;
+    if (!omitted && !row) return { refused: claim.reason === AUTHORITY_MISMATCH_REASON.ambiguous_row ? "ambiguous_row" : "unknown_row" };
+    if (row && row.project === "local") return { refused: "not_a_publish_row" };
+    const fit = publishWriters().filter((c) => !row || c.label === row.label);
+    if (!fit.length) return { refused: row ? "row_not_held" : "no_publish_row" };
+    if (fit.length > 1) return { refused: "name_a_row", labels: fit.map((c) => c.label).filter(Boolean) };
+    return { pick: fit[0] };
+  }
+
   // An unnamed run or file call on the session's own server, routed
   // (stagingRoute): null to run as asked, { text } for a refusal, else
   // { authority, route }.
@@ -2075,6 +2110,7 @@ export function createUnifiedGateway({
   // taint. Through the checkout the files reach tools no taint cap holds.
   // A tainted session's ExecuteLocal turns run without an approver; one that asks for more is held.
   const CLEAR_HINT =
+    (staging && !isProduction(env) ? "approving this session's held release clears it (session_door.mjs project show ID, then project approve ID DIGEST); or, " : "") +
     "to clear it, ask this session for a change that needs more than ExecuteLocal (to edit or write the work's files): " +
     "while tainted that turn is held for an approver, who reviews it with gas-approve list and clears it with --clear-taint";
   // The taints that keep the work's files tainted: this session's own once it
@@ -2152,6 +2188,71 @@ export function createUnifiedGateway({
         : { base_lease_id: c.base_lease_id, head_lease_id: c.head_lease_id, digest: c.digest, counts: c.counts, clipped: c.clipped }),
       advice: c.advice ? { ...c.advice, flagged: c.advice.flagged.length } : null,
     };
+
+  // A held release (staging_plane.js askRelease): its approver is shown the
+  // staging's changes to the head it started from, each file's whole diff as
+  // pages, with DefenseClaw's advice, and approves them by their digest
+  // (approver/server.js). The decision is applied when it comes (`apply`)
+  // and recorded with what came of it. Null without an approver.
+  async function requestReleaseApproval(ask, apply) {
+    if (!approver) return null;
+    const { added, entries, ...shown } = ask.changes;
+    const advice = await screenChanges(added, { consult: changesConsult, env });
+    const { files: _perFile, ...overall } = advice ?? {};
+    const rows = ask.rows ?? [];
+    const approval = {
+      approval_id: ask.approval_id,
+      kind: "release",
+      session: identity.session,
+      turn: currentTurn,
+      release: {
+        staging_id: ask.staging_id,
+        by: ask.by,
+        from_session: ask.session,
+        from_turn: ask.turn,
+        base_generation: ask.base_generation,
+        generation: ask.generation,
+        marked: ask.marked,
+        rows,
+      },
+      // The narrowest of the rows that committed into it: a row that says
+      // approver: approvers keeps its release from the developer.
+      approver_rule: ask.approver_rule ?? approverRuleFor(sink.authorityCatalog?.current?.().catalog ?? gatewayCatalog, rows),
+      requester: requester(),
+      taint: isTainted() ? taintSummary(identity.taint) : (ask.mark ?? null),
+      changes: { ...shown, files: listedFiles(entries, advice), files_total: entries.length, advice: advice ? overall : null },
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", { ...approval, changes: ledgerChanges(approval.changes) });
+    log(`staging ${ask.staging_id}: release approval ${approval.approval_id} requested (${entries.length} file(s), by ${ask.by})`);
+    const settled = approver
+      .request(approval, { pages: changesPages(entries, advice) })
+      .then((d) => {
+        const r = apply(d);
+        emitApproval("decided", {
+          approval_id: approval.approval_id,
+          kind: "release",
+          turn: approval.turn,
+          staging_id: ask.staging_id,
+          decision: d.decision,
+          outcome: r.outcome,
+          generation: r.generation ?? null,
+          approver: d.approver ?? null,
+          approver_uid: d.approver_uid ?? null,
+          approver_source: d.approver_source ?? null,
+          approver_role: d.approver_role ?? null,
+          reason: d.reason ?? null,
+          latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+          changes_digest: approval.changes.digest,
+          advice_class: approval.changes.advice?.class ?? null,
+        });
+        log(`staging ${ask.staging_id}: release approval ${approval.approval_id} ${d.decision}: ${r.outcome}`);
+      })
+      .catch((e) => log(`release approval ${approval.approval_id}: ${e.message || e}`));
+    approvalsInFlight.add(settled);
+    settled.finally(() => approvalsInFlight.delete(settled));
+    return { approval_id: approval.approval_id };
+  }
 
   // Taint belongs to the work (PLANNED_ROUTES.md, "Provenance across
   // sessions"): a session that binds to a work another session left tainted
@@ -2696,7 +2797,10 @@ export function createUnifiedGateway({
         outTainted: pullTainted,
         onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
-        onKept: (kept) => landing.kept(kept),
+        onKept: (kept) => {
+          landing.kept(kept);
+          staging?.kept(kept);
+        },
         stagedHead: staging ? (work) => staging.head(work) : null,
       })
     : null;
@@ -2705,6 +2809,9 @@ export function createUnifiedGateway({
       status: () => staging.status(),
       release: (id) => staging.releaseById(id),
       discard: (id) => staging.discard(id),
+      exportBackup: (id) => staging.exportBackup(id),
+      showRelease: (id) => staging.showRelease(id),
+      decideRelease: (id, d) => staging.decideRelease(id, d),
     };
   }
   if (doorConfig) {
@@ -3157,7 +3264,7 @@ export function createUnifiedGateway({
       }
     }
     if (!channelLeaseId) out = await waitOnHold(out, once);
-    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(out.mcpText) } : out;
+    return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(staging ? staging.tell(out.mcpText) : out.mcpText) } : out;
   }
 
   // The writer revoked a lease of this turn because it no longer fit what is
@@ -3462,10 +3569,7 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (staging && !spec.stagingApply && out.ran === true) {
-          const note = await staging.afterCall(
-            out.event?.lease_id ?? call.lineage.lease_id,
-            call.route?.by === "routed" || call.route?.by === "turn" ? { unnamed: true, publish: stagingPublishRows() } : {},
-          );
+          const note = await staging.afterCall(out.event?.lease_id ?? call.lineage.lease_id);
           if (note && typeof out.mcpText === "string") out = { ...out, mcpText: out.mcpText + note };
         }
         if (dcSession?.pairing) {
@@ -3927,14 +4031,15 @@ export function createUnifiedGateway({
         "release",
         "Give the developer this turn's file changes: what publish rows committed to this turn's staging becomes the work's head, " +
           "which the developer pulls. Call it before your final answer when you changed files they should get, and report its outcome: " +
-          "released, nothing_to_release, stale_base (the head moved on; its changes came into the staging: check again, then release again) " +
-          "or conflict (the same files changed on the head; nothing was released).",
+          "released, nothing_to_release, stale_base (the head moved on; its changes came into the staging: check again, then release again), " +
+          "conflict (the same files changed on the head; nothing was released) or awaiting_approval (the session read outside content, " +
+          "so an approver decides; nothing is released yet, and a later tool result says how it was decided).",
         {},
         async () => {
           await ensureSession();
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
-          return { content: [{ type: "text", text: staging.release(identity.turnLeaseId ?? null) }] };
+          return { content: [{ type: "text", text: staging.tell(await staging.release(identity.turnLeaseId ?? null)) }] };
         },
       );
       mcp.tool(
@@ -3947,6 +4052,33 @@ export function createUnifiedGateway({
           await awaitChecks();
           mintTurnIfNeeded(currentTurn);
           return { content: [{ type: "text", text: staging.adopt(id ?? null, identity.turnLeaseId ?? null) }] };
+        },
+      );
+      mcp.tool(
+        "restore",
+        "Put a backup GAS kept into this turn's staging, under a publish row: the changes a local row's call made (undone after it) " +
+          "or a refused commit's versions. Refused when the staging changed one of its files since the backup. " +
+          "Your leases get the files at their next call; call release to give them to the developer.",
+        {
+          backup: z.string().describe("The backup's id, as a call's result gave it."),
+          authority: z.string().optional().describe("The publish row to restore under; omit it when this turn holds one."),
+        },
+        async ({ backup, authority }) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          const r = restoreLease(authority);
+          if (r.refused) {
+            const rows = r.labels?.length ? ` (${r.labels.join(", ")})` : "";
+            const why = {
+              unknown_row: `${authority} is not a row of the catalog`,
+              not_a_publish_row: `${authority} is a local row; its changes never reach the project`,
+              row_not_held: `this turn holds no lease of ${authority}`,
+              no_publish_row: "this turn holds no publish row",
+              name_a_row: `this turn holds more than one publish row${rows}; give authority`,
+            }[r.refused];
+            return { content: [{ type: "text", text: `restore_refused: ${r.refused}: ${why}.` }] };
+          }
+          return { content: [{ type: "text", text: staging.restore(backup, { lease_id: r.pick.lease_id, label: r.pick.label }) }] };
         },
       );
     }

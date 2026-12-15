@@ -13,8 +13,16 @@
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
 //   node scripts/session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]          the agent's edits into DIR
-//   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation and each turn's staging
-//   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head, or set aside
+//   node scripts/session_door.mjs project status [--door PATH]                                        GAS_TURN_STAGING=on: the head's generation, each turn's staging, the files a pull kept yours of
+//   node scripts/session_door.mjs project release|discard ID [--door PATH]                            that staging onto the head (a marked one waits for an approver), or set aside
+//   node scripts/session_door.mjs project backup ID --into DIR [--door PATH]                          that backup's files into DIR, a new or empty directory
+//   node scripts/session_door.mjs project show ID [--door PATH]                                       GAS_PROFILE=dev: that staging's held release, its changes and review digest
+//   node scripts/session_door.mjs project show ID --file PATH | --all [--door PATH]                   GAS_PROFILE=dev: one file's, or every file's, whole diff in it
+//   node scripts/session_door.mjs project approve|deny ID DIGEST [--door PATH]                        GAS_PROFILE=dev: decide that held release, by the digest show printed
+//
+// A backup is what GAS kept of a local row's call it undid, or of a commit
+// it refused (project status lists them). The files it removed are listed,
+// not written; nothing outside DIR is written.
 //
 // status and watch show the hold as the gateway keeps it, not as the model
 // tells it: what the turn asked for, since when, how many calls wait for the
@@ -61,7 +69,7 @@
 // GAS_SESSION_TOKEN_FILE, else $XDG_RUNTIME_DIR/gas-session-token when that
 // directory exists, else ~/.gas-session-token), 0600, and the path goes to stderr.
 
-import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -74,6 +82,7 @@ import {
   openDoorTerminal,
   projectStaging,
   projectStagingAction,
+  writeBackup,
 } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
@@ -93,8 +102,12 @@ const projectArg = valueOf("--project");
 const tokenFileArg = valueOf("--token-file");
 const every = valueOf("--every");
 const projectCmd = cmd === "project" ? rest[0] : null;
-const stagingCmd = ["status", "release", "discard"].includes(projectCmd);
-const stagingId = projectCmd === "release" || projectCmd === "discard" ? String(rest[1] ?? "") : null;
+const stagingCmd = ["status", "release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd);
+const stagingId = ["release", "discard", "backup", "show", "approve", "deny"].includes(projectCmd) ? String(rest[1] ?? "") : null;
+const decisionDigest = ["approve", "deny"].includes(projectCmd) ? String(rest[2] ?? "") : null;
+const fileArg = valueOf("--file");
+const showAll = rest.includes("--all");
+const intoArg = valueOf("--into");
 const isDir = (p) => {
   try {
     return statSync(p).isDirectory();
@@ -117,15 +130,20 @@ if (
   tokenFileArg === "" ||
   (cmd !== "start" && tokenFileArg !== null) ||
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
-  (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
-  (stagingCmd && projectArg !== null) ||
+  (cmd === "project" && !stagingCmd && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||  (stagingCmd && projectArg !== null) ||
   (stagingId !== null && !/^[0-9a-z][0-9a-z-]{0,63}$/.test(stagingId)) ||
+  (decisionDigest !== null && !/^sha256:[0-9a-f]{64}$/.test(decisionDigest)) ||
+  ((projectCmd === "backup") !== (intoArg !== null && intoArg !== "")) ||
+  ((fileArg !== null || showAll) && projectCmd !== "show") ||
+  fileArg === "" ||
+  (fileArg !== null && showAll) ||
   (every !== null && !(Number(every) >= 100)) ||
   (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
     "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--token-file PATH] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
-      "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+      "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH] | project status [--door PATH] | project release|discard ID [--door PATH]\n" +
+      "       node session_door.mjs project backup ID --into DIR [--door PATH] | project show ID [--file PATH | --all] [--door PATH] | project approve|deny ID DIGEST [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
 }
@@ -142,12 +160,73 @@ const pulled = (r) =>
     ...(r.receipt && r.receipt !== "recorded" ? [`[session-door] project: the ledger did not take this pull's receipt: ${r.receipt}`] : []),
   ].join("\n");
 
+if (projectCmd === "backup") {
+  const into = resolve(intoArg);
+  try {
+    if (readdirSync(into).length) {
+      console.error(`[session-door] project backup: --into ${intoArg}: not empty`);
+      process.exit(2);
+    }
+  } catch (e) {
+    if (e.code === "ENOTDIR") {
+      console.error(`[session-door] project backup: --into ${intoArg}: not a directory`);
+      process.exit(2);
+    }
+    if (e.code !== "ENOENT") throw e;
+  }
+  let r;
+  try {
+    r = await projectStagingAction(door, "export", stagingId);
+  } catch (e) {
+    console.error(`[session-door] project backup: ${e.message || e}`);
+    process.exit(e.status ? 1 : 2);
+  }
+  try {
+    const written = writeBackup(into, r.files);
+    const removed = r.files.filter((f) => f.deleted).map((f) => f.path);
+    for (const p of removed) console.error(`[session-door] project backup: ${p} (removed in the backup, not written)`);
+    console.log(JSON.stringify({ id: r.id, kind: r.kind, into, written: written.length, removed }));
+    process.exit(0);
+  } catch (e) {
+    console.error(`[session-door] project backup: ${e.message || e}`);
+    process.exit(1);
+  }
+}
+
+const wholeDiff = (f) => process.stderr.write(`${f.body}${f.body.endsWith("\n") ? "" : "\n"}`);
+
+if (projectCmd === "show" && fileArg !== null) {
+  try {
+    const r = await projectStagingAction(door, "show", stagingId, null, { file: fileArg });
+    wholeDiff(r.file);
+    const { body: _body, ...file } = r.file;
+    console.log(JSON.stringify({ ...r, file }));
+    process.exit(0);
+  } catch (e) {
+    console.error(`[session-door] project show: ${e.message || e}`);
+    process.exit(e.status ? 1 : 2);
+  }
+}
+
 if (stagingCmd) {
   try {
-    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId);
+    const r = projectCmd === "status" ? await projectStaging(door) : await projectStagingAction(door, projectCmd, stagingId, decisionDigest);
+    if (projectCmd === "show" && showAll && r.outcome === "held") {
+      for (const path of r.files ?? []) wholeDiff((await projectStagingAction(door, "show", stagingId, null, { file: path })).file);
+      console.error(`[session-door] project: release ${r.approval_id}: approve these changes with: project approve ${stagingId} ${r.digest}`);
+      const { diff: _diff, text: _text, ...printed } = r;
+      console.log(JSON.stringify(printed));
+      process.exit(0);
+    }
+    if (projectCmd === "show") {
+      for (const f of r.files ?? []) console.error(`[session-door] project: ${f}`);
+      if (r.diff) process.stderr.write(`${r.diff}${r.diff.endsWith("\n") ? "" : "\n"}${r.clipped ? "[session-door] project: the diff is clipped\n" : ""}`);
+    }
     if (r.text) console.error(`[session-door] project: ${r.text}`);
-    console.log(JSON.stringify(r));
-    process.exit(projectCmd === "release" && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
+    for (const d of r.diverged ?? []) console.error(`[session-door] project: ${d.path} diverged: a pull kept yours (${d.reason})`);
+    const { diff: _diff, ...printed } = r;
+    console.log(JSON.stringify(projectCmd === "show" ? printed : r));
+    process.exit(["release", "approve"].includes(projectCmd) && !["released", "nothing_to_release"].includes(r.outcome) ? 1 : 0);
   } catch (e) {
     console.error(`[session-door] project ${projectCmd}: ${e.message || e}`);
     process.exit(e.status ? 1 : 2);

@@ -38,9 +38,24 @@ function fakeLaya(top, calls = []) {
   };
 }
 
-/** The shipped catalog with some rows changed, as an organisation's might be. */
+/** The shipped catalog with some rows changed, as an organisation's might be;
+ *  a field changed to undefined is dropped. */
 function catalogWith(changes) {
-  return { ...catalog, rows: catalog.rows.map((row) => ({ ...row, ...(changes[row.label] || {}) })) };
+  const changed = (row) => {
+    const out = { ...row, ...(changes[row.label] || {}) };
+    for (const [k, v] of Object.entries(changes[row.label] || {})) if (v === undefined) delete out[k];
+    return out;
+  };
+  return { ...catalog, rows: catalog.rows.map(changed) };
+}
+
+// The shipped Remediation row's approver rule, dropped where a test makes it another Testing.
+const NO_APPROVER = { approver: undefined };
+
+/** `cat` at schema_version 1, which keeps a row field GAS does not know (version 2 refuses it). */
+function atVersion1(cat) {
+  const { schema_version: _v, ...rest } = cat;
+  return { ...rest, rows: cat.rows.map(({ approver: _a, ...row }) => row) };
 }
 
 async function crossChecked(cat, model, laya) {
@@ -149,7 +164,7 @@ test("a LAYA failure is recorded by its code or name, never its message", async 
 });
 
 test("two labels on the same grant keep the model's pick", async () => {
-  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"] } });
+  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"], ...NO_APPROVER } });
   for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
     const { jev, broker, envelope } = await crossChecked(cat, model, laya);
     assert.deepEqual(jev.cross_check, { label: model, laya_top: laya, agreed: false, granted: model });
@@ -160,7 +175,7 @@ test("two labels on the same grant keep the model's pick", async () => {
 
 test("when one pick's grant fits inside the other's, the turn gets the narrower", async () => {
   // Edits and tests both ExecuteLocal with no approval; only Testing has the GPU.
-  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local" } });
+  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "local", ...NO_APPROVER } });
   for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
     const { jev, broker, envelope } = await crossChecked(edits, model, laya);
     assert.equal(jev.cross_check.granted, "Remediation", `${model} against ${laya}`);
@@ -169,7 +184,7 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
     assert.equal(envelope, "ExecuteLocal");
   }
   // A steered WriteCapable pick gets only what LAYA's ExecuteLocal pick grants.
-  const wider = catalogWith({ Remediation: { approval: "allow", axis: ["rocm"] } });
+  const wider = catalogWith({ Remediation: { approval: "allow", axis: ["rocm"], ...NO_APPROVER } });
   const { jev, broker, envelope } = await crossChecked(wider, "Remediation", "Testing");
   assert.equal(jev.cross_check.granted, "Testing");
   assert.deepEqual(mintedLabels(broker), ["Testing"]);
@@ -179,7 +194,7 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
 test("two picks that differ only in project: the turn gets the local one, whichever way round", async () => {
   const cat = catalogWith({
     Testing: { project: "local" },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"] },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", project: "publish", axis: ["rocm"], ...NO_APPROVER },
   });
   const testing = cat.rows.find((r) => r.label === "Testing");
   const remediation = cat.rows.find((r) => r.label === "Remediation");
@@ -197,21 +212,24 @@ test("two picks that differ only in project: the turn gets the local one, whiche
 test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
   const cases = [
     ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" }] }],
-    ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
+    ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }, atVersion1],
     ["publishes to the project, where the other has the GPU", { envelope: "ExecuteLocal", approval: "allow" }],
     ["held for approval", {}],
+    ["an approver rule the other lacks", { envelope: "ExecuteLocal", approval: "allow", project: "local", axis: ["rocm"] }],
   ];
-  for (const [why, change] of cases) {
-    const cat = catalogWith({ Remediation: change });
+  for (const [why, change, at = (c) => c] of cases) {
+    const cat = at(catalogWith({ Remediation: change }));
     const { jev, broker, envelope } = await crossChecked(cat, "Testing", "Remediation");
     assert.equal(jev.cross_check.granted, null, why);
     assert.deepEqual(mintedLabels(broker), [], why);
     assert.equal(envelope, "ReadOnly", why);
   }
-  const same = catalogWith({
-    Testing: { hosts: ["docs.example.com"] },
-    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] },
-  });
+  const same = atVersion1(
+    catalogWith({
+      Testing: { hosts: ["docs.example.com"] },
+      Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] },
+    }),
+  );
   assert.equal((await crossChecked(same, "Testing", "Remediation")).jev.cross_check.granted, "Testing");
   const { jev } = await crossChecked(catalog, "Testing", "Investigation");
   assert.equal(jev.cross_check.granted, null, "a ReadOnly label from LAYA is not a grant to switch to");

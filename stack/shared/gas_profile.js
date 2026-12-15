@@ -90,7 +90,7 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
     const catalog = loadCatalogFile(catalogPath);
     const authority = authorityConfigured(env) ? loadAuthority(env) : null;
     if (authority?.ok && authority.schema_version < catalogSchemaVersion(catalog)) {
-      // A process from before catalog version 2 accepts this manifest, and would drop what it does not know.
+      // A process from before the catalog's version accepts this manifest, and would drop or ignore what it does not know.
       const msg = `catalog schema_version ${catalogSchemaVersion(catalog)} needs an authority manifest at schema_version ${catalogSchemaVersion(catalog)}, not ${authority.schema_version}`;
       if (isProduction(env)) throw new Error(msg);
       log(msg);
