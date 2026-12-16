@@ -928,34 +928,6 @@ export function createStagingStore({ root, work, now = Date.now }) {
     });
   }
 
-  /** The approver's hold on this work's releases ({ hold_id, by, reason, session, at }), or null. */
-  function held() {
-    return readJson(holdPath);
-  }
-
-  /** Puts this work's releases on hold, under the release lock: once it
-   *  returns, no release lands unless approved under this hold. A work
-   *  already on hold keeps its hold. Returns { hold, already }. */
-  function hold({ hold_id, by = null, reason = null, session = null }) {
-    if (!ID.test(String(hold_id))) throw new Error(`not a hold id: ${hold_id}`);
-    return withLock(() => {
-      const had = held();
-      if (had) return { hold: had, already: true };
-      const record = { hold_id, by, reason, session, at: now() };
-      writeJson(holdPath, record);
-      return { hold: record, already: false };
-    });
-  }
-
-  /** Lifts the hold, under the release lock. Returns the hold it lifted, or null. */
-  function unhold() {
-    return withLock(() => {
-      const had = held();
-      if (had) rmSync(holdPath, { force: true });
-      return had;
-    });
-  }
-
   /** Records `kept` ([{ path, reason }], a pull's) as diverged from the head's version now. */
   function markDiverged(kept) {
     const h = head();
