@@ -124,7 +124,7 @@ test("a page is trusted only under a trusted prefix that is not an issue, forum 
   assert.equal(isTrustedPage("https://docs.python.org/3/tutorial/index.html", item), false);
   assert.equal(isTrustedPage("https://docs.python.org/3/library/issues/1", item), false);
   assert.equal(trustRefusal("https://project.readthedocs.io/en/stable/"), "untrustable_host");
-  assert.equal(trustRefusal("https://learn.microsoft.com/en-us/answers/x"), "untrustable_path");
+  assert.equal(trustRefusal("https://docs.example.com/en-us/answers/x"), "untrustable_path");
 });
 
 test("pageText takes UTF-8 text and JSON; a binary type or a NUL is red", () => {

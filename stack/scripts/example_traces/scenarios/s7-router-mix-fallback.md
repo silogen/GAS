@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # s7 — router mix and fallback
 
 The unified gateway runs with `LEMON_ROUTER=on`, backed by the vLLM Semantic Router classifying the last user message. A scripted agent sends the same two prompts in two sessions.

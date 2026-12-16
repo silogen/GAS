@@ -6,7 +6,7 @@
 //
 // Snapshot (source of authority): lease_id, parent_lease_id, campaign_id,
 // lease_epoch, state, expiry. campaign_id is the root lease_id, written at mint
-// from a parent-chain walk (not copied from the parent's column) and never
+// from a parent-chain walk (not inherited from the parent's column) and never
 // updated. Extending a parent whose campaign_id disagrees with that walk is
 // campaign_drift. The parent chain remains the ground truth; the column is a
 // derived join key.

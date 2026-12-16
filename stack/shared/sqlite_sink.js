@@ -26,12 +26,12 @@
 //           time REAL, event TEXT, session TEXT,
 //           campaign_id TEXT, lease_id TEXT, data TEXT)
 //           — EVENTS chain. prev_hash is sha256 of data, not of the columns.
-//             campaign_id/lease_id are a convenience index copied from JSON.
+//             campaign_id/lease_id are a convenience index taken from JSON.
 //             Verification and attestation MUST re-read data, never the columns.
 //             Open migrates NULL columns from json_extract(data) once; it does
 //             not rewrite data, so the chain is unaffected.
 //   leases — STATE snapshot (D3); campaign_id = root, derived at mint
-//   lease_commands — apply-once; campaign_id copied from the lease row
+//   lease_commands — apply-once; campaign_id taken from the lease row
 //   authority_history — authority chain; own prev_hash; campaign_id join column
 //     (data is evidence; the column is not in the chain)
 //   envelopes (writer_lease_id, name) — M1 declared share; campaign_id of writer

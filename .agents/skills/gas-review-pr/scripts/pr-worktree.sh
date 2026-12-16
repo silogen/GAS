@@ -7,7 +7,7 @@
 # repository. DIR defaults to $REVIEW_ROOT/rv-N, REVIEW_ROOT defaulting to the
 # clone's parent. A DIR this script made for N is reset to the PR's head, so
 # local edits there are lost; any other existing DIR is refused.
-# stack/node_modules is copied from a worktree whose stack/package-lock.json
+# stack/node_modules is taken from a worktree whose stack/package-lock.json
 # and Node ABI are the same (a reflink where the filesystem has them, else a
 # full copy; never shared), else npm ci. A PR that changes stack/package.json
 # or its lock file is refused until REVIEW_ALLOW_DEPS=1: npm ci would run the

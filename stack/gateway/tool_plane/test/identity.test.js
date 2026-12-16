@@ -266,6 +266,6 @@ test("accountForUid reads the user database's line for that uid, and nothing els
   });
   assert.equal(accountForUid(1001, { lookup: line("") }), null);
   assert.equal(accountForUid(1001, { lookup: line("bob:x:1002:1002::/home/bob:/bin/bash") }), null, "another uid's line");
-  assert.equal(accountForUid(1001, { lookup: line("garbage") }), null);
+  assert.equal(accountForUid(1001, { lookup: line("malformed") }), null);
   assert.equal(accountForUid(-1, { lookup: line("root:x:0:0::/root:/bin/bash") }), null);
 });

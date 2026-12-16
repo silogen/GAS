@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { workspacePath } from "../shared/state_namespace.js";
+import { createStagingStore, scanSelected } from "../shared/turn_staging.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
@@ -70,8 +71,10 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-/** Gateways one after another on one ledger, as sessions on the same work are. */
-async function withLedger(fn, { approver: withApprover = false } = {}) {
+/** Gateways one after another on one ledger, as sessions on the same work are.
+ *  Without staging unless `env` turns it on: most tests here put files into a
+ *  lease's directory, which only a gateway without staging pulls from. */
+async function withLedger(fn, { approver: withApprover = false, env: extraEnv = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "work-taint-"));
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
   const tokenFile = join(dir, "dc.token");
@@ -91,6 +94,8 @@ async function withLedger(fn, { approver: withApprover = false } = {}) {
     DEFENSECLAW_CONSULT: "enforce",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
+    GAS_TURN_STAGING: "off",
+    ...extraEnv,
   };
   let approver = null;
   let admin = null;
@@ -551,6 +556,78 @@ test("the diff starts where the session whose writes began first started, though
       assert.deepEqual(held.taint.inherited.map((s) => s.session), [b.session, a.session], "the ledger lists A after B");
       assert.equal(held.changes.base_lease_id, clean.event.lease_id, "from where A's writes started, not B's");
       assert.deepEqual(held.changes.files.map((f) => f.path), ["a.py", "b.py"]);
+    },
+    { approver: true },
+  );
+});
+
+test("with staging, a later session's approver sees what the work's head, which a pull sends, changed since the generation the taint's writes started from", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows, state }) => {
+      const put = (lease, rel, text) => writeFile(join(workspacePath(state, lease), rel), text);
+      const a = await start({ GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await a.post(conversation("run the tests"));
+      const clean = await a.gw.runTool("pytest -q");
+      await put(clean.event.lease_id, "before.md", "changed before any taint, never released\n");
+      await a.gw.runTool("pytest -q");
+      await a.post(conversation("run the tests", OUTSIDE));
+      await a.post(withNewTurn(conversation("run the tests", OUTSIDE), "run them again"));
+      const ran = await a.gw.runTool("pytest -q");
+      assert.equal(ran.event.envelope, "ExecuteLocal", ran.mcpText);
+      const aRow = rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint;
+      assert.equal(aRow.wrote_generation, 0, "A's writes started from the head the checkout came in as");
+      const root = a.root();
+      await a.close();
+
+      // A's change, committed under its taint and released once approved (as gateway/turn_staging.test.js drives it).
+      const store = createStagingStore({ root: `${state}.staging`, work: root });
+      const src = await mkdtemp(join(tmpdir(), "work-taint-src-"));
+      await writeFile(join(src, "fix.py"), "print('patched')\n");
+      const s = store.open({ session: a.session, turn: 2 });
+      store.commit(s.id, { lease: ran.event.lease_id, dir: src, have: {}, now: await scanSelected(src), taint: { taint_id: aRow.taint_id } });
+      assert.equal(store.release(s.id, { approved: store.releaseChanges(store.get(s.id)), authorize: () => ({ ok: true }) }).outcome, "released");
+      await rm(src, { recursive: true, force: true });
+
+      const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await b.post(conversation("run the tests"));
+      const own = await b.gw.runTool("pytest -q");
+      await put(own.event.lease_id, "b.py", "print('mine')\n");
+      await b.gw.runTool("pytest -q");
+      await b.post(withNewTurn(conversation("run the tests"), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.deepEqual([held.changes.base_generation, held.changes.head_generation], [0, 1]);
+      assert.deepEqual(held.changes.files.map((f) => f.path), ["fix.py"], "what a pull would send: released, not what a staging still holds");
+      const { digest } = (await admin({ op: "show", approval_id: held.approval_id })).approval.changes;
+      assert.deepEqual((await admin({ op: "approve", approval_id: held.approval_id, changes_digest: digest, ...CLEAR })).clear_taint, { cleared: true, why: null });
+      await b.gw.approvalsSettled();
+      assert.equal(b.gw.pullTainted(), null);
+      const pending = rows("axis.approval.pending").filter((r) => r.approval.approval_id === held.approval_id).at(-1).approval;
+      assert.deepEqual([pending.changes.base_generation, pending.changes.head_generation, pending.changes.base_lease_id], [0, 1, undefined]);
+    },
+    { approver: true, env: { GAS_TURN_STAGING: "on" } },
+  );
+});
+
+test("with staging, a taint whose writes a gateway without staging made is shown from their base to the staged head, though head generation 0 was made from a copy that holds them", async () => {
+  await withLedger(
+    async ({ start, approver, admin, rows, state }) => {
+      const a = await start({ GAS_HARNESS_CONVERSATION_ID: randomUUID() });
+      await wroteUnderTaint(a, state, { "install.sh": PIPE });
+      const root = a.root();
+      await a.close();
+      assert.equal(rows("axis.taint").filter((r) => r.identity.session === a.session).at(-1).taint.wrote_generation, undefined);
+
+      const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: randomUUID(), GAS_TURN_STAGING: "on" });
+      await b.post(conversation("run the tests"));
+      await b.gw.runTool("pytest -q");
+      await b.post(withNewTurn(conversation("run the tests"), FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.deepEqual([held.changes.base_generation, held.changes.head_generation], [null, 0]);
+      assert.deepEqual(held.changes.files.map((f) => f.path), ["install.sh"], "A's write is in head generation 0, and the approver is shown it");
+      const { digest } = (await admin({ op: "show", approval_id: held.approval_id })).approval.changes;
+      assert.deepEqual((await admin({ op: "approve", approval_id: held.approval_id, changes_digest: digest, ...CLEAR })).clear_taint, { cleared: true, why: null });
     },
     { approver: true },
   );

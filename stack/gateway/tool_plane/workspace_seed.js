@@ -252,7 +252,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (seeded.get(target) !== seeding) return;
       if (unseededReason(s)) unseeded.add(target);
       else unseeded.delete(target);
-      // No files were copied from a busy source. The failed call is refused,
+      // Nothing was taken from a busy source. The failed call is refused,
       // but a later call to the same child can take a fresh snapshot.
       if (retryBusy && s?.refused === "source_busy" && !s.carried) seeded.delete(target);
     });

@@ -52,7 +52,10 @@
 //
 // Attribution: every commit and restore has an id, and the staging and the
 // head keep, for each path, the id of the commit that last wrote it (wrote;
-// null for what the head started with).
+// null for what the head started with). The staging also keeps the lease
+// and row that made each of its commits (committed_by), and for a restore
+// the backup it put back too, so stagedBy names every source whose work a
+// release would land.
 //
 // Diverged: the paths a pull kept the developer's own version of, with the
 // head's version it kept them over, until the head's version changes.
@@ -115,9 +118,9 @@ const NO_GITIGNORE = parseGitignore(["target/", ".next/", ".gradle/", "coverage/
 /** The most of a .gitignore that is read. */
 const GITIGNORE_MAX_BYTES = 256 * 1024;
 
-/** GAS_TURN_STAGING=on. */
+/** GAS_TURN_STAGING: on unless it says off, so a mistyped value keeps the staging. */
 export function stagingOn(env = process.env) {
-  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
+  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() !== "off";
 }
 
 /**
@@ -617,7 +620,11 @@ export function createStagingStore({ root, work, now = Date.now }) {
   /** What a release of `state` would land: { rel: { before, after } }, the
    *  head's version it started from and the staging's (null: none). */
   function releaseChanges(state) {
-    return Object.fromEntries(changes(state).map((rel) => [rel, { before: state.base[rel] ?? null, after: state.files[rel] ?? null }]));
+    return Object.fromEntries(changes(state).map((rel) => [rel, {
+      before: state.base[rel] ?? null,
+      after: state.files[rel] ?? null,
+      commit: state.wrote?.[rel] ?? null,
+    }]));
   }
 
   /** Whether `state` would still release exactly `approved` (releaseChanges). */
@@ -625,7 +632,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const changed = changes(state);
     const paths = Object.keys(approved ?? {});
     if (changed.length !== paths.length) return false;
-    return changed.every((rel) => approved[rel] && sameFile(state.base[rel], approved[rel].before) && sameFile(state.files[rel], approved[rel].after));
+    return changed.every((rel) => approved[rel] && approved[rel].commit === (state.wrote?.[rel] ?? null)
+      && sameFile(state.base[rel], approved[rel].before) && sameFile(state.files[rel], approved[rel].after));
   }
 
   const newCommitId = () => `c${now().toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -889,6 +897,34 @@ export function createStagingStore({ root, work, now = Date.now }) {
       };
       const refused = publish(next, guard);
       return refused ?? saveAfterCommit(landed, result);
+    });
+  }
+
+  /** The approver's hold on this work's releases ({ hold_id, by, reason, session, at }), or null. */
+  function held() {
+    return readJson(holdPath);
+  }
+
+  /** Puts this work's releases on hold, under the release lock: once it
+   *  returns, no release lands unless approved under this hold. A work
+   *  already on hold keeps its hold. Returns { hold, already }. */
+  function hold({ hold_id, by = null, reason = null, session = null }) {
+    if (!ID.test(String(hold_id))) throw new Error(`not a hold id: ${hold_id}`);
+    return withLock(() => {
+      const had = held();
+      if (had) return { hold: had, already: true };
+      const record = { hold_id, by, reason, session, at: now() };
+      writeJson(holdPath, record);
+      return { hold: record, already: false };
+    });
+  }
+
+  /** Lifts the hold, under the release lock. Returns the hold it lifted, or null. */
+  function unhold() {
+    return withLock(() => {
+      const had = held();
+      if (had) rmSync(holdPath, { force: true });
+      return had;
     });
   }
 

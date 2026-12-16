@@ -24,7 +24,8 @@ j_run() { # CELL DELAY
   e2e_approver "$2"
   e2e_work_start || { e2e_check J10/work-starts "the new work starts $HARNESS_NAME at its prompt" false; return; }
   # The files' names and lines stay clear of "push": a line "push 1" in the
-  # request is enough for the cross-check to pick Publish (J10-2, push-word).
+  # request was enough for the selector's cross-check to pick Publish (J10-2),
+  # which the push-word cell checks no longer stops the export.
   # The suite in the name: a run against the same branch again adds new files,
   # not empty commits.
   local f="notes-$E2E_SUITE-$E2E_RUN"

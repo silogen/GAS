@@ -9,8 +9,8 @@
 // The model names every row a request needs. A row that would auto-mint more
 // than ReadOnly is granted only when LAYA backs it; one LAYA does not back is
 // sent to the approver instead. Rows that need approval go to the approver,
-// and ReadOnly rows are not checked. The dev selector (shared/llm_selector.js)
-// checks none; production checks each auto-mint above ReadOnly.
+// and ReadOnly rows are not checked. Today's selector (shared/llm_selector.js)
+// checks none: it grants every row named.
 
 import { catalogByLabel } from "./catalog.js";
 import { DEFAULT_TOP_FLOOR, ENVELOPE_RANK } from "./catalog_admit.js";

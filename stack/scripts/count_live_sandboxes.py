@@ -5,7 +5,7 @@
 
 """Count helper `list` JSON handles on stdin.
 
-Empty, garbage, missing `handles`, or `handles: null` is a failure — not zero.
+Empty, malformed, missing `handles`, or `handles: null` is a failure — not zero.
 `|| echo 0` on this parser is the CVE-2025-66479 shape: an error becomes the
 safe number. Exit 2 on unparseable input; print the count on success.
 """

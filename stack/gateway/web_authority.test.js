@@ -38,7 +38,7 @@ async function heldWebCall(t, name, change) {
     ? { audience: "web", sites: [`${origin}/`], pages: "require_approval" }
     : { audience: "search", provider: `${origin}/search`, format: "brave", queries: "require_approval" };
   const row = { description: "Test row", envelope: "ReadOnly", project: "local", approval: "allow" };
-  const catalog = { source: "test", rows: [
+  const catalog = { schema_version: 3, source: "test", rows: [
     { ...row, role_id: 0, label: "Investigation", egress: [] },
     { ...row, role_id: 1, label: "Research", egress: [item] },
   ] };

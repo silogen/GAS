@@ -1332,7 +1332,7 @@ impl Helper {
             .ok_or_else(|| HelperError::NotFound(format!("sandbox {sandbox_id:?}")))
     }
 
-    /// A runner channel that broke (timeout, I/O, garbage) cannot be used
+    /// A runner channel that broke (timeout, I/O, a malformed reply) cannot be used
     /// again: destroy the sandbox now instead of at the idle reap.
     async fn channel_failed(
         &self,

@@ -207,7 +207,8 @@ test("a lease that no longer lives is not kept", async () => {
 });
 
 test("after a failed classification nothing is kept", async () => {
-  await withGateway({ AXIS_CATALOG: join(tmpdir(), "turn-lease-missing.catalog.json") }, async ({ turn, rows }) => {
+  // Staging needs a catalog, so without one only a gateway without staging starts and classifies.
+  await withGateway({ AXIS_CATALOG: join(tmpdir(), "turn-lease-missing.catalog.json"), GAS_TURN_STAGING: "off" }, async ({ turn, rows }) => {
     const first = await turn(INVESTIGATE);
     const second = await turn(INVESTIGATE_AGAIN);
     assert.deepEqual(rows("llm.turn_classified").map((r) => r.data.classification?.source ?? r.data.source), ["fail_closed", "fail_closed"]);

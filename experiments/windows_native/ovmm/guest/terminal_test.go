@@ -162,10 +162,10 @@ func TestTerminalOnlyTheRunnerAnsweringTheWaitingStartIsTheTerminal(t *testing.T
 			t.Errorf("hello %v was kept", hello)
 		}
 	}
-	garbage, _ := net.Dial("unix", path)
-	writeJSON(garbage, map[string]any{"version": runnerProtocol})
-	if !closedConn(garbage) {
-		t.Error("garbage was kept")
+	malformed, _ := net.Dial("unix", path)
+	writeJSON(malformed, map[string]any{"version": runnerProtocol})
+	if !closedConn(malformed) {
+		t.Error("the malformed connection was kept")
 	}
 	extra, _ := net.Dial("unix", path)
 	writeJSON(extra, map[string]any{"version": runnerProtocol, "token": "secret", "request_id": "r1", "uid": 0})

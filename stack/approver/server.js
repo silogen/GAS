@@ -348,6 +348,8 @@ function changesOf(c) {
   return {
     base_lease_id: str(c.base_lease_id, 64),
     head_lease_id: str(c.head_lease_id, 64),
+    base_generation: Number.isSafeInteger(c.base_generation) && c.base_generation >= 0 ? c.base_generation : null,
+    head_generation: Number.isSafeInteger(c.head_generation) && c.head_generation >= 0 ? c.head_generation : null,
     digest: c.digest,
     counts: { added: count(c.counts?.added), modified: count(c.counts?.modified), deleted: count(c.counts?.deleted) },
     files: (Array.isArray(c.files) ? c.files : []).slice(0, 64).map((f) => fileOf(f, 256)),

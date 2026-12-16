@@ -36,7 +36,7 @@ const TOOLS = {
 };
 
 const CATALOG = {
-  schema_version: 2,
+  schema_version: 3,
   source: "test",
   rows: [
     {

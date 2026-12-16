@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import {
   DEVELOPER_SKILLS_HEADER,
   SESSION_VM_DEVELOPER_SKILLS,
+  committedSkill,
   composeDeveloperSkillsIndex,
   developerSkillsConfig,
   developerSkillsStore,
@@ -167,6 +168,32 @@ test("a set's digest, its staged copy and the request the helper gets agree with
   assert.equal(stageSet(store, `sha256:${"0".repeat(64)}`, entries).reason, "stage_digest_mismatch");
 });
 
+test("a committed name that is not one path segment keeps the skill out, and stageSet writes no path that leaves the set", { skip: posixOnly }, (t) => {
+  const blobs = new Map([["b1", Buffer.from(SKILL("evil"))], ["b2", Buffer.from("pwned\n")]]);
+  const repoOf = (name) => ({
+    treeById: (id) =>
+      id === "root"
+        ? new Map([["SKILL.md", { mode: "100644", id: "b1" }], [name, { mode: "100644", id: "b2" }]])
+        : null,
+    blob: (id) => blobs.get(id) ?? null,
+  });
+  for (const name of ["../../../escaped", "a/b", "..", ".", ""]) {
+    assert.match(committedSkill(repoOf(name), "root").reason ?? "", /^bad_name: /, JSON.stringify(name));
+  }
+  assert.ok(committedSkill(repoOf("notes.md"), "root").entries);
+
+  const root = tmp(t, "gas-devskills-escape-");
+  const store = join(root, "store", "sets");
+  const entries = [
+    { path: ".", kind: "dir" },
+    { path: "evil", kind: "dir" },
+    { path: "evil/../../../escaped", kind: "file", bytes: Buffer.from("pwned\n"), executable: false },
+  ];
+  assert.deepEqual(stageSet(store, treeDigest(entries), entries), { reason: "stage_bad_path" });
+  assert.equal(existsSync(join(root, "escaped")), false);
+  assert.equal(existsSync(store), false, "refused before anything is written");
+});
+
 /** A launch with a project skill, personal skills, and the VM that takes them. */
 function launch(t, { project = {}, personal = {}, allow = null, granted = "/skills" } = {}) {
   const repo = repoWith(t, project);
@@ -226,6 +253,10 @@ test("planDeveloperSkills: the project's committed skills and the allowlisted pe
     ],
   );
   assert.equal(p.files, 4);
+  for (const name of ["review", "lint"]) {
+    const { producer, class: cls, rule_ids, policy_digest } = p.skills.find((s) => s.name === name).consult ?? {};
+    assert.deepEqual({ producer, cls, rule_ids, policy_digest }, { producer: "defenseclaw", cls: "clean", rule_ids: [], policy_digest: "sha256:pack" }, `${name} keeps its screening verdict`);
+  }
   assert.equal(readFileSync(join(p.dir, "review/notes.md"), "utf8"), "Look for tests.\n", "the commit's text, not the working tree's");
   assert.equal(digestOf(p.dir), p.digest);
   assert.equal(p.dir, join(l.store, p.digest.slice(7)));

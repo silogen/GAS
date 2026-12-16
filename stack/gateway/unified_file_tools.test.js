@@ -106,7 +106,7 @@ test("on by default; GAS_FILE_TOOLS=off: /mcp offers run, session_info and the s
   await withGateway({ GAS_FILE_TOOLS: "off" }, async ({ gw, mcp }) => {
     assert.equal(gw.cfg.fileTools, false);
     const names = (await (await mcp()).listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["run", "session_info", "web_fetch"]);
+    assert.deepEqual(names, ["adopt", "release", "restore", "run", "session_info", "web_fetch"]);
   });
   assert.throws(
     () => createUnifiedGateway({ env: { AXIS_SESSION: "x", GAS_POLICY_ENGINES: "none", GAS_FILE_TOOLS: "maybe" } }),
@@ -149,7 +149,7 @@ test("session_info says when GAS_INGRESS=on runs without the DefenseClaw consult
 test("/mcp offers read, write, edit, glob and grep beside run", async () => {
   await withGateway({}, async ({ mcp }) => {
     const tools = (await (await mcp()).listTools()).tools;
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["adopt", "edit", "glob", "grep", "read", "release", "restore", "run", "session_info", "web_fetch", "write"]);
     const read = tools.find((t) => t.name === "read");
     assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ["authority", "file_path", "limit", "offset"]);
     assert.deepEqual(read.inputSchema.required, ["file_path"]);

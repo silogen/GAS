@@ -108,6 +108,12 @@
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
+# --env GAS_DEVELOPER_SKILLS=on gives the session microVM helper
+# backend.developer_skills, so a launch that lists the developer's own skills
+# finds them packed at /skills/.developer. The default harness still lists
+# none (default_harness in service_env.sh). With off or unset, preflight
+# refuses a retained custom harness launch that still lists developer skills.
+#
 # --catalog says what work runs without an approver. interactive
 # (catalog/interactive.catalog.json), the default of a fresh install, is the
 # developer desk's: reading, changing, building and testing code in the
@@ -783,15 +789,17 @@ if [ -s "$kept_catalog" ]; then
     "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
     || { keep_pinned "$kept_catalog"; die "$kept_catalog needs an authority manifest at its schema_version: sign a higher version over it and pass that pair: $(sign_cmd "$kept_catalog")$pinned"; }
 fi
-# GAS_TURN_STAGING=on enforces a row's project, which a GAS reading a catalog
-# below schema_version 3 ignores; the gateway would refuse to start.
-if [ "$(extra_env_value GAS_TURN_STAGING)" = on ]; then
+# GAS_TURN_STAGING (on unless it says off, as shared/turn_staging.js reads it)
+# enforces a row's project, which a GAS reading a catalog below
+# schema_version 3 ignores; the gateway would refuse to start.
+staging_setting="$(extra_env_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$staging_setting" != off ]; then
   staging_catalog="$kept_catalog"; [ -s "$staging_catalog" ] || staging_catalog=""
   "$NODE" --input-type=module -e "
     import { defaultCatalogPath, loadCatalogFile, stagingCatalogRefusal } from '$STACK/shared/catalog.js';
     const why = stagingCatalogRefusal(loadCatalogFile(process.argv[1] || defaultCatalogPath()));
     if (why) { console.error(why); process.exit(1); }" "$staging_catalog" \
-    || { keep_pinned "$kept_catalog"; die "--env GAS_TURN_STAGING=on needs a catalog at schema_version 3: set \"schema_version\": 3 in a copy of the catalog, sign an authority manifest over the copy (it signs at 3), and re-run with --catalog <copy> and that pair: $(sign_cmd "<copy>")$pinned"; }
+    || { keep_pinned "$kept_catalog"; die "staging (GAS_TURN_STAGING, on unless --env GAS_TURN_STAGING=off) needs a catalog at schema_version 3: set \"schema_version\": 3 in a copy of the catalog, sign an authority manifest over the copy (it signs at 3), and re-run with --catalog <copy> and that pair: $(sign_cmd "<copy>")$pinned; or keep this catalog with --env GAS_TURN_STAGING=off"; }
 fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -912,11 +920,11 @@ if selector_is_llm; then
     [ -z "$why" ] || die "the gateway would take the selector's answers from $why: run Lemonade under its own system account, or give --env AXIS_SELECTOR_UID=<that account's uid>"
   fi
 fi
-# The gateway refuses to start without what its harness mode needs: ask it
-# now, whatever --profile, so a refusal changes nothing.
+# Check the planned harness and the helper setting together, whatever
+# --profile, before touching the installed services.
 harness_check="$(mktemp)"
 gateway_env "" "" "" > "$harness_check"
-if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check" "--helper-developer-skills=$(developer_skills_mode)")"; then
   rm -f "$harness_check"
   die "the gateway would refuse to start: ${reasons//$'\n'/; }"
 fi
@@ -1276,7 +1284,7 @@ cat > "$ETC/sandbox-helper.json" <<EOF
   "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
   "profile": "high_assurance",$harness_json
-  "backend": {$harness_backend
+  "backend": {$harness_backend$(helper_developer_skills_json)
     "kind": "firecracker",
     "firecracker_bin": "$OPT/microvm/firecracker",
     "kernel": "$OPT/microvm/vmlinux",

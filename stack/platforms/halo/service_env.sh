@@ -82,7 +82,7 @@ removed_env_notice(){
   case "${1%%=*}" in
     LAYA) echo "removed from GAS; set GAS_SELECTOR=laya to select LAYA" ;;
     AXIS_SELECTOR) echo "removed from GAS; use GAS_SELECTOR to choose the classifier" ;;
-    AXIS_SELECTOR_CROSSCHECK) echo "removed from GAS; the llm selector cross-checks wider auto-mints in production only" ;;
+    AXIS_SELECTOR_CROSSCHECK) echo "removed from GAS; the llm selector no longer cross-checks its pick" ;;
     *) echo "removed from GAS; each user turn is classified" ;;
   esac
 }
@@ -184,8 +184,9 @@ choose_harness_argv(){ # STACK GATEWAY_ENV
   HARNESS_ARGV_DEFAULT=0
   HARNESS_LAUNCH=""
   if [ -z "${HARNESS_ARGV:-}" ] && [ -r "$2" ] && ! grep -qxF "$HARNESS_ARGV_DEFAULT_MARK" "$2"; then
-    HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$2" | tail -1)"
-    HARNESS_LAUNCH="$(sed -n "s/^GAS_HARNESS_LAUNCH='\(.*\)'\$/\1/p" "$2" | tail -1)"
+    # Keep the installer's single-quoted JSON even with hand-edited whitespace.
+    HARNESS_ARGV="$(sed -n "s/^[[:blank:]]*HARNESS_ARGV[[:blank:]]*=[[:blank:]]*'\([^']*\)'[[:space:]]*\$/\1/p" "$2" | tail -1)"
+    HARNESS_LAUNCH="$(sed -n "s/^[[:blank:]]*GAS_HARNESS_LAUNCH[[:blank:]]*=[[:blank:]]*'\([^']*\)'[[:space:]]*\$/\1/p" "$2" | tail -1)"
   fi
   if [ -z "${HARNESS_ARGV:-}" ]; then
     out="$(default_harness "$1")" || return 1
@@ -236,10 +237,40 @@ extra_env_is(){ # NAME VALUE
   v="$(extra_env_value "$1")"
   [ "$v" = "$2" ] || [ "$v" = "'$2'" ] || [ "$v" = "\"$2\"" ]
 }
+
+# The launcher's developerSkillsConfig trims the value and defaults empty to
+# off. Saved EnvironmentFile values may also have one pair of outer quotes.
+developer_skills_mode(){
+  local v
+  v="$(extra_env_value GAS_DEVELOPER_SKILLS)"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  case "$v" in \'*\'|\"*\") v="${v:1:-1}" ;; esac
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "${v:-off}"
+}
+
 extra_env_refusal(){
   if extra_env_is GAS_HARNESS_TOOLS planning \
     && ! extra_env_is GAS_PLANNING on && ! extra_env_is GAS_PLAN_FIRST on; then
     echo "--env GAS_HARNESS_TOOLS=planning needs --env GAS_PLANNING=on or GAS_PLAN_FIRST=on: without either the gateway does not serve the permission tool the harness asks"
+  fi
+  local mode
+  mode="$(developer_skills_mode)"
+  case "$mode" in
+    on|off) ;;
+    *) echo "--env GAS_DEVELOPER_SKILLS is on or off, not $mode" ;;
+  esac
+}
+
+# The session microVM helper's backend line for --env GAS_DEVELOPER_SKILLS=on,
+# or nothing: with it the helper packs the developer's set the gateway sends
+# under /skills/.developer (shared/developer_skills.js); without it the gateway
+# refuses that set (session_vm_has_no_developer_skills).
+helper_developer_skills_json(){
+  if [ "$(developer_skills_mode)" = on ]; then
+    printf '\n    "developer_skills": true,'
   fi
 }
 
@@ -284,7 +315,7 @@ broker_env(){
 # $1: the catalog the gateway pins (empty for none); $2: DefenseClaw's token
 # file; $3: the outside MCP server list (empty for none).
 gateway_env(){
-  local catalog="$1" token="$2" servers="${3:-}" kv
+  local catalog="$1" token="$2" servers="${3:-}" kv developer_skills_set=0
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
@@ -363,8 +394,15 @@ gateway_env(){
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
+    if [ "${kv%%=*}" = GAS_DEVELOPER_SKILLS ]; then
+      developer_skills_set=1
+      continue
+    fi
     echo "$kv"
   done
+  if [ "$developer_skills_set" = 1 ]; then
+    echo "GAS_DEVELOPER_SKILLS=$(developer_skills_mode)"
+  fi
 }
 
 # Every key gateway_env writes itself, in any configuration.

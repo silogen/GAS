@@ -65,10 +65,12 @@ if [ -n "${GAS_WEBSEARCH_KEY_FILE:-}" ]; then
   esac
 fi
 
-# GAS_TURN_STAGING=on: the gateway serves release, adopt and restore
+# GAS_TURN_STAGING (on unless it says off, as shared/turn_staging.js reads
+# it): the gateway serves release, adopt and restore
 # (gateway/staging_plane.js); without release a turn's changes never reach
 # the head the developer pulls.
-if [ "${GAS_TURN_STAGING:-off}" = on ]; then
+_staging="$(printf '%s' "${GAS_TURN_STAGING:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$_staging" != off ]; then
   for _t in mcp__axis__release mcp__axis__adopt mcp__axis__restore; do
     case ",$AXIS_ALLOWED_TOOLS," in
       *",$_t,"*) ;;
@@ -77,6 +79,7 @@ if [ "${GAS_TURN_STAGING:-off}" = on ]; then
   done
   unset _t
 fi
+unset _staging
 
 # Disallow every built-in that can touch the machine, reach outside or spawn a
 # subagent that would bypass the connector, by its name and by each legacy name
@@ -417,7 +420,8 @@ axis_guest_launch() {
   AXIS_GUEST_APPEND="" AXIS_GUEST_SESSION="" AXIS_GUEST_TIMEOUT=""
   AXIS_GUEST_ISOLATION=(--bare)
   if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] || [ "$AXIS_HARNESS_PROMPT" != minimal ] || axis_skills_on; then
-    if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
+    # Memory and project skills alike pin the work's commit in its conversation.
+    if { [ "${GAS_PROJECT_MEMORY:-off}" = on ] || [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]; } && [ "${GAS_CONVERSATION:-on}" != off ]; then
       plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
         echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
         return 2

@@ -706,6 +706,7 @@ export function createStagingPlane({
     const fields = {
       staging_id: id,
       by,
+      ...(r.revoked ? { revoked: r.revoked } : {}),
       ...(r.generation !== undefined ? { generation: r.generation } : {}),
       files: r.files?.length ?? 0,
       ...(r.files ? { digest: pathsDigest(r.files) } : {}),
@@ -729,7 +730,8 @@ export function createStagingPlane({
     const ka = Object.keys(a);
     if (ka.length !== Object.keys(b).length) return false;
     const same = (x, y) => (!x || !y ? !x && !y : x.sha256 === y.sha256 && Boolean(x.exec) === Boolean(y.exec));
-    return ka.every((rel) => b[rel] && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
+    return ka.every((rel) => b[rel] && a[rel].commit === b[rel].commit
+      && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
   };
 
   const digestOf = (value) => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
@@ -1167,6 +1169,20 @@ export function createStagingPlane({
     return h ? { generation: h.generation, files: h.files, at: (n) => store.generationFiles(n), objectPath: (sha) => store.objectPath(sha) } : null;
   }
 
+  /** What a pull would bring that differs from the head at `generation`
+   *  (work_changes.js manifestChanges), for the approver deciding on a
+   *  taint; null before the head, or when that generation is not kept (a
+   *  head from before generations were kept, or one pruned). */
+  async function headChanges(work, generation) {
+    const store = storeOf(work);
+    const h = store.head();
+    if (!h) return null;
+    const before = store.generationFiles(generation);
+    if (!before) return null;
+    const c = await manifestChanges({ before, after: h.files, pathOf: (_side, _rel, f) => store.objectPath(f.sha256) });
+    return { base_generation: generation, head_generation: h.generation, ...c };
+  }
+
   return {
     beforeCall,
     afterCall,
@@ -1182,6 +1198,7 @@ export function createStagingPlane({
     discard,
     exportBackup,
     head,
+    headChanges,
     kept,
     tell,
     holdReleases,

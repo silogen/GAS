@@ -272,7 +272,7 @@ test("plan first: re-admitting the primary as ReadOnly also retires the earlier 
   const catalog = join(dir, "rows.json");
   const replay = join(dir, "turn.json");
   const row = (label, role_id, envelope) => ({ label, role_id, description: label, approval: "allow", envelope, project: "local", egress: [] });
-  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
+  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ schema_version: 3, rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
   change("ExecuteLocal");
   writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Build: { noul: 0.98 }, Testing: { noul: 0.91 } } }));
   await withPlanning(async ({ gw, approver, admin }) => {
@@ -521,7 +521,7 @@ async function servedTools(extra, fn = async () => {}) {
 }
 
 test("the planning tools are served only with GAS_PLANNING=on, and answer over MCP", async () => {
-  assert.deepEqual(await servedTools({}), ["run", "session_info", "web_fetch"]);
+  assert.deepEqual(await servedTools({}), ["adopt", "release", "restore", "run", "session_info", "web_fetch"]);
   const text = (res) => res.content.map((b) => b.text).join("");
   const names = await servedTools({ GAS_PLANNING: "on" }, async (client) => {
     const plan = await client.callTool({ name: "submit_plan", arguments: { plan: "look, then patch", needs: "WriteCapable" } });
@@ -535,7 +535,7 @@ test("the planning tools are served only with GAS_PLANNING=on, and answer over M
     const readOnly = (await client.listTools()).tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort();
     assert.deepEqual(readOnly, ["ask_user", "session_info", "submit_plan"], "what Claude Code's plan mode may call; run is not among them");
   });
-  assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan", "web_fetch"]);
+  assert.deepEqual(names, ["adopt", "ask_user", "permission", "release", "restore", "run", "session_info", "submit_plan", "web_fetch"]);
 });
 
 test("of the file tools, plan mode may call read, glob and grep; write and edit are not marked read-only", async () => {

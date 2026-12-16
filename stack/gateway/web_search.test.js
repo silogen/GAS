@@ -111,7 +111,8 @@ async function withSearch(fn, { queries = "allow", limits = null, approver: with
     const provider = (held.provider = await startProvider(answer));
     const item = { audience: "search", provider: provider.url, format: "brave", queries, ...(limits ? { limits } : {}) };
     const catalogPath = join(dir, "catalog.json");
-    await writeFile(catalogPath, JSON.stringify(catalog ? catalog(item) : catalogFor(search ? item : null)));
+    // Staging, on by default, runs only under a catalog at schema_version 3.
+    await writeFile(catalogPath, JSON.stringify({ schema_version: 3, ...(catalog ? catalog(item) : catalogFor(search ? item : null)) }));
     const keyFile = join(dir, "search.key");
     await writeFile(keyFile, "test-search-key\n");
     const env = {

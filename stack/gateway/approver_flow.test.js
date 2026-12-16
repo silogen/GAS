@@ -1746,7 +1746,7 @@ test("a hold where the gateway does not stage releases, or of a session no gatew
     assert.deepEqual(off.hold, { result: "staging_off", gateways: 1, answered: 1, applied: 0 });
     const out = await gasApprove(sockets, "hold", "SESSION", "suspected exfiltration");
     assert.deepEqual([out.code, out.stderr], [1, "gas-approve: no gateway has session SESSION\n"]);
-  });
+  }, { env: { GAS_TURN_STAGING: "off" } });
 });
 
 test("a failed hold leaves pending releases intact; only a confirmed hold denies earlier releases", async () => {
@@ -1796,6 +1796,37 @@ test("a failed hold leaves pending releases intact; only a confirmed hold denies
     assert.match((await gasApprove(sockets, "list")).stdout, /under {2}session=s .*\n.*the work's releases are on hold \(gas-approve hold\)/);
     socket.destroy();
   });
+});
+
+test("a hold no gateway confirmed denies nothing: one not written, and one whose gateway went away", async () => {
+  for (const answer of ["not_applied", "gone"]) {
+    await withApprover(async ({ sockets, approver, admin }) => {
+      // `socket` asked the release; with "gone", the gateway that holds the
+      // session's work is another, which goes away instead of answering.
+      const socket = net.createConnection(sockets.gateway);
+      const holder = answer === "gone" ? net.createConnection(sockets.gateway) : null;
+      const heard = [];
+      readLines(socket, (m) => {
+        heard.push(m);
+        if (m.type !== "hold") return;
+        if (holder) send(socket, { op: "holding", hold_id: m.hold_id, held: false });
+        else send(socket, { op: "holding", hold_id: m.hold_id, held: true, applied: false, outcome: "hold_not_written" });
+      });
+      if (holder) readLines(holder, (m) => m.type === "hold" && holder.destroy());
+      await Promise.all([socket, holder].filter(Boolean).map((s) => new Promise((r) => s.on("connect", r))));
+      const changes = { digest: `sha256:${"c".repeat(64)}`, counts: { added: 0, modified: 1, deleted: 0 }, files: [], files_total: 1, diff: "", clipped: false, advice: null };
+      const release = { staging_id: "s1-abc", by: "agent", from_session: "s", from_turn: 2, base_generation: 0, generation: 1, marked: false };
+      send(socket, { op: "request", approval: { approval_id: "before", session: "s", turn: 3, kind: "release", changes, release } });
+      await waitFor(() => approver.pending.has("before"));
+
+      const reply = await admin({ op: "hold", session: "s", reason: "suspected exfiltration" });
+      assert.equal(reply.type, "error", answer);
+      assert.equal(reply.hold.applied, 0, answer);
+      assert.deepEqual([...approver.pending.keys()], ["before"], `${answer}: the release asked before stays pending`);
+      assert.equal(heard.some((m) => m.type === "decision"), false, `${answer}: nothing was decided`);
+      socket.destroy();
+    });
+  }
 });
 
 test("a stop for a session no gateway has is an error, revokes nothing, and gas-approve exits non-zero", async () => {

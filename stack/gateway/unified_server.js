@@ -147,6 +147,7 @@ import {
   sweepAuthority,
   webAuthority,
 } from "./tool_plane/broker.js";
+import { liveLease } from "../broker/checks.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
@@ -197,7 +198,6 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
-import { liveLease } from "../broker/checks.js";
 import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
@@ -507,7 +507,7 @@ export function createUnifiedGateway({
     stateRoot,
     log,
     onRelease: (released) => {
-      registryTool?.released(released.leaseId);
+      sessionRegistryTool?.released(released.leaseId);
       serviceTool?.released(released.leaseId, released.reason);
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) });
     },
@@ -587,6 +587,12 @@ export function createUnifiedGateway({
           log,
         })
       : null;
+  // The work's staged head generation, null before the head is taken.
+  function stagedHeadGeneration() {
+    const work = identity.lineageBound ? safeLeaseId(identity.lineage?.campaign_id || identity.lineage?.lease_id) : null;
+    const g = work ? staging?.head(work)?.generation : null;
+    return Number.isSafeInteger(g) ? g : null;
+  }
   // A lease of this turn, as staging needs it: its row's project, envelope and label.
   function stagingLeaseInfo(leaseId) {
     const c = identity.turnLeaseId ? routeCandidates().find((x) => x.lease_id === leaseId) : null;
@@ -2376,7 +2382,9 @@ export function createUnifiedGateway({
       evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
       cleared: t.cleared,
       wrote: Boolean(t.wrote),
-      ...(t.wrote ? { wrote_base: t.wrote.base_lease_id ?? null, wrote_at: t.wrote.at ?? null } : {}),
+      ...(t.wrote
+        ? { wrote_base: t.wrote.base_lease_id ?? null, wrote_at: t.wrote.at ?? null, ...(staging ? { wrote_generation: t.wrote.generation ?? null } : {}) }
+        : {}),
       conversation_id: harnessConversation,
       ...(t.inherited?.length ? { inherited: t.inherited } : {}),
     };
@@ -2387,10 +2395,13 @@ export function createUnifiedGateway({
   // before the call runs, so a call cut short still counts, and after a call
   // whose own result tainted the session (reportRun); a clear and a new taint
   // start over. `base_lease_id` is the checkout's prior head, not an active
-  // turn copied by a private child. Null falls back to the work root.
+  // turn copied by a private child. Null falls back to the work root. With
+  // staging, `generation` is the head's (null before the head is taken: the
+  // head is then made from a lease's copy, which these writes may be in).
   function markWrote(envelope, leaseId) {
     if (!isTainted() || identity.taint.wrote || envelope === ENVELOPE.ReadOnly) return;
     identity.taint.wrote = { lease_id: leaseId ?? null, base_lease_id: seeder.sourceOf(leaseId), turn: currentTurn, at: Date.now() / 1000 };
+    if (staging) identity.taint.wrote.generation = stagedHeadGeneration();
     emitDurable({
       sqliteSink: sink,
       fallbackSink: fallback,
@@ -2444,10 +2455,27 @@ export function createUnifiedGateway({
     if (writes.some((w) => !Number.isFinite(w.at))) return root;
     return writes.reduce((a, b) => (b.at < a.at ? b : a)).base;
   }
+  // With a staged head, what a pull sends is the head, which only a release
+  // moves: the diff starts at the head generation the taint whose writes
+  // began first started from, by the same order. Null when a taint did not
+  // record one (a gateway without staging, a subagent's, or writes before the
+  // head was taken), or their order is not recorded: the diff then runs from
+  // changesBase's lease to the head's tree.
+  function changesGeneration({ own, sources }) {
+    const writes = [
+      ...(sources ?? [null]).map((s) => s && { generation: s.wrote_generation, at: s.wrote_at }),
+      ...(own ? [{ generation: own.wrote.generation ?? null, at: own.wrote.at ?? null }] : []),
+    ];
+    if (!writes.length || writes.some((w) => !Number.isSafeInteger(w?.generation))) return null;
+    if (writes.length === 1) return writes[0].generation;
+    if (writes.some((w) => !Number.isFinite(w.at))) return null;
+    return writes.reduce((a, b) => (b.at < a.at ? b : a)).generation;
+  }
 
   // What an approver deciding on this session's taint is shown of the work's
   // files: null when no taint keeps them tainted, else what changed since
-  // changesBase (gateway/work_changes.js) with DefenseClaw's advice on what the
+  // changesBase, or with a staged head since changesGeneration
+  // (gateway/work_changes.js), with DefenseClaw's advice on what the
   // changes add, or why they could not be compared. Advice only: it holds
   // nothing and clears nothing.
   const changesConsult = createPromptConsult(env);
@@ -2457,7 +2485,10 @@ export function createUnifiedGateway({
     const taint = filesTaint();
     if (!taint.own && taint.sources?.length === 0) return null;
     try {
-      const c = await projectDoor.changes(changesBase(taint));
+      const work = safeLeaseId(identity.lineage.campaign_id || identity.lineage.lease_id);
+      const g = staging && work ? changesGeneration(taint) : null;
+      const staged = g === null ? null : await staging.headChanges(work, g);
+      const c = staged ?? (await projectDoor.changes(changesBase(taint)));
       if (!c) return { error: "the work's files changed in the directory they are compared from, so there is no earlier copy to compare" };
       const { added, entries, ...shown } = c;
       const advice = advise ? await screenChanges(added, { consult: changesConsult, env }) : null;
@@ -2475,12 +2506,22 @@ export function createUnifiedGateway({
   }
 
   // The ledger keeps what the approver was shown of the changes by digest and
-  // counts, never names or content: the lease directories it names hold them.
+  // counts, never names or content: the lease directories, or the staged
+  // head's generations, it names hold them.
   const ledgerChanges = (c) =>
     c && {
       ...(c.error
         ? { error: c.error }
-        : { base_lease_id: c.base_lease_id, head_lease_id: c.head_lease_id, digest: c.digest, counts: c.counts, clipped: c.clipped }),
+        : Number.isSafeInteger(c.base_generation)
+          ? { base_generation: c.base_generation, head_generation: c.head_generation, digest: c.digest, counts: c.counts, clipped: c.clipped }
+          : {
+              base_lease_id: c.base_lease_id,
+              head_lease_id: c.head_lease_id,
+              ...(Number.isSafeInteger(c.head_generation) ? { head_generation: c.head_generation } : {}),
+              digest: c.digest,
+              counts: c.counts,
+              clipped: c.clipped,
+            }),
       advice: c.advice ? { ...c.advice, flagged: c.advice.flagged.length } : null,
     };
 
@@ -3098,7 +3139,7 @@ export function createUnifiedGateway({
         log,
         env,
         outTainted: pullTainted,
-        onReceived: (work, dir) => registryTool?.pinStart(work, dir),
+        onReceived: (work, dir) => sessionRegistryTool?.pinStart(work, dir),
         onOffered: (files) => landing.offered(files),
         onKept: (kept) => {
           landing.kept(kept);
@@ -3412,7 +3453,7 @@ export function createUnifiedGateway({
   // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
   // auto is resolved to on or off before start (run_unified.sh); one that
   // reaches here unresolved serves nothing, as the launches were planned off.
-  let registryTool = null;
+  let sessionRegistryTool = null;
   if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "auto") {
     log("GAS_REGISTRY_HOP=auto was not resolved before start (gateway/run_unified.sh does): install_packages is not offered");
   }
@@ -3420,7 +3461,7 @@ export function createUnifiedGateway({
     if (process.platform === "win32") {
       log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
     } else {
-      registryTool = createRegistryTool({
+      sessionRegistryTool = createRegistryTool({
         env,
         auditDb: cfg.auditDb,
         stateRoot,
@@ -3554,7 +3595,7 @@ export function createUnifiedGateway({
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
   async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
-    if (registryTool) await registryTool.restore(harness);
+    if (sessionRegistryTool) await sessionRegistryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
     if (out.event?.block_reason === "authority_changed") {
@@ -3865,7 +3906,7 @@ export function createUnifiedGateway({
           resultBodies: !(bound && resolved.reason === "catalog_allow"),
           authorityTools: authorityTools(),
           rulesDigest: gatewayRulesDigest,
-          installTool: registryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,
+          installTool: sessionRegistryTool && !channelLeaseId && !spec.argvRedacted ? "install_packages" : null,
         };
         markWrote(sel.envelope, call.lineage.lease_id);
         let out = await handleRun(runArgs);
@@ -3995,6 +4036,12 @@ export function createUnifiedGateway({
     // The subagent starts from this turn's files as they are now.
     const seeded = await seeder.ensure(identity.forCall());
     if (unseededReason(seeded)) return refuse("parent_not_synced", { sync_error: seeded.sync_error ?? seeded.refused });
+    // With staging, what a sibling committed or adopt took on reaches this
+    // turn's lease before the subagent is seeded from it.
+    if (staging) {
+      const up = await staging.beforeCall(parentLease);
+      if (up?.refused) return refuse("parent_not_synced", { sync_error: up.refused });
+    }
     if (sandboxing.executor) {
       const synced = await sandboxing.executor.syncLease(parentLease);
       if (!synced.ok && synced.reason !== "not_imported") return refuse("parent_not_synced", { sync_error: synced.reason });
@@ -4287,6 +4334,9 @@ export function createUnifiedGateway({
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" }, staging && !channelLeaseId ? { instructions: STAGING_INSTRUCTIONS } : undefined);
     const gasToolNames = [];
+    // Installs route across catalog leases and write to the turn workspace.
+    // A lease-bound server must not offer that session-level operation.
+    const registryTool = channelLeaseId ? null : sessionRegistryTool;
     const register = mcp.tool.bind(mcp);
     mcp.tool = (name, ...rest) => {
       gasToolNames.push(name);
@@ -4881,11 +4931,11 @@ export function createUnifiedGateway({
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
-    installPackages: registryTool
+    installPackages: sessionRegistryTool
       ? async (args) => {
           await ensureSession();
           mintTurnIfNeeded(currentTurn);
-          return registryTool.installPackages(args);
+          return sessionRegistryTool.installPackages(args);
         }
       : null,
     door,

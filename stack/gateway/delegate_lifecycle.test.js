@@ -64,7 +64,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     await post(conversation("run the tests"));
     const { client, names } = await tools(port);
     try {
-      assert.deepEqual(names, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
+      assert.deepEqual(names, ["adopt", "delegate", "edit", "glob", "grep", "read", "release", "restore", "run", "session_info", "web_fetch", "write"]);
       const res = await client.callTool({ name: "delegate", arguments: { task: "run the tests RUN<<pytest -q>>" } });
       assert.equal(res.isError, undefined);
       assert.match(res.content[0].text, /^Sub-agent parent\.sub-\w+ answered/);
@@ -76,7 +76,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     async ({ port }) => {
       const { client, names } = await tools(port);
       await client.close();
-      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
+      assert.deepEqual(names, ["adopt", "edit", "glob", "grep", "read", "release", "restore", "run", "session_info", "web_fetch", "write"]);
     },
     { env: { GAS_DELEGATE: "off" } },
   );

@@ -540,6 +540,8 @@ This blueprint integrates the following open-source components, each governed by
 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) lists everything else: the third-party content in
 this repository, what the release archives carry (including the session microVM's Linux kernel and
 Ubuntu root filesystem), the packages the installers fetch, and the tools used only to develop GAS.
+[`SOURCE_MANIFEST.md`](./SOURCE_MANIFEST.md) maps every file and folder in the repository, every
+binary in a release, and the origin of each image.
 
 ---
 

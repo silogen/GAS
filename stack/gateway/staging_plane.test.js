@@ -11,7 +11,8 @@ import test from "node:test";
 import { createStagingPlane } from "./staging_plane.js";
 import { fileFacts, planPull } from "../shared/project_tree.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, parents = {} } = {}) {
+  const roots = Object.fromEntries(Object.values(parents).map((p) => [p, true]));
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -26,6 +27,10 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
   const applied = [];
   // What the approver was asked, each with the decision's `apply`.
   const asked = [];
+  // The lease tree: each lease minted under parents[id] or ROOT; TURN asks for the agent.
+  const revoked = new Set();
+  const parentOf = (id) => (id === "ROOT" || id in roots ? null : (parents[id] ?? "ROOT"));
+  const leaseLive = (id) => Boolean(id) && !dead.has(id) && !revoked.has(id) && !revoked.has(parentOf(id));
   let tainted = null;
   let turn = 1;
   const executor = {
@@ -66,6 +71,8 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       : null,
     ...(onApproved ? { onApproved } : {}),
     developerDecides,
+    leaseLive,
+    parentOf,
     record: (kind, fields) => events.push([kind, fields]),
   });
   let plane = make();
@@ -87,6 +94,19 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     live,
     taint: (t) => (tainted = t),
     nextTurn: () => (turn += 1),
+    // A later session of the same work, under the same lease tree.
+    laterSession: () =>
+      createStagingPlane({
+        stateRoot,
+        session: "s2",
+        workRoot: () => "w1",
+        currentTurn: () => 1,
+        leaseInfo: (id) => leases[id] ?? null,
+        runApply: async () => ({ ran: true, result: { code: 0 } }),
+        leaseLive,
+        parentOf,
+        record: (kind, fields) => events.push([kind, fields]),
+      }),
   };
 }
 

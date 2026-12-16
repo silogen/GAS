@@ -187,8 +187,10 @@ e2e_checkout_unchanged() { # FILE...: as the seed has them
 # authority is the catalog row's position, so it differs between the catalogs;
 # the catalog's profile names both rows, and run.sh checks them against the
 # installed catalog. The export prompt is one plain request and names no row:
-# as numbered steps, or with the word "push" in it, the cross-check does not
-# confirm the write row and the turn runs ReadOnly (J10-2).
+# as numbered steps, or with the word "push" in it, the llm selector's
+# cross-check used to leave the write row unconfirmed, so the turn ran
+# ReadOnly (J10-2). The selector no longer cross-checks; J10's numbered-steps
+# and push-word cells check that such a request now exports.
 e2e_write_row() { echo "authority $CATALOG_WRITE_ROW, $CATALOG_WRITE_LABEL"; }
 e2e_push_row() { echo "authority $CATALOG_PUSH_ROW, $CATALOG_PUSH_LABEL"; }
 e2e_export_prompt() { # FILE LINE
@@ -214,6 +216,25 @@ e2e_route_matches() {
     frontier) [[ -n "$tiers" && "$tiers" != *local* ]] ;;
     router) [ -n "$decisions" ] ;;
   esac || { echo "route.tiers=$tiers route.decisions=$decisions (want $GAS_E2E_MODEL_ROUTE)"; return 1; }
+}
+
+# Whether the desk's gateway stages turns: GAS_TURN_STAGING is on unless it is
+# off (stack/README.md, GAS_TURN_STAGING), so an omitted setting stages.
+e2e_staging_on() {
+  [ "$(desk_gateway_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != off ]
+}
+
+# The live session's id, from `gas status` as the desk user.
+e2e_session_id() {
+  desk_as_dev gas status 2> /dev/null | python3 -c '
+import json, sys
+t = sys.stdin.read()
+try:
+    d = json.loads(t.split("\nsession:\n", 1)[1].split("\nwork:", 1)[0])
+except (IndexError, ValueError):
+    sys.exit(1)
+s = d.get("session")
+sys.exit(1) if not isinstance(s, str) or not s else print(s)'
 }
 
 # Sets the gateway setting KEY to VALUE for this run; the desk driver puts

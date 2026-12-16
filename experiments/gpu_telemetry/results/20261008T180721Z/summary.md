@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Device telemetry A/B — AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (20261008T180721Z)
 
 5 calls per arm, 400 max tokens, 1000 ms sampling, 20 s idle windows.

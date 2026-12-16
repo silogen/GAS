@@ -156,6 +156,9 @@ const CARRIED = {
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
+/** Where a taint's changes start: the staged head's generation (GAS_TURN_STAGING), else a lease. */
+const since = (c) => (Number.isSafeInteger(c.base_generation) ? `the work's head at generation ${c.base_generation}` : `lease ${c.base_lease_id}`);
+
 function printChanges(c, id, { whole = false, planDigest = null, release = false } = {}) {
   if (!c) return;
   if (release) return printReleaseChanges(c, id, { whole, cmd: "gas-approve" });
@@ -163,11 +166,11 @@ function printChanges(c, id, { whole = false, planDigest = null, release = false
     console.log(`    the work's files changed under the taint, and were not compared: ${shown(c.error)}`);
     console.log("    so this request cannot clear the taint: approve or deny it without --clear-taint");
   } else if (!filesChanged(c)) {
-    console.log(`    the work's files could change under the taint; none differs from lease ${c.base_lease_id}`);
+    console.log(`    the work's files could change under the taint; none differs from ${since(c)}`);
     return;
   } else {
     const n = c.counts;
-    console.log(`    the work's files changed under the taint, since lease ${c.base_lease_id}: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
+    console.log(`    the work's files changed under the taint, since ${since(c)}: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
     for (const f of c.files) console.log(`      ${fileLine(f)}`);
     const total = n.added + n.modified + n.deleted;
     if (total > c.files.length) console.log(`      (${total - c.files.length} more: gas-approve files ${id})`);
