@@ -272,7 +272,7 @@ test("plan first: re-admitting the primary as ReadOnly also retires the earlier 
   const catalog = join(dir, "rows.json");
   const replay = join(dir, "turn.json");
   const row = (label, role_id, envelope) => ({ label, role_id, description: label, approval: "allow", envelope, project: "local", egress: [] });
-  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
+  const change = (envelope) => writeFileSync(catalog, JSON.stringify({ schema_version: 3, rows: [row("Build", 0, envelope), row("Testing", 1, "ExecuteLocal")] }));
   change("ExecuteLocal");
   writeFileSync(replay, JSON.stringify({ replay: true, threshold: 0.7, questions: { Build: { noul: 0.98 }, Testing: { noul: 0.91 } } }));
   await withPlanning(async ({ gw, approver, admin }) => {
