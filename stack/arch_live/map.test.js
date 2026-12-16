@@ -32,6 +32,10 @@ test("edges join known components, once each", () => {
   assert.equal(ids.size, NODES.length);
 });
 
+test("every edge says what its caller asks", () => {
+  for (const e of EDGES) assert.ok(typeof e.label === "string" && e.label.length > 0 && e.label.length <= 20, `${e.a}->${e.b}: ${e.label}`);
+});
+
 test("every event the telemetry contract documents has a rule and lands on drawn edges", () => {
   const contract = readFileSync(join(STACK, "TELEMETRY_CONTRACT.md"), "utf8");
   const names = new Set();

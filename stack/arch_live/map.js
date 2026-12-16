@@ -45,34 +45,36 @@ export const GROUPS = [
   { id: "daemon", label: "unified_server.js — one process", x: 235, y: 20, w: 620, h: 545 },
 ];
 
-/** Undirected paths. kind "data" is drawn dashed; via bends the line around
- *  the boxes between its ends. */
+/** Paths, from the side that starts the exchange (a) to the side it asks (b);
+ *  label says what a asks of b. kind "data" is a copy or a sample, drawn
+ *  dashed; via bends the line around the boxes between its ends. An event can
+ *  run either way along a path: against it is the answer. */
 export const EDGES = [
-  ["door", "gateway"],
-  ["harness", "gateway"],
-  ["gateway", "inference"],
-  ["gateway", "toolplane"],
-  ["inference", "classify"],
-  ["inference", "ingress"],
-  ["inference", "router"],
-  ["inference", "lemonade"],
-  ["inference", "frontier", "call", [[640, 300]]],
-  ["classify", "broker", "call", [[875, 60], [875, 505]]],
-  ["ingress", "defenseclaw"],
-  ["toolplane", "admission"],
-  ["admission", "defenseclaw"],
-  ["admission", "broker"],
-  ["approver", "broker"],
-  ["broker", "microvm"],
-  ["broker", "axis"],
-  ["microvm", "axis"],
-  ["toolplane", "outside"],
-  ["broker", "credproxy"],
-  ["gateway", "ledger", "data"],
-  ["ledger", "witness", "data"],
-  ["ledger", "splunk", "data"],
-  ["lemonade", "device", "data"],
-].map(([a, b, kind = "call", via = []]) => ({ a, b, kind, via }));
+  ["door", "gateway", "start session"],
+  ["harness", "gateway", "model call · run"],
+  ["gateway", "inference", "/v1/messages"],
+  ["gateway", "toolplane", "MCP run"],
+  ["inference", "classify", "classify turn"],
+  ["inference", "ingress", "screen result"],
+  ["inference", "router", "which tier?"],
+  ["inference", "lemonade", "local model"],
+  ["inference", "frontier", "escalate", "call", [[640, 300]]],
+  ["classify", "broker", "mint turn lease", "call", [[875, 60], [875, 505]]],
+  ["ingress", "defenseclaw", "scan"],
+  ["toolplane", "admission", "admit?"],
+  ["admission", "defenseclaw", "judge"],
+  ["admission", "broker", "commit · receipt"],
+  ["broker", "approver", "approve?"],
+  ["broker", "microvm", "exec in VM"],
+  ["broker", "axis", "exec on host"],
+  ["microvm", "axis", "exec"],
+  ["toolplane", "outside", "outside call"],
+  ["broker", "credproxy", "push · open PR"],
+  ["gateway", "ledger", "append", "data"],
+  ["ledger", "witness", "checkpoint", "data"],
+  ["ledger", "splunk", "ship copy", "data"],
+  ["device", "lemonade", "sample GPU", "data"],
+].map(([a, b, label, kind = "call", via = []]) => ({ a, b, label, kind, via }));
 
 const EDGE_KEYS = new Set(EDGES.flatMap(({ a, b }) => [`${a}>${b}`, `${b}>${a}`]));
 

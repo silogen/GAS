@@ -65,6 +65,24 @@
     return { x: a.x + dx * s, y: a.y + dy * s };
   }
 
+  /** The label at the middle of a line's longest segment. */
+  function edgeLabel(pts, text) {
+    let best = 0;
+    let len = -1;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const d = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (d > len) {
+        len = d;
+        best = i;
+      }
+    }
+    const p = pts[best];
+    const q = pts[best + 1];
+    const t = svg("text", { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 - 4, class: "edge-label", "text-anchor": "middle" });
+    t.textContent = text;
+    return t;
+  }
+
   function drawMap(map) {
     const root = $("map");
     root.replaceChildren();
@@ -76,18 +94,30 @@
       grp.append(label);
       root.append(grp);
     }
+    const defs = svg("defs");
+    for (const [id, cls] of [["arrow", "arrow"], ["arrow-hot", "arrow hot"]]) {
+      const m = svg("marker", { id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+      m.append(svg("path", { d: "M0,1 L9,5 L0,9 z", class: cls }));
+      defs.append(m);
+    }
+    root.append(defs);
     const byId = new Map(map.nodes.map((n) => [n.id, n]));
     const edgeLayer = svg("g");
-    root.append(edgeLayer);
+    const labelLayer = svg("g");
+    root.append(edgeLayer, labelLayer);
     for (const e of map.edges) {
       const a = byId.get(e.a);
       const b = byId.get(e.b);
       const via = (e.via || []).map(([x, y]) => ({ x, y }));
       const pts = [border(a, via[0] || b), ...via, border(b, via[via.length - 1] || a)];
-      const line = svg("polyline", { points: pts.map((p) => `${p.x},${p.y}`).join(" "), class: `edge ${e.kind}` });
+      const line = svg("polyline", { points: pts.map((p) => `${p.x},${p.y}`).join(" "), class: `edge ${e.kind}`, "marker-end": "url(#arrow)" });
+      const title = svg("title");
+      title.textContent = `${a.label} → ${b.label}: ${e.label}`;
+      line.append(title);
       edgeLayer.append(line);
-      state.edges.set(`${e.a}>${e.b}`, { line, pts });
-      state.edges.set(`${e.b}>${e.a}`, { line, pts: [...pts].reverse() });
+      if (e.label) labelLayer.append(edgeLabel(pts, e.label));
+      state.edges.set(`${e.a}>${e.b}`, { line, pts, forward: true });
+      state.edges.set(`${e.b}>${e.a}`, { line, pts: [...pts].reverse(), forward: false });
     }
     for (const n of map.nodes) {
       const g = svg("g", { class: "node", transform: `translate(${n.x - n.w / 2},${n.y - n.h / 2})`, tabindex: 0 });
@@ -115,6 +145,11 @@
       item.prepend(dot);
       legend.append(item);
     }
+    legend.append(
+      el("span", "key", "A → B: A asks B"),
+      el("span", "key", "● request  ○ answer"),
+      el("span", "key", "dashed: copy or sample"),
+    );
   }
 
   function flashNode(id, status) {
@@ -139,9 +174,10 @@
   function travel(from, to, status) {
     const e = state.edges.get(`${from}>${to}`);
     if (!e) return Promise.resolve();
-    const dot = svg("circle", { r: 5, class: `packet st-${status}` });
+    const dot = svg("circle", { r: 5, class: `packet st-${status}${e.forward ? "" : " reply"}` });
     $("packets").append(dot);
     e.line.classList.add("hot");
+    e.line.setAttribute("marker-end", "url(#arrow-hot)");
     const seg = e.pts.slice(1).map((q, i) => Math.hypot(q.x - e.pts[i].x, q.y - e.pts[i].y));
     const total = seg.reduce((s, d) => s + d, 0) || 1;
     const dur = (HOP_MS * Math.max(1, total / 260)) / speed();
@@ -167,7 +203,10 @@
         dot.setAttribute("cy", p.y);
         if (k < 1) return requestAnimationFrame(step);
         dot.remove();
-        setTimeout(() => e.line.classList.remove("hot"), 400);
+        setTimeout(() => {
+          e.line.classList.remove("hot");
+          e.line.setAttribute("marker-end", "url(#arrow)");
+        }, 400);
         resolve();
       };
       requestAnimationFrame(step);
@@ -353,6 +392,17 @@
       counts.append(item);
     }
     d.append(counts);
+    const label = (nid) => state.nodes.get(nid)?.label ?? nid;
+    const calls = state.map.edges.filter((e) => e.a === id);
+    const calledBy = state.map.edges.filter((e) => e.b === id);
+    if (calls.length) {
+      d.append(el("p", null, "Asks"));
+      for (const e of calls) d.append(el("div", "rel", `→ ${label(e.b)}: ${e.label}`));
+    }
+    if (calledBy.length) {
+      d.append(el("p", null, "Asked by"));
+      for (const e of calledBy) d.append(el("div", "rel", `← ${label(e.a)}: ${e.label}`));
+    }
     if (n.src.length) {
       d.append(el("p", null, "Source"));
       for (const s of n.src) d.append(el("code", null, `stack/${s}`));

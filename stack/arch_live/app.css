@@ -131,3 +131,16 @@ button:hover { color: var(--text); }
 .node.hot-info rect { stroke: var(--info); fill: #13253d; }
 .node.idle { opacity: 0.45; }
 .packet { filter: drop-shadow(0 0 4px currentColor); }
+.packet.reply { fill: var(--bg); stroke-width: 2.5; }
+.packet.reply.st-ok { stroke: var(--ok); }
+.packet.reply.st-contained { stroke: var(--contained); }
+.packet.reply.st-failed { stroke: var(--failed); }
+.packet.reply.st-refused { stroke: var(--refused); }
+.packet.reply.st-held { stroke: var(--held); }
+.packet.reply.st-taint { stroke: var(--taint); }
+.packet.reply.st-info { stroke: var(--info); }
+.arrow { fill: #4a535e; }
+.arrow.hot { fill: #c9d1d9; }
+.edge-label { fill: #7d8590; font-size: 9.5px; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.legend .key { color: #6e7681; }
+.detail .rel { font-size: 12px; padding: 1px 0; }
