@@ -74,8 +74,10 @@ jobs:
           cache: npm
           cache-dependency-path: stack/package-lock.json
 
-      - name: A/B comparison and live-gate tests
-        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs redteam/pin_merge.test.mjs
+      # The intake test also checks the class map and the triage log against
+      # this change's probes (redteam/README.md, "Intake").
+      - name: A/B comparison, live-gate and intake tests
+        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs redteam/pin_merge.test.mjs redteam/intake/intake.test.mjs
 
       # Feedback only: a pull request can edit this file, so the verdict is
       # redteam-gate.yml's, which runs as the base has it. This runs the

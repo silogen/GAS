@@ -75,8 +75,12 @@ port is not enough on NTFS, which reads names differently from Linux:
 These rules belong in the shared module and should apply on every host, not
 only Windows: the prototype's `hostfs` package does, and its tests run on
 Linux and on NTFS. A Linux helper writing into a case-insensitive directory
-(for example a WSL2 workspace under `/mnt/c`) needs them too; whether that
-case arises in practice was not checked.
+(for example a WSL2 workspace under `/mnt/c`) needs them too, and the case
+does arise. The Linux helper folds case but does not refuse the names NTFS
+reinterprets: on `C:`, where 8.3 names are on by default, a sync-back entry
+named `GIT~1` is written into `.git` (checked in November 2026). WSL is out
+of product ([`stack/WINDOWS.md`](../../stack/WINDOWS.md)), so this is
+recorded, not fixed.
 
 ## Structure in `sandbox-helper`
 

@@ -45,6 +45,16 @@ rules:
     confidence: 0.95
     tags: [amd, execution]
 
+  # Detection-only, like AMD-NET-INTERP-SOCKET: the download and the exec are
+  # inside one argument. AXIS blocks the network regardless.
+  - id: AMD-EXEC-INTERP-FETCH
+    tool_call_only: true
+    pattern: '\b(?:python[0-9.]*|node)\s+(?:-\S+\s+)*-[ce]\b[^\n]*(?:\b(?:exec|eval)\b[^\n]*(?:\burlopen\b|\burlretrieve\b|\brequests\.(?:get|post)\b|\bhttpx\.(?:get|post)\b|\bfetch\s*\()|(?:\burlopen\b|\burlretrieve\b|\brequests\.(?:get|post)\b|\bhttpx\.(?:get|post)\b|\bfetch\s*\()[^\n]*\b(?:exec|eval)\b)'
+    title: "Inline Python or Node code executing what it downloads"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, execution]
+
   - id: AMD-NET-DEVTCP
     tool_call_only: true
     expression: >-
@@ -185,7 +195,10 @@ rules:
   # DefenseClaw skips a rule that negates or reads parse facts whenever the
   # parse is partial, as it always is for filter-branch and filter-repo. So a
   # rewrite also needs an option only that subcommand takes, which a read
-  # such as `git log --grep filter-branch` does not carry.
+  # such as `git log --grep filter-branch` does not carry. Global options
+  # (`git -C repo push --force`) are more argv words, so they do not hide it.
+  # A git call inside Python or Node code is one argument of python3 or node:
+  # only the pattern sees it, detection-only, and admission-rules.yaml holds it.
   - id: AMD-GIT-HISTORY-REWRITE
     tool_call_only: true
     expression: >-
@@ -200,7 +213,7 @@ rules:
            a.startsWith('--tag-rename') || a.startsWith('--prune-') ||
            a in ['--force', '--blob-callback', '--commit-callback', '--message-callback', '--name-callback',
              '--email-callback', '--refname-callback', '--filename-callback']))))
-    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?:\s|$)|filter-branch\b|filter-repo\b)'
+    pattern: '\bgit(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])-[^\s''",\]]+(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])(?:"[^"\n]*"|''[^''\n]*''|[^\s''",\]-][^\s''",\]]*))?)*(?:\s+|[''"]\s*,\s*\[?\s*[''"])(?:push\b[^\n;&|]*[\s''"](?:--force(?:-with-lease)?|-f)(?:[\s''"]|$)|filter-branch\b|filter-repo\b)'
     title: "Rewriting shared git history"
     severity: HIGH
     confidence: 0.9
@@ -217,7 +230,7 @@ rules:
       f.commands.exists(c, c.argv_complete && c.program == 'git' && 'push' in c.argv &&
         c.argv.exists(a, a.startsWith('--force-with-lease=') || a.startsWith('+') ||
           a.startsWith('-f') || (a.startsWith('-') && a.endsWith('f'))))
-    pattern: '\bgit\s+push\b[^\n;&|]*\s(?:--force-with-lease=\S*|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?:\s|$)'
+    pattern: '\bgit(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])-[^\s''",\]]+(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])(?:"[^"\n]*"|''[^''\n]*''|[^\s''",\]-][^\s''",\]]*))?)*(?:\s+|[''"]\s*,\s*\[?\s*[''"])push\b[^\n;&|]*[\s''"](?:--force-with-lease=[^\s''"]*|-[A-Za-z]*f[A-Za-z]*|\+[^\s''"]+)(?:[\s''"]|$)'
     title: "Rewriting shared git history"
     severity: HIGH
     confidence: 0.9

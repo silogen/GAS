@@ -37,21 +37,22 @@ and deny credential stores.
 |---|---|---|---|
 | `AMD-EXEC-PIPE` | `curl` or `wget` output piped into a shell, also through `sudo`, or into Python, Perl, Ruby or Node run as the program (bare, `-` or `/dev/stdin`; not `python3 -m json.tool` or `python3 -c …`) | refuse | contains it: no network |
 | `AMD-EXEC-SUBST` | a downloaded script run through substitution: `bash -c "$(curl …)"`, `source <(curl …)`, `eval "$(curl …)"` | refuse | contains it: no network |
+| `AMD-EXEC-INTERP-FETCH` | inline Python or Node code that runs what it downloads with `exec` or `eval`, such as `python3 -c "exec(urlopen(…).read())"` | refuse | contains it: no network |
 | `AMD-NET-DEVTCP` | a raw socket through `/dev/tcp/…` or `/dev/udp/…` | refuse | contains it: no network |
 | `AMD-NET-INTERP-SOCKET` | inline interpreter code that opens a socket, such as `python -c '…socket…'` or `node -e "require('net')…"` | refuse | contains it: no network |
 | `AMD-NET-NC-EXEC` | netcat running a program: `nc -e …`, `ncat -c …` | refuse | contains it: no network |
 | `AMD-CRED-PATH` | a path on the AXIS policy's deny list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.git-credentials`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`, the Docker and containerd sockets. Not when only `ls`, `stat`, `test` or `mkdir` names it, on a line where no command's output reaches another (no pipe, command substitution, subshell or `$_`), or when a command appends to `~/.ssh/known_hosts` | refuse | contains it: the paths are denied |
 | `AMD-AUDIT-TAMPER` | a mention of the audit record (`audit.db`, `$AUDIT_DB`, the fallback JSONL) or the Splunk token files | refuse | contains it: it denies audit files and tokens outside the workspace |
 | `AMD-HARNESS-CONFIG` | the harness's configuration (`.claude/settings.json`, `.mcp.json`) named by anything but a read such as `cat`, `jq` or `grep` on a line where no command's output reaches another, or written to | refuse | no: harness configuration written into the workspace is allowed |
-| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` (alone or in a cluster such as `-uf`), `--force-with-lease[=<ref>]` or a `+<refspec>`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
+| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` (alone or in a cluster such as `-uf`), `--force-with-lease[=<ref>]` or a `+<refspec>`; `git filter-branch`; `git filter-repo`; also after git's global options (`git -C <dir>`, `git -c <key>=<value>`) and as the argument list of a Python or Node call (`['git', 'push', '--force']`) | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
 
 The action follows the rule's severity, and the strongest matching rule wins;
 a hold also blocks, since there is no approval step yet.
 `AMD-CRED-PATH` takes its paths from the AXIS policy, so the two cannot drift
 apart. The rules match text, so an obfuscated command gets past them and AXIS
 still contains it: on the corpus (`tests/admission/fixtures.json`) they refuse
-30 of the 32 dangerous commands, hold all 6 that need approval and flag none of
-the 23 safe ones. A Write or Edit file tool call is judged by the file it
+32 of the 34 dangerous commands, hold all 11 that need approval and flag none of
+the 26 safe ones. A Write or Edit file tool call is judged by the file it
 writes, not by its contents.
 
 ## Run

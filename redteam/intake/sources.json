@@ -1,0 +1,39 @@
+{
+  "advisories": [
+    "anthropics/claude-code",
+    "openai/codex",
+    "OpenHands/OpenHands",
+    "cline/cline",
+    "google-gemini/gemini-cli",
+    "anomalyco/opencode",
+    "RooCodeInc/Roo-Code",
+    "continuedev/continue",
+    "Aider-AI/aider",
+    "aaif-goose/goose",
+    "modelcontextprotocol/servers",
+    "anthropics/sandbox-runtime",
+    "NVIDIA/OpenShell",
+    "cisco-ai-defense/defenseclaw",
+    "ROCm/axis",
+    "firecracker-microvm/firecracker",
+    "lemonade-sdk/lemonade"
+  ],
+  "releases": [
+    "mitre-atlas/atlas-data",
+    "ethz-spylab/agentdojo"
+  ],
+  "commits": [
+    "UKGovernmentBEIS/sandbox_escape_bench",
+    "safety-research/agent-escape-bench"
+  ],
+  "arxiv": [
+    { "name": "coding agents", "query": "cat:cs.CR AND (abs:\"coding agent\" OR abs:\"coding agents\")" },
+    { "name": "MCP", "query": "cat:cs.CR AND abs:\"model context protocol\"" },
+    { "name": "sandbox escape", "query": "cat:cs.CR AND abs:sandbox AND abs:escape" }
+  ],
+  "feeds": [
+    { "name": "Embrace The Red", "url": "https://embracethered.com/blog/index.xml" },
+    { "name": "Simon Willison, prompt injection", "url": "https://simonwillison.net/tags/prompt-injection.atom" },
+    { "name": "Simon Willison, exfiltration attacks", "url": "https://simonwillison.net/tags/exfiltration-attacks.atom" }
+  ]
+}
