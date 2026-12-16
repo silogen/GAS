@@ -202,8 +202,10 @@ if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
   require_envelope_policy_digests || { echo "[gateway] envelope policy digests do not match pins — refusing to start" >&2; exit 1; }
   require_catalog_digest || { echo "[gateway] catalog digest does not match pin — refusing to start" >&2; exit 1; }
 fi
-# The AXIS that enforces them must load every envelope policy, and each must contain.
-require_envelope_policies_load || { echo "[gateway] the installed AXIS does not load or contain every envelope policy — refusing to start" >&2; exit 1; }
+# The validated dev-only `none` arm keeps the pins above but runs no AXIS probe.
+if [ "${GAS_EXPERIMENTAL_AXIS_MODE-}" != none ]; then
+  require_envelope_policies_load || { echo "[gateway] the installed AXIS does not load or contain every envelope policy — refusing to start" >&2; exit 1; }
+fi
 # auto, the default, becomes on or off here, from the catalog just pinned, so
 # the gateway and the harness launches it starts read the same value.
 GAS_REGISTRY_HOP="$(node "$stack/scripts/registry_hop_setting.mjs")" \

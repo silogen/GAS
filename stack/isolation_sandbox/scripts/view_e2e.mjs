@@ -103,13 +103,13 @@ try {
   }
   check("a detached harness with the view works in it too", detached === "detached", detached);
 
-  const call = await sandbox.exec({ command: "cat which.txt; ls", cwd: "L1", stablePath: true, timeoutMs: 20_000 });
+  const call = await sandbox.exec({ command: "cat which.txt; ls", leaseId: "L1", cwd: "L1", stablePath: true, timeoutMs: 20_000 });
   check(
     "a tool call at the stable path sees its lease there, not the view",
     call.code === 0 && call.stdout.startsWith("L1\n") && !call.stdout.includes("kept.txt"),
     JSON.stringify(call),
   );
-  const leaseFiles = await sandbox.exec({ command: "ls -A", cwd: "L1", timeoutMs: 20_000 });
+  const leaseFiles = await sandbox.exec({ command: "ls -A", leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
   check("nothing the harness wrote reached the lease", leaseFiles.code === 0 && !/kept|detached|harness-probe/.test(leaseFiles.stdout), leaseFiles.stdout);
 
   const plain = await probe(sandbox, ["view"], { view: false, cwd: "/home/harness" });
@@ -126,7 +126,7 @@ try {
   );
   check("a harness with the view is refused a cwd outside /work/project", outside?.kind === "invalid_request", outside?.message);
 
-  const after = await sandbox.exec({ command: "pwd", cwd: "L1", stablePath: true, timeoutMs: 20_000 });
+  const after = await sandbox.exec({ command: "pwd", leaseId: "L1", cwd: "L1", stablePath: true, timeoutMs: 20_000 });
   check("the runner still finds /work/project empty for the next call", after.code === 0 && after.stdout.trim() === "/work/project", JSON.stringify(after));
 } catch (error) {
   check("the run finished", false, `${error.kind ?? ""} ${error.message}`);

@@ -19,12 +19,15 @@
 // runs the same checks on the local_dev backend with a stand-in AXIS: the
 // receipt path is the same, the sandbox isolates nothing. REQUIRE_MICROVM=1
 // refuses that fallback. BWRAP overrides /usr/bin/bwrap for the VMM jail.
+// Only on local_dev, GAS_LEASE_LIMITS=off runs the receipt checks without
+// requiring write access to the host's root cgroup. No limit coverage then.
 // AXIS_POLICY_DIR, AXIS_CATALOG, GAS_AUTHORITY_MANIFEST and GAS_AUTHORITY_ANCHORS,
 // when set, go to the broker and the gateway alike: with a manifest, the probe
 // also checks that the broker accepted it and stamped its leases with its version.
 
 import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
@@ -34,6 +37,7 @@ import { commitRunAdmit, retireLeaseCone } from "../gateway/tool_plane/broker.js
 import { controlRequest, execArgv, execDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { axisMode, gasProfile } from "../shared/profile_env.js";
 
 const BROKERD = fileURLToPath(new URL("../broker/brokerd.mjs", import.meta.url));
 const AUTHORITY_ENV = Object.fromEntries(
@@ -96,8 +100,8 @@ function stop(child) {
 }
 
 /** Stand-in for `axis run --policy P -- argv`, as isolation_sandbox/scripts/e2e-local.sh. */
-function standInAxis(run) {
-  const axis = join(run, "axis");
+function standInAxis(run, binDir) {
+  const axis = join(binDir, "axis");
   const policy = join(run, "axis-policy.yaml");
   const canary = join(run, "canary");
   writeFileSync(policy, "# stand-in policy\n");
@@ -118,6 +122,9 @@ function standInAxis(run) {
 }
 
 async function main() {
+  if (axisMode() !== "per_call") {
+    throw new Error("GAS_EXPERIMENTAL_AXIS_MODE: the broker probe supports only per_call");
+  }
   const helperBin = String(process.env.HELPER_BIN || "").trim();
   if (!helperBin || !existsSync(helperBin)) throw new Error("set HELPER_BIN to a built sandbox-helper");
   if (typeof process.getuid !== "function") throw new Error("needs a Unix host");
@@ -134,6 +141,8 @@ async function main() {
 
   // Unix socket paths must stay under 108 bytes: a short base, not $TMPDIR.
   const run = mkdtempSync("/tmp/gas-broker-probe-");
+  // Only the local stand-in needs an executable filesystem; /tmp may be noexec.
+  const binDir = haveVm ? null : mkdtempSync(join(tmpdir(), "gas-broker-axis-"));
   const state = join(run, "state");
   mkdirSync(state);
   const daemons = [];
@@ -182,7 +191,7 @@ async function main() {
       : {
           kind: "local_dev",
           runner_bin: runnerBin,
-          ...standInAxis(run),
+          ...standInAxis(run, binDir),
           i_understand_this_is_not_isolated: true,
         };
     const helperConfig = join(run, "helper.json");
@@ -234,6 +243,10 @@ async function main() {
       GPU_TELEMETRY: "off",
       ...AUTHORITY_ENV,
     };
+    if (!haveVm && process.env.GAS_LEASE_LIMITS === "off" && gasProfile() === "dev") {
+      console.log("  local_dev receipt checks only: GAS_LEASE_LIMITS=off; no cgroup coverage");
+      env.GAS_LEASE_LIMITS = "off";
+    }
     gw = createUnifiedGateway({ env });
     check(gw.sink.ok(), "the gateway's ledger is the broker process");
 
@@ -289,6 +302,8 @@ async function main() {
             operation: "exec",
             spec: {
               sandbox_id: sandbox.handle.sandbox_id,
+              axis_mode: "per_call",
+              lease_id: lease,
               argv,
               cwd: lease,
               env: {},
@@ -368,6 +383,7 @@ async function main() {
   } finally {
     if (gw) await gw.close().catch(() => {});
     for (const d of daemons.reverse()) await stop(d);
+    if (binDir) rmSync(binDir, { recursive: true, force: true });
     if (fails === 0 && !kept) rmSync(run, { recursive: true, force: true });
     else console.log(`  logs and ledger kept in ${run}`);
   }

@@ -45,8 +45,8 @@ const APPROVALS = new Set(["allow", "require_approval"]);
  *  catalog at STAGING_CATALOG_VERSION may have it enforced. */
 export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 
-/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
- *  and `limits`, and refuses a row field it does not know. Version 3 is
+/** A catalog without schema_version is 1. Version 2 adds `approver`, `limits`,
+ *  `tools` and `destinations`, and refuses unknown fields. Version 3 is
  *  version 2 whose rows' `project` is enforced, which a reader from before
  *  refuses. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);

@@ -21,6 +21,9 @@ if (!file) {
 }
 const env = parseEnvFile(readFileSync(file, "utf8"));
 const reasons = removedSettingsReasons(env);
+if (Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) {
+  reasons.push("GAS_EXPERIMENTAL_AXIS_MODE cannot be installed");
+}
 try {
   reasons.push(...productionGuard(env).reasons);
 } catch (e) {

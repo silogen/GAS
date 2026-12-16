@@ -10,6 +10,12 @@ import test from "node:test";
 
 import { changedPaths, createStagingStore, gitignoreFor, safeTarget, scanSelected, selected } from "./turn_staging.js";
 
+// These store tests model a live writer except where the guard is under test.
+const authorizedStore = (root) => {
+  const store = createStagingStore({ root, work: "w1" });
+  return { ...store, release: (id, opts) => store.release(id, { authorize: () => ({ ok: true }), ...opts }) };
+};
+
 function world(t) {
   const dir = mkdtempSync(join(tmpdir(), "gas-staging-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -22,7 +28,7 @@ function world(t) {
     }
     return d;
   };
-  const store = createStagingStore({ root: join(dir, "state.staging"), work: "w1" });
+  const store = authorizedStore(join(dir, "state.staging"));
   return { dir, lease, store };
 }
 
@@ -164,50 +170,53 @@ test("head from a lease's copy, staging from the head, commit, then release move
   assert.deepEqual([store.generationFiles(2), store.generationFiles(-1), store.generationFiles("0")], [null, null, null]);
 });
 
-test("a release's guard runs under the work's lock on the staging it publishes; a refusal publishes nothing", async (t) => {
+test("a release's authority runs under the work's lock on the staging it publishes; a refusal publishes nothing", async (t) => {
   const { dir, lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n" });
   store.initHead(l1);
   const st = store.open({ session: "s", turn: 1 });
   const have = await scanSelected(l1);
   write(l1, "a.txt", "first\n");
-  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  store.commit(st.id, { lease: "l1", row: "Development", dir: l1, have, now: await scanSelected(l1) });
   const l2 = lease("l2", { "a.txt": "first\n" });
   const have2 = await scanSelected(l2);
   write(l2, "b.txt", "late\n");
-  store.commit(st.id, { lease: "l2", dir: l2, have: have2, now: await scanSelected(l2) });
+  store.commit(st.id, { lease: "l2", row: "Development", dir: l2, have: have2, now: await scanSelected(l2) });
 
   const seen = [];
   const refused = store.release(st.id, {
-    guard: (state) => {
+    authorize: ({ state }) => {
       seen.push({ locked: existsSync(join(dir, "state.staging", "w1", "lock")), by: store.stagedBy(state) });
-      return { not_live: "agent", revoked: ["l2"] };
+      return { outcome: "lease_revoked", not_live: "agent", revoked: ["l2"] };
     },
   });
-  assert.deepEqual(seen, [{ locked: true, by: { leases: ["l1", "l2"], unattributed: [] } }], "it saw the second commit too");
+  assert.deepEqual(seen, [{
+    locked: true,
+    by: { sources: [{ lease_id: "l1", row: "Development" }, { lease_id: "l2", row: "Development" }], unattributed: [] },
+  }], "it saw the second commit too");
   assert.deepEqual([refused.outcome, refused.not_live, refused.revoked, refused.files], ["lease_revoked", "agent", ["l2"], ["a.txt", "b.txt"]]);
   assert.equal(store.head().generation, 0, "nothing was published");
-  assert.equal(store.release(st.id, { guard: () => null }).outcome, "released");
+  assert.equal(store.release(st.id, { authorize: () => ({ ok: true }) }).outcome, "released");
 });
 
-test("a guard that allows the staging, then refuses when asked again, publishes nothing", async (t) => {
+test("an authority that allows the review, then refuses the publication, publishes nothing", async (t) => {
   const { dir, lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n" });
   store.initHead(l1);
   const st = store.open({ session: "s", turn: 1 });
   const have = await scanSelected(l1);
   write(l1, "a.txt", "later\n");
-  store.commit(st.id, { lease: "l1", dir: l1, have, now: await scanSelected(l1) });
+  store.commit(st.id, { lease: "l1", row: "Development", dir: l1, have, now: await scanSelected(l1) });
   const seen = [];
-  const refused = store.release(st.id, {
-    guard: (state) => {
-      seen.push({ locked: existsSync(join(dir, "state.staging", "w1", "lock")), files: store.changes(state) });
-      return seen.length === 1 ? null : { not_live: "agent", revoked: ["l1"] };
-    },
-  });
+  const authorize = ({ state, next }) => {
+    seen.push({ locked: existsSync(join(dir, "state.staging", "w1", "lock")), files: store.changes(state), publishing: next !== null });
+    return next === null ? { ok: true } : { outcome: "lease_revoked", not_live: "agent", revoked: ["l1"] };
+  };
+  assert.equal(store.release(st.id, { taint: { taint_id: "t1" }, authorize }).outcome, "needs_approval");
+  const refused = store.release(st.id, { approved: store.releaseChanges(store.get(st.id)), authorize });
   assert.deepEqual(seen, [
-    { locked: true, files: ["a.txt"] },
-    { locked: true, files: ["a.txt"] },
+    { locked: true, files: ["a.txt"], publishing: false },
+    { locked: true, files: ["a.txt"], publishing: true },
   ]);
   assert.deepEqual([refused.outcome, refused.not_live, refused.revoked], ["lease_revoked", "agent", ["l1"]]);
   assert.equal(store.head().generation, 0, "the second read is the one immediately before the head moves");
@@ -219,9 +228,12 @@ test("a restore's change is attributed to the restoring lease and to the lease w
   store.initHead(l1);
   const st = store.open({ session: "s", turn: 1 });
   write(l1, "a.txt", "kept\n");
-  const b = store.backupLease(st.id, { lease: "local1", dir: l1, paths: ["a.txt"] });
-  store.restore(st.id, b.id, { lease: "dev" });
-  assert.deepEqual(store.stagedBy(store.get(st.id)), { leases: ["dev", "local1"], unattributed: [] });
+  const b = store.backupLease(st.id, { lease: "local1", row: "Testing", dir: l1, paths: ["a.txt"] });
+  store.restore(st.id, b.id, { lease: "dev", row: "Development" });
+  assert.deepEqual(store.stagedBy(store.get(st.id)), {
+    sources: [{ lease_id: "dev", row: "Development" }, { lease_id: "local1", row: "Testing" }],
+    unattributed: [],
+  });
 });
 
 test("a commit over a path the staging changed since the lease's copy is refused whole, and its versions are kept", async (t) => {
@@ -354,6 +366,55 @@ test("a staging keeps the catalog rows that committed into it, a restored backup
   assert.deepEqual(store.get(st.id).rows, ["Development", "Release"], "restoring carries the backup's row");
 });
 
+test("restore and adoption retain both source leases for writes and deletions, not just the restoring row", async (t) => {
+  const { lease, store } = world(t);
+  const dir = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
+  store.initHead(dir);
+  const st = store.open({ session: "s", turn: 1 });
+  write(dir, "a.txt", "local\n");
+  rmSync(join(dir, "b.txt"));
+  const backup = store.backupLease(st.id, { lease: "l1", row: "Testing", dir, paths: ["a.txt", "b.txt"] });
+  const restored = store.restore(st.id, backup.id, { lease: "dev", row: "Development" });
+  store.park(st.id);
+  const { state } = store.adopt(st.id, { session: "next", turn: 2 });
+  assert.equal(state.committed_by?.[restored.commit_id]?.backup?.id, backup.id);
+  assert.deepEqual(store.stagedBy(state), {
+    sources: [{ lease_id: "dev", row: "Development" }, { lease_id: "l1", row: "Testing" }],
+    unattributed: [],
+  });
+  assert.deepEqual(store.stagedBy({ ...state, committed_by: {} }).unattributed, ["a.txt", "b.txt"]);
+  const have = await scanSelected(dir);
+  write(dir, "a.txt", "replaced\n");
+  store.commit(st.id, { lease: "later", row: "Development", dir, have, now: await scanSelected(dir) });
+  assert.deepEqual(store.stagedBy(store.get(st.id)).sources.map((s) => s.lease_id), ["dev", "l1", "later"],
+    "the deletion still depends on both leases");
+});
+
+test("publication requires a synchronous positive decision for the exact locked version", async (t) => {
+  const { dir, lease, store } = world(t);
+  const root = join(dir, "state.staging");
+  const copy = lease("d", { "a.txt": "old" });
+  store.initHead(copy);
+  const st = store.open({ session: "s", turn: 1 });
+  const have = await scanSelected(copy);
+  write(copy, "a.txt", "new");
+  const { commit_id } = store.commit(st.id, { lease: "d", row: "Development", dir: copy, have, now: await scanSelected(copy) });
+  const guarded = createStagingStore({ root, work: "w1" });
+  const seen = [];
+  const authorize = ({ state, next }) => {
+    seen.push([existsSync(join(root, "w1", "lock")), state.wrote["a.txt"], next.files["a.txt"].sha256, next.generation]);
+    return { ok: false, outcome: "lease_revoked", not_live: "source" };
+  };
+  assert.equal(guarded.release(st.id, { authorize }).outcome, "lease_revoked");
+  assert.deepEqual(seen, [[true, commit_id, store.get(st.id).files["a.txt"].sha256, 1]]);
+  for (const permit of [undefined, () => null, async () => ({ ok: true })]) {
+    assert.equal(guarded.release(st.id, { authorize: permit }).outcome, "lease_revoked");
+  }
+  assert.equal(headText(store, "a.txt"), "old");
+  assert.equal(store.generationFiles(1), null);
+  assert.equal(store.get(st.id).base_generation, 0);
+});
+
 test("release after the head moved: other paths come in (stale_base), the same path is a conflict", async (t) => {
   const { lease, store } = world(t);
   const l1 = lease("l1", { "a.txt": "a\n", "b.txt": "b\n" });
@@ -428,6 +489,61 @@ test("a release that fails leaves the head as it was, and every generation reads
   assert.equal(headText(store, "lib/util.js", 0), "u\n", "a pull of generation 0 reads it as it was, after the release");
   assert.equal(store.generationFiles(2), null, "a generation the head never had");
   assert.equal(store.generationFiles(-1), null);
+});
+
+test("I6: another publisher must reconcile the prior approved merge before replacing its head", async (t) => {
+  const { dir, lease, store } = world(t);
+  const root = join(dir, "state.staging");
+  const a = lease("a"), b = lease("b");
+  store.initHead(a);
+  const first = store.open({ session: "first", turn: 1 });
+  const other = store.open({ session: "other", turn: 1 });
+  write(a, "a.txt", "approved");
+  store.commit(first.id, { lease: "a", dir: a, have: {}, now: await scanSelected(a), taint: { taint_id: "old" } });
+  const prior = store.get(first.id);
+  write(b, "b.txt", "concurrent");
+  store.commit(other.id, { lease: "b", dir: b, have: {}, now: await scanSelected(b) });
+  assert.equal(store.release(other.id).generation, 1);
+  assert.equal(store.release(first.id, { approved: store.releaseChanges(prior) }).generation, 2);
+  const landed = store.get(first.id);
+  const turn = join(root, "w1", "turns", `${first.id}.json`);
+  // The on-disk image of a restart between head rename and turn save.
+  writeFileSync(turn, JSON.stringify(prior));
+  const restarted = authorizedStore(root);
+  const later = restarted.open({ session: "later", turn: 1 });
+  const c = lease("c");
+  restarted.applyTo(c, restarted.bringUpPlan(later, {}));
+  write(c, "c.txt", "later");
+  restarted.commit(later.id, { lease: "c", dir: c, have: later.files, now: await scanSelected(c) });
+  assert.equal(restarted.release(later.id).generation, 3);
+  assert.deepEqual(JSON.parse(readFileSync(turn, "utf8")), landed, "base, attribution and cleared mark recovered exactly");
+  assert.equal(restarted.release(first.id).outcome, "nothing_to_release");
+  assert.equal(headText(restarted, "c.txt", 2), null);
+  assert.equal(headText(restarted, "c.txt"), "later");
+});
+
+test("I6: an old release must not reconcile over a different staging mark", async (t) => {
+  const { dir, lease, store } = world(t);
+  const copy = lease("a");
+  store.initHead(copy);
+  const s = store.open({ session: "first", turn: 1 });
+  write(copy, "a.txt", "approved");
+  store.commit(s.id, { lease: "a", dir: copy, have: {}, now: await scanSelected(copy), taint: { taint_id: "old" } });
+  const before = store.get(s.id);
+  assert.equal(store.release(s.id, { approved: store.releaseChanges(before) }).generation, 1);
+  const turn = join(dir, "state.staging", "w1", "turns", `${s.id}.json`);
+  const mismatch = { ...before, tainted: { taint_id: "different" } };
+  writeFileSync(turn, JSON.stringify(mismatch));
+  assert.throws(() => store.release(s.id), /reconcil/);
+  assert.deepEqual(JSON.parse(readFileSync(turn, "utf8")), mismatch);
+  assert.equal(store.head().generation, 1);
+  writeFileSync(turn, JSON.stringify(before));
+  const have = await scanSelected(copy);
+  write(copy, "a.txt", "unreviewed");
+  store.commit(s.id, { lease: "a", dir: copy, have, now: await scanSelected(copy), taint: { taint_id: "new" } });
+  assert.deepEqual(store.get(s.id).tainted, { taint_id: "new" });
+  assert.equal(store.release(s.id).outcome, "needs_approval");
+  assert.equal(headText(store, "a.txt"), "approved");
 });
 
 test("a change of the exec bit alone commits and releases, with a scan cache that saw the file before", { skip: process.platform === "win32" && "no exec bit" }, async (t) => {
@@ -519,7 +635,7 @@ test("a hold: every release needs an approver, only an approval under that hold 
   assert.deepEqual([store.hold({ hold_id: "h2" }).already, store.held().hold_id], [true, "h1"], "a work on hold keeps its hold");
 
   // Another gateway's store of the same work reads the same hold.
-  const other = createStagingStore({ root: join(dir, "state.staging"), work: "w1" });
+  const other = authorizedStore(join(dir, "state.staging"));
   const r = other.release(st.id);
   assert.deepEqual([r.outcome, r.marked, r.held.hold_id], ["needs_approval", false, "h1"]);
 

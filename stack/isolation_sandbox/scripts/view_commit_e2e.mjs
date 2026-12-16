@@ -67,7 +67,7 @@ const put = (name, text) => probe("puthex", `${P}/${name}`, Buffer.from(text).to
  *  trimmed, and a line AXIS logs on is dropped, so the bytes come as base64
  *  lines that each end before AXIS's last line does. */
 const lease = async (name) => {
-  const r = await sandbox.exec({ command: `test -f ${name} && base64 ${name}`, cwd: "L1", timeoutMs: 20_000 });
+  const r = await sandbox.exec({ command: `test -f ${name} && base64 ${name}`, leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
   return r.code === 0 ? Buffer.from(r.stdout.replace(/\s+/g, ""), "base64").toString("utf8") : "";
 };
 const edit = (id, file, old_string, new_string, extra = {}) => ({ id, tool: "Edit", path: file, input: { file_path: `${P}/${file}`, old_string, new_string, ...extra }, status: "done" });
@@ -133,7 +133,7 @@ try {
   check("a call reported failed whose change is there is divergence", failedYetThere.apply === null, JSON.stringify(failedYetThere.decision));
   await reset();
 
-  await sandbox.exec({ command: "printf 'x = 5\\nx = 2\\n' > a.py", cwd: "L1", timeoutMs: 20_000 });
+  await sandbox.exec({ command: "printf 'x = 5\\nx = 2\\n' > a.py", leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
   await put("a.py", "x = 1\nx = 3\n");
   const conflicted = await commit([edit("t10", "a.py", "x = 2", "x = 3")]);
   check(

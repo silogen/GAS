@@ -99,7 +99,7 @@ const put = (name, text) => probe("puthex", `${P}/${name}`, Buffer.from(text).to
 const run = (lease, command) => executor.exec({ command, workspace: path.join(root, lease), lease: { lease_id: lease }, policyPath, env: {} });
 /** A lease's file in the sandbox, exactly: "" when there is none. */
 const leaseFile = async (lease, name) => {
-  const r = await executor.view(lease, (sandbox, dir) => sandbox.exec({ command: `test -f ${name} && base64 ${name}`, cwd: dir, timeoutMs: 20_000 }));
+  const r = await executor.view(lease, (sandbox, dir) => sandbox.exec({ command: `test -f ${name} && base64 ${name}`, leaseId: lease, cwd: dir, timeoutMs: 20_000 }));
   return r?.code === 0 ? Buffer.from(r.stdout.replace(/\s+/g, ""), "base64").toString("utf8") : "";
 };
 const hostFile = (lease, name) => {

@@ -8,6 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -73,16 +74,17 @@ function emulatedHelper(stateRoot) {
     mkdirSync(disk);
     calls.push({ op: "create", id });
     return {
-      handle: { sandbox_id: id },
-      bindInfo: () => ({ sandbox_id: id, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: id },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: id, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => {
         calls.push({ op: "import", id, path });
         cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true });
       },
-      exec: async ({ command, cwd }) => {
+      exec: async ({ command, cwd, leaseId, policy }) => {
         calls.push({ op: "exec", id, cwd });
-        return run(command, join(disk, cwd));
+        return { ...perCallEvidence(leaseId, policy), ...await run(command, join(disk, cwd)) };
       },
+      releaseLease: async (leaseId) => calls.push({ op: "release_lease", id, leaseId }),
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", id, path });
         if (fail.sync) throw new Error("extract: archive arrived with another sha256");

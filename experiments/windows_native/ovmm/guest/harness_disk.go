@@ -133,13 +133,16 @@ func fill(g *Guest, archive []byte) error {
 		append([]string{"chmod", "0755"}, paths...),
 		append([]string{"python3", "-c", fsync}, paths...),
 	} {
-		out, err := g.Exec(argv, Workspace, nil, time.Minute, "", nil)
+		out, err := g.Exec("harness-disk", argv, Workspace, nil, time.Minute, "", nil)
 		if err != nil {
 			return fmt.Errorf("%s: %w", argv[0], err)
 		}
 		if out.ExitCode != 0 {
 			return fmt.Errorf("%s exited %d: %s", argv[0], out.ExitCode, strings.TrimSpace(out.Stderr))
 		}
+	}
+	if err := g.ReleaseLease("harness-disk"); err != nil {
+		return err
 	}
 	time.Sleep(writebackWait)
 	return nil

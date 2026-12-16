@@ -387,6 +387,14 @@ export async function startBroker({
         offered: str(args.offered), tool: str(args.tool), tools: Array.isArray(args.tools) ? args.tools : [], env,
       }),
     }),
+    webAuthority: ({ args = {} }) => ({
+      ok: true,
+      result: writers.webAuthority(sink, {
+        turn_id: str(args.turn_id), siblings: Array.isArray(args.siblings) ? args.siblings.filter(str) : [],
+        tools: Array.isArray(args.tools) ? args.tools : [], env,
+      }),
+    }),
+    stagingAuthority: ({ args }) => ({ ok: true, result: writers.stagingAuthority(sink, args) }),
     carryChildren: ({ args = {} }) => ({
       ok: true,
       result: writers.carryChildren(sink, {

@@ -312,6 +312,22 @@ keeps a catalog already on the desk, sign with
 the signing service. A `--new-key` pair is for a desk you control, not the
 anchors a production desk trusts.
 
+Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset on an installed desk. The installer
+refuses it in `--env`, including an explicit `per_call`, and drops it from
+settings carried across an upgrade. This applies to `--profile dev` too.
+
+For a checkout experiment, start a separate broker and a `high_assurance`
+Firecracker helper configured with the broker's helper socket and UID. Use a
+guest built from the same revision. Set `GAS_LAYOUT=user`, `GAS_PROFILE=dev`
+and the same mode on the helper **before boot** and on `gateway/run_unified.sh`.
+Set `SANDBOX_PROFILE=high_assurance`, `SANDBOX_SOCKET` and `GAS_BROKER_SOCKET`
+on the gateway. Keep lease limits on. The brokerless `run_vm_gateway.sh`
+shortcut supports only `per_call`. The other modes refuse the host MCP
+launcher, agent wrapper, staged view and services. Every export releases the
+inner sandbox first. In `per_lease`, even a mid-turn sync ends that lease's
+supervisor: use a new lease for subsequent work; `SANDBOX_SYNC=each` is
+refused. See [isolation sandbox](isolation_sandbox/README.md).
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:
@@ -497,11 +513,11 @@ granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
 records it as held. For `GAS_APPROVAL_CARRY_S`, a question can leave an
 earlier approval set aside only if its own lease and **every** granted
 sibling are `ReadOnly`. An `ExecuteLocal` sibling can change files even
-when the leading row cannot. A call names a row with `authority`, by its
-`role_id` or its exact label. Digits, as a number or a string, are a
-`role_id`; a string of digits that is also the label of another row names
-neither, and the call is refused (`ambiguous_row`), so a catalog with such a
-label is named by the number. A `run` or file call that names none acts on the turn's
+when the leading row cannot. A call names a row with `authority`, by its `role_id` or
+its exact label. Digits, as a number or a string, are a `role_id`; a string
+of digits that is also the label of another row names neither, and the call
+is refused (`ambiguous_row`), so a catalog with such a label is named by the
+number. A `run` or file call that names none acts on the turn's
 lease; one that names a row the turn does not hold acts on the turn's lease
 too, and `axis.lineage.authority_mismatch` records why. `web_fetch`,
 `web_search`, `open_pull_request` and `install_packages` that name no row are
@@ -514,7 +530,11 @@ row takes the call as asked are ranked: a fetch's URL under the row's sites
 `WriteCapable` lease, an install's ecosystem; when none does, all that hold
 the item are, and the one chosen says why it refuses. So a Development turn
 fetches documentation on its Research sibling's `ReadOnly` lease, and what the
-page brings in is screened, and taints, as it would on the turn's. Two leases
+page brings in is screened, and taints, as it would on the turn's. For a
+fetch or search the ledger writer checks the effective grant, the turn's
+lease, the chosen lease and their ancestors again after a wait. A new turn,
+even one keeping the leases, cannot spend the old turn's web decision.
+Two leases
 neither of which is below the other are not chosen between: the call is
 refused with `name_a_row` and names one. A fetch, search or pull request that
 names a row the turn does not hold, or whose lease does not allow it, is
@@ -582,16 +602,35 @@ result says how its release was decided. Under `dev` the session's developer
 can also use `session_door.mjs project show ID`, then `project approve ID
 DIGEST` or `project deny ID DIGEST`. Use the review `digest` from `show`,
 not the audit field `changes_digest`. It binds the pending approval UUID
-and the changes. Replacing a reviewed file's staging commit requires a
-fresh review even if the bytes are identical. Without an approver
-(`APPROVER_GATEWAY_SOCKET`) or that
+and the changes: a replacement request needs a fresh review even for
+identical bytes. For a clipped overview, `project show ID --all` reads all
+the file diffs; `--file PATH` reads one. Both pin the files to the review
+they started with and stop if it changes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
 developer decision path, such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
-meanwhile. The agent releases and adopts only while its turn's lease is
-live; after the turn or session ended the developer can still release, but
-once the work is revoked (an approver's stop) its staging can only be
-discarded (`lease_revoked`), even if an approval of its release lands later.
+meanwhile. The agent releases, adopts and restores only with a live caller.
+Every changed path (including a deletion) keeps its writer; a restore also
+keeps the original backup's lease and row. An ordinary turn or session end
+allows recovery under a live parent. An explicit stop of a source, its
+parent or the work prevents release, including on a late approval. Changes
+without verifiable source history, including older unattributed stagings,
+are kept but cannot be published (`lease_revoked`).
+
+The gateway locks the work while it prepares the exact next generation and
+obtains the broker's publication decision. The broker orders that decision
+against stops in its ledger; a stop ordered first blocks the release. A
+later stop does not roll back an already authorized generation. An approval
+cannot be reused for identical bytes from a different commit.
+
+The head rename commits the release. If saving the staging's new base then
+fails, the release record says `reconciliation_pending`, not refused.
+Readers use the committed head for that exact staging. Retrying the same
+release repairs its base without republishing or clearing taint again.
+Another release cannot replace the head until the old base is reconciled
+or the staging is discarded. `lock_cleanup_failed` means the release landed
+but the work lock may need attention; subsequent operations still require it.
+
 A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and

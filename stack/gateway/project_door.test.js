@@ -8,12 +8,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { request } from "node:http";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   askSessionDoor,
@@ -434,6 +436,36 @@ test("a git config file the checkout's config includes from inside it is never w
   });
 });
 
+for (const mode of ["--all", "--file"]) {
+  test(`I5: CLI ${mode} rejects a switched review page before printing its contents or approval`, async (t) => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const approval_id = "11111111-1111-4111-8111-111111111111";
+    const pins = [];
+    const staging = {
+      showRelease(id, { file, digest: pin }) {
+        const meta = { staging_id: id, outcome: "held", approval_id, digest };
+        if (!file) return { ...meta, clipped: true, files: ["one", "two"] };
+        pins.push(pin);
+        if (file === "one") return { ...meta, file: { path: file, body: "ORIGINAL\n" } };
+        const changed = mode === "--all" ? { approval_id: "22222222-2222-4222-8222-222222222222" } : { digest: `sha256:${"b".repeat(64)}` };
+        return { ...meta, ...changed, file: { path: file, body: "REPLACEMENT\n" } };
+      },
+    };
+    await withProject(t, async ({ door }) => {
+      await askSessionDoor(door, { start: true });
+      const args = [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), "project", "show", "s1", mode];
+      if (mode === "--file") args.push("two");
+      await assert.rejects(promisify(execFile)(process.execPath, [...args, "--door", door]), (e) => {
+        assert.match(e.stderr, /review changed/);
+        assert.doesNotMatch(e.stderr, /REPLACEMENT|project approve/);
+        assert.equal(e.stdout, "");
+        return e.code === 1;
+      });
+      assert.deepEqual(pins, mode === "--all" ? [digest, digest] : [digest]);
+    }, { staging });
+  });
+}
+
 test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after it, and the staging routes answer only the session's account", async (t) => {
   let head = null;
   const asked = [];
@@ -538,8 +570,9 @@ test("GAS_TURN_STAGING=on: a pull reads the staged head, nothing comes in after 
       await assert.rejects(projectStagingAction(door, "export", "bbig"), (e) => e.status === 413 && e.code === "too_large");
 
       assert.equal((await projectStagingAction(door, "show", "s1")).digest, DIGEST);
-      assert.equal((await projectStagingAction(door, "show", "s1", null, { file: "a.txt" })).file.body, "-a\n+b\n", "one file's whole diff");
-      await assert.rejects(projectStagingAction(door, "show", "s1", null, { file: "b.txt" }), (e) => e.status === 404 && e.code === "no_file");
+      await assert.rejects(projectStagingAction(door, "show", "s1", null, { file: "a.txt" }), (e) => e.status === 400 && e.code === "bad_body");
+      assert.equal((await projectStagingAction(door, "show", "s1", DIGEST, { file: "a.txt" })).file.body, "-a\n+b\n", "one file's whole diff");
+      await assert.rejects(projectStagingAction(door, "show", "s1", DIGEST, { file: "b.txt" }), (e) => e.status === 404 && e.code === "no_file");
       const raw = (action, body) =>
         new Promise((resolve, reject) => {
           const req = request({ socketPath: door, method: "POST", path: `/session/project/staging/${action}`, headers: { "content-type": "application/json" } }, (res) => {

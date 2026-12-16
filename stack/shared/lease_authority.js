@@ -367,6 +367,7 @@ export function migrateLeaseAuthority(db) {
       code             TEXT NOT NULL,
       created_at       REAL NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS lease_revokes_by_lease ON lease_commands(lease_id) WHERE op = 'revoke' AND ok = 1;
   `);
   migrateAuthorityChain(db);
   const cols = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
@@ -1119,6 +1120,22 @@ export class LeaseAuthority {
   applied(command_id) {
     if (!this.#db || !command_id) return false;
     return Boolean(this.#getCommand.get(command_id)?.ok);
+  }
+
+  /** Evidence for recovering staged versions, never for admitting a call.
+   *  A successful revoke can be a no-op: check the actual transition, and
+   *  let any separate stop (including one after the turn ended) veto it. */
+  endedWithTurn(lease_id) {
+    const row = this.getVerified(lease_id);
+    if (!row || ![LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state)) return false;
+    const end = this.#db.prepare(
+      "SELECT time, payload FROM authority_log WHERE lease_id = ? AND type = ? AND state = ? ORDER BY seq DESC LIMIT 1",
+    ).get(lease_id, L4_TYPE.revoke, LEASE_STATE.DRAINING);
+    const command = `turn-end:${lease_id}`;
+    if (!end || (row.expiry != null && row.expiry <= end.time) || JSON.parse(end.payload).command_id !== command) return false;
+    return !this.#db.prepare(
+      "SELECT 1 FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id <> ? LIMIT 1",
+    ).get(lease_id, command);
   }
 
   apply(cmd) {

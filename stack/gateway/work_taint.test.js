@@ -585,7 +585,7 @@ test("with staging, a later session's approver sees what the work's head, which 
       await writeFile(join(src, "fix.py"), "print('patched')\n");
       const s = store.open({ session: a.session, turn: 2 });
       store.commit(s.id, { lease: ran.event.lease_id, dir: src, have: {}, now: await scanSelected(src), taint: { taint_id: aRow.taint_id } });
-      assert.equal(store.release(s.id, { approved: store.releaseChanges(store.get(s.id)) }).outcome, "released");
+      assert.equal(store.release(s.id, { approved: store.releaseChanges(store.get(s.id)), authorize: () => ({ ok: true }) }).outcome, "released");
       await rm(src, { recursive: true, force: true });
 
       const b = await start({ AXIS_LEASE_ID: root, GAS_HARNESS_CONVERSATION_ID: randomUUID() });

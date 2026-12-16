@@ -233,6 +233,14 @@ export class BrokerRemote {
     return this.#write("outsideAuthority", { args })?.result ?? null;
   }
 
+  webAuthority(args) {
+    return this.#write("webAuthority", { args })?.result ?? null;
+  }
+
+  stagingAuthority(args) {
+    return this.#write("stagingAuthority", { args })?.result ?? null;
+  }
+
   carryChildren({ from_lease_id, to_lease_id, tools = [] } = {}) {
     return (
       this.#write("carryChildren", { args: { from_lease_id, to_lease_id, tools } })?.result ?? {

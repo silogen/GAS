@@ -64,9 +64,9 @@ const REFUSALS = {
   row_not_held: "this turn holds no lease for that row that names a search provider",
 };
 
-/** The same lease, still active, holding the same search item. */
+/** Same turn, primary, effective row grant and search item. */
 function sameGrant(asked, now) {
-  return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+  return Boolean(now) && now.binding === asked.binding && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
 }
 
 /** True when a row of `catalog` names a search provider. */
@@ -85,7 +85,7 @@ export function webSearchKeyFromEnv(env = {}) {
  * @param {{ env?: object, catalog?: object|null, key?: string|null,
  *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
  *   grantOf?: (asked: { authority?: number|string, query?: string }) =>
- *     ({ lease_id: string, item: object, route?: object }|{ refused: string }|null),
+ *     ({ lease_id: string, item: object, route?: object, binding?: string }|{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
  *   log?: Function, fetchImpl?: Function }} args
@@ -123,9 +123,10 @@ export function createWebSearch({
     }
   }
 
-  function refuse(record, why) {
+  function refuse(record, why, sent = false) {
     emit("result", { ...record, decision: "refused", reasons: [...record.reasons, why] });
-    return { isError: true, content: [{ type: "text", text: `[GAS blocked this search: ${REFUSALS[why]}. Nothing was sent.]` }] };
+    const outcome = sent ? "The response was withheld." : "Nothing was sent.";
+    return { isError: true, content: [{ type: "text", text: `[GAS blocked this search: ${REFUSALS[why]}. ${outcome}]` }] };
   }
 
   // The approver decides this one query; its decision clears no taint.
@@ -184,6 +185,7 @@ export function createWebSearch({
     try {
       const refused = await admit(record, text, grant, trace, asked);
       if (refused) return refused;
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
       leaves = true;
     } finally {
       if (!leaves) sent -= 1;
@@ -198,7 +200,9 @@ export function createWebSearch({
         signal: AbortSignal.timeout(limits.timeout_ms),
       });
       if (!res.ok) throw new Error(`the provider answered HTTP ${res.status}`);
-      const { results, dropped, ignored_fields } = trimResults(await res.json(), {
+      const body = await res.json();
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed", true);
+      const { results, dropped, ignored_fields } = trimResults(body, {
         provider: grant.item.provider,
         sites: grant.item.sites ?? null,
         limits,
@@ -244,10 +248,10 @@ export function createWebSearch({
     ];
     if (holds.length) {
       if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
       record.approval = await askApprover(record, holds);
       if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     }
-    if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
     return null;
   }
 

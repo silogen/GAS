@@ -48,6 +48,12 @@ HALO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO/../.." && pwd)"
 die(){ echo "[vm-gateway] $*" >&2; exit 2; }
 
+# This developer launcher creates its own helper with no broker socket.
+# Never boot a template for an arm that requires receipted execution.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+[ "${GAS_EXPERIMENTAL_AXIS_MODE-per_call}" = per_call ] ||
+  die "GAS_EXPERIMENTAL_AXIS_MODE requires a broker-backed helper; this launcher supports only per_call"
+
 PROMPT=""
 case "${1:-}" in
   "") ;;
@@ -189,7 +195,6 @@ fi
 
 # shellcheck source=../../scripts/tool_gating.env.sh
 source "$STACK/scripts/tool_gating.env.sh"
-export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 export HARNESS_IN_VM=1 GATEWAY_CHANNEL=1
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE="${SANDBOX_PROFILE:-high_assurance}" SANDBOX_PREWARM=1
 export AXIS_CHANNEL_DIR="$D/channel" AXIS_CHANNEL_BIN="$BIN/axis-channel"

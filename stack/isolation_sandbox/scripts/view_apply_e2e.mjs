@@ -68,7 +68,7 @@ const probe = async (...probeArgs) => {
   const r = await sandbox.startHarness({ argv: [...PROBE, ...probeArgs], env: ENV, wait: true, timeoutMs: 15_000, view: true });
   return (r.stdout ?? "").trim();
 };
-const tool = (command) => sandbox.exec({ command, cwd: "L1", timeoutMs: 20_000 });
+const tool = (command) => sandbox.exec({ command, leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
 /** The scan's changes as apply entries, and its refused paths as the baseline. */
 const commit = (scan) => ({
   policy: baked,

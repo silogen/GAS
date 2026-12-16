@@ -87,6 +87,35 @@ test("toolcall names the session sandbox only when the call ran in one", () => {
   assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high", reported_by: "sandbox" });
 });
 
+test("AXIS telemetry: one-shot attestation names the request, not an unverified binding", () => {
+  const identity = new SessionIdentity({ GAS_LAYOUT: "user", GAS_EXPERIMENTAL_AXIS_MODE: "none" });
+  const row = buildSessionStart(identity, { gating_attested: false });
+  assert.deepEqual([row.axis_mode_requested, row.axis_mode_effective, row.axis_enforced], ["none", null, false]);
+});
+
+test("AXIS telemetry: no invocation on a block, unknown after lost IPC, never enforcement in none", () => {
+  const identity = id();
+  identity.requestedAxisMode = "none";
+  const start = buildSessionStart(identity);
+  assert.equal(start.axis_mode_requested, "none");
+  assert.equal(start.axis_mode_effective, null, "unverified handle is not an effective mode");
+  for (const mode of ["none", "per_lease"]) {
+    identity.requestedAxisMode = mode;
+    const blocked = toolCall({ identity, result: null, decision: "block", outcome: "not_run", blockReason: "policy" });
+    assert.deepEqual([blocked.axis_invoked, blocked.axis_enforced, blocked.axis_starts], [false, false, 0]);
+    const result = { code: 125, durationMs: 11, poisonReason: "lease poisoned", executionUnknown: true, effectiveAxisMode: mode };
+    const lost = toolCall({ identity, result, outcome: "sandbox_error" });
+    assert.equal(lost.poison_reason, "lease poisoned");
+    assert.equal(lost.axis_mode_effective, mode);
+    assert.deepEqual([lost.axis_invoked, lost.axis_enforced, lost.axis_starts], mode === "none" ? [false, false, 0] : [null, null, null]);
+    const failed = buildSandboxSyncFailed(identity, { requestedAxisMode: mode, effectiveAxisMode: mode,
+      leaseId: "L2", sandboxId: "box", durationMs: 13, reason: "idle", poisonReason: "cleanup unconfirmed" });
+    assert.equal(failed.poison_reason, "cleanup unconfirmed");
+    assert.equal(failed.release_reason, "idle");
+    assert.equal(failed.wall_ms, 13);
+  }
+});
+
 test("authority_mismatch records claimed vs derived role, never uses the claim as lease_id", () => {
   const e = buildAuthorityMismatch(id(), {
     seq: 3,

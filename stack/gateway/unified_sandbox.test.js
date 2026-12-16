@@ -22,6 +22,7 @@ import { defaultCatalogPath } from "../shared/catalog.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { workspacePath } from "../shared/state_namespace.js";
 import { createStagingStore, scanSelected } from "../shared/turn_staging.js";
 
@@ -35,13 +36,14 @@ function fakeHelper({ skipped = [] } = {}) {
   const create = async (opts) => {
     calls.push({ op: "create", ...opts });
     return {
-      handle: { sandbox_id: "sbx-1" },
-      bindInfo: () => ({ sandbox_id: "sbx-1", backend: "firecracker", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: "sbx-1" },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: "sbx-1", backend: "firecracker", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => calls.push({ op: "import", path }),
-      exec: async ({ cwd, policy, limits }) => {
+      exec: async ({ cwd, leaseId, policy, limits }) => {
         calls.push({ op: "exec", cwd, policy, limits });
-        return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
+        return { ...perCallEvidence(leaseId, policy), code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
       },
+      releaseLease: async (leaseId) => calls.push({ op: "release_lease", leaseId }),
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", path, keep });
         return { files: 0, bytes: 0, skipped };
@@ -207,7 +209,7 @@ test("unified + sandbox + staging: a file of the head a pull kept as the develop
     await writeFile(join(src, "src/prices.py"), "agent fix\n");
     const s = store.open({ session: env.AXIS_SESSION, turn: 1 });
     store.commit(s.id, { lease: gw.identity.turnLeaseId, dir: src, have: {}, now: await scanSelected(src) });
-    assert.equal(store.release(s.id).outcome, "released");
+    assert.equal(store.release(s.id, { authorize: () => ({ ok: true }) }).outcome, "released");
     await rm(src, { recursive: true, force: true });
 
     const head = await gw.projectDoor.manifest();
@@ -325,8 +327,8 @@ test("unified + sandbox: a revoked lease is synced back on its refused call, the
     const blocked = await gw.runTool("echo after");
     assert.equal(blocked.ran, false);
     assert.deepEqual(
-      helper.calls.filter((c) => c.op !== "import").map((c) => [c.op, c.path ?? c.cwd ?? null]),
-      [["create", null], ["exec", child], ["sync_back", child]],
+      helper.calls.filter((c) => c.op !== "import").map((c) => [c.op, c.path ?? c.cwd ?? c.leaseId ?? null]),
+      [["create", null], ["exec", child], ["release_lease", child], ["sync_back", child]],
     );
   });
 });

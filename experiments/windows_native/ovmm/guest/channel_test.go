@@ -31,7 +31,8 @@ func runner(t *testing.T, c net.Conn, replies ...[]byte) {
 func pipeGuest(t *testing.T) (*Guest, net.Conn) {
 	host, guest := net.Pipe()
 	t.Cleanup(func() { host.Close(); guest.Close() })
-	return &Guest{conn: host, r: bufio.NewReaderSize(host, 1<<20), cleanup: func() {}}, guest
+	return &Guest{AxisMode: AxisMode, Enforcement: Enforcement{Probed: true, CanaryBlocked: true},
+		conn: host, r: bufio.NewReaderSize(host, 1<<20), cleanup: func() {}}, guest
 }
 
 func exportReady(t *testing.T, archive []byte, sha string) []byte {
@@ -44,7 +45,7 @@ func exportReady(t *testing.T, archive []byte, sha string) []byte {
 
 func digest(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
-const executed = `{"status":"executed","version":2,"request_id":"r2","exit_code":0,"stdout":"ok","stderr":"","degraded":[],"duration_ms":1}` + "\n"
+var executed = strings.Replace(execReply, `"r1"`, `"r2"`, 1)
 
 func TestExportCarriesBothDigests(t *testing.T) {
 	g, c := pipeGuest(t)
@@ -75,7 +76,7 @@ func TestExportThatArrivesChangedIsCorrupt(t *testing.T) {
 	if got.ReceivedSHA256 != digest(wire) || got.RunnerSHA256 != digest(archive) {
 		t.Fatalf("digests %s / %s", got.ReceivedSHA256, got.RunnerSHA256)
 	}
-	if _, err := g.Exec([]string{"true"}, Workspace, nil, 1e9, "", nil); err != nil {
+	if _, err := g.Exec("probe", []string{"true"}, Workspace, nil, 1e9, "", nil); err != nil {
 		t.Fatalf("the channel is out of step after a changed export: %v", err)
 	}
 }
@@ -93,7 +94,7 @@ func TestRepeatedZeroTailDoesNotBreakTheNextReply(t *testing.T) {
 	if _, err := got.Checked(); err != nil {
 		t.Fatal(err)
 	}
-	out, err := g.Exec([]string{"true"}, Workspace, nil, 1e9, "", nil)
+	out, err := g.Exec("probe", []string{"true"}, Workspace, nil, 1e9, "", nil)
 	if err != nil || out.Stdout != "ok" {
 		t.Fatalf("exec after a repeated zero tail: %v %+v", err, out)
 	}
@@ -109,7 +110,7 @@ func TestDrainStaleDropsWhatACorruptExportLeft(t *testing.T) {
 	if n := g.DrainStale(); n != len("surplus bytes of a repeated block") {
 		t.Fatalf("drained %d bytes", n)
 	}
-	if out, err := g.Exec([]string{"true"}, Workspace, nil, 1e9, "", nil); err != nil || out.Stdout != "ok" {
+	if out, err := g.Exec("probe", []string{"true"}, Workspace, nil, 1e9, "", nil); err != nil || out.Stdout != "ok" {
 		t.Fatalf("exec after drain: %v %+v", err, out)
 	}
 }

@@ -16,10 +16,20 @@ import { llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
-import { gasProfile } from "./profile_env.js";
+import { axisMode, executionMode, gasProfile } from "./profile_env.js";
 import { selectorUid } from "./selector_owner.js";
 
-export { gasProfile };
+export { axisMode, executionMode, gasProfile };
+
+function experimentReasons(env, check) {
+  if (!Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) return [];
+  try {
+    check(env);
+    return [];
+  } catch (e) {
+    return [e.message];
+  }
+}
 
 const require = createRequire(import.meta.url);
 
@@ -183,6 +193,8 @@ export function selectorSetting(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[], selector: string }}
  */
 export function productionGuard(env = process.env) {
+  const experiment = experimentReasons(env, executionMode);
+  if (experiment.length) return { ok: false, reasons: experiment, selector: selectorSetting(env) };
   if (!isProduction(env)) {
     return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
@@ -287,7 +299,7 @@ export function assertNoRemovedSettings(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[] }}
  */
 export function platformGuard(env = process.env, platform = process.platform) {
-  const reasons = [];
+  const reasons = experimentReasons(env, () => executionMode(env, platform));
   if (platform === "win32" && !String(env.SANDBOX_SOCKET || "").trim()) {
     reasons.push("Windows has no host AXIS; set SANDBOX_SOCKET to the session sandbox helper's pipe");
   }
@@ -324,6 +336,7 @@ export function assertPlatformReady(env = process.env, platform = process.platfo
 export function assertProductionReady(env = process.env) {
   const g = productionGuard(env);
   if (g.ok) return g;
+  if (Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) throw new Error(`refused to start: ${g.reasons.join("; ")}`);
   throw new Error(`GAS_PROFILE=production refused: ${g.reasons.join("; ")}`);
 }
 
@@ -333,6 +346,8 @@ export function assertProductionReady(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[] }}
  */
 export function brokerProductionGuard(env = process.env) {
+  const experiment = experimentReasons(env, axisMode);
+  if (experiment.length) return { ok: false, reasons: experiment };
   if (!isProduction(env)) return { ok: true, reasons: [] };
   const reasons = ledgerReasons(env);
   if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);

@@ -1725,7 +1725,15 @@ test("hold puts the session's releases before an approver, is confirmed once wri
         ["held", "already_held"],
       );
     },
-    { env: { GAS_TURN_STAGING: "on" } },
+    {
+      env: { GAS_TURN_STAGING: "on" },
+      prepare: async (dir) => {
+        const path = join(dir, "staging.json");
+        const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+        await writeFile(path, JSON.stringify({ ...catalog, schema_version: 3 }));
+        return { AXIS_CATALOG: path };
+      },
+    },
   );
 });
 
@@ -1741,13 +1749,14 @@ test("a hold where the gateway does not stage releases, or of a session no gatew
   }, { env: { GAS_TURN_STAGING: "off" } });
 });
 
-test("a hold denies the session's releases asked before it, and a release asked under it is not the developer's to approve", async () => {
+test("a failed hold leaves pending releases intact; only a confirmed hold denies earlier releases", async () => {
   await withApprover(async ({ sockets, approver, admin, logPath }) => {
     const socket = net.createConnection(sockets.gateway);
     const heard = [];
+    let applied = false;
     readLines(socket, (m) => {
       heard.push(m);
-      if (m.type === "hold") send(socket, { op: "holding", hold_id: m.hold_id, held: true, applied: true, outcome: "held" });
+      if (m.type === "hold") send(socket, { op: "holding", hold_id: m.hold_id, held: true, applied, outcome: applied ? "held" : "hold_failed" });
     });
     await new Promise((r) => socket.on("connect", r));
     const changes = {
@@ -1766,8 +1775,14 @@ test("a hold denies the session's releases asked before it, and a release asked 
     ask({ approval_id: "other", release, session: "t" });
     await waitFor(() => approver.pending.size === 2);
 
+    const failed = await admin({ op: "hold", session: "s", reason: "store write fails" });
+    assert.equal(failed.hold.result, "hold_failed");
+    assert.deepEqual([...approver.pending.keys()], ["before", "other"]);
+    assert.equal(heard.some((m) => m.type === "decision"), false);
+    applied = true;
     const reply = await admin({ op: "hold", session: "s", reason: "suspected exfiltration" });
     assert.equal(reply.outcome, "held");
+    await waitFor(() => heard.some((m) => m.type === "decision"));
     const denied = heard.find((m) => m.type === "decision");
     assert.deepEqual([denied.approval_id, denied.decision, denied.reason], ["before", "denied", "held"]);
     assert.deepEqual([...approver.pending.keys()], ["other"], "another session's release is untouched");

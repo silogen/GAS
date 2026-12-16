@@ -17,6 +17,7 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
+import { perCallEvidence, perCallPin } from "../shared/testing/sandbox_evidence.js";
 
 export const HARNESS = fileURLToPath(new URL("../shared/testing/fake_subagent.mjs", import.meta.url));
 export const FIX = "apply the fix and patch the production file";
@@ -48,13 +49,21 @@ export function emulatedHelper(stateRoot, { onSyncBack = () => {} } = {}) {
   let n = 0;
   const create = async () => {
     const disk = join(disks, `sbx-${++n}`);
+    const active = new Set();
     mkdirSync(disk);
     return {
-      handle: { sandbox_id: `sbx-${n}` },
-      bindInfo: () => ({ sandbox_id: `sbx-${n}`, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: `sbx-${n}` },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: `sbx-${n}`, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true }),
-      exec: ({ command, cwd }) => fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) }),
+      exec: async ({ command, cwd, leaseId, policy }) => {
+        if (leaseId !== cwd) throw new Error("wrong lease");
+        active.add(leaseId);
+        const result = await fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) });
+        return { ...result, ...perCallEvidence(leaseId, policy) };
+      },
+      releaseLease: async (leaseId) => active.delete(leaseId),
       syncBack: async ({ path, keep }) => {
+        if (active.has(path)) throw new Error("sync before lease release");
         await onSyncBack(path);
         const host = join(stateRoot, path);
         const fresh = `${host}.sync`;

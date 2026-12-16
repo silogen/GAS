@@ -112,11 +112,9 @@
 //                          | {type:"error", error, hold:{result, gateways, answered, applied}}
 //      GAS_TURN_STAGING=on: hold sends every release of the session's work
 //      to an approver while the agent keeps working; unhold lifts it. Both
-//      need a written reason. A hold is answered as a stop is, once a
-//      gateway says the hold took; only then are the session's pending
-//      releases asked before it denied (they could no longer land). A hold
-//      no gateway confirmed denies nothing. Releases asked under a hold stay
-//      pending when it is lifted.
+//      need a written reason. Only once the gateway confirms the hold does
+//      it invalidate earlier pending releases. Releases asked under a hold
+//      stay pending when it is lifted.
 // clear_taint, on a tainted held turn or plan, also lifts the session's taint
 // until the next result that taints; it needs a written reason, which goes to
 // the gateway's ledger and this log. The approve is answered once the gateway
@@ -696,9 +694,8 @@ export async function startApprover({
 
   // A hold or unhold is confirmed only by a gateway that says it applied it,
   // which it says once its staging store has written it; as a stop otherwise.
-  // `applied` runs once one has, before the reply.
-  function collectHold(hold, conns, reply, applied = () => {}) {
-    const s = { hold, gateways: conns.length, waiting: new Set(conns), answers: [], reply, applied, timer: null };
+  function collectHold(hold, conns, reply, confirmed) {
+    const s = { hold, gateways: conns.length, waiting: new Set(conns), answers: [], reply, confirmed, timer: null };
     awaitingHold.set(hold.hold_id, s);
     if (!conns.length) return endHold(hold.hold_id);
     s.timer = setTimeout(() => endHold(hold.hold_id), stopReportS * 1000);
@@ -708,9 +705,12 @@ export async function startApprover({
   function holdAnswered(id, socket, report) {
     const s = awaitingHold.get(id);
     if (!s || !s.waiting.delete(socket)) return;
+    const outcomes = s.hold.type === "hold" ? ["held", "already_held"] : ["unheld", "not_held"];
+    const applied = report?.held === true && report.applied === true && outcomes.includes(report.outcome);
+    if (applied) s.confirmed(socket);
     s.answers.push({
       held: report?.held === true,
-      applied: report?.held === true && report?.applied === true,
+      applied,
       outcome: str(report?.outcome, 32),
       no_work: report?.held !== true && report?.no_work === true,
     });
@@ -739,10 +739,7 @@ export async function startApprover({
     const { session, hold_id, type } = s.hold;
     record({ type: `${type}_outcome`, hold_id, session, outcome });
     const { result, ...counts } = outcome;
-    if (applied.length) {
-      s.applied();
-      return s.reply({ type: "ok", session, outcome: result, ...counts });
-    }
+    if (applied.length) return s.reply({ type: "ok", session, outcome: result, ...counts });
     const silent = unanswered ? ` (${unanswered} of ${s.gateways} gateway connection(s) did not answer within ${stopReportS}s)` : "";
     const error =
       {
@@ -1192,13 +1189,13 @@ export async function startApprover({
         if (reason.length < MIN_CLEAR_REASON) {
           return send(socket, { type: "error", error: `a ${msg.op} needs a written reason (at least ${MIN_CLEAR_REASON} characters)` });
         }
-        // Asked before the hold, they can no longer land once a gateway holds
-        // the work: an approver asks again under it. A hold no gateway
-        // confirmed changes nothing, so it denies nothing.
-        const denyAskedBefore = () => {
-          if (msg.op !== "hold") return;
-          for (const [id, p] of [...pending]) {
-            if (p.approval.session === session && p.approval.kind === "release" && !p.approval.release?.held) decide(id, "denied", who, "held");
+        // Remember the exact requests, but don't cancel any on a failed
+        // write, timeout or disconnect. Only their own gateway can confirm.
+        const earlier = msg.op === "hold" ? [...pending].filter(([, p]) =>
+          p.approval.session === session && p.approval.kind === "release" && !p.approval.release.held) : [];
+        const confirmed = (gateway) => {
+          for (const [id, p] of earlier) {
+            if (p.socket === gateway && pending.get(id) === p) decide(id, "denied", who, "held");
           }
         };
         const hold = {
@@ -1212,7 +1209,7 @@ export async function startApprover({
           at: now() / 1000,
         };
         record(hold);
-        collectHold(hold, [...gatewayConns].filter((c) => send(c, hold)), (out) => send(socket, out), denyAskedBefore);
+        collectHold(hold, [...gatewayConns].filter((c) => send(c, hold)), (out) => send(socket, out), confirmed);
         return;
       }
       default:

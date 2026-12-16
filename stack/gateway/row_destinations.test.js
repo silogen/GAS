@@ -10,6 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -137,7 +138,7 @@ async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = 
     AXIS_JEV_REPLAY: jev,
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
-    GATEWAY_MCP_TOKEN: "test-token",
+    GATEWAY_MCP_TOKEN: randomUUID(),
     GAS_MCP_SERVERS: JSON.stringify([{ name: "bank", url: "http://127.0.0.1:9/mcp", trusted: true }]),
     ...(on ? { GAS_ROW_DESTINATIONS: "on" } : {}),
     ...extraEnv,
@@ -155,7 +156,7 @@ async function world(fn, { on = true, approver = null, extraEnv = {}, catalog = 
   const client = new Client({ name: "row-dest-test", version: "0.1.0" });
   await client.connect(
     new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${gw.httpServer.address().port}/mcp`), {
-      requestInit: { headers: { Authorization: "Bearer test-token" } },
+      requestInit: { headers: { Authorization: `Bearer ${env.GATEWAY_MCP_TOKEN}` } },
     }),
   );
   const call = async (name, args = {}) => {

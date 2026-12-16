@@ -95,7 +95,8 @@
 //                         developer too, with no approver service as well:
 //   POST /session/project/staging/show     {"id": ...}: its held release's
 //                         changes and a digest binding them to this request;
-//                         with "file": that file's whole diff (404 no_file).
+//                         with "file" and that "digest": that file's whole
+//                         diff (404 no_file, 409 wrong_digest on replacement).
 //   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
 //                         release, landing if the staging still holds exactly
 //                         those changes (approval_stale otherwise); 409
@@ -531,7 +532,12 @@ export function projectStaging(path) {
  *  diff with it), approves or denies its held release by the `digest`
  *  returned for that request. */
 export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
-  const body = JSON.stringify(action === "approve" || action === "deny" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
+  const page = action === "show" && file !== null;
+  const body = JSON.stringify({
+    id,
+    ...(page ? { file } : {}),
+    ...(action === "approve" || action === "deny" || page ? { digest } : {}),
+  });
   return projectRequest(path, {
     method: "POST",
     route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
@@ -824,15 +830,15 @@ export function createSessionDoor({
     }
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
     if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
-    if ((url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
-      return reply(400, { error: "bad_body", detail: "a decision takes the review digest from show" });
+    if ((file !== null || url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
+      return reply(400, { error: "bad_body", detail: "a file or decision takes the review digest from show" });
     }
     const unheld = { outcome: "not_dev" };
     let r;
     try {
       if (url.endsWith("/release")) r = await project.staging.release(id);
       else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
-      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file }) : unheld;
+      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file, digest }) : unheld;
       else if (url.endsWith("/approve") || url.endsWith("/deny")) {
         r = project.staging.decideRelease
           ? project.staging.decideRelease(id, { decision: url.endsWith("/approve") ? "approved" : "denied", digest, by: startedBy.user })

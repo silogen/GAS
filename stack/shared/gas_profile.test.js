@@ -27,6 +27,52 @@ import {
 import { digestFile } from "./policy_digest.js";
 import { defaultCatalogPath } from "./catalog.js";
 
+const experiment = {
+  GAS_PROFILE: "dev", GAS_LAYOUT: "user", SANDBOX_PROFILE: "high_assurance",
+  SANDBOX_SOCKET: "/sandbox.sock", GAS_BROKER_SOCKET: "/broker.sock",
+};
+
+test("AXIS experiment accepts exactly three values and defaults only on absence", async () => {
+  const { axisMode } = await import("./gas_profile.js");
+  assert.equal(typeof axisMode, "function");
+  assert.equal(axisMode({}), "per_call");
+  for (const mode of ["per_call", "per_lease", "none"]) {
+    const env = { ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+    assert.equal(axisMode(env), mode);
+    if (process.platform === "linux") assertProductionReady(env);
+  }
+  for (const mode of ["", "per-call", "NONE", " none", "none ", "per_lease\n", undefined]) {
+    assert.throws(() => gasProfile({ ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode }), /GAS_EXPERIMENTAL_AXIS_MODE/);
+  }
+});
+
+test("AXIS experiment refuses every explicit value on production and installed dev profiles", () => {
+  for (const mode of ["per_call", "per_lease", "none", "unknown", ""]) {
+    for (const change of [{ GAS_PROFILE: "production" }, { GAS_LAYOUT: "system" }, { GAS_LAYOUT: undefined }]) {
+      const env = { ...experiment, ...change, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+      for (const guard of [productionGuard, brokerProductionGuard]) {
+        const result = guard(env);
+        assert.equal(result.ok, false);
+        assert.match(result.reasons.join("; "), /GAS_EXPERIMENTAL_AXIS_MODE/);
+      }
+      assert.throws(() => gasProfile(env), /GAS_EXPERIMENTAL_AXIS_MODE/);
+    }
+  }
+});
+
+test("AXIS experiment disallows a weaker execution path, missing receipts or disabled limits", () => {
+  for (const mode of ["per_lease", "none"]) {
+    const env = { ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+    for (const change of [
+      { SANDBOX_SOCKET: " " }, { GAS_BROKER_SOCKET: "" }, { SANDBOX_PROFILE: "standard" },
+      { SANDBOX_PROFILE: "high" }, { GAS_LEASE_LIMITS: "off" }, { AXIS_WRAP_AGENT: "1" },
+      { GAS_LEASE_LIMITS: "typo" }, { GAS_NATIVE_FILE_TOOLS: "staged" }, { GAS_SERVICE_PORTS: "8000" },
+      { GAS_MCP_LAUNCHER_SOCKET: "/run/gas-mcp/launcher.sock" },
+    ]) assert.throws(() => assertProductionReady({ ...env, ...change }), /GAS_EXPERIMENTAL_AXIS_MODE/, JSON.stringify(change));
+    assert.throws(() => assertPlatformReady(env, "win32"), /Firecracker/);
+  }
+});
+
 test("Windows refuses to start without a session sandbox; Linux does not need one", () => {
   const g = platformGuard({}, "win32");
   assert.equal(g.ok, false);

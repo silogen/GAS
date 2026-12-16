@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 
 // Admission vs outcome for axis.toolcall (schema_version 1.2).
 //
-// axis.toolcall.decision  = did AXIS run (allow | block)
+// axis.toolcall.decision  = admitted to execution (allow | block)
 // admission.decision      = pre-exec policy object (admit | refuse | require_approval)
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
@@ -703,7 +703,7 @@ export function assertJointDisposition({ decision, outcome, block_reason }) {
   );
 }
 
-/** Combine admission + AXIS result into the audit pair. */
+/** Combine admission + tool result into the audit pair. */
 export function classifyToolCall({
   admitted,
   blockReason,
@@ -724,7 +724,9 @@ export function classifyToolCall({
     assertJointDisposition(d);
     return d;
   }
-  const sandbox_hint = classifySandboxHint(stderrRaw, stdoutRaw);
+  // Only per_call mixes AXIS diagnostics with the command's own streams.
+  const sandbox_hint = result?.effectiveAxisMode && result.effectiveAxisMode !== "per_call"
+    ? "none" : classifySandboxHint(stderrRaw, stdoutRaw);
   const decision = "allow";
   const outcome = classifyOutcome({ decision, result, sandboxHint: sandbox_hint });
   const d = {

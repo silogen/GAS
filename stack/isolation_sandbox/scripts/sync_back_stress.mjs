@@ -73,7 +73,7 @@ const sandbox = await createSessionSandbox({
 });
 try {
   const imported = await sandbox.importPath("L1");
-  const guest = await sandbox.exec({ command: GUEST_DIGEST, cwd: "L1", timeoutMs: 120_000 });
+  const guest = await sandbox.exec({ command: GUEST_DIGEST, leaseId: "L1", cwd: "L1", timeoutMs: 120_000 });
   const host = treeDigest(lease);
   if (guest.code !== 0 || guest.stdout.trim() !== host) {
     failures.push(`import: the sandbox's tree is ${guest.stdout.trim() || guest.stderr.trim()}, the host's ${host}`);
@@ -81,6 +81,7 @@ try {
   console.log(`import: ${imported.files ?? "?"} files, ${bigMib} MiB in one file`);
   for (let round = 1; round <= rounds; round += 1) {
     const changed = await sandbox.exec({
+      leaseId: "L1",
       command: `echo round ${round} >> big.txt && echo ${round} > many/f00000.txt && ${GUEST_DIGEST}`,
       cwd: "L1",
       timeoutMs: 120_000,
@@ -90,6 +91,7 @@ try {
     let error = null;
     let retries = [];
     try {
+      await sandbox.releaseLease("L1");
       retries = (await sandbox.syncBack({ path: "L1" }))?.retries ?? [];
     } catch (e) {
       error = e;

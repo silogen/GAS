@@ -25,8 +25,11 @@ cross-compiles to Windows without extra toolchains; the product helper stays
 the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
 
 - `guest/`: boots the VM under OpenVMM, checks the runner's hello (token,
-  AXIS probed, canary blocked, nothing degraded) and speaks the runner
-  protocol over OpenVMM's hybrid vsock (an AF_UNIX socket on Windows). Each
+  `per_call` mode, AXIS probed, canary blocked, nothing degraded) and speaks
+  runner protocol v3 over OpenVMM's hybrid vsock (an AF_UNIX socket on Windows).
+  Use a matching helper and guest; there is no v2 fallback. Leave
+  `GAS_EXPERIMENTAL_AXIS_MODE` unset. OpenVMM cannot run the Firecracker-only
+  `per_lease` and `none` experiments. Each
   VM gets a sparse copy of the workspace template and runs inside a
   kill-on-close job object.
 - `hostfs/`: the host-side file rules on NTFS: import packing, and sync-back
@@ -39,7 +42,8 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
   `.git/` beyond its data.
 - `cmd/ovmm-helper`: speaks `sandbox-helper`'s control protocol on a named
   pipe that only the desk user can open, and checks the caller's SID. The
-  gateway's `isolation_sandbox` client talks to it for `create`, `exec`,
+  gateway's `isolation_sandbox` client talks to it for `describe`, `create`,
+  `exec` (explicit lease ID), `release_lease` before export,
   `import`, `sync_back`, `export`, `destroy` and `list`, with
   `sandbox-helper`'s answers: a command the runner refuses is `rejected`, and
   an export that arrives other than as the runner sent it (sha256) is
