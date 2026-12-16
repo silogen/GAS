@@ -246,7 +246,7 @@ shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` at `main` commit `a4cf70e`; set `AXIS_REF=main`
+AXIS is built from `ROCm/axis` at `main` commit `36e1c39`; set `AXIS_REF=main`
 to follow `main` instead. A GAS release carries AXIS's own nightly build of
 that commit, checked against the sha256 `versions.env` pins for it
 (`AXIS_NIGHTLY_SHA256`), and refuses another `AXIS_REF`. 0.4.0 is the first release with the

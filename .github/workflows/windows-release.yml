@@ -96,9 +96,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/guest/axis"
           mv "$d/$pre/microvm/vmlinux" "$RUNNER_TEMP/guest/vmlinux-6.18"
           mv "$d/$pre/microvm/"{rootfs.ext4,vmlinux.config,vmlinux.tag} "$RUNNER_TEMP/guest/"
-          for f in LICENSE THIRD_PARTY_NOTICES.md; do
-            [ ! -f "$d/$pre/axis/$f" ] || mv "$d/$pre/axis/$f" "$RUNNER_TEMP/guest/axis/"
-          done
+          mv "$d/$pre/axis/"{LICENSE,THIRD_PARTY_NOTICES.md} "$RUNNER_TEMP/guest/axis/"
           rm -rf "$d"
 
       - name: Pack the host tools and the guest image

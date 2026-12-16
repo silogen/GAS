@@ -10,7 +10,8 @@
 #   export        scratch stage holding only rootfs.ext4 (docker build --output)
 #
 # Build context: the isolation_sandbox directory. Named context `axis`: a
-# directory with axis, axis-seccomp-launcher, axis-netns-helper.
+# directory with axis, axis-seccomp-launcher, axis-netns-helper, and AXIS's
+# LICENSE and THIRD_PARTY_NOTICES.md where it has them.
 
 FROM rust:1.98.1-slim-bookworm AS runner-build
 WORKDIR /src
@@ -28,6 +29,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=axis axis /usr/local/bin/axis
 COPY --from=axis axis-seccomp-launcher axis-netns-helper /usr/libexec/axis/
+# AXIS's release ships its LICENSE and THIRD_PARTY_NOTICES.md beside the
+# binaries; a source build has no notices. build_release.sh requires both and
+# pack_release.sh checks the image carries them.
+RUN --mount=type=bind,from=axis,target=/tmp/axis \
+    mkdir -p /usr/share/doc/axis \
+ && for f in LICENSE THIRD_PARTY_NOTICES.md; do \
+      [ ! -f "/tmp/axis/$f" ] || install -m 0644 -o root -g root "/tmp/axis/$f" /usr/share/doc/axis/; \
+    done
 COPY guest/axis-policy.yaml /etc/axis/policy.yaml
 COPY guest/sandbox-init guest/sandbox-attach /sbin/
 COPY --from=runner-build /src/target/release/sandbox-runner /usr/local/bin/sandbox-runner
