@@ -151,15 +151,6 @@ EOF
     { k = $4 "\t" $5; bins[k] = bins[k] (bins[k] == "" ? "" : " ") $1 }
     END { for (k in bins) { split(k, f, "\t"); printf "  %s %s https://launchpad.net/ubuntu/+source/%s/%s\n    %s\n", f[1], f[2], f[1], f[2], bins[k] } }' \
     | paste - - | LC_ALL=C sort | tr '\t' '\n'
-  cat <<EOF
-
-Written offer
-  For at least three years after this release was published, Advanced Micro
-  Devices, Inc. will give anyone who asks a complete machine-readable copy of
-  the corresponding source code of the GPL- and LGPL-licensed software above,
-  for no more than the cost of providing it. Ask in an issue at
-  https://github.com/silogen/GAS/issues and name this release.
-EOF
 }
 
 # What the session microVM's rootfs, sandbox-helper and axis-channel are built

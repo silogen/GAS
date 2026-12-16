@@ -88,7 +88,7 @@ No other third-party source is copied into the repository.
 | `microvm/firecracker.{LICENSE,NOTICE,THIRD-PARTY}` | Linux | The Firecracker release tarball, each file checked against its `SHA256SUMS` |
 | `microvm/vmlinux.config`; `vmlinux.config` | Linux; Windows | The kernel build (`build-kernel.sh`) |
 | `microvm/rootfs-packages/`; `rootfs-packages/` | Linux; Windows | `rootfs.ext4`, read with `debugfs` (`rootfs_packages` in `stack/platforms/halo/prebuilt.sh`): `packages.tsv`, every package's copyright file, `var/lib/dpkg/status`, `etc/os-release` |
-| `microvm/SOURCES`; `SOURCES` | Linux; Windows | `guest_sources` in `stack/platforms/halo/prebuilt.sh`: the kernel source asset and its sha256, each Ubuntu source package and version with its Launchpad location, and the written offer |
+| `microvm/SOURCES`; `SOURCES` | Linux; Windows | `guest_sources` in `stack/platforms/halo/prebuilt.sh`: the kernel source asset and its sha256, each Ubuntu source package and version with its Launchpad location |
 | `crates/`; `crates/` | Linux; Windows | `stack/platforms/halo/crate_licenses.sh`: the license files from the crates.io archive of each crate in `Cargo.lock` the Rust binaries link, checked against its checksum |
 
 ## 5. Dependencies

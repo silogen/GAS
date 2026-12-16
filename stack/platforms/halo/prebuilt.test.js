@@ -753,5 +753,5 @@ test("guest_sources names the kernel's pinned source and each Ubuntu source pack
   assert.ok(r.stdout.includes("  git 1:2.43.0-1ubuntu7.5 https://launchpad.net/ubuntu/+source/git/1:2.43.0-1ubuntu7.5\n    git git-man\n"),
     "one line per source, the epoch kept, its binaries under it");
   assert.ok(r.stdout.includes("  openssl 3.0.13-0ubuntu3.18 https://launchpad.net/ubuntu/+source/openssl/3.0.13-0ubuntu3.18\n    libssl3t64\n"));
-  assert.match(r.stdout, /Written offer/);
+  assert.doesNotMatch(r.stdout, /offer|years|will give/i, "facts only: no commitment");
 });

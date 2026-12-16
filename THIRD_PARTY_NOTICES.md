@@ -58,8 +58,7 @@ under `prebuilt/` (in the Windows guest archive, `gas-guest-<tag>.tar.gz`, the s
 - `microvm/rootfs-packages/`: `packages.tsv` (every package installed in `rootfs.ext4`, with its
   version, architecture, source package and source version), each package's Debian copyright file
   as `usr/share/doc/<package>/copyright`, and the image's `var/lib/dpkg/status` and `etc/os-release`;
-- `microvm/SOURCES`: where the source of the kernel and of each Ubuntu package is, and the written
-  offer for the source of the GPL and LGPL parts;
+- `microvm/SOURCES`: where the source of the kernel and of each Ubuntu package is;
 - `microvm/vmlinux.config`, the kernel's configuration;
 - `crates/`: the license files of the Rust crates below, from their crates.io archives, listed in
   `crates/CRATES`.
