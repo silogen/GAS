@@ -169,7 +169,7 @@ export function usagePolicyNotice(toolsRemoved) {
  * @param {{
  *   env?: object,
  *   sink?: object|null,                 // share a sink (unified gateway); else owns one
- *   onTurnClassified?: ((session: string, turn: number, cls: object) => void|Promise<void>)|null,
+ *   onTurnClassified?: ((session: string, turn: number, cls: object, said: { ownWords: string }) => void|Promise<void>)|null,
  *   onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
@@ -788,7 +788,8 @@ export function createInferenceProxy({
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
-          await onTurnClassified(identity.session, trace.turn ?? 0, cls);
+          const ownWords = userText(wire.userWords(reqBody), ingressCfg.harness);
+          await onTurnClassified(identity.session, trace.turn ?? 0, cls, { ownWords });
         }
       } catch (e) {
         console.error("[lemon-proxy] turn classify failed:", e.message || e);

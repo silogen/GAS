@@ -454,6 +454,32 @@ that asks more than the platform gives that row's envelope is refused
 (`limits_unavailable`), and so is one on a platform that sets no limits.
 `GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest.
 
+A row at `schema_version` 2 may also name the outside MCP tools its turns may
+call, `tools`, as `/mcp` offers them (`<server>__<tool>`, or `<server>__*`
+for every tool of that server), and, for those tools, `destinations`: which
+arguments say where a call sends something (`args`, as `{"mail__send_email":
+["recipients", "cc"]}`), which tools' results list the user's own records and
+in which fields (`own_records`, `*` for each item of a list), and values the
+catalog pins (`pinned`). A row may name destinations only for tools its
+`tools` grant. Both are part of the row's digest; when two catalogs overlap,
+a row keeps the tools both grant, every destination argument either names,
+and only the own records and pinned values both accept. The gateway checks
+them only with `GAS_ROW_DESTINATIONS=on` ([README.md](./README.md));
+otherwise they are loaded and checked, and decide nothing.
+
+Evidence and approvals match whole destinations. Mailbox names, URL paths,
+queries and fragments retain their case. A host is not one of its
+subdomains; `www.` stands for HTTPS on that exact host. If the same text
+could also be a mailbox, as in `www.Team/ops@example.test`, only the exact
+spelling matches. Use `https://` to specify a URL unambiguously. A link in
+a message keeps punctuation that might be part of the URL, even when that
+means asking for review.
+
+An own-record result must be one text block with a single JSON or block
+YAML document. Only the named scalar fields of a record or of records in
+a top-level list count. `*` takes direct scalar list items. Nested records,
+block text, duplicate fields and aliases do not supply destinations.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work

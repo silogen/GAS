@@ -114,7 +114,7 @@ import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLimits } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { APPROVAL_LABELS, labelsWhole } from "../approver/protocol.js";
+import { APPROVAL_LABELS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
@@ -139,6 +139,7 @@ import {
   commitTurnChild,
   currentAuthority,
   listResumableWork,
+  outsideAuthority,
   retireLeaseCone,
   retireTurnCone,
   siblingFits,
@@ -194,8 +195,9 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
 import { liveLease } from "../broker/checks.js";
-import { approverRuleFor, catalogRoleHelp, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
-import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
+import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
+import { capMintForTaint, ENVELOPE_RANK, capMintForPlan } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
 import { parseWorkspaceExport } from "../shared/publish.js";
 import {
@@ -229,7 +231,7 @@ import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { assertIngressReadable } from "./inference_plane/ingress_screen.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
-import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
+import { extractRequest, isNewUserTurn, messageUserWords } from "./inference_plane/anthropic.js";
 import { classifierUnset, classifyTurn, readOnlyWhy } from "./inference_plane/turn_classify.js";
 import { buildLlmIngress, buildLlmNativeCommit, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
@@ -648,6 +650,212 @@ export function createUnifiedGateway({
       return !g || g.tools.includes(id);
     };
     return covers() || (readmitTurn() && covers());
+  }
+
+  // GAS_ROW_DESTINATIONS=on: an outside call is admitted by a lease of the
+  // turn, its own or a sibling, whose rows all name the tool, and reaches
+  // only destinations from the user's own words, the row's pinned values or
+  // the own records this turn's results showed (shared/destinations.js). A
+  // call no lease admits is put to the approver: this tool under one row,
+  // including every held destination. Without an approver it is refused.
+  const rowDestinations = String(env.GAS_ROW_DESTINATIONS || "").trim() === "on";
+  // An e-mail address or URL in a sending call's other arguments is a
+  // destination too; GAS_EMBEDDED_DESTINATIONS=off checks only the named ones.
+  const embeddedDestinations = embeddedDestinationsOn(env);
+  // The user's own visible words per turn, without classifier fallback.
+  const ownWordsByTurn = new Map();
+  const REFUSALS_BEFORE_QUIET = 2;
+  let outsideTurn = null;
+
+  // The same synchronous read at admission, before sending, and on result.
+  // No startup-catalog fallback when the writer or the lease chain is gone.
+  function outsideSnapshot(offered, entry, channelLeaseId) {
+    if (closing || entry.withdrawn || identity.held || !identity.turnLeaseId || lastMintedTurn !== currentTurn) return null;
+    const tools = authorityTools();
+    const tool = toolId(offered, entry);
+    if (!tools.includes(tool)) return null;
+    const siblings = siblingsOf(identity.catalogAdmit).map((a) => a.lease_id);
+    if (channelLeaseId && !siblings.includes(channelLeaseId)) return null;
+    const now = outsideAuthority(sink, { turn_id: identity.turnLeaseId, siblings, offered, tool, tools, env });
+    if (!now || (!now.scoped && catalogScopesTools(gatewayCatalog))) return null;
+    const cap = planCap(now.turn);
+    const within = (row) => !row || siblingDecisions([{ ...row, mint: true }], { cap })[0].mint;
+    const grants = now.grants.filter((g) => (!channelLeaseId || g.lease_id === channelLeaseId) && within(g.row));
+    const extensions = channelLeaseId ? [] : now.extensions.filter(within)
+      .sort((a, b) => a.tools.length - b.tools.length || a.role_id - b.role_id);
+    const key = JSON.stringify([identity.session, currentTurn, identity.turnLeaseId, now.digest, cap,
+      identity.taint?.generation ?? 0, isTainted(), tools.sort()]);
+    return { key, grants, extensions, digest: now.digest, scoped: now.scoped };
+  }
+  // A held outside call put to the approver; resolves its decision, or
+  // { decision: "unavailable" } with no approver or no answer in time.
+  async function askOutsideCall({ offered, entry, args, reason, grant, digest, destinations }) {
+    if (!approver) return { decision: "unavailable", reason: "no_approver" };
+    const { label, lease_id } = grant;
+    const held = destinations[0] ?? null;
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "outside_call",
+      session: identity.session,
+      turn: currentTurn,
+      call: {
+        offered,
+        server: entry.server,
+        tool: entry.name,
+        tool_digest: entry.digest,
+        catalog_digest: digest,
+        lease_id,
+        args,
+        reason,
+        row: label,
+        destinations,
+        held,
+      },
+      requester: requester(),
+      taint: isTainted() ? taintSummary(identity.taint) : null,
+      requested_at: Date.now() / 1000,
+    };
+    const expected = outsideCallDigest(approval);
+    if (!expected) return { decision: "unavailable", reason: "unreviewable_action" };
+    approval.call_digest = expected;
+    const shown = {
+      ...approval,
+      call: {
+        offered,
+        reason,
+        row: label,
+        lease_id,
+        destination_count: destinations.length,
+        args_digest: ingressDigest(JSON.stringify(args ?? {})),
+        held: held ? { arg: held.arg, reason: held.reason ?? null, value_digest: ingressDigest(String(held.value ?? "")) } : null,
+      },
+    };
+    emitApproval("pending", shown);
+    log(`turn ${currentTurn}: ${offered} held (${reason}${label ? `, row ${label}` : ""}): approval ${approval.approval_id} requested`);
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ decision: "unavailable", reason: "no_answer_in_time" }), holdWaitMs || 120_000);
+    });
+    let d = await Promise.race([approver.request(approval), late]).finally(() => clearTimeout(timer));
+    if (d?.decision === "approved" && (d.type !== "decision" || d.approval_id !== approval.approval_id ||
+        d.call_digest !== expected || outsideCallDigest(approval) !== expected)) {
+      d = { decision: "unavailable", reason: "wrong_action" };
+    }
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      call_digest: expected,
+      kind: "outside_call",
+      turn: approval.turn,
+      offered,
+      reason,
+      row: label ?? null,
+      decision: d.decision,
+      approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
+      approver_role: d.approver_role ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+    });
+    log(`turn ${currentTurn}: ${offered} approval ${approval.approval_id} ${d.decision}`);
+    return { ...d, approval_id: approval.approval_id };
+  }
+  async function admitOutsideCall(offered, entry, args, channelLeaseId) {
+    const refused = { ok: false, why: "not_granted" };
+    const turn = currentTurn;
+    await awaitChecks();
+    if (turn !== currentTurn || (!channelLeaseId && !outsideGranted(offered, entry))) return refused;
+    const snapshot = () => outsideSnapshot(offered, entry, channelLeaseId);
+    const start = snapshot();
+    if (!start) return refused;
+    if (outsideTurn?.key !== start.key) {
+      outsideTurn = { key: start.key, sources: new Map(), approved: new Map(), widened: new Map(), refused: new Map() };
+    }
+    const st = outsideTurn;
+    const words = ownWordsByTurn.get(currentTurn) ?? "";
+    const tool = `${offered}@${entry.digest}`;
+    const refusals = st.refused.get(tool) ?? 0;
+    const grants = start.grants;
+    const fields = { turn };
+    let widen = false;
+    if (!grants.length) {
+      const row = start.extensions[0];
+      if (!row) return { ok: false, why: "not_in_row", fields: { widen_row: null } };
+      if (refusals >= REFUSALS_BEFORE_QUIET) return { ok: false, why: "not_in_row", fields: { widen_row: row.label, widen_decision: "refused_this_turn" } };
+      widen = st.widened.get(tool) !== row.label;
+      grants.push({ lease_id: identity.turnLeaseId, label: row.label, row, by: "approved_row" });
+    }
+    // Prefer a grant that needs no exception. Evidence never moves between
+    // rows, even if another lease could also have fetched the same result.
+    let chosen;
+    for (const g of grants) {
+      const sourceKey = JSON.stringify([g.lease_id, g.label]);
+      const policyKey = JSON.stringify([sourceKey, tool]);
+      const owned = new Set();
+      for (const [source, values] of st.sources.get(sourceKey) ?? []) {
+        if (g.row?.destinations?.own_records?.[source]) for (const v of values) owned.add(v);
+      }
+      const approved = new Set(st.approved.get(policyKey));
+      const check = () => destinationCheck({ row: g.row, offered, args, ownWords: words, owned, approved, embedded: embeddedDestinations });
+      const result = check();
+      if (!chosen || result.ok) chosen = { g, sourceKey, policyKey, approved, check, result };
+      if (result.ok) break;
+    }
+    const { g, sourceKey, policyKey, approved, check, result } = chosen;
+    const current = () => {
+      if (outsideTurn !== st || pendingChecks.size || tool !== `${offered}@${entry.digest}`) return false;
+      const live = snapshot();
+      if (!live || live.key !== st.key) return false;
+      if (g.by === "approved_row") return live.extensions.some((r) => r.label === g.label);
+      return live.grants.some((a) => a.lease_id === g.lease_id && a.label === g.label && a.by === g.by);
+    };
+    if (result.invalid) return { ok: false, why: "destination_held", fields };
+    const destinations = result.required ?? [];
+    if (!widen) Object.assign(fields, { lease_id: g.lease_id, label: g.label, by: g.by });
+    if (destinations.length) {
+      const { arg, reason, value } = destinations[0];
+      fields.held = { arg, reason, value_digest: ingressDigest(value) };
+      fields.destination_count = destinations.length;
+    }
+    if (widen || destinations.length) {
+      const reason = widen ? "not_in_row" : "destination_held";
+      const d = await askOutsideCall({ offered, entry, args, reason, grant: g, digest: start.digest, destinations });
+      if (!current()) return refused;
+      if (widen) Object.assign(fields, { widen_row: g.label, widen_approval_id: d.approval_id ?? null, widen_decision: d.decision });
+      if (destinations.length) Object.assign(fields, { destination_approval_id: d.approval_id ?? null, destination_decision: d.decision });
+      if (d.decision !== "approved") {
+        if (widen) st.refused.set(tool, refusals + 1);
+        return { ok: false, why: reason, fields };
+      }
+      for (const { value } of destinations) approved.add(destinationKey(value));
+      if (!check().ok) return refused;
+    }
+    return {
+      ok: true,
+      fields: { ...fields, lease_id: g.lease_id, label: g.label, by: g.by },
+      // The outbound consult may have waited. Only cache what is still
+      // authorized when actually dispatching, never a partial approval.
+      recheck() {
+        if (!current()) return false;
+        if (widen) {
+          st.refused.delete(tool);
+          st.widened.set(tool, g.label);
+        }
+        if (destinations.length) {
+          const saved = st.approved.get(policyKey) ?? new Set();
+          for (const v of approved) saved.add(v);
+          st.approved.set(policyKey, saved);
+        }
+        return true;
+      },
+      observe(text) {
+        if (!g.row?.destinations?.own_records?.[offered] || !current()) return;
+        const sources = st.sources.get(sourceKey) ?? new Map();
+        const values = sources.get(offered) ?? new Set();
+        for (const v of ownRecordValues(g.row, offered, text)) values.add(v);
+        sources.set(offered, values);
+        st.sources.set(sourceKey, sources);
+      },
+    };
   }
   // Leases whose `export` this session froze.
   const exported = new Set();
@@ -2641,9 +2849,16 @@ export function createUnifiedGateway({
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
   // turn child so lineageOf / device ticks during this request see the new lease.
-  async function recordTurn(_session, turn, proposed) {
+  async function recordTurn(_session, turn, proposed, said = {}) {
     const cls = followUp(turn, proposed);
     turnState.set(identity.session, turn, cls);
+    if (rowDestinations) {
+      outsideTurn = null;
+      const words = typeof said?.ownWords === "string" ? said.ownWords : "";
+      const before = words && cls.follows_turn !== undefined ? ownWordsByTurn.get(cls.follows_turn) ?? "" : "";
+      ownWordsByTurn.set(turn, before ? `${before}\n${words}` : words);
+      for (const t of ownWordsByTurn.keys()) if (t < turn - 8) ownWordsByTurn.delete(t);
+    }
     currentTurn = turn;
     // A turn that runs ReadOnly though no catalog row made it so has no hold
     // to explain it; the developer and the model are told why (run_handler
@@ -2998,6 +3213,7 @@ export function createUnifiedGateway({
     checkDeadlineMs: ingressCfg.routerCheckDeadlineMs,
     isTainted,
     granted: outsideGranted,
+    ...(rowDestinations ? { admitCall: admitOutsideCall } : {}),
     emit: (kind, record) =>
       emitDurable({
         sqliteSink: sink,
@@ -3238,9 +3454,11 @@ export function createUnifiedGateway({
     if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { catalog: gatewayCatalog, lineage: boundLineage() });
+    const ownWords = userText(messageUserWords(reqBody), ingressCfg.harness);
+    const classifyText = userText(info.lastUserText || info.promptText, ingressCfg.harness);
+    const cls = await classifyTurn(classifyText, sessionEnv, { catalog: gatewayCatalog, lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
-    const recorded = await recordTurn(identity.session, classifyCounter, cls);
+    const recorded = await recordTurn(identity.session, classifyCounter, cls, { ownWords });
     return { classified: true, turn: classifyCounter, envelope: recorded.envelope };
   }
 
@@ -4346,6 +4564,7 @@ export function createUnifiedGateway({
       mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args, extra) => {
         await ensureSession();
         return outside.call(t.offered, args, {
+          channelLeaseId,
           toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
           trace: infProxy.traceState.ensure(),
         });
