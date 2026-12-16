@@ -93,20 +93,23 @@ function bodyOf(f, was, now) {
 }
 
 /**
- * The work's changes from lease directory `baseDir` to `headDir`.
+ * The work's changes from lease directory `baseDir` to `headDir`, or to the
+ * manifest `headFiles` whose content is at headPath(sha256) (a staged head,
+ * which has no directory).
  * Returns { base_lease_id, head_lease_id, digest, counts, entries, diff,
  * clipped, added }: `entries` every change as { path, change, before, after,
  * shown, body } (sizes; `body` the whole diff of that file), `diff` the
  * overview up to `diffBytes`, `added` per changed text file what it adds, for
  * screenChanges. Only the digest, counts and leases are for the ledger.
  */
-export async function workChanges({ baseDir, headDir, baseLease, headLease, diffBytes = DIFF_BYTES }) {
+export async function workChanges({ baseDir, headDir = null, headFiles = null, headPath = null, baseLease, headLease, diffBytes = DIFF_BYTES }) {
   const scan = async (dir) => (await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN })).files;
-  const [before, after] = await Promise.all([scan(baseDir), scan(headDir)]);
+  const leaving = (files) => Object.fromEntries(Object.entries(files).filter(([rel]) => mayLeaveWork(rel)));
+  const [before, after] = await Promise.all([scan(baseDir), headFiles ? leaving(headFiles) : scan(headDir)]);
   const c = await manifestChanges({
     before,
     after,
-    pathOf: (side, rel) => join(side === "before" ? baseDir : headDir, rel),
+    pathOf: (side, rel, f) => (side === "before" ? join(baseDir, rel) : headFiles ? headPath(f.sha256) : join(headDir, rel)),
     diffBytes,
   });
   return { base_lease_id: baseLease, head_lease_id: headLease, ...c };

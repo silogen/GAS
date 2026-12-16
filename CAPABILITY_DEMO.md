@@ -504,7 +504,7 @@ Act I. It does not prove D4 or M1, and the recorded run predates H0. A live
 
 ### If a step fails
 
-- `$'\r': command not found` — the script was copied from Windows. Fix it with
+- `$'\r': command not found` — the script has Windows line endings. Fix it with
 `sed -i 's/\r$//' scripts/<script>.sh`.
 - A live step refuses because `ATTESTATION_CHOKEPOINT` is already set — unset
 it. Those steps earn the door themselves.

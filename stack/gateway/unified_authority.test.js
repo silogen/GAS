@@ -9,6 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -151,6 +152,8 @@ test("unified: a second desk user's checkout comes into work of their own and ba
     GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
+    // A pull here brings the turn's edit, which staging would hold until a release.
+    GAS_TURN_STAGING: "off",
   };
   const doorPath = (name) =>
     process.platform === "win32" ? `\\\\.\\pipe\\gas-${name}-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, `${name}.sock`);
@@ -330,6 +333,42 @@ test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces
     }
   } finally {
     gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("I4: install_packages is listed and callable only on the session socket", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "registry-channel-"));
+  const env = turnEnv(dir, "registry-channel", { GAS_REGISTRY_HOP: "on", GATEWAY_MCP_TOKEN: "test-token" });
+  const gw = createUnifiedGateway({ env, exec: okExec, registryFetch: async () => assert.fail("no registry fetch") });
+  const invoke = (socketPath, method, params) => new Promise((resolve, reject) => {
+    const req = request({ socketPath, method: "POST", path: "/mcp", agent: false, headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${env.GATEWAY_MCP_TOKEN}`,
+    } }, (res) => {
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve(data));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  });
+  const session = join(dir, "session.sock");
+  try {
+    await new Promise((resolve) => gw.httpServer.listen(session, resolve));
+    await gw.classifyRequest(TURN);
+    await gw.bindLeaseChannels(dir);
+    const bound = leaseChannelSock(dir, "L102");
+    const install = { name: "install_packages", arguments: { authority: "Research", packages: ["sample"] } };
+    assert.match(await invoke(session, "tools/list"), /"name":"install_packages"/);
+    assert.match(await invoke(session, "tools/call", install), /install_packages refused:/, "session reached the registry router");
+    const listed = await invoke(bound, "tools/list");
+    assert.match(listed, /"name":"run"/);
+    const result = await invoke(bound, "tools/call", install);
+    assert.match(result, /Tool install_packages not found/);
+    assert.doesNotMatch(listed, /"name":"install_packages"/);
+  } finally {
+    await new Promise((resolve) => gw.httpServer.close(resolve));
+    await gw.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

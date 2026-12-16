@@ -118,7 +118,11 @@ connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/
 **DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. Keep `$DEFENSECLAW_HOME` on local
+disk: on an NFS home its audit store is slow enough that DefenseClaw misses
+GAS's 2000 ms limit and the connector refuses every command (the README's
+DefenseClaw paragraph names a directory that passes the permission check).
+The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
@@ -421,7 +425,8 @@ With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
 upgrade keeps it, and the plan shows it. The interactive catalog's rows say
-who approves them (`approver`, at `schema_version` 2): every row is `self`,
+who approves them (`approver`, from `schema_version` 2; the shipped catalogs
+are at 3, which staging needs): every row is `self`,
 so their plans are the developer's within `--self-approve`
 (`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
 includes the push itself, once the row names the repository it pushes to
@@ -437,13 +442,16 @@ digest. Below
 catalog of your own may say `self` only on a Publish row whose work leaving
 the host is all pushes, never a mail. A tainted session and a hold from a
 policy engine still go to an approver. The production catalog is at
-`schema_version` 2 too, with one rule: Remediation says `approvers`, so its
+`schema_version` 3 too, with one rule: Remediation says `approvers`, so its
 held turns and plans are an approver's whatever `--self-approve` says, and
 under the production profile so is the release of a staging it committed
-into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 needs its authority
-manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
-installer, and the gateway under the production profile, refuse it under a
-manifest at 1, which a GAS from before the field would read without the rule.
+into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 or 3 needs its
+authority manifest signed at that version or higher
+(`scripts/sign_authority_manifest.mjs` does so): the installer, and the
+gateway under the production profile, refuse it under a lower one, which a
+GAS from before the field would read without the rule. An upgrade that keeps
+a manifest signed over the shipped catalog at 2 needs one signed again over
+it at 3.
 
 A row at `schema_version` 2 may also set `limits`, any of `cpus`,
 `memory_mb` and `tasks`, to run its leases under less than the platform's
@@ -511,19 +519,22 @@ neither of which is below the other are not chosen between: the call is
 refused with `name_a_row` and names one. A fetch, search or pull request that
 names a row the turn does not hold, or whose lease does not allow it, is
 refused (`row_not_held`); one that names no row of the catalog is refused
-(`unknown_row`). An install still lands in the turn's own lease, and the
+(`unknown_row`). Only the session socket offers `install_packages`, never
+a sibling's lease channel. An install still lands in the turn's own lease, and the
 rebuild into a later turn lease routes each install on its own, by its
 ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
-With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
-staging copy of the work. Staging enforces each row's `project`, so it needs
-a catalog at `schema_version` 3 (read as version 2, but a GAS from before
-version 3 refuses it rather than ignore `project`), signed into an authority
-manifest at 3. The shipped catalogs are at 2: set `"schema_version": 3` in a
-copy, sign over the copy and install with `--catalog <copy>` and that pair.
-Under any other catalog the installer refuses `--env GAS_TURN_STAGING=on`
-before it changes anything, and the gateway does not start, in dev too. A call on a lease of a `publish` row commits what it
+With `GAS_TURN_STAGING` on (the default; `off` turns it off), the turn's
+leases share one staging copy of the work. Staging enforces each row's
+`project`, so it needs a catalog at `schema_version` 3 (read as version 2,
+but a GAS from before version 3 refuses it rather than ignore `project`),
+signed into an authority manifest at 3. The shipped catalogs are at 3. A desk
+that installs its own catalog sets `"schema_version": 3` in it and signs it
+again; under a catalog below 3 the installer refuses staging, on or left at
+its default, before it changes anything, and the gateway does not start, in
+dev too. `--env GAS_TURN_STAGING=off` keeps such a catalog working without
+staging. A call on a lease of a `publish` row commits what it
 changed into the staging; a path the staging changed since that lease's copy
 was brought up refuses the commit, and the lease's versions are kept as a
 backup. A call on a lease of a `local` row has its changes to the staging's

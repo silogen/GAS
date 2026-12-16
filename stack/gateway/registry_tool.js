@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join, parse as parsePath, resolve } from "node:path";
 
+import { liveLease } from "../broker/checks.js";
 import { isLockfileOnly } from "../shared/ingress.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import { openRepository, pinPath, pinWork, readPin } from "../shared/project_memory.js";
@@ -429,6 +430,16 @@ export function createRegistryTool({
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
     const { fetcher, index, quarantine } = toolsFor(registry);
     const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
+    // An approval can wait for minutes: a lease revoked or expired meanwhile,
+    // or any lease above it, stops the hop before it fetches and again before
+    // anything reaches the turn's workspace.
+    const stillLive = () => {
+      for (const id of new Set([found.leaseId, turn.leaseId])) {
+        if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok) {
+          throw refuse("lease_revoked", "a lease this install runs under was revoked or expired while it waited, so nothing is fetched or delivered");
+        }
+      }
+    };
     const { files, prebuilt, ...request } = args;
     const out = await run(request, {
       ...(restore && request.packages ? { exact: files ?? null } : {}),
@@ -443,14 +454,16 @@ export function createRegistryTool({
       quarantine,
       consult,
       approve: restore ? async (request) => carried(request, registry) : (request) => approve(request, registry),
+      stillLive,
       receipt: async (summary) => {
+        stillLive();
         const id = randomUUID();
         if (!record({ stage: "receipt", receipt: id, ...where, ...summary })) {
           throw refuse("audit_unavailable", "the receipt could not be recorded, so nothing is fetched");
         }
         return { id };
       },
-      dropDir: (id) => ({ host: join(ensureLeaseWorkspace(stateRoot, turn.leaseId), "inbox", "registry", id), guest: `inbox/registry/${id}` }),
+      dropDir: (id) => (stillLive(), { host: join(ensureLeaseWorkspace(stateRoot, turn.leaseId), "inbox", "registry", id), guest: `inbox/registry/${id}` }),
       install: (command) => install(command, harness),
       record: (rec) => record(done(rec)),
     });

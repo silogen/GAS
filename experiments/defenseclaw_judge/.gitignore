@@ -1,2 +1,5 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
 # Run output: reports, JSON, recorder logs, benchmark predictions, the unpacked kit.
 out/

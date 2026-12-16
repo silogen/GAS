@@ -538,8 +538,8 @@ origin. The list is empty by default: by default every page taints, and AMD
 can trust a site without a code change.
 
 - Trust is by URL prefix, not domain, and never on a host where anyone can
-  publish: `readthedocs.io`, `github.io`, Microsoft Q&A under
-  `learn.microsoft.com`.
+  publish: `readthedocs.io`, `github.io`, and the Q&A pages of vendor
+  documentation sites.
 - Only green sites can be trusted, and only in the catalog.
 - Issues, forums and blogs are never trusted, so reading an issue and then
   pushing still needs the approver.

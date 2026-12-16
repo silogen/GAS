@@ -121,7 +121,9 @@ check(){
     row router ok "$v ($ROUTER_REPO_DIR)"
   else row router -- "not installed"; fi
   if [ "$(cat "$HALO_TOOLS/bin/defenseclaw-gateway.version" 2>/dev/null)" = "$DEFENSECLAW_REF" ]; then
-    if v="$(bash "$HALO_DIR/start_defenseclaw.sh" --check-perms 2>&1)"; then row defenseclaw ok "$DEFENSECLAW_REF"
+    if v="$(bash "$HALO_DIR/start_defenseclaw.sh" --check-perms 2>&1)"; then
+      row defenseclaw ok "$DEFENSECLAW_REF"
+      [ -z "$v" ] || printf '  %s\n' "$v"   # a warning, e.g. DEFENSECLAW_HOME on NFS
     else row defenseclaw blocked "$v"; fi
   else row defenseclaw -- "not installed"; fi
   if [ -x "$MICROVM_ARTIFACTS/firecracker" ] && [ -s "$MICROVM_ARTIFACTS/vmlinux" ] && [ -s "$MICROVM_ARTIFACTS/rootfs.ext4" ] \

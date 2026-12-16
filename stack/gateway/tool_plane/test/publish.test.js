@@ -255,7 +255,7 @@ test("relExportPath refuses sibling and absolute paths", async () => {
     assert.equal(relExportPath(ws, "../L-PUB/MARKER").ok, false);
     assert.equal(relExportPath(ws, "/etc/passwd").ok, false);
     await mkdir(join(ws, ".git"), { recursive: true });
-    await writeFile(join(ws, ".git", "index"), "garbage");
+    await writeFile(join(ws, ".git", "index"), "malformed");
     assert.equal(relExportPath(ws, ".git/index").ok, false);
     assert.equal(relExportPath(ws, ".GIT/index").ok, false);
   } finally {

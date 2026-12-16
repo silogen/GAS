@@ -319,7 +319,7 @@ test("only the redacted command is recorded, in the spool and in Splunk", async 
   assert.ok(!JSON.stringify(hec.envelopes()).includes(SECRET), "Splunk received the raw secret");
 });
 
-test("off, misconfigured, or handed garbage, the hook exits 0 and prints nothing", async (t) => {
+test("off, misconfigured, or handed malformed input, the hook exits 0 and prints nothing", async (t) => {
   const dir = tmp(t);
   const off = await runScript("pretooluse.mjs", {
     env: { TMPDIR: dir, CLAUDE_HOOK: "off", CLAUDE_HOOK_SPOOL: join(dir, "off.jsonl") },
@@ -334,9 +334,9 @@ test("off, misconfigured, or handed garbage, the hook exits 0 and prints nothing
   assert.equal(broken.stdout, "");
 
   const env = hookEnv(dir);
-  const garbage = await runScript("pretooluse.mjs", { env, stdin: "not json" });
-  assert.equal(garbage.code, 0);
-  assert.equal(garbage.stdout, "");
+  const malformed = await runScript("pretooluse.mjs", { env, stdin: "not json" });
+  assert.equal(malformed.code, 0);
+  assert.equal(malformed.stdout, "");
   const [event] = new HookSpool(env.CLAUDE_HOOK_SPOOL).all().events;
   assert.equal(event.harness.tool_use_id, null);
 });

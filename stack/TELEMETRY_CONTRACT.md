@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS events (
   time         REAL,
   event        TEXT,
   session      TEXT,
-  campaign_id  TEXT,  -- derived attribution; indexed join, copied from data
-  lease_id     TEXT,  -- derived attribution; indexed join, copied from data
+  campaign_id  TEXT,  -- derived attribution; indexed join, taken from data
+  lease_id     TEXT,  -- derived attribution; indexed join, taken from data
   data         TEXT   -- full event JSON (includes prev_hash from schema 1.1)
 );
 CREATE TABLE IF NOT EXISTS leases (
@@ -236,7 +236,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
 | `native_file_tools` | object \| omitted | Under `GAS_NATIVE_FILE_TOOLS=staged` only: `{ mode: "staged", baseline_digest, baseline_entries }`, the digest (`sha256:<hex>`, as its `.digest` pin) and length of the native baseline the session's commits take as the harness's own (`catalog/<name>.native-baseline.json`, beside the catalog, its owner's; §6.12). Omitted when the setting is off. |
-| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `developer_skills`, under `GAS_DEVELOPER_SKILLS=on` (`shared/developer_skills.js`): the set's `state` (`loaded`, `refused`, `absent`), `reason` (among them `host_run_unsupported` and `session_vm_has_no_developer_skills`: the set exists only in a session VM whose helper packs it, `backend.developer_skills`), the `root` the list names (`/skills/.developer`), the `commit` the project's skills were read from and what pinned it (`pinned_by`, as for memory), why there were no project or personal skills (`project_reason`, `personal_reason`), the set's `digest` and the store `dir` it was staged in, the number of `files`, the `sha256` and `bytes` of the list passed, and each skill found (`skills`: `name`, `source` `project` or `personal`, `state` `loaded`, `withheld`, `unscreened`, `refused`, `not_allowed` by the allowlist, `name_taken` by GAS's set, `set_full`; its `reason`, `digest`, `files`, `flagged` and `consult`). Never the text. The gateway refuses a session sandbox whose drive does not show `digest`; every admission cites the list's digest (`admission.evidence` `developer_skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
+| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as the launcher recorded it in `GAS_HARNESS_LAUNCH` (`claude_job.sh`, or `axis_guest_claude_argv` for the harness in the session VM): the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, `GAS_HARNESS_PROMPT=minimal`, no skill set) on the pinned release; the default launch records its todo list and GAS's prompt. `tools`: the Claude Code tools offered besides the gateway's (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate` under `GAS_HARNESS_TOOLS=bookkeeping`, the default; those and `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode` under `planning`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. `prompt`, when `GAS_HARNESS_PROMPT` is not `minimal` (by default `gas`): its `mode`, and for `gas` the `version`, `sha256` and `bytes` of GAS's text (`shared/harness_prompt.js`). `skills`, when the launch looked for a set (`GAS_SKILLS=on`, or `auto` with `GAS_SKILLS_DIR` set; `shared/skills.js`): `state` (as for memory), `reason`, the `dir`, the `root` the list names (`dir` itself, or `/skills` when `run` executes in the session VM, whose drive the gateway checks against `digest`), the `pinned` digest and the set's own `digest`, the skill names, the number of `files`, the `sha256` and `bytes` of the list passed, the `path` the launcher's user could change when that refused it, the files a finding was in (`flagged`), and the `consult`. In the session VM, a launch that missed the pin (`reason` `missing` or `digest_mismatch`, or the helper did not show it: `session_vm_set_refused`, `session_vm_has_no_set`, `session_vm_other_set`, `session_vm_unreachable`) went on only when a person answered GAS's approver to launch without the skills, and records who (`confirmed_without.approver`) and what the helper showed (`vm`: the `refused` reason, its other `digest`, or the `error` asking it). Every admission cites the list's digest (`admission.evidence` `skill`). `developer_skills`, under `GAS_DEVELOPER_SKILLS=on` (`shared/developer_skills.js`): the set's `state` (`loaded`, `refused`, `absent`), `reason` (among them `host_run_unsupported` and `session_vm_has_no_developer_skills`: the set exists only in a session VM whose helper packs it, `backend.developer_skills`), the `root` the list names (`/skills/.developer`), the `commit` the project's skills were read from and what pinned it (`pinned_by`, as for memory), why there were no project or personal skills (`project_reason`, `personal_reason`), the set's `digest` and the store `dir` it was staged in, the number of `files`, the `sha256` and `bytes` of the list passed, and each skill found (`skills`, at most 64, every loaded one kept: `name`, `source` `project` or `personal`, `state` `loaded`, `withheld`, `unscreened`, `refused`, `not_allowed` by the allowlist, `name_taken` by GAS's set, `set_full`; its `reason`, `digest`, `files`, `flagged` and `consult`). Never the text. The gateway refuses a session sandbox whose drive does not show `digest`; every admission cites the list's digest (`admission.evidence` `developer_skill`). `harness`, when the launcher read the release (`claude_job.sh` does when it plans, and plans whenever the release is not the pinned one): `name`, `version` and where the releases file puts it (`release`: `pinned`, `qualified`, `unqualified`, `unidentified`); the gateway places each model call itself (`llm.request.harness.release`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
 | `profile` | `production` \| `dev` \| omitted | The `GAS_PROFILE` the process runs under (`shared/profile_env.js`); any other value refuses to start, so this is never anything else. Omitted on rows from before the field existed and from the one-shot attestation scripts. |
@@ -619,7 +619,10 @@ when `wrote` turns true has `wrote_on`, the lease of that call, and
 `narrowed` `null`. While `wrote` is true, every row has `wrote_base`: the
 lease that call's lease was seeded from, whose directory no call writes
 again, or `null` when the gateway did not seed it; and `wrote_at`, when that
-call was marked (epoch seconds), which orders sessions' writes. An approver's view of
+call was marked (epoch seconds), which orders sessions' writes. With
+`GAS_TURN_STAGING` on, it also has `wrote_generation`: the work's staged head
+generation then (`null` before the head was taken, since the head is then
+made from a lease's copy those writes may be in). An approver's view of
 the work's changed files starts there (§3.12).
 
 **Taint lasts the work** (`GAS_WORK_TAINT`, on by default;
@@ -1028,7 +1031,9 @@ started with, at most 200, `unlisted` counting the rest.
 - `axis.staging.restore_refused`: `staging_id`, `backup`, `kind`,
   `lease_id`, `reason` (`changed_in_staging`: the staging changed one of its
   files since the backup, with `files` and `digest`; `missing_content`;
-  `no_staging`). A restore refused for its row (`not_a_publish_row`,
+  `no_staging`; `lease_revoked`: the `publish` row's lease is not live, or,
+  with `revoked`, the lease whose changes the backup kept was minted under a
+  lease no longer live). A restore refused for its row (`not_a_publish_row`,
   `row_not_held`, `no_publish_row`, `name_a_row`, `unknown_row`) or an
   unknown backup is in the tool result only.
 - `axis.staging.release`: a release that moved the head or did not need to:
@@ -1045,26 +1050,38 @@ started with, at most 200, `unlisted` counting the rest.
   session's taint (an `axis.taint` row with `cleared` naming the approval,
   as `--clear-taint` writes).
 - `axis.staging.release_held`: a release of a marked staging (one committed
-  to while the session was tainted), or any release while the session is
-  tainted, went to the approver instead (`axis.approval.pending` with `kind`
-  `release`): `staging_id`, `by`, `approval_id`, `generation`, `files`,
-  `digest`, `changes_digest`, `marked: true` for a marked staging, and
-  `approver: "none"` when, under `GAS_PROFILE=dev`, no approver service took
-  it and it waits for the developer at the session door alone (then there is
-  no `axis.approval.pending`). Its decision is applied when it comes: an
+  to while the session was tainted), any release while the session is
+  tainted, or any release while an approver holds the work's releases, went
+  to the approver instead (`axis.approval.pending` with `kind` `release`):
+  `staging_id`, `by`, `approval_id`, `generation`, `files`, `digest`,
+  `changes_digest`, `marked: true` for a marked staging, `hold_id` while the
+  work is on hold, and `approver: "none"` when, under `GAS_PROFILE=dev`, no
+  approver service took it and it waits for the developer at the session
+  door alone (then there is no `axis.approval.pending`; never under a hold,
+  which only an approver decides). Its decision is applied when it comes: an
   `axis.staging.release` as above, or an `axis.staging.release_refused`.
 - `axis.staging.release_refused`: `staging_id`, `by`, `reason` (`conflict`,
-  `missing_content`, `lease_revoked` with `not_live`: `turn` when the agent's
-  turn lease is no longer live, `work` when the work was revoked, also when
-  an approval lands after; for a held release, `no_approver`, `changes_unread`,
+  `missing_content`, `lease_revoked` with `not_live` and `revoked`; for a held
+  release, `no_approver`, `changes_unread`,
   `denied`, `expired`, `unavailable` (the approver could not be reached),
   `approval_stale` (the staging changed after the approver was shown it),
   `decision_stale` with `changed` (`taint`: the session's taint, by its id
   and generation, or `approver_rule`: the approver rule of the rows that
   committed into it, changed after it was asked; the decision lands nothing
   and clears no taint),
+  `held` (approved, but the work is on hold and the approval was not an
+  approver's under that hold: asked before it, or the developer's),
   `no_staging` or `release_failed`, with `approval_id` once asked),
-  `generation`, `files`, `digest`.
+  `generation`, `files`, `digest`, and `held: true` while the work is on hold.
+  `lease_revoked`, for any release and also when an approval lands after:
+  `not_live` is `turn` when the agent's turn lease is no longer live, `work`
+  when the work was revoked, or `agent` when a lease that committed one of
+  the staging's changes, or whose backup a restore put back, was minted under
+  a lease that is no longer live (it, or a lease above it, is not ACTIVE: a
+  stop); `revoked` lists those leases, `unattributed` standing for a change
+  no commit accounts for. A turn's own leases end with the turn, so they are
+  not what is checked; the lease above them is. It is checked under the
+  work's lock, on the staging the release would publish.
   An agent's `adopt` while its turn lease is not live is refused with no
   event.
 - `axis.staging.park`: the session ended (`reason` `session_end`) with changes
@@ -1072,11 +1089,26 @@ started with, at most 200, `unlisted` counting the rest.
   `files`, `digest`. A later turn of the same session carries the staging on,
   and is not a park.
 - `axis.staging.adopt`: the `adopt` tool took a parked staging on:
-  `staging_id`, `from_session`, `from_turn`, `files`, `digest`.
+  `staging_id`, `from_session`, `from_turn`, `files`, `digest`. One refused
+  because a lease that committed its changes was minted under a lease no
+  longer live, or after the work was revoked, carries `refused`
+  (`lease_revoked`), `not_live` and `revoked`, as for `release_refused`,
+  instead of `files` and `digest`; one refused because the asking turn's lease
+  is not live is in the tool result only.
 - `axis.staging.discard`: the developer set a staging aside at the session
   door: `staging_id`, `by`, `files`, `digest`.
 - `axis.staging.export`: the developer took a backup's files at the session
   door: `backup`, `kind`, `by` (`developer`), `files`, `digest`.
+- `axis.staging.hold`: an approver put the work's releases on hold
+  (`gas-approve hold`): `hold_id`, `by` (the approver), `approver_uid`,
+  `approver_source` (`kernel` or `claimed`), `reason`. From then
+  on every release of the work is held for an approver, and lands only on an
+  approver's approval asked under this hold. Written under the work's
+  release lock before the approver is told it took.
+- `axis.staging.unhold`: an approver lifted it (`gas-approve unhold`):
+  `hold_id`, `by`, `approver_uid`, `approver_source`, `reason`, `held_by`
+  (who put it). It lands nothing by
+  itself.
 
 With `GAS_TURN_STAGING=on`, an unnamed `run` or file call in a turn with
 siblings is routed as `route` on `axis.toolcall` says (`by: "routed"` and the
@@ -1178,7 +1210,13 @@ row holds when that row says `approver: self`, on the requester socket, within
   of the taint with the earliest `wrote_at`; the work-root when any such
   taint has no `wrote_base`, or, with more than one, no `wrote_at`),
   `head_lease_id` (what a pull would bring, the sandbox's files synced back
-  first, whatever `GAS_PROJECT_SYNC_MS`),
+  first, whatever `GAS_PROJECT_SYNC_MS`); or, once the work has a staged head
+  (`GAS_TURN_STAGING`), which is what a pull sends, `head_generation` and
+  either `base_generation` (the `wrote_generation` of the taint with the
+  earliest `wrote_at`, when every such taint has one and the head still keeps
+  that generation's manifest, its latest 256) instead of both lease ids, or
+  `base_lease_id` as above with `head_lease_id` the work-root, compared with
+  the head's tree,
   `digest` (every changed name with its size, sha256 and execute bit on each
   side), `counts` (`added`, `modified`, `deleted`), `clipped` (the diff the
   approver read stopped short), and `advice`: DefenseClaw's on what the
@@ -1423,8 +1461,10 @@ one `refused` row per call that did not. `subagent` carries:
   `tool_use_id`, `inherited_taint` (the delegating session's `taint_id`, or
   `null`), the `harness`'s name, `timeout_ms` and `deadline_ms` (epoch ms).
 - **end:** `session`, `lease_id`, `depth`, `outcome` (`answered` \| `failed` \|
-  `timed_out` \| `revoked` \| `cancelled` \| `stopped` (the delegating session
-  ended) \| `harness_failed`), `exit_code`, `signal`, `duration_ms`,
+  `timed_out` \| `revoked` (also one that answered, but whose lease or any
+  lease above it was revoked or past its expiry by the time its changes would
+  be delivered: they are not) \| `cancelled` \|
+  `stopped` (the delegating session ended) \| `harness_failed`), `exit_code`, `signal`, `duration_ms`,
   `tool_calls` (the subagent's `run` calls), `answer_digest`, `answer_chars`,
   `truncated`, `tainted` (the reasons its own reads tainted it, which taint the
   delegating session too), `revoked` (how many of its leases were revoked when
@@ -1653,7 +1693,11 @@ delivered and installed), and:
   the ecosystem and neither is below the other; the call names one with
   `authority`), `unknown_row`, `ambiguous_row`, `row_not_held` (as on
   `axis.fetch`), `read_only_turn`, `restore_needs_approval`,
-  `restore_file_gone`, `restore_changed`, `restore_unpinned`) and `message`.
+  `restore_file_gone`, `restore_changed`, `restore_unpinned`, `lease_revoked`
+  when the registry lease or the turn's, or any lease above either, was
+  revoked or past its expiry at the receipt, the drop, or, for npm, before
+  the fetch after the last approval or the delivery into the turn's inbox) and
+  `message`.
 - For an npm row (`shared/registry/npm_hop.js`), the `done` row has
   `ecosystem` `npm`, `kind` `lockfile`, `into` (the `node_modules` it
   installed), `environment` null and `resolved` empty, and in their place
@@ -2669,10 +2713,10 @@ attestation re-read `data` (or walk `leases.parent_lease_id`).
 
 | Table | Columns | Source of the copy |
 |-------|---------|--------------------|
-| `events` | `campaign_id`, `lease_id` | copied from event JSON |
+| `events` | `campaign_id`, `lease_id` | taken from the event JSON |
 | `authority_history` | `campaign_id` | join copy; evidence is `data` |
 | STATE (`lease_commands`, `handles`, `envelopes`, `publish_grants`, `publish_exports`) | `campaign_id` | derived at write from the lease row; backfilled on open |
-| `device_samples` | `lease_id`, `campaign_id`, `user` | copied from the row's `data`, written at the tick |
+| `device_samples` | `lease_id`, `campaign_id`, `user` | taken from the row's `data`, written at the tick |
 
 Device ticks still do not mint or attest a lease. Ticks before bind
 (and the standalone proxy) stay NULL. After bind they carry the

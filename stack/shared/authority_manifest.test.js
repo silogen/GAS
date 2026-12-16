@@ -187,7 +187,7 @@ test("a manifest is read at schema_version 1, 2 or 3 and no other", () => {
 
 test("a catalog at schema_version 2 is signed into a manifest at 2, and is not used under one at 1", (t) => {
   const f = authorityFixture(t, { version: 2 });
-  assert.equal(loadAuthority(f.env).schema_version, 2, "the shipped catalog is at 2");
+  assert.equal(loadAuthority(f.env).schema_version, 3, "the shipped catalog is at 3");
   f.tamperCatalog((doc) => {
     delete doc.schema_version;
     for (const r of doc.rows) delete r.approver;

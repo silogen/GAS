@@ -20,7 +20,7 @@ function put(root, rel, text) {
 
 const read = (root, rel) => readFileSync(join(root, rel), "utf8");
 
-/** A checkout and the work-root seeded from it, holding the same `files`, and a lease copied from the work-root. */
+/** A checkout and the work-root seeded from it, holding the same `files`, and a lease made from the work-root. */
 function fixture(files) {
   const dir = mkdtempSync(join(tmpdir(), "lease-pull-"));
   const checkout = join(dir, "checkout");

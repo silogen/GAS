@@ -98,9 +98,9 @@ test("approver needs schema_version 2; an unknown version, or an unknown field o
   assert.equal(assertCatalog({ rows: [row({ comment: "x" })] }).rows.length, 1);
 });
 
-test("the shipped catalogs: both at version 2; interactive's rows say self, production's only Remediation, approvers", () => {
+test("the shipped catalogs: both at version 3, so staging runs under them; interactive's rows say self, production's only Remediation, approvers", () => {
   const interactive = loadCatalogFile(shippedCatalogPath("interactive"));
-  assert.equal(interactive.schema_version, 2);
+  assert.equal(interactive.schema_version, 3);
   assert.deepEqual(Object.fromEntries(interactive.rows.map((r) => [r.label, r.approver])), {
     Investigation: "self",
     Development: "self",
@@ -112,9 +112,9 @@ test("the shipped catalogs: both at version 2; interactive's rows say self, prod
   const pinned = pinGithubDest(interactive, { repo: "octocat/hello", ref: "main", repository_id: 1 });
   assert.equal(pushesOnlyToNamedRepo(publishRowOf(pinned).egress), true, "pinned by the installer: the developer's, within --self-approve");
   const production = loadCatalogFile(shippedCatalogPath("production"));
-  assert.equal(production.schema_version, 2);
-  for (const c of [interactive, production]) assert.match(stagingCatalogRefusal(c), /^GAS_TURN_STAGING=on needs a catalog at schema_version 3, not 2/);
-  assert.equal(stagingCatalogRefusal({ ...production, schema_version: 3 }), null, "a copy at 3 is one staging runs under");
+  assert.equal(production.schema_version, 3);
+  for (const c of [interactive, production]) assert.equal(stagingCatalogRefusal(c), null);
+  assert.match(stagingCatalogRefusal({ ...production, schema_version: 2 }), /^GAS_TURN_STAGING=on needs a catalog at schema_version 3, not 2/, "a desk's own catalog at 2 is not");
   assert.deepEqual(Object.fromEntries(production.rows.map((r) => [r.label, rowApprover(r)])), {
     Investigation: null,
     Testing: null,

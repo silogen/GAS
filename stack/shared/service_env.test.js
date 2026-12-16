@@ -514,12 +514,12 @@ test("--env cannot set GAS_AUTHORITY_MANIFEST or GAS_AUTHORITY_ANCHORS", { skip 
 });
 
 /** What the gateway's start-up check says about this gateway.env text. */
-function harnessCheck(text) {
+function harnessCheck(text, ...args) {
   const dir = mkdtempSync(join(tmpdir(), "service-env-harness-"));
   try {
     const file = join(dir, "gateway.env");
     writeFileSync(file, text);
-    const r = spawnSync(process.execPath, [HARNESS_CHECK, file], { encoding: "utf8" });
+    const r = spawnSync(process.execPath, [HARNESS_CHECK, file, ...args], { encoding: "utf8" });
     return { code: r.status, reasons: r.stdout.split("\n").filter(Boolean) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -664,9 +664,9 @@ test("without --harness-argv, --harness vm starts Claude Code's own interface fr
   for (const t of ["Bash", "Read", "Write", "Task", "WebFetch"]) assert.ok(flag(argv, "--disallowedTools").includes(t), t);
   assert.ok(!flag(defaultArgv(["GAS_FILE_TOOLS=off"]), "--allowedTools").includes("mcp__axis__read"), "--env GAS_FILE_TOOLS=off: as the gateway serves");
   assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
-  assert.ok(!flag(argv, "--allowedTools").includes("mcp__axis__release"));
   for (const t of ["mcp__axis__release", "mcp__axis__adopt", "mcp__axis__restore"]) {
-    assert.ok(flag(defaultArgv(["GAS_TURN_STAGING=on"]), "--allowedTools").includes(t), `--env GAS_TURN_STAGING=on: ${t}`);
+    assert.ok(flag(argv, "--allowedTools").includes(t), `staging on by default: ${t}`);
+    assert.ok(!flag(defaultArgv(["GAS_TURN_STAGING=off"]), "--allowedTools").includes(t), `--env GAS_TURN_STAGING=off: ${t}`);
   }
   assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");
 
@@ -781,6 +781,79 @@ test("--env GAS_HARNESS_TOOLS=planning is refused without the gateway's planning
   const { gateway } = generated({ harness: "vm", harnessArgv: defaultArgvText(["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"]), extra: ["GAS_HARNESS_TOOLS=planning", "GAS_PLANNING=on"] });
   assert.ok(JSON.parse(gateway.HARNESS_ARGV).includes("mcp__axis__permission"), "the launch that asks the permission tool");
   assert.equal(gateway.GAS_PLANNING, "on", "goes with the gateway that serves it");
+});
+
+test("--env GAS_DEVELOPER_SKILLS is on or off; on, and only on, gives the session microVM helper backend.developer_skills", { skip }, () => {
+  const run = (extra, fn) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); ${fn}`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  for (const bad of ["yes", "1", "true", "ON"]) {
+    assert.match(run([`GAS_DEVELOPER_SKILLS=${bad}`], "extra_env_refusal"), /GAS_DEVELOPER_SKILLS is on or off, not /, bad);
+  }
+  assert.match(run(["GAS_DEVELOPER_SKILLS=on", "GAS_DEVELOPER_SKILLS=maybe"], "extra_env_refusal"), /not maybe/, "the last --env wins");
+  for (const ok of [[], ["GAS_DEVELOPER_SKILLS=on"], ["GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS='on'"], ['GAS_DEVELOPER_SKILLS="off"']]) {
+    assert.equal(run(ok, "extra_env_refusal").trim(), "", ok.join(" "));
+  }
+
+  const backend = (extra) => {
+    const line = run(extra, "helper_developer_skills_json");
+    return JSON.parse(`{"backend": {${line} "kind": "firecracker"}}`).backend;
+  };
+  assert.equal(backend(["GAS_DEVELOPER_SKILLS=on"]).developer_skills, true);
+  assert.equal(backend(["GAS_DEVELOPER_SKILLS='on'"]).developer_skills, true, "a kept line in quotes, as systemd reads it");
+  for (const off of [[], ["GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS=on", "GAS_DEVELOPER_SKILLS=off"], ["GAS_DEVELOPER_SKILLS=yes"]]) {
+    assert.equal(backend(off).developer_skills, undefined, off.join(" "));
+  }
+});
+
+test("developer skills: a kept value uses the same mode for the helper and installed gateway", { skip }, () => {
+  for (const [saved, mode] of [
+    ["GAS_DEVELOPER_SKILLS= on \t", "on"],
+    ["GAS_DEVELOPER_SKILLS=  ' on '  ", "on"],
+    [" \tGAS_DEVELOPER_SKILLS \t= on ", "on"],
+    ["GAS_DEVELOPER_SKILLS=on\n GAS_DEVELOPER_SKILLS = off ", "off"],
+    [" GAS_DEVELOPER_SKILLS = off \nGAS_DEVELOPER_SKILLS=on", "on"],
+    ['GAS_DEVELOPER_SKILLS=" off "', "off"],
+    ['GAS_DEVELOPER_SKILLS=""', "off"],
+    ["GAS_DEVELOPER_SKILLS=", "off"],
+  ]) {
+    const extra = kept(`${saved}\n GAS_PROFILE = dev\n`);
+    assert.equal(extra.length, 1, saved);
+    assert.match(extra[0], /^GAS_DEVELOPER_SKILLS=/, saved);
+    const useSaved = `EXTRA_ENV=(${extra.map(q).join(" ")})`;
+    assert.equal(sh(`${useSaved}; extra_env_refusal`), "", saved);
+    const helper = sh(`${useSaved}; helper_developer_skills_json`);
+    assert.equal(JSON.parse(`{${helper} "kind": "firecracker"}`).developer_skills, mode === "on" ? true : undefined, saved);
+    assert.equal(generated({ extra }).gateway.GAS_DEVELOPER_SKILLS, mode, saved);
+  }
+});
+
+test("developer skills: a retained VM launch cannot lose helper support during upgrade", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-developer-skills-"));
+  try {
+    const file = join(dir, "gateway.env");
+    const argv = JSON.stringify(["/harness/bin/claude"]);
+    const launch = JSON.stringify({ version: 1, developer_skills: { state: "loaded", digest: `sha256:${"a".repeat(64)}`, root: "/skills/.developer" } });
+    writeFileSync(file, ` \tHARNESS_ARGV \t= '${argv}' \n  GAS_HARNESS_LAUNCH = '${launch}' \t\n`);
+    const [harnessArgv, harnessLaunch] = sh(
+      `choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s\\n' "$HARNESS_ARGV" "$HARNESS_LAUNCH"`,
+    ).split("\n");
+    assert.equal(harnessArgv, argv);
+    assert.equal(harnessLaunch, launch);
+    for (const profile of ["production", "dev"]) {
+      const { gatewayText } = generated({ profile, harness: "vm", harnessArgv, harnessLaunch });
+      assert.deepEqual(harnessCheck(gatewayText, "--helper-developer-skills=on"), { code: 0, reasons: [] }, profile);
+      const disabled = harnessCheck(gatewayText, "--helper-developer-skills=off");
+      assert.equal(disabled.code, 1, profile);
+      assert.match(disabled.reasons.join("\n"), /launch lists developer skills.*--harness-argv/, profile);
+    }
+    const replacement = generated({ harness: "vm", harnessArgv }).gatewayText;
+    assert.deepEqual(harnessCheck(replacement, "--helper-developer-skills=off"), { code: 0, reasons: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the desk-users file keeps one account per line, and a bad line or a symlink fails", { skip }, () => {
