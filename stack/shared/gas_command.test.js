@@ -19,8 +19,27 @@ const skip = process.platform === "win32" ? "the installed services are Linux" :
 
 function gas(args, env = {}) {
   const r = spawnSync("bash", [GAS, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
-  return { code: r.status, err: r.stderr };
+  return { code: r.status, out: r.stdout, err: r.stderr };
 }
+
+test("gas help: every command in a sentence, on stdout, and nothing else after it", { skip }, () => {
+  for (const args of [["help"], ["--help"], ["-h"]]) {
+    const r = gas(args);
+    assert.equal(r.code, 0, args.join(" "));
+    for (const cmd of ["gas claude", "gas claude --project DIR", "gas claude --resume LEASE", "gas status", "gas ask", "gas ask watch", "gas log", "gas approve"]) {
+      assert.match(r.out, new RegExp(`^  ${cmd}( |$)`, "m"), `${args.join(" ")} lists ${cmd}`);
+    }
+  }
+  const extra = gas(["help", "claude"]);
+  assert.equal(extra.code, 2);
+  assert.match(extra.err, /usage: gas claude/);
+});
+
+test("gas log: refused, and says why, where GAS is not installed", { skip }, () => {
+  const r = gas(["log"]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no GAS in .*: install it with install_service_accounts\.sh/);
+});
 
 test("gas: no command, or one it does not know, prints its usage", { skip }, () => {
   for (const args of [[], ["start"], ["status", "extra"], ["work", "extra"]]) {
@@ -28,6 +47,7 @@ test("gas: no command, or one it does not know, prints its usage", { skip }, () 
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \[--project DIR\] \| gas status \| gas work \| gas approve/, args.join(" "));
     assert.match(r.err, /\| gas ask \[list \| show ID \| answer ID TEXT \| approve ID \[DIGEST\] \| deny ID \| watch\]/, args.join(" "));
+    assert.match(r.err, /\| gas log \[SESSION \| --last\] \[--all\] \[--json\] \| gas help$/m, args.join(" "));
   }
 });
 
