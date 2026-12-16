@@ -496,6 +496,12 @@ test("build_release.sh refuses a version, an AXIS_REF or a tree pack_release.sh 
   mkdirSync(join(root, "stack", "isolation_sandbox", "crates"));
   writeFileSync(join(root, "stack", "isolation_sandbox", "crates", "new.rs"), "\n");
   refused(["v0.1.0", join(root, "out")], /untracked files under stack\/isolation_sandbox\/crates or guest/);
+  rmSync(join(root, "stack", "isolation_sandbox", "crates"), { recursive: true });
+
+  const nodebugfs = join(root, "..", "nodebugfs");
+  mkdirSync(nodebugfs);
+  for (const tool of ["git", "dirname"]) symlinkSync(bash(`command -v ${tool}`).stdout.trim(), join(nodebugfs, tool));
+  refused(["v0.1.0", join(root, "out")], /no debugfs \(e2fsprogs\)/, { PATH: nodebugfs });
 });
 
 test("build_release.sh --microvm puts the kernel over Firecracker's, and keeps it only while it is the pinned one with Landlock", { skip }, (t) => {
@@ -614,4 +620,133 @@ test("run_vm_gateway.sh refuses a shell that sourced another tree's env.sh, befo
 test("versions.env pins the sha256 of AXIS's nightly of AXIS_REF", { skip }, () => {
   const r = bash('. "$1" && printf "%s %s" "$AXIS_REF" "$AXIS_NIGHTLY_SHA256"', [join(HALO, "versions.env")], { AXIS_REF: "", AXIS_NIGHTLY_SHA256: "" });
   assert.match(r.stdout, /^[0-9a-f]{40} [0-9a-f]{64}$/);
+});
+
+const e2fs = bash("command -v debugfs && command -v mkfs.ext4").status === 0 ? skip : "needs debugfs and mkfs.ext4 (e2fsprogs)";
+
+function stanza(pkg, version, { source, status = "install ok installed" } = {}) {
+  return [`Package: ${pkg}`, `Status: ${status}`, "Architecture: amd64", ...(source ? [`Source: ${source}`] : []),
+    `Version: ${version}`, "Description: x", " more description", ""].join("\n");
+}
+
+// An ext4 image of <files> ({ path: content, or { link: target } }), as
+// mkfs.ext4 -d makes it without root.
+function image(dir, files) {
+  const tree = join(dir, "tree");
+  for (const [p, v] of Object.entries(files)) {
+    mkdirSync(join(tree, p, ".."), { recursive: true });
+    if (typeof v === "string") writeFileSync(join(tree, p), v);
+    else symlinkSync(v.link, join(tree, p));
+  }
+  const img = join(dir, "rootfs.ext4");
+  const r = bash('truncate -s 8M "$1" && mkfs.ext4 -q -F -d "$2" "$1"', [img, tree]);
+  assert.equal(r.status, 0, r.stderr);
+  return img;
+}
+
+const rootfsPackages = (img, out) => bash('. "$1" && rootfs_packages "$2" "$3"', [PREBUILT, img, out]);
+
+test("rootfs_packages lists every unpacked package with its source, and copies each copyright file, followed through symlinks in the image", { skip: e2fs }, (t) => {
+  const dir = scratch(t);
+  const status = [
+    stanza("bash", "5.2.21-2ubuntu4"),
+    stanza("libssl3t64", "3.0.13-0ubuntu3.18", { source: "openssl" }),
+    stanza("openssl", "3.0.13-0ubuntu3.18"),
+    stanza("util-linux", "1:2.39.3-9ubuntu6.7", { source: "util-linux (2.39.3-9ubuntu6.7)" }),
+    stanza("gcc-14-base", "14.2.0-4ubuntu2"),
+    stanza("libstdc++6", "14.2.0-4ubuntu2", { source: "gcc-14" }),
+    stanza("libabs1", "1.0", { status: "install ok unpacked" }),
+    stanza("longlink", "1.0"),
+    stanza("escape", "1.0"),
+    stanza("gone", "1.0", { status: "deinstall ok config-files" }),
+  ].join("\n");
+  const doc = "usr/share/doc";
+  const img = image(dir, {
+    "var/lib/dpkg/status": status,
+    "usr/lib/os-release": 'ID=ubuntu\nVERSION_ID="24.04"\n',
+    "etc/os-release": { link: "../usr/lib/os-release" },
+    "etc/image-only": "the image's own file\n",
+    [`${doc}/bash/copyright`]: "bash: GPL-3+\n",
+    [`${doc}/libssl3t64/copyright`]: "openssl: Apache-2.0\n",
+    [`${doc}/openssl/copyright`]: { link: "../libssl3t64/copyright" },
+    [`${doc}/util-linux/copyright`]: "util-linux: GPL-2+\n",
+    [`${doc}/gcc-14-base/copyright`]: "gcc: GPL-3+ with the runtime exception\n",
+    [`${doc}/libstdc++6`]: { link: "gcc-14-base" },
+    [`${doc}/libabs1`]: { link: "/usr/share/doc/bash" },
+    [`${doc}/longlink/copyright`]: { link: `/usr/share/doc/${"../doc/".repeat(12)}util-linux/copyright` },
+    [`${doc}/escape/copyright`]: { link: "/etc/image-only" },
+  });
+  const out = join(dir, "out");
+  const r = rootfsPackages(img, out);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+
+  assert.equal(readFileSync(join(out, "packages.tsv"), "utf8"), [
+    "package\tversion\tarchitecture\tsource\tsource_version",
+    "bash\t5.2.21-2ubuntu4\tamd64\tbash\t5.2.21-2ubuntu4",
+    "escape\t1.0\tamd64\tescape\t1.0",
+    "gcc-14-base\t14.2.0-4ubuntu2\tamd64\tgcc-14-base\t14.2.0-4ubuntu2",
+    "libabs1\t1.0\tamd64\tlibabs1\t1.0",
+    "libssl3t64\t3.0.13-0ubuntu3.18\tamd64\topenssl\t3.0.13-0ubuntu3.18",
+    "libstdc++6\t14.2.0-4ubuntu2\tamd64\tgcc-14\t14.2.0-4ubuntu2",
+    "longlink\t1.0\tamd64\tlonglink\t1.0",
+    "openssl\t3.0.13-0ubuntu3.18\tamd64\topenssl\t3.0.13-0ubuntu3.18",
+    "util-linux\t1:2.39.3-9ubuntu6.7\tamd64\tutil-linux\t2.39.3-9ubuntu6.7",
+    "",
+  ].join("\n"), "unpacked counts, config-files does not; Source: with and without its own version");
+  assert.equal(readFileSync(join(out, "var", "lib", "dpkg", "status"), "utf8"), status);
+  assert.equal(readFileSync(join(out, "etc", "os-release"), "utf8"), 'ID=ubuntu\nVERSION_ID="24.04"\n');
+  const copyright = (p) => readFileSync(join(out, doc, p, "copyright"), "utf8");
+  assert.equal(copyright("openssl"), "openssl: Apache-2.0\n", "a symlinked copyright file");
+  assert.equal(copyright("libstdc++6"), "gcc: GPL-3+ with the runtime exception\n", "a symlinked doc directory");
+  assert.equal(copyright("libabs1"), "bash: GPL-3+\n", "an absolute symlink");
+  assert.equal(copyright("longlink"), "util-linux: GPL-2+\n", "a symlink too long to be a fast one");
+  assert.equal(copyright("escape"), "the image's own file\n", "an absolute target is the image's, not the host's");
+  assert.ok(!existsSync(join(out, doc, "gone")));
+  assert.equal(bash('find "$1" -type l | wc -l', [out]).stdout.trim(), "0", "every copy is a regular file");
+  assert.equal(bash('find "$1" -type f ! -perm 0644 | wc -l', [out]).stdout.trim(), "0");
+});
+
+test("rootfs_packages refuses an image with a package it has no copyright file for, or no dpkg status", { skip: e2fs }, (t) => {
+  const dir = scratch(t);
+  const doc = "usr/share/doc";
+  const img = image(dir, {
+    "var/lib/dpkg/status": [stanza("bash", "5.2"), stanza("nodoc", "1.0"), stanza("loop", "1.0"), stanza("dangling", "1.0"),
+      stanza("isdir", "1.0")].join("\n"),
+    "etc/os-release": "ID=ubuntu\n",
+    [`${doc}/bash/copyright`]: "bash\n",
+    [`${doc}/loop/copyright`]: { link: "copyright" },
+    [`${doc}/dangling`]: { link: "nowhere" },
+    [`${doc}/isdir/copyright/x`]: "a directory, not a file\n",
+  });
+  let r = rootfsPackages(img, join(dir, "out"));
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /has no copyright file for dangling isdir loop nodoc$/m, "each, not only the first");
+
+  const bare = join(dir, "bare");
+  mkdirSync(bare);
+  r = rootfsPackages(image(bare, { "etc/os-release": "ID=ubuntu\n" }), join(bare, "out"));
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /has no \/var\/lib\/dpkg\/status/);
+});
+
+test("guest_sources names the kernel's pinned source and each Ubuntu source package once, at its Launchpad page", { skip }, (t) => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, "packages.tsv"), [
+    "package\tversion\tarchitecture\tsource\tsource_version",
+    "git\t1:2.43.0-1ubuntu7.5\tamd64\tgit\t1:2.43.0-1ubuntu7.5",
+    "git-man\t1:2.43.0-1ubuntu7.5\tall\tgit\t1:2.43.0-1ubuntu7.5",
+    "libssl3t64\t3.0.13-0ubuntu3.18\tamd64\topenssl\t3.0.13-0ubuntu3.18",
+    "",
+  ].join("\n"));
+  const r = bash('. "$1" && . "$2" && guest_sources "$3"', [join(HALO, "versions.env"), PREBUILT, dir]);
+  assert.equal(r.status, 0, r.stderr);
+  const env = bash('. "$1" && printf "%s %s" "$GUEST_KERNEL_TAG" "$GUEST_KERNEL_SOURCE_SHA256"', [join(HALO, "versions.env")]).stdout.split(" ");
+  assert.match(env[1], /^[0-9a-f]{64}$/);
+  assert.ok(r.stdout.includes(`Tag:     ${env[0]} of https://github.com/amazonlinux/linux`));
+  assert.ok(r.stdout.includes(`Source:  linux-${env[0]}.tar.gz,`));
+  assert.ok(r.stdout.includes(`sha256:  ${env[1]}`));
+  assert.ok(r.stdout.includes("  git 1:2.43.0-1ubuntu7.5 https://launchpad.net/ubuntu/+source/git/1:2.43.0-1ubuntu7.5\n    git git-man\n"),
+    "one line per source, the epoch kept, its binaries under it");
+  assert.ok(r.stdout.includes("  openssl 3.0.13-0ubuntu3.18 https://launchpad.net/ubuntu/+source/openssl/3.0.13-0ubuntu3.18\n    libssl3t64\n"));
+  assert.match(r.stdout, /Written offer/);
 });
