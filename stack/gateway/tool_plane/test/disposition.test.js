@@ -47,11 +47,13 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.workspace_not_seeded, "workspace_not_seeded");
   assert.equal(BLOCK_REASON.authority_changed, "authority_changed");
   assert.equal(BLOCK_REASON.rules_mismatch, "rules_mismatch");
+  assert.equal(BLOCK_REASON.dependency_not_active, "dependency_not_active");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
     "authority_changed",
     "conflicting_intent",
     "cross_lease_state",
+    "dependency_not_active",
     "egress_refused",
     "export_escape",
     "export_needs_development",
@@ -87,6 +89,7 @@ test("reasonIsRetryable: explicit allow-list, unmapped writer_* is terminal", ()
   assert.equal(reasonIsRetryable(BLOCK_REASON.writer_ancestor_revoked), false);
   assert.equal(reasonIsRetryable(BLOCK_REASON.writer_walk_truncated), false);
   assert.equal(reasonIsRetryable(BLOCK_REASON.lease_revoked), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.dependency_not_active), false);
   assert.equal(reasonIsRetryable("writer_mystery"), false);
   assert.equal(reasonIsRetryable(undefined), false);
 });
@@ -176,6 +179,15 @@ test("planAdmission: workspace_not_seeded beats approval and policy, never a lea
   assert.deepEqual([unseeded.policyAdmission.decision, unseeded.policyAdmission.reason], [ADMISSION_DECISION.admit, "workspace_not_seeded"]);
   assert.equal(planAdmission({ sinkOk: true, workspaceNotSeeded: true, leaseRevoked: true }).block_reason, BLOCK_REASON.lease_revoked);
   assert.equal(planAdmission({ sinkOk: true, workspaceNotSeeded: true, crossLeaseState: true }).block_reason, BLOCK_REASON.cross_lease_state);
+});
+
+test("planAdmission: dependency_not_active refuses after the lease's own revocation, before expiry, seeding, approval and policy", () => {
+  const out = planAdmission({ sinkOk: true, auditRequired: true, dependencyNotActive: true, workspaceNotSeeded: true, requireApproval: true, policyWouldDeny: true, leaseExpired: true });
+  assert.deepEqual([out.run, out.decision, out.outcome, out.block_reason], [false, "block", "not_run", BLOCK_REASON.dependency_not_active]);
+  assert.deepEqual([out.policyAdmission.decision, out.policyAdmission.reason], [ADMISSION_DECISION.refuse, "dependency_not_active"]);
+  assert.equal(planAdmission({ sinkOk: true, dependencyNotActive: true, leaseRevoked: true }).block_reason, BLOCK_REASON.lease_revoked);
+  assert.equal(planAdmission({ sinkOk: false, auditRequired: true, dependencyNotActive: true }).block_reason, BLOCK_REASON.audit_unavailable);
+  assert.equal(planAdmission({ sinkOk: true, dependencyNotActive: false }).run, true, "without it the call runs");
 });
 
 test("planAdmission: policy block when audit and guard are up", () => {

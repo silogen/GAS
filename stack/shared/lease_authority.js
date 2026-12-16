@@ -38,6 +38,7 @@ import {
 } from "./authority_chain.js";
 import {
   AuthorityFold,
+  DEPENDS_KIND,
   L4_TYPE,
   authorityLogStarted,
   bindAuthorityLog,
@@ -87,6 +88,25 @@ export const LEASE_CODE = {
 
 /** An approved plan's digest, as an execution lease carries it. */
 export const PLAN_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/** The revoke a writer issues when a lease no longer fits what is in force. */
+export const authorityRevokeId = (lease_id) => `revoke:authority:${lease_id}`;
+/** Ends a lease is put to as work ends, not stopped (endedNormally), each
+ *  the prefix of its revoke's command id: replaced by a lease minted to
+ *  succeed it (a carry, a turn re-admitted), a sub-agent that answered, or
+ *  withdrawn because what is in force no longer grants it and nothing was
+ *  admitted in its place. */
+export const LEASE_END = Object.freeze({ replaced: "replaced", subagent: "subagent-end", withdrawn: "withdrawn" });
+export const endCommandId = (end, lease_id) => `${end}:${lease_id}`;
+/** The revoke of `lease_id` that came with the end of `top`, a lease above
+ *  it: ending a lease ends its whole cone. `retire:<id>` is a stop, so a
+ *  stop of a lease after its cone's end is a command of its own. */
+export const coneEndId = (top, lease_id) => `cascade:${top}:${lease_id}`;
+
+const STAGING_COMMIT_ID = /^[a-z0-9-]{1,64}$/;
+const MAX_DEPENDENCY_COMMITS = 16;
+const MAX_DEPENDENCIES = 256;
+const MAX_DEPENDENCY_CHAIN = 32;
 
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
 export const DEFAULT_LEASE_TTL_SEC = 7 * 24 * 3600;
@@ -1185,6 +1205,158 @@ export class LeaseAuthority {
     return !this.#db.prepare(
       "SELECT 1 FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id NOT IN (?, ?) LIMIT 1",
     ).get(lease_id, ended, turnOver);
+  }
+
+  /**
+   * Whether a lease that is no longer ACTIVE ended as work ends rather than
+   * being stopped, by the revoke that ended it: with its turn (`turn-end:`
+   * while it goes on, `turn-over:` once it is over),
+   * by the writer because it no longer fit what is in force
+   * (authorityRevokeId), replaced (LEASE_END.replaced, only once the log has
+   * a mint that succeeds it), as a sub-agent that answered
+   * (LEASE_END.subagent, only on a sub-agent's lease), or withdrawn
+   * (LEASE_END.withdrawn), or with the end of a lease above it (coneEndId),
+   * whose own end dependencyStanding judges as it walks up. An expiry before
+   * that end is a stop, and so is any revoke of it, before or after, that is
+   * none of these: an operator's `retire:` is always a stop.
+   */
+  endedNormally(lease_id) {
+    const row = this.getVerified(lease_id);
+    if (!row || ![LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state)) return false;
+    const end = this.#db.prepare(
+      "SELECT seq, time, payload FROM authority_log WHERE lease_id = ? AND type = ? AND state = ? ORDER BY seq ASC LIMIT 1",
+    ).get(lease_id, L4_TYPE.revoke, LEASE_STATE.DRAINING);
+    if (!end || (row.expiry != null && row.expiry <= end.time)) return false;
+    const by = JSON.parse(end.payload).command_id;
+    const succeeded = (before) => Boolean(this.#db.prepare(
+      "SELECT 1 FROM authority_log WHERE type IN (?, ?) AND seq < ? AND json_extract(payload, '$.succeeds') = ? LIMIT 1",
+    ).get(L4_TYPE.mint, L4_TYPE.hop, before, lease_id));
+    let above = null;
+    const ancestors = () => {
+      if (above) return above;
+      above = new Map();
+      for (let at = row, depth = 0; at?.parent_lease_id && depth < 64; depth += 1) {
+        at = this.getVerified(at.parent_lease_id);
+        if (!at) break;
+        above.set(at.lease_id, at);
+      }
+      return above;
+    };
+    const prefix = "cascade:";
+    const suffix = `:${lease_id}`;
+    const cascaded = (id) => {
+      if (!id.startsWith(prefix) || !id.endsWith(suffix) || id.length <= prefix.length + suffix.length) return false;
+      const top = ancestors().get(id.slice(prefix.length, -suffix.length));
+      return Boolean(top) && top.state !== LEASE_STATE.ACTIVE;
+    };
+    const normal = (id, before) =>
+      id === `turn-end:${lease_id}` ||
+      id === `turn-over:${lease_id}` ||
+      id === authorityRevokeId(lease_id) ||
+      id === endCommandId(LEASE_END.withdrawn, lease_id) ||
+      (id === endCommandId(LEASE_END.subagent, lease_id) && row.subagent_depth != null) ||
+      (id === endCommandId(LEASE_END.replaced, lease_id) && succeeded(before)) ||
+      cascaded(id);
+    if (!normal(by, end.seq)) return false;
+    return this.#db.prepare(
+      "SELECT command_id FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id <> ?",
+    ).all(lease_id, by).every((o) => normal(o.command_id, Number.MAX_SAFE_INTEGER));
+  }
+
+  /** The leases whose work `lease_id` received, as the log records them
+   *  (recordDependencyNested); null when the log cannot be read. */
+  dependenciesOf(lease_id) {
+    if (!lease_id || this.#startBroken) return null;
+    const fold = this.#fold.sync(this.#db);
+    return fold.broken ? null : fold.dependencies(lease_id);
+  }
+
+  /**
+   * Whether the work `lease_id` received from other leases still stands. The
+   * leases it and every lease above it depend on, each lease above those,
+   * and whatever those depend on in turn, must each be ACTIVE (and, with
+   * `now`, not past its deadline) or have ended normally (endedNormally). The
+   * first one that was stopped refuses: dependency_not_active, naming it in
+   * `dependency`. Edges run one way, so a lease's dependents never affect it;
+   * a cycle ends the walk, and a walk too long refuses. `sources` are walked
+   * as if they were recorded too: whether the lease may receive their work.
+   */
+  dependencyStanding(lease_id, { now = null, sources = [] } = {}) {
+    const stopped = (dependency) => ({ ok: false, reason: "dependency_not_active", dependency });
+    const pending = [...sources];
+    const follow = (id) => {
+      const deps = this.dependenciesOf(id);
+      if (!Array.isArray(deps)) return false;
+      pending.push(...deps);
+      return true;
+    };
+    const checked = new Set();
+    let at = lease_id ? this.getVerified(lease_id) : null;
+    for (let depth = 0; at; depth += 1) {
+      if (depth > MAX_DEPENDENCY_CHAIN || !follow(at.lease_id)) return stopped(at.lease_id);
+      checked.add(at.lease_id);
+      at = at.parent_lease_id ? this.getVerified(at.parent_lease_id) : null;
+    }
+    const seen = new Set();
+    while (pending.length) {
+      const id = pending.shift();
+      if (seen.has(id) || checked.has(id)) continue;
+      seen.add(id);
+      if (seen.size > MAX_DEPENDENCIES) return stopped(id);
+      let row = this.getVerified(id);
+      for (let depth = 0; ; depth += 1) {
+        if (!row || depth > MAX_DEPENDENCY_CHAIN) return stopped(row?.lease_id ?? id);
+        if (checked.has(row.lease_id)) break;
+        const active = row.state === LEASE_STATE.ACTIVE && !(now != null && row.expiry != null && Number(row.expiry) <= now);
+        if (!active && !this.endedNormally(row.lease_id)) return stopped(row.lease_id);
+        if (!follow(row.lease_id)) return stopped(row.lease_id);
+        checked.add(row.lease_id);
+        if (!row.parent_lease_id) break;
+        row = this.getVerified(row.parent_lease_id);
+      }
+    }
+    return { ok: true, reason: null, dependency: null };
+  }
+
+  /**
+   * Records that `lease_id` received work `source_lease_id` made (staging
+   * commits `commits`), as a `lease.depends` admission record. Run inside the
+   * caller's write transaction. Both must be leases of the same work whose
+   * rows agree with the log, and a lease never depends on itself. A pair is
+   * recorded once and never removed; recording it again changes nothing.
+   */
+  recordDependencyNested(lease_id, source_lease_id, { commits = [] } = {}) {
+    if (!lease_id || !source_lease_id || lease_id === source_lease_id) {
+      return fail(LEASE_CODE.invalid_op, { error: "a dependency names two different leases" });
+    }
+    const dependent = this.#read(lease_id);
+    if (dependent.err) return dependent.err;
+    const source = this.#read(source_lease_id);
+    if (source.err) return source.err;
+    if (!dependent.row || !source.row) return fail(LEASE_CODE.not_found);
+    if (!dependent.row.campaign_id || dependent.row.campaign_id !== source.row.campaign_id) {
+      return fail(LEASE_CODE.invalid_op, { lease: dependent.row, error: "dependency_outside_work" });
+    }
+    const known = this.dependenciesOf(lease_id);
+    if (!known) return fail(LEASE_CODE.state_mismatch, { error: "ledger_state_mismatch: authority_log" });
+    if (known.includes(source_lease_id)) return { ok: true, recorded: false, code: "ok", error: null };
+    const raw = this.#getLease.get(lease_id);
+    this.#log.append({
+      type: L4_TYPE.admission,
+      lease_id,
+      parent_lease_id: raw.parent_lease_id ?? null,
+      epoch: raw.lease_epoch,
+      state: raw.state,
+      payload: {
+        kind: DEPENDS_KIND,
+        source_lease_id,
+        campaign_id: raw.campaign_id ?? null,
+        commits: (Array.isArray(commits) ? commits : [])
+          .filter((c) => typeof c === "string" && STAGING_COMMIT_ID.test(c))
+          .slice(0, MAX_DEPENDENCY_COMMITS),
+      },
+    });
+    return { ok: true, recorded: true, code: "ok", error: null };
   }
 
   apply(cmd) {

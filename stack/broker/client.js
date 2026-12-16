@@ -241,6 +241,11 @@ export class BrokerRemote {
     return this.#write("stagingAuthority", { args })?.result ?? null;
   }
 
+  recordLeaseDependencies({ lease_id, sources = [] } = {}) {
+    const r = this.#write("recordLeaseDependencies", { args: { lease_id, sources } })?.result;
+    return typeof r?.ok === "boolean" ? r : { ok: false, reason: LEASE_CODE.store_unavailable, dependency: null, recorded: [] };
+  }
+
   carryChildren({ from_lease_id, to_lease_id, tools = [] } = {}) {
     return (
       this.#write("carryChildren", { args: { from_lease_id, to_lease_id, tools } })?.result ?? {
@@ -268,8 +273,8 @@ export class BrokerRemote {
     );
   }
 
-  retireLeaseCone(lease_id) {
-    const r = this.#write("retireLeaseCone", { lease_id });
+  retireLeaseCone(lease_id, { end = null } = {}) {
+    const r = this.#write("retireLeaseCone", end ? { lease_id, end } : { lease_id });
     return Array.isArray(r?.result) ? r.result : [];
   }
 

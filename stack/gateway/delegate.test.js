@@ -283,6 +283,29 @@ test("a subagent starts from the delegating turn's files, and the files it chang
   );
 });
 
+test("the turn that receives a subagent's changes depends on its lease: the answered subagent's end leaves the turn, a stop of it afterwards refuses it", async () => {
+  await withDelegation(
+    async ({ gw, post }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      const turn = gw.identity.turnLeaseId;
+      const out = await gw.delegate("run the tests RUN<<write app.py v2>>");
+      assert.equal(out.outcome, "answered", out.text);
+      assert.ok(out.changes?.delivered, "its changes were delivered");
+      const leases = gw.sink.leases();
+      assert.deepEqual(leases.dependenciesOf(turn), [out.lease]);
+      assert.equal(leases.endedNormally(out.lease), true, "a subagent that answered ended as work ends");
+      assert.equal((await gw.runTool("write after.txt ok")).ran, true);
+
+      assert.equal(gw.sink.applyLeaseCommand({ command_id: `retire:${out.lease}`, op: LEASE_OP.revoke, lease_id: out.lease }).ok, true);
+      const refused = await gw.runTool("write later.txt no");
+      assert.deepEqual([refused.ran, refused.event.lease_id, refused.event.block_reason, refused.event.dependency], [false, turn, "dependency_not_active", out.lease]);
+      assert.match(refused.mcpText, new RegExp(`^\\[blocked\\] dependency not active.*\\(${out.lease}\\)`, "s"));
+    },
+    { exec: fileExec },
+  );
+});
+
 test("the delegating turn revoked after the subagent's last call, before it answers: none of its changes come back", async () => {
   const at = {};
   // Revokes the turn's own row only: the subagent's row stays ACTIVE, so

@@ -79,6 +79,18 @@ any other process that reaches the port cannot start, revoke or re-classify the
 session's turns. The gateway takes the token off before the request goes
 upstream ([`gateway/model_auth.js`](./gateway/model_auth.js)).
 
+Revoking a lease stops it and every lease under it, and every lease that
+received its work. A lease that is handed another lease's output through
+the gateway (a staging bring-up, a seed or carry of another lease's files, a
+subagent's delivered changes) first records that it depends on that lease,
+in the authority log, and is handed nothing if that cannot be recorded or
+the source was already stopped. Each check of a lease then walks what it
+depends on: once one of those leases is stopped (`scripts/revoke_lease.mjs`,
+an approver's stop), the lease is refused with `dependency_not_active`,
+naming it. Its siblings that received nothing carry on, and a lease that
+ended as work ends (with its turn, replaced, or a subagent that answered)
+leaves what others received from it standing (TELEMETRY_CONTRACT §12).
+
 ### Reusing a single plane standalone (two-process)
 
 The plane modules are plain libraries, so each plane also ships a standalone

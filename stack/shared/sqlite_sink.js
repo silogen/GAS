@@ -827,6 +827,7 @@ export class SqliteSink {
     publish_lease_id,
     walked_depth,
     reached_root,
+    dependency = null,
   }) {
     this.insertEvent({
       event: "axis.publish_grant",
@@ -837,6 +838,7 @@ export class SqliteSink {
       publish_lease_id: publish_lease_id || null,
       walked_depth: walked_depth ?? null,
       reached_root: reached_root ?? null,
+      ...(dependency ? { dependency } : {}),
       admission: {
         decision: "refuse",
         reason,
@@ -848,6 +850,7 @@ export class SqliteSink {
       grant: null,
       walked_depth: walked_depth ?? null,
       reached_root: reached_root ?? null,
+      ...(dependency ? { dependency } : {}),
     };
   }
 
@@ -952,6 +955,19 @@ export class SqliteSink {
         walked_depth: walked.walked_depth,
         reached_root: walked.reached_root,
       });
+    }
+    // Nor for either if work it received from a lease that was stopped since.
+    for (const id of [publish_lease_id, writer_lease_id]) {
+      const standing = this.#leases?.dependencyStanding?.(id, { now: Date.now() / 1000 });
+      if (standing && !standing.ok) {
+        return this.#refusePublishGrant({
+          reason: standing.reason,
+          command_id,
+          writer_lease_id,
+          publish_lease_id,
+          dependency: standing.dependency,
+        });
+      }
     }
 
     const row = {

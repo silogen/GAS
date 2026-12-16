@@ -49,6 +49,13 @@
 // its first turn starts from the work's head, its later turns from its own,
 // and the work's head stays with the parent, so the parent's next turn never
 // starts from a subagent's retired lease.
+//
+// Before a copy of another lease's files (a head other than the work-root, a
+// carried child's old lease), the writer records that the lease depends on
+// that lease's work (broker.js recordLeaseDependencies), so a stop of it
+// refuses the lease too (dependency_not_active). A dependency that cannot be
+// recorded, or a source whose work no longer stands, copies nothing
+// (dependency_not_recorded).
 
 import { createHash } from "node:crypto";
 import {
@@ -70,6 +77,7 @@ import { join, resolve } from "node:path";
 
 import { LEASE_STATE } from "../../shared/lease_authority.js";
 import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
+import { recordLeaseDependencies } from "./broker.js";
 import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 
 /** Top-level names of a lease directory that a seed never copies: a call
@@ -78,7 +86,7 @@ import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 export const SEED_SKIP = ["inbox", "tmp", ".axis-tmp"];
 
 /** Refusals after which the work's files exist but are not in the lease. */
-const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed"]);
+const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed", "dependency_not_recorded"]);
 
 const UNSEEDED_WHY = {
   source_not_synced: (seed) => `the work's files did not come back from the sandbox (${seed.sync_error ?? "no reason given"})`,
@@ -91,6 +99,10 @@ const UNSEEDED_WHY = {
     "an operator can recover its files by hand, or start new work (AXIS_NEW_WORK)",
   source_busy: () => "commands of the work's last turn are still running, so its files may still change",
   copy_failed: () => "the work's files could not be copied",
+  dependency_not_recorded: (seed) =>
+    `the work's files are another lease's, and this lease's dependency on them could not be recorded (${seed.sync_error ?? "no reason given"}); ` +
+    "after a stop of a lease they hold work from, no later turn starts from them: " +
+    "an operator can recover what is not that lease's by hand, or start new work (AXIS_NEW_WORK)",
 };
 
 /** The refusal for a head the executor's settle found not current. */
@@ -239,6 +251,16 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
  *   presentedLeaseId): a subagent's lease keeps the head of its own turns.
  */
 export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
+  // Null when `target` may hold `source`'s files, else why not.
+  const depend = (target, source) => {
+    let d;
+    try {
+      d = recordLeaseDependencies(sink, { lease_id: target, sources: [{ lease_id: source, commits: [] }] });
+    } catch (e) {
+      d = { ok: false, reason: e.message || String(e) };
+    }
+    return d?.ok === true ? null : `${d?.reason || "no answer"}${d?.dependency ? ` (${d.dependency})` : ""}`;
+  };
   const retired = new Set();
   const seeded = new Map();
   // Review bases for leases that advanced the checkout. A private snapshot
@@ -334,8 +356,12 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
           seedRecord.sync_error = settled.error ?? null;
         } else {
           const src = workspacePath(stateRoot, head);
+          const why = holdsNoWork(src) || head === root ? null : depend(target, head);
           if (holdsNoWork(src)) {
             if (head === root && !pointed) seedRecord.source_lease_id = null;
+          } else if (why) {
+            seedRecord.refused = "dependency_not_recorded";
+            seedRecord.sync_error = why;
           } else {
             try {
               Object.assign(seedRecord, copyWorkTree(src, dst));
@@ -382,7 +408,11 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         seedRecord.sync_error = settled.error ?? null;
       } else {
         const src = workspacePath(stateRoot, source);
-        if (src && !holdsNoWork(src)) {
+        const why = src && !holdsNoWork(src) ? depend(target, source) : null;
+        if (why) {
+          seedRecord.refused = "dependency_not_recorded";
+          seedRecord.sync_error = why;
+        } else if (src && !holdsNoWork(src)) {
           try {
             Object.assign(seedRecord, copyWorkTree(src, dst));
           } catch (e) {

@@ -290,6 +290,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.principal_mismatch) {
     return say("[blocked] this lease is another account's work");
   }
+  if (blockReason === BLOCK_REASON.dependency_not_active) {
+    return say("[blocked] dependency not active", {
+      why: `this lease holds work from a lease that was stopped${extra.dependency ? ` (${extra.dependency})` : ""}, so nothing runs on it again; a staging that holds that work can be discarded at the session door, and without staging an operator can start new work (AXIS_NEW_WORK)`,
+    });
+  }
   if (blockReason === BLOCK_REASON.authority_changed) {
     return say("[blocked] authority changed", {
       why: "the catalog row this lease was granted under, or the tools offered, changed so that the lease no longer fits, and it was revoked; what still fits carries on, and the gateway admits the rest again under what is in force now (which may ask for approval), retry",
@@ -412,6 +417,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
  *   workspaceNotSeeded?: string | null,
+ *   dependencyNotActive?: string | null,
  *   requireApproval?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
@@ -444,6 +450,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
  *   workspaceNotSeeded says why the call's lease lacks the work's files
  *   (workspace_seed.js unseededRefusal); the call is then refused.
+ *   dependencyNotActive names the stopped lease whose work kept the lease
+ *   from being brought up (staging_plane.js): the writer refuses the call
+ *   as dependency_not_active once the lease itself is found live.
  *   rulesDigest is the digest of the admission rules file this gateway judged
  *   the call by; the writer compares it with its own (rules_mismatch).
  *   native is one of the harness's own calls GAS runs for it (a native Bash,
@@ -466,6 +475,7 @@ export async function handleRun({
   policyWouldDeny = false,
   guardUnavailable = false,
   workspaceNotSeeded = null,
+  dependencyNotActive = null,
   requireApproval = false,
   policyDigest = null,
   approver = null,
@@ -530,6 +540,7 @@ export async function handleRun({
   let conflictingIntent = false;
   let principalMismatch = false;
   let crossLeaseState = false;
+  let dependency = null;
   let admission = null;
 
   const started = sinkOk ? commitLineageStart(sink, { identity, env }) : null;
@@ -663,6 +674,7 @@ export async function handleRun({
         policyWouldDeny,
         guardUnavailable,
         workspaceNotSeeded,
+        ...(dependencyNotActive ? { dependencyNotActive } : {}),
         requireApproval,
         policyDigest,
         approver,
@@ -690,6 +702,7 @@ export async function handleRun({
       killInFlight(ids);
     }
     crossLeaseState = brokered.crossLeaseState;
+    dependency = typeof brokered.dependencyNotActive === "string" ? brokered.dependencyNotActive : null;
     receipt = brokered.receipt;
     admission = brokered.admission;
   } else if (!admission) {
@@ -777,6 +790,7 @@ export async function handleRun({
       publishScan,
       publishMismatch: mismatch,
       native: binding,
+      dependency,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -794,7 +808,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, exportPath, unseeded: workspaceNotSeeded, dependency, context: envelopeAndTaint(lease) },
       ),
     };
   };

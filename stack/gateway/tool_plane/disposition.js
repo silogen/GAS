@@ -13,7 +13,8 @@ import { createHash } from "node:crypto";
 //                           policy | audit_unavailable | ledger_state_mismatch |
 //                           guard_unavailable | rules_mismatch | workspace_not_seeded |
 //                           conflicting_intent | principal_mismatch |
-//                           lease_revoked | authority_changed | lease_expired |
+//                           lease_revoked | dependency_not_active |
+//                           authority_changed | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | writer_lease_revoked |
@@ -30,7 +31,8 @@ import { createHash } from "node:crypto";
 //
 // Precedence when more than one block cause is true:
 //   audit_unavailable > ledger_state_mismatch > guard_unavailable > rules_mismatch >
-//   conflicting_intent > principal_mismatch > authority_changed > lease_revoked > lease_expired > lease_completed > lease_completing >
+//   conflicting_intent > principal_mismatch > authority_changed > lease_revoked > dependency_not_active >
+//   lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > workspace_not_seeded >
 //   require_approval > policy
@@ -46,6 +48,9 @@ import { createHash } from "node:crypto";
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
 // lease_revoked is D3: next renew refused. Server passes it when the lease
 // graph says so. Store down is never lease_revoked.
+// dependency_not_active: the lease itself is live, but a lease whose work it
+// received (a staging bring-up, broker/checks.js dependencyStanding) was
+// stopped, not ended with its turn. Not retryable within the turn.
 // principal_mismatch is a presented lease of work this session may not take up:
 // its root's owner the kernel named, and the session does not act as that uid,
 // or (a session the kernel named) an asserted owner of another name.
@@ -96,6 +101,7 @@ export const BLOCK_REASON = {
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
+  dependency_not_active: "dependency_not_active",
   authority_changed: "authority_changed",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
@@ -131,6 +137,7 @@ export function reasonIsRetryable(reason) {
 export function isPublishLivenessReason(reason) {
   return (
     reason === BLOCK_REASON.lease_revoked ||
+    reason === BLOCK_REASON.dependency_not_active ||
     reason === BLOCK_REASON.lease_expired ||
     reason === BLOCK_REASON.writer_lease_revoked ||
     reason === BLOCK_REASON.writer_ancestor_revoked ||
@@ -342,6 +349,7 @@ function infraAdmission(reason, evidence = []) {
  *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   dependencyNotActive?: boolean,
  *   authorityChanged?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
@@ -367,6 +375,7 @@ export function planAdmission({
   workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
+  dependencyNotActive = false,
   authorityChanged = false,
   leaseExpired = false,
   leaseCompleted = false,
@@ -474,6 +483,21 @@ export function planAdmission({
       policyAdmission: buildPolicyAdmission({
         decision: ADMISSION_DECISION.refuse,
         reason: "lease_revoked",
+        policy_digest: policyDigest,
+        approver: null,
+        evidence,
+      }),
+    };
+  }
+  if (dependencyNotActive) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.dependency_not_active,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "dependency_not_active",
         policy_digest: policyDigest,
         approver: null,
         evidence,

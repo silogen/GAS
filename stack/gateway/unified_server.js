@@ -140,6 +140,7 @@ import {
   currentAuthority,
   listResumableWork,
   outsideAuthority,
+  recordLeaseDependencies,
   retireLeaseCone,
   retireTurnCone,
   siblingFits,
@@ -148,7 +149,7 @@ import {
   webAuthority,
 } from "./tool_plane/broker.js";
 import { liveLease } from "../broker/checks.js";
-import { LEASE_CODE } from "../shared/lease_authority.js";
+import { LEASE_CODE, LEASE_END } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -589,6 +590,7 @@ export function createUnifiedGateway({
           publishRows: () => publishWriters().map((c) => c.label).filter(Boolean),
           runApply: (leaseId, spec) => runGovernedOnce(spec, exec, null, undefined, leaseId === identity.turnLeaseId ? undefined : leaseId),
           authority: (args) => stagingAuthority(sink, args),
+          depend: (args) => recordLeaseDependencies(sink, args),
           askRelease: (ask, apply) => requestReleaseApproval(ask, apply),
           // Under dev the session's developer is its release's approver too,
           // at the session door, with an approver service or without one.
@@ -1091,10 +1093,12 @@ export function createUnifiedGateway({
   }
 
   // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
-  function retire(leaseId, { turnEnd = false, over = false } = {}) {
+  function retire(leaseId, { turnEnd = false, over = false, end = null } = {}) {
     // Ordinary replacement/close ends all commands too, but, unlike an
     // explicit stop, can leave already-staged versions for a later turn.
-    const revoked = turnEnd ? retireTurnCone(sink, leaseId, [], { over }).revoked : retireLeaseCone(sink, leaseId);
+    // `end` (LEASE_END) is any other ordinary end: work received from the
+    // lease still stands after it (broker/checks.js dependencyStanding).
+    const revoked = turnEnd ? retireTurnCone(sink, leaseId, [], { over }).revoked : retireLeaseCone(sink, leaseId, end ? { end } : {});
     for (const id of revoked) {
       hostCalls.end(id);
       void leaseCgroups?.release(id);
@@ -3728,7 +3732,7 @@ export function createUnifiedGateway({
     const moved = r.minted
       ? carryChildren(sink, { from_lease_id: from, to_lease_id: r.lease.lease_id, tools: authorityTools(), env })
       : { carried: [], dropped: [] };
-    retire(from);
+    retire(from, { end: r.minted ? LEASE_END.replaced : LEASE_END.withdrawn });
     seeder.retired(from);
     log(
       `turn ${turn}: authority changed under lease ${from}; ` +
@@ -3892,9 +3896,11 @@ export function createUnifiedGateway({
       async ({ resolved, bound }) => {
         if (spec.route && call.route?.by === "named") call.route = spec.route;
         let unseeded = unseededReason(await seedCall(call, turnLease));
+        let dependencyNotActive = null;
         if (staging && !spec.stagingApply && !unseeded) {
           const up = await staging.beforeCall(call.lineage.lease_id);
           if (up?.refused) unseeded = `${up.refused}: ${up.why}`;
+          if (up?.refused === "dependency_not_active") dependencyNotActive = up.dependency ?? null;
         }
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
@@ -3975,6 +3981,7 @@ export function createUnifiedGateway({
           stateRoot,
           ...judged,
           workspaceNotSeeded: unseeded,
+          dependencyNotActive,
           harness,
           exec: runExec,
           approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
@@ -4322,6 +4329,16 @@ export function createUnifiedGateway({
           }
         }
         if (hasChanges(changes)) {
+          // Before the turn's lease holds anything the sub-agent made: a stop
+          // of it after this refuses the turn's lease too.
+          const d = recordLeaseDependencies(sink, { lease_id: parentLease, sources: [{ lease_id: lease, commits: [] }] });
+          if (!d.ok) {
+            log(`delegate: ${session}'s changes were not delivered: ${d.reason}${d.dependency ? ` (${d.dependency})` : ""}`);
+            outcome = d.reason === LEASE_CODE.store_unavailable ? "failed" : "revoked";
+            changes = null;
+          }
+        }
+        if (hasChanges(changes)) {
           changedHere = changedSince(parentDir, before, changes);
           delivered = deliverChanges({
             stateRoot,
@@ -4337,7 +4354,7 @@ export function createUnifiedGateway({
         log(`delegate: ${session}'s changes were not delivered: ${e.message || e}`);
       }
     }
-    const revoked = retire(lease);
+    const revoked = retire(lease, outcome === "answered" ? { end: LEASE_END.subagent } : {});
     if (childTaint.length) {
       taintSession(identity.session, currentTurn, {
         taint: ["subagent_tainted"],

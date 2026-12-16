@@ -27,9 +27,11 @@ import {
   commitRunAdmit,
   commitTurnChild,
   currentAuthority,
+  recordLeaseDependencies,
+  retireLeaseCone,
   sweepAuthority,
 } from "../broker.js";
-import { redeemReceipt } from "../../../broker/checks.js";
+import { liveLease, redeemReceipt } from "../../../broker/checks.js";
 import {
   STAMP_KIND,
   authorityCatalog,
@@ -46,7 +48,7 @@ import {
 } from "../../../shared/authority_epoch.js";
 import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { ENVELOPE, selectPolicyForEnvelope, selectPolicyForLease } from "../../../shared/envelope_policy.js";
-import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
+import { LEASE_END, LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { digestFile } from "../../../shared/policy_digest.js";
 import { policyTracker, rulesDigest } from "../../../shared/policy_versions.js";
 import { DEFAULT_RULES } from "../../../shared/admission/factory.js";
@@ -427,6 +429,31 @@ test("re-admitting a turn carries the children that still fit, with their grant 
     assert.equal(link.granted, rowDigest(w.loaded, "Investigation"));
     assert.deepEqual(carryChildren(sink, { from_lease_id: turnLease, to_lease_id: again.lease.lease_id, tools: [QA], env: w.env }).carried, [], "once");
     assert.equal(sink.leases().integrityReport().ok, true);
+  });
+});
+
+test("work received from leases an edit replaced still stands once the turn is re-admitted and its children carried; a stop of one afterwards does not", () => {
+  withWriter((w) => {
+    const sink = w.sink();
+    const { identity, turnLease, children } = turn(sink, w);
+    const root = sink.leases().get(turnLease).parent_lease_id;
+    const sibling = randomUUID();
+    assert.equal(sink.applyLeaseCommand({ command_id: `mint:${sibling}`, op: "mint", lease_id: sibling, parent_lease_id: root, envelope: ENVELOPE.ExecuteLocal }).ok, true);
+    const received = [turnLease, children.Investigation];
+    assert.equal(recordLeaseDependencies(sink, { lease_id: sibling, sources: received.map((lease_id) => ({ lease_id, commits: [] })) }).ok, true);
+
+    w.edit((rows) => rows.map((r) => (r.label === "Testing" ? { ...r, approval: "require_approval" } : r)));
+    assert.equal(authorityStatus(sink, { lease_id: turnLease, tools: [QA], env: w.env }).ok, false);
+    const again = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], category: "Testing", catalog: w.loaded, tools: [QA], succeeds: turnLease, env: w.env });
+    assert.equal(again.minted, true);
+    const moved = carryChildren(sink, { from_lease_id: turnLease, to_lease_id: again.lease.lease_id, tools: [QA], env: w.env });
+    assert.deepEqual(moved.carried.map((c) => c.from), [children.Investigation]);
+    retireLeaseCone(sink, turnLease, { end: LEASE_END.replaced });
+    for (const id of received) assert.equal(sink.leases().endedNormally(id), true, id);
+    assert.equal(liveLease(sink, sibling).ok, true, "replaced and carried, not stopped");
+
+    retireLeaseCone(sink, children.Investigation);
+    assert.deepEqual([liveLease(sink, sibling).reason, liveLease(sink, sibling).dependency], ["dependency_not_active", children.Investigation]);
   });
 });
 

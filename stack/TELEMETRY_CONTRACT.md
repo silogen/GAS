@@ -984,7 +984,13 @@ whose seed failed (`copy_failed`, with `sync_error` the failure) stays the
 work's head, so the next turn's lease is seeded
 from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
-files.
+files. A copy of another lease's files (a head other than the work-root, or
+a carried child's old lease) first records that the new lease depends on
+that lease (§12); when that cannot be recorded, nothing is copied:
+`dependency_not_recorded`, with `sync_error` the reason (for a source whose
+work no longer stands, `dependency_not_active (<lease_id>)`). After a stop
+of a lease the head holds work from, no later turn is seeded from it, until
+an operator starts new work (`AXIS_NEW_WORK`).
 
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
@@ -1035,9 +1041,16 @@ started with, at most 200, `unlisted` counting the rest.
   written into the host's copy, or `inbox`: files and a manifest in its
   `inbox/staging/<n>/`, applied by the apply program, which runs as a call of
   that lease, `axis.toolcall` with `tool.name` `staging_apply`), `writes`,
-  `deletes`, `digest`. A bring-up that failed carries `refused` (why) instead,
-  and the call is blocked (`block_reason=workspace_not_seeded`, the reason
-  starting `staging_not_brought_up`).
+  `deletes`, `digest`, and `depends_on`: the other leases whose unreleased
+  work the staging holds, each recorded as a dependency of this lease (§12)
+  before anything of theirs is written. A bring-up that failed carries
+  `refused` (why) instead, and the call is blocked
+  (`block_reason=workspace_not_seeded`, the reason starting
+  `staging_not_brought_up`). When one of those leases was stopped, `refused`
+  is `dependency_not_active` with `dependency` naming it, nothing is written,
+  and the call is blocked with `block_reason=dependency_not_active`; when the
+  dependency could not be recorded (`no_dependency_writer`,
+  `store_unavailable`), it is `staging_not_brought_up`.
 - `axis.staging.commit`: a call on a lease of a `publish` row committed into
   the staging: `lease_id`, `staging_id`, `commit_id`, `files`, `digest`,
   `replaces` (per path, the commit whose version it replaced), and `tainted:
@@ -1531,6 +1544,8 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
+  With `reason` `dependency_not_active` (the publisher or the export's writer
+  holds work of a lease that was stopped, §12), `dependency` names that lease.
 - **`axis.terminal.attach`:** the broker let a person's terminal onto the
   session's harness, at the session door (`gateway/door_terminal.js`): the
   work's root lease and every ancestor are ACTIVE, and the person is the uid
@@ -1572,7 +1587,9 @@ one `refused` row per call that did not. `subagent` carries:
 - **end:** `session`, `lease_id`, `depth`, `outcome` (`answered` \| `failed` \|
   `timed_out` \| `revoked` (also one that answered, but whose lease or any
   lease above it was revoked or past its expiry by the time its changes would
-  be delivered: they are not) \| `cancelled` \|
+  be delivered, or whose work no longer stands, so the turn's dependency on
+  it (§12) was refused: they are not; `failed` when the ledger could not
+  record it) \| `cancelled` \|
   `stopped` (the delegating session ended) \| `harness_failed`), `exit_code`, `signal`, `duration_ms`,
   `tool_calls` (the subagent's `run` calls), `answer_digest`, `answer_chars`,
   `truncated`, `tainted` (the reasons its own reads tainted it, which taint the
@@ -1621,8 +1638,8 @@ One row, too, per terminal the door refused (`POST /session/terminal`,
 those above, and: `session_not_started`, `no_terminal` (the harness runs
 without one), `session_has_no_work`, the broker's refusals of the attach
 (`not_the_owner`, `owner_not_kernel_named`, `unknown_lease`,
-`lease_not_active`, `parent_not_active`, `lineage_too_deep`, `invalid_attach`,
-`store_unavailable`), `terminal_in_use` (another client is attached to it) and
+`lease_not_active`, `parent_not_active`, `dependency_not_active`,
+`lineage_too_deep`, `invalid_attach`, `store_unavailable`), `terminal_in_use` (another client is attached to it) and
 `terminal_unavailable` (the sandbox helper refused it otherwise). A terminal
 the door opened is the broker's `axis.terminal.attach` (§3.14).
 ### 3.16 `axis.turn_end` (unified gateway)
@@ -1975,6 +1992,7 @@ What happened **after** admission.
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`; with `GAS_TURN_STAGING=on`, also `staging_not_brought_up`, §3.9.6), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | The lease, or any lease above it, is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
+| `dependency_not_active` | The lease is `ACTIVE`, but it holds work it received from a lease that was stopped (§12, dependencies): a staging bring-up, a seed or carry, or a subagent's delivered changes. `admission.decision=refuse`, `admission.reason=dependency_not_active`. The refusal names the stopped lease: `dependency` on the `axis.toolcall` row, and in what the agent is told. AXIS never ran, and nothing runs on the lease again. |
 | `authority_changed` | The lease, or one above it, no longer fits what is in force (§17, lease stamp): its catalog row was removed or narrowed, now needs an approval it was not minted on, or an outside tool is offered that the turn's lease was not granted with. The writer revoked it (`axis.authority.changed`). The gateway admits again only what no longer fits, under what is in force now, which may ask for approval, and runs the call again once. Leases that still fit carry on. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -1989,7 +2007,7 @@ What happened **after** admission.
 | `receipt_unbound` | A native Bash call (`GAS_NATIVE_FILE_TOOLS=staged`, §6.11) whose admission came back without a receipt bound to its `tool_use_id` and argv (no ledger, or a broker that does not bind). AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
-`lease_revoked` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
+`lease_revoked` > `dependency_not_active` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -3152,6 +3170,44 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
 - D2 `leases` rows with no command log are adopted as `mint:<lease_id>` so the
   first D3 renew replays instead of treating the row as a mint conflict.
 
+**How a lease ends** (the `command_id` of its `revoke`). A lease ends as work
+ends with its turn (`turn-end:<id>`), when the writer revokes it because what
+is in force no longer grants it (`revoke:authority:<id>`), when it is
+replaced (`replaced:<id>`, counted only once a mint that `succeeds` it is in
+the log: a carried child, a re-admitted turn), withdrawn because what is in
+force no longer grants it and nothing was admitted in its place
+(`withdrawn:<id>`), as a subagent that answered (`subagent-end:<id>`, only on
+a subagent's lease), or with the end of a lease above it
+(`cascade:<top>:<id>`, `top` an ancestor that has ended). Any other revoke
+is a stop: `retire:<id>` (`scripts/revoke_lease.mjs`, an approver's stop, a
+sibling dropped from the plan) and any other command id. So is an expiry
+before the end, and a stop issued after a normal end, which is a command of
+its own.
+
+**Dependencies.** When one lease receives another lease's output through a
+handoff the gateway controls (a staging bring-up, §3.9.6; a seed from another
+lease's copy or a carried child's handover, §3.9; a subagent's changes
+delivered to its turn, §3.8), it first records that it depends on that lease,
+as a `lease.depends` admission record in the authority log (§17), in the same
+write transaction that checks the receiving lease is live, the source is a
+lease of the same work, and the source's work still stands. Nothing is
+recorded, and nothing of the source's is handed over, when any check fails.
+An edge is recorded once per pair, never removed, and never on the lease
+itself. A replacement lease records edges for its own files; edges are never
+transferred.
+
+Every broker check of a lease (admission, redeem, ticket, file grant, publish
+grant for the publisher and the writer, pull request, terminal attach, and
+staging release) walks the leases it and every lease above it depend on, the
+leases above those, and what those depend on in turn, with a cycle ending the
+walk. Each must be `ACTIVE` (and not past its deadline) or have ended as work
+ends. The first one that was stopped refuses with `dependency_not_active`,
+naming it as `dependency`. A revoke of a lease never affects the leases it
+depends on. Once a lease is stopped, every lease that received its work is
+refused from then on. With staging, the developer can discard the staging
+that holds that work at the session door; without it, an operator starts new
+work (`AXIS_NEW_WORK`).
+
 **Owner.** A root's `principal_user`, `principal_tenant` and `principal_workspace`
 are the session's identity at its mint. `principal_uid` and `principal_source`
 are set only when the kernel named the user (`principal_source=kernel`, the
@@ -3725,8 +3781,11 @@ verdict `broken`. A check in the cone with no `authority` was written before
 the desk recorded it: a cosigned checkpoint that has the check and not the
 revoke shows it came first, and otherwise the verdict is at most `not_proven`.
 Publish grants are `admission` records at mint
-(`grant.mint`) and apply (`grant.apply`). `shared/authority_log.vectors.json`
-pins the bytes.
+(`grant.mint`) and apply (`grant.apply`). A dependency (§12) is an
+`admission` record of kind `lease.depends` on the receiving lease:
+`source_lease_id`, `campaign_id` and the staging `commits` received (at most
+16). A record that names a lease the log does not have, or the lease itself,
+breaks the log. `shared/authority_log.vectors.json` pins the bytes.
 
 On first open an existing ledger's leases and grants are recorded once as the
 starting snapshot (`op: adopt`, with `legacy_authority_head`, the tip of the

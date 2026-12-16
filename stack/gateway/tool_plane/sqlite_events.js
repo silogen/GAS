@@ -341,6 +341,7 @@ export function buildToolCall({
   publishMismatch = null,
   native = null,
   content = null,
+  dependency = null,
 }) {
   assertJointDisposition({
     decision,
@@ -397,6 +398,7 @@ export function buildToolCall({
   if (native) ev.native = native;
   // Only with GAS_LEDGER_CONTENT=on (ledger_content.js): { stdout, stderr }, redacted.
   if (content) ev.content = content;
+  if (dependency && blockReason === "dependency_not_active") ev.dependency = dependency;
   if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of

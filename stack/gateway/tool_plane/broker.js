@@ -25,8 +25,12 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
+  authorityRevokeId,
+  coneEndId,
+  endCommandId,
   isResumable,
   LEASE_CODE,
+  LEASE_END,
   LEASE_OP,
   LEASE_STATE,
 } from "../../shared/lease_authority.js";
@@ -37,6 +41,7 @@ import {
   attachTerminal as attachTerminalChecked,
   authorityAt,
   checkTerminal as checkTerminalChecked,
+  dependencyStanding,
   detachTerminal as detachTerminalChecked,
   liveLease,
 } from "../../broker/checks.js";
@@ -119,6 +124,7 @@ function blockedAdmit(env, extra = {}) {
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
+    dependencyNotActive: extra.dependencyNotActive === true,
     authorityChanged: extra.authorityChanged === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
@@ -495,6 +501,7 @@ export function commitRunAdmit(sink, args) {
     policyWouldDeny = false,
     guardUnavailable = false,
     workspaceNotSeeded = null,
+    dependencyNotActive = null,
     requireApproval = false,
     policyDigest = null,
     approver = null,
@@ -614,6 +621,24 @@ export function commitRunAdmit(sink, args) {
     }
     bindDerivedCampaign(identity, renew.lease, sink);
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
+
+    // Work this lease received from a lease that was stopped since does not
+    // run, nor does a lease staging could not bring up because of one.
+    const standing =
+      typeof dependencyNotActive === "string" && safeLeaseId(dependencyNotActive) === dependencyNotActive
+        ? { ok: false, reason: "dependency_not_active", dependency: dependencyNotActive }
+        : dependencyStanding(sink, lease_id, { now: Date.now() / 1000 });
+    if (!standing.ok) {
+      return {
+        authorityStoreOk: standing.reason !== LEASE_CODE.store_unavailable,
+        leaseRevoked: false,
+        dependencyNotActive: standing.dependency,
+        staleEpoch: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, standing.reason === LEASE_CODE.store_unavailable ? { ...flags, sinkOk: false } : { ...flags, dependencyNotActive: true }),
+      };
+    }
 
     // A turn's lease covers the outside tools offered when it was granted. One
     // offered since is not under it: the lease is revoked here, so nothing
@@ -1058,8 +1083,6 @@ function catalogRow(catalog, label) {
   return (Array.isArray(catalog?.rows) ? catalog.rows : []).find((r) => r.label === label) ?? null;
 }
 
-const authorityRevokeId = (lease_id) => `revoke:authority:${lease_id}`;
-
 // Inside a write transaction: revoke a lease that no longer fits, and say
 // what changed: the row version it was granted under and the one in force
 // now, and the field (leaseFits `changed`) as the lease held it and as the
@@ -1234,8 +1257,11 @@ export function stagingAuthority(sink, args) {
       const stamp = parseStamp(row?.authority_epoch);
       if (!row || row.campaign_id !== work || !stamp?.label || stamp.label !== source.row || !leaseFits(row, stamp, catalog).ok) return refuse("source");
       // A normal turn may leave versions for recovery under its live
-      // minter. An explicit stop, expiry or unverified ancestor may not.
-      if (!ok && !(store.endedWithTurn(row.lease_id) && live(row.parent_lease_id).ok)) return refuse("source");
+      // minter. An explicit stop, expiry or unverified ancestor may not,
+      // nor work built on what a stopped lease made.
+      if (!ok && !(store.endedWithTurn(row.lease_id) && live(row.parent_lease_id).ok && dependencyStanding(sink, row.lease_id, { now }).ok)) {
+        return refuse("source");
+      }
       if (publishers.has(row.lease_id)) {
         const grant = catalog.rows.find((r) => r.label === stamp.label);
         if (grant?.project !== "publish" || !row.envelope || row.envelope === ENVELOPE.ReadOnly) return refuse("source");
@@ -1259,6 +1285,53 @@ export function stagingAuthority(sink, args) {
     return { ok: true, rule, digest };
   });
   return typeof result?.ok === "boolean" ? result : refuse("work");
+}
+
+/**
+ * Before a lease receives other leases' work (a staging bring-up, a
+ * sub-agent's changes delivered to its turn): one write that records, for
+ * each of `sources` ({ lease_id, commits }), that `lease_id` depends on that
+ * lease's work (LeaseAuthority.recordDependencyNested). Not ok means the work
+ * must not reach the lease, and nothing was recorded: the lease is not live,
+ * a source's work no longer stands (dependency_not_active, naming it in
+ * `dependency`), a source is outside the work, or the ledger could not
+ * record. A source that is the lease itself is skipped.
+ */
+export function recordLeaseDependencies(sink, { lease_id, sources = [] } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.recordLeaseDependencies({ lease_id, sources });
+  const refused = (reason, dependency = null) => ({ ok: false, reason, dependency, recorded: [] });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return refused(LEASE_CODE.store_unavailable);
+  if (!lease_id || safeLeaseId(lease_id) !== lease_id || !Array.isArray(sources) || sources.length > 256) {
+    return refused(LEASE_CODE.invalid_op);
+  }
+  const ids = [];
+  for (const s of sources) {
+    const source = typeof s?.lease_id === "string" && safeLeaseId(s.lease_id) === s.lease_id ? s.lease_id : null;
+    if (!source) return refused(LEASE_CODE.invalid_op);
+    if (source !== lease_id && !ids.includes(source)) ids.push(source);
+  }
+  const out = sink.runInWriteTx(() => {
+    const store = sink.leases();
+    if (typeof store?.recordDependencyNested !== "function") return refused(LEASE_CODE.store_unavailable);
+    const now = Date.now() / 1000;
+    const live = liveLease(sink, lease_id, { now });
+    if (!live.ok) return refused(live.reason, live.dependency ?? null);
+    for (const id of ids) {
+      const row = store.getVerified(id);
+      if (!row) return refused(LEASE_CODE.not_found, id);
+      if (row.campaign_id !== live.row.campaign_id) return refused("dependency_outside_work", id);
+    }
+    const standing = dependencyStanding(sink, lease_id, { now, sources: ids });
+    if (!standing.ok) return refused(standing.reason, standing.dependency);
+    const recorded = [];
+    for (const id of ids) {
+      const r = store.recordDependencyNested(lease_id, id, { commits: sources.find((s) => s.lease_id === id).commits });
+      if (!r.ok) throw new Error(`recording ${lease_id}'s dependency on ${id}: ${r.code}`);
+      if (r.recorded) recorded.push(id);
+    }
+    return { ok: true, reason: null, dependency: null, recorded };
+  });
+  return typeof out?.ok === "boolean" ? out : refused(LEASE_CODE.store_unavailable);
 }
 
 /** The leases a built-in web request may route over, from one writer
@@ -1421,7 +1494,7 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
         drop(mint?.code || "mint_failed");
         continue;
       }
-      sink.applyLeaseNested({ command_id: `retire:${child.lease_id}`, op: LEASE_OP.revoke, lease_id: child.lease_id });
+      sink.applyLeaseNested({ command_id: endCommandId(LEASE_END.replaced, child.lease_id), op: LEASE_OP.revoke, lease_id: child.lease_id });
       sink.insertEvent({
         event: "axis.authority.carried",
         time: Date.now() / 1000,
@@ -1446,16 +1519,20 @@ export function carryChildren(sink, { from_lease_id, to_lease_id, tools = [], en
  * Apply catalog mint decisions. Selector scores are not a grant.
  * require_approval never gets a lease_id. Broker allocates ids.
  */
-/** Revoke a lease and every descendant. Next admit on those ids refuses. */
-export function retireLeaseCone(sink, lease_id) {
-  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireLeaseCone(lease_id) : [];
+/** Revoke a lease and every descendant. Next admit on those ids refuses.
+ *  `end` (a LEASE_END) says the lease ended as work ends, not stopped; the
+ *  ledger holds it to that (LeaseAuthority.endedNormally). A lease without
+ *  one is retired: a stop. Its descendants end with it (coneEndId). */
+export function retireLeaseCone(sink, lease_id, { end = null } = {}) {
+  const ending = Object.values(LEASE_END).includes(end) ? end : null;
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireLeaseCone(lease_id, ending ? { end: ending } : {}) : [];
   if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return [];
   const store = typeof sink.leases === "function" ? sink.leases() : null;
   const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
   const revoked = [];
   for (const id of ids) {
     const r = sink.applyLeaseCommand({
-      command_id: `retire:${id}`,
+      command_id: id !== lease_id ? coneEndId(lease_id, id) : ending ? endCommandId(ending, id) : `retire:${id}`,
       op: LEASE_OP.revoke,
       lease_id: id,
     });
@@ -1499,7 +1576,7 @@ export function retireTurnCone(sink, lease_id, keep = [], { over = false } = {})
     const r = sink.applyLeaseCommand({
       // Only this turn (or a sibling ended as a turn) may leave staging
       // for recovery. Descendants and explicit stops never get this mark.
-      command_id: id === lease_id ? `${over ? "turn-over" : "turn-end"}:${id}` : `retire:${id}`,
+      command_id: id === lease_id ? `${over ? "turn-over" : "turn-end"}:${id}` : coneEndId(lease_id, id),
       op: LEASE_OP.revoke,
       lease_id: id,
     });

@@ -76,6 +76,7 @@ export const PACK_BLOCK_REASONS = new Set(["export_escape", "export_symlink", "e
 /** Refusals after which the lease can never run again: release it. */
 export const RELEASE_ON = new Set([
   "lease_revoked",
+  "dependency_not_active",
   "authority_changed",
   "lease_expired",
   "lease_completed",
