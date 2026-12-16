@@ -18,7 +18,7 @@
 # kernel/ is kept while it is GUEST_KERNEL_TAG's, has Landlock and, when it
 # records one, has this --kernel-key: CI restores it from its cache on a pull
 # request, and a tag builds it on a fresh runner. Needs curl and docker or
-# podman, and cargo for a pack. get-gas.sh --from checks a pack against its
+# podman, and cargo, jq and debugfs for a pack. get-gas.sh --from checks a pack against its
 # SHA256SUMS only: it has no provenance.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

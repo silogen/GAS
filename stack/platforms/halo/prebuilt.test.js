@@ -502,6 +502,11 @@ test("build_release.sh refuses a version, an AXIS_REF or a tree pack_release.sh 
   mkdirSync(nodebugfs);
   for (const tool of ["git", "dirname"]) symlinkSync(bash(`command -v ${tool}`).stdout.trim(), join(nodebugfs, tool));
   refused(["v0.1.0", join(root, "out")], /no debugfs \(e2fsprogs\)/, { PATH: nodebugfs });
+  const debugfs = bash("command -v debugfs").stdout.trim();
+  if (debugfs) {
+    symlinkSync(debugfs, join(nodebugfs, "debugfs"));
+    refused(["v0.1.0", join(root, "out")], /no jq/, { PATH: nodebugfs });
+  }
 });
 
 test("build_release.sh --microvm puts the kernel over Firecracker's, and keeps it only while it is the pinned one with Landlock", { skip }, (t) => {

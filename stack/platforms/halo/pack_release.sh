@@ -26,8 +26,9 @@
 # prebuilt/SHA256SUMS over those, which setup.sh and install_microvm.sh check.
 # The legal files are under prebuilt/ too: microvm/rootfs-packages/, the
 # rootfs's Ubuntu packages and their copyright files (rootfs_packages),
-# and microvm/SOURCES, where the source of the kernel and of those packages is
-# (guest_sources).
+# microvm/SOURCES, where the source of the kernel and of those packages is
+# (guest_sources), and crates/, the licence texts of the Rust crates in
+# sandbox-helper, axis-channel and sandbox-runner (crate_licenses.sh).
 set -euo pipefail
 version="${1:?version, e.g. v0.1.0}"; axis="${2:?axis dir}"; vm="${3:?microvm dir}"; out="${4:?out dir}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,6 +69,7 @@ install -m 0644 "$vm/"{vmlinux,vmlinux.config,vmlinux.tag,rootfs.ext4.sha256} "$
 cp --sparse=always "$vm/rootfs.ext4" "$root/prebuilt/microvm/rootfs.ext4"
 why="$(rootfs_packages "$vm/rootfs.ext4" "$root/prebuilt/microvm/rootfs-packages")" || die "$why"
 guest_sources "$root/prebuilt/microvm/rootfs-packages" > "$root/prebuilt/microvm/SOURCES"
+bash "$here/crate_licenses.sh" "$root/prebuilt/crates" >/dev/null
 microvm_inputs "$axis/axis" "$root/stack/isolation_sandbox" > "$root/prebuilt/microvm/rootfs.inputs"
 install -m 0755 "$sbx/target/release/"{sandbox-helper,axis-channel,libaxis_channel.so} "$root/stack/isolation_sandbox/target/release/"
 

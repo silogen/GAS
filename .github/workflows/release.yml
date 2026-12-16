@@ -51,6 +51,7 @@ on:
       - stack/platforms/halo/install_microvm.sh
       - stack/platforms/halo/prebuilt.sh
       - stack/platforms/halo/pack_release.sh
+      - stack/platforms/halo/crate_licenses.sh
       - stack/platforms/halo/sbom.sh
       - stack/platforms/halo/setup.sh
       - stack/platforms/halo/versions.env

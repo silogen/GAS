@@ -31,6 +31,7 @@ pack_preflight() {
   [ -z "$(git -C "$repo" status --porcelain --untracked-files=all -- stack/isolation_sandbox/crates stack/isolation_sandbox/guest)" ] \
     || { echo "untracked files under stack/isolation_sandbox/crates or guest"; return 2; }
   command -v debugfs >/dev/null || { echo "no debugfs (e2fsprogs): the pack reads the rootfs's packages with it"; return 2; }
+  command -v jq >/dev/null || { echo "no jq: the pack reads the crates' licences with it"; return 2; }
 }
 
 # The Ubuntu packages in a rootfs image, read with debugfs (no mount, no root),

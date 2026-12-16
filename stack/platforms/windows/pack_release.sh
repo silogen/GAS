@@ -20,7 +20,7 @@
 # too. Both archives carry the repository's LICENSE and THIRD_PARTY_NOTICES.md;
 # the pack fails without them. The guest archive also carries the legal files
 # of what is in the image, as the Linux release does (halo/pack_release.sh):
-# rootfs-packages/ and SOURCES. Writes
+# rootfs-packages/, SOURCES and crates/. Writes
 # <out-dir>/gas-windows-host-<tag>.tar.gz, <out-dir>/gas-guest-<tag>.tar.gz,
 # with the guest the kernel's source (prebuilt.sh's kernel_source_fetch),
 # SHA256SUMS, and updates artifacts.json beside this script. A <guest-dir> of
@@ -74,6 +74,7 @@ else
   done
   why="$(rootfs_packages "$guest/rootfs.ext4" "$stage/guest/rootfs-packages")" || { echo "$why" >&2; exit 2; }
   guest_sources "$stage/guest/rootfs-packages" > "$stage/guest/SOURCES"
+  bash "$halo/crate_licenses.sh" "$stage/guest/crates" >/dev/null
   truncate -s "${workspace_mib}M" "$stage/guest/workspace.ext4"
   mkfs.ext4 -q -F -L workspace -O ^has_journal -E root_owner=10001:10001,nodiscard "$stage/guest/workspace.ext4"
   tar -C "$stage/guest" --owner=0 --group=0 --sort=name --mtime=@0 --sparse -cf - . | gzip -n > "$out/$img"
