@@ -108,6 +108,12 @@
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
+# --env GAS_DEVELOPER_SKILLS=on gives the session microVM helper
+# backend.developer_skills, so a launch that lists the developer's own skills
+# finds them packed at /skills/.developer. The default harness still lists
+# none (default_harness in service_env.sh). With off or unset, preflight
+# refuses a retained custom harness launch that still lists developer skills.
+#
 # --catalog says what work runs without an approver. interactive
 # (catalog/interactive.catalog.json), the default of a fresh install, is the
 # developer desk's: reading, changing, building and testing code in the
@@ -488,7 +494,11 @@ while IFS= read -r kv; do
     kv="$now=${kv#*=}" k="$now"
   fi
   if reserved_env "$kv"; then
-    case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
+    case "$k" in
+      GAS_EXPERIMENTAL_AXIS_MODE) DROPPED+=("$k (experiment only)") ;;
+      GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;;
+      *) DROPPED+=("$k (only --harness sets it)") ;;
+    esac
     continue
   fi
   replaced=0
@@ -630,6 +640,26 @@ case "$CATALOG" in
       || die "no shipped catalog $CATALOG"
     ;;
 esac
+sign_cmd(){ # CATALOG
+  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
+}
+# An installed catalog from before every row said its project. Kept, it keeps
+# what the desk configured (a GitHub App's pinned repository_id among it); a
+# shipped one has no repository_id, so on an App desk it needs --publish-* too.
+legacy_catalog_advice(){ # CATALOG CRED
+  printf '%s' "$1 is not a catalog this GAS loads: every row now says \"project\": \"local\" or \"publish\". To keep it, copy it, add \"project\" to each row of the copy (\"publish\" only on a row whose work changes the project's files, never on a ReadOnly row; \"local\" on every other), sign over the copy: $(sign_cmd "<copy>"), and re-run with --catalog <copy> and that --authority-manifest/--authority-anchors pair"
+  if [ "$2" = 1 ]; then
+    printf '%s' ". The copy keeps this desk's GitHub App destination; --catalog interactive|production would replace the catalog with one that has none, so give it only with --publish-repo, --publish-repository-id and --publish-ref to pin it again"
+  else
+    printf '%s' ". Or replace it with a shipped one: --catalog interactive|production"
+  fi
+}
+# The upgrade keeps the installed catalog unless --catalog names another: this
+# GAS must load it, before --publish-* pins it.
+if [ -z "$CATALOG" ] && [ -s "$ETC/catalog.json" ]; then
+  "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$ETC/catalog.json" \
+    || die "$(legacy_catalog_advice "$ETC/catalog.json" "$CRED")"
+fi
 if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
   [ -n "$PUBLISH_REPO" ] && [ -n "$PUBLISH_ID" ] && [ -n "$PUBLISH_REF" ] \
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
@@ -746,9 +776,6 @@ keep_pinned(){ # CATALOG
     pinned=". The pinned catalog is kept at $1: sign over it, then re-run with the same --publish-* options and the new pair"
   fi
 }
-sign_cmd(){ # CATALOG
-  echo "AXIS_POLICY_DIR=$HALO_DIR${1:+ AXIS_CATALOG=$1} $NODE $STACK/scripts/sign_authority_manifest.mjs --key <pem> --key-id <id> --version <n> --out <manifest.json>"
-}
 # A catalog at schema_version 2 (a row's approver) is signed into a manifest at
 # 2, which a broker or gateway from before that version refuses.
 kept_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -761,6 +788,18 @@ if [ -s "$kept_catalog" ]; then
     if (a.schema_version < v) { console.error('catalog schema_version ' + v + ', manifest schema_version ' + a.schema_version); process.exit(1); }" \
     "$kept_catalog" "$MANIFEST_SRC" "$ANCHORS_SRC" \
     || { keep_pinned "$kept_catalog"; die "$kept_catalog needs an authority manifest at its schema_version: sign a higher version over it and pass that pair: $(sign_cmd "$kept_catalog")$pinned"; }
+fi
+# GAS_TURN_STAGING (on unless it says off, as shared/turn_staging.js reads it)
+# enforces a row's project, which a GAS reading a catalog below
+# schema_version 3 ignores; the gateway would refuse to start.
+staging_setting="$(extra_env_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$staging_setting" != off ]; then
+  staging_catalog="$kept_catalog"; [ -s "$staging_catalog" ] || staging_catalog=""
+  "$NODE" --input-type=module -e "
+    import { defaultCatalogPath, loadCatalogFile, stagingCatalogRefusal } from '$STACK/shared/catalog.js';
+    const why = stagingCatalogRefusal(loadCatalogFile(process.argv[1] || defaultCatalogPath()));
+    if (why) { console.error(why); process.exit(1); }" "$staging_catalog" \
+    || { keep_pinned "$kept_catalog"; die "staging (GAS_TURN_STAGING, on unless --env GAS_TURN_STAGING=off) needs a catalog at schema_version 3: set \"schema_version\": 3 in a copy of the catalog, sign an authority manifest over the copy (it signs at 3), and re-run with --catalog <copy> and that pair: $(sign_cmd "<copy>")$pinned; or keep this catalog with --env GAS_TURN_STAGING=off"; }
 fi
 if [ "$CRED" = 1 ]; then
   dest_catalog="${CATALOG:-$ETC/catalog.json}"
@@ -828,6 +867,7 @@ for p in ${ports[@]+"${ports[@]}"}; do
 done
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "${kv%%=*}" in
+    GAS_EXPERIMENTAL_AXIS_MODE) die "--env cannot set GAS_EXPERIMENTAL_AXIS_MODE on an installed desk" ;;
     GAS_PROFILE) chooser="--profile production|dev" ;;
     GAS_AUTHORITY_*) chooser="--authority-manifest and --authority-anchors" ;;
     *) chooser="--harness vm|host and --harness-argv" ;;
@@ -880,11 +920,11 @@ if selector_is_llm; then
     [ -z "$why" ] || die "the gateway would take the selector's answers from $why: run Lemonade under its own system account, or give --env AXIS_SELECTOR_UID=<that account's uid>"
   fi
 fi
-# The gateway refuses to start without what its harness mode needs: ask it
-# now, whatever --profile, so a refusal changes nothing.
+# Check the planned harness and the helper setting together, whatever
+# --profile, before touching the installed services.
 harness_check="$(mktemp)"
 gateway_env "" "" "" > "$harness_check"
-if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check" "--helper-developer-skills=$(developer_skills_mode)")"; then
   rm -f "$harness_check"
   die "the gateway would refuse to start: ${reasons//$'\n'/; }"
 fi
@@ -1244,7 +1284,7 @@ cat > "$ETC/sandbox-helper.json" <<EOF
   "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
   "profile": "high_assurance",$harness_json
-  "backend": {$harness_backend
+  "backend": {$harness_backend$(helper_developer_skills_json)
     "kind": "firecracker",
     "firecracker_bin": "$OPT/microvm/firecracker",
     "kernel": "$OPT/microvm/vmlinux",
@@ -1269,7 +1309,7 @@ chown -R gas-broker:gas-audit "$AUDIT"
 if [ "$NO_DC" = 0 ]; then
   say "DefenseClaw for gas-policy in $POLICY"
   install -d -o gas-policy -g gas-policy -m 0700 "$POLICY"
-  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" DC_PORT="$DC_API_PORT" DC_GUARDRAIL_PORT="$((DC_API_PORT + 1))" \
+  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" DEFENSECLAW_OWNER=gas-policy DC_PORT="$DC_API_PORT" DC_GUARDRAIL_PORT="$((DC_API_PORT + 1))" \
     bash "$OPT/stack/platforms/halo/start_defenseclaw.sh" --write-config
   chown gas-policy:gas-policy "$POLICY/home"
   chown -R root:gas-policy "$POLICY/policies" "$POLICY/config.yaml"

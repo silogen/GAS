@@ -78,6 +78,8 @@ if (mode === "low") {
       operation: "exec",
       spec: {
         sandbox_id: handle?.sandbox_id ?? "none",
+        axis_mode: "per_call",
+        lease_id: "isolation-check",
         argv: ["/bin/true"],
         cwd: "isolation-check",
         env: {},

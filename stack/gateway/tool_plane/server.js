@@ -147,6 +147,8 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
   onSyncFailed: (failed) =>
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
 });
+const experiment = Object.hasOwn(process.env, "GAS_EXPERIMENTAL_AXIS_MODE");
+if (!sandboxing.executor && sandboxing.profile.hostFallback) identity.effectiveAxisMode = "per_call";
 // Each turn's lease starts with its work's files (workspace_seed.js).
 const seeder = createWorkspaceSeeder({
   sink,
@@ -252,8 +254,16 @@ if (limits.required && !limits.cgroups) {
 const leaseCgroups = limits.cgroups;
 const hostCalls = new HostLeaseCalls();
 
-async function ensureSessionStarted() {
+let sessionStart;
+function ensureSessionStarted() {
+  // Concurrent calls must wait for the same verified binding, including
+  // when a failed start has already marked the identity as started.
+  return sessionStart ??= startSession();
+}
+
+async function startSession() {
   if (identity.start()) {
+    const startedAt = Date.now();
     try {
       const gating_attested = gatingAttestedFromEnv();
       const chokepoint = resolveChokepoint();
@@ -282,16 +292,23 @@ async function ensureSessionStarted() {
       }
       if (started?.ok) bindConversation();
       if (started?.ok) refuseTaintedWork();
+      if (experiment && started?.ok && sandboxing.executor) {
+        extra.binding = await sandboxing.executor.warm();
+        if (!extra.binding) throw new Error("GAS_EXPERIMENTAL_AXIS_MODE requires a verified session sandbox");
+        identity.effectiveAxisMode = extra.binding.axis_mode;
+      }
+      extra.wallMs = Date.now() - startedAt;
       sink.emit(buildSessionStart(identity, extra));
-      if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
+      if (!experiment && sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
-        void sandboxing.executor.warm();
+        await sandboxing.executor.warm();
       }
       if (!identity.catalogAdmit) {
         identity.catalogAdmit = { skipped: true, reason: "classify_owns_admit", authorities: [] };
       }
     } catch (e) {
       log("session_start emit failed:", e.message || e);
+      if (experiment) throw e;
     }
   }
 }
@@ -354,9 +371,9 @@ server.tool(
       .union([z.number(), z.string()])
       .optional()
       .describe(
-        `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
-          "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
-          "Not a label and not a lease id.",
+        `Leave it out to act with this turn's own authority. Give a catalog row's role_id ordinal or its exact label (${roleHelp || "authored catalog"}) ` +
+          "only to act as that row: a row this turn holds runs under that row's lease, on its own copy of the files; " +
+          "a row it does not hold runs under this turn's narrowest lease instead. Not a lease id.",
       ),
   },
   async ({ command, authority }, extra) => {
@@ -456,6 +473,7 @@ server.tool(
               run: (cgroupProcs) =>
                 runInSandbox({
                   axisBin: cfg.axisBin,
+                  requestedMode: sandboxing.axisMode,
                   policy: leasePolicy,
                   command: cmd,
                   cwd: ctx.cwd,

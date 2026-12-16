@@ -8,10 +8,13 @@
 // key. Its primary risk is what a query discloses, not what the results bring
 // in, so the query is checked before anything leaves:
 //
-//   lease     the turn's lease, or one of its catalog children, carries a
-//             `search` egress item (shared/web_search.js). None: no search.
-//             The same lease must still hold the same item once the checks
-//             and the approver have answered, or nothing is sent.
+//   lease     a lease of the turn carrying a `search` egress item
+//             (shared/web_search.js): the row the call names, else the
+//             least privileged that holds one (shared/route.js), which may
+//             be a sibling's. None: no search. Two leases neither below the
+//             other: the call names a row. The same lease must still hold
+//             the same item once the checks and the approver have
+//             answered, or nothing is sent.
 //   red       an empty query, one longer than the row allows, one with a URL,
 //             a control character or a credential of a shape GAS knows in it,
 //             and one past the session's count are refused here; no setting
@@ -55,11 +58,15 @@ const REFUSALS = {
   no_approver: "the query needs the approver, and there is none",
   not_approved: "the approver did not approve the query",
   lease_changed: "the lease it was asked under ended or changed while it waited",
+  name_a_row: "more than one row of this turn may search and none is the least privileged; name one with authority",
+  unknown_row: "authority names no row of this catalog",
+  ambiguous_row: "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
+  row_not_held: "this turn holds no lease for that row that names a search provider",
 };
 
-/** The same lease, still active, holding the same search item. */
+/** Same turn, primary, effective row grant and search item. */
 function sameGrant(asked, now) {
-  return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+  return Boolean(now) && now.binding === asked.binding && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
 }
 
 /** True when a row of `catalog` names a search provider. */
@@ -77,12 +84,14 @@ export function webSearchKeyFromEnv(env = {}) {
 /**
  * @param {{ env?: object, catalog?: object|null, key?: string|null,
  *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
- *   grantOf?: () => ({ lease_id: string, item: object }|null),
+ *   grantOf?: (asked: { authority?: number|string, query?: string }) =>
+ *     ({ lease_id: string, item: object, route?: object, binding?: string }|{ refused: string }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
  *   log?: Function, fetchImpl?: Function }} args
  *   consult defaults to the DefenseClaw consult the screen uses; grantOf
- *   returns the search item the current turn holds and the lease holding it.
+ *   returns the search item a query acts under, the lease holding it and
+ *   how it was chosen, or why none is chosen.
  */
 export function createWebSearch({
   env = {},
@@ -114,9 +123,10 @@ export function createWebSearch({
     }
   }
 
-  function refuse(record, why) {
+  function refuse(record, why, sent = false) {
     emit("result", { ...record, decision: "refused", reasons: [...record.reasons, why] });
-    return { isError: true, content: [{ type: "text", text: `[GAS blocked this search: ${REFUSALS[why]}. Nothing was sent.]` }] };
+    const outcome = sent ? "The response was withheld." : "Nothing was sent.";
+    return { isError: true, content: [{ type: "text", text: `[GAS blocked this search: ${REFUSALS[why]}. ${outcome}]` }] };
   }
 
   // The approver decides this one query; its decision clears no taint.
@@ -146,14 +156,17 @@ export function createWebSearch({
   }
 
   /** `toolUseId` is the harness's id for the call; `trace` its turn's. */
-  async function call({ query } = {}, { toolUseId = null, trace = null } = {}) {
+  async function call({ query, authority } = {}, { toolUseId = null, trace = null } = {}) {
     const text = typeof query === "string" ? query : "";
-    const grant = grantOf();
+    const asked = { authority, query: text };
+    const routed = grantOf(asked);
+    const grant = routed?.refused ? null : routed;
     const limits = searchLimits(grant?.item);
     const record = {
       tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
       tainted: isTainted(),
       lease_id: grant?.lease_id ?? null,
+      ...(grant?.route ? { route: grant.route } : {}),
       provider: grant ? new URL(grant.item.provider).host : null,
       query_redacted: redactCommand(text.slice(0, QUERY_RECORD_CHARS)),
       query_digest: ingressDigest(text),
@@ -161,6 +174,7 @@ export function createWebSearch({
       reasons: [],
       rule_ids: [],
     };
+    if (routed?.refused) return refuse(record, routed.refused);
     if (!grant) return refuse(record, "no_search");
     const red = queryRefusal(text, limits);
     if (red) return refuse(record, red);
@@ -169,8 +183,9 @@ export function createWebSearch({
     sent += 1;
     let leaves = false;
     try {
-      const refused = await admit(record, text, grant, trace);
+      const refused = await admit(record, text, grant, trace, asked);
       if (refused) return refused;
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
       leaves = true;
     } finally {
       if (!leaves) sent -= 1;
@@ -185,7 +200,9 @@ export function createWebSearch({
         signal: AbortSignal.timeout(limits.timeout_ms),
       });
       if (!res.ok) throw new Error(`the provider answered HTTP ${res.status}`);
-      const { results, dropped, ignored_fields } = trimResults(await res.json(), {
+      const body = await res.json();
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed", true);
+      const { results, dropped, ignored_fields } = trimResults(body, {
         provider: grant.item.provider,
         sites: grant.item.sites ?? null,
         limits,
@@ -213,7 +230,7 @@ export function createWebSearch({
   // The checks after the red rules: the data rules, then the approver when
   // something holds the query. Either may take a while, so the lease is asked
   // again after them. Returns the refusal, or null when the query may leave.
-  async function admit(record, text, grant, trace) {
+  async function admit(record, text, grant, trace, asked) {
     const rules = await rulesVerdict(text, trace);
     if (rules) {
       record.rule_ids = rules.rule_ids ?? [];
@@ -231,10 +248,10 @@ export function createWebSearch({
     ];
     if (holds.length) {
       if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
+      if (!sameGrant(grant, grantOf(asked))) return refuse(record, "lease_changed");
       record.approval = await askApprover(record, holds);
       if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     }
-    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
     return null;
   }
 

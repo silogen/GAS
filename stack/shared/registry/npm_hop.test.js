@@ -86,7 +86,8 @@ const sandboxLock = (top, extra = {}) =>
   JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "gas-by-name" }, ...Object.fromEntries(Object.entries(top).map(([n, v]) => [`node_modules/${n}`, { version: v }])), ...extra } });
 const resolvedOut = (text) => `GAS-RESOLVED ${Buffer.from(text).toString("base64")}\n`;
 
-async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve, exact, exactPrebuilt } = {}) {
+/** `revokeAt`: the approval stage whose decision lands after the install's lease was revoked; `stillLive` refuses from then on. */
+async function hop(args, { row = {}, tainted = false, scope = "full", text = lockfile(), served, decide = () => "approved", install, resolve, exact, exactPrebuilt, screening, revokeAt } = {}) {
   const root = await mkdtemp(join(tmpdir(), "npm-hop-"));
   const [registry] = normalizeEgress([
     {
@@ -107,6 +108,8 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
   const order = [];
   const drops = (id) => ({ host: join(root, "lease", "inbox", "registry", id), guest: `inbox/registry/${id}` });
   const seen = [];
+  const checks = [];
+  let revoked = false;
   const deps = {
     ...(exact !== undefined ? { exact } : {}),
     ...(exactPrebuilt !== undefined ? { exactPrebuilt } : {}),
@@ -119,11 +122,16 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
       if (text === null) throw refuse("lockfile_missing", `${path} is not a file at the work's pinned commit`);
       return text;
     },
-    quarantine: createQuarantine({ root: join(root, "quarantine"), fetcher }),
+    quarantine: createQuarantine({ root: join(root, "quarantine"), fetcher, ...(screening ? { screening } : {}) }),
     consult: async () => ({ verdict: "admit", reason: null }),
     approve: async ({ stage, items }) => {
       asked.push({ stage, names: items.map((i) => i.name), ...(items.some((i) => i.required_by) ? { required_by: items.map((i) => i.required_by ?? null) } : {}) });
+      if (stage === revokeAt) revoked = true;
       return { decision: decide(stage), approver: "alice" };
+    },
+    stillLive: () => {
+      checks.push(world.calls.length);
+      if (revoked) throw refuse("lease_revoked", "a lease this install runs under was revoked while it waited");
     },
     receipt: async (r) => {
       order.push(["receipt", world.calls.length, r.kind]);
@@ -147,7 +155,7 @@ async function hop(args, { row = {}, tainted = false, scope = "full", text = loc
     const host = drops("r1").host;
     const files = existsSync(host) ? readdirSync(host).sort() : [];
     const tarballs = existsSync(join(host, "t")) ? readdirSync(join(host, "t")).sort() : [];
-    return { out, asked, commands, records, world, order, files, tarballs, seen };
+    return { out, asked, commands, records, world, order, files, tarballs, seen, checks };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -378,6 +386,34 @@ test("a name the catalog does not list is the approver's before the index is ask
 
   const refused = await hop({ packages: ["a"] }, { row: { amber: "refuse" } });
   assert.deepEqual([refused.records[0].reason, refused.world.calls], ["amber_refused", []]);
+});
+
+test("by name, a lease revoked while the approver decides on what npm resolved: no tarball is fetched or delivered", async () => {
+  const { out, asked, records, world, commands, tarballs, checks } = await hop({ packages: ["a"] }, { revokeAt: "resolved" });
+  assert.equal(out.ok, false);
+  assert.deepEqual(asked.map((a) => a.stage), ["names", "resolved"]);
+  assert.equal(records[0].reason, "lease_revoked");
+  assert.equal(tarballCalls(world).length, 0, "nothing fetched after the approval");
+  assert.equal(commands.length, 1, "the resolve ran, the install did not");
+  assert.deepEqual(tarballs, []);
+  assert.deepEqual(checks, [world.calls.length], "checked once, after the approval, before any tarball");
+});
+
+test("a lease revoked while the approver decides on what the quarantine held: nothing reaches the inbox", async () => {
+  const screening = { rules: "hold-npm-1", screen: async ({ pkg }) => (pkg.kind === "npm" ? { verdict: "hold", reasons: ["looks odd"] } : { verdict: "pass", reasons: [] }) };
+  const live = await hop({ lockfile: "package-lock.json" }, { screening });
+  assert.equal(live.out.ok, true, live.out.text);
+  assert.ok(live.asked.some((a) => a.stage === "quarantine"));
+  assert.equal(live.tarballs.length, 2);
+  assert.equal(live.checks.length, 2, "before the fetch and before delivery");
+
+  const { out, asked, records, commands, tarballs, files } = await hop({ lockfile: "package-lock.json" }, { screening, revokeAt: "quarantine" });
+  assert.equal(out.ok, false);
+  assert.ok(asked.some((a) => a.stage === "quarantine"));
+  assert.equal(records[0].reason, "lease_revoked");
+  assert.deepEqual(tarballs, [], "no tarball copied into the inbox");
+  assert.equal(files.includes("package-lock.json"), false, "no pinned lockfile delivered");
+  assert.deepEqual(commands, []);
 });
 
 test("what the sandbox's npm chose is installed only as the host's documents publish it", async () => {

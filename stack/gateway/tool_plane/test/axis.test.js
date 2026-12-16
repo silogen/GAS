@@ -174,6 +174,14 @@ test("runInSandbox normalizes exit code and strips logs via injected execFile", 
   assert.equal(typeof res.durationMs, "number");
 });
 
+test("AXIS telemetry: host process start is not guest enforcement evidence", async () => {
+  const spec = { policy: "/p", command: "true", env: {} };
+  const ran = await runInSandbox({ ...spec, axisBin: process.execPath });
+  assert.deepEqual(ran.hostAxis, { invoked: true, enforced: null, starts: 1 });
+  const missing = await runInSandbox({ ...spec, axisBin: "/no-such-gas-axis-bin" });
+  assert.deepEqual(missing.hostAxis, { invoked: false, enforced: false, starts: 0 });
+});
+
 test("runInSandbox returns unstripped stderrRaw as well as stdoutRaw", async () => {
   const fakeExec = (bin, args, opts, cb) => {
     cb(null, "clean-out", "axis_sandbox::noise-on-stderr\n");

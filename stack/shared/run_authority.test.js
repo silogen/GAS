@@ -16,6 +16,9 @@ import {
   parseRoleId,
   resolveRunAuthority,
   catalogSessionView,
+  namedRow,
+  claimedRow,
+  routeOfResolved,
 } from "./run_authority.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -50,7 +53,7 @@ test("assertCatalog requires dense role_id ordinals", () => {
             label: "Investigation",
             description: "x",
             envelope: "ReadOnly",
-            authority_boundary: true,
+            project: "local",
             approval: "allow",
           },
         ],
@@ -81,7 +84,7 @@ test("honored Testing ordinal binds L103 even when revoked", async () => {
   assert.equal(out.lease.state, LEASE_STATE.DRAINING);
 });
 
-test("string label fail-closes to narrowest ACTIVE minted, not root", async () => {
+test("a row's exact label names it, as its role_id does", async () => {
   const { catalog, catalogAdmit } = await fixtures();
   const out = resolveRunAuthority({
     claimedRaw: "Testing",
@@ -90,9 +93,82 @@ test("string label fail-closes to narrowest ACTIVE minted, not root", async () =
     leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
   });
   assert.equal(out.bind, true);
-  assert.equal(out.derived_lease_id, "L102");
-  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_integer);
-  assert.equal(out.derived_role_id, 0);
+  assert.equal(out.mismatch, null);
+  assert.equal(out.derived_lease_id, "L103");
+  assert.equal(out.reason, "catalog_allow");
+});
+
+test("a string that is not a row's exact label fail-closes to narrowest ACTIVE minted, not root", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  for (const claimedRaw of ["testing", " Testing", "L103"]) {
+    const out = resolveRunAuthority({
+      claimedRaw,
+      catalog,
+      catalogAdmit,
+      leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+    });
+    assert.equal(out.bind, true);
+    assert.equal(out.derived_lease_id, "L102");
+    assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_integer);
+    assert.equal(out.derived_role_id, 0);
+  }
+});
+
+test("routeOfResolved: named, the turn's own when none is named, or the fallback with why", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const leaseGet = leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE);
+  const turn = { lease_id: "TURN-1", envelope: "ExecuteLocal", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1 };
+  const route = (claimedRaw, extra = {}) =>
+    routeOfResolved(resolveRunAuthority({ claimedRaw, catalog, catalogAdmit, leaseGet, fallbackLease: turn, ...extra }));
+  assert.deepEqual(route("Testing"), { by: "named", reason: "catalog_allow" });
+  assert.deepEqual(route(1), { by: "named", reason: "catalog_allow" });
+  assert.deepEqual(route(undefined), { by: "turn" });
+  assert.deepEqual(route(99), { by: "fallback", reason: AUTHORITY_MISMATCH_REASON.out_of_range });
+  assert.deepEqual(route("nope"), { by: "fallback", reason: AUTHORITY_MISMATCH_REASON.not_integer });
+  assert.deepEqual(route(1, { catalogAdmit: null }), { by: "turn" });
+});
+
+test("namedRow: a row by its exact label or its role_id, else none", async () => {
+  const { catalog } = await fixtures();
+  assert.equal(namedRow(catalog, "Testing").label, "Testing");
+  assert.equal(namedRow(catalog, 1).label, "Testing");
+  assert.equal(namedRow(catalog, "1").label, "Testing");
+  for (const raw of ["testing", 99, "L103", undefined, null, ""]) assert.equal(namedRow(catalog, raw), null, String(raw));
+});
+
+// Investigation (role_id 0) relabelled "1", and another row "7": digits that
+// read as a role_id and are also a label.
+async function numericLabels() {
+  const f = await fixtures();
+  const last = f.catalog.rows.length - 1;
+  const relabel = (r) => (r.label === "Investigation" ? { ...r, label: "1" } : r.role_id === last ? { ...r, label: "7" } : r);
+  return {
+    catalog: { ...f.catalog, rows: f.catalog.rows.map(relabel) },
+    catalogAdmit: { ...f.catalogAdmit, authorities: f.catalogAdmit.authorities.map(relabel) },
+  };
+}
+
+test("claimedRow: digits are a role_id, and digits that are also another row's label name neither", async () => {
+  const { catalog } = await numericLabels();
+  assert.equal(claimedRow(catalog, 1).row.label, "Testing", "a number is a role_id, whatever the labels");
+  assert.deepEqual(claimedRow(catalog, "1"), { row: null, claimed: 1, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row });
+  assert.deepEqual(claimedRow(catalog, "7"), { row: null, claimed: 7, reason: AUTHORITY_MISMATCH_REASON.ambiguous_row }, "no row 7, but a row labelled 7");
+  assert.equal(claimedRow(catalog, "0").row.label, "1", "role_id 0, which no other row is labelled");
+  assert.equal(claimedRow(catalog, "Testing").row.label, "Testing");
+  assert.equal(namedRow(catalog, "1"), null);
+  const { catalog: plain } = await fixtures();
+  assert.equal(claimedRow(plain, "1").row.label, "Testing", "no label reads as digits: the role_id as before");
+  assert.equal(claimedRow(plain, "99").reason, AUTHORITY_MISMATCH_REASON.out_of_range);
+});
+
+test("resolveRunAuthority: an ambiguous claim fail-closes as ambiguous_row, and the number binds its role_id", async () => {
+  const { catalog, catalogAdmit } = await numericLabels();
+  const leaseGet = leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE);
+  const ambiguous = resolveRunAuthority({ claimedRaw: "1", catalog, catalogAdmit, leaseGet });
+  assert.equal(ambiguous.mismatch.reason, AUTHORITY_MISMATCH_REASON.ambiguous_row);
+  assert.equal(ambiguous.derived_lease_id, "L102", "the narrowest ACTIVE minted, not the row either reading names");
+  const byNumber = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet });
+  assert.deepEqual([byNumber.mismatch, byNumber.derived_lease_id], [null, "L103"]);
 });
 
 test("Remediation ordinal is held: fail-closed, not minted", async () => {
@@ -232,7 +308,8 @@ test("minted decisions carry authored role_id", async () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));
   const broker = decideBroker({ catalog, jev });
-  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing");
+  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing,Research");
   assert.equal(broker.decisions.find((d) => d.label === "Investigation").role_id, 0);
   assert.equal(broker.decisions.find((d) => d.label === "Testing").role_id, 1);
+  assert.equal(broker.decisions.find((d) => d.label === "Research").role_id, 3);
 });

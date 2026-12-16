@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # s4 — session microVM
 
 Real Claude Code via the frontier, two turns (ReadOnly, then ExecuteLocal), with every tool call inside one Firecracker microVM per session and AXIS enforcing inside the guest (`SANDBOX_PROFILE=high_assurance`).

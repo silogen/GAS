@@ -10,16 +10,26 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { authorityConfigured, authorityDigest, loadAuthority } from "./authority_manifest.js";
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
-import { catalogSchemaVersion, defaultCatalogPath, loadCatalogFile } from "./catalog.js";
+import { catalogSchemaVersion, defaultCatalogPath, incomparableRows, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
-import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
+import { llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
-import { gasProfile } from "./profile_env.js";
+import { axisMode, executionMode, gasProfile } from "./profile_env.js";
 import { selectorUid } from "./selector_owner.js";
 
-export { gasProfile };
+export { axisMode, executionMode, gasProfile };
+
+function experimentReasons(env, check) {
+  if (!Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) return [];
+  try {
+    check(env);
+    return [];
+  } catch (e) {
+    return [e.message];
+  }
+}
 
 const require = createRequire(import.meta.url);
 
@@ -90,7 +100,7 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
     const catalog = loadCatalogFile(catalogPath);
     const authority = authorityConfigured(env) ? loadAuthority(env) : null;
     if (authority?.ok && authority.schema_version < catalogSchemaVersion(catalog)) {
-      // A process from before catalog version 2 accepts this manifest, and would drop what it does not know.
+      // A process from before the catalog's version accepts this manifest, and would drop or ignore what it does not know.
       const msg = `catalog schema_version ${catalogSchemaVersion(catalog)} needs an authority manifest at schema_version ${catalogSchemaVersion(catalog)}, not ${authority.schema_version}`;
       if (isProduction(env)) throw new Error(msg);
       log(msg);
@@ -103,6 +113,10 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
       log(msg);
       if (authorityConfigured(env)) return null;
     }
+    const pairs = incomparableRows(catalog);
+    if (pairs.length) {
+      log(`catalog rows the routing order cannot compare (a call with no row named between two of them, in one turn, must name one): ${pairs.map(([a, b]) => `${a} and ${b}`).join("; ")}`);
+    }
     return catalog;
   } catch (e) {
     if (isProduction(env)) throw e;
@@ -113,7 +127,7 @@ export function loadPinnedCatalog(env = process.env, { log = () => {}, path = nu
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-/** The prompt must stay on-box, the model must be the one that was measured, and LAYA must be there to cross-check. */
+/** The prompt must stay on-box, and the model must be the one that was measured. */
 function llmSelectorReasons(env) {
   const reasons = [];
   if (!String(env.AXIS_SELECTOR_MODEL || "").trim()) reasons.push("llm selector needs AXIS_SELECTOR_MODEL");
@@ -128,8 +142,6 @@ function llmSelectorReasons(env) {
   } catch {
     reasons.push(needUid);
   }
-  if (!crossCheckEnabled(env)) reasons.push("AXIS_SELECTOR_CROSSCHECK=off");
-  else if (!layaResolvable()) reasons.push("llm cross-check needs @receptron/laya");
   return reasons;
 }
 
@@ -181,6 +193,8 @@ export function selectorSetting(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[], selector: string }}
  */
 export function productionGuard(env = process.env) {
+  const experiment = experimentReasons(env, executionMode);
+  if (experiment.length) return { ok: false, reasons: experiment, selector: selectorSetting(env) };
   if (!isProduction(env)) {
     return { ok: true, reasons: [], selector: selectorSetting(env) || "dev" };
   }
@@ -246,6 +260,7 @@ const REMOVED_SETTINGS = {
   AXIS_SELECTOR: "GAS_SELECTOR picks the classifier",
   AXIS_SUBAGENT_TASK: "a sub-session classifies each of its own turns",
   LAYA: "set GAS_SELECTOR=laya to select LAYA",
+  AXIS_SELECTOR_CROSSCHECK: "the llm selector no longer cross-checks its pick; the catalog's approval rows bound what a prompt can reach",
 };
 
 export function removedSettingKeys() {
@@ -284,7 +299,7 @@ export function assertNoRemovedSettings(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[] }}
  */
 export function platformGuard(env = process.env, platform = process.platform) {
-  const reasons = [];
+  const reasons = experimentReasons(env, () => executionMode(env, platform));
   if (platform === "win32" && !String(env.SANDBOX_SOCKET || "").trim()) {
     reasons.push("Windows has no host AXIS; set SANDBOX_SOCKET to the session sandbox helper's pipe");
   }
@@ -321,6 +336,7 @@ export function assertPlatformReady(env = process.env, platform = process.platfo
 export function assertProductionReady(env = process.env) {
   const g = productionGuard(env);
   if (g.ok) return g;
+  if (Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE")) throw new Error(`refused to start: ${g.reasons.join("; ")}`);
   throw new Error(`GAS_PROFILE=production refused: ${g.reasons.join("; ")}`);
 }
 
@@ -330,6 +346,8 @@ export function assertProductionReady(env = process.env) {
  * @returns {{ ok: boolean, reasons: string[] }}
  */
 export function brokerProductionGuard(env = process.env) {
+  const experiment = experimentReasons(env, axisMode);
+  if (experiment.length) return { ok: false, reasons: experiment };
   if (!isProduction(env)) return { ok: true, reasons: [] };
   const reasons = ledgerReasons(env);
   if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);

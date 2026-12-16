@@ -327,7 +327,7 @@ echo "$s" > "$D/ds-list/summary.json"
 [ "$(q "$s" "($R)[3]?.ok && ($R)[3].text.includes(\"checked three\")")" = true ] && pass "ds-list: GAS's set is still at /skills beside it" || fail "ds-list: review $(q "$s" "($R)[3]")"
 [ "$(q "$s" "const t = ($R)[4]?.text ?? \"\"; t.includes(\"lint\") && t.includes(\"proj\") && !t.includes(\"stray\") && !t.includes(\"leaky\")")" = true ] \
   && pass "ds-list: the drive holds lint and proj only" || fail "ds-list: ls $(q "$s" "($R)[4]")"
-[ "$(q "$s" "const t = ($R)[5]?.text ?? \"\"; !t.includes(\"touch-exit=0\")")" = true ] \
+[ "$(q "$s" "const r = ($R)[5]; const t = r?.text ?? \"\"; Boolean(r?.ok) && /touch-exit=[1-9]/.test(t) && /Read-only file system/.test(t)")" = true ] \
   && pass "ds-list: the drive cannot be written: $(q "$s" "(($R)[5]?.text ?? \"\").replace(/\\s+/g, \" \").slice(0, 120)")" || fail "ds-list: touch $(q "$s" "($R)[5]")"
 [ "$(q "$s" "$IN_VM")" = true ] && pass "ds-list: the calls ran in the VM" || fail "ds-list: calls $(q "$s" 's.calls')"
 [ "$(q "$s" 's.taints.includes("project_skills")')" = true ] && pass "ds-list: the project skill nobody named tainted the session" || fail "ds-list: taints $(q "$s" 's.taints')"

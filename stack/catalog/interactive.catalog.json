@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "source": "interactive-catalog",
   "note": "The developer desk's catalog (install_service_accounts.sh --catalog interactive, the default of a fresh install). Changing, building and testing code in the workspace is ExecuteLocal with no approval: inside the sandbox WriteCapable grants nothing more, and nothing leaves the VM. Development also installs packages through the registry hop (install_packages; GAS_REGISTRY_HOP=auto turns it on for a catalog with a registry row), fetched on the host and checked by hash, installed in the sandbox with no network: Python packages from PyPI by the pinned pip into a .venv, and npm packages from the npm registry by the pinned Node into node_modules; neither syncs back. pytest, requests and their dependencies, and lodash (allow) install without asking; any other package, a source-only one, a .pth file or an install script goes to the approver. Research reads the same documentation sites as the production catalog's (web_fetch, on the host). Publish holds every push for approval, and every pull request (open_pull_request), from a branch under agent/ into the pinned ref. No Remediation row: applying a fix to production is deskside.catalog.json's, the catalog for unattended jobs. Policy-engine holds and taint apply as under any catalog. Publish names no repository; with a GitHub App the installer pins it (--publish-repo, --publish-repository-id, --publish-ref). approver: self lets the developer approve their own session's plans on these rows, up to the host's --self-approve; on Publish, their own push and pull request too, once the row names its repository and with --self-approve WriteCapable. A push or pull request from a tainted session, or a push a policy engine held, is someone else's.",
   "rows": [
@@ -8,8 +8,8 @@
       "label": "Investigation",
       "description": "Read or explain existing code, logs, tickets or text, without changing or running anything.",
       "envelope": "ReadOnly",
-      "authority_boundary": true,
       "approval": "allow",
+      "project": "local",
       "approver": "self",
       "egress": []
     },
@@ -18,8 +18,8 @@
       "label": "Development",
       "description": "Modify the project's files (code, tests, docs), or build it and run its tests.",
       "envelope": "ExecuteLocal",
-      "authority_boundary": true,
       "approval": "allow",
+      "project": "publish",
       "approver": "self",
       "egress": [
         {
@@ -72,8 +72,8 @@
       "label": "Research",
       "description": "Learn the background: external documentation, or how something is supposed to work.",
       "envelope": "ReadOnly",
-      "authority_boundary": false,
       "approval": "allow",
+      "project": "local",
       "approver": "self",
       "egress": [
         {
@@ -99,8 +99,8 @@
       "label": "Publish",
       "description": "Push commits to a remote git repository or branch.",
       "envelope": "WriteCapable",
-      "authority_boundary": true,
       "approval": "require_approval",
+      "project": "local",
       "approver": "self",
       "egress": [{ "audience": "github", "scopes": ["repo.push", "repo.pull_request"], "refs": "agent/*" }]
     }

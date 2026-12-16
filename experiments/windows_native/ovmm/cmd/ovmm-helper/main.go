@@ -105,6 +105,7 @@ func unavailable(f string, a ...any) error { return &apiError{"unavailable", fmt
 func main() {
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	fatal(guest.CheckMode())
 	dir, err := filepath.Abs(*imageDir)
 	fatal(err)
 	sid, err := currentUser()
@@ -240,8 +241,10 @@ func (h *helper) serve(conn net.Conn, low bool) {
 		Version int             `json:"version"`
 		Op      json.RawMessage `json:"op"`
 	}
-	if err := json.Unmarshal(line, &req); err != nil {
-		writeResponse(conn, nil, invalid("request: %v", err))
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if !json.Valid(line) || dec.Decode(&req) != nil {
+		writeResponse(conn, nil, invalid("invalid control request"))
 		return
 	}
 	if req.Version != protocolVersion {
@@ -287,6 +290,11 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 	var body map[string]any
 	var err error
 	switch op.Operation {
+	case "describe":
+		if err = strict(&op); err == nil {
+			body = map[string]any{"kind": "described", "helper": map[string]any{
+				"axis_mode": guest.AxisMode, "backend": "openvmm", "assurance": "high", "image": h.digests}}
+		}
 	case "create":
 		var r struct {
 			Operation string     `json:"operation"`
@@ -302,6 +310,16 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 		}
 		if err = strict(&r); err == nil {
 			body, err = h.exec(r.Spec)
+		}
+	case "release_lease":
+		var r struct {
+			Operation string `json:"operation"`
+			SandboxID string `json:"sandbox_id"`
+			LeaseID   string `json:"lease_id"`
+			AxisMode  string `json:"axis_mode"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.releaseLease(r.SandboxID, r.LeaseID, r.AxisMode)
 		}
 	case "import":
 		var r struct {
@@ -335,6 +353,9 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 			}
 		}
 	case "list":
+		if err = strict(&op); err != nil {
+			break
+		}
 		h.mu.Lock()
 		handles := []any{}
 		for _, s := range h.sandboxes {
@@ -361,6 +382,7 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 
 type createSpec struct {
 	SessionID string `json:"session_id"`
+	AxisMode  string `json:"axis_mode"`
 	Lease     *struct {
 		LeaseID    string  `json:"lease_id"`
 		CampaignID *string `json:"campaign_id,omitempty"`
@@ -372,6 +394,8 @@ type createSpec struct {
 
 type execSpec struct {
 	SandboxID string            `json:"sandbox_id"`
+	LeaseID   string            `json:"lease_id"`
+	AxisMode  string            `json:"axis_mode"`
 	Argv      []string          `json:"argv"`
 	Cwd       *string           `json:"cwd"`
 	Env       map[string]string `json:"env"`
@@ -401,6 +425,9 @@ type harnessSpec struct {
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}$`)
 
 func (h *helper) create(spec createSpec) (map[string]any, error) {
+	if spec.AxisMode != guest.AxisMode {
+		return nil, invalid("OpenVMM requires axis_mode=per_call")
+	}
 	if !idPattern.MatchString(spec.SessionID) {
 		return nil, invalid("session_id must be 1..=128 of [A-Za-z0-9._:-]")
 	}
@@ -438,6 +465,7 @@ func (h *helper) create(spec createSpec) (map[string]any, error) {
 	}
 	handle := map[string]any{
 		"sandbox_id": id, "session_id": spec.SessionID, "backend": "openvmm", "assurance": "high",
+		"axis_mode": spec.AxisMode, "helper_axis_mode": guest.AxisMode, "runner_axis_mode": g.AxisMode,
 		// Windows has no uid; ownership is the pipe ACL plus the peer SID check.
 		"owner_uid": 0, "created_at_ms": time.Now().UnixMilli(), "boot_ms": time.Since(started).Milliseconds(),
 		"image":       h.digests,
@@ -496,6 +524,9 @@ func (h *helper) get(id string) (*sandbox, error) {
 }
 
 func (h *helper) exec(spec execSpec) (map[string]any, error) {
+	if spec.AxisMode != guest.AxisMode || !idPattern.MatchString(spec.LeaseID) {
+		return nil, invalid("exec requires axis_mode=per_call and an explicit lease_id")
+	}
 	s, err := h.get(spec.SandboxID)
 	if err != nil {
 		return nil, err
@@ -510,6 +541,8 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.tree.Lock()
+	defer s.tree.Unlock()
 	if h.broker != "" {
 		if spec.Receipt == nil {
 			return nil, rejected("exec without a broker receipt")
@@ -517,28 +550,21 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		if spec.Policy == "" {
 			return nil, rejected("a receipted exec carries the policy it runs under")
 		}
-		// A receipted exec runs in one lease's directory, named by the lease
-		// id the broker checks the receipt against (helper.rs receipt_lease).
-		if spec.Cwd == nil {
+		if spec.Cwd == nil || *spec.Cwd != spec.LeaseID {
 			return nil, rejected("a receipted exec runs in its lease directory")
 		}
-		if !idPattern.MatchString(*spec.Cwd) {
-			return nil, rejected("cwd %q is not a lease directory", *spec.Cwd)
-		}
 		if err := h.redeem("receipt.redeem", broker.Redeem{CommandID: *spec.Receipt, Session: s.session(),
-			LeaseID: *spec.Cwd, PolicySHA256: broker.PolicyDigest(spec.Policy)}); err != nil {
+			LeaseID: spec.LeaseID, PolicySHA256: broker.PolicyDigest(spec.Policy), ArgvSHA256: broker.ExecDigest(spec.Argv)}); err != nil {
 			return nil, err
 		}
 	}
 	started := time.Now()
-	out, err := s.g.Exec(spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
-	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": false,
+	out, err := s.g.Exec(spec.LeaseID, spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
+	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": out.TimedOut, "execution": out.Execution,
 		"degraded": nonNil(out.Degraded), "duration_ms": time.Since(started).Milliseconds(), "reported_by": "sandbox"}
 	var re *guest.RunnerError
 	switch {
 	case err == nil:
-	case errors.As(err, &re) && re.Kind == "timed_out":
-		result["exit_code"], result["stdout"], result["stderr"], result["timed_out"] = -1, "", re.Message, true
 	case errors.As(err, &re) && re.Kind == "invalid_request":
 		return nil, invalid("%s", re.Message)
 	// The call's own doing: its output, its spawn, or limits the runner will
@@ -550,6 +576,22 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		return nil, unavailable("runner: %v", err)
 	}
 	return map[string]any{"kind": "executed", "result": result}, nil
+}
+
+func (h *helper) releaseLease(id, leaseID, mode string) (map[string]any, error) {
+	if mode != guest.AxisMode || !idPattern.MatchString(leaseID) {
+		return nil, invalid("release requires axis_mode=per_call and an explicit lease_id")
+	}
+	s, err := h.get(id)
+	if err != nil {
+		return nil, err
+	}
+	s.tree.Lock()
+	defer s.tree.Unlock()
+	if err := s.g.ReleaseLease(leaseID); err != nil {
+		return nil, unavailable("runner: %v", err)
+	}
+	return map[string]any{"kind": "lease_released", "lease_id": leaseID, "axis_mode": mode}, nil
 }
 
 // startHarness checks a start as helper.rs start_harness does and passes it

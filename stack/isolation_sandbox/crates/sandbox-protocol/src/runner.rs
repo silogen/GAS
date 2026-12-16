@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::TtySize;
+use crate::{AxisMode, ExecutionReport, TtySize};
 
 /// The helper refuses a runner whose hello or template report carries
 /// another version, so a guest image and a helper built apart fail before a
 /// session is served, never mid-session. Version 2: `ExportReady` carries
-/// the archive's sha256.
-pub const RUNNER_PROTOCOL_VERSION: u16 = 2;
+/// the archive's sha256. Version 3: mandatory mode, lease and release.
+pub const RUNNER_PROTOCOL_VERSION: u16 = 3;
 
 /// Guest port the runner dials on the host (vsock CID 2). `guest/sandbox-init`
 /// passes the same port to the runner.
@@ -102,6 +102,7 @@ pub struct CallLimits {
 #[serde(deny_unknown_fields)]
 pub struct RunnerHello {
     pub version: u16,
+    pub axis_mode: AxisMode,
     pub token: String,
     pub enforcement: EnforcementReport,
 }
@@ -114,6 +115,7 @@ pub struct RunnerHello {
 #[serde(deny_unknown_fields)]
 pub struct RunnerTemplateReady {
     pub version: u16,
+    pub axis_mode: AxisMode,
     pub template_ready: bool,
 }
 
@@ -123,6 +125,8 @@ pub enum RunnerRequest {
     Exec {
         version: u16,
         request_id: String,
+        lease_id: String,
+        axis_mode: AxisMode,
         argv: Vec<String>,
         cwd: String,
         env: BTreeMap<String, String>,
@@ -138,6 +142,12 @@ pub enum RunnerRequest {
         /// shows at the same path, which AXIS takes as `{workspace}`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stable_path: bool,
+    },
+    ReleaseLease {
+        version: u16,
+        request_id: String,
+        lease_id: String,
+        axis_mode: AxisMode,
     },
     /// Stream the workspace (or `path`, a directory relative to it) back as
     /// a tar archive of at most `max_bytes`.
@@ -333,6 +343,7 @@ impl RunnerRequest {
     pub const fn version(&self) -> u16 {
         match self {
             Self::Exec { version, .. }
+            | Self::ReleaseLease { version, .. }
             | Self::Export { version, .. }
             | Self::Import { version, .. }
             | Self::Shutdown { version, .. }
@@ -351,6 +362,7 @@ impl RunnerRequest {
     pub fn request_id(&self) -> &str {
         match self {
             Self::Exec { request_id, .. }
+            | Self::ReleaseLease { request_id, .. }
             | Self::Export { request_id, .. }
             | Self::Import { request_id, .. }
             | Self::Shutdown { request_id, .. }
@@ -475,11 +487,19 @@ pub enum RunnerResponse {
     Executed {
         version: u16,
         request_id: String,
+        execution: ExecutionReport,
+        timed_out: bool,
         exit_code: i32,
         stdout: String,
         stderr: String,
         degraded: Vec<String>,
         duration_ms: u64,
+    },
+    LeaseReleased {
+        version: u16,
+        request_id: String,
+        lease_id: String,
+        axis_mode: AxisMode,
     },
     ExportReady {
         version: u16,
@@ -558,6 +578,7 @@ impl RunnerResponse {
     pub fn request_id(&self) -> &str {
         match self {
             Self::Executed { request_id, .. }
+            | Self::LeaseReleased { request_id, .. }
             | Self::ExportReady { request_id, .. }
             | Self::Imported { request_id, .. }
             | Self::Shutdown { request_id, .. }
@@ -581,14 +602,14 @@ mod tests {
     #[test]
     fn rejects_unknown_fields() {
         let unknown = r#"{"operation":"shutdown","version":1,"request_id":"r1","extra":true}"#;
-        let image = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,"image":"latest"}"#;
+        let image = r#"{"operation":"exec","version":1,"request_id":"r1","axis_mode":"per_call","lease_id":"L1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,"image":"latest"}"#;
         assert!(serde_json::from_str::<RunnerRequest>(unknown).is_err());
         assert!(serde_json::from_str::<RunnerRequest>(image).is_err());
     }
 
     #[test]
     fn exec_carries_limits_only_when_set_and_refuses_unknown_ones() {
-        let limited = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,
+        let limited = r#"{"operation":"exec","version":1,"request_id":"r1","axis_mode":"per_call","lease_id":"L1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,
             "limits":{"tasks":256,"memory_mb":8192,"cpu_millis":4000}}"#;
         let RunnerRequest::Exec { limits, .. } = serde_json::from_str(limited).unwrap() else {
             panic!("expected exec");
@@ -604,10 +625,12 @@ mod tests {
         let unknown = limited.replace(r#""cpu_millis":4000"#, r#""cpu_millis":4000,"devices":["/dev/kfd"]"#);
         assert!(serde_json::from_str::<RunnerRequest>(&unknown).is_err());
 
-        // A call without limits serializes as before, so a runner that predates them still parses it.
+        // A call without limits still omits that field.
         let plain = RunnerRequest::Exec {
             version: 1,
             request_id: "r2".into(),
+            axis_mode: AxisMode::PerCall,
+            lease_id: "L1".into(),
             argv: vec!["true".into()],
             cwd: "/work/session".into(),
             env: BTreeMap::new(),
@@ -621,7 +644,7 @@ mod tests {
 
     #[test]
     fn exec_carries_stable_path_only_when_set() {
-        let plain = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session/L1","env":{},"timeout_ms":1000}"#;
+        let plain = r#"{"operation":"exec","version":1,"request_id":"r1","axis_mode":"per_call","lease_id":"L1","argv":["true"],"cwd":"/work/session/L1","env":{},"timeout_ms":1000}"#;
         let RunnerRequest::Exec { stable_path, .. } = serde_json::from_str(plain).unwrap() else {
             panic!("expected exec");
         };
@@ -633,11 +656,11 @@ mod tests {
         };
         assert!(*stable_path);
         assert!(serde_json::to_string(&parsed).unwrap().contains(r#""stable_path":true"#));
-        // Unset, the field is left out, so a runner that predates it still parses the call.
-        let RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, .. } = parsed else {
+        // Unset, the field is left out.
+        let RunnerRequest::Exec { version, request_id, axis_mode, lease_id, argv, cwd, env, timeout_ms, policy, limits, .. } = parsed else {
             unreachable!()
         };
-        let unset = RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, stable_path: false };
+        let unset = RunnerRequest::Exec { version, request_id, axis_mode, lease_id, argv, cwd, env, timeout_ms, policy, limits, stable_path: false };
         assert!(!serde_json::to_string(&unset).unwrap().contains("stable_path"));
     }
 
@@ -658,7 +681,7 @@ mod tests {
 
     #[test]
     fn hello_rejects_unknown_fields() {
-        let hello = r#"{"version":1,"token":"t","enforcement":{"probed":true,"canary_blocked":true,"degraded":[],"axis_sha256":"a","policy_sha256":"p"},"sandbox":"x"}"#;
+        let hello = r#"{"version":1,"axis_mode":"per_call","token":"t","enforcement":{"probed":true,"canary_blocked":true,"degraded":[],"axis_sha256":"a","policy_sha256":"p"},"sandbox":"x"}"#;
         assert!(serde_json::from_str::<RunnerHello>(hello).is_err());
     }
 

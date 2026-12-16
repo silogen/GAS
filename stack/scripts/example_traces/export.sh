@@ -79,7 +79,7 @@ PY
     python3 "$HERE/dc_join.py" "$p/events.ndjson" "$p/hook_events.ndjson" --md > "$p/joined.md"
   fi
   [ -f "$d/run.log" ] && sed "1s/^== $name\$/== $pname/" "$d/run.log" > "$p/run.log"
-  [ -f "$HERE/scenarios/$name.md" ] && sed -E "1s/^# [sd][0-9]+ /# ${pname%%-*} /" "$HERE/scenarios/$name.md" > "$p/README.md"
+  [ -f "$HERE/scenarios/$name.md" ] && sed -E "0,/^# [sd][0-9]+ /s//# ${pname%%-*} /" "$HERE/scenarios/$name.md" > "$p/README.md"
   echo "$pname: $(wc -l < "$p/events.ndjson") events$([ -f "$p/hook_events.ndjson" ] && echo ", $(wc -l < "$p/hook_events.ndjson") hook events")"
 done
 python3 - "$HERE/scenarios/INDEX.md" "$PKG/.names" > "$PKG/README.md" <<'PY'

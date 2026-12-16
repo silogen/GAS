@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Catalog + selector scores → mint | fold | require_approval.
+// Catalog + selector scores → mint | require_approval.
 // Jev never authors envelopes. Selector scores are not a grant.
 
 import { catalogByLabel, normalizeAxis, normalizeEgress } from "./catalog.js";
@@ -126,26 +126,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
         axis: normalizeAxis(row.axis),
-        authority_boundary: row.authority_boundary === true,
         reason: "catalog_require_approval",
-        role_id: row.role_id,
-      });
-      continue;
-    }
-
-    if (row.authority_boundary !== true) {
-      decisions.push({
-        label,
-        noul,
-        selected: true,
-        action: "fold",
-        mint: false,
-        envelope: row.envelope,
-        egress: normalizeEgress(row.egress),
-        axis: normalizeAxis(row.axis),
-        authority_boundary: false,
-        fold_to: "parent",
-        reason: "no_authority_boundary",
         role_id: row.role_id,
       });
       continue;
@@ -161,7 +142,6 @@ export function decideBroker({ catalog, jev, consult = null }) {
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
         axis: normalizeAxis(row.axis),
-        authority_boundary: true,
         reason: "consult_confirm",
         role_id: row.role_id,
       });
@@ -177,7 +157,6 @@ export function decideBroker({ catalog, jev, consult = null }) {
       envelope: row.envelope,
       egress: normalizeEgress(row.egress),
       axis: normalizeAxis(row.axis),
-      authority_boundary: true,
       reason: "catalog_allow",
       role_id: row.role_id,
     });
@@ -199,6 +178,9 @@ export const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
  *  as the row it names, not dropped to ReadOnly. A veto, a confirmed or
  *  narrowed pick, and a pick of a ReadOnly row are returned as they came. */
 export function holdUnconfirmed(decided, catalog, crossCheck) {
+  if (Array.isArray(crossCheck?.rows)) {
+    return crossCheck.rows.reduce((result, check) => holdUnconfirmed(result, catalog, check), decided);
+  }
   if (decided?.outcome !== "decide" || !crossCheck?.label || crossCheck.granted) return decided;
   const row = catalogByLabel(catalog).get(crossCheck.label);
   if (!row || (ENVELOPE_RANK[row.envelope] ?? 0) <= ENVELOPE_RANK.ReadOnly) return decided;
@@ -211,7 +193,6 @@ export function holdUnconfirmed(decided, catalog, crossCheck) {
     envelope: row.envelope,
     egress: normalizeEgress(row.egress),
     axis: normalizeAxis(row.axis),
-    authority_boundary: row.authority_boundary === true,
     reason: "cross_check_unconfirmed",
     role_id: row.role_id,
   };
@@ -276,6 +257,19 @@ export function capMintToEnvelope(decisions, maxEnvelope) {
   });
 }
 
+/** Under plan first a turn's siblings hold no more than its own lease may
+ *  (gateway turnSource): `cap`, with egress only when `cap` is WriteCapable.
+ *  The decision for the row `own` (the turn lease's) is not a sibling's. */
+export function capMintForPlan(decisions, cap, own = null) {
+  if (!cap || !Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) => {
+    if (!d?.mint || (own && d.label === own)) return d;
+    const egress = Array.isArray(d.egress) ? d.egress : [];
+    if (envelopeWithin(cap, d.envelope) && (cap === "WriteCapable" || egress.length === 0)) return d;
+    return { ...d, mint: false, action: "skip", reason: "plan_first" };
+  });
+}
+
 /** A session tainted by untrusted content (shared/ingress.js) mints no catalog
  *  child with egress or wider than ExecuteLocal, but for a row whose only
  *  egress is a registry: that one is minted with its claim narrowed to the
@@ -327,8 +321,8 @@ export function turnGrantFromCatalog(catalog, { envelope = null, egress = [], ca
 /**
  * The broker's grant for catalog children, from its own catalog. A mint
  * decision gets its row's envelope, and the row's egress and AXIS capabilities
- * it asks for. A label the catalog lacks or a row without its own authority
- * boundary is not minted, nor is a row needing approval unless `approved(d)`
+ * it asks for. A label the catalog lacks is not minted, nor is a row needing
+ * approval unless `approved(d)`
  * says the broker holds an approval for that label. Decisions come over the
  * gateway's socket, so an "approved" reason on one is only the gateway's claim.
  */
@@ -339,9 +333,6 @@ export function childGrantsFromCatalog(catalog, decisions, { approved = () => fa
     if (!d?.mint) return d;
     const row = rows.get(d.label);
     if (!row) return { ...d, mint: false, action: "skip", reason: "unknown_catalog_row" };
-    if (row.authority_boundary !== true) {
-      return { ...d, mint: false, action: "fold", reason: "no_authority_boundary" };
-    }
     if (row.approval === "require_approval" && !approved(d)) {
       return { ...d, mint: false, action: "require_approval", reason: "catalog_require_approval" };
     }
@@ -349,7 +340,6 @@ export function childGrantsFromCatalog(catalog, decisions, { approved = () => fa
       ...d,
       role_id: row.role_id,
       envelope: row.envelope,
-      authority_boundary: true,
       egress: requested(normalizeEgress(row.egress), d.egress, normalizeEgress),
       axis: requested(normalizeAxis(row.axis), d.axis, normalizeAxis),
     };
@@ -400,8 +390,4 @@ export function heldLabels(result) {
   return result.decisions
     .filter((d) => d.action === "require_approval")
     .map((d) => d.label);
-}
-
-export function foldedLabels(result) {
-  return result.decisions.filter((d) => d.action === "fold").map((d) => d.label);
 }

@@ -26,12 +26,12 @@
 //           time REAL, event TEXT, session TEXT,
 //           campaign_id TEXT, lease_id TEXT, data TEXT)
 //           — EVENTS chain. prev_hash is sha256 of data, not of the columns.
-//             campaign_id/lease_id are a convenience index copied from JSON.
+//             campaign_id/lease_id are a convenience index taken from JSON.
 //             Verification and attestation MUST re-read data, never the columns.
 //             Open migrates NULL columns from json_extract(data) once; it does
 //             not rewrite data, so the chain is unaffected.
 //   leases — STATE snapshot (D3); campaign_id = root, derived at mint
-//   lease_commands — apply-once; campaign_id copied from the lease row
+//   lease_commands — apply-once; campaign_id taken from the lease row
 //   authority_history — authority chain; own prev_hash; campaign_id join column
 //     (data is evidence; the column is not in the chain)
 //   envelopes (writer_lease_id, name) — M1 declared share; campaign_id of writer
@@ -252,6 +252,7 @@ function migrateApprovals(db) {
   // Whether the session's own developer approved it (requester), or an approver.
   const cols = new Set(db.prepare("PRAGMA table_info(approvals)").all().map((c) => c.name));
   if (!cols.has("approver_role")) db.exec("ALTER TABLE approvals ADD COLUMN approver_role TEXT");
+  if (!cols.has("grant_id")) db.exec("ALTER TABLE approvals ADD COLUMN grant_id TEXT");
   // A pull request approval: {repo, base, head, digest}, spent once (used_at).
   if (!cols.has("pull_request")) db.exec("ALTER TABLE approvals ADD COLUMN pull_request TEXT");
 }
@@ -579,13 +580,14 @@ export class SqliteSink {
         this.#db
           .prepare(
             `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
-               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request)
+               approver_uid, approver_source, approver_role, decided_at, recorded_at, expires_at, pull_request, grant_id)
              VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
-               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request)`,
+               @approver_uid, @approver_source, @approver_role, @decided_at, @recorded_at, @expires_at, @pull_request, @grant_id)`,
           )
           .run({
             ...row,
             approver_role: row.approver_role ?? null,
+            grant_id: row.grant_id ?? null,
             labels: JSON.stringify(row.labels ?? []),
             pull_request: row.pull_request ? JSON.stringify(row.pull_request) : null,
           });
@@ -599,6 +601,7 @@ export class SqliteSink {
           envelope: row.envelope,
           category: row.category,
           labels: row.labels ?? [],
+          grant_id: row.grant_id ?? null,
           approver: row.approver,
           approver_uid: row.approver_uid,
           approver_source: row.approver_source,

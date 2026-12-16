@@ -11,6 +11,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -123,6 +124,7 @@ function mintSubagent(gw, turn) {
 function fakeVm() {
   const started = [];
   const info = {
+    ...perCallPin,
     sandbox_id: "sbx-vm",
     backend: process.platform === "win32" ? "openvmm" : "firecracker",
     assurance: "high",
@@ -130,14 +132,15 @@ function fakeVm() {
     enforcing: true,
   };
   const create = async () => ({
-    handle: { sandbox_id: info.sandbox_id },
+    handle: { ...perCallPin, sandbox_id: info.sandbox_id },
     bindInfo: () => info,
     importPath: async () => {},
     startHarness: async (spec) => {
       started.push(spec);
       return { pid: 9, uid: 10000, waited: false, exit_code: null, stdout: "", stderr: "" };
     },
-    exec: async () => ({ code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false }),
+    exec: async ({ leaseId, policy }) => ({ ...perCallEvidence(leaseId, policy), code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false }),
+    releaseLease: async () => {},
     syncBack: async () => ({ files: 0, bytes: 0, skipped: [] }),
     close: async () => {},
   });

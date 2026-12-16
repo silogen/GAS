@@ -65,7 +65,7 @@ const viewNames = async () => {
   const line = (await probe("view")).split("\n").find((l) => l.startsWith(`names in ${P}\t`)) ?? "";
   return line.split("\t")[1] ?? "";
 };
-const tool = (command) => sandbox.exec({ command, cwd: "L1", timeoutMs: 20_000 });
+const tool = (command) => sandbox.exec({ command, leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
 const changed = (scan) => Object.fromEntries(scan.changes.map((c) => [c.path, c]));
 const irregular = (scan) => Object.fromEntries(scan.irregular.map((i) => [i.path, i.kind]));
 const refusedWith = async (call) => {

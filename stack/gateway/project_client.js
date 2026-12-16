@@ -245,7 +245,7 @@ export async function pull(door, checkout, { env = process.env, reported = new S
     guard: guardedDirs(checkout, rules.hooks ? [rules.hooks] : []),
     held: rules.held,
     stay,
-    fetch: (rels, onFile, onGone) => fetchProjectFiles(door, rels, onFile, onGone),
+    fetch: (rels, onFile, onGone) => fetchProjectFiles(door, rels, onFile, onGone, { generation: head.generation }),
   });
   saveBaseline(checkout, { root: head.root, files: done.baseline }, env);
   const fresh = done.conflicts.filter((c) => !reported.has(told(c)));

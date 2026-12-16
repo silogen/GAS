@@ -175,7 +175,7 @@ const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
  * The regular files below `root`, never following a link: Map rel -> { sha256,
  * size, exec }. `keep(rel, isDir)` decides what is walked (default: all);
  * `skipTop` names top-level entries left out. Links and special files go to
- * `skipped`. With `facts: false` nothing is read: { size, exec, mtimeMs, ino }.
+ * `skipped`. With `facts: false` nothing is read: { size, exec, mtimeMs, ctimeMs, ino }.
  */
 export function scanTree(root, { keep = () => true, skipTop = [], facts = true } = {}) {
   const files = new Map();
@@ -201,7 +201,7 @@ export function scanTree(root, { keep = () => true, skipTop = [], facts = true }
         if (!keep(child, false)) continue;
         const f = facts
           ? fileFacts(join(root, child))
-          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ino: st.ino };
+          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
         if (f) files.set(child, f);
       } else {
         skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
@@ -267,7 +267,7 @@ export async function scanTreeAsync(root, { keep = () => true, skipTop = [], fac
         if (!keep(child, false)) continue;
         const f = facts
           ? await fileFactsAsync(join(root, child))
-          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ino: st.ino };
+          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
         if (f) files.set(child, f);
       } else {
         skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
@@ -311,10 +311,11 @@ async function put(out, chunk) {
  * Writes the files `rels` below `root` to `out` as frames, then the end frame.
  * A file that is gone, or is no longer a regular file, goes as { path, gone:
  * true }. `content` (rel -> Buffer) sends those bytes in place of the file's.
- * Returns { files, bytes, sent } where sent (rel -> { size, sha256 }) is what
+ * `from` (rel -> { path, exec }) reads each file at `path`, sent with `exec`,
+ * in place of below `root`. Returns { files, bytes, sent } where sent (rel -> { size, sha256 }) is what
  * went, as a scanTree map. Does not end `out`.
  */
-export async function writeFrames(out, root, rels, { content = null } = {}) {
+export async function writeFrames(out, root, rels, { content = null, from = null } = {}) {
   let files = 0;
   let bytes = 0;
   const sent = new Map();
@@ -334,10 +335,11 @@ export async function writeFrames(out, root, rels, { content = null } = {}) {
     }
     let fd = null;
     try {
-      fd = openSync(join(root, rel), constants.O_RDONLY | NOFOLLOW);
+      const src = from ? from(rel) : { path: join(root, rel), exec: null };
+      fd = openSync(src.path, constants.O_RDONLY | NOFOLLOW);
       const st = fstatSync(fd);
       if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "EINVAL" });
-      await put(out, `${JSON.stringify({ path: rel, size: st.size, exec: (st.mode & 0o100) !== 0 })}\n`);
+      await put(out, `${JSON.stringify({ path: rel, size: st.size, exec: src.exec ?? (st.mode & 0o100) !== 0 })}\n`);
       const hash = createHash("sha256");
       let left = st.size;
       while (left > 0) {

@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join, parse as parsePath, resolve } from "node:path";
 
+import { liveLease } from "../broker/checks.js";
 import { isLockfileOnly } from "../shared/ingress.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import { openRepository, pinPath, pinWork, readPin } from "../shared/project_memory.js";
@@ -58,6 +59,19 @@ export const registryRestoreOn = (env = {}) => String(env.GAS_REGISTRY_RESTORE ?
  *  prebuilt binaries it used, which the rebuild must find the same. Null
  *  when nothing was. */
 export function restoreArgs(rec) {
+  const args = installArgs(rec);
+  return args && rec.route?.by === "named" && rec.route.label ? { ...args, authority: rec.route.label } : args;
+}
+
+// Why an install was not routed to a lease (shared/route.js), for its ecosystem.
+const ROUTE_REFUSALS = {
+  name_a_row: (eco) => `more than one lease of this turn carries a registry route for ${eco} and none is the least privileged; name one with authority`,
+  unknown_row: () => "authority names no row of this catalog",
+  ambiguous_row: () => "authority reads as a role_id and is another row's label; give the role_id as a number, or the label of the row you mean",
+  row_not_held: (eco) => `this turn holds no lease for that row that carries a registry route for ${eco}`,
+};
+
+function installArgs(rec) {
   if (rec?.decision !== "installed") return null;
   const binaries = rec.ecosystem === "npm" && Array.isArray(rec.npm?.prebuilt) ? { prebuilt: rec.npm.prebuilt } : {};
   if (rec.kind === "lockfile") return typeof rec.lockfile === "string" ? { lockfile: rec.lockfile, environment: rec.environment, ...binaries } : null;
@@ -144,6 +158,7 @@ export function createRegistryTool({
   requester = () => null,
   runTool,
   fresh = () => false,
+  route = null,
   fetchImpl = undefined,
   log = () => {},
 }) {
@@ -201,15 +216,27 @@ export function createRegistryTool({
   const live = (lease) =>
     Boolean(lease) && lease.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
 
-  /** A live lease of this turn with a registry claim for `ecosystem` (the turn's own, or one of its catalog leases): { leaseId, claim }, or null. */
-  function registryLease(ecosystem = null) {
+  const claimOf = (lease, ecosystem) =>
+    (Array.isArray(lease?.egress) ? lease.egress : []).find(
+      (e) => e?.audience === "registry" && (ecosystem === null || (e.ecosystem ?? "pypi") === ecosystem),
+    );
+
+  /** A live lease of this turn with a registry claim for `ecosystem` (the
+   *  turn's own, or one of its catalog leases): with `route`
+   *  (shared/route.js), that of the row `authority` names, else the least
+   *  privileged. { leaseId, claim, route }, null, or { refused } when no
+   *  lease is below the others or `authority` names no row that holds one. */
+  function registryLease(ecosystem = null, authority = undefined) {
+    if (route) {
+      const r = route((c) => (live(c.lease) ? claimOf(c.lease, ecosystem) : null), authority);
+      if (!r || r.refused) return r;
+      return { leaseId: r.lease_id, claim: r.item, route: r.route };
+    }
     const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id)];
     for (const id of ids) {
       const lease = id ? sink.leases?.()?.get?.(id) : null;
       if (!live(lease)) continue;
-      const claim = (Array.isArray(lease.egress) ? lease.egress : []).find(
-        (e) => e?.audience === "registry" && (ecosystem === null || (e.ecosystem ?? "pypi") === ecosystem),
-      );
+      const claim = claimOf(lease, ecosystem);
       if (claim) return { leaseId: id, claim };
     }
     return null;
@@ -378,10 +405,14 @@ export function createRegistryTool({
   /** The hop under the leases this turn holds: { text, record }, the record
    *  (as its done row) null when refused before the hop. A rebuild
    *  (`restore`) asks nobody and is marked so in the ledger. */
-  async function hop(args, harness, { restore = false } = {}) {
+  async function hop({ authority, ...args }, harness, { restore = false } = {}) {
     const mark = restore ? { restore: true } : {};
     const ecosystem = ecosystemOf(args);
-    const found = registryLease(ecosystem);
+    const found = registryLease(ecosystem, authority);
+    if (found?.refused) {
+      record({ stage: "done", ...mark, decision: "refused", reason: found.refused, ecosystem, tainted: Boolean(isTainted()) });
+      return { text: `[blocked] install_packages refused: ${ROUTE_REFUSALS[found.refused]?.(ecosystem) ?? found.refused}\n`, record: null };
+    }
     if (!found) {
       record({ stage: "done", ...mark, decision: "refused", reason: "no_registry_lease", ecosystem, tainted: Boolean(isTainted()) });
       return { text: `[blocked] install_packages refused: no lease this turn carries a registry route for ${ecosystem} (the catalog's ${ecosystem} registry row was not admitted for this request)\n`, record: null };
@@ -395,10 +426,20 @@ export function createRegistryTool({
       return { text, record: null };
     }
     const registry = found.claim;
-    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...mark };
+    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId, ...(found.route ? { route: found.route } : {}), ...mark };
     const done = (rec) => ({ stage: "done", ...where, ...(rec.kind === "lockfile" ? { lockfile: args.lockfile } : {}), ...rec });
     const { fetcher, index, quarantine } = toolsFor(registry);
     const run = (registry.ecosystem ?? "pypi") === "npm" ? runNpmHop : runRegistryHop;
+    // An approval can wait for minutes: a lease revoked or expired meanwhile,
+    // or any lease above it, stops the hop before it fetches and again before
+    // anything reaches the turn's workspace.
+    const stillLive = () => {
+      for (const id of new Set([found.leaseId, turn.leaseId])) {
+        if (!liveLease(sink, id, { now: Date.now() / 1000 }).ok) {
+          throw refuse("lease_revoked", "a lease this install runs under was revoked or expired while it waited, so nothing is fetched or delivered");
+        }
+      }
+    };
     const { files, prebuilt, ...request } = args;
     const out = await run(request, {
       ...(restore && request.packages ? { exact: files ?? null } : {}),
@@ -413,14 +454,16 @@ export function createRegistryTool({
       quarantine,
       consult,
       approve: restore ? async (request) => carried(request, registry) : (request) => approve(request, registry),
+      stillLive,
       receipt: async (summary) => {
+        stillLive();
         const id = randomUUID();
         if (!record({ stage: "receipt", receipt: id, ...where, ...summary })) {
           throw refuse("audit_unavailable", "the receipt could not be recorded, so nothing is fetched");
         }
         return { id };
       },
-      dropDir: (id) => ({ host: join(ensureLeaseWorkspace(stateRoot, turn.leaseId), "inbox", "registry", id), guest: `inbox/registry/${id}` }),
+      dropDir: (id) => (stillLive(), { host: join(ensureLeaseWorkspace(stateRoot, turn.leaseId), "inbox", "registry", id), guest: `inbox/registry/${id}` }),
       install: (command) => install(command, harness),
       record: (rec) => record(done(rec)),
     });
@@ -442,8 +485,15 @@ export function createRegistryTool({
     const leaseId = identity.turnLeaseId;
     if (!leaseId || tried.has(leaseId) || !fresh(leaseId)) return null;
     tried.add(leaseId);
-    // A turn that cannot install has nothing to rebuild into.
-    if (!registryLease() || !turnLease().leaseId) return null;
+    // A turn that cannot install has nothing to rebuild into. Each install
+    // is routed for its own ecosystem (and row, when it named one): one that
+    // cannot be routed is refused on its own and the others still run.
+    if (!turnLease().leaseId) return null;
+    const routable = (args) => {
+      const found = registryLease(ecosystemOf(args), args.authority);
+      return Boolean(found) && !found.refused;
+    };
+    if (![...installs.values()].some(routable)) return null;
     restoring = inHop
       .run(true, async () => {
         for (const args of [...installs.values()]) await hop(args, harness, { restore: true });

@@ -177,6 +177,43 @@ test("--publish-repo without --catalog pins the catalog the gateway runs: the in
   assert.match(r.stdout.trim(), /catalog[\\/]deskside\.catalog\.json$/, "the production catalog the gateway runs with none installed");
 });
 
+test("an installed catalog from before project is refused before --publish-* pins it, with advice that keeps it", { skip }, () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const fn = (name) => text.match(new RegExp(`^${name}\\(\\)\\{[\\s\\S]*?^\\}$`, "m"))?.[0];
+  assert.ok(fn("sign_cmd") && fn("legacy_catalog_advice"), "both are defined");
+  const check = text.indexOf('die "$(legacy_catalog_advice "$ETC/catalog.json" "$CRED")"');
+  const credKnown = text.indexOf("\n  CRED=0\n");
+  assert.ok(credKnown > 0 && check > credKnown, "after the App is known");
+  assert.ok(check < text.indexOf('if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]'), "before the pin, which would load it");
+  assert.match(text.slice(text.lastIndexOf("\nif ", check), check), /\[ -z "\$CATALOG" \] && \[ -s "\$ETC\/catalog\.json" \]/, "only the catalog the upgrade keeps");
+  const advice = (cred) =>
+    spawnSync("/bin/bash", ["-c", `set -euo pipefail; HALO_DIR=/h NODE=node STACK=/s\n${fn("sign_cmd")}\n${fn("legacy_catalog_advice")}\nlegacy_catalog_advice /etc/gas/catalog.json ${cred}`], { encoding: "utf8" });
+  for (const cred of [0, 1]) {
+    const r = advice(cred);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^\/etc\/gas\/catalog\.json is not a catalog this GAS loads/);
+    assert.match(r.stdout, /copy it, add "project" to each row of the copy/);
+    assert.match(r.stdout, /AXIS_CATALOG=<copy> node \/s\/scripts\/sign_authority_manifest\.mjs/, "the copy is the file signed");
+    assert.match(r.stdout, /re-run with --catalog <copy>/);
+    assert.ok(r.stdout.indexOf("--catalog <copy>") < r.stdout.indexOf("interactive|production"), "keeping the catalog is the advice; a shipped one comes after");
+  }
+  assert.match(advice(1).stdout, /keeps this desk's GitHub App destination; --catalog interactive\|production .* only with --publish-repo, --publish-repository-id and --publish-ref/);
+  assert.doesNotMatch(advice(0).stdout, /publish-repo/);
+});
+
+test("staging, on unless GAS_TURN_STAGING kept or given says off, is refused before any change under a catalog below schema_version 3", () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const setting = text.indexOf("staging_setting=\"$(extra_env_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')\"");
+  const check = text.indexOf('if [ "$staging_setting" != off ]; then');
+  assert.ok(setting > 0 && check > setting, "the installer checks it, unset or mistyped counting as on");
+  assert.ok(setting > text.indexOf('EXTRA_ENV=(${KEPT[@]+"${KEPT[@]}"} ${NEW_ENV[@]+"${NEW_ENV[@]}"})'), "read after the kept settings join the new ones");
+  assert.ok(check > text.indexOf('EXTRA_ENV=(${KEPT[@]+"${KEPT[@]}"} ${NEW_ENV[@]+"${NEW_ENV[@]}"})'), "after the kept settings join the new ones");
+  assert.ok(check < text.indexOf('say "accounts"'), "before any account or file is written");
+  const block = text.slice(check, text.indexOf("\nfi\n", check));
+  assert.match(block, /stagingCatalogRefusal\(loadCatalogFile\(process\.argv\[1\] \|\| defaultCatalogPath\(\)\)\)/, "the catalog the gateway would run: the kept or given one, else its own");
+  assert.match(block, /keep_pinned "\$kept_catalog"; die "staging \(GAS_TURN_STAGING, on unless --env GAS_TURN_STAGING=off\) needs a catalog at schema_version 3: [^\n]*re-run with --catalog <copy>[^\n]*or keep this catalog with --env GAS_TURN_STAGING=off"/);
+});
+
 test("a refusal asking for a signature over the pinned catalog keeps that catalog past the run", { skip }, () => {
   const text = readFileSync(INSTALL, "utf8");
   const keep = text.match(/^keep_pinned\(\)\{[\s\S]*?^\}$/m)?.[0];

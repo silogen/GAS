@@ -212,9 +212,9 @@ Guest `axis-channel guest-proxy` listens on `127.0.0.1:13400` and dials
 vsock CID 2 port `HARNESS_VSOCK_PORT` (10241). Helper `harness_forward`
 splices to the gateway unix HTTP socket when `harness_http_unix` is set. No
 HTTP parse. The helper terminating vsock is host-side governance TCB: it
-parses hostile bytes from inside the boundary. The dumb splice moved the
-parse to the gateway HTTP stack; it did not remove it. Splice tests hammer
-garbage, empty close, and a flood cap (`MAX_HARNESS_BYTES`). Standing fuzz
+parses hostile bytes from inside the boundary. The byte-for-byte splice moved the
+parse to the gateway HTTP stack; it did not remove it. Splice tests send
+malformed bytes, an empty close, and a flood cap (`MAX_HARNESS_BYTES`). Standing fuzz
 (`standing_fuzz_random_payloads_copy_exactly_upto_max`, both directions)
 is owned by `isolation_sandbox`.
 

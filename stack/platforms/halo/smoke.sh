@@ -29,6 +29,7 @@ export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"
 source "$HALO_DIR/env.sh"
+source "$HALO_DIR/netfs.sh"
 PORT="${SMOKE_PORT:-13470}"
 SCENARIOS="${SCENARIOS:-local router frontier}"
 OUT="$HALO_TOOLS/smoke/$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$OUT"
@@ -73,6 +74,7 @@ case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
         echo "DefenseClaw did not start; to smoke-test without it: GAS_POLICY_ENGINES=amd bash $0"
         exit 1
       fi
+      netfs_show_warnings "$out"
       DC_STARTED=1
     fi ;;
 esac

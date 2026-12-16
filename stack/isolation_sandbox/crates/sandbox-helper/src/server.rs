@@ -255,6 +255,10 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             .exec(caller, spec)
             .await
             .map(|result| ControlResult::Executed { result }),
+        ControlOperation::ReleaseLease { sandbox_id, lease_id, axis_mode } => helper
+            .release_lease(caller, &sandbox_id, &lease_id, axis_mode)
+            .await
+            .map(|()| ControlResult::LeaseReleased { lease_id, axis_mode }),
         ControlOperation::StartHarness { spec } => helper
             .start_harness(caller, spec)
             .await

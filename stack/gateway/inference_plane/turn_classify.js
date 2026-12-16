@@ -212,8 +212,7 @@ export function isTimeout(err) {
  * null: "timed_out", "unset", "empty" or "failed" (the classifier failed closed),
  * "consult_veto" (the prompt check vetoed it) or "no_row" (no row was
  * picked). A turn a ReadOnly row was picked for is not narrowed, nor is one
- * that asked for more (a held turn acts ReadOnly, and describeHold says why;
- * a pick the cross-check did not confirm is held).
+ * that asked for more (a held turn acts ReadOnly, and describeHold says why).
  */
 export function readOnlyWhy(cls) {
   if (!cls || cls.envelope !== "ReadOnly") return null;

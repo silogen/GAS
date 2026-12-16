@@ -9,6 +9,7 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { normalizeDestinations } from "./destinations.js";
 import { isNamedHuman } from "./effect_grant.js";
 import { parseSpecifiers, parseVersion } from "./registry/pep440.js";
 import { isValidName, normalizeName } from "./registry/requirements.js";
@@ -37,10 +38,34 @@ function catalogFullName(value) {
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
-/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
- *  and `limits`, and refuses a row field it does not know. */
-export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2]);
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "authority_boundary", "approval", "approver", "egress", "axis", "limits"]);
+/** A row's `project`: whether what its leases change in the project's files
+ *  may become part of the project (`publish`) or is undone after each call
+ *  (`local`). Every row says which; a ReadOnly row cannot publish. A reader
+ *  at schema_version 1 or 2 from before the field ignores it, so only a
+ *  catalog at STAGING_CATALOG_VERSION may have it enforced. */
+export const PROJECT_MODES = Object.freeze(["local", "publish"]);
+
+/** A catalog without schema_version is 1. Version 2 adds `approver`, `limits`,
+ *  `tools` and `destinations`, and refuses unknown fields. Version 3 is
+ *  version 2 whose rows' `project` is enforced, which a reader from before
+ *  refuses. */
+export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
+
+/** The catalog version GAS_TURN_STAGING=on needs: a row's `project` decides
+ *  whether its changes may reach the work's head. */
+export const STAGING_CATALOG_VERSION = 3;
+
+/** Why GAS_TURN_STAGING=on cannot run under `catalog`, or null. */
+export function stagingCatalogRefusal(catalog) {
+  if (!catalog) return "GAS_TURN_STAGING=on needs a catalog: a row's project decides whether its changes may reach the work's head";
+  const v = catalogSchemaVersion(catalog);
+  if (v >= STAGING_CATALOG_VERSION) return null;
+  return (
+    `GAS_TURN_STAGING=on needs a catalog at schema_version ${STAGING_CATALOG_VERSION}, not ${v}: ` +
+    `a GAS that reads schema_version ${v} ignores a row's project, which decides whether its changes may reach the work's head`
+  );
+}
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits", "tools", "destinations"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
 export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
@@ -722,6 +747,44 @@ export function normalizeAxis(raw) {
   return [...new Set(raw)].sort();
 }
 
+// <server>__<tool> as the gateway offers it (gateway/outside_mcp.js), or
+// <server>__* for every tool of that server. A server name has no "_".
+const ROW_TOOL = /^([a-z][a-z0-9-]{0,31})__(\*|[A-Za-z0-9_-]+)$/;
+const OFFERED_MAX = 64;
+
+/** A row's `tools`: the outside MCP tools a turn on that row may call, sorted
+ *  and unique; null when the row has none. Throws on any other shape. */
+export function normalizeRowTools(raw) {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw)) throw new Error("tools must be an array of <server>__<tool> or <server>__* names");
+  for (const name of raw) {
+    const ok = typeof name === "string" && ROW_TOOL.test(name) && (name.endsWith("__*") || name.length <= OFFERED_MAX);
+    if (!ok) throw new Error(`tools entry ${JSON.stringify(name)} is not <server>__<tool> or <server>__*`);
+  }
+  return [...new Set(raw)].sort();
+}
+
+/** Whether `catalog` scopes outside tools by row: once any row names
+ *  `tools`, a turn may call only the outside tools its own row names, and a
+ *  row without `tools` names none. A catalog where no row does leaves
+ *  outside tools to the turn's stamp alone, as before rows had them. */
+export function catalogScopesTools(catalog) {
+  return catalog?.denyTools === true || (Array.isArray(catalog?.rows) && catalog.rows.some((row) => Object.hasOwn(row ?? {}, "tools")));
+}
+
+/** Whether `row` names the offered outside tool `offered`. */
+export function rowGrantsTool(row, offered) {
+  let names;
+  try {
+    names = normalizeRowTools(row?.tools) ?? [];
+  } catch {
+    return false;
+  }
+  const m = typeof offered === "string" ? ROW_TOOL.exec(offered) : null;
+  if (!m || m[2] === "*" || offered.length > OFFERED_MAX) return false;
+  return names.includes(offered) || names.includes(`${m[1]}__*`);
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -882,13 +945,28 @@ export function assertHeldCatalogDests(catalog) {
   return catalog;
 }
 
+let authorityBoundaryWarned = false;
+
+/** `authority_boundary` is accepted and ignored: every row a turn needs gets a
+ *  lease of its own, so `false` no longer folds a row into its turn's lease.
+ *  Said once per process, however many catalogs carry it. */
+function warnAuthorityBoundary(row) {
+  if (authorityBoundaryWarned) return;
+  authorityBoundaryWarned = true;
+  console.error(
+    `[catalog] DEPRECATED: authority_boundary (first on row ${row.label}) is ignored and will be refused in a later release. ` +
+      "Every row a turn needs now gets a lease of its own; a row with authority_boundary: false is no longer folded into its turn's lease. " +
+      "Remove the field from the catalog.",
+  );
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
   }
   const version = catalogSchemaVersion(catalog);
   if (!CATALOG_SCHEMA_VERSIONS.includes(version)) {
-    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.join(" or ")}, not ${JSON.stringify(version)}`);
+    throw new Error(`catalog schema_version must be ${CATALOG_SCHEMA_VERSIONS.slice(0, -1).join(", ")} or ${CATALOG_SCHEMA_VERSIONS.at(-1)}, not ${JSON.stringify(version)}`);
   }
   const seen = new Set();
   const seenRole = new Set();
@@ -913,11 +991,18 @@ export function assertCatalog(catalog) {
     if (!row.envelope) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
-    if (typeof row.authority_boundary !== "boolean") {
-      throw new Error(`catalog ${row.label} needs authority_boundary`);
+    if (Object.hasOwn(row, "authority_boundary")) {
+      warnAuthorityBoundary(row);
+      delete row.authority_boundary;
     }
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
+    }
+    if (!PROJECT_MODES.includes(row.project)) {
+      throw new Error(`catalog ${row.label} project must be local|publish`);
+    }
+    if (row.project === "publish" && row.envelope === "ReadOnly") {
+      throw new Error(`catalog ${row.label} is ReadOnly, so its project cannot be publish`);
     }
     row.egress = normalizeEgress(row.egress);
     assertRowApprover(row, version);
@@ -928,6 +1013,16 @@ export function assertCatalog(catalog) {
     }
     try {
       row.axis = normalizeAxis(row.axis);
+      if (Object.hasOwn(row, "tools")) {
+        if (version === 1) throw new Error("tools needs schema_version 2");
+        row.tools = normalizeRowTools(row.tools);
+      }
+      if (Object.hasOwn(row, "destinations")) {
+        if (version === 1) throw new Error("destinations needs schema_version 2");
+        row.destinations = normalizeDestinations(row.destinations);
+        const off = Object.keys(row.destinations.args).find((t) => !rowGrantsTool(row, t));
+        if (off) throw new Error(`destinations names ${off}, which the row's tools do not grant`);
+      }
     } catch (e) {
       throw new Error(`catalog ${row.label}: ${e.message}`);
     }
@@ -960,7 +1055,64 @@ export function assertCatalog(catalog) {
   return catalog;
 }
 
-/** What Jev may see. No envelope, no authority_boundary, no approval. */
+const ROUTING_ENVELOPES = ["ReadOnly", "ExecuteLocal", "WriteCapable"];
+
+function compareRanks(a, b) {
+  if (a < 0 || b < 0) return null;
+  return Math.sign(a - b);
+}
+
+// -1, 0 or 1 when one set of items holds the other (or they are equal); null
+// when neither does. Items are equal when their normalized forms are.
+function compareSets(a, b) {
+  const x = new Set(a.map((i) => JSON.stringify(i)));
+  const y = new Set(b.map((i) => JSON.stringify(i)));
+  const xInY = [...x].every((i) => y.has(i));
+  const yInX = [...y].every((i) => x.has(i));
+  if (xInY && yInX) return 0;
+  if (xInY) return -1;
+  if (yInX) return 1;
+  return null;
+}
+
+/**
+ * The order an unnamed call is routed by, between two rows' grants: envelope
+ * (ReadOnly < ExecuteLocal < WriteCapable), then project (local < publish),
+ * then egress, then AXIS capabilities (a set held in the other is smaller).
+ * The first dimension that differs decides. -1 when `a` is less privileged,
+ * 1 when `b` is, 0 when they grant the same, null when the first dimension
+ * that differs is two sets neither of which holds the other, or an envelope
+ * the order does not know.
+ */
+export function compareGrants(a, b) {
+  const dims = [
+    () => compareRanks(ROUTING_ENVELOPES.indexOf(a?.envelope), ROUTING_ENVELOPES.indexOf(b?.envelope)),
+    () => compareRanks(PROJECT_MODES.indexOf(a?.project), PROJECT_MODES.indexOf(b?.project)),
+    () => compareSets(normalizeEgress(a?.egress), normalizeEgress(b?.egress)),
+    () => compareSets(normalizeAxis(a?.axis), normalizeAxis(b?.axis)),
+  ];
+  for (const dim of dims) {
+    const c = dim();
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+/** The pairs of a loaded catalog's rows that compareGrants cannot order, as
+ *  [label, label] in catalog order. An unnamed call between two such leases
+ *  of one turn names a row instead of being routed. */
+export function incomparableRows(catalog) {
+  const rows = Array.isArray(catalog?.rows) ? catalog.rows : [];
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      if (compareGrants(rows[i], rows[j]) === null) out.push([rows[i].label, rows[j].label]);
+    }
+  }
+  return out;
+}
+
+/** What Jev may see. No envelope, no project, no approval. */
 export function proposerView(catalog) {
   assertCatalog(catalog);
   return catalog.rows.map((row) => ({
@@ -999,7 +1151,7 @@ export function catalogByLabel(catalog) {
   return new Map(catalog.rows.map((row) => [row.label, row]));
 }
 
-/** Ordinal → row. The model-facing PIP argument is this integer, not a label. */
+/** Ordinal → row. The model-facing PIP argument is this integer or the row's exact label. */
 export function catalogByRoleId(catalog) {
   assertCatalog(catalog);
   return new Map(catalog.rows.map((row) => [row.role_id, row]));

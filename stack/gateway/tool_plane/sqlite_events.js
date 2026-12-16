@@ -114,6 +114,38 @@ const boundSessionLineage = (identity) => identity?.sessionLineage ?? identity?.
 
 const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
 
+// The request belongs to the session. Effective mode comes from the
+// checked binding, never from a request, output string or policy name.
+function modeFields(identity, effective) {
+  return {
+    axis_mode_requested: identity.requestedAxisMode ?? "per_call",
+    axis_mode_effective: effective ?? identity.effectiveAxisMode ?? null,
+  };
+}
+
+function executionFields(identity, result, wallMs) {
+  const modes = modeFields(identity, result?.effectiveAxisMode);
+  const guest = result?.execution;
+  // An admitted call can be a non-command operation (e.g. publish).
+  // Conversely, a broken channel is not proof that no process started.
+  let evidence = { invoked: false, enforced: false, starts: 0 };
+  if (modes.axis_mode_requested !== "none") {
+    if (result?.executionUnknown) evidence = { invoked: null, enforced: null, starts: null };
+    else if (guest) evidence = { invoked: guest.axis_invoked, enforced: guest.axis_enforced, starts: guest.axis_starts };
+    else if (result?.hostAxis) evidence = result.hostAxis;
+  }
+  return {
+    ...modes,
+    axis_invoked: evidence.invoked,
+    axis_enforced: evidence.enforced,
+    axis_starts: evidence.starts,
+    supervisor_starts: modes.axis_mode_requested === "per_lease" ? evidence.starts : 0,
+    sandbox_starts: result?.sandboxStarts ?? 0,
+    poison_reason: result?.poisonReason ?? null,
+    wall_ms: wallMs ?? result?.durationMs ?? null,
+  };
+}
+
 /** session_start — emitted once per session.
  *  Optional `gating_attested`: true after a door probe passed;
  *  false when that probe aborted the task (silent false-evidence prevention).
@@ -139,12 +171,23 @@ export function buildSessionStart(identity, {
   session_door,
   native_file_tools,
   profile,
+  binding,
+  wallMs,
 } = {}) {
   const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
     ...sessionLineageFields(identity, boundSessionLineage(identity)),
+    ...modeFields(identity, binding?.axis_mode),
+    // A restored template can carry an earlier probe. Do not count that
+    // as a new invocation or as enforcement of any tool call.
+    axis_probe_enforced: binding?.enforcing ?? null,
+    axis_invoked: identity.requestedAxisMode === "none" ? false : null,
+    axis_enforced: identity.requestedAxisMode === "none" ? false : null,
+    sandbox_starts: binding ? 1 : 0,
+    supervisor_starts: 0,
+    wall_ms: wallMs ?? null,
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
     platform: platform === undefined ? readPlatformSnapshot() : platform,
@@ -242,11 +285,11 @@ export function harnessBlock(harness) {
 
 /** toolcall — one per tool call, carrying identity, policy provenance, the
  *  REDACTED command, execution admission (`decision`), policy `admission`,
- *  D1 lineage, `outcome`, and the AXIS result.
+ *  D1 lineage, `outcome`, and the execution result.
  *
  *  schema_version 1.2 — adds admission.* + outcome + block_reason.
- *    allow   — AXIS was allowed to run (see outcome)
- *    block   — refused before AXIS ran
+ *    allow   — execution was admitted (see outcome and axis_invoked)
+ *    block   — refused before execution
  *  Never emit deny. Never emit decision=error (use outcome=command_error).
  *
  *  Joint invariant: allow ⇒ outcome ≠ not_run ∧ block_reason=null;
@@ -262,6 +305,7 @@ export function buildToolCall({
   sandboxHint = "none",
   blockReason = null,
   result,
+  wallMs,
   trace,
   admission,
   commandId = null,
@@ -294,6 +338,7 @@ export function buildToolCall({
       parentSpanId: trace?.root_span_id ?? null,
     }),
     ...lineage,
+    ...executionFields(identity, result, wallMs),
     attributes: {
       "axis.turn": trace?.turn ?? null,
       "tool.name": toolName,
@@ -321,13 +366,14 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   if (native) ev.native = native;
+  if (identity.route) ev.route = identity.route;
   // Record the capability class + the AXIS policy digest the call actually ran
   // under. A root / legacy lease has no envelope; its calls carry the digest of
   // the ReadOnly policy they ran under. policy_digest_reason says why a call
   // did not get the policy it was meant to (ReadOnly instead, or none), and
   // limits are what the call's processes ran under.
   const envelope = identity.lineage?.envelope ?? null;
-  const policyDigest = identity.lineage?.policy_digest ?? null;
+  const policyDigest = result?.execution?.policy_digest ?? identity.lineage?.policy_digest ?? null;
   const policyReason = identity.lineage?.policy_digest_reason ?? null;
   const limits = identity.lineage?.limits ?? null;
   if (envelope) ev.envelope = envelope;
@@ -391,9 +437,9 @@ function exportRetries(retries) {
   }));
 }
 
-export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced, syncError }) {
+export function buildSandboxRelease(identity, { synced, syncError, ...where }) {
   return {
-    ...sandboxLeaseEvent("axis.sandbox_release", identity, { leaseId, sandboxId, backend, assurance, reason }),
+    ...sandboxLeaseEvent("axis.sandbox_release", identity, where),
     synced: Boolean(synced),
     sync_error: synced ? null : syncError || "sync_failed",
     sync_back: synced
@@ -405,14 +451,14 @@ export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, ass
 /** sandbox_sync_failed — a lease's directory did not sync back, so the
  *  sandbox was not destroyed (idle close, session end): its work is still
  *  there. `sync_error` is the helper's refusal, never file content. */
-export function buildSandboxSyncFailed(identity, { leaseId, sandboxId, backend, assurance, reason, syncError }) {
+export function buildSandboxSyncFailed(identity, { syncError, ...where }) {
   return {
-    ...sandboxLeaseEvent("axis.sandbox_sync_failed", identity, { leaseId, sandboxId, backend, assurance, reason }),
+    ...sandboxLeaseEvent("axis.sandbox_sync_failed", identity, where),
     sync_error: syncError || "sync_failed",
   };
 }
 
-function sandboxLeaseEvent(event, identity, { leaseId, sandboxId, backend, assurance, reason }) {
+function sandboxLeaseEvent(event, identity, { leaseId, sandboxId, backend, assurance, reason, effectiveAxisMode, durationMs, poisonReason }) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()
     : lineageEventFields(identity.lineage);
@@ -424,6 +470,10 @@ function sandboxLeaseEvent(event, identity, { leaseId, sandboxId, backend, assur
     ...(leaseId ? { lease_id: leaseId } : {}),
     identity: identity.identityBlock(),
     sandbox: { id: sandboxId, backend: backend ?? null, assurance: assurance ?? null },
+    ...modeFields(identity, effectiveAxisMode),
+    wall_ms: durationMs ?? null,
+    poison_reason: poisonReason ?? null,
+    release_reason: reason,
     reason,
   };
 }
@@ -454,6 +504,46 @@ export function buildWorkspaceSeed(identity, seed) {
     head_advanced: seed.head_advanced ?? false,
     ...(seed.carried ? { carried: true } : {}),
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** staging.<kind> — GAS_TURN_STAGING=on (gateway/staging_plane.js): the work's
+ *  head taken (head), a lease brought up to its turn's staging (bring_up), a
+ *  publish lease's call committed or refused (commit, commit_refused), a
+ *  local lease's call undone (undo), a backup restored or refused (restore,
+ *  restore_refused), a staging released onto the head, held for an approver
+ *  or refused (release, release_held, release_refused), parked, adopted,
+ *  discarded, or a backup exported (export), and an approver's hold on the
+ *  work's releases put or lifted (hold, unhold). Counts, generations, commit
+ *  ids and digests of paths, never names or content. */
+export const STAGING_EVENTS = Object.freeze([
+  "head",
+  "bring_up",
+  "commit",
+  "commit_refused",
+  "undo",
+  "restore",
+  "restore_refused",
+  "release",
+  "release_held",
+  "release_refused",
+  "park",
+  "adopt",
+  "discard",
+  "export",
+  "hold",
+  "unhold",
+]);
+export function buildStagingEvent(identity, kind, fields) {
+  if (!STAGING_EVENTS.includes(kind)) throw new Error(`not a staging event: ${kind}`);
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: `axis.staging.${kind}`,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    ...fields,
   };
 }
 
@@ -704,10 +794,11 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 }
 
 /** axis.turn_lease_kept: a new turn asked for the authority the current
- *  turn's lease was minted under, and kept that lease and its catalog
- *  children instead of ending them. On the new turn's trace; `kept` names the
- *  turn, the turn that minted the lease, the lease, its envelope and
- *  category, and the catalog children kept with it. */
+ *  turn's lease was minted under, and kept that lease instead of ending it.
+ *  On the new turn's trace; `kept` names the turn, the turn that minted the
+ *  lease, the lease, its envelope and category, the siblings the new turn
+ *  has (`catalog`), those set aside (`aside`) and those that ended
+ *  (`revoked`). */
 export function buildTurnLeaseKept(identity, trace, kept) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()

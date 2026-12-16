@@ -156,7 +156,7 @@ export function committedSkill(repo, id) {
     if (!tree) return `unreadable: ${rel}`;
     for (const name of [...tree.keys()].sort()) {
       const path = rel === "." ? name : `${rel}/${name}`;
-      if (/[\0-\x1f\\]/.test(name)) return `bad_name: ${JSON.stringify(path)}`;
+      if (!name || name === "." || name === ".." || /[\0-\x1f\\/]/.test(name)) return `bad_name: ${JSON.stringify(path)}`;
       const e = tree.get(name);
       if (e.mode === "40000") {
         if (depth + 1 > MAX_DEPTH - 1) return `too_deep: ${path}`;
@@ -256,9 +256,13 @@ export function readStagedSet(dir, digest) {
 
 /**
  * Writes the set to `store`/<hex>, unless the set is already there, and
- * checks what is there against `digest`: { dir } or { reason }.
+ * checks what is there against `digest`: { dir } or { reason }. A path with
+ * an empty, `.` or `..` segment is refused before anything is written.
  */
 export function stageSet(store, digest, entries) {
+  if (entries.some((e) => e.path !== "." && String(e.path).split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\\")))) {
+    return { reason: "stage_bad_path" };
+  }
   try {
     mkdirSync(store, { recursive: true, mode: 0o700 });
     const dir = join(store, digest.slice("sha256:".length));
@@ -438,7 +442,7 @@ export async function planDeveloperSkills({
     files += checked.files.length;
     bytes += size;
     admitted.push({ ...s, description: checked.description });
-    records.push({ ...rec, state: "loaded", files: checked.files.length });
+    records.push({ ...rec, state: "loaded", files: checked.files.length, consult: screened.consult });
   }
   out.skills = records;
   if (!admitted.length) return { ...out, state: found.length ? "refused" : "absent", reason: found.length ? "none_admitted" : "no_skills" };

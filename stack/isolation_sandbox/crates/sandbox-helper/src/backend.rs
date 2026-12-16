@@ -506,9 +506,9 @@ async fn build_template(
                 ready.version
             )));
         }
-        if !ready.template_ready {
+        if !ready.template_ready || ready.axis_mode != config.axis_mode {
             return Err(HelperError::Unavailable(format!(
-                "template runner: {ready:?}"
+                "template runner does not match mode {:?}: {ready:?}", config.axis_mode
             )));
         }
         let ready = started.elapsed();
@@ -1057,7 +1057,8 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             "boot_args": format!(
                 "console=ttyS0 reboot=k panic=-1 pci=off quiet ro \
                  i8042.noaux i8042.nomux i8042.dumbkbd \
-                 init=/sbin/sandbox-init {template_arg} {}",
+                 init=/sbin/sandbox-init sandbox.axis_mode={} {template_arg} {}",
+                config.axis_mode.as_str(),
                 config.boot_args_extra
             ).split_whitespace().collect::<Vec<_>>().join(" "),
         },
@@ -1437,6 +1438,7 @@ mod tests {
 
     fn fc_config() -> FirecrackerConfig {
         FirecrackerConfig {
+            axis_mode: sandbox_protocol::AxisMode::PerCall,
             firecracker_bin: "/opt/fc/firecracker".into(),
             kernel: "/opt/fc/vmlinux".into(),
             kernel_sha256: None,
@@ -1462,6 +1464,40 @@ mod tests {
                 ..Default::default()
             },
             huge_pages: HugePages::None,
+        }
+    }
+
+    #[test]
+    fn axis_mode_guest_init_requires_a_single_known_pin() {
+        let init = include_str!("../../../guest/sandbox-init");
+        // Only run the setup between proc becoming available and the first
+        // drive attach; replace all privileged operations at that boundary.
+        let before_drives = init.split_once("case \" $(cat /proc/cmdline) \"").unwrap().0;
+        let script = before_drives
+            .replace("mount -t proc", "mount(){ :; }; mountpoint(){ :; }; mkdir(){ :; }; cat(){ printf '%s' \"$CMDLINE\"; }\nmount -t proc");
+        let run = |line: &str| std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{script}\nprintf '%s' \"${{GAS_EXPERIMENTAL_AXIS_MODE-}}\"")])
+            .env_clear().env("CMDLINE", line).output().unwrap();
+        for name in ["per_call", "per_lease", "none"] {
+            let out = run(&format!("init=/sbin/sandbox-init sandbox.axis_mode={name} sandbox.snapshot=template"));
+            assert!(out.status.success());
+            assert_eq!(out.stdout, name.as_bytes());
+        }
+        for line in ["", "sandbox.axis_mode=", "sandbox.axis_mode=no", "sandbox.axis_mode=none sandbox.axis_mode=per_call"] {
+            assert!(!run(line).status.success(), "{line}");
+        }
+    }
+
+    #[test]
+    fn axis_mode_is_pinned_on_both_cold_and_template_boot() {
+        for mode in ["per_call", "per_lease", "none"] {
+            let mut config = fc_config();
+            config.axis_mode = sandbox_protocol::AxisMode::parse(mode).unwrap();
+            for template in [false, true] {
+                let vm = vm_config(&config, template);
+                let args = vm["boot-source"]["boot_args"].as_str().unwrap();
+                assert_eq!(args.split_whitespace().filter_map(|s| s.strip_prefix("sandbox.axis_mode=")).collect::<Vec<_>>(), [mode]);
+            }
         }
     }
 

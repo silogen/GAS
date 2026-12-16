@@ -8,6 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -73,16 +74,17 @@ function emulatedHelper(stateRoot) {
     mkdirSync(disk);
     calls.push({ op: "create", id });
     return {
-      handle: { sandbox_id: id },
-      bindInfo: () => ({ sandbox_id: id, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: id },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: id, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => {
         calls.push({ op: "import", id, path });
         cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true });
       },
-      exec: async ({ command, cwd }) => {
+      exec: async ({ command, cwd, leaseId, policy }) => {
         calls.push({ op: "exec", id, cwd });
-        return run(command, join(disk, cwd));
+        return { ...perCallEvidence(leaseId, policy), ...await run(command, join(disk, cwd)) };
       },
+      releaseLease: async (leaseId) => calls.push({ op: "release_lease", id, leaseId }),
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", id, path });
         if (fail.sync) throw new Error("extract: archive arrived with another sha256");
@@ -123,6 +125,8 @@ async function fixture(extra = {}) {
     GAS_SELECTOR: "keyword",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
+    // The head pointer's hand-off from turn to turn; with staging, only a release moves the head.
+    GAS_TURN_STAGING: "off",
     ...extra,
   };
   const events = (name) => {
@@ -278,7 +282,7 @@ test("sandbox: after an approval, the next session resumes the work from the app
   }
 });
 
-test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its child", async () => {
+test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its sibling", async () => {
   const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
   const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
@@ -287,8 +291,12 @@ test("sandbox: a call that names its turn's own authority acts on the turn's wor
     const wrote = await gw.runTool("write notes.txt hello from the turn");
     const turnLease = wrote.event.lease_id;
     const minted = Object.fromEntries((gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => [a.label, a]));
-    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted beside the turn lease");
-    assert.notEqual(minted.Testing.lease_id, turnLease);
+    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted");
+    assert.equal(minted.Testing.lease_id, turnLease, "the turn's own row is the turn lease");
+    assert.equal(minted.Testing.turn_row, true);
+    assert.notEqual(minted.Investigation.lease_id, turnLease);
+    const leases = gw.sink.leases();
+    assert.equal(leases.get(minted.Investigation.lease_id).parent_lease_id, leases.get(turnLease).parent_lease_id, "the sibling stands beside the turn lease");
 
     const own = await gw.runTool("read notes.txt", undefined, null, minted.Testing.role_id);
     assert.deepEqual([own.event.lease_id, own.result.stdout], [turnLease, "hello from the turn\n"]);

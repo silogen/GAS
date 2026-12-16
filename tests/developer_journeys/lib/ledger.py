@@ -78,6 +78,7 @@ def summary(db, since):
     tiers, models, decisions, fetch = Counter(), Counter(), Counter(), Counter()
     blocks, mismatches, fetch_hosts = Counter(), Counter(), Counter()
     prs, pr_approvers, pr_urls, pr_commits, pr_branches = Counter(), Counter(), [], [], []
+    staging_refused = Counter()
     n = Counter()
     for _, _, ev, d in rows(db, [], since):
         if ev == "llm.turn_classified":
@@ -127,14 +128,27 @@ def summary(db, since):
                 pr_branches.append(f"{get(d, 'pull_request.head')}->{get(d, 'pull_request.base')}")
         elif ev == "axis.taint":
             n["taint"] += 1
+        elif ev == "axis.staging.commit":
+            n["staging.commits"] += 1
+        elif ev == "axis.staging.release":
+            if d.get("outcome") == "released":
+                n["staging.released"] += 1
+                if d.get("approval_id"):
+                    n["staging.released_approved"] += 1
+        elif ev == "axis.staging.release_held":
+            n["staging.held"] += 1
+        elif ev == "axis.staging.release_refused":
+            staging_refused[str(d.get("reason"))] += 1
     out = {"turns": len(turns)}
     for i, t in enumerate(turns):
         out[f"turn.{i}"] = t
     for k in ("pending", "decided", "carried", "recorded", "used"):
         out[f"approval.{k}"] = approvals.get(k, 0)
     for k in ("project_in", "project_out", "landed.written", "landed.kept", "landed.removed",
-              "toolcalls", "toolcalls.refused", "requests", "taint"):
+              "toolcalls", "toolcalls.refused", "requests", "taint",
+              "staging.commits", "staging.released", "staging.released_approved", "staging.held"):
         out[k] = n.get(k, 0)
+    out["staging.refused"] = counted(staging_refused)
     out["landed.reasons"] = counted(reasons)
     out["route.tiers"] = counted(tiers)
     out["route.models"] = counted(models)

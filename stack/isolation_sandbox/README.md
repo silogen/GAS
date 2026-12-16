@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 One isolated sandbox per agent session, booted on the session's first tool
 call and kept warm, so every later call runs inside it without paying a boot.
-Inside it, each call runs under the AXIS policy of the lease making it, in that
+By default, each call runs under the AXIS policy of the lease making it, in that
 lease's own directory. The default backend is a Firecracker microVM;
 containers (runc) are supported where KVM is not (see
 [Backends and profiles](#backends-and-profiles)).
@@ -29,6 +29,31 @@ host (trusted)                                    microVM per session (untrusted
 │                              │                 │ /skills (vde, ro, when set)      │
 └──────────────────────────────┘                 └──────────────────────────────────┘
 ```
+
+The diagram shows `per_call` (the default). The dev-only
+`GAS_EXPERIMENTAL_AXIS_MODE` must agree at gateway and helper startup. Set it
+before building a template. The guest gets the pin from the kernel command
+line. Runner protocol v3 requires it at template readiness and hello; deploy
+the helper, guest rootfs and client together. Create, each exec and
+`release_lease` carry the mode. Each exec names the lease explicitly, checked
+against the broker's one-use receipt, independently of its directory.
+
+The other two modes require high-assurance Firecracker, broker receipts and
+lease limits. Neither supports the staged view or services. `per_lease` starts
+one `setpriv … axis run --policy <P> -- sandbox-runner --lease-supervisor`
+per lease in a dedicated cgroup. The pinned native Linux AXIS launcher writes
+its `started, pid=` line to the same pipe as the supervisor's `Ready` frame.
+Either can arrive first. The guest waits for both, checks that their PIDs
+match and verifies cgroup membership before sending the first command.
+A different launcher or log format that does not provide this handshake
+fails startup. Private pipes carry commands; the guest checks the immutable
+binding and removes command descendants between calls.
+Release stops and reaps the supervisor before export. A dead supervisor,
+broken protocol or unverified cleanup prevents reuse and export. `none` skips
+the AXIS probe and runs commands through the same privilege drop, cgroup and
+workspace setup without AXIS. The selected policy digest records admission,
+not AXIS enforcement. GAS and the outer microVM remain; **do not rely on
+AXIS's separation of lease directories in this mode**.
 
 When `harness_http_unix` is set on the helper, guest `axis-channel guest-proxy`
 listens on `127.0.0.1:13400` and dials vsock CID 2 port `HARNESS_VSOCK_PORT`
@@ -108,7 +133,8 @@ before the next one runs, so the next copy back copies only what a call
 changed. The gateway's side, which lease the view holds and when it commits,
 is `gateway/tool_plane/native_view.js`.
 
-The gateway decides, the helper executes, the runner and AXIS contain.
+In the default configuration the gateway decides, the helper executes,
+and the runner and AXIS contain the command.
 Neither the helper nor the runner evaluates a lease or a policy: the gateway
 sends the policy text with each call, and the runner only writes it where the
 tool cannot change it.
@@ -120,13 +146,15 @@ tool cannot change it.
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `describeHelper`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `client/terminal.js` | in a terminal client | `attachTerminal`, the terminal's frames, the modes to undo on leaving | draw anything the helper did not pass |
 | `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive and, when configured, the skills drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 and the skill set's digest | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
-| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
+| `sandbox-runner` | inside the VM | authenticates with a one-time token and checks the pinned mode; in `per_call` (default), probes AXIS, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's) with any supplied limits, and kills every uid-10001 process when the call ends; runs `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
 | `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e), and tells `run_vm_gateway.sh --prompt` whether claude still runs | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
-Firecracker on Halo (Ryzen AI Max+ 395, 2 vCPU / 1 GiB, AXIS 0.3.5 enforcing):
+Historical measurements for the default per-call configuration on Halo
+(Firecracker, Ryzen AI Max+ 395, 2 vCPU / 1 GiB, AXIS 0.3.5 enforcing).
+These are not protocol-v3 validation or a comparison of isolation modes.
 
 | Step | When | p50 |
 |---|---|---|
@@ -144,11 +172,12 @@ a lease (sync-back, VM stays up) ≈3 ms. Details in
 
 **Snapshot template** (on by default; `"snapshot_template": false` boots
 every sandbox instead). At startup the helper boots one template VM, waits for
-its AXIS probe, and takes a full snapshot (≈1 s, once); if that fails, the
+mode-specific readiness, and takes a full snapshot (≈1 s, once); if that fails, the
 helper does not start. Every sandbox is then restored from it. Each clone
 still has its own VMM, its own workspace and token drives, and private
 copy-on-write memory. What differs from a cold boot:
-- The probe result is the template's, not re-run per clone.
+- When the mode requires an AXIS probe, its result comes from the template.
+  It is not a new probe per clone or evidence that a command ran.
 - Clones start with identical memory. The kernel reseeds its RNG on restore
   from Firecracker's VM generation ID (`build-kernel.sh` requires
   `CONFIG_VMGENID`; not yet checked inside a running clone), and tools are
@@ -204,6 +233,10 @@ and the helper removes the socket once the runner has connected. Tested with
 rootless podman.
 
 ## Security properties
+
+The AXIS probe, process lifetime and per-call limits below describe
+`per_call` (the default). Testing that mode does not establish the same
+properties for the experimental modes.
 
 - **Only one way in.** The VM has no network interface. Its only channel is a
   vsock that Firecracker forwards to a Unix socket in a 0700 directory. The helper
@@ -328,11 +361,10 @@ rootless podman.
   (`stack/scripts/sync_reexport_halo_probe.mjs`); any other build refuses the
   field. A repeated block of an archive's
   zero tail leaves the archive whole and its digest right; the zeros it adds
-  before the runner's next reply are skipped. The digest is runner protocol 2:
-  the helper refuses a guest image built for protocol 1 before it serves a
-  session (at startup, when it boots its snapshot template, else when a
-  sandbox boots), so a helper upgrade needs the rootfs rebuilt from the same
-  tree (`install_microvm.sh` rebuilds it when the crates change).
+  before the runner's next reply are skipped. Archive digests were introduced
+  in runner protocol 2. The current helper requires protocol 3 and refuses
+  older guest images at template startup or cold boot. The guest rootfs and
+  helper must come from the same revision.
 - **A terminal is drawn on the host.** A harness on a terminal writes bytes that
   the developer's terminal emulator obeys, and an emulator can write the
   clipboard (OSC 52), show a link whose target is not its text (OSC 8), or

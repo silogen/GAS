@@ -41,6 +41,14 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+if [[ -v GAS_EXPERIMENTAL_AXIS_MODE ]]; then
+  node "$HERE/profile_setting.mjs" >/dev/null || exit 2
+  if [ "$GAS_EXPERIMENTAL_AXIS_MODE" != per_call ]; then
+    echo "[wrap-agent] GAS_EXPERIMENTAL_AXIS_MODE requires the Firecracker session launcher" >&2
+    exit 2
+  fi
+fi
+
 wrap_requested() {
   case "${AXIS_WRAP_AGENT:-}" in
     1 | true | on | yes) return 0 ;;

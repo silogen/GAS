@@ -225,8 +225,20 @@ export class BrokerRemote {
   }
 
   /** The id of what an approval for the row `label` is asked under now, or null when the broker cannot be asked. */
-  currentAuthority({ label = null, tools = [] } = {}) {
-    return this.ledger.call("currentAuthority", { args: { label, tools } })?.result ?? null;
+  currentAuthority({ label = null, labels = [], selected = labels, tools = [] } = {}) {
+    return this.ledger.call("currentAuthority", { args: { label, labels, selected, tools } })?.result ?? null;
+  }
+
+  outsideAuthority(args) {
+    return this.#write("outsideAuthority", { args })?.result ?? null;
+  }
+
+  webAuthority(args) {
+    return this.#write("webAuthority", { args })?.result ?? null;
+  }
+
+  stagingAuthority(args) {
+    return this.#write("stagingAuthority", { args })?.result ?? null;
   }
 
   carryChildren({ from_lease_id, to_lease_id, tools = [] } = {}) {
@@ -239,7 +251,7 @@ export class BrokerRemote {
     );
   }
 
-  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null } = {}) {
+  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null, turn_lease_id = null } = {}) {
     const leaseIds = {};
     if (typeof leaseIdFor === "function") {
       for (const d of decisions) {
@@ -248,7 +260,7 @@ export class BrokerRemote {
       }
     }
     const r = this.#write("commitCatalogChildren", {
-      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id },
+      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id, turn_lease_id },
     });
     if (Array.isArray(r?.result)) return r.result;
     return capMintToEnvelope(decisions, maxEnvelope).map((d) =>

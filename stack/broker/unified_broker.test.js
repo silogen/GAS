@@ -222,7 +222,7 @@ test("through a broker with an approver socket, an approved turn and its approve
   }
 });
 
-test("through a broker with an approver socket, a pick the cross-check did not confirm is held, and approved mints its row", async (t) => {
+test("through a broker with an approver socket, the row the llm selector named mints as the catalog says, with no hold and no LAYA", async (t) => {
   const broker = await startBrokerProcess(t, {}, { approver: true });
   const dir = await mkdtemp(join(tmpdir(), "unified-broker-crosscheck-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -232,11 +232,7 @@ test("through a broker with an approver socket, a pick the cross-check did not c
   });
   await new Promise((r) => selector.listen(0, "127.0.0.1", r));
   t.after(() => new Promise((r) => selector.close(r)));
-  __setLayaLoaderForTests(async () => ({
-    systemOne: (state, questions) => ({
-      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
-    }),
-  }));
+  __setLayaLoaderForTests(async () => assert.fail("the llm selector does not ask LAYA"));
   t.after(() => __setLayaLoaderForTests(null));
   const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
   const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin") };
@@ -265,14 +261,10 @@ test("through a broker with an approver socket, a pick the cross-check did not c
   t.after(() => gw.close());
 
   await gw.classifyRequest({ messages: [{ role: "user", content: "run the parser tests" }] });
-  assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
-  await waitFor(() => approver.pending.size === 1);
-  const [held] = (await requestOnce(sockets.admin, { op: "list" })).pending;
-  assert.deepEqual([held.envelope, held.labels], ["ExecuteLocal", ["Testing"]]);
-  assert.deepEqual(await requestOnce(sockets.admin, { op: "approve", approval_id: held.approval_id, approver: "bob" }), { type: "ok", approver: "bob" });
-  await waitFor(() => approver.pending.size === 0);
+  assert.equal((await gw.runTool("echo now")).event.envelope, "ExecuteLocal");
+  assert.ok((gw.identity.catalogAdmit?.authorities || []).find((a) => a.label === "Testing" && a.mint && a.lease_id));
   await gw.approvalsSettled();
-  assert.equal((await gw.runTool("echo after")).event.envelope, "ExecuteLocal");
+  assert.equal(approver.pending.size, 0);
 });
 
 test("through a broker with an approver socket, a plan-first turn on a row that needs approval is not held for the approver as a turn, and an approved plan mints its execution lease only when the approver recorded the approval there, also one that needs less than its turn's row", async (t) => {
@@ -345,11 +337,12 @@ test("through a broker with an approver socket, a plan-first turn on a row that 
   }
 });
 
-test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a held turn's plan is not theirs", async (t) => {
+test("through a broker with an approver socket, the developer's own approval of a low-risk plan is recorded there like an approver's, and a Remediation turn's plan is not theirs", async (t) => {
   const DEV = 4242;
   for (const [ask, refused] of [
     ["run the unit tests", null],
-    ["apply the fix and patch the production file", "held"],
+    // Held, and on the shipped Remediation row, which says approver: approvers.
+    ["apply the fix and patch the production file", "row_approvers"],
   ]) {
     const broker = await startBrokerProcess(t, {}, { approver: true });
     const dir = await mkdtemp(join(tmpdir(), "unified-broker-selfplan-"));

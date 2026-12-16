@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # s3 — revoke mid-task
 
 A real Claude Code agent works under an ExecuteLocal child lease of a root lease.

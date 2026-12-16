@@ -15,6 +15,8 @@
 //   gas-approve show <approval_id> <file> [page]   one changed file's whole diff, page by page
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
+//   gas-approve approve <approval_id> <changes digest>   a held release: its changes' digest show printed
+//   gas-approve approve <approval_id> <call digest>   outside action: read it all with show
 //   gas-approve approve <approval_id> [<digest>] [<changes digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints; on a held
@@ -25,6 +27,10 @@
 //   gas-approve answer <approval_id> <answer>
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox;
 //                                           exits 1 unless a gateway says it held the session
+//   gas-approve hold <session> <reason>      send every release of the session's work to an
+//                                           approver while the agent keeps working
+//                                           (GAS_TURN_STAGING); exits 1 unless a gateway says it took
+//   gas-approve unhold <session> <reason>    lift it; what waits still waits for its decision
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
 // of the approvers group can open it. On Linux the approver service takes the
@@ -37,6 +43,7 @@
 
 import { userInfo } from "node:os";
 
+import { adviceLine, fileLine, printFiles, printPage, printReleaseChanges } from "./changes_view.js";
 import { requestOnce } from "./protocol.js";
 import { hasUnshown, shown } from "./show.js";
 
@@ -46,7 +53,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
+    "usage: gas-approve list | show <id> [<file> [page]] | files <id> | approve <id> [<digest> [<changes digest>]] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason] | hold <session> <reason> | unhold <session> <reason>",
   );
   process.exit(64);
 }
@@ -60,6 +67,21 @@ const indent = (text, n = 12) =>
 
 /** A plan or a question, as a person reads it before deciding. */
 function printProposal(p, { whole = false } = {}) {
+  if (p.kind === "outside_call") {
+    const c = p.call;
+    console.log(`${p.approval_id}  session=${shown(p.session)} turn=${p.turn} outside call ${shown(c.offered)} on row ${shown(c.row)} (${shown(c.reason)})`);
+    if (!whole) {
+      console.log(`    read the complete action and digest: gas-approve show ${p.approval_id}`);
+      return true;
+    }
+    console.log(`    action: ${shown(JSON.stringify(c))}`);
+    const scope = c.reason === "not_in_row" ? "this tool on this row and the listed exceptions" : "these destination exceptions for this tool and row";
+    console.log(`    Allows ${scope} for the rest of this turn under the same lease and policy, including calls with different arguments.`);
+    printRequester(p.requester);
+    printTaint(p.taint, p.approval_id, p.kind);
+    console.log(`    approve with: gas-approve approve ${p.approval_id} ${p.call_digest}`);
+    return true;
+  }
   if (p.kind === "plan") {
     console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
     console.log(indent(p.plan, whole ? Infinity : 12));
@@ -78,6 +100,22 @@ function printProposal(p, { whole = false } = {}) {
     printRequester(p.requester);
     if (whole) console.log(`    approve this pull request with: gas-approve approve ${p.approval_id} ${pr.digest}`);
     else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
+    return true;
+  }
+  if (p.kind === "release") {
+    const r = p.release;
+    const by = r.by === "developer" ? "the developer" : "the agent";
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} release of staging ${r.staging_id} by ${by} waiting ${age(p.requested_at)}`);
+    console.log(
+      `    onto the work's head at generation ${r.generation ?? "?"} (started from ${r.base_generation ?? "?"}); ` +
+        (r.held
+          ? "the work's releases are on hold (gas-approve hold)"
+          : r.marked
+            ? "the staging was changed while its session had read outside content"
+            : "its session has read outside content"),
+    );
+    printRequester(p.requester);
+    printChanges(p.changes, p.approval_id, { whole, release: true });
     return true;
   }
   if (p.kind === "packages") {
@@ -115,48 +153,24 @@ const CARRIED = {
   unknown: "changed after taint: not recorded, so taken as yes",
 };
 
-// DefenseClaw reads what the changes add and advises; whether to clear is
-// the approver's, and both are recorded with the decision.
-function adviceLine(a) {
-  if (!a) return "DefenseClaw on these changes: not configured, so nothing read them";
-  const read = `${a.read} changed file(s) read${a.unread ? `, ${a.unread} not (binary or too large)` : ""}${a.truncated ? ", the rest past its scan limit not" : ""}`;
-  if (!a.reachable || a.class === "unreachable" || a.class === "unavailable") {
-    return `DefenseClaw on these changes: no answer${a.reason ? ` (${shown(a.reason)})` : ""}, so nothing was checked`;
-  }
-  if (a.class === "clean") return `DefenseClaw on these changes: no concerns found (${read})`;
-  const rules = a.rule_ids?.length ? ` [${a.rule_ids.join(",")}]` : "";
-  const where = a.flagged?.length ? ` in ${a.flagged.map(shown).join(", ")}` : "";
-  return `DefenseClaw on these changes: concerns, ${a.class}${rules}${where} (${read})`;
-}
-
-// DefenseClaw on one changed file: what it found there, if anything.
-function fileVerdict(f) {
-  const a = f.advice;
-  if (!a) return f.change === "deleted" ? "nothing added" : "not read by DefenseClaw";
-  if (a.class === "clean") return "DefenseClaw: no concerns";
-  if (a.class === "unread") return "DefenseClaw: not read (binary, too large or past its scan limit)";
-  if (a.class === "unreachable" || a.class === "unavailable") return "DefenseClaw: no answer";
-  return `DefenseClaw: CONCERNS ${a.class}${a.rule_ids?.length ? ` [${a.rule_ids.join(",")}]` : ""}`;
-}
-
-const SHOWN_AS = { whole: ", shown as it is now", listed: ", listed only" };
-const fileLine = (f) =>
-  `${String(f.change).padEnd(8)} ${shown(f.path)} (${f.before ?? "-"} -> ${f.after ?? "-"} bytes${SHOWN_AS[f.shown] ?? ""})  ${fileVerdict(f)}`;
-
 const filesChanged = (c) => Boolean(c?.counts) && c.counts.added + c.counts.modified + c.counts.deleted > 0;
 
 // What changed in the work's files under the taint, as the gateway compared them.
-function printChanges(c, id, { whole = false, planDigest = null } = {}) {
+/** Where a taint's changes start: the staged head's generation (GAS_TURN_STAGING), else a lease. */
+const since = (c) => (Number.isSafeInteger(c.base_generation) ? `the work's head at generation ${c.base_generation}` : `lease ${c.base_lease_id}`);
+
+function printChanges(c, id, { whole = false, planDigest = null, release = false } = {}) {
   if (!c) return;
+  if (release) return printReleaseChanges(c, id, { whole, cmd: "gas-approve" });
   if (c.error) {
     console.log(`    the work's files changed under the taint, and were not compared: ${shown(c.error)}`);
     console.log("    so this request cannot clear the taint: approve or deny it without --clear-taint");
   } else if (!filesChanged(c)) {
-    console.log(`    the work's files could change under the taint; none differs from lease ${c.base_lease_id}`);
+    console.log(`    the work's files could change under the taint; none differs from ${since(c)}`);
     return;
   } else {
     const n = c.counts;
-    console.log(`    the work's files changed under the taint, since lease ${c.base_lease_id}: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
+    console.log(`    the work's files changed under the taint, since ${since(c)}: ${n.added} added, ${n.modified} modified, ${n.deleted} deleted`);
     for (const f of c.files) console.log(`      ${fileLine(f)}`);
     const total = n.added + n.modified + n.deleted;
     if (total > c.files.length) console.log(`      (${total - c.files.length} more: gas-approve files ${id})`);
@@ -212,28 +226,6 @@ function printTurn(p, { whole = false } = {}) {
   if (!p.taint?.cleared) printChanges(p.changes, p.approval_id, { whole });
 }
 
-// One page of one changed file's diff, and where the next one is.
-function printPage(id, r) {
-  console.log(`${fileLine(r)}  page ${r.page} of ${r.pages}`);
-  console.log(indent(String(r.text).replace(/\n$/, ""), Infinity));
-  if (r.page < r.pages) console.log(`    next page: gas-approve show ${id} ${shown(r.path)} ${r.page + 1}`);
-  else console.log(`    end of ${shown(r.path)}; every changed file: gas-approve files ${id}`);
-}
-
-function printFiles(id, files) {
-  if (!files.length) {
-    console.log("no page of any changed file reached the approver service; the list and diff in show are all there is");
-    return;
-  }
-  const flagged = files.filter((f) => f.advice && !["clean", "unread", "unreachable", "unavailable"].includes(f.advice.class));
-  console.log(`${files.length} changed file(s); DefenseClaw found concerns in ${flagged.length}`);
-  for (const f of files) {
-    const missing = f.received < f.pages ? `, ${f.pages - f.received} not received` : "";
-    console.log(`  ${fileLine(f)}  ${f.pages} page(s)${missing}`);
-  }
-  console.log(`  read one: gas-approve show ${id} <file> [page]`);
-}
-
 let msg;
 if (cmd === "list") msg = { op: "list" };
 else if (cmd === "files" && arg) msg = { op: "files", approval_id: arg };
@@ -258,17 +250,19 @@ else if (cmd === "approve" && arg) {
   } else msg = { op: "approve", approval_id: arg, approver, ...digests, reason: words.join(" ") || null };
 } else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
+else if ((cmd === "hold" || cmd === "unhold") && arg && rest.join(" ").trim()) msg = { op: cmd, session: arg, approver, reason: rest.join(" ").trim() };
 else usage();
 
 try {
-  // An approve that clears a taint, and a stop, are answered once the gateway says what it did.
-  const reply = await requestOnce(socketPath, msg, msg.clear_taint || msg.op === "stop" ? { timeoutMs: 15000 } : {});
+  // An approve that clears a taint, a stop and a hold are answered once the gateway says what it did.
+  const waits = msg.clear_taint || ["stop", "hold", "unhold"].includes(msg.op);
+  const reply = await requestOnce(socketPath, msg, waits ? { timeoutMs: 15000 } : {});
   if (reply.type === "error") {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
   }
-  if (reply.type === "page") printPage(arg, reply);
-  else if (cmd === "files" && reply.type === "list") printFiles(arg, reply.pending);
+  if (reply.type === "page") printPage(arg, reply, "gas-approve");
+  else if (cmd === "files" && reply.type === "list") printFiles(arg, reply.pending, "gas-approve");
   else if (reply.type === "approval") {
     const a = reply.approval;
     if (printProposal(a, { whole: true })) {
@@ -325,6 +319,14 @@ try {
       process.exit(1);
     }
     console.log(`stopped ${arg}: ${reply.revoked} lease(s) revoked`);
+  } else if (cmd === "hold" || cmd === "unhold") {
+    const said = {
+      held: `held ${arg}'s releases: each now waits for an approver`,
+      already_held: `${arg}'s releases were already on hold`,
+      unheld: `lifted the hold on ${arg}'s releases; releases already waiting still wait for their decision`,
+      not_held: `${arg}'s releases were not on hold`,
+    };
+    console.log(said[reply.outcome] ?? `${cmd} ${arg}: ${reply.outcome}`);
   } else if (cmd === "answer") {
     console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {

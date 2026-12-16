@@ -89,9 +89,9 @@ if (command === "refused") {
   try {
     const info = sandbox.bindInfo();
     check("so does every sandbox's handle, and the sandbox still boots", info.enforcing && !info.skills_digest && String(info.skills_refused).includes(args.reason), JSON.stringify(info));
-    const read = await sandbox.exec({ command: "cat /skills/review/SKILL.md", policy: readOnly, timeoutMs: 15_000 });
+    const read = await sandbox.exec({ leaseId: "skills-lease", command: "cat /skills/review/SKILL.md", policy: readOnly, timeoutMs: 15_000 });
     check("there is nothing at /skills, even for a call granted it", read.code !== 0 && /No such file or directory/.test(read.stderr), read.stderr);
-    const listed = await sandbox.exec({ command: "ls -A /skills | wc -l", policy: readOnly, timeoutMs: 15_000 });
+    const listed = await sandbox.exec({ leaseId: "skills-lease", command: "ls -A /skills | wc -l", policy: readOnly, timeoutMs: 15_000 });
     check("/skills is an empty mount point", listed.code === 0 && listed.stdout === "0", JSON.stringify(listed.stdout));
   } finally {
     await sandbox.close();
@@ -118,7 +118,7 @@ try {
   check("the handle names the set the helper packed", info.skills_digest === args.digest, `${info.skills_digest} vs ${args.digest}`);
   check("the sandbox is high assurance and enforcing", info.assurance === "high" && info.enforcing, JSON.stringify(info));
 
-  const run = (command, policy) => sandbox.exec({ command, policy, timeoutMs: 15_000 });
+  const run = (command, policy) => sandbox.exec({ leaseId: "skills-lease", command, policy, timeoutMs: 15_000 });
   const read = await run("cat /skills/review/SKILL.md", readOnly);
   check("a call granted /skills reads the pinned bytes", read.code === 0 && read.stdout === skillMd.trim(), JSON.stringify(read));
   const denied = await run("cat /skills/review/SKILL.md", base);

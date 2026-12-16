@@ -91,7 +91,7 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
   });
 });
 
-test("ReadOnly turn caps Testing even when the selector scored it", async () => {
+test("a ReadOnly turn's Testing row is a sibling at its own envelope, beside the turn lease", async () => {
   await withGateway(async ({ gw, env, dir }) => {
     const both = await writeReplay(dir, "both.json", {
       Investigation: { noul: 0.98 },
@@ -105,9 +105,15 @@ test("ReadOnly turn caps Testing even when the selector scored it", async () => 
     const byLabel = Object.fromEntries(
       (gw.identity.catalogAdmit?.authorities || []).map((a) => [a.label, a]),
     );
+    const turnLease = gw.identity.turnLeaseId;
     assert.equal(byLabel.Investigation?.mint, true);
-    assert.equal(byLabel.Testing?.mint, false);
-    assert.equal(byLabel.Testing?.reason, "exceeds_turn_envelope");
+    assert.equal(byLabel.Investigation?.turn_row, true);
+    assert.equal(byLabel.Investigation?.lease_id, turnLease);
+    assert.equal(byLabel.Testing?.mint, true);
+    const testing = gw.sink.leases().get(byLabel.Testing.lease_id);
+    assert.equal(testing.envelope, "ExecuteLocal");
+    assert.equal(testing.parent_lease_id, gw.sink.leases().get(turnLease).parent_lease_id);
+    assert.equal(gw.sink.leases().get(turnLease).envelope, "ReadOnly");
   });
 });
 

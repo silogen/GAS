@@ -124,6 +124,7 @@ writeFileSync(
 
 // --- summary.md ---------------------------------------------------------------
 const md = [];
+md.push("<!--", "Copyright © Advanced Micro Devices, Inc., or its affiliates.", "", "SPDX-License-Identifier: MIT", "-->", "");
 md.push(`# Device telemetry A/B — ${meta.cpu ?? "?"} (${meta.started_utc ?? ""})`, "");
 md.push(`${meta.n} calls per arm, ${meta.max_tokens} max tokens, ${meta.interval_ms} ms sampling, ${meta.idle_s} s idle windows.`, "");
 md.push("| arm | phase | s | samples | gpu busy avg % | gpu busy max % | package power avg W | package power max W | gpu temp max °C | sclk avg MHz | energy J | cpu busy avg % | cpu power avg W | cpu temp max °C |");

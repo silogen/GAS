@@ -9,8 +9,9 @@
 // platform; the plan (npm_lockfile.js) and its classes; the sha512 the index
 // publishes for what the lockfile does not pin, under lock_hashes: registry;
 // the approver, for amber entries and for install scripts the catalog does not
-// allow; the receipt, before any tarball is fetched; the fetch into quarantine,
-// each tarball checked against its sha512 and Node against its sha256;
+// allow; the receipt, before any tarball is fetched; the leases checked live
+// (deps.stillLive); the fetch into quarantine, each tarball checked against
+// its sha512 and Node against its sha256; the leases checked live again;
 // delivery into the turn lease's inbox with the pinned copy of the lockfile;
 // the install; and the record. npm ci may stop on a metadata document it reads
 // to check peer ranges: the host fetches it from the index and the install
@@ -506,6 +507,8 @@ export async function runNpmHop(args, deps) {
       rec.receipt = receipt.id;
     }
 
+    // An install by name took its receipt and drop before the approvals above.
+    deps.stillLive?.();
     const admitted = new Map();
     const findings = [];
     await pool(files, async (p) => {
@@ -528,6 +531,7 @@ export async function runNpmHop(args, deps) {
     if (!drop) drop = startDrop(deps.dropDir(receipt.id), await admitNode(), nodeFile);
     if (findings.length) await approveOrRefuse("quarantine", findings);
 
+    deps.stillLive?.();
     for (const a of admitted.values()) copyFileSync(a.path, join(drop.host, "t", a.file.filename));
     if (binaries.length) mkdirSync(join(drop.host, "p"), { recursive: true, mode: 0o700 });
     for (const a of binaries) copyFileSync(a.path, join(drop.host, "p", a.file.filename));

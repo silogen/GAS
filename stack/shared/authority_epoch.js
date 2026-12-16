@@ -42,14 +42,31 @@
 
 import { createHash } from "node:crypto";
 
-import { loadCatalogFile, narrowerApprover, normalizeAxis, normalizeEgress, rowApprover, rowLimits } from "./catalog.js";
+import {
+  catalogScopesTools,
+  loadCatalogFile,
+  narrowerApprover,
+  normalizeAxis,
+  normalizeEgress,
+  normalizeRowTools,
+  rowApprover,
+  rowGrantsTool,
+  rowLimits,
+} from "./catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "./catalog_admit.js";
+import { normalizeDestinations } from "./destinations.js";
 import { egressForTaint } from "./ingress.js";
 import { digestFile } from "./policy_digest.js";
 
 const MAX_TOOLS = 512;
 const TOOL_ID = /^[A-Za-z0-9_.:-]{1,220}@[0-9a-f]{16}$/;
-const STAMP_VERSION = 2;
+// Version 3 is the sibling lease model: a turn's other rows are minted
+// beside its lease, not under it. A version 2 stamp is read so that its
+// lease is revoked (leaseFits, lease_model_changed), not passed over as
+// unstamped.
+const STAMP_VERSION = 3;
+const PRE_SIBLING_VERSION = 2;
+const STAMP_VERSIONS = new Set([PRE_SIBLING_VERSION, STAMP_VERSION]);
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export const STAMP_KIND = Object.freeze({ turn: "turn", child: "child", subagent: "subagent" });
@@ -109,9 +126,10 @@ export function parseStamp(text) {
   if (typeof text !== "string" || !text) return null;
   try {
     const s = JSON.parse(text);
-    if (s?.v !== STAMP_VERSION || !KINDS.has(s.kind)) return null;
+    if (!STAMP_VERSIONS.has(s?.v) || !KINDS.has(s.kind)) return null;
     const label = typeof s.label === "string" && s.label ? s.label : null;
     return {
+      v: s.v,
       kind: s.kind,
       label,
       row: label && typeof s.row === "string" && DIGEST.test(s.row) ? s.row : null,
@@ -128,6 +146,15 @@ export function toolsAdded(stamp, tools) {
   if (stamp?.kind !== STAMP_KIND.turn) return [];
   const had = new Set(stamp.tools);
   return normalizeTools(tools).filter((t) => !had.has(t)).slice(0, 16);
+}
+
+// A row's destinations as they bind: unreadable is its own value, never "none".
+function safeDestinations(raw) {
+  try {
+    return normalizeDestinations(raw);
+  } catch {
+    return "unreadable";
+  }
 }
 
 function rowsByLabel(catalog) {
@@ -153,10 +180,47 @@ function rowGrant(row) {
     egress: safeList(normalizeEgress, row?.egress),
     axis: safeList(normalizeAxis, row?.axis),
     approval: row?.approval === "require_approval" ? "require_approval" : "allow",
-    authority_boundary: row?.authority_boundary === true,
+    ...(row?.project === "publish" ? { project: "publish" } : {}),
     ...(approver ? { approver } : {}),
     ...(limits ? { limits } : {}),
+    ...(Object.hasOwn(row ?? {}, "tools") ? { tools: safeList(normalizeRowTools, row.tools) } : {}),
+    ...(Object.hasOwn(row ?? {}, "destinations") ? { destinations: safeDestinations(row.destinations) } : {}),
   };
+}
+
+// The outside tools a row grants in `catalog`: its list where the catalog
+// scopes tools by row, null (every tool) where it does not.
+function toolsOf(catalog, grant) {
+  return catalogScopesTools(catalog) ? (grant.tools ?? []) : null;
+}
+
+// Tools both grant: a name one grants that the other grants too, by name or
+// by its server's "*". null when neither scopes.
+function commonTools(a, b) {
+  if (a === null) return b;
+  if (b === null) return a;
+  const covers = (list, name) => list.includes(name) || list.includes(`${name.slice(0, name.indexOf("__"))}__*`);
+  return [...new Set([...a.filter((n) => covers(b, n)), ...b.filter((n) => covers(a, n))])].sort();
+}
+
+/**
+ * Destinations both bind: every argument either checks, and only the own
+ * records and pinned values both accept. A side without them binds nothing
+ * (undefined); an unreadable side stays unreadable, which holds every call.
+ */
+export function narrowerDestinations(a, b) {
+  if (a === undefined || a === null) return b ?? undefined;
+  if (b === undefined || b === null) return a;
+  if (a === "unreadable" || b === "unreadable") return { args: "unreadable" };
+  const args = { ...a.args };
+  for (const [tool, names] of Object.entries(b.args)) args[tool] = [...new Set([...(args[tool] ?? []), ...names])].sort();
+  const own_records = {};
+  for (const [tool, fields] of Object.entries(a.own_records)) {
+    const both = fields.filter((f) => (b.own_records[tool] ?? []).includes(f));
+    if (both.length) own_records[tool] = both;
+  }
+  const pinned = a.pinned.filter((v) => b.pinned.includes(v));
+  return { args, own_records, pinned };
 }
 
 /** Each limit either sets, at the lower value where both do; null when neither sets any. */
@@ -186,15 +250,32 @@ export function leaseRows(store, catalog, lease_id) {
   return out;
 }
 
+/**
+ * Whether a lease holding `rows` (leaseRows: its own and those above it) may
+ * call the outside tool `offered`. Where `catalog` scopes tools by row
+ * (catalogScopesTools), it needs at least one row, and every one names the
+ * tool, so a lease calls no tool a lease above it may not. Where it does
+ * not, the rows decide nothing.
+ */
+export function rowsGrantTool(catalog, rows, offered) {
+  if (!catalogScopesTools(catalog)) return true;
+  return Array.isArray(rows) && rows.length > 0 && rows.every((row) => rowGrantsTool(row, offered));
+}
+
 /** A digest of what the row `label` grants in `catalog`, or null when there is no such row. */
 export function rowDigest(catalog, label) {
   const row = label ? rowsByLabel(catalog).get(label) : null;
   return row ? sha256(JSON.stringify(rowGrant(row))) : null;
 }
 
-/** The id of what an approval for `label` is asked under: that row as it is in force, and the tools offered. */
-export function authorityId(catalog, { label = null, tools = [] } = {}) {
-  return sha256(JSON.stringify({ row: rowDigest(catalog, label), tools: normalizeTools(tools) }));
+/** Bind the primary, each named row's full effective grant, and offered tools.
+ *  An absent row cannot be approved. Unrelated catalog edits do not count. */
+export function authorityId(catalog, { label = null, labels = [], tools = [] } = {}) {
+  const names = [...new Set([label, ...labels].filter(Boolean))].sort();
+  const byLabel = rowsByLabel(catalog);
+  if (names.some((name) => !byLabel.has(name))) return null;
+  const grants = names.map((name) => [name, byLabel.get(name).role_id, rowGrant(byLabel.get(name))]);
+  return sha256(JSON.stringify({ label, grants, tools: normalizeTools(tools) }));
 }
 
 // An egress item a row grants, or the same item narrowed for a tainted
@@ -212,19 +293,20 @@ function egressWithin(items, granted) {
 /**
  * Does `lease` (a lease row) still fit what `catalog` grants, given its
  * stamp? A lease without a stamp or a row is not checked here: it is held by
- * the lease above it. A null catalog (none loaded) checks nothing. Not ok,
- * `changed` names the field that no longer fits, what the lease holds
- * (`granted`) and what the row grants now (`current`).
- * @returns {{ ok: boolean, reason: null|"row_removed"|"no_authority_boundary"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
+ * the lease above it. A lease stamped under the lease model before siblings
+ * (version 2) fits nothing. A null catalog (none loaded) checks nothing
+ * else. Not ok, `changed` names the field that no longer fits, what the
+ * lease holds (`granted`) and what the row grants now (`current`).
+ * @returns {{ ok: boolean, reason: null|"lease_model_changed"|"row_removed"|"approval_required"|"envelope_narrowed"|"egress_narrowed"|"axis_narrowed",
  *   changed?: { field: string, granted: unknown, current: unknown } }}
  */
 export function leaseFits(lease, stamp, catalog) {
-  if (!lease || !stamp?.label || !catalog) return { ok: true, reason: null };
   const unfit = (reason, field, granted, current) => ({ ok: false, reason, changed: { field, granted, current } });
+  if (lease && stamp?.v === PRE_SIBLING_VERSION) return unfit("lease_model_changed", "stamp", stamp.v, STAMP_VERSION);
+  if (!lease || !stamp?.label || !catalog) return { ok: true, reason: null };
   const row = rowsByLabel(catalog).get(stamp.label);
   if (!row) return unfit("row_removed", "row", stamp.label, null);
   const g = rowGrant(row);
-  if (stamp.kind === STAMP_KIND.child && !g.authority_boundary) return unfit("no_authority_boundary", "authority_boundary", true, false);
   if (g.approval === "require_approval" && !stamp.approved) return unfit("approval_required", "approval", "allow", g.approval);
   const envelope = lease.envelope ?? "ReadOnly";
   if (!envelopeWithin(g.envelope, envelope)) return unfit("envelope_narrowed", "envelope", envelope, g.envelope);
@@ -249,8 +331,9 @@ function common(a, b) {
 /**
  * The catalog that grants no more than either: each row both have, at the
  * narrower envelope, with the egress and capabilities both grant, needing
- * approval if either does. A row one lacks is not granted. `b` null (a file
- * that does not read or parse) grants no row.
+ * approval if either does, and the outside tools both grant (every row
+ * names its tools when either catalog scopes them). A row one lacks is not
+ * granted. `b` null (a file that does not read or parse) grants no row.
  */
 export function overlapCatalogs(a, b) {
   const theirs = rowsByLabel(b);
@@ -259,21 +342,27 @@ export function overlapCatalogs(a, b) {
     .map((row) => {
       const mine = rowGrant(row);
       const other = rowGrant(theirs.get(row.label));
-      const { approver: _approver, limits: _limits, ...rest } = row;
+      const { approver: _approver, limits: _limits, tools: _tools, destinations: _destinations, ...rest } = row;
       const approver = narrowerApprover(mine.approver, other.approver);
       const limits = lowerLimits(mine.limits, other.limits);
+      const tools = commonTools(toolsOf(a, mine), toolsOf(b, other));
+      const destinations = narrowerDestinations(mine.destinations, other.destinations);
       return {
         ...rest,
         ...(approver ? { approver } : {}),
         ...(limits ? { limits } : {}),
+        ...(tools ? { tools } : {}),
+        ...(destinations !== undefined ? { destinations } : {}),
         envelope: narrower(mine.envelope, other.envelope),
         egress: common(mine.egress, other.egress),
         axis: common(mine.axis, other.axis),
         approval: mine.approval === "require_approval" || other.approval === "require_approval" ? "require_approval" : row.approval,
-        authority_boundary: mine.authority_boundary && other.authority_boundary,
+        project: mine.project && other.project ? "publish" : "local",
       };
     });
-  return { ...a, rows };
+  // No surviving tool rows means deny-all, never the legacy unscoped mode.
+  const denyTools = !rows.length && (catalogScopesTools(a) || catalogScopesTools(b));
+  return { ...a, rows, ...(denyTools ? { denyTools: true } : {}) };
 }
 
 /**

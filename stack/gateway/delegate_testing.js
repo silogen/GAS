@@ -17,6 +17,7 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
+import { perCallEvidence, perCallPin } from "../shared/testing/sandbox_evidence.js";
 
 export const HARNESS = fileURLToPath(new URL("../shared/testing/fake_subagent.mjs", import.meta.url));
 export const FIX = "apply the fix and patch the production file";
@@ -41,19 +42,29 @@ export const fileExec = async (command, { cwd }) => {
 };
 /** A session-sandbox helper whose sandboxes keep their own copy of each
  *  imported lease directory, running fileExec there: a file a command writes
- *  reaches the host only when it is synced back. */
-export function emulatedHelper(stateRoot) {
+ *  reaches the host only when it is synced back. `onSyncBack(path)` runs
+ *  before each sync back. */
+export function emulatedHelper(stateRoot, { onSyncBack = () => {} } = {}) {
   const disks = mkdtempSync(join(tmpdir(), "delegate-vm-"));
   let n = 0;
   const create = async () => {
     const disk = join(disks, `sbx-${++n}`);
+    const active = new Set();
     mkdirSync(disk);
     return {
-      handle: { sandbox_id: `sbx-${n}` },
-      bindInfo: () => ({ sandbox_id: `sbx-${n}`, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: `sbx-${n}` },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: `sbx-${n}`, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true }),
-      exec: ({ command, cwd }) => fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) }),
+      exec: async ({ command, cwd, leaseId, policy }) => {
+        if (leaseId !== cwd) throw new Error("wrong lease");
+        active.add(leaseId);
+        const result = await fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) });
+        return { ...result, ...perCallEvidence(leaseId, policy) };
+      },
+      releaseLease: async (leaseId) => active.delete(leaseId),
       syncBack: async ({ path, keep }) => {
+        if (active.has(path)) throw new Error("sync before lease release");
+        await onSyncBack(path);
         const host = join(stateRoot, path);
         const fresh = `${host}.sync`;
         cpSync(join(disk, path), fresh, { recursive: true });
@@ -108,7 +119,7 @@ export function deskDoor(dir, desk) {
   };
 }
 
-export async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null, sandboxed = false } = {}) {
+export async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null, sandboxed = false, onSyncBack } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
   const door = desk ? deskDoor(dir, desk) : null;
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
@@ -139,7 +150,7 @@ export async function withDelegation(fn, { env: extra = {}, exec = echoExec, des
     ...(sandboxed ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...extra,
   };
-  const helper = sandboxed ? emulatedHelper(env.AXIS_STATE_ROOT) : null;
+  const helper = sandboxed ? emulatedHelper(env.AXIS_STATE_ROOT, { onSyncBack }) : null;
   const gw = createUnifiedGateway({
     env,
     // An injected exec runs in place of the sandbox.

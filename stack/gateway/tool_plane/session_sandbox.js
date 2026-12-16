@@ -55,13 +55,14 @@ import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
 import { GUEST_PROJECT_PATH } from "./native_files.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { axisMode as configuredMode, executionMode, isProduction } from "../../shared/gas_profile.js";
 import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
 import { SESSION_VM_DEVELOPER_SKILLS, readStagedSet, skillSetSpec } from "../../shared/developer_skills.js";
 import { SESSION_VM_SKILLS } from "../../shared/skills.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
+  checkExecution,
   createSessionSandbox,
   execArgv,
   execDigest,
@@ -162,6 +163,7 @@ export function treeFingerprint(dir) {
  * backend high_assurance accepts: OpenVMM on Windows, Firecracker elsewhere.
  */
 export function sandboxProfile(env, platform = process.platform) {
+  executionMode(env, platform);
   const value = env.SANDBOX_PROFILE || "standard";
   if (platform === "win32") {
     return { name: "high_assurance", requireAssurance: "high", microvmBackend: "openvmm", hostFallback: false };
@@ -520,6 +522,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
 }
 
 export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, onSynced, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
+  const axisMode = executionMode(env);
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -538,6 +541,8 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   const staged = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
+        axisMode,
+        create: (options) => createSessionSandbox({ ...options, env }),
         socketPath: env.SANDBOX_SOCKET,
         sessionId,
         stateRoot,
@@ -547,7 +552,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         requireAssurance: profile.requireAssurance,
         microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
-        requireReceipts: isProduction(env) || staged,
+        requireReceipts: isProduction(env) || staged || axisMode !== "per_call",
         requireSkills: skills?.state === "loaded" ? { digest: skills.digest ?? null, root: skills.root ?? null } : null,
         requireDeveloperSkills:
           developer?.state === "loaded" ? { digest: developer.digest ?? null, root: developer.root ?? null, dir: developer.dir ?? null } : null,
@@ -562,7 +567,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         authorizeHarness,
       })
     : null;
-  return { profile, executor };
+  return Object.freeze({ profile, executor, axisMode });
 }
 
 /** Where an admitted command runs: the session sandbox, a refusal (no
@@ -572,7 +577,12 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
  *  the session sandbox with the call, and `host` applies them. `receipt` is
  *  the broker's for this call; a helper configured with a broker redeems it
  *  before it execs. */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, timeoutMs = null, host, signal }) {
+export function routeExec({ profile, executor, axisMode = configuredMode() }, { command, cwd, lease, policyPath, limits = null, receipt = null, timeoutMs = null, host, signal }) {
+  if ((axisMode !== "per_call" && (!executor || profile.hostFallback || profile.microvmBackend !== "firecracker"))
+      || (executor && executor.axisMode !== axisMode)
+      || (Object.hasOwn(process.env, "GAS_EXPERIMENTAL_AXIS_MODE") && configuredMode() !== axisMode)) {
+    return Promise.resolve(refusedResult("axis_mode", "AXIS mode does not match the session sandbox"));
+  }
   if (!policyPath) {
     return Promise.resolve(
       refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
@@ -591,6 +601,16 @@ export function routeExec({ profile, executor }, { command, cwd, lease, policyPa
 }
 
 export class SessionSandboxExecutor {
+  #axisMode;
+  // These outlive a lost VM. A fresh sandbox may serve a *different*
+  // lease but cannot recreate the same persistent supervisor.
+  #released = new Set();
+  #poisoned = new Map();
+
+  get axisMode() {
+    return this.#axisMode;
+  }
+
   /**
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
    *   treeBin?: string | null, syncEach?: boolean, create?: typeof createSessionSandbox,
@@ -622,6 +642,7 @@ export class SessionSandboxExecutor {
    */
   constructor({
     socketPath,
+    axisMode = executionMode(),
     sessionId,
     stateRoot,
     treeBin = null,
@@ -645,6 +666,12 @@ export class SessionSandboxExecutor {
     harnessLaunch = null,
     authorizeHarness = null,
   }) {
+    if (axisMode !== "per_call" && (!["none", "per_lease"].includes(axisMode) || !socketPath
+        || process.platform !== "linux" || requireAssurance !== "high" || microvmBackend !== "firecracker"
+        || !requireReceipts || harnessLaunch?.view || (syncEach && axisMode === "per_lease"))) {
+      throw new SandboxError("axis_mode", "invalid AXIS mode or missing high-assurance Firecracker controls");
+    }
+    this.#axisMode = axisMode;
     this.socketPath = socketPath;
     this.sessionId = sessionId;
     this.stateRoot = resolve(stateRoot);
@@ -701,6 +728,14 @@ export class SessionSandboxExecutor {
       );
     }
     if (this.closing) return Promise.resolve(refusedResult("closing", "the session is ending"));
+    if (Object.hasOwn(env, "GAS_EXPERIMENTAL_AXIS_MODE") && configuredMode(env) !== this.axisMode) {
+      return Promise.resolve(refusedResult("axis_mode", "requested mode differs from startup"));
+    }
+    if (this.axisMode !== "per_call" && (!receipt?.command_id || !limits
+        || !Number.isSafeInteger(limits.tasks) || limits.tasks <= 0 || !Number.isSafeInteger(limits.memory_mb)
+        || limits.memory_mb <= 0 || !Number.isFinite(limits.cpus) || limits.cpus < 0.01)) {
+      return Promise.resolve(refusedResult("axis_mode", "a broker receipt and lease limits are required"));
+    }
     const policy = this.#policyText(policyPath);
     if (policy === null) {
       return Promise.resolve(
@@ -715,7 +750,7 @@ export class SessionSandboxExecutor {
 
   /** The lease's policy text, else the ReadOnly floor's, else null. */
   #policyText(policyPath) {
-    for (const path of [policyPath, this.floorPolicyPath]) {
+    for (const path of this.axisMode === "per_call" ? [policyPath, this.floorPolicyPath] : [policyPath]) {
       if (!path) continue;
       try {
         const text = this.readPolicy(path);
@@ -728,6 +763,12 @@ export class SessionSandboxExecutor {
   }
 
   async #run({ leaseId, dir, command, policy, limits, receipt, timeoutMs, env, startedAt, signal }) {
+    if (this.#poisoned.has(leaseId)) {
+      const poisonReason = this.#poisoned.get(leaseId);
+      return { ...refusedResult("lease_poisoned", poisonReason), poisonReason };
+    }
+    if (this.#released.has(leaseId)) return refusedResult("lease_released", "lease supervisor already released");
+    const sandboxStarts = this.ready ? 0 : 1;
     let sandbox;
     try {
       sandbox = await this.#sandbox();
@@ -747,6 +788,8 @@ export class SessionSandboxExecutor {
     try {
       await this.#bringIn(sandbox, leaseId, dir);
       result = await sandbox.exec({
+        leaseId,
+        axisMode: this.axisMode,
         command: sandboxCommand(command, env),
         cwd: dir,
         policy,
@@ -756,21 +799,36 @@ export class SessionSandboxExecutor {
         ...(this.stablePath ? { stablePath: true } : {}),
         ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
       });
+      checkExecution(result.execution, { mode: this.axisMode, leaseId, policy, enforcing: sandbox.bindInfo().enforcing, degraded: result.degraded });
     } catch (e) {
+      if (e.kind === "protocol" || /lease poisoned/i.test(e.message)
+          || (this.axisMode === "per_lease" && (DEAD_KINDS.has(e.kind) || e.kind === "timeout"))) {
+        this.#poisoned.set(leaseId, e.message);
+      }
       if (DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
       this.log(`session sandbox refused ${leaseId}: ${e.message}`);
-      return refusedResult(errorKind(e), e.message);
+      return {
+        ...refusedResult(errorKind(e), e.message), durationMs: Date.now() - startedAt, sandboxStarts,
+        requestedAxisMode: this.axisMode, effectiveAxisMode: this.#info(sandbox).axis_mode,
+        poisonReason: this.#poisoned.get(leaseId), executionUnknown: true,
+      };
     }
     if (leaseId === this.viewLeaseId) await this.#copyBack(sandbox, leaseId, dir);
     if (this.syncEach) {
-      await sandbox
-        .syncBack({ path: dir, keep: HOST_AUTHORITATIVE })
-        .then((synced) => this.#synced(leaseId, dir, synced))
-        .catch((e) => this.log(`sync-back of ${leaseId} failed: ${e.message}`));
+      const { error, durationMs } = await this.#syncBack(sandbox, leaseId, dir);
+      if (error) {
+        this.#emitSyncFailed(sandbox, leaseId, "each", error, durationMs);
+        if (this.#poisoned.has(leaseId)) {
+          result = { ...result, ...refusedResult("lease_poisoned", error), poisonReason: error };
+        }
+      }
     }
     const info = this.#info(sandbox);
     return {
       ...result,
+      sandboxStarts,
+      requestedAxisMode: this.axisMode,
+      effectiveAxisMode: info.axis_mode,
       durationMs: Date.now() - startedAt,
       sandboxId: info.sandbox_id ?? sandbox.handle?.sandbox_id ?? null,
       sandboxBackend: info.backend ?? null,
@@ -823,6 +881,8 @@ export class SessionSandboxExecutor {
    * { ok: true, report } or { ok: false, kind, message }.
    */
   startService({ serviceId, lease, workspace, command, env = {}, policyPath, limits = null, readyMs, receipt = null }) {
+    if (this.axisMode !== "per_call") return Promise.resolve({ ok: false, kind: "axis_mode", message: "no services in this AXIS mode" });
+    const startedAt = Date.now();
     const dir = this.#leaseDir(lease, workspace);
     if (!dir) return Promise.resolve({ ok: false, kind: "no_lease_workspace", message: "the service needs its lease's directory" });
     if (this.closing) return Promise.resolve({ ok: false, kind: "closing", message: "the session is ending" });
@@ -835,6 +895,7 @@ export class SessionSandboxExecutor {
     if (!policy) return Promise.resolve({ ok: false, kind: "policy_unavailable", message: "the lease's AXIS policy is not readable" });
     return this.#serial(async () => {
       let sandbox;
+      const sandboxStarts = this.ready ? 0 : 1;
       try {
         sandbox = await this.#sandbox();
         if (!this.leases.has(lease.lease_id) && !this.unsynced.has(lease.lease_id) && this.#held(lease.lease_id)) {
@@ -852,7 +913,7 @@ export class SessionSandboxExecutor {
           ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
         });
         this.services.set(serviceId, lease.lease_id);
-        return { ok: true, report };
+        return { ok: true, report, effectiveAxisMode: sandbox.bindInfo().axis_mode, sandboxStarts, durationMs: Date.now() - startedAt };
       } catch (e) {
         if (sandbox && DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
         this.log(`service ${serviceId} not started: ${e.message}`);
@@ -893,7 +954,7 @@ export class SessionSandboxExecutor {
     } catch (e) {
       this.ready = null;
       this.log(`session sandbox prewarm failed: ${e.message}`);
-      if (this.harnessInVm) throw e;
+      if (this.harnessInVm || this.axisMode !== "per_call" || e.kind === "protocol") throw e;
       return null;
     }
   }
@@ -919,7 +980,8 @@ export class SessionSandboxExecutor {
     return !this.leases.has(leaseId) && !this.unsynced.has(leaseId) && !this.#held(leaseId);
   }
 
-  /** Syncs the lease's directory back to the host without releasing it. */
+  /** Syncs back without surrendering GAS's lease. The inner supervisor,
+   *  when present, must be released and cannot be started again. */
   syncLease(leaseId) {
     return this.#serial(() => this.#syncLease(leaseId));
   }
@@ -930,6 +992,7 @@ export class SessionSandboxExecutor {
    *  calls that write the lease never overlap. Null while the lease has not
    *  been in the sandbox. */
   view(leaseId, fn) {
+    if (this.axisMode !== "per_call") return Promise.reject(new SandboxError("axis_mode", "no view in this AXIS mode"));
     return this.#serial(async () => {
       const seen = this.leases.get(leaseId);
       if (!seen) return null;
@@ -942,6 +1005,7 @@ export class SessionSandboxExecutor {
    *  then on each call on that lease is copied back into the view, until
    *  the lease leaves the sandbox. Returns the runner's fill report. */
   fillView(leaseId) {
+    if (this.axisMode !== "per_call") return Promise.reject(new SandboxError("axis_mode", "no view in this AXIS mode"));
     const dir = safeLeaseId(leaseId);
     if (!dir) return Promise.reject(new SandboxError("invalid_request", "the view needs a lease"));
     if (this.closing) return Promise.reject(new SandboxError("closing", "the session is ending"));
@@ -982,22 +1046,20 @@ export class SessionSandboxExecutor {
     } catch {
       return { ok: false, reason: "sandbox_unavailable" };
     }
-    try {
-      const synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
-      this.#synced(leaseId, lease.dir, synced);
+    const { synced, error, gone, durationMs } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    if (synced) {
       return {
         ok: true,
         synced,
         skipped: Array.isArray(synced?.skipped) ? synced.skipped : [],
       };
-    } catch (e) {
-      this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      if (e.kind === "not_found") {
-        await this.#lost(sandbox);
-        return { ok: false, reason: SANDBOX_LOST };
-      }
-      return { ok: false, reason: packBlockReason(e) || e.message || "sync_failed" };
     }
+    if (gone) {
+      await this.#lost(sandbox);
+      return { ok: false, reason: SANDBOX_LOST };
+    }
+    if (this.#poisoned.has(leaseId)) this.#emitSyncFailed(sandbox, leaseId, "sync", error, durationMs);
+    return { ok: false, reason: error };
   }
 
   /** Syncs the lease's directory back to the host and stops using it. The
@@ -1021,29 +1083,43 @@ export class SessionSandboxExecutor {
     } catch {
       return { released: false, synced: null, error: null };
     }
-    const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    const { synced, error, gone, durationMs } = await this.#syncBack(sandbox, leaseId, lease.dir);
     if (gone) {
-      this.#emitRelease(sandbox, leaseId, SANDBOX_LOST, null, SANDBOX_LOST);
+      this.#emitRelease(sandbox, leaseId, SANDBOX_LOST, null, SANDBOX_LOST, durationMs);
       await this.#lost(sandbox);
       return { released: true, synced: null, error: SANDBOX_LOST };
     }
     if (synced) this.#handBack(leaseId);
     else this.unsynced.set(leaseId, lease.dir);
     this.log(`released ${leaseId} from sandbox ${sandbox.handle?.sandbox_id} (${reason})`);
-    this.#emitRelease(sandbox, leaseId, reason, synced, error);
+    this.#emitRelease(sandbox, leaseId, reason, synced, error, durationMs);
     return { released: true, synced, error };
   }
 
   async #syncBack(sandbox, leaseId, dir) {
+    const startedAt = Date.now();
+    // All exports, including mid-turn, idle and retries, cross this barrier.
+    // An ambiguous release is terminal, even if the helper later reconnects.
+    if (!this.#poisoned.has(leaseId)) {
+      try {
+        await sandbox.releaseLease(leaseId);
+        if (this.axisMode === "per_lease") this.#released.add(leaseId);
+      } catch (error) {
+        this.#poisoned.set(leaseId, `lease release failed: ${error.message}`);
+      }
+    }
+    if (this.#poisoned.has(leaseId)) {
+      return { synced: null, error: this.#poisoned.get(leaseId), gone: false, dead: false, durationMs: Date.now() - startedAt };
+    }
     try {
       const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
       this.#synced(leaseId, dir, synced);
-      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false };
+      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false, gone: false, durationMs: Date.now() - startedAt };
     } catch (e) {
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
       // The helper no longer has the sandbox (reaped, or it restarted);
       // unavailable may pass, so the lease waits for a retry instead.
-      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind), gone: e.kind === "not_found" };
+      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind), gone: e.kind === "not_found", durationMs: Date.now() - startedAt };
     }
   }
 
@@ -1079,7 +1155,7 @@ export class SessionSandboxExecutor {
     for (const leaseId of ids) {
       const dir = this.unsynced.get(leaseId);
       if (!dir) continue;
-      const { synced, error, gone } = await this.#syncBack(sandbox, leaseId, dir);
+      const { synced, error, gone, durationMs } = await this.#syncBack(sandbox, leaseId, dir);
       if (gone) {
         await this.#lost(sandbox);
         return;
@@ -1087,9 +1163,9 @@ export class SessionSandboxExecutor {
       if (synced) {
         this.unsynced.delete(leaseId);
         this.#handBack(leaseId);
-        this.#emitRelease(sandbox, leaseId, reason, synced, null);
+        this.#emitRelease(sandbox, leaseId, reason, synced, null, durationMs);
       } else {
-        this.#emitSyncFailed(sandbox, leaseId, reason, error);
+        this.#emitSyncFailed(sandbox, leaseId, reason, error, durationMs);
       }
     }
   }
@@ -1155,10 +1231,10 @@ export class SessionSandboxExecutor {
       for (const [leaseId, r] of results) {
         if (r.synced && this.unsynced.delete(leaseId)) {
           this.#handBack(leaseId);
-          this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+          this.#emitRelease(sandbox, leaseId, "idle", r.synced, null, r.durationMs);
         }
       }
-      for (const [leaseId, r] of failed) this.#emitSyncFailed(sandbox, leaseId, "idle", r.error);
+      for (const [leaseId, r] of failed) this.#emitSyncFailed(sandbox, leaseId, "idle", r.error, r.durationMs);
       this.log(
         `idle: keeping session sandbox ${sandbox.handle?.sandbox_id}: ` +
           `${failed.map(([id]) => id).join(", ")} did not sync back`,
@@ -1167,7 +1243,7 @@ export class SessionSandboxExecutor {
     }
     for (const [leaseId, r] of results) {
       this.#handBack(leaseId);
-      this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+      this.#emitRelease(sandbox, leaseId, "idle", r.synced, null, r.durationMs);
     }
     this.leases.clear();
     this.unsynced.clear();
@@ -1209,6 +1285,7 @@ export class SessionSandboxExecutor {
     }
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
+      if (this.axisMode === "per_lease") this.#released.add(leaseId);
       this.#handBack(leaseId);
       this.#emitRelease(sandbox, leaseId, reason, null, "discarded");
     }
@@ -1257,17 +1334,18 @@ export class SessionSandboxExecutor {
     this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
+      if (this.axisMode === "per_lease" && !this.#poisoned.has(leaseId)) this.#poisoned.set(leaseId, SANDBOX_LOST);
       this.#emitRelease(sandbox, leaseId, "sandbox_lost", null, "sandbox_lost");
     }
     this.unsynced.clear();
     await sandbox.close().catch(() => {});
   }
 
-  #emitRelease(sandbox, leaseId, reason, synced, error) {
+  #emitRelease(sandbox, leaseId, reason, synced, error, durationMs = null) {
     try {
       this.onRelease({
         leaseId,
-        ...this.#where(sandbox),
+        ...this.#where(sandbox, leaseId, durationMs),
         reason,
         synced,
         syncError: synced ? null : error || "sync_failed",
@@ -1287,18 +1365,22 @@ export class SessionSandboxExecutor {
     }
   }
 
-  #emitSyncFailed(sandbox, leaseId, reason, error) {
+  #emitSyncFailed(sandbox, leaseId, reason, error, durationMs) {
     this.log(`sync-back of ${leaseId} failed (${reason}); the sandbox keeps its work: ${error}`);
     try {
-      this.onSyncFailed({ leaseId, ...this.#where(sandbox), reason, syncError: error || "sync_failed" });
+      this.onSyncFailed({ leaseId, ...this.#where(sandbox, leaseId, durationMs), reason, syncError: error || "sync_failed" });
     } catch (e) {
       this.log(`sync-failed hook for ${leaseId}: ${e.message}`);
     }
   }
 
-  #where(sandbox) {
+  #where(sandbox, leaseId, durationMs) {
     const info = this.#info(sandbox);
     return {
+      requestedAxisMode: this.axisMode,
+      effectiveAxisMode: info.axis_mode ?? null,
+      poisonReason: this.#poisoned.get(leaseId) ?? null,
+      durationMs,
       sandboxId: info.sandbox_id ?? sandbox.handle?.sandbox_id ?? null,
       backend: info.backend ?? null,
       assurance: info.assurance ?? null,
@@ -1360,6 +1442,7 @@ export class SessionSandboxExecutor {
       }
       this.ready = this.create({
         socketPath: this.socketPath,
+        axisMode: this.axisMode,
         sessionId: this.sessionId,
         workspaceSource: this.stateRoot,
         emptyWorkspace: true,
@@ -1409,17 +1492,20 @@ export class SessionSandboxExecutor {
   }
 
   async #checkSandbox(sandbox) {
-    if (!this.requireAssurance && !this.requireReceipts && !this.requireSkills && !this.requireDeveloperSkills) return sandbox;
     const info = sandbox.bindInfo();
     let refusal = null;
     let kind = "assurance";
-    if (this.requireAssurance && info.assurance !== this.requireAssurance) {
+    if (![info, sandbox.handle].every((source) =>
+      source?.axis_mode === this.axisMode && source.helper_axis_mode === this.axisMode && source.runner_axis_mode === this.axisMode)) {
+      refusal = "missing or inconsistent AXIS mode on sandbox, helper or runner";
+      kind = "protocol";
+    } else if (this.requireAssurance && info.assurance !== this.requireAssurance) {
       refusal = `backend ${info.backend} (assurance ${info.assurance ?? "unknown"}) is not ${this.requireAssurance}`;
     } else if (this.requireAssurance === "high" && info.backend !== this.microvmBackend) {
       // Host attributes backend/assurance. A guest Hello cannot raise oci to high.
       refusal = `guest cannot raise assurance: backend ${info.backend} is not ${this.microvmBackend}`;
-    } else if (this.requireAssurance && info.enforcing !== true) {
-      refusal = `backend ${info.backend} does not report AXIS enforcing`;
+    } else if (this.requireAssurance && info.enforcing !== (this.axisMode !== "none")) {
+      refusal = this.axisMode === "none" ? "none mode cannot report AXIS enforcement" : `backend ${info.backend} does not report AXIS enforcing`;
     } else if (this.requireReceipts && info.receipts !== true) {
       refusal = "the helper does not redeem receipts with the broker";
     } else if (this.requireSkills && skillsMismatch(this.requireSkills, sandbox.handle?.image?.skills_digest)) {

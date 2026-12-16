@@ -60,7 +60,7 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 					}
 					res["import_ms"] = ms(time.Since(ti))
 				}
-				out, err := g.Exec([]string{"bash", "-c", s.cmd}, work, nil, 300*time.Second, policy, nil)
+				out, err := g.Exec(lease, []string{"bash", "-c", s.cmd}, work, nil, 300*time.Second, policy, nil)
 				if err != nil {
 					errs = append(errs, s.name+": "+err.Error())
 					return
@@ -76,6 +76,10 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 			}
 			res["calls"] = calls
 			te := time.Now()
+			if err := g.ReleaseLease(lease); err != nil {
+				errs = append(errs, "release: "+err.Error())
+				return
+			}
 			got, err := g.Export(lease, 64<<20)
 			var body []byte
 			if err == nil {

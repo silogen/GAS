@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
+import { axisMode } from "../../shared/profile_env.js";
 import { newTraceId } from "./trace.js";
 import {
   listCandidates as walletListCandidates,
@@ -45,6 +46,7 @@ export class SessionIdentity {
   /** `processUid` replaces this process's own uid, for tests; nothing in env sets it. */
   constructor(env = process.env, { processUid = ownUid() } = {}) {
     this.session = makeSessionId(env.AXIS_SESSION);
+    this.requestedAxisMode = axisMode(env);
     // A subagent's session: the session whose turn started it, as whoever
     // spawned it names it (scripts/spawn_subagent_session.sh).
     this.parentSession = String(env.AXIS_PARENT_SESSION || "").trim() || null;

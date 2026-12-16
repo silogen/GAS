@@ -31,6 +31,13 @@ for a person.
 
 ## Principles
 
+For installed journeys, leave `GAS_EXPERIMENTAL_AXIS_MODE` unset even on a
+dev install. Explicit values are checkout experiments only, not release evidence.
+For a checkout comparison, check the requested and effective modes, lease,
+selected policy digest and receipt redemptions. Count `axis_starts` on the
+command rows separately from `sandbox_starts` and the startup probe. `allow`
+is admission, not proof that AXIS ran; unknown evidence is not a zero.
+
 1. **Drive it like a developer.** The interactive harness in a terminal, a real model, the developer's own words.
    `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the
    interactive journey shows it. Several of our findings (reminder blocks reaching the classifier, the background
@@ -311,7 +318,11 @@ and a suggested fix.
   A clone's `env.sh` in the same shell drops that `CARGO_TARGET_DIR` again. Source the `env.sh` of the tree you
   run: `run_vm_gateway.sh` refuses a `GAS_PREBUILT` from another tree.
 - **DefenseClaw refuses a home under a writable directory:** a shared `/scratch` that its group can write
-  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home.
+  (without the sticky bit) skips the DefenseClaw install. Set `DEFENSECLAW_HOME` under your own home, if that
+  is local disk. On an NFS home DefenseClaw's audit store is too slow and the gateway refuses every command:
+  use a directory under a root-owned local path that has the sticky bit, such as `/var/tmp`. Create it
+  yourself first (`mkdir -m 700 /var/tmp/$USER-defenseclaw`): the name is guessable, and setup refuses a
+  directory another user created.
 - **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
   prompts, ledger notes or reports.
 - **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.

@@ -6,7 +6,7 @@
 //
 // Snapshot (source of authority): lease_id, parent_lease_id, campaign_id,
 // lease_epoch, state, expiry. campaign_id is the root lease_id, written at mint
-// from a parent-chain walk (not copied from the parent's column) and never
+// from a parent-chain walk (not inherited from the parent's column) and never
 // updated. Extending a parent whose campaign_id disagrees with that walk is
 // campaign_drift. The parent chain remains the ground truth; the column is a
 // derived join key.
@@ -367,6 +367,7 @@ export function migrateLeaseAuthority(db) {
       code             TEXT NOT NULL,
       created_at       REAL NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS lease_revokes_by_lease ON lease_commands(lease_id) WHERE op = 'revoke' AND ok = 1;
   `);
   migrateAuthorityChain(db);
   const cols = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
@@ -1119,6 +1120,22 @@ export class LeaseAuthority {
   applied(command_id) {
     if (!this.#db || !command_id) return false;
     return Boolean(this.#getCommand.get(command_id)?.ok);
+  }
+
+  /** Evidence for recovering staged versions, never for admitting a call.
+   *  A successful revoke can be a no-op: check the actual transition, and
+   *  let any separate stop (including one after the turn ended) veto it. */
+  endedWithTurn(lease_id) {
+    const row = this.getVerified(lease_id);
+    if (!row || ![LEASE_STATE.DRAINING, LEASE_STATE.REVOKED].includes(row.state)) return false;
+    const end = this.#db.prepare(
+      "SELECT time, payload FROM authority_log WHERE lease_id = ? AND type = ? AND state = ? ORDER BY seq DESC LIMIT 1",
+    ).get(lease_id, L4_TYPE.revoke, LEASE_STATE.DRAINING);
+    const command = `turn-end:${lease_id}`;
+    if (!end || (row.expiry != null && row.expiry <= end.time) || JSON.parse(end.payload).command_id !== command) return false;
+    return !this.#db.prepare(
+      "SELECT 1 FROM lease_commands WHERE lease_id = ? AND op = 'revoke' AND ok = 1 AND command_id <> ? LIMIT 1",
+    ).get(lease_id, command);
   }
 
   apply(cmd) {

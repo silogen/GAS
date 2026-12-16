@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Tiny catalog + Simple Jev (label selector)
 
 Jev answers which catalog **labels** are in the prompt. The catalog already
-owns envelope, `authority_boundary`, and approval. The ledger broker is the
+owns envelope, `project`, and approval. The ledger broker is the
 only mint. The selector does not mint.
 
 DefenseClaw is a third seat (consult-policy). We POST tool/prompt content to
@@ -26,10 +26,10 @@ Replay table (fixture scores, not a live promise):
 | Investigation | mint `ReadOnly` | L102 |
 | Testing | mint `ExecuteLocal` | L103 |
 | Remediation | `require_approval` | none |
-| Research | fold onto L101 | none |
+| Research | mint `ReadOnly` with its web egress | L104 |
 | other | skip (below threshold) | none |
 
-L102/L103 are demo handles the poster presents **after** catalog says mint.
+L102 to L104 are demo handles the poster presents **after** catalog says mint.
 Jev did not pick those ids.
 
 ```

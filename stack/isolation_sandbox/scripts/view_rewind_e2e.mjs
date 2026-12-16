@@ -62,7 +62,7 @@ const probe = async (...probeArgs) => {
 const put = (name, text) => probe("puthex", `${P}/${name}`, Buffer.from(text).toString("hex"));
 /** The lease's file, exactly: "" when there is none (see view_commit_e2e.mjs). */
 const lease = async (name) => {
-  const r = await sandbox.exec({ command: `test -f ${name} && base64 ${name}`, cwd: "L1", timeoutMs: 20_000 });
+  const r = await sandbox.exec({ command: `test -f ${name} && base64 ${name}`, leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
   return r.code === 0 ? Buffer.from(r.stdout.replace(/\s+/g, ""), "base64").toString("utf8") : "";
 };
 
@@ -143,7 +143,7 @@ try {
   const quiet = await sync();
   check("after which the next commit finds nothing", quiet.out.apply !== null && quiet.out.scan.changes.length === 0, JSON.stringify(quiet.out.scan.changes));
 
-  await sandbox.exec({ command: "printf 'tool = 1\\n' > b.py", cwd: "L1", timeoutMs: 20_000 });
+  await sandbox.exec({ command: "printf 'tool = 1\\n' > b.py", leaseId: "L1", cwd: "L1", timeoutMs: 20_000 });
   await put("b.py", "b = 1\n");
   const overtaken = await sync("rewind");
   check(

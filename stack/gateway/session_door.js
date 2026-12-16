@@ -70,11 +70,49 @@
 //                         (head_not_synced, sandbox_lost), or while files a
 //                         session changed after outside content tainted it
 //                         are not cleared (work_tainted).
-//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//   POST /session/project/files    {"paths": [...], "generation"?: n}: those files,
+//                         as frames; of the staged head's generation n, the one
+//                         the manifest named (409 generation_gone when it never
+//                         had it).
 //   POST /session/project/landed   what one pull did in the checkout, as the
 //                         client reports it (counts and digests), for the ledger,
 //                         and the files it kept, for the model.
-//                         The four, for the uid that started the session only;
+//   GET  /session/project/staging  with GAS_TURN_STAGING=on, the work's head
+//                         generation and its stagings (gateway/staging_plane.js):
+//                         { root, generation, diverged: [{ path, reason,
+//                         generation }], diverged_count, stagings: [{ id,
+//                         session, turn, parked, open_here, base_generation,
+//                         files, tainted, release: { approval_id, state, by,
+//                         decided_by, decided_role, decided_at } | null }], backups: [{ id,
+//                         kind, lease_id, staging_id, turn, files, tainted, at }] }.
+//                         diverged: the files a pull kept your version of.
+//   POST /session/project/staging/release  {"id": ...}: that staging onto the
+//                         head, as the release tool would (outcome, files, text);
+//                         a marked one, or any while the session is tainted,
+//                         answers awaiting_approval (approval_id) and waits for
+//                         an approver.
+//                         Under GAS_PROFILE=dev it waits for the session's
+//                         developer too, with no approver service as well:
+//   POST /session/project/staging/show     {"id": ...}: its held release's
+//                         changes and a digest binding them to this request;
+//                         with "file" and that "digest": that file's whole
+//                         diff (404 no_file, 409 wrong_digest on replacement).
+//   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
+//                         release, landing if the staging still holds exactly
+//                         those changes (approval_stale otherwise); 409
+//                         wrong_digest for any other digest.
+//   POST /session/project/staging/deny     {"id": ..., "digest": ...}: that release refused;
+//                         the staging is kept. These three answer 403 not_dev
+//                         under production, 403 approver_hold while an
+//                         approver holds the work's releases, and 409
+//                         not_held when no release of that staging waits.
+//   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
+//   POST /session/project/staging/export   {"id": ...}: that backup's files
+//                         ({ path, exec, sha256, content (base64) } or
+//                         { path, deleted }); 413 too_large past 32 MiB.
+//                         409 staging_off with GAS_TURN_STAGING=off; 404
+//                         no_staging, no_backup.
+//                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
@@ -84,8 +122,8 @@
 //
 // Both answers also carry `held` while the current turn is held for an
 // approver, or was approved and is still the current turn: { turn, envelope,
-// category, state (pending, approved, denied, expired, no_approver, stale,
-// epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
+// category, state (pending, approved, denied, expired, no_approver,
+// too_many_rows, stale, epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
 // waiting (calls waiting for the decision), note (what the model is told), and
 // for a turn held because the classifier's cross-check did not confirm it, why
 // ("cross_check"), other (the cross-check's pick) and failed }.
@@ -115,10 +153,10 @@
 // one answers on, a door its gateway left behind, it replaces. close() removes
 // the path only while it is still this door's socket.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,12 +165,15 @@ import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { readFrames, writeFrames } from "../shared/project_tree.js";
+import { safeTarget } from "../shared/turn_staging.js";
 
 const MAX_BODY = 1024;
 const DESK_BODY = 32 * 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
 // The counts and digests, and the kept files' names (project_client.js keptPaths).
 const MAX_RECEIPT_BODY = 40 * 1024;
+/** A staging's id (shared/turn_staging.js). */
+const STAGING_ID = /^[0-9a-z][0-9a-z-]{0,63}$/;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -171,6 +212,8 @@ export function holdLine(held) {
       return `turn ${held.turn}: ${what} denied${by}${unconfirmed}: the turn stays ReadOnly`;
     case "no_approver":
       return `turn ${held.turn} asks for ${what}${unconfirmed}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+    case "too_many_rows":
+      return `turn ${held.turn} asks for ${what}, which needs more rows approved than an approver is shown at once: the turn stays ReadOnly; ask for them in separate turns`;
     default:
       return `turn ${held.turn}: ${what} not approved (${held.state})${by}${unconfirmed}: the turn stays ReadOnly`;
   }
@@ -454,9 +497,10 @@ export function projectManifest(path) {
   return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
 }
 
-/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
-export function fetchProjectFiles(path, paths, onFile, onGone) {
-  const body = JSON.stringify({ paths });
+/** Fetches `paths` from the work head, of `generation` when its manifest
+ *  named one; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone, { generation } = {}) {
+  const body = JSON.stringify(generation === undefined || generation === null ? { paths } : { paths, generation });
   return projectRequest(path, {
     method: "POST",
     route: "/session/project/files",
@@ -476,6 +520,48 @@ export function reportProjectLanded(path, receipt) {
     send: (req) => req.end(body),
     onResponse: jsonOf,
   });
+}
+
+/** GAS_TURN_STAGING=on: the work's head generation and stagings. */
+export function projectStaging(path) {
+  return projectRequest(path, { method: "GET", route: "/session/project/staging", onResponse: jsonOf });
+}
+
+/** Releases (`action` "release") or discards ("discard") staging `id`,
+ *  exports ("export") backup `id`, or shows ("show", one `file`'s whole
+ *  diff with it), approves or denies its held release by the `digest`
+ *  returned for that request. */
+export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
+  const page = action === "show" && file !== null;
+  const body = JSON.stringify({
+    id,
+    ...(page ? { file } : {}),
+    ...(action === "approve" || action === "deny" || page ? { digest } : {}),
+  });
+  return projectRequest(path, {
+    method: "POST",
+    route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: jsonOf,
+  });
+}
+
+/** Writes an exported backup's files below `into` (created if missing):
+ *  each new, never through a link, each checked against its sha256. The
+ *  removed ones are not written. Returns the paths written. */
+export function writeBackup(into, files) {
+  mkdirSync(into, { recursive: true, mode: 0o755 });
+  const written = [];
+  for (const f of files) {
+    if (f.deleted) continue;
+    const bytes = Buffer.from(String(f.content ?? ""), "base64");
+    if (createHash("sha256").update(bytes).digest("hex") !== f.sha256) throw new Error(`${f.path}: content does not match its sha256`);
+    const target = safeTarget(into, f.path);
+    writeFileSync(target, bytes, { flag: "wx", mode: f.exec ? 0o755 : 0o644 });
+    written.push(f.path);
+  }
+  return written;
 }
 
 /** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not both. */
@@ -715,7 +801,65 @@ export function createSessionDoor({
     "/session/project/manifest": "GET",
     "/session/project/files": "POST",
     "/session/project/landed": "POST",
+    "/session/project/staging": "GET",
+    "/session/project/staging/release": "POST",
+    "/session/project/staging/discard": "POST",
+    "/session/project/staging/export": "POST",
+    "/session/project/staging/show": "POST",
+    "/session/project/staging/approve": "POST",
+    "/session/project/staging/deny": "POST",
   };
+
+  async function handleStaging(req, url, reply) {
+    if (!project.staging) {
+      req.resume();
+      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is off" });
+    }
+    if (url === "/session/project/staging") {
+      const status = project.staging.status();
+      return status ? reply(200, status) : reply(409, { error: "no_work", detail: "the session has no work yet" });
+    }
+    const raw = await readBody(req, MAX_RECEIPT_BODY);
+    let id = null;
+    let digest = null;
+    let file = null;
+    try {
+      ({ id, digest = null, file = null } = JSON.parse(raw ?? ""));
+    } catch {
+      /* refused below */
+    }
+    if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
+    if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
+    if ((file !== null || url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
+      return reply(400, { error: "bad_body", detail: "a file or decision takes the review digest from show" });
+    }
+    const unheld = { outcome: "not_dev" };
+    let r;
+    try {
+      if (url.endsWith("/release")) r = await project.staging.release(id);
+      else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
+      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file, digest }) : unheld;
+      else if (url.endsWith("/approve") || url.endsWith("/deny")) {
+        r = project.staging.decideRelease
+          ? project.staging.decideRelease(id, { decision: url.endsWith("/approve") ? "approved" : "denied", digest, by: startedBy.user })
+          : unheld;
+      } else r = project.staging.discard(id);
+    } catch (e) {
+      log(`session ${identity.session}: project ${url} failed: ${e.message || e}`);
+      return reply(409, { error: "staging_busy", detail: e.message || String(e) });
+    }
+    if (r.outcome === "no_work") return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    if (r.outcome === "no_staging") return reply(404, { error: "no_staging", detail: `no staging ${id}` });
+    if (r.outcome === "no_backup") return reply(404, { error: "no_backup", detail: `no backup ${id}` });
+    if (r.outcome === "no_file") return reply(404, { error: "no_file", detail: `the held release of ${id} does not change ${r.path}` });
+    if (r.outcome === "too_large") return reply(413, { error: "too_large", detail: `backup ${id} holds ${r.bytes} bytes or more` });
+    if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
+    if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
+    if (r.outcome === "not_held") return reply(409, { error: "not_held", detail: `staging ${id} has no release waiting${r.state ? ` (it was ${r.state})` : ""}` });
+    if (r.outcome === "approver_hold") return reply(403, { error: "approver_hold", detail: `an approver put this work's releases on hold (${r.hold_id}): only an approver decides this release` });
+    if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this pending release: show it again" });
+    return reply(200, r);
+  }
 
   async function handleProject(req, res, url, reply) {
     const peer = peerOf(req.socket);
@@ -734,11 +878,12 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "work_tainted", "head_not_synced", "sandbox_lost", "generation_gone", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
       return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
     };
+    if (url.startsWith("/session/project/staging")) return handleStaging(req, url, reply);
     if (url === "/session/project/landed") {
       const raw = await readBody(req, MAX_RECEIPT_BODY);
       let receipt = null;
@@ -769,20 +914,22 @@ export function createSessionDoor({
     }
     const body = await readBody(req, MAX_PATHS_BODY);
     let paths;
+    let generation;
     try {
-      paths = JSON.parse(body ?? "").paths;
+      ({ paths, generation } = JSON.parse(body ?? ""));
     } catch {
       paths = null;
     }
     if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (generation !== undefined && generation !== null && !(Number.isSafeInteger(generation) && generation >= 0)) return reply(400, { error: "bad_body" });
     if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
     try {
-      project.outReady?.();
+      project.outReady?.({ generation });
     } catch (e) {
       return refused(e);
     }
     res.writeHead(200, { "content-type": FRAMES_TYPE });
-    await project.send(paths, res);
+    await project.send(paths, res, { generation });
     res.end();
   }
 

@@ -4,12 +4,14 @@
 
 //! Persistent in-sandbox runner.
 //!
-//! Started once per session by the sandbox init. It probes that AXIS really
+//! Started once per session by the sandbox init. By default it probes that AXIS really
 //! enforces, dials the host helper, authenticates with a one-time token, and
 //! then runs every requested command as
 //! `[setpriv --reuid <tool uid> ...] axis run --policy <policy> -- <argv>`,
 //! where the policy is the baked one or the one the caller sent for that
 //! call. The runner decides nothing: the helper and connector upstream do.
+//! The two experimental alternatives are pinned before the first probe and
+//! cannot be selected by a request. See `leases` for their execution boundary.
 //! The harness runs as its own uid under the profile in `harness_profile`.
 
 use std::{
@@ -40,7 +42,7 @@ use nix::{
     unistd::Pid,
 };
 use sandbox_protocol::{
-    read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
+    read_json_line, write_json_line, AxisMode, CallLimits, EnforcementReport, ExecutionReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewApplyEntry, ViewApplyReport, ViewFile,
     GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_SERVICES_ROOT, GUEST_VIEW_PATH,
     MAX_SERVICES, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
@@ -89,11 +91,14 @@ const AXIS_TMPDIR_NAME: &str = ".axis-tmp";
 const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 mod harness_profile;
+mod leases;
 mod pack;
 mod project;
 mod service;
 mod terminal;
 mod view;
+
+pub use leases::run_supervisor;
 
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
@@ -197,6 +202,7 @@ impl ToolUser {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunnerConfig {
+    pub axis_mode: AxisMode,
     pub transport: Transport,
     pub token_path: PathBuf,
     pub axis_path: PathBuf,
@@ -243,6 +249,7 @@ pub struct RunnerConfig {
 impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
+            axis_mode: AxisMode::PerCall,
             transport: Transport::Vsock {
                 cid: 2,
                 port: RUNNER_VSOCK_PORT,
@@ -282,6 +289,8 @@ impl RunnerConfig {
     pub fn from_env() -> Result<Self, RunnerError> {
         let defaults = Self::default();
         let config = Self {
+            axis_mode: env_string(AxisMode::SETTING)?.as_deref().map(AxisMode::parse)
+                .transpose().map_err(|why| RunnerError::Configuration(why.into()))?.unwrap_or_default(),
             transport: match env_string("SANDBOX_RUNNER_TRANSPORT")? {
                 Some(value) => Transport::parse(&value)?,
                 None => defaults.transport,
@@ -343,6 +352,13 @@ impl RunnerConfig {
     }
 
     pub fn validate(&self) -> Result<(), RunnerError> {
+        if self.axis_mode != AxisMode::PerCall
+            && (!matches!(self.transport, Transport::Vsock { cid: 2, port: RUNNER_VSOCK_PORT })
+                || self.tool_user != Some(ToolUser { uid: sandbox_protocol::GUEST_TOOL_UID, gid: sandbox_protocol::GUEST_TOOL_GID })
+                || !nix::unistd::geteuid().is_root() || std::process::id() != 1)
+        {
+            return Err(RunnerError::Configuration(format!("{} requires the Firecracker guest init and tool user", AxisMode::SETTING)));
+        }
         for (name, path) in [
             ("token", &self.token_path),
             ("AXIS", &self.axis_path),
@@ -441,7 +457,8 @@ pub struct ProjectMount {
     pub hide: Option<PathBuf>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RunnerError {
     #[error("invalid configuration: {0}")]
     Configuration(String),
@@ -478,7 +495,8 @@ impl RunnerError {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommandOutput {
     exit_code: i32,
     stdout: Vec<u8>,
@@ -501,7 +519,7 @@ pub async fn run(config: RunnerConfig) -> Result<(), RunnerError> {
     }
     let (token, enforcement) = if let Some(hook) = &config.restore_hook {
         let enforcement = probed(&config).await;
-        await_restore(connect(&config.transport).await?).await?;
+        await_restore(connect(&config.transport).await?, config.axis_mode).await?;
         tracing::info!("template channel reset; attaching this clone's drives");
         run_restore_hook(hook).await?;
         tracing::debug!("drives attached; dialing the helper");
@@ -568,11 +586,12 @@ async fn take_token(path: &Path) -> Result<String, RunnerError> {
 
 /// Reports a ready template, then returns once anything happens on the
 /// channel: the helper never writes to it, so that is the restore's reset.
-async fn await_restore(mut stream: Box<dyn Channel>) -> Result<(), RunnerError> {
+async fn await_restore(mut stream: Box<dyn Channel>, mode: AxisMode) -> Result<(), RunnerError> {
     write_frame(
         &mut stream,
         &RunnerTemplateReady {
             version: RUNNER_PROTOCOL_VERSION,
+            axis_mode: mode,
             template_ready: true,
         },
     )
@@ -643,10 +662,12 @@ where
     // A harness's terminal says hello with the same token.
     let terminal_token = token.clone();
     let mut stream = BufReader::new(stream);
+    let mut leases = leases::Leases::new(enforcement.enforcing());
     write_frame(
         &mut stream,
         &RunnerHello {
             version: RUNNER_PROTOCOL_VERSION,
+            axis_mode: config.axis_mode,
             token,
             enforcement,
         },
@@ -658,7 +679,7 @@ where
     loop {
         let line = match read_json_line(&mut stream, config.max_request_bytes).await {
             Ok(line) => line,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return leases.shutdown().await,
             Err(error) => return Err(RunnerError::Io(format!("request frame: {error}"))),
         };
         let request = match serde_json::from_slice::<RunnerRequest>(&line) {
@@ -674,7 +695,9 @@ where
         };
         // Nothing a tool left behind may run while the runner works on the
         // workspace as root (export, import) or starts the next call.
-        stop_tools(config.tool_user);
+        if config.axis_mode != AxisMode::PerLease {
+            stop_tools(config.tool_user);
+        }
         let should_shutdown = matches!(request, RunnerRequest::Shutdown { .. });
         let reply = if let RunnerRequest::Import {
             request_id,
@@ -691,6 +714,9 @@ where
             } else if version != RUNNER_PROTOCOL_VERSION {
                 drain_payload(&mut stream, bytes).await?;
                 Err(RunnerError::UnsupportedVersion(version))
+            } else if let Err(error) = leases.check_import(&dest).await {
+                drain_payload(&mut stream, bytes).await?;
+                Err(error)
             } else {
                 import_stream(config, &dest, &mut stream, bytes).await?
             };
@@ -706,7 +732,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services).await
+            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token, services, &mut leases).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -759,6 +785,7 @@ async fn dispatch(
     view_state: &mut view::ViewState,
     token: &str,
     services: &service::Services,
+    leases: &mut leases::Leases,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
@@ -773,55 +800,22 @@ async fn dispatch(
             &RunnerError::UnsupportedVersion(request.version()),
         ));
     }
+    if config.axis_mode != AxisMode::PerCall && !matches!(request,
+        RunnerRequest::Exec { .. } | RunnerRequest::ReleaseLease { .. } | RunnerRequest::Export { .. }
+        | RunnerRequest::Shutdown { .. } | RunnerRequest::StartHarness { view: false, .. })
+    {
+        return Reply::Frame(error_response(request_id, &RunnerError::Rejected("unsupported operation in this AXIS mode".into())));
+    }
     match request {
-        RunnerRequest::Exec {
-            argv,
-            cwd,
-            env,
-            timeout_ms,
-            policy,
-            limits,
-            stable_path,
-            ..
-        } => {
-            let started = Instant::now();
-            let built = build_tool_command(
-                config,
-                argv,
-                &cwd,
-                env,
-                timeout_ms,
-                policy.as_deref(),
-                limits.as_ref(),
-                stable_path,
-            );
-            let outcome = match built {
-                Ok((command, timeout_ms)) => {
-                    run_tool(config, &command, config.max_output_bytes, timeout_ms).await
-                }
-                Err(error) => Err(error),
-            };
-            Reply::Frame(match outcome {
-                Ok(output) => {
-                    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                    let degraded = degradation_markers(&[&stdout, &stderr]);
-                    RunnerResponse::Executed {
-                        version: RUNNER_PROTOCOL_VERSION,
-                        request_id,
-                        exit_code: output.exit_code,
-                        stdout,
-                        stderr,
-                        degraded,
-                        duration_ms: elapsed_ms(started),
-                    }
-                }
-                Err(error) => error_response(request_id, &error),
-            })
-        }
+        RunnerRequest::Exec { .. } | RunnerRequest::ReleaseLease { .. } => Reply::Frame(
+            leases.handle(config, request).await.unwrap_or_else(|error| error_response(request_id, &error))
+        ),
         RunnerRequest::Export {
             max_bytes, path, ..
         } => {
+            if let Err(error) = leases.check_export(path.as_deref()) {
+                return Reply::Frame(error_response(request_id, &error));
+            }
             let limit = max_bytes.min(config.max_export_bytes);
             let root = match export_root(config, path.as_deref()) {
                 Ok(root) => root,
@@ -836,9 +830,9 @@ async fn dispatch(
                 Err(error) => Reply::Frame(error_response(request_id, &error)),
             }
         }
-        RunnerRequest::Shutdown { .. } => Reply::Frame(RunnerResponse::Shutdown {
-            version: RUNNER_PROTOCOL_VERSION,
-            request_id,
+        RunnerRequest::Shutdown { .. } => Reply::Frame(match leases.shutdown().await {
+            Ok(()) => RunnerResponse::Shutdown { version: RUNNER_PROTOCOL_VERSION, request_id },
+            Err(error) => error_response(request_id, &error),
         }),
         RunnerRequest::StartHarness {
             argv,
@@ -1518,7 +1512,14 @@ fn tool_command(
     env: BTreeMap<String, String>,
     policy_path: &Path,
 ) -> ToolCommandSpec {
+    let mut inner = argv.into_iter();
     let mut prefix = Vec::new();
+    let target = if config.axis_mode == AxisMode::None {
+        // validate_argv has already required a non-empty program.
+        PathBuf::from(inner.next().unwrap_or_default())
+    } else {
+        config.axis_path.clone()
+    };
     let program = if let Some(user) = config.tool_user {
         prefix.extend([
             format!("--reuid={}", user.uid),
@@ -1528,19 +1529,21 @@ fn tool_command(
             "--inh-caps=-all".into(),
             "--bounding-set=-all".into(),
             "--".into(),
-            config.axis_path.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
         ]);
         config.setpriv_path.clone()
     } else {
-        config.axis_path.clone()
+        target
     };
-    prefix.extend([
-        "run".into(),
-        "--policy".into(),
-        policy_path.to_string_lossy().into_owned(),
-        "--".into(),
-    ]);
-    prefix.extend(argv);
+    if config.axis_mode != AxisMode::None {
+        prefix.extend([
+            "run".into(),
+            "--policy".into(),
+            policy_path.to_string_lossy().into_owned(),
+            "--".into(),
+        ]);
+    }
+    prefix.extend(inner);
     ToolCommandSpec {
         program,
         args: prefix,
@@ -1554,6 +1557,12 @@ fn tool_command(
 /// a tool-readable canary outside the policy's allowed paths must be
 /// unreadable through AXIS, and AXIS must not report skipped rules.
 pub async fn probe_enforcement(config: &RunnerConfig) -> EnforcementReport {
+    if config.axis_mode == AxisMode::None {
+        return EnforcementReport {
+            detail: Some("GAS controls and Firecracker only; AXIS not invoked".into()),
+            ..EnforcementReport::default()
+        };
+    }
     let mut report = EnforcementReport {
         axis_sha256: sha256_file(&config.axis_path).await.unwrap_or_default(),
         policy_sha256: sha256_file(&config.policy_path).await.unwrap_or_default(),
@@ -2265,15 +2274,15 @@ async fn execute(
     execute_under(spec, max_output_bytes, timeout_ms, None, None).await
 }
 
-/// `execute`, with the harness profile applied in the child when there is
-/// one, and `input` on its stdin.
-async fn execute_under(
-    spec: &ToolCommandSpec,
-    max_output_bytes: usize,
-    timeout_ms: u64,
-    profile: Option<&harness_profile::Prepared>,
-    input: Option<Vec<u8>>,
-) -> Result<CommandOutput, RunnerError> {
+/// A new outer command owns its process group, including the AXIS wrapper.
+fn prepare_command(spec: &ToolCommandSpec, stdin: Stdio) -> Result<Command, RunnerError> {
+    let mut command = command_with_stdio(spec, stdin)?;
+    command.process_group(0);
+    Ok(command)
+}
+
+/// Share environment, pipes and mount setup with children already inside AXIS.
+fn command_with_stdio(spec: &ToolCommandSpec, stdin: Stdio) -> Result<Command, RunnerError> {
     // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
     // under the working directory the call runs in. A harness with the view
     // keeps /tmp, so nothing of its own lands in the view.
@@ -2294,16 +2303,26 @@ async fn execute_under(
         .env("TEMP", &tmpdir)
         .env("LANG", "C.UTF-8")
         .envs(&spec.env)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Own process group so a timeout or output overflow terminates the
-        // whole tool process tree, not just the direct child.
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(project) = &spec.project {
         project::install(&mut command, project)?;
     }
+    Ok(command)
+}
+
+/// `execute`, with the harness profile applied in the child when there is
+/// one, and `input` on its stdin.
+async fn execute_under(
+    spec: &ToolCommandSpec,
+    max_output_bytes: usize,
+    timeout_ms: u64,
+    profile: Option<&harness_profile::Prepared>,
+    input: Option<Vec<u8>>,
+) -> Result<CommandOutput, RunnerError> {
+    let mut command = prepare_command(spec, if input.is_some() { Stdio::piped() } else { Stdio::null() })?;
     if let Some(profile) = profile {
         profile
             .install_async(&mut command, None)
@@ -2320,6 +2339,9 @@ async fn execute_under(
         });
     }
     let output = collect_child_output(&mut child, max_output_bytes, timeout_ms).await;
+    if output.is_err() {
+        kill_and_reap(&mut child).await;
+    }
     // Background members of the group outlive a clean exit too.
     if let Some(group) = group {
         let _ = nix::sys::signal::killpg(Pid::from_raw(group), Signal::SIGKILL);
@@ -2393,10 +2415,7 @@ async fn collect_child_output(
             }
             Event::TimedOut => Err(RunnerError::TimedOut),
         };
-        if let Err(error) = result {
-            kill_and_reap(child).await;
-            return Err(error);
-        }
+        result?;
     }
     Ok(CommandOutput {
         exit_code: status.and_then(|value| value.code()).unwrap_or(-1),
@@ -2866,7 +2885,7 @@ mod tests {
         let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
         let services = service::Services::new(&config, "t", None);
         let Reply::Frame(RunnerResponse::Error { error, .. }) =
-            dispatch(&config, request, &mut None, &mut state, "t", &services).await
+            dispatch(&config, request, &mut None, &mut state, "t", &services, &mut leases::Leases::new(false)).await
         else {
             panic!("a scan without the view drive is refused");
         };
@@ -3376,12 +3395,13 @@ mod tests {
     #[tokio::test]
     async fn template_reports_ready_then_waits_for_the_reset() {
         let (runner_stream, host_stream) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(await_restore(Box::new(runner_stream)));
+        let task = tokio::spawn(await_restore(Box::new(runner_stream), AxisMode::None));
         let mut host = BufReader::new(host_stream);
         let mut line = String::new();
         host.read_line(&mut line).await.unwrap();
         let ready: RunnerTemplateReady = serde_json::from_str(line.trim_end()).unwrap();
         assert!(ready.template_ready);
+        assert_eq!(ready.axis_mode, AxisMode::None);
         tokio::task::yield_now().await;
         assert!(!task.is_finished(), "template must block until the reset");
         drop(host);
