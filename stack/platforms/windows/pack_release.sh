@@ -14,15 +14,21 @@
 # workspace template is made here, as sandbox-helper makes each workspace
 # (backend.rs): WORKSPACE_MIB (default 2048, its workspace_size_mib), no
 # journal, owned by the tool user. Windows has no mkfs, so gas.ps1 install
-# builds the harness drive on a copy of it too. Writes
-# <out-dir>/gas-windows-host-<tag>.tar.gz, <out-dir>/gas-guest-<tag>.tar.gz,
+# builds the harness drive on a copy of it too. Both archives carry the
+# repository's LICENSE and THIRD_PARTY_NOTICES.md; the pack fails without them.
+# Writes <out-dir>/gas-windows-host-<tag>.tar.gz, <out-dir>/gas-guest-<tag>.tar.gz,
 # SHA256SUMS, and updates artifacts.json beside this script. A <guest-dir> of
 # "-" packs the host tools only and keeps the guest entry already in
-# artifacts.json (CI does this).
+# artifacts.json.
 set -euo pipefail
 tag="${1:?tag}"; openvmm="${2:?openvmm.exe}"; guest="${3:?guest dir}"; out="${4:?out dir}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ovmm="$(cd "$here/../../../experiments/windows_native/ovmm" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+ovmm="$root/experiments/windows_native/ovmm"
+legal=(LICENSE THIRD_PARTY_NOTICES.md)
+for f in "${legal[@]}"; do
+  [ -s "$root/$f" ] || { echo "missing $root/$f: both archives carry it" >&2; exit 2; }
+done
 repo="${GAS_RELEASE_REPO:-silogen/GAS}"
 workspace_mib="${WORKSPACE_MIB:-2048}"
 
@@ -41,12 +47,14 @@ for c in ovmm-helper console-interrupt; do
 done
 cp "$openvmm" "$stage/host/openvmm.exe"
 chmod 0755 "$stage/host/"*.exe
+for f in "${legal[@]}"; do install -m 0644 "$root/$f" "$stage/host/$f"; done
 host="gas-windows-host-$tag.tar.gz"; img="gas-guest-$tag.tar.gz"
 tar -C "$stage/host" --owner=0 --group=0 --sort=name --mtime=@0 -cf - . | gzip -n > "$out/$host"
 if [ "$guest" = - ]; then
   (cd "$out" && sha256sum "$host" > SHA256SUMS)
 else
   cp --sparse=always "$guest/vmlinux-6.18" "$guest/rootfs.ext4" "$stage/guest/"
+  for f in "${legal[@]}"; do install -m 0644 "$root/$f" "$stage/guest/$f"; done
   truncate -s "${workspace_mib}M" "$stage/guest/workspace.ext4"
   mkfs.ext4 -q -F -L workspace -O ^has_journal -E root_owner=10001:10001,nodiscard "$stage/guest/workspace.ext4"
   tar -C "$stage/guest" --owner=0 --group=0 --sort=name --mtime=@0 --sparse -cf - . | gzip -n > "$out/$img"
