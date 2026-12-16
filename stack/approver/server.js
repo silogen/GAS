@@ -153,10 +153,10 @@ import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shar
 import { accountForUid } from "../shared/identity_utils.js";
 import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
-import { readLines, send } from "./protocol.js";
+import { APPROVAL_LABELS, LABEL_CHARS, labelsWhole, outsideCallDigest, readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release", "outside_call"]);
 const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
 const SERVICE_ENV = 16;
 const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine", "scripts"]);
@@ -370,7 +370,7 @@ const CLEARS_ON_CHANGES = new Set(["turn", "plan"]);
 // What is shown changed files: those, and a held release, which is approved on them.
 const SHOWS_CHANGES = new Set([...CLEARS_ON_CHANGES, "release"]);
 
-const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request", release: "a held release" };
+const KIND_NAME = { command: "a held command", web_fetch: "a held fetch", pull_request: "a pull request", release: "a held release", outside_call: "an outside call" };
 
 // What a developer may approve for their own session, within selfApprovable.
 const SELF_KINDS = new Set(["turn", "plan", "pull_request", "release"]);
@@ -401,13 +401,21 @@ const brokerAuthorizes = (a) => a?.kind === "turn" || a?.kind === "plan" || a?.k
 // What approving a plan, a pull request or a held release takes (plan_digest
 // on the wire): the digest of all of it, which only show gives; a release's
 // is its changes'.
-const digestOf = (a) =>
-  a?.kind === "plan" ? a.plan_digest : a?.kind === "pull_request" ? a.pull_request?.digest : a?.kind === "release" ? a.changes?.digest : null;
+function digestOf(a) {
+  switch (a?.kind) {
+    case "plan": return a.plan_digest;
+    case "pull_request": return a.pull_request?.digest;
+    case "release": return a.changes?.digest;
+    case "outside_call": return a.call_digest;
+    default: return null;
+  }
+}
 
 const APPROVED_BY_DIGEST = {
   plan: "a plan is approved by the digest of its whole text",
   pull_request: "a pull request is approved by the digest of all it says",
   release: "a held release is approved by the digest of its changes",
+  outside_call: "an outside call is approved by the digest of its complete action",
 };
 
 /** A held release's own fields (gateway/staging_plane.js), or null. */
@@ -591,6 +599,7 @@ export async function startApprover({
       decided_at: now() / 1000,
       ...(clearTaint ? { clear_taint: { reason: clearTaint.reason.trim() } } : {}),
       ...(decision === "answered" ? { answer } : {}),
+      ...(p.approval.kind === "outside_call" ? { call_digest: p.approval.call_digest } : {}),
     };
     record({
       ...msg,
@@ -763,6 +772,7 @@ export async function startApprover({
         envelope: p.approval.kind === "plan" ? p.approval.needs : p.approval.envelope,
         category: p.approval.category,
         labels: p.approval.labels,
+        grant_id: p.approval.grant_id,
         ...(p.approval.kind === "pull_request"
           ? {
               pull_request: {
@@ -803,6 +813,10 @@ export async function startApprover({
   function view(approval, { whole = false } = {}) {
     if (whole) return approval;
     let listed = approval;
+    if (approval.kind === "outside_call") {
+      const { offered, row, reason } = approval.call;
+      return { ...listed, call: { offered, row, reason }, call_digest: undefined };
+    }
     if (changed(approval.changes)) {
       const lines = approval.changes.diff.split("\n");
       const diff = lines.length > LISTED_DIFF_LINES ? `${lines.slice(0, LISTED_DIFF_LINES).join("\n")}\n` : approval.changes.diff;
@@ -887,7 +901,15 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "duplicate approval_id" });
       return;
     }
-    const kind = KINDS.has(a.kind) ? a.kind : "turn";
+    const kind = Object.hasOwn(a, "kind") ? a.kind : "turn";
+    if (!KINDS.has(kind)) {
+      send(socket, { type: "error", approval_id: id, error: "unknown approval kind" });
+      return;
+    }
+    if (kind === "outside_call" && (!a.call_digest || outsideCallDigest(a) !== a.call_digest)) {
+      send(socket, { type: "error", approval_id: id, error: "an outside approval needs its complete action and digest" });
+      return;
+    }
     if (kind === "command" && !(typeof a.command === "string" && a.command)) {
       send(socket, { type: "error", approval_id: id, error: "a held command needs its command" });
       return;
@@ -920,6 +942,10 @@ export async function startApprover({
     }
     if (kind === "question" && !str(a.question, 2000)) {
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
+      return;
+    }
+    if (a.labels != null && !labelsWhole(a.labels)) {
+      send(socket, { type: "error", approval_id: id, error: `an approval's labels are shown whole: at most ${APPROVAL_LABELS}, each at most ${LABEL_CHARS} characters` });
       return;
     }
     // What is approved is the whole list shown: one that is too long or has a nameless entry is refused, never cut.
@@ -957,7 +983,8 @@ export async function startApprover({
       turn: Number.isInteger(a.turn) ? a.turn : null,
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
-      labels: strs(a.labels),
+      labels: strs(a.labels, LABEL_CHARS, APPROVAL_LABELS),
+      ...(a.grant_id != null ? { grant_id: a.grant_id } : {}),
       held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       ...(Array.isArray(a.egress) && a.egress.length > 8 ? { egress_clipped: true } : {}),
@@ -967,6 +994,7 @@ export async function startApprover({
         ? { changes: changesOf(a.changes) ?? { error: "the gateway sent changes this service cannot read", advice: null } }
         : {}),
       ...(kind === "release" ? { release: releaseOf(a.release), approver_rule: ruleOf(a.approver_rule) } : {}),
+      ...(kind === "outside_call" ? { call: a.call, call_digest: a.call_digest } : {}),
       ...(kind === "turn" || kind === "plan" || kind === "pull_request"
         ? { approver_rule: ruleOf(a.approver_rule), held_by: strs(a.held_by, 32) }
         : {}),
@@ -1039,6 +1067,7 @@ export async function startApprover({
     record({
       type: "pending",
       ...approval,
+      call: undefined,
       plan: undefined,
       question: undefined,
       header: undefined,

@@ -121,8 +121,8 @@
 //
 // Both answers also carry `held` while the current turn is held for an
 // approver, or was approved and is still the current turn: { turn, envelope,
-// category, state (pending, approved, denied, expired, no_approver, stale,
-// epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
+// category, state (pending, approved, denied, expired, no_approver,
+// too_many_rows, stale, epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
 // waiting (calls waiting for the decision), note (what the model is told), and
 // for a turn held because the classifier's cross-check did not confirm it, why
 // ("cross_check"), other (the cross-check's pick) and failed }.
@@ -211,6 +211,8 @@ export function holdLine(held) {
       return `turn ${held.turn}: ${what} denied${by}${unconfirmed}: the turn stays ReadOnly`;
     case "no_approver":
       return `turn ${held.turn} asks for ${what}${unconfirmed}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+    case "too_many_rows":
+      return `turn ${held.turn} asks for ${what}, which needs more rows approved than an approver is shown at once: the turn stays ReadOnly; ask for them in separate turns`;
     default:
       return `turn ${held.turn}: ${what} not approved (${held.state})${by}${unconfirmed}: the turn stays ReadOnly`;
   }

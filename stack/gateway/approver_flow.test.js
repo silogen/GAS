@@ -13,7 +13,7 @@ import { statSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import net from "node:net";
@@ -26,6 +26,7 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { COMMAND_CHARS, PAGES_BYTES, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 import { hasUnshown, shown } from "../approver/show.js";
+import { canonicalJson } from "../shared/canonical_json.js";
 import { defaultCatalogPath, shippedCatalogPath } from "../shared/catalog.js";
 import { __setLayaLoaderForTests } from "../shared/laya_selector.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
@@ -126,7 +127,7 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
   });
 });
 
-test("an edit request whose cross-check does not confirm it is held for an approver, and approved it runs as picked", async () => {
+test("with the llm selector, an edit request runs as the row the model named says, with no hold and no LAYA", async () => {
   const selector = createServer((req, res) => {
     req.resume();
     req.on("end", () => {
@@ -135,11 +136,7 @@ test("an edit request whose cross-check does not confirm it is held for an appro
     });
   });
   await new Promise((r) => selector.listen(0, "127.0.0.1", r));
-  __setLayaLoaderForTests(async () => ({
-    systemOne: (state, questions) => ({
-      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Investigation" ? 0.9 : 0.1 }])),
-    }),
-  }));
+  __setLayaLoaderForTests(async () => assert.fail("the llm selector does not ask LAYA"));
   const doorAt =
     process.platform === "win32"
       ? `\\\\.\\pipe\\gas-test-door-${randomUUID().slice(0, 8)}`
@@ -156,32 +153,112 @@ test("an edit request whose cross-check does not confirm it is held for an appro
       GATEWAY_SESSION_DOOR: doorAt,
       GAS_LAYOUT: "user",
     };
-    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await withApprover(async ({ gw, approver, approvalRows }) => {
       await gw.door.listen();
       assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
       await gw.classifyRequest(newTurn("in src/parse.js, change the off-by-one in readHeader"));
-      assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly", "held, it acts ReadOnly");
-      await waitFor(() => approver.pending.size === 1);
-      const held = (await admin({ op: "list" })).pending[0];
-      assert.equal(held.envelope, "ExecuteLocal");
-      assert.deepEqual(held.labels, ["Development"]);
-      const door = (await askSessionDoor(gw.door.path)).body.held;
-      assert.match(
-        holdLine(door),
-        /^turn \d+ asks for ExecuteLocal \(Development\): held for approval since \S+Z, as the cross-check did not confirm Development \(it picked Investigation\)$/,
-        "the developer's terminal says why the turn is held",
-      );
-      assert.match(door.note, /as the cross-check did not confirm Development \(it picked Investigation\)/, "so is the model");
-
-      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
-      await waitFor(() => approver.pending.size === 0);
+      assert.equal((await gw.runTool("echo now")).event.envelope, "ExecuteLocal");
       await gw.approvalsSettled();
-      assert.equal((await gw.runTool("echo after")).event.envelope, "ExecuteLocal");
-      assert.deepEqual(approvalRows().map((r) => r.event), ["axis.approval.pending", "axis.approval.decided"]);
+      assert.equal(approver.pending.size, 0);
+      assert.equal(holdLine((await askSessionDoor(gw.door.path)).body.held), "no turn is held for approval");
+      assert.deepEqual(approvalRows(), []);
     }, { env, gwOpts: { sessionDoor } });
   } finally {
     __setLayaLoaderForTests(null);
     await new Promise((r) => selector.close(r));
+  }
+});
+
+/** A selector endpoint that names `labels` for every request, for fn's port. */
+async function withLlmSelector(labels, fn) {
+  const selector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels }) } }] }));
+    });
+  });
+  await new Promise((r) => selector.listen(0, "127.0.0.1", r));
+  try {
+    return await fn(selector.address().port);
+  } finally {
+    await new Promise((r) => selector.close(r));
+  }
+}
+
+test("with the llm selector, a row that needs approval named beside one that mints is held in that turn, and no approver is asked", async () => {
+  await withLlmSelector(["Testing", "Remediation"], (port) =>
+    withApprover(async ({ gw, approver, approvalRows }) => {
+      await gw.classifyRequest(newTurn("run the tests, then patch the production file"));
+      assert.equal((await gw.runTool("echo now")).event.envelope, "ExecuteLocal");
+      const authorities = gw.identity.catalogAdmit?.authorities ?? [];
+      const remediation = authorities.find((a) => a.label === "Remediation");
+      assert.deepEqual([remediation?.mint, remediation?.reason], [false, "catalog_require_approval"]);
+      await gw.approvalsSettled();
+      assert.equal(approver.pending.size, 0);
+      assert.deepEqual(approvalRows(), []);
+      assert.equal(gw.identity.held ?? null, null);
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: defaultCatalogPath() } }),
+  );
+});
+
+test("with the llm selector, a turn of two rows that need approval asks for both at once, and approved mints both", async () => {
+  await withLlmSelector(["Remediation", "Publish"], (port) =>
+    withApprover(async ({ gw, approver, admin }) => {
+      await gw.classifyRequest(newTurn("patch the production file and push the fix"));
+      assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.envelope, "WriteCapable");
+      assert.deepEqual([...held.labels].sort(), ["Publish", "Remediation"]);
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+      const minted = (gw.identity.catalogAdmit?.authorities ?? []).filter((a) => a.mint).map((a) => a.label);
+      for (const label of ["Remediation", "Publish"]) assert.ok(minted.includes(label), `${label} is minted: ${minted}`);
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: defaultCatalogPath() } }),
+  );
+});
+
+test("the approver refuses a request whose labels it cannot show whole, rather than cut them", async () => {
+  await withApprover(async ({ sockets, approver }) => {
+    const ask = (labels) =>
+      requestOnce(sockets.gateway, { op: "request", approval: { approval_id: randomUUID(), session: "s", turn: 1, envelope: "WriteCapable", labels } });
+    const rows = (n) => Array.from({ length: n }, (_, i) => `Row${i}`);
+    assert.match((await ask(rows(9))).error, /labels are shown whole: at most 8, each at most 64 characters/);
+    assert.match((await ask(["x".repeat(65)])).error, /labels are shown whole/);
+    assert.match((await ask([""])).error, /labels are shown whole/);
+    assert.equal(approver.pending.size, 0);
+    assert.equal((await ask(rows(8))).type, "queued");
+    assert.deepEqual([...approver.pending.values()][0].approval.labels, rows(8));
+  });
+});
+
+test("with the llm selector, a turn with more rows that need approval than an approver is shown is held, never asked in part", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "many-rows-"));
+  const catalog = JSON.parse(readFileSync(shippedCatalogPath("interactive"), "utf8"));
+  const publish = catalog.rows.find((r) => r.label === "Publish");
+  const named = ["Publish"];
+  for (let i = 2; i <= 9; i++) {
+    catalog.rows.push({ ...publish, role_id: catalog.rows.length, label: `Publish${i}` });
+    named.push(`Publish${i}`);
+  }
+  const catalogPath = join(dir, "catalog.json");
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  try {
+    await withLlmSelector(named, (port) => withApprover(async ({ gw, approver, approvalRows }) => {
+      await gw.classifyRequest(newTurn("push the branch to every remote"));
+      const out = await gw.runTool("touch notes.md", deniedWrite);
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.match(out.mcpText, /which needs more rows approved than an approver is shown at once \(ask for them in separate turns\): the turn stays ReadOnly\]$/);
+      assert.equal(gw.identity.held.state, "too_many_rows");
+      assert.match(holdLine(gw.identity.held), /which needs more rows approved than an approver is shown at once: the turn stays ReadOnly/);
+      await gw.approvalsSettled();
+      assert.equal(approver.pending.size, 0);
+      assert.deepEqual(approvalRows(), []);
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: catalogPath } }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -211,6 +288,7 @@ test("with a broker to record in, a turn is approved only once the broker record
       assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
       const { decided_at, ...recorded } = records[1];
       assert.ok(decided_at > 0);
+      assert.match(held.grant_id, /^sha256:[0-9a-f]{64}$/);
       assert.deepEqual(recorded, {
         approval_id: held.approval_id,
         kind: "turn",
@@ -220,6 +298,7 @@ test("with a broker to record in, a turn is approved only once the broker record
         envelope: "WriteCapable",
         category: "Remediation",
         labels: ["Remediation"],
+        grant_id: held.grant_id,
         approver: "bob",
         approver_uid: null,
         approver_source: "claimed",
@@ -1053,6 +1132,47 @@ test("a fresh prompt confirmation holds a retry on its own lease", async (t) => 
   }
 });
 
+for (const [sibling, kept] of [["Testing", false], ["Testing", true], ["Research", false]]) {
+  test(`I1: approval carry checks ${sibling} beside a ${kept ? "kept" : "new"} ReadOnly lead`, async () => {
+    await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+      const score = (scores) => {
+        const { rows } = JSON.parse(readFileSync(env.AXIS_CATALOG, "utf8"));
+        const questions = Object.fromEntries(rows.map(({ label }) => [label, { noul: scores[label] ?? 0.1 }]));
+        writeFileSync(env.AXIS_JEV_REPLAY, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+      };
+      await gw.classifyRequest(newTurn("push the change"));
+      const original = await approveOnly(approver, admin);
+      await gw.approvalsSettled();
+      const approved = gw.identity.turnLeaseId;
+      assert.equal(gw.sink.leases().get(approved).envelope, "WriteCapable");
+      if (kept) {
+        score({ Investigation: 0.99 });
+        await gw.classifyRequest(newTurn("investigate the logs"));
+      }
+      const previous = gw.identity.turnLeaseId;
+      score({ Investigation: 0.99, [sibling]: 0.91 });
+      await gw.classifyRequest(newTurn("investigate the build and its tests"));
+      if (kept) assert.equal(gw.identity.turnLeaseId, previous);
+      const other = gw.identity.catalogAdmit.authorities.find((a) => a.label === sibling && a.mint);
+      assert.equal(gw.sink.leases().get(gw.identity.turnLeaseId).envelope, "ReadOnly");
+      assert.equal(gw.sink.leases().get(other.lease_id).envelope, sibling === "Testing" ? "ExecuteLocal" : "ReadOnly");
+
+      score({ Publish: 0.99 });
+      await gw.classifyRequest(newTurn("push the change"));
+      if (sibling === "Testing") {
+        assert.notEqual(gw.identity.turnLeaseId, approved, "a writable sibling ends approval carry");
+        assert.deepEqual(carriedRows(approvalRows), []);
+        assert.notEqual((await approveOnly(approver, admin)).approval_id, original.approval_id);
+        await gw.approvalsSettled();
+      } else {
+        assert.equal(gw.identity.turnLeaseId, approved);
+        assert.deepEqual(carriedRows(approvalRows).map((a) => a.approval_id), [original.approval_id]);
+        assert.equal(approver.pending.size, 0);
+      }
+    }, { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) });
+  });
+}
+
 test("approved Publish, a ReadOnly follow-up with no category acts on a ReadOnly lease of its own, and a later push carries the approval", async () => {
   // The replay classifier scores every prompt alike: each turn is given its scores first.
   const scoreAs = (env, scores) => {
@@ -1211,6 +1331,47 @@ async function editableCatalog() {
   const edit = (label, change) =>
     writeFileSync(catalog, JSON.stringify({ ...original, rows: original.rows.map((r) => (r.label === label ? { ...r, ...change } : r)) }));
   return { catalog, edit, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
+test("editing only a secondary row while approval is pending voids the whole grant", async (t) => {
+  const c = await editableCatalog();
+  t.after(c.done);
+  await withLlmSelector(["Remediation", "Publish"], (port) => withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("fix and publish"));
+    await waitFor(() => approver.pending.size === 1);
+    const [held] = (await admin({ op: "list" })).pending;
+    assert.equal(held.category, "Remediation");
+    c.edit("Publish", { egress: [] });
+    await admin({ op: "approve", approval_id: held.approval_id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "epoch_changed");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+    assert.ok(!gw.identity.catalogAdmit.authorities.some((a) => a.mint));
+  }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}`, AXIS_CATALOG: c.catalog } }));
+});
+
+for (const pending of [true, false]) {
+  test(`a ${pending ? "pending" : "decided"} multi-row approval is not carried to a different sibling set`, async () => {
+    const labels = ["Remediation", "Publish"];
+    await withLlmSelector(labels, (port) => withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn("fix the bug and publish"));
+      await waitFor(() => approver.pending.size === 1);
+      const [first] = approver.pending.keys();
+      if (!pending) {
+        await admin({ op: "approve", approval_id: first });
+        await gw.approvalsSettled();
+      }
+      const before = gw.identity.turnLeaseId;
+      await gw.classifyRequest(newTurn("fix the other bug and publish"));
+      assert.equal(gw.identity.turnLeaseId, before, "an identical grant still carries");
+      labels.pop();
+      await gw.classifyRequest(newTurn("only fix the last bug"));
+      assert.notEqual(gw.identity.turnLeaseId, before);
+      assert.equal(carriedRows(approvalRows).length, 1);
+      assert.equal(gw.identity.catalogAdmit.authorities.some((a) => a.label === "Publish" && a.mint), false);
+      assert.equal((await gw.runTool("echo current")).event.envelope, "ReadOnly");
+    }, { env: { GAS_SELECTOR: "llm", AXIS_SELECTOR_URL: `http://127.0.0.1:${port}` } }));
+  });
 }
 
 test("an approval is voided only by an edit of its own row: the decision then mints nothing, and an approved grant does not carry", async () => {
@@ -1438,6 +1599,63 @@ const gasApprove = (sockets, ...args) =>
     (r) => ({ code: 0, ...r }),
     (e) => ({ code: e.code, stdout: e.stdout, stderr: e.stderr }),
   );
+
+test("the real approver refuses unknown kinds and incomplete or misbound outside actions", async () => {
+  await withApprover(async ({ sockets }) => {
+    for (const kind of ["unknown", null, "outside_call"]) {
+      const approval = { approval_id: randomUUID(), session: "s", kind, turn: 1 };
+      const reply = await requestOnce(sockets.gateway, { op: "request", approval });
+      assert.equal(reply.type, "error", `kind ${kind} must not become a turn`);
+    }
+  });
+});
+
+test("outside approval over both sockets: show the entire action, require its digest, and log no arguments", async () => {
+  await withApprover(async ({ sockets, env, admin, approver, logPath }) => {
+    const client = approvalClientFromEnv(env);
+    const digest = (data) => `sha256:${createHash("sha256").update(canonicalJson(data)).digest("hex")}`;
+    const to = "test-recipient";
+    const call = {
+      offered: "example__send", server: "example", tool: "send", tool_digest: digest("tool"),
+      row: "Send", lease_id: "lease-1", catalog_digest: digest("catalog"), reason: "destination_held",
+      args: { to, memo: `${"a".repeat(1400)}\u202ecomplete-action` },
+      destinations: [{ arg: "to", value: to, reason: "destination_not_from_user" }],
+    };
+    const action = { approval_id: randomUUID(), session: "s", turn: 1, call };
+    const approval = { ...action, kind: "outside_call", call_digest: digest(action) };
+    try {
+      const decision = client.request(approval);
+      await waitFor(() => approver.pending.size === 1);
+      const [listed] = (await admin({ op: "list" })).pending;
+      assert.equal(listed.kind, "outside_call");
+      assert.equal(listed.call_digest, undefined);
+      assert.equal(listed.call.args, undefined);
+      const id = action.approval_id;
+      const show = await gasApprove(sockets, "show", id);
+      assert.equal(show.code, 0);
+      for (const s of [call.offered, "Send", to, "complete-action", "rest of this turn", approval.call_digest]) {
+        assert.ok(show.stdout.includes(s), `show should include ${s}`);
+      }
+      assert.doesNotMatch(show.stdout, /\u202e/);
+      for (const plan_digest of [undefined, digest("other")]) {
+        assert.equal((await admin({ op: "approve", approval_id: id, plan_digest })).type, "error");
+      }
+      assert.equal((await gasApprove(sockets, "approve", id, approval.call_digest)).code, 0);
+      const reply = await decision;
+      assert.deepEqual([reply.decision, reply.call_digest], ["approved", approval.call_digest]);
+      const tampered = { ...approval, call: { ...call, args: { to: "changed" } } };
+      assert.equal((await requestOnce(sockets.gateway, { op: "request", approval: tampered })).type, "error");
+      const again = { ...action, approval_id: randomUUID() };
+      const denied = client.request({ ...again, kind: "outside_call", call_digest: digest(again) });
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal((await gasApprove(sockets, "deny", again.approval_id)).code, 0);
+      assert.equal((await denied).decision, "denied");
+      assert.doesNotMatch(JSON.stringify(approverLog(logPath)), /test-recipient|complete-action/);
+    } finally {
+      client.close();
+    }
+  });
+});
 
 test("stop revokes the session's leases, says how many, and the next call refuses", async () => {
   await withApprover(async ({ gw, env, admin, approvalRows, logPath }) => {

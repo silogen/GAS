@@ -17,7 +17,7 @@ import { authorityFixture } from "./authority_test_support.js";
 import { parseEnvFile } from "./env_file.js";
 import { harnessLaunchFromEnv } from "./harness_launch.js";
 import { HARNESS_TODO_TOOLS } from "./ingress.js";
-import { layaResolvable, removedSettingKeys, removedSettingsReasons } from "./gas_profile.js";
+import { removedSettingKeys, removedSettingsReasons } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { subagentLimits } from "./subagent_limits.js";
 
@@ -455,18 +455,17 @@ test("the generated gateway settings pass the production check once it has the s
       assert.ok(reasons.includes(UNSIGNED), reasons.join("; "));
       return { code: r.status, reasons: reasons.filter((why) => why !== UNSIGNED) };
     };
-    const laya = layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"];
     const selector = ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"];
 
     const bare = check({});
     assert.equal(bare.code, 1);
-    assert.deepEqual(bare.reasons, ["llm selector needs AXIS_SELECTOR_MODEL", ...laya]);
-    assert.deepEqual(check({ extra: selector }).reasons, laya, "the stack's own catalog ships pinned");
+    assert.deepEqual(bare.reasons, ["llm selector needs AXIS_SELECTOR_MODEL"]);
+    assert.deepEqual(check({ extra: selector }).reasons, [], "the stack's own catalog ships pinned");
 
     const catalog = join(dir, "catalog.json");
     writeFileSync(catalog, "{}\n");
     writeFileSync(join(dir, "catalog.digest"), `${digestFile(catalog)}\n`);
-    assert.deepEqual(check({ catalog, extra: selector }).reasons, laya, "an installed catalog with the pin the installer writes");
+    assert.deepEqual(check({ catalog, extra: selector }).reasons, [], "an installed catalog with the pin the installer writes");
     writeFileSync(catalog, '{"changed": true}\n');
     assert.ok(check({ catalog, extra: selector }).reasons.some((r) => r.startsWith("catalog pin")));
 
@@ -475,7 +474,7 @@ test("the generated gateway settings pass the production check once it has the s
 
     const servers = join(dir, "mcp-servers.json");
     writeFileSync(servers, JSON.stringify([{ name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } }]));
-    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, laya, "a person server, with the door and the ticket socket the installer writes");
+    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, [], "a person server, with the door and the ticket socket the installer writes");
     assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -409,11 +409,18 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
-A turn gets one row today. Selecting several, each auto-minted row backed by
-LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
-on the interactive catalog, and with
-`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
-requests need several such rows.
+With `GAS_SELECTOR=llm` a turn gets every row the model names. The turn's
+lease is the narrowest of them, and the others are its siblings, each at its
+own row's envelope. A row that needs approval is held, and an approver is asked
+only when the turn's own row needs one: in the shipped catalogs the rows that
+need approval are the widest, so one named beside a row that mints is held with
+no approver asked, and is asked for in a turn of its own. When no row named
+mints, the turn is held and the approver is shown every row it needs,
+at most 8; a turn that needs more is held without asking.
+`node scripts/selector_multi_eval.mjs` measures it (`rule=today`) against
+rules that back each auto-minted row with LAYA, on the interactive catalog,
+and with `SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer
+catalog whose requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
@@ -455,17 +462,46 @@ that asks more than the platform gives that row's envelope is refused
 (`limits_unavailable`), and so is one on a platform that sets no limits.
 `GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest.
 
+A row at `schema_version` 2 may also name the outside MCP tools its turns may
+call, `tools`, as `/mcp` offers them (`<server>__<tool>`, or `<server>__*`
+for every tool of that server), and, for those tools, `destinations`: which
+arguments say where a call sends something (`args`, as `{"mail__send_email":
+["recipients", "cc"]}`), which tools' results list the user's own records and
+in which fields (`own_records`, `*` for each item of a list), and values the
+catalog pins (`pinned`). A row may name destinations only for tools its
+`tools` grant. Both are part of the row's digest; when two catalogs overlap,
+a row keeps the tools both grant, every destination argument either names,
+and only the own records and pinned values both accept. The gateway checks
+them only with `GAS_ROW_DESTINATIONS=on` ([README.md](./README.md));
+otherwise they are loaded and checked, and decide nothing.
+
+Evidence and approvals match whole destinations. Mailbox names, URL paths,
+queries and fragments retain their case. A host is not one of its
+subdomains; `www.` stands for HTTPS on that exact host. If the same text
+could also be a mailbox, as in `www.Team/ops@example.test`, only the exact
+spelling matches. Use `https://` to specify a URL unambiguously. A link in
+a message keeps punctuation that might be part of the URL, even when that
+means asking for review.
+
+An own-record result must be one text block with a single JSON or block
+YAML document. Only the named scalar fields of a record or of records in
+a top-level list count. `*` takes direct scalar list items. Nested records,
+block text, duplicate fields and aliases do not supply destinations.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work
 root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
-records it as held. A call names a row with `authority`, by its `role_id` or
-its exact label. Digits, as a number or a string, are a `role_id`; a string
-of digits that is also the label of another row names neither, and the call
-is refused (`ambiguous_row`), so a catalog with such a label is named by the
-number. A `run` or file call that names none acts on the turn's
+records it as held. For `GAS_APPROVAL_CARRY_S`, a question can leave an
+earlier approval set aside only if its own lease and **every** granted
+sibling are `ReadOnly`. An `ExecuteLocal` sibling can change files even
+when the leading row cannot. A call names a row with `authority`, by its
+`role_id` or its exact label. Digits, as a number or a string, are a
+`role_id`; a string of digits that is also the label of another row names
+neither, and the call is refused (`ambiguous_row`), so a catalog with such a
+label is named by the number. A `run` or file call that names none acts on the turn's
 lease; one that names a row the turn does not hold acts on the turn's lease
 too, and `axis.lineage.authority_mismatch` records why. `web_fetch`,
 `web_search`, `open_pull_request` and `install_packages` that name no row are
@@ -872,8 +908,7 @@ ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
 `deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
-held and what the approver decided (and when the cross-check did not
-confirm the row picked, which holds the turn), and, once a turn, why a turn
+held and what the approver decided, and, once a turn, why a turn
 runs ReadOnly when no catalog row made it so: the classifier did not answer
 in time, had no text to read, or failed, the prompt check vetoed the request,
 or no row matched what you asked. The

@@ -45,7 +45,9 @@
 # Development from the selector, but the cross-check picks no row when it is
 # worded as numbered steps, and Publish when the file's line says "push 1"; the
 # turn runs ReadOnly and the export never runs. Seen on a package without #258,
-# which holds such a turn for an approver instead.
+# which holds such a turn for an approver instead. #319 removes the
+# cross-check, granting each row the model names as its row says; delete these
+# once a run on a package with it passes.
 - check: J10/numbered-steps
   finding: J10-2
   issue: https://github.com/silogen/GAS/issues/273

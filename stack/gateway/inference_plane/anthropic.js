@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 
 import { HARNESS_PROFILES } from "../../shared/harness_profile.js";
+import { visiblePrompt } from "../../shared/visible_prompt.js";
 
 /** Flatten Anthropic content (string | array of blocks) to plain text. */
 function contentToText(content) {
@@ -45,6 +46,22 @@ function ownWords(content) {
 }
 
 const carriesToolResult = (content) => Array.isArray(content) && content.some((b) => b?.type === "tool_result");
+
+// Destination evidence is narrower than classification. Never search back
+// for a nonempty prompt, or substitute instructions, reminders or results.
+export function userContentWords(content) {
+  if (carriesToolResult(content)) return "";
+  const parts = (Array.isArray(content) ? content : [content])
+    .filter((p) => typeof p === "string" || p?.type === "text" || p?.type === "input_text");
+  return visiblePrompt(ownWords(parts)).text;
+}
+
+export function messageUserWords(body) {
+  const messages = body?.messages;
+  if (!Array.isArray(messages)) return "";
+  const last = messages.findLast((m) => m?.role !== "system" && m?.role !== "developer");
+  return last?.role === "user" ? userContentWords(last.content) : "";
+}
 
 /** Pull model/stream/message-count/prompt text out of a Messages request body.
  *  `promptText` is the whole flattened prompt (for telemetry char counts).

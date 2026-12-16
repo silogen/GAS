@@ -12,6 +12,7 @@
 // approved, and for each approved label's catalog child once, under that turn
 // lease.
 
+import { authorityId } from "../shared/authority_epoch.js";
 import { approverRuleFor, normalizeEgress, publishRow, pushesOnlyToNamedRepo, rowApprover } from "../shared/catalog.js";
 import { ENVELOPE_RANK, envelopeWithin } from "../shared/catalog_admit.js";
 import { isHeadSha, isPullRequestDigest } from "../shared/pull_request.js";
@@ -80,6 +81,13 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
     const why = requesterRefusal(catalog, { kind: msg.kind, category: text(msg.category, 128), labels });
     if (why) return { ok: false, reason: why };
   }
+  const category = text(msg.category, 128);
+  const grant_id = !pull_request && catalog ? authorityId(catalog, { label: category, labels }) : null;
+  // Pre-multi-row approvers only knew single rows. Never accept a sibling by
+  // label alone, or let a later catalog edit change what the person saw.
+  if (!pull_request && catalog && (!grant_id || ((msg.grant_id != null || labels.some((l) => l !== category)) && msg.grant_id !== grant_id))) {
+    return { ok: false, reason: "approval_grant_changed" };
+  }
   return {
     ok: true,
     row: {
@@ -88,8 +96,9 @@ export function approvalRecordFromWire(sink, msg, { now = Date.now() / 1000, ttl
       turn: Number.isInteger(msg.turn) ? msg.turn : null,
       held_lease_id,
       envelope,
-      category: text(msg.category, 128),
+      category,
       labels,
+      grant_id,
       approver,
       approver_uid: Number.isInteger(msg.approver_uid) && msg.approver_uid >= 0 ? msg.approver_uid : null,
       approver_source: text(msg.approver_source, 64),
@@ -119,7 +128,7 @@ function pullRequestFromWire(pr) {
  * session and category, no wider than approved, under the parent the held
  * lease had, not expired and not spent. Returns the record or the reason.
  */
-export function checkTurnApproval(sink, approval_id, { session, parent, envelope, category, now = Date.now() / 1000 }) {
+export function checkTurnApproval(sink, approval_id, { session, parent, envelope, category, catalog = null, now = Date.now() / 1000 }) {
   const rec = sink.approval(approval_id);
   if (!rec) return { ok: false, reason: "approval_unknown" };
   if (rec.pull_request) return { ok: false, reason: "approval_other_kind" };
@@ -127,6 +136,7 @@ export function checkTurnApproval(sink, approval_id, { session, parent, envelope
   if (now > rec.expires_at) return { ok: false, reason: "approval_expired" };
   if (rec.session !== session) return { ok: false, reason: "approval_other_session" };
   if ((rec.category ?? null) !== (category ?? null)) return { ok: false, reason: "approval_other_category" };
+  if (catalog && !grantMatches(rec, catalog)) return { ok: false, reason: "approval_grant_changed" };
   if (!envelopeWithin(rec.envelope, envelope)) return { ok: false, reason: "approval_narrower" };
   const held = sink.leases()?.get(rec.held_lease_id);
   if (!held || held.parent_lease_id !== parent) return { ok: false, reason: "approval_other_parent" };
@@ -138,10 +148,14 @@ export function checkTurnApproval(sink, approval_id, { session, parent, envelope
  * that minted `turnLease` as its turn lease, approved d's label, and has not
  * minted that label yet.
  */
-export function childApproved(sink, d, turnLease) {
+export function childApproved(sink, d, turnLease, catalog) {
   const id = text(d?.approval_id, 128);
   if (!id || !turnLease) return false;
   const rec = sink.approval(id);
   if (!rec || rec.turn_lease_id !== turnLease || !rec.labels.includes(d.label)) return false;
-  return !rec.children.some((c) => c.label === d.label);
+  return grantMatches(rec, catalog) && !rec.children.some((c) => c.label === d.label);
+}
+
+function grantMatches(rec, catalog) {
+  return Boolean(rec.grant_id && rec.grant_id === authorityId(catalog, { label: rec.category, labels: rec.labels }));
 }

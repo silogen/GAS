@@ -234,6 +234,8 @@ const REFUSALS = {
   too_large: "its input is too large to check",
   data_rule: "its input carried data that may not leave the box",
   rules_unreachable: "the data check did not answer",
+  not_in_row: "no row this turn holds names this tool, and no approver added one that does",
+  destination_held: "a recipient, address or other destination in it did not come from the user's request, the row's pinned values or the user's own records, and no approver allowed it",
 };
 
 /**
@@ -252,6 +254,10 @@ const REFUSALS = {
  *   personToken asks the credential proxy for one request's token of the
  *   session's user; signinCommand is what that person runs to sign in.
  *   granted says whether the session's current authority covers the tool.
+ *   admitCall, when given, decides instead of granted, after the taint check:
+ *   async (offered, tool, args, channelLeaseId) => { ok, why?, fields?,
+ *   recheck, observe? }. recheck is synchronous, immediately before send;
+ *   observe(text) belongs to that admission, not the latest turn.
  *   A desk server (gateway/desk_mcp.js) connects with deskTransport(s), a
  *   fetch that checks every address it connects to, and deskHeaders asks the
  *   credential proxy for its header values, one request at a time.
@@ -264,6 +270,7 @@ export function createOutsideMcp({
   checkDeadlineMs = 5000,
   isTainted = () => false,
   granted = () => true,
+  admitCall = null,
   emit = () => {},
   log = () => {},
   connect = null,
@@ -521,7 +528,7 @@ export function createOutsideMcp({
 
   /** `toolUseId` is the harness's id for the call, the key its result is
    *  recorded under on the inference path (llm.ingress); `trace` its turn's. */
-  async function call(offered, args = {}, { toolUseId = null, trace = null } = {}) {
+  async function call(offered, args = {}, { toolUseId = null, trace = null, channelLeaseId = null } = {}) {
     const entry = tools.get(offered);
     const argsText = JSON.stringify(args ?? {});
     const tainted = isTainted();
@@ -539,8 +546,25 @@ export function createOutsideMcp({
     };
     if (!entry) return refuse(record, "unknown_tool");
     if (entry.withdrawn) return refuse(record, "withdrawn");
-    if (!granted(offered, entry)) return refuse(record, "not_granted");
-    if (tainted && !entry.trusted) return refuse(record, "tainted");
+    let admission;
+    if (admitCall) {
+      if (tainted && !entry.trusted) return refuse(record, "tainted");
+      if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
+      try {
+        // Send the same JSON value that is checked, even if the caller
+        // changes its object while an approval or consult is outstanding.
+        args = JSON.parse(argsText);
+        admission = await admitCall(offered, entry, args, channelLeaseId);
+      } catch {
+        log(`outside MCP ${offered}: admission failed`);
+        return refuse(record, "not_granted");
+      }
+      Object.assign(record, admission?.fields ?? {});
+      if (!admission?.ok) return refuse(record, REFUSALS[admission?.why] ? admission.why : "not_granted");
+    } else {
+      if (!granted(offered, entry)) return refuse(record, "not_granted");
+      if (tainted && !entry.trusted) return refuse(record, "tainted");
+    }
     if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
     const rules = await rulesVerdict(argsText, outboundConsult, trace);
     if (rules) {
@@ -550,6 +574,15 @@ export function createOutsideMcp({
       if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
     } else {
       record.reasons.push("rules_off");
+    }
+    if (entry.withdrawn || tools.get(offered) !== entry) return refuse(record, "withdrawn");
+    if (isTainted() && !entry.trusted) return refuse(record, "tainted");
+    if (admission) {
+      try {
+        if (JSON.stringify(args) !== argsText || admission.recheck() !== true) return refuse(record, "not_granted");
+      } catch {
+        return refuse(record, "not_granted");
+      }
     }
     const started = performance.now();
     try {
@@ -567,6 +600,16 @@ export function createOutsideMcp({
       });
       if (tooLarge) {
         return { isError: true, content: [{ type: "text", text: `[GAS did not pass on ${entry.server}'s result: it was longer than ${MAX_RESULT_CHARS} characters.]` }] };
+      }
+      // The audit rendering joins blocks and stringifies non-text results.
+      // Only one complete text document can supply own-record evidence.
+      if (admission?.observe && res.isError !== true && Array.isArray(res.content) && res.content.length === 1 &&
+          res.content[0]?.type === "text" && typeof res.content[0].text === "string") {
+        try {
+          admission.observe(res.content[0].text);
+        } catch {
+          log(`outside MCP ${offered}: result observer failed`);
+        }
       }
       return { content: res.content ?? [], isError: res.isError === true };
     } catch (e) {
