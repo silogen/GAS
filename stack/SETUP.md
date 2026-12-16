@@ -348,6 +348,22 @@ keeps a catalog already on the desk, sign with
 the signing service. A `--new-key` pair is for a desk you control, not the
 anchors a production desk trusts.
 
+Leave `GAS_EXPERIMENTAL_AXIS_MODE` unset on an installed desk. The installer
+refuses it in `--env`, including an explicit `per_call`, and drops it from
+settings carried across an upgrade. This applies to `--profile dev` too.
+
+For a checkout experiment, start a separate broker and a `high_assurance`
+Firecracker helper configured with the broker's helper socket and UID. Use a
+guest built from the same revision. Set `GAS_LAYOUT=user`, `GAS_PROFILE=dev`
+and the same mode on the helper **before boot** and on `gateway/run_unified.sh`.
+Set `SANDBOX_PROFILE=high_assurance`, `SANDBOX_SOCKET` and `GAS_BROKER_SOCKET`
+on the gateway. Keep lease limits on. The brokerless `run_vm_gateway.sh`
+shortcut supports only `per_call`. The other modes refuse the host MCP
+launcher, agent wrapper, staged view and services. Every export releases the
+inner sandbox first. In `per_lease`, even a mid-turn sync ends that lease's
+supervisor: use a new lease for subsequent work; `SANDBOX_SYNC=each` is
+refused. See [isolation sandbox](isolation_sandbox/README.md).
+
 The gateway runs `GAS_PROFILE=production`, as the broker does, so the
 installer first asks the gateway's production check about the settings it
 would write and refuses, changing nothing, with what that check names:
@@ -445,16 +461,24 @@ With a GitHub App, `--publish-repo`, `--publish-repository-id` and
 `--catalog` they pin the catalog it keeps. The selector's label
 set is the catalog's: measure it on the interactive one with
 `AXIS_CATALOG=catalog/interactive.catalog.json SELECTOR_EVAL=catalog/selector_eval_interactive.json node scripts/laya_eval.mjs`.
-A turn gets one row today. Selecting several, each auto-minted row backed by
-LAYA, is measured before any turn uses it: `node scripts/selector_multi_eval.mjs`
-on the interactive catalog, and with
-`SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer catalog whose
-requests need several such rows.
+With `GAS_SELECTOR=llm` a turn gets every row the model names. The turn's
+lease is the narrowest of them, and the others are its siblings, each at its
+own row's envelope. A row that needs approval is held, and an approver is asked
+only when the turn's own row needs one: in the shipped catalogs the rows that
+need approval are the widest, so one named beside a row that mints is held with
+no approver asked, and is asked for in a turn of its own. When no row named
+mints, the turn is held and the approver is shown every row it needs,
+at most 8; a turn that needs more is held without asking.
+`node scripts/selector_multi_eval.mjs` measures it (`rule=today`) against
+rules that back each auto-minted row with LAYA, on the interactive catalog,
+and with `SELECTOR_EVAL=catalog/selector_eval_multi_fine.json` on a finer
+catalog whose requests need several such rows.
 With planning on (`--env GAS_PLANNING=on`), every plan goes to the approver,
 a Development turn's too. For the developer to approve such a plan
 themselves, install with `--approver <user> --self-approve ExecuteLocal`; an
 upgrade keeps it, and the plan shows it. The interactive catalog's rows say
-who approves them (`approver`, at `schema_version` 2): every row is `self`,
+who approves them (`approver`, from `schema_version` 2; the shipped catalogs
+are at 3, which staging needs): every row is `self`,
 so their plans are the developer's within `--self-approve`
 (`APPROVER_SELF_APPROVE` in [README.md](./README.md)). On Publish that
 includes the push itself, once the row names the repository it pushes to
@@ -470,13 +494,16 @@ digest. Below
 catalog of your own may say `self` only on a Publish row whose work leaving
 the host is all pushes, never a mail. A tainted session and a hold from a
 policy engine still go to an approver. The production catalog is at
-`schema_version` 2 too, with one rule: Remediation says `approvers`, so its
+`schema_version` 3 too, with one rule: Remediation says `approvers`, so its
 held turns and plans are an approver's whatever `--self-approve` says, and
 under the production profile so is the release of a staging it committed
-into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 needs its authority
-manifest signed at 2 (`scripts/sign_authority_manifest.mjs` does so): the
-installer, and the gateway under the production profile, refuse it under a
-manifest at 1, which a GAS from before the field would read without the rule.
+into (`GAS_TURN_STAGING`). Its other rows say nothing. A catalog at `schema_version` 2 or 3 needs its
+authority manifest signed at that version or higher
+(`scripts/sign_authority_manifest.mjs` does so): the installer, and the
+gateway under the production profile, refuse it under a lower one, which a
+GAS from before the field would read without the rule. An upgrade that keeps
+a manifest signed over the shipped catalog at 2 needs one signed again over
+it at 3.
 
 A row at `schema_version` 2 may also set `limits`, any of `cpus`,
 `memory_mb` and `tasks`, to run its leases under less than the platform's
@@ -487,13 +514,42 @@ that asks more than the platform gives that row's envelope is refused
 (`limits_unavailable`), and so is one on a platform that sets no limits.
 `GAS_LEASE_LIMITS=off` (dev only) turns a row's limits off with the rest.
 
+A row at `schema_version` 2 may also name the outside MCP tools its turns may
+call, `tools`, as `/mcp` offers them (`<server>__<tool>`, or `<server>__*`
+for every tool of that server), and, for those tools, `destinations`: which
+arguments say where a call sends something (`args`, as `{"mail__send_email":
+["recipients", "cc"]}`), which tools' results list the user's own records and
+in which fields (`own_records`, `*` for each item of a list), and values the
+catalog pins (`pinned`). A row may name destinations only for tools its
+`tools` grant. Both are part of the row's digest; when two catalogs overlap,
+a row keeps the tools both grant, every destination argument either names,
+and only the own records and pinned values both accept. The gateway checks
+them only with `GAS_ROW_DESTINATIONS=on` ([README.md](./README.md));
+otherwise they are loaded and checked, and decide nothing.
+
+Evidence and approvals match whole destinations. Mailbox names, URL paths,
+queries and fragments retain their case. A host is not one of its
+subdomains; `www.` stands for HTTPS on that exact host. If the same text
+could also be a mailbox, as in `www.Team/ops@example.test`, only the exact
+spelling matches. Use `https://` to specify a URL unambiguously. A link in
+a message keeps punctuation that might be part of the URL, even when that
+means asking for review.
+
+An own-record result must be one text block with a single JSON or block
+YAML document. Only the named scalar fields of a record or of records in
+a top-level list count. `*` takes direct scalar list items. Nested records,
+block text, duplicate fields and aliases do not supply destinations.
+
 Every row a turn needs gets a lease of its own. The row the turn is
 classified as is the turn's lease; every other row is a sibling of it,
 minted under the same parent (the lease the session presented, else the work
 root) at its own row's envelope, not the turn's: no wider than the parent,
 and `WriteCapable` only beside a `WriteCapable` turn lease, which an approver
 granted. A row waiting for approval gets no lease, and `axis.catalog.admit`
-records it as held. A call names a row with `authority`, by its `role_id` or
+records it as held. For `GAS_APPROVAL_CARRY_S`, a question can leave an
+earlier approval set aside only if its own lease and **every** granted
+sibling are `ReadOnly`. An `ExecuteLocal` sibling can change files even
+when the leading row cannot. A call names a row with `authority`, by its `role_id` or
 its exact label. Digits, as a number or a string, are a `role_id`; a string
 of digits that is also the label of another row names neither, and the call
 is refused (`ambiguous_row`), so a catalog with such a label is named by the
@@ -510,7 +566,11 @@ row takes the call as asked are ranked: a fetch's URL under the row's sites
 `WriteCapable` lease, an install's ecosystem; when none does, all that hold
 the item are, and the one chosen says why it refuses. So a Development turn
 fetches documentation on its Research sibling's `ReadOnly` lease, and what the
-page brings in is screened, and taints, as it would on the turn's. Two leases
+page brings in is screened, and taints, as it would on the turn's. For a
+fetch or search the ledger writer checks the effective grant, the turn's
+lease, the chosen lease and their ancestors again after a wait. A new turn,
+even one keeping the leases, cannot spend the old turn's web decision.
+Two leases
 neither of which is below the other are not chosen between: the call is
 refused with `name_a_row` and names one. A fetch, search or pull request that
 names a row the turn does not hold, or whose lease does not allow it, is
@@ -521,14 +581,16 @@ rebuild into a later turn lease routes each install on its own, by its
 ecosystem and the row it named: one that cannot be routed is refused and
 recorded, and the others are rebuilt. Each record
 says how its lease was chosen (`route`, TELEMETRY_CONTRACT.md).
-With `GAS_TURN_STAGING=on` (off by default), the turn's leases share one
-staging copy of the work. Staging enforces each row's `project`, so it needs
-a catalog at `schema_version` 3 (read as version 2, but a GAS from before
-version 3 refuses it rather than ignore `project`), signed into an authority
-manifest at 3. The shipped catalogs are at 2: set `"schema_version": 3` in a
-copy, sign over the copy and install with `--catalog <copy>` and that pair.
-Under any other catalog the installer refuses `--env GAS_TURN_STAGING=on`
-before it changes anything, and the gateway does not start, in dev too. A call on a lease of a `publish` row commits what it
+With `GAS_TURN_STAGING` on (the default; `off` turns it off), the turn's
+leases share one staging copy of the work. Staging enforces each row's
+`project`, so it needs a catalog at `schema_version` 3 (read as version 2,
+but a GAS from before version 3 refuses it rather than ignore `project`),
+signed into an authority manifest at 3. The shipped catalogs are at 3. A desk
+that installs its own catalog sets `"schema_version": 3` in it and signs it
+again; under a catalog below 3 the installer refuses staging, on or left at
+its default, before it changes anything, and the gateway does not start, in
+dev too. `--env GAS_TURN_STAGING=off` keeps such a catalog working without
+staging. A call on a lease of a `publish` row commits what it
 changed into the staging; a path the staging changed since that lease's copy
 was brought up refuses the commit, and the lease's versions are kept as a
 backup. A call on a lease of a `local` row has its changes to the staging's
@@ -576,16 +638,35 @@ result says how its release was decided. Under `dev` the session's developer
 can also use `session_door.mjs project show ID`, then `project approve ID
 DIGEST` or `project deny ID DIGEST`. Use the review `digest` from `show`,
 not the audit field `changes_digest`. It binds the pending approval UUID
-and the changes. Replacing a reviewed file's staging commit requires a
-fresh review even if the bytes are identical. Without an approver
-(`APPROVER_GATEWAY_SOCKET`) or that
+and the changes: a replacement request needs a fresh review even for
+identical bytes. For a clipped overview, `project show ID --all` reads all
+the file diffs; `--file PATH` reads one. Both pin the files to the review
+they started with and stop if it changes. Without an approver (`APPROVER_GATEWAY_SOCKET`) or that
 developer decision path, such a release is refused. Each release
 publishes a new generation that does not change afterwards, and a pull reads
 the files of the generation its manifest named, even if a release lands
-meanwhile. The agent releases and adopts only while its turn's lease is
-live; after the turn or session ended the developer can still release, but
-once the work is revoked (an approver's stop) its staging can only be
-discarded (`lease_revoked`), even if an approval of its release lands later.
+meanwhile. The agent releases, adopts and restores only with a live caller.
+Every changed path (including a deletion) keeps its writer; a restore also
+keeps the original backup's lease and row. An ordinary turn or session end
+allows recovery under a live parent. An explicit stop of a source, its
+parent or the work prevents release, including on a late approval. Changes
+without verifiable source history, including older unattributed stagings,
+are kept but cannot be published (`lease_revoked`).
+
+The gateway locks the work while it prepares the exact next generation and
+obtains the broker's publication decision. The broker orders that decision
+against stops in its ledger; a stop ordered first blocks the release. A
+later stop does not roll back an already authorized generation. An approval
+cannot be reused for identical bytes from a different commit.
+
+The head rename commits the release. If saving the staging's new base then
+fails, the release record says `reconciliation_pending`, not refused.
+Readers use the committed head for that exact staging. Retrying the same
+release repairs its base without republishing or clearing taint again.
+Another release cannot replace the head until the old base is reconciled
+or the staging is discarded. `lock_cleanup_failed` means the release landed
+but the work lock may need attention; subsequent operations still require it.
+
 A staging stays open for the rest of its session, so the next turn carries on what the
 last one left unreleased. A session that ends with unreleased changes parks
 its staging; the next session's first call says so, `adopt` takes it on, and
@@ -902,8 +983,7 @@ ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
 `deny`, and `watch` to be told as they arrive). While
 you are attached, the bottom row of Claude Code's screen says when a turn is
-held and what the approver decided (and when the cross-check did not
-confirm the row picked, which holds the turn), and, once a turn, why a turn
+held and what the approver decided, and, once a turn, why a turn
 runs ReadOnly when no catalog row made it so: the classifier did not answer
 in time, had no text to read, or failed, the prompt check vetoed the request,
 or no row matched what you asked. The

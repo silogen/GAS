@@ -46,14 +46,21 @@
 // still marked. The agent's next tool result says how its release went
 // (tell); the session door's status shows each staging's.
 //
+// An approver's hold (holdReleases, `gas-approve hold`) sends every release
+// of the work to the approver while the agent keeps working, with nothing
+// else narrowed. Only an approver decides such a release, by its digest as
+// above: one asked before the hold, or approved by the developer, lands
+// nothing (held). Lifting the hold (unholdReleases) lands nothing by itself;
+// what waits still waits for its decision.
+//
 // A pull's kept files are diverged (kept): the door's status lists them.
 //
 // Each step is recorded: axis.staging.{head, bring_up, commit,
 // commit_refused, undo, restore, restore_refused, release, release_held,
-// release_refused, park, adopt, discard, export}, with counts and digests of
-// paths, never names or content. A commit and a restore name their commit
-// and, per path digest, the commit they replace; a release, per path digest,
-// the commit that wrote it.
+// release_refused, park, adopt, discard, export, hold, unhold}, with counts
+// and digests of paths, never names or content. A commit and a restore name
+// their commit and, per path digest, the commit they replace; a release, per
+// path digest, the commit that wrote it.
 
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -143,17 +150,22 @@ const RELEASE_TEXT = {
     `conflict: ${list(r.files)} changed both in this turn's staging and on the head since (generation ${r.generation}). ` +
     "Nothing was released, and the staging is kept. Tell the developer which files conflict; they can discard it at the session door.",
   awaiting_approval: (r) =>
-    `awaiting_approval: ${heldWhy(r)}, so this release of ${r.files.length} file(s) waits for the developer or an approver (approval ${r.approval_id}), ` +
-    `who is shown its changes. Nothing is in the developer's project yet: tell them it waits for their approval (` +
-    (r.at_door ? `session_door.mjs project show ${r.staging_id}, then project approve ${r.staging_id} DIGEST` : `gas-ask show ${r.approval_id}`) +
-    "). " +
+    `awaiting_approval: ${heldWhy(r)}, so this release of ${r.files.length} file(s) waits for ${r.held ? "an approver" : "the developer or an approver"} (approval ${r.approval_id}), ` +
+    "who is shown its changes. Nothing is in the developer's project yet: " +
+    (r.held
+      ? "tell them it waits for an approver. "
+      : "tell them it waits for their approval (" +
+        (r.at_door ? `session_door.mjs project show ${r.staging_id}, then project approve ${r.staging_id} DIGEST` : `gas-ask show ${r.approval_id}`) +
+        "). ") +
     "Do not change this staging while it waits: a change makes the approval stale. A later tool result says how it was decided.",
   no_approver: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and this gateway has none. Nothing was released; tell the developer.`,
   changes_unread: (r) => `release_refused: ${heldWhy(r)}, so this release needs an approver, and its changes could not be compared for them (${r.why}). Nothing was released.`,
   missing_content: (r) => `release_refused: the staging's copy of ${list(r.files)} is gone. Nothing was released.`,
   no_staging: () => "nothing_to_release: this turn has no staging.",
   lease_revoked: (r, by) =>
-    r.not_live === "work"
+    r.not_live === "source"
+      ? "release_refused: lease_revoked: the authority for a staged version could not be verified. Nothing was released, and the staging is kept. Tell the developer."
+      : r.not_live === "work"
       ? "release_refused: lease_revoked: the work's authority ended (an approver's stop revokes it), so nothing it staged lands. " +
         (by === "developer"
           ? "Discarding it (session_door.mjs project discard ID) is the only way to clear it."
@@ -165,7 +177,11 @@ const RELEASE_TEXT = {
 const decider = (e) => `${e.decided_role === "requester" || e.decided_role === "developer" ? "the developer" : "the approver"} ${e.decided_by ?? "?"}`;
 
 const heldWhy = (r) =>
-  r.marked ? "this staging was changed while the session had read outside content" : "the session read outside content";
+  r.held
+    ? "an approver put this work's releases on hold"
+    : r.marked
+      ? "this staging was changed while the session had read outside content"
+      : "the session read outside content";
 
 /** What the agent is told once its held release is decided. */
 const DECIDED_TEXT = {
@@ -189,8 +205,11 @@ const DECIDED_TEXT = {
     `release ${e.approval_id} was approved, but ${r.changed === "taint" ? "the session's taint" : "the approver rule of the rows that committed into it"} changed after it was asked ` +
     "(decision_stale): nothing was released. Call release again to ask for it as things are now.",
   lease_revoked: (r, e) =>
-    `release ${e.approval_id} was approved, but ${r.not_live === "work" ? "the work's authority ended meanwhile" : "this turn's lease is no longer live"}: ` +
+    `release ${e.approval_id} was approved, but ${r.not_live === "source" ? "a staged version no longer has verified authority" : r.not_live === "work" ? "the work's authority ended meanwhile" : "this turn's lease is no longer live"}: ` +
     "nothing was released, and the staging is kept. Tell the developer.",
+  held: (r, e) =>
+    `${decider(e)} approved release ${e.approval_id}, but this work's releases are on hold, and only an approver's approval under that hold lands one (held): ` +
+    "nothing was released, and the staging is kept. Call release again to ask an approver.",
 };
 
 // A ledger record names at most this many files one by one.
@@ -230,25 +249,21 @@ export const STAGING_INSTRUCTIONS =
  *   taint?: () => object | null,
  *   publishRows?: () => string[],
  *   runApply: (leaseId: string, spec: object) => Promise<object>,
- *   leaseLive?: ((leaseId: string) => boolean) | null,
+ *   authority: (args: object) => object | null,
  *   askRelease?: ((ask: object, apply: (d: object) => object) => Promise<{ approval_id: string } | null>) | null,
- *   approverRule?: (rows: string[]) => string | null,
  *   onApproved?: (entry: object) => { cleared: boolean } | null,
  *   developerDecides?: boolean,
  *   record?: (kind: string, fields: object) => void,
  *   log?: (...a: unknown[]) => void,
  * }} opts
- *   leaseLive: whether a lease and every lease above it are ACTIVE. The
- *   agent's release and adopt need the turn's lease live; any release needs
- *   the work's. Without it, nothing is released or taken on.
+ *   authority: synchronous writer check of the work, caller and sources;
+ *   returns the effective rule, and for publication fences the exact
+ *   version against concurrent stops. Without it no work can land.
  *   askRelease: sends a held release to the approver (`ask`: staging_id, by,
  *   turn, session, base_generation, generation, marked, mark, rows,
  *   approver_rule, changes) and calls `apply` with the decision when it
  *   comes; null when no approver. rows: the catalog rows whose leases
  *   committed into the staging.
- *   approverRule: who may decide a release those rows committed into, under
- *   the catalog now (self | approvers). With the session's taint, it binds a
- *   held release: a decision taken under another lands nothing.
  *   onApproved: called once an approved release landed, with its entry
  *   (approval_id, digest, decided_by, decided_role); what it returns says
  *   whether it cleared the session's taint.
@@ -266,20 +281,19 @@ export function createStagingPlane({
   taint = () => null,
   publishRows = () => [],
   runApply,
-  leaseLive = null,
+  authority = null,
   askRelease = null,
-  approverRule = () => null,
   onApproved = () => null,
   developerDecides = false,
   record = () => {},
   log = () => {},
 }) {
-  const live = (leaseId) => {
+  const check = (args) => {
     try {
-      return Boolean(leaseId && leaseLive?.(leaseId));
+      return authority?.(args) ?? { ok: false, not_live: "work" };
     } catch (e) {
-      log(`staging: checking lease ${leaseId} failed: ${e.message || e}`);
-      return false;
+      log(`staging: checking authority failed: ${e.message || e}`);
+      return { ok: false, not_live: "work" };
     }
   };
   const root = `${stateRoot}.staging`;
@@ -692,6 +706,7 @@ export function createStagingPlane({
     const fields = {
       staging_id: id,
       by,
+      ...(r.revoked ? { revoked: r.revoked } : {}),
       ...(r.generation !== undefined ? { generation: r.generation } : {}),
       files: r.files?.length ?? 0,
       ...(r.files ? { digest: pathsDigest(r.files) } : {}),
@@ -703,6 +718,9 @@ export function createStagingPlane({
         : {}),
       ...(r.cleared_mark ? { cleared_mark: true } : {}),
       ...(r.cleared_taint ? { cleared_taint: true } : {}),
+      ...(r.reconciliation_pending ? { reconciliation_pending: true } : {}),
+      ...(r.lock_cleanup_failed ? { lock_cleanup_failed: true } : {}),
+      ...(r.held ? { held: true } : {}),
     };
     if (r.outcome === "released" || r.outcome === "nothing_to_release" || r.outcome === "stale_base") emit("release", { ...fields, outcome: r.outcome });
     else emit("release_refused", { ...fields, reason: r.outcome });
@@ -716,44 +734,68 @@ export function createStagingPlane({
       && same(a[rel].before, b[rel].before) && same(a[rel].after, b[rel].after));
   };
 
-  /** What a held release of `state` is asked under: the session's taint (by
-   *  its id and generation) and the approver rule of the rows that committed
-   *  into it. A decision answers only that: under another it lands nothing. */
-  const holdKey = (state) => {
-    const t = taint();
-    return { taint: t ? `${t.taint_id}:${t.generation}` : null, rule: approverRule(state?.rows ?? []) ?? null };
-  };
-  const sameKey = (a, b) => a?.taint === b?.taint && a?.rule === b?.rule;
+  const digestOf = (value) => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
+  const sameKey = (a, b) => a.taint === b.taint && a.rule === b.rule && a.provenance === b.provenance;
 
-  /** Why a release by the turn lease `asking` (undefined: the developer's)
-   *  of `work` may not land now: "turn", "work", or null. */
-  const notLiveFor = (work, asking) => (asking !== undefined && !live(asking) ? "turn" : !live(work) ? "work" : null);
+  /** The only path onto the head, including late approvals. The store
+   *  supplies its locked snapshot, not an earlier read by the gateway.
+   *  Review keeps that snapshot; publication additionally needs the
+   *  writer's receipt for exactly this candidate head. */
+  function guardedRelease(store, id, asking, entry = null, approvedUnder = null) {
+    let review;
+    const authorize = ({ state, changed, next, onHold }) => {
+      const { sources, unattributed } = store.stagedBy(state);
+      if (unattributed.length || state.work !== store.work || state.id !== id) return { outcome: "lease_revoked", not_live: "source" };
+      const rows = state.rows ?? [];
+      const versions = changed.map((path) => {
+        const commit = state.wrote[path];
+        return { path, commit, writer: state.committed_by[commit] };
+      });
+      const writers = [...new Set(versions.map((v) => v.writer.lease_id))];
+      const provenance = digestOf({ versions, rows, mark: state.tainted });
+      const t = taint();
+      const key = t ? `${t.taint_id}:${t.generation}` : null;
+      if (entry && entry.bound.provenance !== provenance) return { outcome: "approval_stale" };
+      if (entry && entry.bound.taint !== key) return { outcome: "decision_stale", changed: "taint" };
+      const fence = next && {
+        staging_id: id,
+        generation: next.generation,
+        digest: digestOf({ next, provenance, asking, taint: key, hold: onHold?.hold_id, approval: entry?.approval_id }),
+        ...(entry ? { approved_rule: entry.bound.rule } : {}),
+      };
+      const result = check({ work: store.work, asking, rows, sources, writers, fence });
+      if (result.changed || (entry && result.ok && entry.bound.rule !== result.rule)) return { outcome: "decision_stale", changed: "approver_rule" };
+      if (result.ok !== true || (fence && result.digest !== fence.digest)) return { outcome: "lease_revoked", not_live: result.not_live ?? "work" };
+      if (!next) review = { state, bound: { taint: key, rule: result.rule, provenance } };
+      return { ok: true };
+    };
+    const result = store.release(id, { taint: taint(), approved: entry?.set, approvedUnder, authorize });
+    return { result, review };
+  }
 
   /** A release by `by` (agent | developer) of staging `id` of `work`;
    *  `asking`: the agent's turn lease. */
   async function releaseOutcome(store, id, by, work, asking = undefined) {
-    const notLive = notLiveFor(work, asking);
-    if (notLive) {
-      const r = { outcome: "lease_revoked", not_live: notLive };
-      recordRelease(id, by, r);
-      return r;
-    }
-    const r = store.release(id, { taint: taint() });
+    const { result: r, review } = guardedRelease(store, id, asking);
     if (r.outcome !== "needs_approval") {
       recordRelease(id, by, r);
       return r;
     }
-    const state = store.get(id);
+    const { state, bound } = review;
     const set = store.releaseChanges(state);
-    const held = { ...r, marked: Boolean(state.tainted) };
-    const bound = holdKey(state);
+    const holdId = r.held?.hold_id ?? null;
+    const held = { ...r, marked: Boolean(state.tainted), held: Boolean(holdId) };
     const had = asks.get(id);
-    if (had?.state === "pending" && sameSet(had.set, set) && sameKey(had.bound, bound)) return { ...held, outcome: "awaiting_approval", approval_id: had.approval_id };
+    if (had?.state === "pending" && had.asking === asking && had.hold_id === holdId && sameSet(had.set, set) && sameKey(had.bound, bound)) {
+      return { ...held, outcome: "awaiting_approval", approval_id: had.approval_id };
+    }
     const refuse = (reason, extra = {}) => {
       recordRelease(id, by, { ...held, outcome: reason });
       return { ...held, ...extra, outcome: reason };
     };
-    if (!askRelease && !developerDecides) return refuse("no_approver");
+    // An approver's hold is never the developer's to decide at the door.
+    const atDoor = developerDecides && !holdId;
+    if (!askRelease && !atDoor) return refuse("no_approver");
     let changes;
     try {
       const side = (key) => Object.fromEntries(Object.entries(set).filter(([, e]) => e[key]).map(([rel, e]) => [rel, e[key]]));
@@ -761,7 +803,7 @@ export function createStagingPlane({
     } catch (e) {
       return refuse("changes_unread", { why: String(e.message || e).slice(0, 200) });
     }
-    const entry = { approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, state: "pending", decided_by: null, decided_at: null, at: Date.now() };
+    const entry = { approval_id: randomUUID(), set, digest: changes.digest, changes, by, work, asking, bound, hold_id: holdId, state: "pending", decided_by: null, decided_at: null, at: Date.now() };
     asks.set(id, entry);
     let asked = null;
     try {
@@ -778,6 +820,7 @@ export function createStagingPlane({
           mark: state.tainted ?? null,
           rows: state.rows ?? [],
           approver_rule: bound.rule,
+          held: held.held,
           changes,
         },
         (d) => decided(store, id, entry, d),
@@ -785,7 +828,7 @@ export function createStagingPlane({
     } catch (e) {
       log(`staging: asking to release ${id} failed: ${e.message || e}`);
     }
-    if (!asked && !developerDecides) {
+    if (!asked && !atDoor) {
       if (asks.get(id) === entry) asks.delete(id);
       return refuse("no_approver");
     }
@@ -799,8 +842,9 @@ export function createStagingPlane({
       changes_digest: changes.digest,
       ...(held.marked ? { marked: true } : {}),
       ...(asked ? {} : { approver: "none" }),
+      ...(holdId ? { hold_id: holdId } : {}),
     });
-    return { ...held, outcome: "awaiting_approval", approval_id: entry.approval_id, staging_id: id, at_door: developerDecides };
+    return { ...held, outcome: "awaiting_approval", approval_id: entry.approval_id, staging_id: id, at_door: atDoor };
   }
 
   /** The approver's decision on a held release: approved, it lands if the
@@ -816,18 +860,14 @@ export function createStagingPlane({
       return { outcome: "superseded" };
     }
     let r;
-    const notLive = d?.decision === "approved" ? notLiveFor(entry.work, entry.asking) : null;
-    const now = d?.decision === "approved" ? holdKey(store.get(id)) : null;
     if (d?.decision !== "approved") {
       const outcome = d?.decision === "expired" || d?.decision === "unavailable" ? d.decision : "denied";
       r = { outcome, files: Object.keys(entry.set) };
-    } else if (notLive) {
-      r = { outcome: "lease_revoked", not_live: notLive, files: Object.keys(entry.set) };
-    } else if (!sameKey(entry.bound, now)) {
-      r = { outcome: "decision_stale", changed: entry.bound.taint !== now.taint ? "taint" : "approver_rule", files: Object.keys(entry.set) };
     } else {
+      // Under a hold only an approver's approval of what was asked under it lands.
+      const approvedUnder = entry.hold_id && d.approver_role === "approver" ? entry.hold_id : null;
       try {
-        r = store.release(id, { taint: taint(), approved: entry.set });
+        r = guardedRelease(store, id, entry.asking, entry, approvedUnder).result;
       } catch (e) {
         log(`staging: approved release of ${id} failed: ${e.message || e}`);
         r = { outcome: "release_failed", files: [] };
@@ -875,7 +915,7 @@ export function createStagingPlane({
   function adopt(id = null, asking = null) {
     const work = workRoot();
     if (!work) return "adopt_refused: the session has no work yet.";
-    if (!live(asking)) return "adopt_refused: lease_revoked: this turn's lease is no longer live.";
+    if (!check({ work, asking }).ok) return "adopt_refused: lease_revoked: this turn's lease is no longer live.";
     const store = storeOf(work);
     const cur = current.get(work);
     const open = cur ? store.get(cur.id) : null;
@@ -885,7 +925,13 @@ export function createStagingPlane({
     const parked = store.list().filter((s) => s.parked);
     const pick = id ? parked.find((s) => s.id === id) : parked.at(-1);
     if (!pick) return id ? `adopt_refused: no parked staging ${id}.` : "adopt_refused: this work has no parked staging.";
-    const r = store.adopt(pick.id, { session, turn: currentTurn() });
+    const allow = (state) => {
+      const { sources, unattributed } = store.stagedBy(state);
+      if (state.work !== work || unattributed.length) return false;
+      const writers = [...new Set(store.changes(state).map((rel) => state.committed_by[state.wrote[rel]].lease_id))];
+      return check({ work, asking, sources, writers }).ok;
+    };
+    const r = store.adopt(pick.id, { session, turn: currentTurn(), allow });
     if (r.refused) return `adopt_refused: ${r.refused}.`;
     if (open && !open.parked) store.discard(open.id);
     current.set(work, { id: pick.id, turn: currentTurn() });
@@ -904,7 +950,11 @@ export function createStagingPlane({
     if (!b) return `restore_refused: no backup ${id} of this work.`;
     if (!store.head()) return "restore_refused: this work has no staging yet.";
     const state = openStaging(store);
-    const r = store.restore(state.id, id, { lease: pick.lease_id, row: pick.label ?? null, taint: taint() });
+    const allow = (backup) => {
+      const sources = [{ lease_id: pick.lease_id, row: pick.label }, { lease_id: backup.lease_id, row: backup.row }];
+      return backup.work === work && check({ work, asking: pick.lease_id, sources, writers: [pick.lease_id] }).ok;
+    };
+    const r = store.restore(state.id, id, { lease: pick.lease_id, row: pick.label ?? null, taint: taint(), allow });
     const base = { staging_id: state.id, backup: id, kind: b.kind, lease_id: pick.lease_id };
     if (r.refused) {
       emit("restore_refused", { ...base, reason: r.refused, files: r.files?.length ?? 0, ...(r.files ? { digest: pathsDigest(r.files) } : {}) });
@@ -927,6 +977,27 @@ export function createStagingPlane({
       "Your leases get them at their next call; call release to give them to the developer." +
       (r.tainted ? " This staging holds content from while the session had read outside content, so its release needs an approver." : "")
     );
+  }
+
+  /** An approver's hold on the work's releases (hold_id, by, reason,
+   *  session; approver_uid and approver_source for the ledger). Once it
+   *  returns, no release of the work lands but one an approver approves
+   *  under it. */
+  function holdReleases({ hold_id, by = null, reason = null, session: from = null, approver_uid = null, approver_source = null }) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const r = storeOf(work).hold({ hold_id, by, reason, session: from });
+    if (!r.already) emit("hold", { hold_id: r.hold.hold_id, by: r.hold.by, approver_uid, approver_source, reason: r.hold.reason });
+    return { outcome: r.already ? "already_held" : "held", hold: r.hold };
+  }
+
+  /** Lifts the hold. What waits for an approver still waits. */
+  function unholdReleases({ by = null, reason = null, approver_uid = null, approver_source = null } = {}) {
+    const work = workRoot();
+    if (!work) return { outcome: "no_work" };
+    const had = storeOf(work).unhold();
+    if (had) emit("unhold", { hold_id: had.hold_id, by, approver_uid, approver_source, reason, held_by: had.by });
+    return { outcome: had ? "unheld" : "not_held", hold: had };
   }
 
   /** For the session door: one backup's files, for the developer to keep. */
@@ -961,9 +1032,11 @@ export function createStagingPlane({
     const head = store.head();
     const mine = current.get(work)?.id ?? null;
     const diverged = store.diverged();
+    const hold = store.held();
     return {
       root: work,
       generation: head?.generation ?? null,
+      hold: hold ? { hold_id: hold.hold_id, by: hold.by, at: hold.at } : null,
       diverged: diverged.map((d) => ({ path: d.path, reason: d.reason, generation: d.generation })),
       diverged_count: diverged.length,
       stagings: store.list().map((s) => {
@@ -1014,21 +1087,22 @@ export function createStagingPlane({
     if (!store.get(id)) return { outcome: "no_staging" };
     const entry = asks.get(id);
     if (!entry || entry.state !== "pending") return { outcome: "not_held", state: entry?.state ?? null };
+    if (entry.hold_id) return { outcome: "approver_hold", hold_id: entry.hold_id };
     // The service callback captures `entry`. At the door a decision must
     // identify that same request even when its replacement has identical
     // file facts. Keep the file digest separate for the service and audit.
-    const review = { staging_id: id, approval_id: entry.approval_id, changes_digest: entry.digest };
-    const digest = `sha256:${createHash("sha256").update(canonicalJson(review)).digest("hex")}`;
+    const digest = digestOf({ staging_id: id, approval_id: entry.approval_id, changes_digest: entry.digest });
     return { outcome: "held", store, entry, digest };
   }
 
   /** For the session door: the held release and its request-bound digest. */
-  function showRelease(id, { file = null } = {}) {
+  function showRelease(id, { file = null, digest: pin = null } = {}) {
     const h = heldAtDoor(id);
     if (h.outcome !== "held") return h;
     const { approval_id, by, changes } = h.entry;
     const { digest } = h;
     if (file !== null) {
+      if (pin !== digest) return { outcome: "wrong_digest" };
       const e = changes.entries.find((x) => x.path === file);
       if (!e) return { outcome: "no_file", path: file };
       return { outcome: "held", staging_id: id, approval_id, digest, file: { path: e.path, change: e.change, before: e.before, after: e.after, shown: e.shown, body: e.body } };
@@ -1095,5 +1169,39 @@ export function createStagingPlane({
     return h ? { generation: h.generation, files: h.files, at: (n) => store.generationFiles(n), objectPath: (sha) => store.objectPath(sha) } : null;
   }
 
-  return { beforeCall, afterCall, turnStarted, sessionEnding, release, adopt, restore, status, releaseById, showRelease, decideRelease, discard, exportBackup, head, kept, tell };
+  /** What a pull would bring that differs from the head at `generation`
+   *  (work_changes.js manifestChanges), for the approver deciding on a
+   *  taint; null before the head, or when that generation is not kept (a
+   *  head from before generations were kept, or one pruned). */
+  async function headChanges(work, generation) {
+    const store = storeOf(work);
+    const h = store.head();
+    if (!h) return null;
+    const before = store.generationFiles(generation);
+    if (!before) return null;
+    const c = await manifestChanges({ before, after: h.files, pathOf: (_side, _rel, f) => store.objectPath(f.sha256) });
+    return { base_generation: generation, head_generation: h.generation, ...c };
+  }
+
+  return {
+    beforeCall,
+    afterCall,
+    turnStarted,
+    sessionEnding,
+    release,
+    adopt,
+    restore,
+    status,
+    releaseById,
+    showRelease,
+    decideRelease,
+    discard,
+    exportBackup,
+    head,
+    headChanges,
+    kept,
+    tell,
+    holdReleases,
+    unholdReleases,
+  };
 }

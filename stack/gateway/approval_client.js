@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // The gateway's side of the approver: submit a held turn on the approver's
-// gateway socket and wait for its decision; hear stops for this session.
+// gateway socket and wait for its decision; hear stops, holds and unholds
+// for this session.
 // The gateway never approves anything itself. If the approver is unreachable,
 // a held turn stays held (decision "unavailable").
 
@@ -19,6 +20,7 @@ export class ApprovalClient {
   #socket = null;
   #waiting = new Map();
   #stopHandlers = [];
+  #holdHandlers = [];
 
   constructor({ socketPath, connect = (p) => net.createConnection(p), log = () => {} }) {
     this.#socketPath = socketPath;
@@ -37,6 +39,13 @@ export class ApprovalClient {
    *  session, or had it with no work yet (no_work). */
   onStop(fn) {
     this.#stopHandlers.push(fn);
+  }
+
+  /** fn(msg, answer) for a hold or an unhold (msg.type): answer({ held,
+   *  applied, outcome?, no_work? }) tells the approver whether this gateway
+   *  had the session and whether the hold took (or was lifted). */
+  onHold(fn) {
+    this.#holdHandlers.push(fn);
   }
 
   /** Resolves with the approver's decision message, or {decision:"unavailable"}.
@@ -98,6 +107,19 @@ export class ApprovalClient {
           if (typeof msg.stop_id === "string") send(socket, { op: "stopped", stop_id: msg.stop_id, held: report.held, revoked: report.revoked, no_work: report.no_work === true });
         };
         for (const fn of this.#stopHandlers) fn(msg, answer);
+      } else if (msg.type === "hold" || msg.type === "unhold") {
+        const answer = (report) => {
+          if (typeof msg.hold_id !== "string") return;
+          send(socket, {
+            op: "holding",
+            hold_id: msg.hold_id,
+            held: report.held === true,
+            applied: report.applied === true,
+            outcome: report.outcome ?? null,
+            no_work: report.no_work === true,
+          });
+        };
+        for (const fn of this.#holdHandlers) fn(msg, answer);
       }
     });
     return socket;

@@ -9,6 +9,7 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { normalizeDestinations } from "./destinations.js";
 import { isNamedHuman } from "./effect_grant.js";
 import { parseSpecifiers, parseVersion } from "./registry/pep440.js";
 import { isValidName, normalizeName } from "./registry/requirements.js";
@@ -44,8 +45,8 @@ const APPROVALS = new Set(["allow", "require_approval"]);
  *  catalog at STAGING_CATALOG_VERSION may have it enforced. */
 export const PROJECT_MODES = Object.freeze(["local", "publish"]);
 
-/** A catalog without schema_version is 1. Version 2 adds a row's `approver`
- *  and `limits`, and refuses a row field it does not know. Version 3 is
+/** A catalog without schema_version is 1. Version 2 adds `approver`, `limits`,
+ *  `tools` and `destinations`, and refuses unknown fields. Version 3 is
  *  version 2 whose rows' `project` is enforced, which a reader from before
  *  refuses. */
 export const CATALOG_SCHEMA_VERSIONS = Object.freeze([1, 2, 3]);
@@ -64,7 +65,7 @@ export function stagingCatalogRefusal(catalog) {
     `a GAS that reads schema_version ${v} ignores a row's project, which decides whether its changes may reach the work's head`
   );
 }
-const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits"]);
+const V2_ROW_FIELDS = new Set(["role_id", "label", "description", "envelope", "approval", "approver", "project", "egress", "axis", "limits", "tools", "destinations"]);
 
 /** The keys of a row's `limits`, as in the platform's lease-limits.yaml. */
 export const ROW_LIMIT_KEYS = Object.freeze(["cpus", "memory_mb", "tasks"]);
@@ -746,6 +747,44 @@ export function normalizeAxis(raw) {
   return [...new Set(raw)].sort();
 }
 
+// <server>__<tool> as the gateway offers it (gateway/outside_mcp.js), or
+// <server>__* for every tool of that server. A server name has no "_".
+const ROW_TOOL = /^([a-z][a-z0-9-]{0,31})__(\*|[A-Za-z0-9_-]+)$/;
+const OFFERED_MAX = 64;
+
+/** A row's `tools`: the outside MCP tools a turn on that row may call, sorted
+ *  and unique; null when the row has none. Throws on any other shape. */
+export function normalizeRowTools(raw) {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw)) throw new Error("tools must be an array of <server>__<tool> or <server>__* names");
+  for (const name of raw) {
+    const ok = typeof name === "string" && ROW_TOOL.test(name) && (name.endsWith("__*") || name.length <= OFFERED_MAX);
+    if (!ok) throw new Error(`tools entry ${JSON.stringify(name)} is not <server>__<tool> or <server>__*`);
+  }
+  return [...new Set(raw)].sort();
+}
+
+/** Whether `catalog` scopes outside tools by row: once any row names
+ *  `tools`, a turn may call only the outside tools its own row names, and a
+ *  row without `tools` names none. A catalog where no row does leaves
+ *  outside tools to the turn's stamp alone, as before rows had them. */
+export function catalogScopesTools(catalog) {
+  return catalog?.denyTools === true || (Array.isArray(catalog?.rows) && catalog.rows.some((row) => Object.hasOwn(row ?? {}, "tools")));
+}
+
+/** Whether `row` names the offered outside tool `offered`. */
+export function rowGrantsTool(row, offered) {
+  let names;
+  try {
+    names = normalizeRowTools(row?.tools) ?? [];
+  } catch {
+    return false;
+  }
+  const m = typeof offered === "string" ? ROW_TOOL.exec(offered) : null;
+  if (!m || m[2] === "*" || offered.length > OFFERED_MAX) return false;
+  return names.includes(offered) || names.includes(`${m[1]}__*`);
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -974,6 +1013,16 @@ export function assertCatalog(catalog) {
     }
     try {
       row.axis = normalizeAxis(row.axis);
+      if (Object.hasOwn(row, "tools")) {
+        if (version === 1) throw new Error("tools needs schema_version 2");
+        row.tools = normalizeRowTools(row.tools);
+      }
+      if (Object.hasOwn(row, "destinations")) {
+        if (version === 1) throw new Error("destinations needs schema_version 2");
+        row.destinations = normalizeDestinations(row.destinations);
+        const off = Object.keys(row.destinations.args).find((t) => !rowGrantsTool(row, t));
+        if (off) throw new Error(`destinations names ${off}, which the row's tools do not grant`);
+      }
     } catch (e) {
       throw new Error(`catalog ${row.label}: ${e.message}`);
     }

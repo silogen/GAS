@@ -82,6 +82,12 @@ test("a subagent's gateway leaves the ledger's checkpoints to the parent's", () 
   assert.equal(env.AUDIT_DB, "/l/audit.db", "the same ledger");
 });
 
+test("a subagent's gateway does not stage: its files come back to the delegating turn, whose staging alone releases", () => {
+  const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
+  assert.equal(subagentGatewayEnv({}, args).GAS_TURN_STAGING, "off");
+  assert.equal(subagentGatewayEnv({ GAS_TURN_STAGING: "on" }, args).GAS_TURN_STAGING, "off", "a release of its own would land the work without the turn");
+});
+
 test("a subagent's harness is told which of the file tools and install_packages its gateway serves, not the parent's settings", () => {
   const args = { baseUrl: "http://127.0.0.1:1", mcpUrl: "http://127.0.0.1:1/mcp", token: "t", task: "x", session: "p.sub-1", lease: "L" };
   const parent = { GAS_FILE_TOOLS: "on", GAS_REGISTRY_HOP: "on", PATH: "/bin" };

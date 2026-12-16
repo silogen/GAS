@@ -625,7 +625,7 @@ test("through the gateway: a turn its row holds, on a row that says self, carrie
   });
   // The production catalog with its Testing row held for approval, and its developer's to approve.
   const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  catalog.schema_version = 2;
+  catalog.schema_version = 3;
   Object.assign(
     catalog.rows.find((r) => r.label === "Testing"),
     { approval: "require_approval", approver: "self" },
@@ -679,7 +679,7 @@ test("through the gateway: a turn its row holds, on a row that says self, carrie
   }
 });
 
-// The production catalog at version 2 with its Publish row naming where a
+// The production catalog at version 3 with its Publish row naming where a
 // push lands and saying self, and replay scores that select Publish.
 async function withSelfPublish(selfApprove, fn) {
   const dir = await mkdtemp(join(tmpdir(), "req-push-"));
@@ -694,7 +694,7 @@ async function withSelfPublish(selfApprove, fn) {
     lookupAccount: (uid) => ({ name: uid === DEV ? "alice" : "carol" }),
   });
   const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  catalog.schema_version = 2;
+  catalog.schema_version = 3;
   Object.assign(
     catalog.rows.find((r) => r.label === "Publish"),
     {

@@ -23,7 +23,7 @@
 // these functions run there, on the ledger it owns. The gateway's sink is
 // then a RemoteLedger, and each function forwards to its brokerRemote.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   isResumable,
   LEASE_CODE,
@@ -47,12 +47,12 @@ import {
   grantsWithin,
   turnGrantFromCatalog,
 } from "../../shared/catalog_admit.js";
-import { egressHasAudience, normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
+import { approverRuleFor, catalogScopesTools, egressHasAudience, normalizeAxis, normalizeEgress, stagingCatalogRefusal } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
-import { STAMP_KIND, authorityId, leaseFits, parseStamp, rowDigest, stampText, toolsAdded } from "../../shared/authority_epoch.js";
+import { STAMP_KIND, authorityId, leaseFits, leaseRows, narrowerDestinations, parseStamp, rowDigest, rowsGrantTool, stampText, toolsAdded } from "../../shared/authority_epoch.js";
 import {
   auditRequired,
   envFlag,
@@ -1188,12 +1188,144 @@ export function authorityStatus(sink, { lease_id, tools = [], env = process.env 
   return added.length ? { ok: false, reason: "tools_added", added } : { ok: true, reason: null };
 }
 
-/** The id of what an approval for the row `label` is asked under now
- *  (shared/authority_epoch.js authorityId). Null with no catalog in force. */
-export function currentAuthority(sink, { label = null, tools = [] } = {}) {
-  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, tools });
-  const now = sink?.authorityCatalog?.current?.() ?? null;
-  return { id: authorityId(now?.catalog ?? null, { label, tools }) };
+/** One catalog snapshot for the complete request (including tools) and the
+ *  subset of grants the approver can release, checked again by the broker. */
+export function currentAuthority(sink, { label = null, labels = [], selected = labels, tools = [] } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthority({ label, labels, selected, tools });
+  const catalog = sink?.authorityCatalog?.current?.()?.catalog ?? null;
+  return { id: authorityId(catalog, { label, labels: selected, tools }), grant_id: authorityId(catalog, { label, labels }) };
+}
+
+/** The gateway holds the work lock from reading the staging through making
+ *  the head visible. The writer orders its exact version digest against
+ *  revocation in the same IMMEDIATE transaction as the authority checks.
+ *  Without a fence this only checks recovery / obtains the rule for review. */
+export function stagingAuthority(sink, args) {
+  if (sink?.brokerRemote) return sink.brokerRemote.stagingAuthority(args);
+  const refuse = (not_live) => ({ ok: false, not_live });
+  const { work, asking, sources = [], writers = [], rows = [], fence = null } = args ?? {};
+  if (!sink?.ok?.() || !sink.runInWriteTx || !work || safeLeaseId(work) !== work) return refuse("work");
+  if (!Array.isArray(sources) || !Array.isArray(writers) || !Array.isArray(rows)) return refuse("source");
+  const result = sink.runInWriteTx(() => {
+    const store = sink.leases();
+    const catalog = sink.authorityCatalog?.current?.()?.catalog;
+    const now = Date.now() / 1000;
+    const live = (id) => liveLease(sink, id, { now });
+    const root = live(work);
+    if (!root.ok || root.row.parent_lease_id || stagingCatalogRefusal(catalog)) return refuse("work");
+    if (asking !== undefined) {
+      const turn = live(asking);
+      if (!turn.ok || turn.row.campaign_id !== work || !leaseFits(turn.row, parseStamp(turn.row.authority_epoch), catalog).ok) return refuse("turn");
+    }
+    const labels = new Set(rows);
+    const publishers = new Set(writers);
+    const checked = new Set();
+    for (const source of sources) {
+      if (!source?.lease_id || safeLeaseId(source.lease_id) !== source.lease_id) return refuse("source");
+      const { ok, row } = live(source.lease_id);
+      const stamp = parseStamp(row?.authority_epoch);
+      if (!row || row.campaign_id !== work || !stamp?.label || stamp.label !== source.row || !leaseFits(row, stamp, catalog).ok) return refuse("source");
+      // A normal turn may leave versions for recovery under its live
+      // minter. An explicit stop, expiry or unverified ancestor may not.
+      if (!ok && !(store.endedWithTurn(row.lease_id) && live(row.parent_lease_id).ok)) return refuse("source");
+      if (publishers.has(row.lease_id)) {
+        const grant = catalog.rows.find((r) => r.label === stamp.label);
+        if (grant?.project !== "publish" || !row.envelope || row.envelope === ENVELOPE.ReadOnly) return refuse("source");
+      }
+      checked.add(row.lease_id);
+      labels.add(stamp.label);
+    }
+    if (writers.some((id) => !checked.has(id))) return refuse("source");
+    const rule = approverRuleFor(catalog, [...labels]);
+    if (!fence) return { ok: true, rule };
+    const { staging_id, generation, digest, approved_rule } = fence;
+    if (!writers.length || !staging_id || safeLeaseId(staging_id) !== staging_id || !Number.isSafeInteger(generation) || generation < 1 ||
+        typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest)) return refuse("source");
+    if (approved_rule !== undefined && approved_rule !== rule) return { ok: false, changed: "approver_rule" };
+    sink.insertEvent({
+      event: "axis.staging.fence", time: now, lease_id: work, staging_id, generation, digest,
+      asking: asking ?? null, sources: [...checked], writers: [...publishers], rule,
+    });
+    return { ok: true, rule, digest };
+  });
+  return typeof result?.ok === "boolean" ? result : refuse("work");
+}
+
+/** The leases a built-in web request may route over, from one writer
+ *  snapshot. A sibling never suffices without its live turn. Use the
+ *  lease's actual (possibly narrowed) egress, never the row's full list. */
+export function webAuthority(sink, { turn_id, siblings = [], tools = [], env = process.env }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.webAuthority({ turn_id, siblings, tools });
+  if (!turn_id || !sink?.ok?.() || !sink.runInWriteTx) return null;
+  sweepAuthority(sink, env);
+  const result = sink.runInWriteTx(() => {
+    const catalog = sink.authorityCatalog?.current?.()?.catalog;
+    if (!catalog) return null;
+    const now = Date.now() / 1000;
+    const live = (id, kind) => {
+      const { ok, row } = liveLease(sink, id, { now });
+      const stamp = parseStamp(row?.authority_epoch);
+      if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+      return { row, stamp };
+    };
+    const primary = live(turn_id, STAMP_KIND.turn);
+    if (!primary || toolsAdded(primary.stamp, tools).length) return null;
+    const grants = [];
+    for (const id of [turn_id, ...siblings]) {
+      const turn = id === turn_id;
+      const candidate = turn ? primary : live(id, STAMP_KIND.child);
+      if (!candidate || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
+      const { row, stamp: { label } } = candidate;
+      const policy = catalogRow(catalog, label);
+      if (!policy) continue;
+      const authority_id = authorityId(catalog, { label: primary.stamp.label, labels: [label], tools });
+      if (!authority_id) continue;
+      grants.push({
+        lease_id: id, turn, label, authority_id,
+        grant: { envelope: row.envelope, project: policy.project ?? "publish", egress: row.egress ?? [], axis: row.axis ?? [] },
+      });
+    }
+    return grants;
+  });
+  return Array.isArray(result) ? result : null;
+}
+
+/** One writer-side read for an outside send. Repeated at dispatch, after any
+ *  approval or consult. The caller supplies candidate lease ids, never their
+ *  rows, their liveness, or a copy of the catalog. A proposed extension is
+ *  not a grant: only the gateway's separate outside decision can release it. */
+export function outsideAuthority(sink, { turn_id, siblings = [], offered, tool, tools = [], env = process.env }) {
+  if (sink?.brokerRemote) return sink.brokerRemote.outsideAuthority({ turn_id, siblings, offered, tool, tools });
+  if (!sink?.ok?.() || !turn_id || !offered || !tool?.startsWith(`${offered}@`)) return null;
+  sweepAuthority(sink, env);
+  const now = sink.authorityCatalog?.current?.();
+  const catalog = now?.catalog;
+  const scoped = catalogScopesTools(catalog);
+  const store = sink.leases();
+  const live = (id, kind) => {
+    const { ok, row } = liveLease(sink, id, { now: Date.now() / 1000 });
+    const stamp = parseStamp(row?.authority_epoch);
+    if (!ok || stamp?.kind !== kind || !leaseFits(row, stamp, catalog).ok) return null;
+    return { row, stamp };
+  };
+  const primary = live(turn_id, STAMP_KIND.turn);
+  if (!primary || !primary.stamp.tools.includes(tool) || toolsAdded(primary.stamp, tools).length) return null;
+  const turn = { lease_id: turn_id, envelope: primary.row.envelope };
+  const digest = `sha256:${createHash("sha256").update(JSON.stringify([now?.digest, catalog])).digest("hex")}`;
+  const grants = [];
+  for (const id of [turn_id, ...siblings]) {
+    const candidate = id === turn_id ? primary : live(id, STAMP_KIND.child);
+    if (!candidate || candidate.row.parent_lease_id !== primary.row.parent_lease_id) continue;
+    const chain = leaseRows(store, catalog, id);
+    if (scoped && (!candidate.stamp.label || chain[0]?.label !== candidate.stamp.label || !rowsGrantTool(catalog, chain, offered))) continue;
+    const row = chain[0] && { ...chain[0] };
+    for (const parent of chain.slice(1)) row.destinations = narrowerDestinations(row.destinations, parent.destinations);
+    grants.push({ lease_id: id, label: candidate.stamp.label, row, by: id === turn_id ? "turn" : "sibling" });
+  }
+  // A tool-specific exception on this turn never widens a named ancestor.
+  const extend = scoped && primary.stamp.label && !leaseRows(store, catalog, primary.row.parent_lease_id).length;
+  const extensions = extend ? catalog.rows.filter((row) => rowsGrantTool(catalog, [row], offered)) : [];
+  return { turn, digest, scoped, grants, extensions };
 }
 
 /**
@@ -1353,7 +1485,9 @@ export function retireTurnCone(sink, lease_id, keep = []) {
   for (const id of ids) {
     if (kept.has(id)) continue;
     const r = sink.applyLeaseCommand({
-      command_id: `retire:${id}`,
+      // Only this turn (or a sibling ended as a turn) may leave staging
+      // for recovery. Descendants and explicit stops never get this mark.
+      command_id: id === lease_id ? `turn-end:${id}` : `retire:${id}`,
       op: LEASE_OP.revoke,
       lease_id: id,
     });

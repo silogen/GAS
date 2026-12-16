@@ -17,6 +17,12 @@ import (
 
 func ptr(s string) *string { return &s }
 
+func TestAxisModeExecDigestMatchesClient(t *testing.T) {
+	if got := ExecDigest([]string{"bash", "-c", "echo hello"}); got != "sha256:fcbd26d4d7110ab270ec47d164c2d5040bb3a97081283c02a00fd38f6efd9bde" {
+		t.Fatalf("exec digest: %s", got)
+	}
+}
+
 // The same vectors as broker.rs harness_digest_matches_the_client and the
 // client's harnessDigest test.
 func TestHarnessDigestMatchesTheClient(t *testing.T) {
@@ -90,7 +96,7 @@ func fakeBroker(t *testing.T, reply string) (net.Conn, <-chan map[string]any) {
 }
 
 func TestAYesLetsTheExecRun(t *testing.T) {
-	conn, got := fakeBroker(t, "{\"id\":1,\"ok\":true,\"ledger_ok\":true}\n")
+	conn, got := fakeBroker(t, `{"id":1,"ok":true,"ledger_ok":true,"lease_id":"L1","policy_digest":"sha256:00"}`+"\n")
 	err := Ask(conn, "receipt.redeem", Redeem{CommandID: "run:s1:n:0", Session: "s1", LeaseID: "L1", PolicySHA256: "sha256:00"})
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +105,21 @@ func TestAYesLetsTheExecRun(t *testing.T) {
 	for k, want := range map[string]any{"op": "receipt.redeem", "id": 1.0, "command_id": "run:s1:n:0", "session": "s1", "lease_id": "L1", "policy_sha256": "sha256:00"} {
 		if request[k] != want {
 			t.Errorf("%s = %v, want %v", k, request[k], want)
+		}
+	}
+}
+
+func TestAxisModeReceiptBindsExplicitLeaseAndPolicy(t *testing.T) {
+	for _, fields := range []string{
+		`"ledger_ok":true`,
+		`"ledger_ok":false,"lease_id":"L1","policy_digest":"sha256:00"`,
+		`"ledger_ok":true,"lease_id":"L2","policy_digest":"sha256:00"`,
+		`"ledger_ok":true,"lease_id":"L1","policy_digest":"sha256:01"`,
+		`"ledger_ok":true,"lease_id":"L1","policy_digest":"sha256:00","unknown":1`,
+	} {
+		conn, _ := fakeBroker(t, `{"id":1,"ok":true,`+fields+"}\n")
+		if err := Ask(conn, "receipt.redeem", Redeem{CommandID: "run:s1:n:0", Session: "s1", LeaseID: "L1", PolicySHA256: "sha256:00"}); err == nil {
+			t.Errorf("accepted %s", fields)
 		}
 	}
 }

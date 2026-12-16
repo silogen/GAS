@@ -135,7 +135,7 @@ fi
 # The developer's own skills (GAS_DEVELOPER_SKILLS=on) go on the same drive,
 # under /skills/.developer, packed per session from the set the gateway sends.
 if [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]; then
-  say "developer skills for the helper: backend.developer_skills true"
+  say "developer skills for the helper: backend.developer_skills true (install_service_accounts.sh --env GAS_DEVELOPER_SKILLS=on writes it)"
 fi
 
 say "boot smoke test (5 calls in a Firecracker sandbox)"

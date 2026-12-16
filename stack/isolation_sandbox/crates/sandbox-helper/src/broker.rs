@@ -61,8 +61,15 @@ struct Request<'a, T> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reply {
+    id: u64,
     ok: bool,
+    ledger_ok: Option<bool>,
+    lease_id: Option<String>,
+    policy_digest: Option<String>,
+    #[serde(rename = "envelope")]
+    _envelope: Option<String>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -194,13 +201,19 @@ pub fn service_digest(service_id: &str, argv: &[String], env: &BTreeMap<String, 
 
 /// Asks the broker to redeem one service receipt, on the same terms.
 pub async fn redeem_service(broker: &BrokerConfig, redeem: &RedeemService<'_>) -> Result<(), HelperError> {
-    ask(broker, "service.redeem", redeem).await
+    ask(broker, "service.redeem", redeem).await.map(|_| ())
 }
 
 /// Asks the broker to redeem one receipt. A broker that cannot be reached,
 /// is answered by the wrong uid, or says no, refuses the call.
 pub async fn redeem(broker: &BrokerConfig, redeem: &Redeem<'_>) -> Result<(), HelperError> {
-    ask(broker, "receipt.redeem", redeem).await
+    let reply = ask(broker, "receipt.redeem", redeem).await?;
+    if reply.ledger_ok != Some(true) || reply.lease_id.as_deref() != Some(redeem.lease_id)
+        || reply.policy_digest.as_deref() != Some(redeem.policy_sha256)
+    {
+        return Err(refused("redeemed receipt ledger, lease or policy mismatch".into()));
+    }
+    Ok(())
 }
 
 /// Asks the broker to redeem one harness receipt, on the same terms.
@@ -208,14 +221,14 @@ pub async fn redeem_harness(
     broker: &BrokerConfig,
     redeem: &RedeemHarness<'_>,
 ) -> Result<(), HelperError> {
-    ask(broker, "harness.redeem", redeem).await
+    ask(broker, "harness.redeem", redeem).await.map(|_| ())
 }
 
 async fn ask<T: Serialize>(
     broker: &BrokerConfig,
     op: &'static str,
     body: &T,
-) -> Result<(), HelperError> {
+) -> Result<Reply, HelperError> {
     let exchange = async {
         let stream = UnixStream::connect(&broker.socket)
             .await
@@ -240,8 +253,8 @@ async fn ask<T: Serialize>(
             .map_err(|error| refused(format!("broker reply: {error}")))?;
         let reply: Reply = serde_json::from_slice(&line)
             .map_err(|error| refused(format!("broker reply: {error}")))?;
-        if reply.ok {
-            Ok(())
+        if reply.id == request.id && reply.ok && reply.error.is_none() && reply.ledger_ok != Some(false) {
+            Ok(reply)
         } else {
             Err(refused(format!(
                 "receipt refused: {}",
@@ -312,8 +325,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn axis_mode_rejects_a_broker_yes_for_another_or_missing_lease_or_policy() {
+        for reply in [
+            "{\"id\":1,\"ok\":true,\"ledger_ok\":true,\"lease_id\":\"L2\",\"policy_digest\":\"sha256:00\"}\n",
+            "{\"id\":1,\"ok\":true,\"ledger_ok\":true,\"lease_id\":\"L1\",\"policy_digest\":\"sha256:01\"}\n",
+            "{\"id\":1,\"ok\":true,\"ledger_ok\":true}\n",
+            "{\"id\":1,\"ok\":true,\"ledger_ok\":false,\"lease_id\":\"L1\",\"policy_digest\":\"sha256:00\"}\n",
+            "{\"id\":1,\"ok\":true,\"ledger_ok\":true,\"lease_id\":\"L1\",\"policy_digest\":\"sha256:00\",\"unknown\":1}\n",
+        ] {
+            let (path, task) = fake_broker(reply);
+            assert!(redeem(&config(path, me()), &REDEEM).await.is_err(), "{reply}");
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn a_yes_from_the_broker_uid_lets_the_exec_run() {
-        let (path, task) = fake_broker("{\"id\":1,\"ok\":true,\"ledger_ok\":true}\n");
+        let (path, task) = fake_broker("{\"id\":1,\"ok\":true,\"ledger_ok\":true,\"lease_id\":\"L1\",\"policy_digest\":\"sha256:00\"}\n");
         redeem(&config(path, me()), &REDEEM).await.unwrap();
         let request = task.await.unwrap().unwrap();
         assert_eq!(request["op"], "receipt.redeem");

@@ -225,8 +225,20 @@ export class BrokerRemote {
   }
 
   /** The id of what an approval for the row `label` is asked under now, or null when the broker cannot be asked. */
-  currentAuthority({ label = null, tools = [] } = {}) {
-    return this.ledger.call("currentAuthority", { args: { label, tools } })?.result ?? null;
+  currentAuthority({ label = null, labels = [], selected = labels, tools = [] } = {}) {
+    return this.ledger.call("currentAuthority", { args: { label, labels, selected, tools } })?.result ?? null;
+  }
+
+  outsideAuthority(args) {
+    return this.#write("outsideAuthority", { args })?.result ?? null;
+  }
+
+  webAuthority(args) {
+    return this.#write("webAuthority", { args })?.result ?? null;
+  }
+
+  stagingAuthority(args) {
+    return this.#write("stagingAuthority", { args })?.result ?? null;
   }
 
   carryChildren({ from_lease_id, to_lease_id, tools = [] } = {}) {

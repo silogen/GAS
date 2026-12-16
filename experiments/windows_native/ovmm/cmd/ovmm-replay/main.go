@@ -196,7 +196,7 @@ func runSession(abs string, slot int, s session, policy string) (rows []row, err
 					return
 				}
 			}
-			res, err := g.Exec([]string{"bash", "-c", command}, work, nil, 120*time.Second, policy, nil)
+			res, err := g.Exec(lease, []string{"bash", "-c", command}, work, nil, 120*time.Second, policy, nil)
 			if err != nil {
 				fail("exec: %v", err)
 				return
@@ -214,6 +214,10 @@ func runSession(abs string, slot int, s session, policy string) (rows []row, err
 
 	// Session end: export the lease directory (sync-back) and check the appends.
 	tEnd := time.Now()
+	if err := g.ReleaseLease(lease); err != nil {
+		fail("release: %v", err)
+		return
+	}
 	got, err := g.Export(lease, 64<<20)
 	var body []byte
 	if err == nil {

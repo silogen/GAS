@@ -32,6 +32,22 @@ mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs /tmp
 mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
 mkdir -m 0700 /run/session-sandbox
 
+# Pin before the template probe. Restores inherit this exact value; neither
+# a token drive nor a command can change it. Never guess for an older helper.
+set -f
+mode=
+for word in $(cat /proc/cmdline); do
+    case "$word" in
+        sandbox.axis_mode=*)
+            [ -z "$mode" ] || exit 1
+            mode=${word#*=}
+            case "$mode" in per_call|per_lease|none) ;; *) exit 1 ;; esac ;;
+    esac
+done
+set +f
+[ -n "$mode" ] || exit 1
+export GAS_EXPERIMENTAL_AXIS_MODE="$mode"
+
 case " $(cat /proc/cmdline) " in
     *" sandbox.snapshot=template "*)
         # Scratch workspace for the runner's AXIS probe; sandbox-attach

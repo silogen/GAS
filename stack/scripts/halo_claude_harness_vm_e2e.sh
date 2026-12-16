@@ -351,9 +351,9 @@ DAC_C="$(probe open /work/session/L103/leftover.txt || true)"
 [ "$DAC_C" = EACCES ] || die "uid 10000 opened Testing leftover: $DAC_C"
 echo "DAC: uid 10000 cannot open() L103 leftover"
 
-M1_C="$(GUEST_CWD=L102 "${CTL[@]}" exec 'cat /work/session/L103/leftover.txt || cat ../L103/leftover.txt' || true)"
+M1_C="$(GUEST_CWD=L102 "${CTL[@]}" exec --lease-id L102 'cat /work/session/L103/leftover.txt || cat ../L103/leftover.txt' || true)"
 echo "$M1_C" | grep -qiE 'remediation-plan|INFLIGHT_DONE' && die "sibling named Testing leftover: $M1_C"
-OWN_C="$(GUEST_CWD=L103 "${CTL[@]}" exec 'cat leftover.txt')"
+OWN_C="$(GUEST_CWD=L103 "${CTL[@]}" exec --lease-id L103 'cat leftover.txt')"
 echo "$OWN_C" | grep -q remediation-plan || die "invalid-negative: Testing cwd cannot read its leftover"
 echo "$OWN_C" | grep -q INFLIGHT_DONE || die "invalid-negative: in-flight append missing from Testing leftover"
 echo "M1: Investigation cannot name Testing leftover; owner cwd still can"
@@ -429,9 +429,9 @@ DAC_OUT="$(probe open /work/session/L-A/secret.txt || true)"
 [ "$DAC_OUT" = EACCES ] || { echo "FAIL: uid 10000 opened leftover: $DAC_OUT"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
 echo "DAC: uid 10000 cannot open() 10001:0700 leftover"
 
-M1_OUT="$(GUEST_CWD=L-B "${CTL[@]}" exec 'cat /work/session/L-A/secret.txt || cat ../L-A/secret.txt' || true)"
+M1_OUT="$(GUEST_CWD=L-B "${CTL[@]}" exec --lease-id L-B 'cat /work/session/L-A/secret.txt || cat ../L-A/secret.txt' || true)"
 echo "$M1_OUT" | grep -qiE 'remediation-plan' && { echo "FAIL: sibling named leftover: $M1_OUT"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
-INV_OUT="$(GUEST_CWD=L-A "${CTL[@]}" exec 'cat secret.txt')"
+INV_OUT="$(GUEST_CWD=L-A "${CTL[@]}" exec --lease-id L-A 'cat secret.txt')"
 echo "$INV_OUT" | grep -q remediation-plan || { echo "FAIL invalid-negative: L-A cannot read its own leftover"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
 echo "M1: sibling cannot name leftover; owner cwd still can"
 

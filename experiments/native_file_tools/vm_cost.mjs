@@ -62,7 +62,7 @@ try {
   const command = `python3 - >cost.out 2>cost.err <<'PY'\n${GUEST}\nPY\nrc=$?\ncat cost.out\ntail -c 2000 cost.err >&2\nexit $rc`;
   let r;
   try {
-    r = await sandbox.exec({ command, timeoutMs: 900_000 });
+    r = await sandbox.exec({ command, leaseId: "vm-cost-lease", timeoutMs: 900_000 });
   } catch (error) {
     say("FAIL", `the call failed: ${error.kind ?? ""} ${error.message}`);
     process.exit(1);

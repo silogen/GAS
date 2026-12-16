@@ -10,8 +10,9 @@
 // when a staging is released onto it, and each release adds one to the
 // generation. A generation is never changed once written: its manifest is
 // kept under generations/, and the head moves by one rename of state.json,
-// so a release that fails leaves the head as it was, and a pull reads the
-// generation it was shown, by content, whatever was released meanwhile.
+// the filesystem commit point. The head also identifies the exact staging
+// to reconcile if its subsequent save fails. A pull reads the generation
+// it was shown, by content, whatever was released meanwhile.
 //
 // A staging is one turn's copy: the head's manifest it started from (base,
 // base_generation) and its own (files). Content lives once, by sha256, under
@@ -42,9 +43,19 @@
 // of its paths changed there too (conflict). An approved landing clears the
 // mark.
 //
+// Hold: an approver may put the work's releases on hold (hold.json). It is
+// written under the release lock, so once hold returns, every release takes
+// it into account: each needs an approver (needs_approval, with the hold),
+// and an approved one lands only when it was approved under that same hold
+// (approvedUnder, its hold_id), else it is held. Lifting the hold
+// (unhold) lands nothing by itself.
+//
 // Attribution: every commit and restore has an id, and the staging and the
 // head keep, for each path, the id of the commit that last wrote it (wrote;
-// null for what the head started with).
+// null for what the head started with). The staging also keeps the lease
+// and row that made each of its commits (committed_by), and for a restore
+// the backup it put back too, so stagedBy names every source whose work a
+// release would land.
 //
 // Diverged: the paths a pull kept the developer's own version of, with the
 // head's version it kept them over, until the head's version changes.
@@ -60,8 +71,10 @@
 //   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
 //   <root>/<work>/backups/<id>.json             a refused commit's or an undone call's versions
 //   <root>/<work>/diverged.json                 the paths pulls kept the developer's version of
+//   <root>/<work>/hold.json                     an approver's hold on the work's releases
 //   <root>/<work>/objects/<xx>/<sha256>         content
-// A lock directory serializes releases between gateways sharing the work.
+// A work lock serializes staging changes, releases and head reads between
+// gateways. Publication is ordered at the writer fence inside this lock.
 
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -105,9 +118,9 @@ const NO_GITIGNORE = parseGitignore(["target/", ".next/", ".gradle/", "coverage/
 /** The most of a .gitignore that is read. */
 const GITIGNORE_MAX_BYTES = 256 * 1024;
 
-/** GAS_TURN_STAGING=on. */
+/** GAS_TURN_STAGING: on unless it says off, so a mistyped value keeps the staging. */
 export function stagingOn(env = process.env) {
-  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
+  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() !== "off";
 }
 
 /**
@@ -209,11 +222,21 @@ function readJson(path) {
   }
 }
 
-function writeJson(path, value) {
+function prepareJson(path, value) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
+  writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: "wx" });
+  return tmp;
+}
+
+function writeJson(path, value) {
+  const tmp = prepareJson(path, value);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 function sleepMs(ms) {
@@ -252,6 +275,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error(`not a generation: ${n}`);
     return join(base, "generations", `${n}.json`);
   };
+  const holdPath = join(base, "hold.json");
   const turnPath = (id) => {
     if (!ID.test(String(id))) throw new Error(`not a staging id: ${id}`);
     return join(base, "turns", `${id}.json`);
@@ -353,8 +377,26 @@ export function createStagingStore({ root, work, now = Date.now }) {
     if (st && !st.isDirectory()) unlinkSync(target);
   }
 
+  // A large commit or a slow broker is not a crashed owner. Only the
+  // contender removing a dead owner's unique marker can reap its directory;
+  // never recursively delete a new lock.
+  function reapAbandoned(lock) {
+    if (Date.now() - statSync(lock).mtimeMs <= LOCK_STALE_MS) return;
+    const [marker] = readdirSync(lock);
+    const pid = /^(\d+)-[0-9a-f]{16}$/.exec(marker)?.[1];
+    if (!pid) return;
+    try {
+      process.kill(Number(pid), 0);
+    } catch (err) {
+      if (err.code !== "ESRCH") return;
+      rmdirSync(join(lock, marker));
+      rmdirSync(lock);
+    }
+  }
+
   function withLock(fn) {
     const lock = join(base, "lock");
+    const owner = join(lock, `${process.pid}-${randomBytes(8).toString("hex")}`);
     mkdirSync(base, { recursive: true, mode: 0o700 });
     const until = Date.now() + LOCK_WAIT_MS;
     for (;;) {
@@ -364,7 +406,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
       } catch (e) {
         if (e.code !== "EEXIST") throw e;
         try {
-          if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) rmSync(lock, { recursive: true, force: true });
+          reapAbandoned(lock);
         } catch {
           /* gone meanwhile */
         }
@@ -372,11 +414,22 @@ export function createStagingStore({ root, work, now = Date.now }) {
         sleepMs(50);
       }
     }
+    let result;
     try {
-      return fn();
+      mkdirSync(owner);
+      result = fn();
     } finally {
-      rmSync(lock, { recursive: true, force: true });
+      try {
+        rmSync(owner, { recursive: true, force: true });
+        rmdirSync(lock);
+      } catch (e) {
+        // Never bypass a stuck lock, or turn an already visible generation
+        // into a refusal. Surface the cleanup failure with the release.
+        if (result?.outcome !== "released") throw e;
+        result.lock_cleanup_failed = true;
+      }
     }
+    return result;
   }
 
   function head() {
@@ -392,10 +445,25 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return readJson(generationPath(generation))?.files ?? null;
   }
 
-  /** The head moves to `state`: its generation's manifest first, then the head, each by a rename. */
-  function publish(state) {
-    writeJson(generationPath(state.generation), { work, generation: state.generation, files: state.files, at: state.at });
-    writeJson(headPath, state);
+  /** Prepare both files first. No reader can see this generation until
+   *  the writer allows its publication and the head rename succeeds. */
+  function publish(state, guard) {
+    const tmp = prepareJson(headPath, state);
+    const manifest = generationPath(state.generation);
+    let published = false;
+    try {
+      writeJson(manifest, { work, generation: state.generation, files: state.files, at: state.at });
+      const refused = guard?.(state);
+      if (refused) {
+        rmSync(manifest);
+        return refused;
+      }
+      renameSync(tmp, headPath);
+      published = true;
+      return null;
+    } finally {
+      if (!published) rmSync(tmp, { force: true });
+    }
   }
 
   // The head's .gitignore decides, not a lease's: a lease that edits it
@@ -450,13 +518,48 @@ export function createStagingStore({ root, work, now = Date.now }) {
     });
   }
 
+  const stagingDigest = (state) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
+
+  /** The same post-release staging on the normal path and after restart.
+   *  Only paths brought in from a concurrent release change attribution. */
+  function releasedState(state, h) {
+    const wrote = { ...state.wrote };
+    for (const rel of changedPaths(state.files, h.files)) wrote[rel] = h.wrote[rel] ?? null;
+    return {
+      ...state,
+      files: h.files,
+      wrote,
+      base: h.files,
+      base_generation: h.generation,
+      released_generation: h.generation,
+      ...(h.released.approved ? { tainted: null } : {}),
+    };
+  }
+
+  /** The committed head is authoritative even if turns/ is still unwritable.
+   *  Never replay the approval over a different staging or a later edit. */
+  function atHead(state, h) {
+    if (!state || h?.released?.staging_id !== state.id || state.base_generation >= h.generation) return state;
+    if (stagingDigest(state) !== h.released.staging_digest) throw new Error("cannot reconcile a different staging with the released head");
+    return releasedState(state, h);
+  }
+
   function get(id) {
-    return readJson(turnPath(id));
+    return atHead(readJson(turnPath(id)), head());
   }
 
   function save(state) {
     writeJson(turnPath(state.id), state);
     return state;
+  }
+
+  function saveAfterCommit(state, result) {
+    try {
+      save(state);
+    } catch {
+      result.reconciliation_pending = true;
+    }
+    return result;
   }
 
   function list() {
@@ -466,7 +569,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
     }
-    return names.map((n) => readJson(join(base, "turns", n))).filter(Boolean).sort((a, b) => a.created_at - b.created_at);
+    const h = head();
+    return names.map((n) => atHead(readJson(join(base, "turns", n)), h)).filter(Boolean).sort((a, b) => a.created_at - b.created_at);
   }
 
   /** A new staging from the head, for `turn` of `session`. */
@@ -486,6 +590,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
       parked: false,
       tainted: null,
       commits: 0,
+      committed_by: {},
       created_at: now(),
     });
   }
@@ -494,8 +599,26 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return changedPaths(state.base, state.files);
   }
 
-  /** Bind each before/after pair to the commit that produced it. This is
-   *  internal review state; the manifest still describes only file changes. */
+  /** Only the last writer of each *changed* path counts, deletions too.
+   *  A restore has two sources: the caller and the original backup. Both
+   *  survive parking, adoption and replacement of unrelated paths. */
+  function stagedBy(state) {
+    const sources = new Map();
+    const unattributed = [];
+    for (const rel of changes(state)) {
+      const writer = state.committed_by?.[state.wrote?.[rel]];
+      const contributors = writer?.backup ? [writer, writer.backup] : [writer];
+      if (contributors.some((c) => !c?.lease_id)) {
+        unattributed.push(rel);
+        continue;
+      }
+      for (const { lease_id, row } of contributors) sources.set(JSON.stringify([lease_id, row]), { lease_id, row });
+    }
+    return { sources: [...sources.values()].sort((a, b) => a.lease_id.localeCompare(b.lease_id)), unattributed };
+  }
+
+  /** What a release of `state` would land: { rel: { before, after } }, the
+   *  head's version it started from and the staging's (null: none). */
   function releaseChanges(state) {
     return Object.fromEntries(changes(state).map((rel) => [rel, {
       before: state.base[rel] ?? null,
@@ -616,11 +739,12 @@ export function createStagingStore({ root, work, now = Date.now }) {
    * since the backup, to something other than the backup's version. The
    * staging takes the backup's taint, or `taint`.
    */
-  function restore(id, backupId, { lease, row = null, taint = null }) {
+  function restore(id, backupId, { lease, row = null, taint = null, allow }) {
     const state = get(id);
     if (!state || state.parked) return { refused: "no_staging" };
     const b = getBackup(backupId);
     if (!b) return { refused: "no_backup" };
+    if (allow && allow(b) !== true) return { refused: "lease_revoked" };
     const paths = Object.keys(b.files).sort();
     const moved = paths.filter((rel) => !sameFile(state.files[rel], b.base[rel]) && !sameFile(state.files[rel], b.files[rel]));
     if (moved.length) return { refused: "changed_in_staging", files: moved };
@@ -636,7 +760,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of restored) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
+    const backup = { id: b.id, lease_id: b.lease_id, row: b.row, staging_id: b.staging_id };
+    const committed_by = { ...state.committed_by, [commitId]: { lease_id: lease, row, backup } };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
     return { restored, tainted: Boolean(tainted), commit_id: commitId, replaced: replaced(state, restored) };
   }
 
@@ -680,24 +806,32 @@ export function createStagingStore({ root, work, now = Date.now }) {
     }
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
-    for (const rel of paths) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    for (const rel of paths) if (!sameFile(state.files[rel], files[rel])) wrote[rel] = commitId;
+    const committed_by = { ...state.committed_by, [commitId]: { lease_id: lease, row } };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
     track(lease, id, { ...after });
     return { committed: paths, commit_id: commitId, replaced: replaced(state, paths) };
   }
 
   /**
    * Release onto the head (see the top of this file). `taint`: the session's,
-   * when it is tainted. `approved`: the change set an approver approved.
-   * Released, it also gives `attribution`, each file's commit.
+   * when it is tainted. `approved`: the change set an approver approved;
+   * `approvedUnder`: the hold_id it was approved under by an approver, which
+   * it needs while the work is on hold. Released, it also gives
+   * `attribution`, each file's commit. `authorize` must synchronously
+   * accept the locked snapshot, for review (next null) or publication.
    */
-  function release(id, { taint = null, approved = null } = {}) {
+  function release(id, { taint = null, approved = null, approvedUnder = null, authorize } = {}) {
     return withLock(() => {
-      const state = get(id);
-      if (!state) return { outcome: "no_staging" };
-      const changed = changes(state);
-      if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
+      const state = readJson(turnPath(id));
+      if (!state) return { outcome: "no_staging" };
+      const recovered = atHead(state, h);
+      if (recovered !== state) return saveAfterCommit(recovered, { outcome: "nothing_to_release", generation: h.generation });
+      const changed = changes(state);
+      if (!changed.length) return { outcome: "nothing_to_release", generation: h?.generation ?? null };
+      const onHold = held();
+      if (approved && onHold && approvedUnder !== onHold.hold_id) return { outcome: "held", files: changed, generation: h.generation, held: onHold };
       const moved = h.generation !== state.base_generation ? changedPaths(state.base, h.files) : [];
       const conflicts = moved.filter((rel) => changed.includes(rel) && !sameFile(h.files[rel], state.files[rel]));
       if (approved && !sameChanges(state, approved)) return { outcome: "approval_stale", files: changed, generation: h.generation };
@@ -714,8 +848,16 @@ export function createStagingStore({ root, work, now = Date.now }) {
         save({ ...state, files, wrote, base: h.files, base_generation: h.generation });
         return { outcome: "stale_base", generation: h.generation, files: moved };
       }
-      if (!approved && (state.tainted || taint)) {
-        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted) };
+      const guard = (next) => {
+        const result = authorize?.({ state, changed, next, onHold });
+        if (result?.ok === true) return null;
+        if (result?.outcome) return { ...result, files: changed };
+        return { outcome: "lease_revoked", not_live: "work", files: changed };
+      };
+      if (!approved && (state.tainted || taint || onHold)) {
+        const refused = guard(null);
+        if (refused) return refused;
+        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted), held: onHold };
       }
       // Approved after the head moved on: its changes land on the head as it is now.
       const files = { ...h.files };
@@ -728,33 +870,61 @@ export function createStagingStore({ root, work, now = Date.now }) {
       for (const [rel, f] of Object.entries(files)) {
         if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
       }
+      // A different staging must not overwrite the only recovery record
+      // until the preceding release is durable in turns/ (or discarded).
+      const previous = h.released?.staging_id;
+      if (previous && previous !== id) {
+        const old = readJson(turnPath(previous));
+        const repaired = atHead(old, h);
+        if (repaired !== old) save(repaired);
+      }
       const generation = h.generation + 1;
-      publish({
+      const next = {
         ...h,
         generation,
         files,
         wrote: headWrote,
         at: now(),
-        released: { staging_id: id, session: state.session, turn: state.turn, ...(approved ? { approved: true } : {}) },
-      });
-      const wrote = { ...(state.wrote ?? {}) };
-      for (const rel of moved) if (!changed.includes(rel)) wrote[rel] = h.wrote?.[rel] ?? null;
-      save({
-        ...state,
-        files,
-        wrote,
-        base: files,
-        base_generation: generation,
-        released_generation: generation,
-        ...(approved ? { tainted: null } : {}),
-      });
-      return {
+        released: { staging_id: id, staging_digest: stagingDigest(state), session: state.session, turn: state.turn, ...(approved ? { approved: true } : {}) },
+      };
+      const landed = releasedState(state, next);
+      const result = {
         outcome: "released",
         generation,
         files: changed,
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
       };
+      const refused = publish(next, guard);
+      return refused ?? saveAfterCommit(landed, result);
+    });
+  }
+
+  /** The approver's hold on this work's releases ({ hold_id, by, reason, session, at }), or null. */
+  function held() {
+    return readJson(holdPath);
+  }
+
+  /** Puts this work's releases on hold, under the release lock: once it
+   *  returns, no release lands unless approved under this hold. A work
+   *  already on hold keeps its hold. Returns { hold, already }. */
+  function hold({ hold_id, by = null, reason = null, session = null }) {
+    if (!ID.test(String(hold_id))) throw new Error(`not a hold id: ${hold_id}`);
+    return withLock(() => {
+      const had = held();
+      if (had) return { hold: had, already: true };
+      const record = { hold_id, by, reason, session, at: now() };
+      writeJson(holdPath, record);
+      return { hold: record, already: false };
+    });
+  }
+
+  /** Lifts the hold, under the release lock. Returns the hold it lifted, or null. */
+  function unhold() {
+    return withLock(() => {
+      const had = held();
+      if (had) rmSync(holdPath, { force: true });
+      return had;
     });
   }
 
@@ -797,10 +967,11 @@ export function createStagingStore({ root, work, now = Date.now }) {
   }
 
   /** A parked staging, taken on by `turn` of `session`. */
-  function adopt(id, { session, turn }) {
+  function adopt(id, { session, turn, allow }) {
     const state = get(id);
     if (!state) return { refused: "no_staging" };
     if (!state.parked) return { refused: "not_parked" };
+    if (allow && allow(state) !== true) return { refused: "lease_revoked" };
     return { state: save({ ...state, parked: false, session, turn, adopted_at: now() }) };
   }
 
@@ -813,16 +984,20 @@ export function createStagingStore({ root, work, now = Date.now }) {
     return state;
   }
 
+  // Use the raw functions internally, so calls within a critical section
+  // cannot try to reacquire the work lock.
+  const locked = (fn) => (...args) => withLock(() => fn(...args));
   return {
     work,
-    head,
-    generationFiles,
-    ignore,
+    head: locked(head),
+    generationFiles: locked(generationFiles),
+    ignore: locked(ignore),
     initHead,
-    open,
-    get,
-    list,
+    open: locked(open),
+    get: locked(get),
+    list: locked(list),
     changes,
+    stagedBy,
     releaseChanges,
     tracked,
     track,
@@ -830,18 +1005,21 @@ export function createStagingStore({ root, work, now = Date.now }) {
     bringUpPlan,
     undoPlan,
     applyTo,
-    commit,
-    backupLease,
+    commit: locked(commit),
+    backupLease: locked(backupLease),
     getBackup,
     backups,
-    restore,
+    restore: locked(restore),
     release,
-    markDiverged,
-    diverged,
-    park,
-    carry,
-    adopt,
-    discard,
+    held,
+    hold,
+    unhold,
+    markDiverged: locked(markDiverged),
+    diverged: locked(diverged),
+    park: locked(park),
+    carry: locked(carry),
+    adopt: locked(adopt),
+    discard: locked(discard),
     objectPath,
     hasObject,
   };

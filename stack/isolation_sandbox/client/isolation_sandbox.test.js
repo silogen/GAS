@@ -8,8 +8,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
-import { createSessionSandbox, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { digestText } from "../../shared/policy_digest.js";
+import { createSessionSandbox, controlArchive, controlRequest, describeHelper, execArgv, execDigest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -23,7 +27,11 @@ test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
 const HANDLE = {
   sandbox_id: "sbx-1",
   session_id: "s1",
+  axis_mode: "per_call",
+  helper_axis_mode: "per_call",
+  runner_axis_mode: "per_call",
   backend: "firecracker",
+  assurance: "high",
   owner_uid: 1000,
   created_at_ms: 1,
   boot_ms: 120,
@@ -63,6 +71,204 @@ function fakeHelper(respond) {
 
 const ok = (body) => ({ status: "ok", version: 1, body });
 
+test("AXIS mode: OpenVMM receipt checks supply an explicit per_call lease", async (t) => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "list") return ok({ kind: "listed", handles: [{ ...HANDLE, backend: "openvmm", receipts: true }] });
+    const message = op.spec.receipt ? "receipt refused" : "exec without a broker receipt";
+    return { status: "error", version: 1, error: { kind: "rejected", message } };
+  });
+  t.after(helper.close);
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../../platforms/windows/isolation_check.mjs", import.meta.url)), "receipts", "--helper", helper.socketPath,
+  ]);
+  assert.equal(helper.requests.length, 3);
+  for (const { op: { spec } } of helper.requests.slice(1)) {
+    assert.equal(spec.axis_mode, "per_call");
+    assert.equal(spec.lease_id, "isolation-check");
+  }
+});
+
+function report(mode, leaseId, policy = "baked", starts = Number(mode !== "none")) {
+  return {
+    lease_id: leaseId, axis_mode: mode, policy_digest: digestText(policy),
+    axis_invoked: starts === 1, axis_enforced: mode !== "none", axis_starts: starts,
+  };
+}
+
+const admitted = {
+  leaseId: "L2", cwd: "L2", policy: "hello\r\n", receipt: "run:0", command: "true",
+  limits: { tasks: 50, memory_mb: 256, cpu_millis: 1000 },
+};
+
+async function experimentalHelper(t, mode, overrides = {}) {
+  let count = 0;
+  const handle = {
+    ...HANDLE, axis_mode: mode, helper_axis_mode: mode, runner_axis_mode: mode, receipts: true,
+    ...(mode === "none" && { enforcement: { probed: false, canary_blocked: false, degraded: [], axis_sha256: "", policy_sha256: "" } }),
+    ...(mode === "per_lease" && { enforcement: { ...HANDLE.enforcement, axis_sha256: "a".repeat(64), policy_sha256: "b".repeat(64) } }),
+    ...overrides.handle,
+  };
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle });
+    if (op.operation === "describe") return ok({ kind: "described", helper: { backend: handle.backend, assurance: handle.assurance, image: {}, axis_mode: handle.helper_axis_mode } });
+    if (op.operation === "release_lease") return ok({ kind: "lease_released", axis_mode: mode, lease_id: op.lease_id, ...overrides.release });
+    if (op.operation !== "exec") return ok({ kind: "destroyed" });
+    const starts = Number(mode === "per_call" || (mode === "per_lease" && count++ === 0));
+    return ok({ kind: "executed", result: {
+      exit_code: 0, stdout: "AXIS: tool output\n", stderr: "", timed_out: false, degraded: [], duration_ms: 2, reported_by: "sandbox",
+      execution: { ...report(mode, "L2", admitted.policy, starts), ...overrides.execution },
+    } });
+  });
+  t.after(helper.close);
+  const env = { GAS_LAYOUT: "user", GAS_EXPERIMENTAL_AXIS_MODE: mode, SANDBOX_PROFILE: "high_assurance",
+    SANDBOX_SOCKET: helper.socketPath, GAS_BROKER_SOCKET: "/broker" };
+  return { ...helper, options: { socketPath: helper.socketPath, sessionId: "s1", env, axisMode: mode } };
+}
+
+test("AXIS mode: mandatory create, exec and release identity and honest execution evidence", async (t) => {
+  for (const mode of ["per_call", "per_lease", "none"]) {
+    const { options, requests } = await experimentalHelper(t, mode);
+    const box = await createSessionSandbox(options);
+    assert.equal(requests[0].op.spec.axis_mode, mode);
+    const info = box.bindInfo();
+    assert.deepEqual([info.axis_mode, info.helper_axis_mode, info.runner_axis_mode], [mode, mode, mode]);
+    assert.equal(info.enforcing, mode !== "none");
+    for (const [n, starts] of (mode === "per_call" ? [1, 1] : mode === "per_lease" ? [1, 0] : [0, 0]).entries()) {
+      const result = await box.exec({ ...admitted, receipt: `run:${n}` });
+      const { spec } = requests[1 + n].op;
+      assert.deepEqual([spec.axis_mode, spec.lease_id, spec.receipt], [mode, "L2", `run:${n}`]);
+      assert.deepEqual(result.execution, report(mode, "L2", admitted.policy, starts));
+      if (mode !== "per_call") assert.equal(result.stdout, "AXIS: tool output");
+    }
+    await box.releaseLease("L2");
+    assert.deepEqual(requests[3].op, { operation: "release_lease", sandbox_id: HANDLE.sandbox_id, lease_id: "L2", axis_mode: mode });
+    await box.close();
+  }
+});
+
+test("AXIS mode: refuse missing, mismatched or extra helper/runner/handle metadata even at default", async (t) => {
+  for (const handle of [{ axis_mode: undefined }, { helper_axis_mode: "none" }, { runner_axis_mode: "other" }, { axis_override: "none" }]) {
+    const { options } = await experimentalHelper(t, "per_call", { handle });
+    await assert.rejects(createSessionSandbox(options), /mode|unknown/);
+  }
+  for (const handle of [{ receipts: false }, { enforcement: HANDLE.enforcement }, { assurance: "low" }, { backend: "oci" }]) {
+    const { options } = await experimentalHelper(t, "none", { handle });
+    await assert.rejects(createSessionSandbox(options), /mode/);
+  }
+});
+
+test("AXIS mode: per-lease startup requires the probed binary and policy digests", async (t) => {
+  for (const missing of [{ axis_sha256: "" }, { policy_sha256: undefined }, { policy_sha256: "not-a-digest" }]) {
+    const enforcement = { ...HANDLE.enforcement, axis_sha256: "a".repeat(64), policy_sha256: "b".repeat(64), ...missing };
+    const { options, requests } = await experimentalHelper(t, "per_lease", { handle: { enforcement } });
+    await assert.rejects(createSessionSandbox(options), /mode|probe/);
+    assert.deepEqual(requests.map((r) => r.op.operation), ["create", "destroy"]);
+  }
+});
+
+test("AXIS mode: pin before create and refuse an inconsistent helper description", async (t) => {
+  const { options, requests } = await experimentalHelper(t, "none", { handle: { helper_axis_mode: "per_call" } });
+  await assert.rejects(createSessionSandbox({ ...options, axisMode: "per_call" }), /mode/);
+  await assert.rejects(createSessionSandbox({ ...options, env: { ...options.env, GAS_PROFILE: "production" } }), /AXIS_MODE/);
+  assert.equal(requests.length, 0);
+  await assert.rejects(describeHelper(options), /mode/);
+});
+
+test("AXIS mode: no implicit lease, wrappers or missing controls before IPC", async (t) => {
+  const { options, requests } = await experimentalHelper(t, "none");
+  const box = await createSessionSandbox(options);
+  for (const change of [{ leaseId: undefined }, { leaseId: "L3" }, { receipt: null }, { policy: "" }, { limits: null }, { axisMode: "per_call" }]) {
+    await assert.rejects(box.exec({ ...admitted, ...change }), /lease|receipt|policy|limits|mode/i);
+  }
+  await assert.rejects(box.startHarness({ argv: ["true"], view: true }), /mode/);
+  await assert.rejects(box.viewApply({ lease: "L2", policy: "test" }), /mode/);
+  await assert.rejects(box.startService({ lease: "L2", argv: ["true"], policy: "test" }), /mode/);
+  assert.deepEqual(requests.map((r) => r.op.operation), ["create"]);
+});
+
+test("AXIS mode: false or incomplete execution measurements cannot pass the client", async (t) => {
+  for (const execution of [
+    { lease_id: "L3" }, { axis_mode: undefined }, { policy_digest: digestText("wrong") }, { axis_starts: 1 },
+    { axis_invoked: true }, { axis_enforced: true }, { extra: "unsupported" },
+  ]) {
+    const { options } = await experimentalHelper(t, "none", { execution });
+    const box = await createSessionSandbox(options);
+    await assert.rejects(box.exec(admitted), /execution|unknown/);
+  }
+});
+
+test("AXIS mode: unacknowledged release and active leases cannot export", async (t) => {
+  const { options, requests } = await experimentalHelper(t, "per_lease", { release: { lease_id: "L3" } });
+  const box = await createSessionSandbox(options);
+  await box.exec(admitted);
+  await assert.rejects(box.syncBack({ path: "L2" }), /release/);
+  await assert.rejects(box.releaseLease("L2"), /release/);
+  await assert.rejects(box.exportWorkspace(), /release/);
+  await assert.rejects(box.exec(admitted), /poison/);
+  assert.deepEqual(requests.map((r) => r.op.operation), ["create", "exec", "release_lease"]);
+});
+
+test("AXIS boundary: a misspelled create option cannot silently select the default", async (t) => {
+  const helper = await fakeHelper(() => ok({ kind: "created", handle: HANDLE }));
+  t.after(helper.close);
+  await assert.rejects(createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1", axis_mode: "none" }), /unknown/);
+  assert.equal(helper.requests.length, 0);
+});
+
+test("AXIS boundary: unknown helper and nested handle claims fail closed", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "describe"
+    ? ok({ kind: "described", axis_mode: "none", helper: { axis_mode: "per_call", backend: "firecracker", assurance: "high", image: {} } })
+    : ok({ kind: "created", handle: { ...HANDLE, image: { ...HANDLE.image, axis_mode: "none" } } }));
+  t.after(helper.close);
+  await assert.rejects(describeHelper({ socketPath: helper.socketPath }), /unknown/);
+  await assert.rejects(createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" }), /unknown/);
+});
+
+test("AXIS boundary: missing first start or a second supervisor start poisons the lease", async (t) => {
+  for (const repeat of [false, true]) {
+    const execution = {};
+    const { options } = await experimentalHelper(t, "per_lease", { execution });
+    const box = await createSessionSandbox(options);
+    if (repeat) await box.exec(admitted);
+    Object.assign(execution, { axis_invoked: repeat, axis_starts: Number(repeat) });
+    await assert.rejects(box.exec({ ...admitted, receipt: "run:1" }), /supervisor/);
+    await assert.rejects(box.releaseLease("L2"), /poison/);
+    await assert.rejects(box.syncBack({ path: "L2" }), /release/);
+  }
+});
+
+test("AXIS boundary: an ambiguous release envelope blocks all exports", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "create"
+    ? ok({ kind: "created", handle: HANDLE })
+    : { ...ok({ kind: "lease_released", axis_mode: "per_call", lease_id: "L2" }), error: { kind: "rejected", message: "busy" } });
+  t.after(helper.close);
+  const box = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+  await assert.rejects(box.releaseLease("L2"), /protocol/);
+  await assert.rejects(box.syncBack({ path: "L2" }), /release/);
+  await assert.rejects(box.exportWorkspace(), /release/);
+  assert.deepEqual(helper.requests.map((r) => r.op.operation), ["create", "release_lease"]);
+});
+
+test("AXIS boundary: stale transfer acknowledgements cannot report a successful import or sync", async (t) => {
+  const helper = await fakeHelper(({ op }) => op.operation === "create"
+    ? ok({ kind: "created", handle: HANDLE })
+    : ok({ kind: "lease_released", lease_id: "L2", axis_mode: "per_call" }));
+  t.after(helper.close);
+  const box = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+  await assert.rejects(box.importPath("L2"), /protocol/);
+  await box.releaseLease("L2");
+  await assert.rejects(box.syncBack({ path: "L2" }), /protocol/);
+  await assert.rejects(box.exportWorkspace(), /protocol/);
+});
+
+test("AXIS boundary: archive sync checks the same protocol envelope before applying bytes", async (t) => {
+  for (const change of [{ version: 2 }, { axis_mode: "none" }, { body: { kind: "archive", bytes: 0, extra: true } }]) {
+    const helper = await fakeHelper(() => ({ ...ok({ kind: "archive", bytes: 0 }), ...change }));
+    t.after(helper.close);
+    await assert.rejects(controlArchive(helper.socketPath, { operation: "fetch_archive", path: "L2" }), /protocol/);
+  }
+});
+
 test("session lifecycle maps to create, exec, destroy", async () => {
   const helper = await fakeHelper(({ op }) => {
     if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
@@ -77,6 +283,7 @@ test("session lifecycle maps to create, exec, destroy", async () => {
           degraded: [],
           duration_ms: 3,
           reported_by: "sandbox",
+          execution: report("per_call", "L2"),
         },
       });
     return ok({ kind: "destroyed" });
@@ -87,7 +294,7 @@ test("session lifecycle maps to create, exec, destroy", async () => {
       sessionId: "s1",
       lease: HANDLE.lease,
     });
-    const result = await sandbox.exec({ command: "echo hi", timeoutMs: 1000 });
+    const result = await sandbox.exec({ command: "echo hi", leaseId: "L2", timeoutMs: 1000 });
     assert.deepEqual(
       { code: result.code, stdout: result.stdout, stderr: result.stderr, timedOut: result.timedOut },
       { code: 0, stdout: "hi", stderr: "", timedOut: false },
@@ -154,7 +361,7 @@ test("a developer skill set goes in the create request, and bindInfo names the o
 });
 
 test("describeHelper asks what every sandbox boots, before any exists", async () => {
-  const info = { backend: "firecracker", assurance: "high", image: { kernel_sha256: "k", skills_refused: "symlink: a/b" } };
+  const info = { axis_mode: "per_call", backend: "firecracker", assurance: "high", image: { kernel_sha256: "k", skills_refused: "symlink: a/b" } };
   const helper = await fakeHelper(({ op }) => (op.operation === "describe" ? ok({ kind: "described", helper: info }) : ok({ kind: "destroyed" })));
   try {
     assert.deepEqual(await describeHelper({ socketPath: helper.socketPath }), info);
@@ -170,7 +377,8 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
     if (op.operation === "exec")
       return ok({
         kind: "executed",
-        result: { exit_code: 0, stdout: "", stderr: "", timed_out: false, degraded: [], duration_ms: 1, reported_by: "sandbox" },
+        result: { exit_code: 0, stdout: "", stderr: "", timed_out: false, degraded: [], duration_ms: 1, reported_by: "sandbox",
+          execution: report("per_call", "L2", op.spec.policy) },
       });
     if (op.operation === "sync_back")
       return ok({ kind: "synced", export: { path: "/s", files: 1, bytes: 2, skipped: [] } });
@@ -184,8 +392,8 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
       emptyWorkspace: true,
     });
     const limits = { tasks: 256, memory_mb: 8192, cpu_millis: 4000 };
-    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", limits, receipt: "run:s1:n:0", stablePath: true, timeoutMs: 1000 });
-    await sandbox.exec({ command: "ls", timeoutMs: 1000 });
+    await sandbox.exec({ command: "ls", leaseId: "L2", cwd: "L2", policy: "version: 1\n", limits, receipt: "run:s1:n:0", stablePath: true, timeoutMs: 1000 });
+    await sandbox.exec({ command: "ls", leaseId: "L2", timeoutMs: 1000 });
     await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
     await sandbox.syncBack();
     await sandbox.close();
@@ -365,7 +573,7 @@ test("missing helper is reported as unavailable", async () => {
 
 /** A helper that also speaks import_archive (tar until the client ends) and
  *  fetch_archive (header line, then `archive`). */
-function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, retries = null } = {}) {
+function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, retries = null, importedBytes } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-archive-"));
   const socketPath = path.join(dir, "helper.sock");
   const requests = [];
@@ -390,7 +598,7 @@ function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false, re
       if (request?.op.operation !== "import_archive") return;
       const newline = buffered.indexOf(0x0a);
       request.payload = buffered.subarray(newline + 1).toString("utf8");
-      socket.end(JSON.stringify(ok({ kind: "imported_archive", bytes: request.payload.length })) + "\n");
+      socket.end(JSON.stringify(ok({ kind: "imported_archive", bytes: importedBytes ?? request.payload.length })) + "\n");
     });
   });
   return new Promise((resolve) =>
@@ -428,6 +636,16 @@ esac
   );
   return bin;
 }
+
+test("AXIS boundary: a kept workspace requires acknowledgement of the entire import", { skip: process.platform === "win32" }, async (t) => {
+  const helper = await archiveHelper({ importedBytes: 0 });
+  t.after(helper.close);
+  const box = await createSessionSandbox({
+    socketPath: helper.socketPath, sessionId: "s1", emptyWorkspace: true, workspaceSource: "/state", treeBin: fakeTree(helper.dir),
+  });
+  await assert.rejects(box.importPath("L2"), /protocol/);
+  assert.deepEqual(helper.requests.map((r) => r.op.operation), ["create", "import_archive"]);
+});
 
 test("with treeBin the helper never sees the state root: the gateway packs and applies the tars", { skip: process.platform === "win32" }, async () => {
   const helper = await archiveHelper();

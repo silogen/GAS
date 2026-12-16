@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CallLimits, EnforcementReport, TtySize};
+use crate::{AxisMode, CallLimits, EnforcementReport, ExecutionReport, TtySize};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 
@@ -35,6 +35,7 @@ pub struct LeaseRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSpec {
+    pub axis_mode: AxisMode,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseRef>,
@@ -83,6 +84,8 @@ pub struct SkillSetEntry {
 #[serde(deny_unknown_fields)]
 pub struct ExecSpec {
     pub sandbox_id: String,
+    pub axis_mode: AxisMode,
+    pub lease_id: String,
     pub argv: Vec<String>,
     /// Inside the sandbox workspace: absolute, or relative to the workspace.
     /// Defaults to the workspace. It becomes AXIS's `{workspace}`.
@@ -181,6 +184,11 @@ pub enum ControlOperation {
     },
     Exec {
         spec: ExecSpec,
+    },
+    ReleaseLease {
+        sandbox_id: String,
+        lease_id: String,
+        axis_mode: AxisMode,
     },
     /// Copy the sandbox workspace to a fresh host directory. Never writes into
     /// the original workspace source.
@@ -337,6 +345,7 @@ pub struct ImageRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperInfo {
+    pub axis_mode: AxisMode,
     pub backend: String,
     /// `high` (microVM), `low` (container), `none`.
     pub assurance: String,
@@ -347,6 +356,9 @@ pub struct HelperInfo {
 #[serde(deny_unknown_fields)]
 pub struct SandboxHandle {
     pub sandbox_id: String,
+    pub axis_mode: AxisMode,
+    pub helper_axis_mode: AxisMode,
+    pub runner_axis_mode: AxisMode,
     pub session_id: String,
     pub backend: String,
     /// `high` (microVM), `low` (container), `none`.
@@ -369,6 +381,7 @@ pub struct SandboxHandle {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecResult {
+    pub execution: ExecutionReport,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -434,6 +447,7 @@ pub struct ImportResult {
 pub enum ControlResult {
     Created { handle: SandboxHandle },
     Executed { result: ExecResult },
+    LeaseReleased { lease_id: String, axis_mode: AxisMode },
     Exported { export: ExportResult },
     Imported { import: ImportResult },
     Synced { export: ExportResult },
@@ -513,7 +527,7 @@ mod tests {
     #[test]
     fn create_accepts_lease_lineage() {
         let request = r#"{"version":1,"op":{"operation":"create","spec":{
-            "session_id":"s1","workspace_source":"/home/dev/project",
+            "axis_mode":"per_call","session_id":"s1","workspace_source":"/home/dev/project",
             "lease":{"lease_id":"L101","campaign_id":"L1","lease_epoch":3}}}}"#;
         let request: ControlRequest = serde_json::from_str(request).unwrap();
         let ControlOperation::Create { spec } = request.op else {
@@ -528,7 +542,7 @@ mod tests {
     fn create_rejects_caller_chosen_image_or_owner() {
         for extra in [r#""image":"evil:latest""#, r#""owner_uid":0"#] {
             let request = format!(
-                r#"{{"version":1,"op":{{"operation":"create","spec":{{"session_id":"s1",{extra}}}}}}}"#
+                r#"{{"version":1,"op":{{"operation":"create","spec":{{"axis_mode":"per_call","session_id":"s1",{extra}}}}}}}"#
             );
             assert!(
                 serde_json::from_str::<ControlRequest>(&request).is_err(),
@@ -540,6 +554,7 @@ mod tests {
     #[test]
     fn exec_carries_the_broker_receipt() {
         let request = r#"{"version":1,"op":{"operation":"exec","spec":{
+            "axis_mode":"per_call","lease_id":"L1",
             "sandbox_id":"sbx-1","argv":["true"],"timeout_ms":1000,"cwd":"L1",
             "policy":"version: 1\n","receipt":"run:s1:n:0"}}}"#;
         let request: ControlRequest = serde_json::from_str(request).unwrap();
@@ -675,7 +690,7 @@ mod tests {
     #[test]
     fn create_carries_the_developer_skill_set_and_the_handle_says_what_the_drive_holds() {
         let request: ControlRequest = serde_json::from_str(
-            r##"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","dir":true},{"path":"a/SKILL.md","text":"---\nname: a\n---\n"},{"path":"a/run.sh","executable":true,"text":"#!/bin/sh\n"}]}}}}"##,
+            r##"{"version":1,"op":{"operation":"create","spec":{"axis_mode":"per_call","session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","dir":true},{"path":"a/SKILL.md","text":"---\nname: a\n---\n"},{"path":"a/run.sh","executable":true,"text":"#!/bin/sh\n"}]}}}}"##,
         )
         .unwrap();
         let ControlOperation::Create { spec } = request.op else {
@@ -686,7 +701,7 @@ mod tests {
         assert!(set.entries[0].dir && set.entries[0].text.is_none());
         assert!(!set.entries[1].executable && set.entries[2].executable);
         assert!(serde_json::from_str::<ControlRequest>(
-            r#"{"version":1,"op":{"operation":"create","spec":{"session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","mode":511}]}}}}"#
+            r#"{"version":1,"op":{"operation":"create","spec":{"axis_mode":"per_call","session_id":"s1","developer_skills":{"digest":"sha256:ab","entries":[{"path":"a","mode":511}]}}}}"#
         )
         .is_err(), "an entry takes no other field");
         let encoded = serde_json::to_string(&ImageRef {
@@ -710,6 +725,7 @@ mod tests {
         assert_eq!(request.op, ControlOperation::Describe);
         let refused = ControlResponse::ok(ControlResult::Described {
             helper: HelperInfo {
+                axis_mode: AxisMode::PerCall,
                 backend: "firecracker".into(),
                 assurance: "high".into(),
                 image: ImageRef {

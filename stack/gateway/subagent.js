@@ -106,8 +106,10 @@ const PARENT_ONLY = [
  *  and naming the delegating session as its parent (DefenseClaw's
  *  parent_session_id). The parent's sampler keeps sampling the node, and the
  *  parent's checkpointer keeps checkpointing the ledger: a second one on the
- *  same ledger would fork the chain the witness holds. `traceparent` names
- *  the axis.subagent.start span its session links to. */
+ *  same ledger would fork the chain the witness holds. It does not stage
+ *  (GAS_TURN_STAGING): what it changes comes back to the delegating turn's
+ *  inbox/, and only that turn's staging releases into the work.
+ *  `traceparent` names the axis.subagent.start span its session links to. */
 export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession, traceparent = null }) {
   const out = { ...env };
   for (const key of PARENT_ONLY) delete out[key];
@@ -125,6 +127,7 @@ export function subagentGatewayEnv(env, { session, parentSession, lease, parentL
     GAS_SUBAGENT_ROOT_SESSION: rootSession,
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     LEDGER_CHECKPOINTS: "off",
+    GAS_TURN_STAGING: "off",
   };
 }
 

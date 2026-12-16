@@ -22,7 +22,9 @@ import { defaultCatalogPath } from "../shared/catalog.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { perCallPin, perCallEvidence } from "../shared/testing/sandbox_evidence.js";
 import { workspacePath } from "../shared/state_namespace.js";
+import { createStagingStore, scanSelected } from "../shared/turn_staging.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
 const NATIVE = join(HALO, "axis-policy-native.yaml");
@@ -34,13 +36,14 @@ function fakeHelper({ skipped = [] } = {}) {
   const create = async (opts) => {
     calls.push({ op: "create", ...opts });
     return {
-      handle: { sandbox_id: "sbx-1" },
-      bindInfo: () => ({ sandbox_id: "sbx-1", backend: "firecracker", assurance: "high", boot_ms: 1, enforcing: true }),
+      handle: { ...perCallPin, sandbox_id: "sbx-1" },
+      bindInfo: () => ({ ...perCallPin, sandbox_id: "sbx-1", backend: "firecracker", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => calls.push({ op: "import", path }),
-      exec: async ({ cwd, policy, limits }) => {
+      exec: async ({ cwd, leaseId, policy, limits }) => {
         calls.push({ op: "exec", cwd, policy, limits });
-        return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
+        return { ...perCallEvidence(leaseId, policy), code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
       },
+      releaseLease: async (leaseId) => calls.push({ op: "release_lease", leaseId }),
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", path, keep });
         return { files: 0, bytes: 0, skipped };
@@ -62,6 +65,8 @@ async function withGateway(fn, extraEnv = {}, helperOpts = {}) {
     AXIS_USER: "alice",
     GAS_SELECTOR: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
+    // The sandbox's own sync-backs; with staging, every call's lease is synced back to commit.
+    GAS_TURN_STAGING: "off",
     ...extraEnv,
   };
   const helper = fakeHelper(helperOpts);
@@ -193,6 +198,38 @@ test("unified + sandbox: a file a pull kept as the developer's is told in the ne
   });
 });
 
+test("unified + sandbox + staging: a file of the head a pull kept as the developer's is told in the next tool result, once, and is diverged", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+    await gw.runTool("ls -la");
+    const root = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
+    const store = createStagingStore({ root: `${env.AXIS_STATE_ROOT}.staging`, work: root });
+    const src = await mkdtemp(join(tmpdir(), "uni-sbx-src-"));
+    await mkdir(join(src, "src"), { recursive: true });
+    await writeFile(join(src, "src/prices.py"), "agent fix\n");
+    const s = store.open({ session: env.AXIS_SESSION, turn: 1 });
+    store.commit(s.id, { lease: gw.identity.turnLeaseId, dir: src, have: {}, now: await scanSelected(src) });
+    assert.equal(store.release(s.id, { authorize: () => ({ ok: true }) }).outcome, "released");
+    await rm(src, { recursive: true, force: true });
+
+    const head = await gw.projectDoor.manifest();
+    assert.deepEqual([head.lease_id, head.generation, Boolean(head.files["src/prices.py"])], [root, 1, true]);
+    gw.projectDoor.landed({
+      root: head.root,
+      lease_id: head.lease_id,
+      written: 0,
+      removed: 0,
+      kept: 1,
+      reasons: { changed_in_checkout: 1 },
+      kept_paths: [{ path: "src/prices.py", reason: "changed_in_checkout" }],
+    });
+    const next = await gw.runTool("pytest -q");
+    assert.match(next.mcpText, /- src\/prices\.py: the developer changed it in their checkout, so your change was not applied\]/);
+    assert.doesNotMatch((await gw.runTool("pytest -q")).mcpText, /src\/prices\.py/, "told once");
+    assert.deepEqual(store.diverged().map((d) => [d.path, d.reason, d.generation]), [["src/prices.py", "changed_in_checkout", 1]]);
+  }, { GAS_TURN_STAGING: "on" });
+});
+
 async function catalogWithLimits(dir, label, limits) {
   const raw = JSON.parse(await readFile(defaultCatalogPath(), "utf8"));
   raw.schema_version = 2;
@@ -290,8 +327,8 @@ test("unified + sandbox: a revoked lease is synced back on its refused call, the
     const blocked = await gw.runTool("echo after");
     assert.equal(blocked.ran, false);
     assert.deepEqual(
-      helper.calls.filter((c) => c.op !== "import").map((c) => [c.op, c.path ?? c.cwd ?? null]),
-      [["create", null], ["exec", child], ["sync_back", child]],
+      helper.calls.filter((c) => c.op !== "import").map((c) => [c.op, c.path ?? c.cwd ?? c.leaseId ?? null]),
+      [["create", null], ["exec", child], ["release_lease", child], ["sync_back", child]],
     );
   });
 });

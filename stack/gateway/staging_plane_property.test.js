@@ -76,7 +76,7 @@ async function run(t, seed, ops) {
     leaseInfo: (id) => LEASES[id] ?? null,
     publishRows: () => ["Development"],
     runApply: async () => assert.fail("host leases need no apply program"),
-    leaseLive: () => true,
+    authority: ({ fence }) => ({ ok: true, rule: null, digest: fence?.digest }),
   });
   const store = createStagingStore({ root: `${stateRoot}.staging`, work: "w1" });
   for (const l of Object.keys(LEASES)) for (const rel of FILES) write(l, rel, `${rel}\n`);

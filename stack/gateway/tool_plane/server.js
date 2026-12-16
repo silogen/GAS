@@ -147,6 +147,8 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
   onSyncFailed: (failed) =>
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
 });
+const experiment = Object.hasOwn(process.env, "GAS_EXPERIMENTAL_AXIS_MODE");
+if (!sandboxing.executor && sandboxing.profile.hostFallback) identity.effectiveAxisMode = "per_call";
 // Each turn's lease starts with its work's files (workspace_seed.js).
 const seeder = createWorkspaceSeeder({
   sink,
@@ -253,8 +255,16 @@ const leaseCgroups = limits.cgroups;
 const hostCalls = new HostLeaseCalls();
 
 let sessionStarted = null;
-async function ensureSessionStarted() {
+let sessionStart;
+function ensureSessionStarted() {
+  // Concurrent calls must wait for the same verified binding, including
+  // when a failed start has already marked the identity as started.
+  return sessionStart ??= startSession();
+}
+
+async function startSession() {
   if (identity.start()) {
+    const startedAt = Date.now();
     try {
       const gating_attested = gatingAttestedFromEnv();
       const chokepoint = resolveChokepoint();
@@ -283,17 +293,24 @@ async function ensureSessionStarted() {
       }
       if (started?.ok) bindConversation();
       if (started?.ok) refuseTaintedWork();
+      if (experiment && started?.ok && sandboxing.executor) {
+        extra.binding = await sandboxing.executor.warm();
+        if (!extra.binding) throw new Error("GAS_EXPERIMENTAL_AXIS_MODE requires a verified session sandbox");
+        identity.effectiveAxisMode = extra.binding.axis_mode;
+      }
+      extra.wallMs = Date.now() - startedAt;
       sessionStarted = buildSessionStart(identity, extra);
       sink.emit(sessionStarted);
-      if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
+      if (!experiment && sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
-        void sandboxing.executor.warm();
+        await sandboxing.executor.warm();
       }
       if (!identity.catalogAdmit) {
         identity.catalogAdmit = { skipped: true, reason: "classify_owns_admit", authorities: [] };
       }
     } catch (e) {
       log("session_start emit failed:", e.message || e);
+      if (experiment) throw e;
     }
   }
 }
@@ -458,6 +475,7 @@ server.tool(
               run: (cgroupProcs) =>
                 runInSandbox({
                   axisBin: cfg.axisBin,
+                  requestedMode: sandboxing.axisMode,
                   policy: leasePolicy,
                   command: cmd,
                   cwd: ctx.cwd,

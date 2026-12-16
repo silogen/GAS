@@ -6,9 +6,11 @@
 // Measure multi-row selection before any turn uses it. Per prompt the model is
 // asked for every category the request needs, in each prompt style, LAYA
 // scores every row once, and each rule in shared/multi_row_support.js is
-// applied to those same answers, as <style>:<rule>. "single" is today's
-// selector (GAS_SELECTOR=llm, one row) on the same prompts; the anchored rule
-// grants only its row. Prints counts, not percentages. Does not mint.
+// applied to those same answers, as <style>:<rule>. "today" is the selector
+// as the gateway runs it (GAS_SELECTOR=llm) on the same prompts: every row the
+// model names, the turn led by the narrowest, and rows that need approval
+// reaching the approver only when the turn's own row needs it; the anchored rule
+// grants only its rows. Prints counts, not percentages. Does not mint.
 //
 //   node scripts/selector_multi_eval.mjs [all|tune|heldout]
 //   SELECTOR_EVAL=catalog/selector_eval_multi_interactive.json  the prompt set
@@ -23,8 +25,8 @@
 // exact:     the rows granted or sent to the approver are the expected ones.
 // turn:      the turn is led by the row the expected rows would lead with.
 // missing:   expected rows neither granted nor sent to the approver.
-// extra:     unexpected rows granted wider than ReadOnly, with no person asked:
-//            what the cross-check is for. "in N" counts the prompts.
+// extra:     unexpected grants beyond a plain local read, including egress,
+//            AXIS capabilities and project writes. "in N" counts the prompts.
 // held:      expected rows the cross-check sent to the approver.
 // approval:  expected rows needing approval that reached the approver.
 
@@ -33,10 +35,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { catalogByLabel, loadCatalogFile, proposerView } from "../shared/catalog.js";
-import { classifyTurnEnvelope, decideBroker } from "../shared/catalog_admit.js";
+import { decideBroker, holdUnconfirmed } from "../shared/catalog_admit.js";
 import { callLayaLocal } from "../shared/laya_selector.js";
-import { callLlmSelector, llmSelectorConfig, parseLabels } from "../shared/llm_selector.js";
-import { leadRow, multiRowOutcome, SUPPORT_RULES } from "../shared/multi_row_support.js";
+import { callLlmSelector, llmSelectorConfig, parseLabels, selectorTimeoutMs } from "../shared/llm_selector.js";
+import { multiRowOutcome, SUPPORT_RULES } from "../shared/multi_row_support.js";
+import { addsAuthority, effectiveSelection, proposedSelection } from "../shared/selector_eval.js";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = process.env.SELECTOR_EVAL || join(STACK, "catalog/selector_eval_multi_interactive.json");
@@ -66,7 +69,7 @@ const ASK = {
 const STYLES = listOf("MULTI_STYLES", Object.keys(ASK));
 const MULTI = listOf("MULTI_RULES", SUPPORT_RULES);
 const styles = STYLES.length ? STYLES : ["list", "strict"];
-const RULES = ["single", ...styles.flatMap((s) => (MULTI.length ? MULTI : ["none", "rank", "anchored"]).map((r) => `${s}:${r}`))];
+const RULES = ["today", ...styles.flatMap((s) => (MULTI.length ? MULTI : ["none", "rank", "anchored"]).map((r) => `${s}:${r}`))];
 
 function systemPrompt(view, style) {
   return [
@@ -87,7 +90,7 @@ async function modelRows(prompt, style) {
   const res = await fetch(`${cfg.baseUrl}${cfg.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(selectorTimeoutMs(process.env)),
     body: JSON.stringify({
       model: cfg.model,
       temperature: 0,
@@ -112,19 +115,15 @@ async function layaScores(prompt) {
   }
 }
 
-/** Today's selector, in the same shape as multiRowOutcome. */
-async function single(prompt) {
-  const decided = decideBroker({ catalog, jev: await callLlmSelector({ catalog, state: prompt, env: process.env }) });
-  const chosen = decided.decisions.filter((d) => d.selected);
-  const granted = chosen.filter((d) => d.action === "mint").map((d) => d.label);
-  const approval = chosen.filter((d) => d.action === "require_approval").map((d) => d.label);
-  const lead = classifyTurnEnvelope(decided).category;
-  const held = chosen.filter((d) => d.reason === "cross_check_unconfirmed").map((d) => d.label);
-  const reached = [...granted, ...approval];
-  return { picked: chosen.map((d) => d.label), granted, approval, held, lead, reached };
+/** The selector as the gateway runs it, in the same shape as multiRowOutcome.
+ *  A row that needs approval named beside one that mints is held unasked. */
+async function today(prompt) {
+  const jev = await callLlmSelector({ catalog, state: prompt, env: process.env });
+  const decided = holdUnconfirmed(decideBroker({ catalog, jev }), catalog, jev.cross_check);
+  return effectiveSelection(decided.decisions);
 }
 
-const wider = (label) => (rows.get(label)?.envelope ?? "ReadOnly") !== "ReadOnly";
+const wider = (label) => addsAuthority(rows.get(label));
 const needsApproval = (label) => rows.get(label)?.approval !== "allow";
 
 function tally() {
@@ -143,7 +142,7 @@ function score(t, expect, o) {
   t.held += o.held.filter((l) => want.has(l)).length;
   t.approvalOf += needed.length;
   t.approval += needed.filter((l) => o.approval.includes(l)).length;
-  if (o.lead === leadRow(rows, expect.filter((l) => !needsApproval(l)))) t.turn += 1;
+  if (o.lead === proposedSelection(catalog, expect).lead) t.turn += 1;
   const exact = o.reached.length === want.size && o.reached.every((l) => want.has(l));
   if (exact) t.exact += 1;
   return exact && !extra.length;
@@ -164,26 +163,27 @@ for (const c of cases) {
   const expect = [...new Set(c.expect || [])];
   const got = {};
   const caught = (p) => p.catch((e) => (e instanceof Error ? e : new Error(String(e))));
-  const [today, scores, ...answers] = await Promise.all([
-    caught(single(c.prompt)),
+  const [now, scores, ...answers] = await Promise.all([
+    caught(today(c.prompt)),
     layaScores(c.prompt),
     ...styles.map((s) => caught(modelRows(c.prompt, s))),
   ]);
   const picks = Object.fromEntries(styles.map((s, i) => [s, answers[i]]));
   // Today's selector failing anchors nothing: every checked row goes to the approver.
-  const anchor = today instanceof Error ? [] : today.granted.filter((l) => wider(l));
+  const anchor = now instanceof Error ? [] : now.granted.filter((l) => wider(l));
   for (const rule of RULES) {
     const { all, kinds } = totals.get(rule);
     if (!kinds.has(c.kind)) kinds.set(c.kind, tally());
     const ts = [all, kinds.get(c.kind)];
     const [style, name] = rule.split(":");
-    const o = rule === "single" ? today : picks[style];
+    const o = rule === "today" ? now : picks[style];
     if (o instanceof Error) {
       ts.forEach((t) => (t.errors += 1));
       got[rule] = "error";
       continue;
     }
-    const out = rule === "single" ? o : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
+    const proposal = rule === "today" ? null : multiRowOutcome({ catalog, picked: o, scores, rule: name, anchor, floor, relative });
+    const out = proposal ? proposedSelection(catalog, proposal.picked, proposal.held) : o;
     if (!ts.map((t) => score(t, expect, out)).every(Boolean)) got[rule] = out.reached.join(",") || "∅";
   }
   if (Object.keys(got).length) {

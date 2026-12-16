@@ -16,16 +16,62 @@ import {
   brokerProductionGuard,
   gasProfile,
   isProduction,
-  layaResolvable,
   loadPinnedCatalog,
   platformGuard,
   productionGuard,
+  removedSettingsReasons,
   selectorSetting,
   sessionSeamReasons,
   verifyCatalogPin,
 } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { defaultCatalogPath } from "./catalog.js";
+
+const experiment = {
+  GAS_PROFILE: "dev", GAS_LAYOUT: "user", SANDBOX_PROFILE: "high_assurance",
+  SANDBOX_SOCKET: "/sandbox.sock", GAS_BROKER_SOCKET: "/broker.sock",
+};
+
+test("AXIS experiment accepts exactly three values and defaults only on absence", async () => {
+  const { axisMode } = await import("./gas_profile.js");
+  assert.equal(typeof axisMode, "function");
+  assert.equal(axisMode({}), "per_call");
+  for (const mode of ["per_call", "per_lease", "none"]) {
+    const env = { ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+    assert.equal(axisMode(env), mode);
+    if (process.platform === "linux") assertProductionReady(env);
+  }
+  for (const mode of ["", "per-call", "NONE", " none", "none ", "per_lease\n", undefined]) {
+    assert.throws(() => gasProfile({ ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode }), /GAS_EXPERIMENTAL_AXIS_MODE/);
+  }
+});
+
+test("AXIS experiment refuses every explicit value on production and installed dev profiles", () => {
+  for (const mode of ["per_call", "per_lease", "none", "unknown", ""]) {
+    for (const change of [{ GAS_PROFILE: "production" }, { GAS_LAYOUT: "system" }, { GAS_LAYOUT: undefined }]) {
+      const env = { ...experiment, ...change, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+      for (const guard of [productionGuard, brokerProductionGuard]) {
+        const result = guard(env);
+        assert.equal(result.ok, false);
+        assert.match(result.reasons.join("; "), /GAS_EXPERIMENTAL_AXIS_MODE/);
+      }
+      assert.throws(() => gasProfile(env), /GAS_EXPERIMENTAL_AXIS_MODE/);
+    }
+  }
+});
+
+test("AXIS experiment disallows a weaker execution path, missing receipts or disabled limits", () => {
+  for (const mode of ["per_lease", "none"]) {
+    const env = { ...experiment, GAS_EXPERIMENTAL_AXIS_MODE: mode };
+    for (const change of [
+      { SANDBOX_SOCKET: " " }, { GAS_BROKER_SOCKET: "" }, { SANDBOX_PROFILE: "standard" },
+      { SANDBOX_PROFILE: "high" }, { GAS_LEASE_LIMITS: "off" }, { AXIS_WRAP_AGENT: "1" },
+      { GAS_LEASE_LIMITS: "typo" }, { GAS_NATIVE_FILE_TOOLS: "staged" }, { GAS_SERVICE_PORTS: "8000" },
+      { GAS_MCP_LAUNCHER_SOCKET: "/run/gas-mcp/launcher.sock" },
+    ]) assert.throws(() => assertProductionReady({ ...env, ...change }), /GAS_EXPERIMENTAL_AXIS_MODE/, JSON.stringify(change));
+    assert.throws(() => assertPlatformReady(env, "win32"), /Firecracker/);
+  }
+});
 
 test("Windows refuses to start without a session sandbox; Linux does not need one", () => {
   const g = platformGuard({}, "win32");
@@ -157,7 +203,7 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
   assert.equal(ok.reasons.some((r) => r.startsWith("DEFENSECLAW")), false);
 });
 
-test("production allows llm only with a pinned model, a loopback URL, its port's owner, and the LAYA cross-check", () => {
+test("production allows llm only with a pinned model, a loopback URL and its port's owner; it needs no LAYA", () => {
   const base = {
     GAS_PROFILE: "production",
     GAS_SELECTOR: "llm",
@@ -167,14 +213,13 @@ test("production allows llm only with a pinned model, a loopback URL, its port's
     ...CONSULT,
   };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
-  assert.deepEqual(ok.reasons, [
-    ...(layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]),
-    "GAS_AUTHORITY_MANIFEST unset",
-  ]);
+  assert.deepEqual(ok.reasons, ["GAS_AUTHORITY_MANIFEST unset"]);
   assert.equal(ok.selector, "llm");
 
-  const off = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_CROSSCHECK: "off" });
-  assert.ok(off.reasons.includes("AXIS_SELECTOR_CROSSCHECK=off"));
+  // A setting that asked for the cross-check is refused, in either profile, not ignored.
+  for (const value of ["off", "on"]) {
+    assert.match(removedSettingsReasons({ AXIS_SELECTOR_CROSSCHECK: value })[0], /AXIS_SELECTOR_CROSSCHECK.*no longer cross-checks/);
+  }
 
   const unpinned = productionGuard(base);
   assert.ok(unpinned.reasons.includes("llm selector needs AXIS_SELECTOR_MODEL"));

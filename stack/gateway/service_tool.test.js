@@ -153,6 +153,17 @@ test("without the broker's receipt nothing starts; a start the sandbox refuses o
   assert.deepEqual([refused.ports.length, refused.rows("open").length], [0, 0]);
 });
 
+test("AXIS telemetry: only a confirmed service open records its start; no per-service enforcement claim", async () => {
+  const w = world({ start: { ok: true, report: { uid: 10100 }, effectiveAxisMode: "per_call",
+    sandboxStarts: 1, durationMs: 42 } });
+  await w.tool.openService(WEB);
+  const [row] = w.rows("open");
+  assert.deepEqual([row.axis_mode_requested, row.axis_mode_effective, row.axis_invoked, row.axis_enforced],
+    ["per_call", "per_call", true, null]);
+  assert.deepEqual([row.sandbox_starts, row.supervisor_starts, row.wall_ms], [1, 0, 42]);
+  await w.tool.close();
+});
+
 test("an approved service starts on its receipt, the owner gets its link at the door, and the model gets neither link nor token", async () => {
   const w = world();
   const text = await w.tool.openService(WEB);

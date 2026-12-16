@@ -11,7 +11,8 @@ import test from "node:test";
 import { createStagingPlane } from "./staging_plane.js";
 import { fileFacts, planPull } from "../shared/project_tree.js";
 
-function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false } = {}) {
+function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () => ({ ok: true }), apply = async () => ({ ran: true, result: { code: 0 } }), approver = false, onApproved, approverRule, developerDecides = false, parents = {} } = {}) {
+  const roots = Object.fromEntries(Object.values(parents).map((p) => [p, true]));
   const dir = mkdtempSync(join(tmpdir(), "gas-plane-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateRoot = join(dir, "state");
@@ -22,9 +23,14 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
   };
   const events = [];
   const released = [];
+  const retired = new Set();
   const applied = [];
   // What the approver was asked, each with the decision's `apply`.
   const asked = [];
+  // The lease tree: each lease minted under parents[id] or ROOT; TURN asks for the agent.
+  const revoked = new Set();
+  const parentOf = (id) => (id === "ROOT" || id in roots ? null : (parents[id] ?? "ROOT"));
+  const leaseLive = (id) => Boolean(id) && !dead.has(id) && !revoked.has(id) && !revoked.has(parentOf(id));
   let tainted = null;
   let turn = 1;
   const executor = {
@@ -49,7 +55,14 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
       applied.push([id, spec]);
       return apply(id, spec);
     },
-    leaseLive: (id) => !dead.has(id),
+    authority: ({ work, asking, rows, sources = [], fence }) => {
+      if (dead.has(work)) return { ok: false, not_live: "work" };
+      if (asking !== undefined && (!asking || retired.has(asking) || dead.has(asking))) return { ok: false, not_live: "turn" };
+      if (sources.some(({ lease_id }) => dead.has(lease_id))) return { ok: false, not_live: "source" };
+      const rule = approverRule?.(rows) ?? null;
+      if (fence?.approved_rule !== undefined && rule !== fence.approved_rule) return { ok: false, changed: "approver_rule" };
+      return { ok: true, rule, digest: fence?.digest };
+    },
     askRelease: approver
       ? async (ask, decide) => {
           asked.push({ ask, decide });
@@ -57,8 +70,9 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
         }
       : null,
     ...(onApproved ? { onApproved } : {}),
-    ...(approverRule ? { approverRule } : {}),
     developerDecides,
+    leaseLive,
+    parentOf,
     record: (kind, fields) => events.push([kind, fields]),
   });
   let plane = make();
@@ -69,6 +83,7 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     // A new gateway process on the same state root; nothing in memory carries over.
     restart: () => (plane = make()),
     dead,
+    retired,
     stateRoot,
     write,
     read: (lease, rel) => (existsSync(join(stateRoot, lease, rel)) ? readFileSync(join(stateRoot, lease, rel), "utf8") : null),
@@ -79,6 +94,19 @@ function world(t, { leases = {}, live = new Set(), dead = new Set(), sync = () =
     live,
     taint: (t) => (tainted = t),
     nextTurn: () => (turn += 1),
+    // A later session of the same work, under the same lease tree.
+    laterSession: () =>
+      createStagingPlane({
+        stateRoot,
+        session: "s2",
+        workRoot: () => "w1",
+        currentTurn: () => 1,
+        leaseInfo: (id) => leases[id] ?? null,
+        runApply: async () => ({ ran: true, result: { code: 0 } }),
+        leaseLive,
+        parentOf,
+        record: (kind, fields) => events.push([kind, fields]),
+      }),
   };
 }
 
@@ -639,11 +667,12 @@ test("under dev the session door gives every file's whole diff of a held release
   assert.doesNotMatch(shown.diff, /\+new c\.txt line 1199/, "the overview leaves the last file out");
   assert.match(shown.text, new RegExp(`clipped: read every file's whole diff with project show ${id} --all \\(or --file PATH\\) before approving`));
   for (const f of shown.files) {
-    const one = w.plane.showRelease(id, { file: f });
+    assert.equal(w.plane.showRelease(id, { file: f }).outcome, "wrong_digest");
+    const one = w.plane.showRelease(id, { file: f, digest: shown.digest });
     assert.deepEqual([one.outcome, one.digest, one.file.path, one.file.shown], ["held", shown.digest, f, "whole"], "every line changed: the file as it is now");
     assert.match(one.file.body, new RegExp(`\\+new ${f.replace(".", "\\.")} line 1199\\n`), `${f}: whole`);
   }
-  assert.equal(w.plane.showRelease(id, { file: "nope.txt" }).outcome, "no_file");
+  assert.equal(w.plane.showRelease(id, { file: "nope.txt", digest: shown.digest }).outcome, "no_file");
   assert.equal(w.plane.decideRelease(id, { decision: "approved", digest: shown.digest, by: "alice" }).outcome, "released");
 });
 
@@ -787,7 +816,7 @@ test("a later session's first call, and its release with nothing to release, say
     currentTurn: () => 1,
     leaseInfo: (id) => (id === "D" ? DEV : null),
     runApply: async () => ({ ran: true, result: { code: 0 } }),
-    leaseLive: () => true,
+    authority: ({ fence }) => ({ ok: true, rule: null, digest: fence?.digest }),
   });
   assert.equal(await next.beforeCall("D"), null);
   assert.equal(w.read("D", "a.txt"), "a\n", "a new session starts from the head");
@@ -806,7 +835,7 @@ test("the agent releases and adopts only while its turn's lease is live; the dev
   await w.plane.beforeCall("D");
   w.write("D", "a.txt", "dev\n");
   await w.plane.afterCall("D");
-  w.dead.add("D");
+  w.retired.add("D");
   const ended = await w.plane.release("D");
   assert.match(ended, /^release_refused: lease_revoked: this turn's lease is no longer live/);
   assert.match(ended, /the developer can release or discard it at the session door/);
@@ -867,4 +896,152 @@ test("the developer's status, release and discard", async (t) => {
   assert.equal(w.plane.head("w1").generation, 1);
   assert.equal(w.plane.discard(parked.id).outcome, "discarded");
   assert.deepEqual(w.plane.status().stagings, []);
+});
+
+// A world whose staging holds one change to a.txt, committed by D.
+async function committedWorld(t, opts = {}) {
+  const w = world(t, { leases: { D: DEV }, ...opts });
+  w.write("D", "a.txt", "a\n");
+  await w.plane.beforeCall("D");
+  w.write("D", "a.txt", "dev\n");
+  assert.match(await w.plane.afterCall("D"), /committed 1 file/);
+  return w;
+}
+
+test("a stopped backup source blocks held publication and adoption, including by a different live turn", async (t) => {
+  const w = world(t, { leases: { D: DEV, T: TEST, N: DEV }, approver: true });
+  w.write("T", "a.txt", "base");
+  await w.plane.beforeCall("T");
+  w.write("T", "a.txt", "local");
+  const id = /backup (b[0-9a-z-]+)/.exec(await w.plane.afterCall("T"))[1];
+  const dev = { lease_id: "D", label: DEV.label };
+  w.dead.add("D");
+  assert.match(w.plane.restore(id, dev), /^restore_refused: lease_revoked/);
+  w.dead.delete("D");
+  assert.match(w.plane.restore(id, dev), /^restored:/);
+  w.plane.holdReleases({ hold_id: "h1" });
+  assert.match(await w.plane.release("D"), /^awaiting_approval:/);
+  w.dead.add("T");
+  const result = w.asked[0].decide({ decision: "approved", approver_role: "approver" });
+  assert.deepEqual([result.outcome, result.not_live], ["lease_revoked", "source"]);
+  w.plane.sessionEnding();
+  const [parked] = w.plane.status().stagings;
+  assert.match(w.plane.adopt(parked.id, "N"), /^adopt_refused: lease_revoked/);
+  assert.equal((await w.plane.releaseById(parked.id)).not_live, "source");
+  assert.equal(w.plane.status().stagings[0].parked, true);
+  assert.equal(w.plane.head("w1").generation, 0);
+});
+
+test("an approval cannot transfer to the same bytes under a new contributor, even in the same row", async (t) => {
+  const w = await markedWorld(t, { leases: { D: DEV, N: DEV } });
+  await w.plane.release("D");
+  w.write("N", "a.txt", "a\n");
+  for (const text of ["different\n", "dev\n"]) {
+    await w.plane.beforeCall("N");
+    w.write("N", "a.txt", text);
+    assert.match(await w.plane.afterCall("N"), /committed 1 file/);
+  }
+  assert.equal(w.asked[0].decide({ decision: "approved", approver_role: "approver" }).outcome, "approval_stale");
+  assert.equal(w.plane.head("w1").generation, 0);
+});
+
+test("unattributed legacy staging is kept but cannot be released", async (t) => {
+  const w = await committedWorld(t);
+  const [staging] = w.plane.status().stagings;
+  const path = join(`${w.stateRoot}.staging`, "w1", "turns", `${staging.id}.json`);
+  const old = JSON.parse(readFileSync(path, "utf8"));
+  delete old.committed_by;
+  writeFileSync(path, JSON.stringify(old));
+  assert.equal((await w.plane.releaseById(staging.id)).not_live, "source");
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.deepEqual(w.plane.status().stagings[0].files, ["a.txt"]);
+});
+
+test("a hold sends every release to an approver alone; the developer's approval lands nothing", async (t) => {
+  const w = await committedWorld(t, { approver: true });
+  assert.equal(w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected exfiltration", approver_uid: 1001, approver_source: "kernel" }).outcome, "held");
+  assert.equal(w.plane.holdReleases({ hold_id: "h2", by: "other" }).outcome, "already_held");
+  assert.deepEqual(w.events.filter(([k]) => k === "hold").map(([, f]) => f), [
+    { hold_id: "h1", by: "rev", approver_uid: 1001, approver_source: "kernel", reason: "suspected exfiltration" },
+  ]);
+  assert.deepEqual(w.plane.status().hold, { hold_id: "h1", by: "rev", at: w.plane.status().hold.at }, "the door sees who, not why");
+
+  const text = await w.plane.release("D");
+  assert.match(text, /^awaiting_approval: an approver put this work's releases on hold, so this release of 1 file\(s\) waits for an approver \(approval [0-9a-f-]+\), who is shown its changes\. .*tell them it waits for an approver\./);
+  const { ask, decide } = w.asked[0];
+  assert.deepEqual([ask.held, ask.marked], [true, false]);
+  assert.equal(w.events.find(([k]) => k === "release_held")[1].hold_id, "h1");
+
+  assert.equal(decide({ decision: "approved", approver: "dev", approver_role: "requester", decided_at: 5 }).outcome, "held");
+  assert.match(w.plane.tell(""), /the developer dev approved release [0-9a-f-]+, but this work's releases are on hold.*\(held\): nothing was released, and the staging is kept/);
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.equal(w.events.filter(([k]) => k === "release_refused").at(-1)[1].reason, "held");
+
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 2, "decided: a new release asks again");
+  assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice", approver_role: "approver", decided_at: 6 }).outcome, "released");
+  assert.equal(w.plane.head("w1").generation, 1);
+});
+
+test("a release asked before a hold lands nothing, and asking again goes under the hold", async (t) => {
+  const w = await markedWorld(t);
+  await w.plane.release("D");
+  assert.equal(w.asked[0].ask.held, false);
+  w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "held");
+  assert.equal(w.plane.head("w1").generation, 0);
+
+  // The same changes asked again: a new approval, under the hold, not the one asked before it.
+  await w.plane.release("D");
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 2);
+  assert.equal(w.asked[1].ask.held, true);
+  assert.equal(w.asked[1].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "released");
+  assert.equal(w.plane.head("w1").generation, 1);
+});
+
+test("a pending approval asked before a hold is superseded when the release is asked again under it", async (t) => {
+  const w = await markedWorld(t);
+  await w.plane.release("D");
+  w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
+  await w.plane.release("D");
+  assert.equal(w.asked.length, 2);
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "superseded");
+  assert.equal(w.plane.head("w1").generation, 0);
+});
+
+test("lifting a hold lands nothing; what waits keeps waiting, and later releases are decided as before", async (t) => {
+  const w = await committedWorld(t, { approver: true });
+  w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
+  await w.plane.release("D");
+  assert.equal(w.plane.unholdReleases({ by: "rev", reason: "checked, it is fine" }).outcome, "unheld");
+  assert.equal(w.plane.unholdReleases({ by: "rev" }).outcome, "not_held");
+  assert.deepEqual(w.events.filter(([k]) => k === "unhold").map(([, f]) => [f.hold_id, f.by, f.held_by, f.reason]), [["h1", "rev", "rev", "checked, it is fine"]]);
+  assert.equal(w.plane.head("w1").generation, 0, "lifting it lands nothing by itself");
+  assert.equal(w.plane.status().stagings[0].release.state, "pending");
+  assert.equal(w.plane.status().hold, null);
+  assert.match(await w.plane.release("D"), /^released: 1 file/);
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "nothing_to_release");
+  assert.equal(w.plane.head("w1").generation, 1);
+});
+
+test("under dev, a release held by an approver's hold is not the developer's to decide at the session door", async (t) => {
+  const w = await committedWorld(t, { approver: true, developerDecides: true });
+  w.plane.holdReleases({ hold_id: "h1", by: "rev", reason: "suspected" });
+  const text = await w.plane.release("D");
+  assert.match(text, /waits for an approver .*tell them it waits for an approver\./);
+  assert.doesNotMatch(text, /session_door/);
+  const [s] = w.plane.status().stagings;
+  assert.deepEqual(w.plane.showRelease(s.id), { outcome: "approver_hold", hold_id: "h1" });
+  const digest = w.asked[0].ask.changes.digest;
+  assert.equal(w.plane.decideRelease(s.id, { decision: "approved", digest, by: "dev" }).outcome, "approver_hold");
+  assert.equal(w.plane.head("w1").generation, 0);
+  assert.equal(w.asked[0].decide({ decision: "approved", approver: "alice", approver_role: "approver" }).outcome, "released");
+});
+
+test("under dev, an approver's hold with no approver service to ask is refused, not left to the door", async (t) => {
+  const w = await committedWorld(t, { developerDecides: true });
+  w.plane.holdReleases({ hold_id: "h1", by: "rev" });
+  assert.match(await w.plane.release("D"), /^release_refused: an approver put this work's releases on hold, so this release needs an approver/);
+  assert.equal(w.plane.head("w1").generation, 0);
 });

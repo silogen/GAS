@@ -172,6 +172,8 @@ test("handleRun: synthetic refuse does not exec and is named admission.refuse", 
     assert.equal(out.ran, false);
     assert.equal(out.event.decision, "block");
     assert.equal(out.event.outcome, "not_run");
+    assert.ok(Number.isFinite(out.event.wall_ms) && out.event.wall_ms >= 0);
+    assert.equal(out.event.result.duration_ms, null);
     assert.equal(out.event.admission.decision, "refuse");
     assert.equal(out.event.block_reason, "policy");
     assert.notEqual(out.event.decision, "deny");

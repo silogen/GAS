@@ -95,20 +95,22 @@
 //                         developer too, with no approver service as well:
 //   POST /session/project/staging/show     {"id": ...}: its held release's
 //                         changes and a digest binding them to this request;
-//                         with "file": that file's whole diff (404 no_file).
+//                         with "file" and that "digest": that file's whole
+//                         diff (404 no_file, 409 wrong_digest on replacement).
 //   POST /session/project/staging/approve  {"id": ..., "digest": ...}: that
 //                         release, landing if the staging still holds exactly
 //                         those changes (approval_stale otherwise); 409
 //                         wrong_digest for any other digest.
 //   POST /session/project/staging/deny     {"id": ..., "digest": ...}: that release refused;
 //                         the staging is kept. These three answer 403 not_dev
-//                         under production and 409 not_held when no release
-//                         of that staging waits.
+//                         under production, 403 approver_hold while an
+//                         approver holds the work's releases, and 409
+//                         not_held when no release of that staging waits.
 //   POST /session/project/staging/discard  {"id": ...}: that staging set aside.
 //   POST /session/project/staging/export   {"id": ...}: that backup's files
 //                         ({ path, exec, sha256, content (base64) } or
 //                         { path, deleted }); 413 too_large past 32 MiB.
-//                         409 staging_off without GAS_TURN_STAGING=on; 404
+//                         409 staging_off with GAS_TURN_STAGING=off; 404
 //                         no_staging, no_backup.
 //                         These, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
@@ -120,8 +122,8 @@
 //
 // Both answers also carry `held` while the current turn is held for an
 // approver, or was approved and is still the current turn: { turn, envelope,
-// category, state (pending, approved, denied, expired, no_approver, stale,
-// epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
+// category, state (pending, approved, denied, expired, no_approver,
+// too_many_rows, stale, epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
 // waiting (calls waiting for the decision), note (what the model is told), and
 // for a turn held because the classifier's cross-check did not confirm it, why
 // ("cross_check"), other (the cross-check's pick) and failed }.
@@ -210,6 +212,8 @@ export function holdLine(held) {
       return `turn ${held.turn}: ${what} denied${by}${unconfirmed}: the turn stays ReadOnly`;
     case "no_approver":
       return `turn ${held.turn} asks for ${what}${unconfirmed}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+    case "too_many_rows":
+      return `turn ${held.turn} asks for ${what}, which needs more rows approved than an approver is shown at once: the turn stays ReadOnly; ask for them in separate turns`;
     default:
       return `turn ${held.turn}: ${what} not approved (${held.state})${by}${unconfirmed}: the turn stays ReadOnly`;
   }
@@ -528,7 +532,12 @@ export function projectStaging(path) {
  *  diff with it), approves or denies its held release by the `digest`
  *  returned for that request. */
 export function projectStagingAction(path, action, id, digest = null, { file = null } = {}) {
-  const body = JSON.stringify(action === "approve" || action === "deny" ? { id, digest } : action === "show" && file !== null ? { id, file } : { id });
+  const page = action === "show" && file !== null;
+  const body = JSON.stringify({
+    id,
+    ...(page ? { file } : {}),
+    ...(action === "approve" || action === "deny" || page ? { digest } : {}),
+  });
   return projectRequest(path, {
     method: "POST",
     route: `/session/project/staging/${["discard", "export", "show", "approve", "deny"].includes(action) ? action : "release"}`,
@@ -804,7 +813,7 @@ export function createSessionDoor({
   async function handleStaging(req, url, reply) {
     if (!project.staging) {
       req.resume();
-      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is not on" });
+      return reply(409, { error: "staging_off", detail: "GAS_TURN_STAGING is off" });
     }
     if (url === "/session/project/staging") {
       const status = project.staging.status();
@@ -821,15 +830,15 @@ export function createSessionDoor({
     }
     if (typeof id !== "string" || !STAGING_ID.test(id)) return reply(400, { error: "bad_body" });
     if (file !== null && (!url.endsWith("/show") || typeof file !== "string" || !file || file.length > 4096)) return reply(400, { error: "bad_body", detail: "only show takes a file" });
-    if ((url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
-      return reply(400, { error: "bad_body", detail: "a decision takes the review digest from show" });
+    if ((file !== null || url.endsWith("/approve") || url.endsWith("/deny")) && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) {
+      return reply(400, { error: "bad_body", detail: "a file or decision takes the review digest from show" });
     }
     const unheld = { outcome: "not_dev" };
     let r;
     try {
       if (url.endsWith("/release")) r = await project.staging.release(id);
       else if (url.endsWith("/export")) r = project.staging.exportBackup ? project.staging.exportBackup(id) : { outcome: "no_backup" };
-      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file }) : unheld;
+      else if (url.endsWith("/show")) r = project.staging.showRelease ? project.staging.showRelease(id, { file, digest }) : unheld;
       else if (url.endsWith("/approve") || url.endsWith("/deny")) {
         r = project.staging.decideRelease
           ? project.staging.decideRelease(id, { decision: url.endsWith("/approve") ? "approved" : "denied", digest, by: startedBy.user })
@@ -847,6 +856,7 @@ export function createSessionDoor({
     if (r.outcome === "missing_content") return reply(409, { error: "missing_content", detail: `backup ${id}: ${r.path} is gone` });
     if (r.outcome === "not_dev") return reply(403, { error: "not_dev", detail: "under GAS_PROFILE=production a held release is the approver's" });
     if (r.outcome === "not_held") return reply(409, { error: "not_held", detail: `staging ${id} has no release waiting${r.state ? ` (it was ${r.state})` : ""}` });
+    if (r.outcome === "approver_hold") return reply(403, { error: "approver_hold", detail: `an approver put this work's releases on hold (${r.hold_id}): only an approver decides this release` });
     if (r.outcome === "wrong_digest") return reply(409, { error: "wrong_digest", detail: "that is not the digest of this pending release: show it again" });
     return reply(200, r);
   }

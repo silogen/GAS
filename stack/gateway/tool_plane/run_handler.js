@@ -153,6 +153,7 @@ export function describeHold(held) {
   }
   const why = {
     no_approver: "which needs an approver's decision, and no approver service is set",
+    too_many_rows: "which needs more rows approved than an approver is shown at once (ask for them in separate turns)",
     denied: "and the approver denied it",
     expired: "and its approval expired with no decision",
   }[held.state];
@@ -464,6 +465,7 @@ export async function handleRun({
   timeoutMs = null,
   installTool = null,
 }) {
+  const enteredAt = Date.now();
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const launch = harnessLaunchFromEnv(env);
   const binding = native
@@ -744,6 +746,7 @@ export async function handleRun({
       sandboxHint: classified.sandbox_hint,
       blockReason: classified.block_reason,
       result: null,
+      wallMs: Date.now() - enteredAt,
       trace,
       admission: admission.policyAdmission,
       harness,
@@ -952,6 +955,7 @@ export async function handleRun({
       result,
       trace,
       admission: admission.policyAdmission,
+      wallMs: Date.now() - enteredAt,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
       toolName,
@@ -1148,6 +1152,7 @@ export async function handleRun({
       result,
       trace,
       admission: admission.policyAdmission,
+      wallMs: Date.now() - enteredAt,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
       toolName,
@@ -1214,6 +1219,7 @@ export async function handleRun({
     result,
     trace,
     admission: admission.policyAdmission,
+    wallMs: Date.now() - enteredAt,
     commandId: receipt?.command_id,
     handleId: receipt?.handle_id,
     harness,

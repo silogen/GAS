@@ -77,7 +77,7 @@ const sandbox = await createSessionSandbox({
 });
 const probe = (...probeArgs) =>
   sandbox.startHarness({ argv: [...PROBE, ...probeArgs], env: ENV, wait: true, timeoutMs: 15_000, view: true });
-const tool = (command) => sandbox.exec({ command, cwd: "L1", timeoutMs: 280_000 });
+const tool = (command) => sandbox.exec({ command, leaseId: "L1", cwd: "L1", timeoutMs: 280_000 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
 
 let round = 0;
