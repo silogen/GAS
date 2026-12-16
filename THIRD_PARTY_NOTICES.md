@@ -9,7 +9,8 @@ SPDX-License-Identifier: MIT
 GAS is released under the MIT License ([`LICENSE`](./LICENSE)). It uses, bundles or installs the
 third-party software and data listed here, each under its own license. This file says what each one
 is, how it reaches a user, and under which license. It does not reproduce the license texts or
-NOTICE files; those are in the package or repository named. [`SOURCE_MANIFEST.md`](./SOURCE_MANIFEST.md)
+NOTICE files; those are in the package or repository named, and the release archives carry those of
+what they ship (section 2). [`SOURCE_MANIFEST.md`](./SOURCE_MANIFEST.md)
 maps every file in the repository and every binary in a release.
 
 | Section | How it reaches a user |
@@ -47,17 +48,41 @@ DefenseClaw's own binaries, which GAS does not ship (section 3); none of it is i
 The Linux release (`stack/platforms/halo/build_release.sh`, `pack_release.sh`) and the Windows release
 (`stack/platforms/windows/pack_release.sh`, pinned in `artifacts.json`) carry these binaries.
 
+Each archive also carries their license texts and says where their source is. In the Linux archive,
+under `prebuilt/` (in the Windows guest archive, `gas-guest-<tag>.tar.gz`, the same files under
+`guest/`, without Firecracker's):
+
+- `axis/LICENSE`, and `axis/THIRD_PARTY_NOTICES.md` when AXIS's release includes one;
+- `microvm/firecracker.LICENSE`, `firecracker.NOTICE` and `firecracker.THIRD-PARTY`, from the
+  Firecracker release the binary is checked against;
+- `microvm/rootfs-packages/`: `packages.tsv` (every package installed in `rootfs.ext4`, with its
+  version, architecture, source package and source version), each package's Debian copyright file
+  as `usr/share/doc/<package>/copyright`, and the image's `var/lib/dpkg/status` and `etc/os-release`;
+- `microvm/SOURCES`: where the source of the kernel and of each Ubuntu package is, and the written
+  offer for the source of the GPL and LGPL parts;
+- `microvm/vmlinux.config`, the kernel's configuration;
+- `crates/`: the license files of the Rust crates below, from their crates.io archives, listed in
+  `crates/CRATES`.
+
+The Linux and the Windows releases also publish `linux-<GUEST_KERNEL_TAG>.tar.gz`, the guest
+kernel's source (GitHub's archive of the tag, pinned by sha256 as `GUEST_KERNEL_SOURCE_SHA256` in
+`stack/platforms/halo/versions.env`), and lists it in its `SHA256SUMS`. The Linux release's SBOM
+(`gas-<version>-linux-x86_64.spdx.json`) lists the kernel and every package in `rootfs.ext4`.
+
 | Component | In | Source | License |
 |-----------|----|--------|---------|
-| AXIS (`axis`, `axisd`, `axis-seccomp-launcher`, `axis-netns-helper`) | Linux archive; inside the guest root filesystem of both | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` in `stack/platforms/halo/versions.env` | Apache-2.0. The Linux archive carries AXIS's `LICENSE` in `prebuilt/axis/` when AXIS's release includes one. |
-| Firecracker | Linux archive | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION` | Apache-2.0 |
-| Linux kernel (`vmlinux`), the session microVM's guest kernel | Linux and Windows archives | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, built by `stack/isolation_sandbox/guest/build-kernel.sh` with `kernel-config.fragment` | GPL-2.0-only. Source: the tag named, plus the build script and configuration in this repository. |
-| Guest root filesystem (`rootfs.ext4`): Ubuntu 24.04 packages `bash`, `ca-certificates`, `coreutils`, `findutils`, `git`, `grep`, `iproute2`, `procps`, `python3`, `sed`, `util-linux` and their dependencies | Linux and Windows archives | [Ubuntu 24.04](https://ubuntu.com/) archive, through the `ubuntu:24.04` image (`stack/isolation_sandbox/guest/Containerfile`) | Each package's own licenses, among them GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0 and PSF-2.0. Each package's license is in its Debian copyright file (`/usr/share/doc/<package>/copyright`). Sources are in the Ubuntu archive (`apt-get source <package>`). |
+| AXIS (`axis`, `axisd`, `axis-seccomp-launcher`, `axis-netns-helper`) | Linux archive; inside the guest root filesystem of both | [ROCm/axis](https://github.com/ROCm/axis) @ `AXIS_REF` in `stack/platforms/halo/versions.env` | Apache-2.0. Its `LICENSE` (and `THIRD_PARTY_NOTICES.md`, when AXIS's release includes one) is in `prebuilt/axis/` and the guest archive's `guest/axis/`. |
+| Firecracker | Linux archive | [firecracker-microvm/firecracker](https://github.com/firecracker-microvm/firecracker) @ `FC_VERSION` | Apache-2.0. Its `LICENSE`, `NOTICE` and `THIRD-PARTY` are in `prebuilt/microvm/` as `firecracker.*`. |
+| Linux kernel (`vmlinux`), the session microVM's guest kernel | Linux and Windows archives | [amazonlinux/linux](https://github.com/amazonlinux/linux) @ `GUEST_KERNEL_TAG`, built by `stack/isolation_sandbox/guest/build-kernel.sh` with `kernel-config.fragment` | GPL-2.0-only. Source: `linux-<GUEST_KERNEL_TAG>.tar.gz` in the same release, plus the build script and configuration in this repository; `vmlinux.config` beside it in the archive. |
+| Guest root filesystem (`rootfs.ext4`): Ubuntu 24.04 packages `bash`, `ca-certificates`, `coreutils`, `findutils`, `git`, `grep`, `iproute2`, `procps`, `python3`, `sed`, `util-linux` and their dependencies | Linux and Windows archives | [Ubuntu 24.04](https://ubuntu.com/) archive, through the `ubuntu:24.04` image (`stack/isolation_sandbox/guest/Containerfile`) | Each package's own licenses, among them GPL-2.0, GPL-3.0, LGPL-2.1, MPL-2.0 and PSF-2.0. Every installed package, its version and its Debian copyright file are in `rootfs-packages/` beside the image; its source package and version, and where Launchpad keeps that source, are in `SOURCES`. |
 | OpenVMM (`openvmm.exe`) | Windows archive | [microsoft/openvmm](https://github.com/microsoft/openvmm) @ `6feb6f0e`: the `x64-windows-openvmm` artifact of OpenVMM CI run `38639549342`, pinned by sha256 in `.github/workflows/windows-release.yml` | MIT |
 | GAS's Rust binaries (`sandbox-helper`, `axis-channel`, `libaxis_channel.so`, `sandbox-runner`) | `sandbox-helper`, `axis-channel` and `libaxis_channel.so`: Linux archive. `axis-channel` and `sandbox-runner`: inside the guest root filesystem of both. | This repository, statically linking the crates below | The crates' licenses, below |
 | GAS's Go binaries (`ovmm-helper.exe`, `console-interrupt.exe`) | Windows archive | This repository, linking the modules below | The modules' licenses, below |
 
-**Rust crates** (`stack/isolation_sandbox/Cargo.lock`; where a crate offers a choice, GAS takes it under MIT or Apache-2.0):
+**Rust crates** (`stack/isolation_sandbox/Cargo.lock`; where a crate offers a choice, GAS takes it under MIT or Apache-2.0).
+The archives carry the license files of each one the binaries link, and of the procedural-macro crates
+that build them and their dependencies, in `crates/` (`stack/platforms/halo/crate_licenses.sh`); not of the build-script
+crates autocfg, cc, cfg_aliases, find-msvc-tools, shlex and version_check, which nothing links:
 
 | License | Count | Crates |
 |---------|------:|--------|

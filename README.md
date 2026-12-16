@@ -125,7 +125,10 @@ archive against the release's `SHA256SUMS` and its build provenance
 (`gh attestation verify`: signed by `release.yml` for that tag on a
 GitHub-hosted runner), unpacks it to `./gas-<version>` and runs its
 `install.sh` (arguments after `--` go to it, `install.sh` options below).
-`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM, and
+`gas-<version>-linux-x86_64.spdx.json` beside it is its SBOM,
+`linux-<tag>.tar.gz` the source of the session microVM's kernel (the
+archive's `prebuilt/microvm/SOURCES` says where the source of the guest's
+kernel and packages is), and
 `gas-<version>.sigstore.json` the signed provenance of every file in
 `SHA256SUMS`: both checks read it, so they do not depend on what GitHub still
 lists. v0.1.0 has no such file. Its checks look up GitHub's attestations
