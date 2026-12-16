@@ -105,7 +105,7 @@ test("a session, turn by turn: each command's end, the model calls, the approval
         ["pytest -q", "ok", null],
         ["cat ~/.ssh/id_rsa", "failed", "exit 1"],
         ["curl https://x.example", "refused", "egress_not_granted"],
-        ["rm -rf build", "held", "confirm"],
+        ["rm -rf build", "held", "DefenseClaw asked for a person"],
         ["cat /etc/shadow", "contained", "the sandbox stopped it"],
         ["export src/app.py", "ok", null],
       ],

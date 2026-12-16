@@ -71,10 +71,19 @@ export function commandText(argv) {
   return text.length > COMMAND_CHARS ? `${text.slice(0, COMMAND_CHARS - 1)}…` : text;
 }
 
+// Why a turn or command waits, as the approval and admission rows name it.
+const HELD_BY = {
+  envelope: "it can write (WriteCapable)",
+  row: "its catalog row asks for approval",
+  confirm: "DefenseClaw asked for a person",
+  tainted: "the session is tainted",
+};
+const heldBy = (why) => (why == null ? null : (HELD_BY[why] ?? why));
+
 /** How one axis.toolcall ended, in a word, and why when it did not run. */
 export function commandResult(e) {
   if (e.decision === "block") {
-    if (e.admission?.decision === "require_approval") return { status: "held", why: e.admission?.reason ?? null };
+    if (e.admission?.decision === "require_approval") return { status: "held", why: heldBy(e.admission?.reason ?? null) };
     const why = e.block_reason === "policy" ? (e.admission?.reason ?? "policy") : (e.block_reason ?? null);
     return { status: "refused", why };
   }
@@ -211,7 +220,7 @@ export function sessionStory(db, session) {
           approval_id: a.approval_id ?? null,
           what: approvalWhat(a),
           approval_kind: a.kind ?? "turn",
-          reason: a.reason ?? a.held_by ?? null,
+          reason: heldBy(a.reason ?? a.held_by ?? null),
           answered_by: answeredBy(a),
           decision: null,
           approver: null,
@@ -266,15 +275,6 @@ function span(a, b) {
   return s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
 }
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : /(s|sh|ch)$/.test(word) ? "es" : "s"}`;
-
-// Why a turn or command waits, as the approval and admission rows name it.
-const HELD_BY = {
-  envelope: "it can write (WriteCapable)",
-  row: "its catalog row asks for approval",
-  confirm: "DefenseClaw asked for a person",
-  tainted: "the session is tainted",
-};
-const heldBy = (why) => HELD_BY[why] ?? why;
 const tokens = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : String(n));
 
 const STATUS = { ok: "ok", failed: "failed", contained: "contained", timeout: "timed out", refused: "REFUSED", held: "HELD" };
@@ -322,11 +322,11 @@ export function formatStory(story, { gas = "gas" } = {}) {
     for (const s of t.steps) {
       if (s.kind === "command") {
         const took = s.ms != null && s.status !== "refused" && s.status !== "held" ? (s.ms < 1000 ? `${s.ms} ms` : `${(s.ms / 1000).toFixed(1)} s`) : null;
-        const details = [s.status === "held" ? heldBy(s.why) : s.why, took].filter(Boolean).join(", ");
+        const details = [s.why, took].filter(Boolean).join(", ");
         lines.push(`  ${(STATUS[s.status] ?? s.status).padEnd(9)} ${s.command}${details ? `  (${details})` : ""}`);
       } else if (s.kind === "approval") {
         const answer = s.decision ? `${s.decision}${s.approver ? ` by ${s.approver}` : ""}${s.decided_reason ? ` (${s.decided_reason})` : ""}` : `waiting for ${s.answered_by}`;
-        lines.push(`  approval  ${s.what}${s.reason ? `, because ${heldBy(s.reason)}` : ""}: ${answer}  [${s.approval_id}]`);
+        lines.push(`  approval  ${s.what}${s.reason ? `, because ${s.reason}` : ""}: ${answer}  [${s.approval_id}]`);
       } else if (s.kind === "taint") {
         lines.push(`  tainted   by a ${s.tool ?? "tool"} result${s.reasons.length ? ` (${s.reasons.join(", ")})` : ""}: later commands run narrowed until an approver clears it`);
       } else if (s.kind === "taint_cleared") {
