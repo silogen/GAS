@@ -10,10 +10,11 @@
 #
 # <axis-dir> holds axis, axisd, axis-seccomp-launcher and axis-netns-helper
 # built from versions.env's AXIS_REF (AXIS's own release of that commit), and
-# its LICENSE, which the archive must carry, and THIRD_PARTY_NOTICES.md when
-# AXIS's release has one. <microvm-dir> holds firecracker, vmlinux,
-# vmlinux.config, vmlinux.tag, rootfs.ext4 and rootfs.ext4.sha256, the rootfs
-# built with that axis (build-kernel.sh, build-rootfs.sh), and
+# its LICENSE and THIRD_PARTY_NOTICES.md, which the archive must carry.
+# <microvm-dir> holds firecracker, vmlinux, vmlinux.config, vmlinux.tag,
+# rootfs.ext4 and rootfs.ext4.sha256, the rootfs built with that axis
+# (build-kernel.sh, build-rootfs.sh), which must carry the same two files in
+# /usr/share/doc/axis/, and
 # release-<FC_VERSION>-x86_64/, the Firecracker release fetch-firecracker.sh
 # unpacked, whose LICENSE, NOTICE and THIRD-PARTY go beside firecracker.
 # sandbox-helper, axis-channel and libaxis_channel.so come from
@@ -51,6 +52,11 @@ fc_is(){ local want; want="$(awk -v f="./$2" '$2 == f { print $1 }' "$fc/SHA256S
 fc_is "$vm/firecracker" "firecracker-$FC_VERSION-x86_64" || die "firecracker is not the one in $fc, the release its LICENSE and NOTICE come from"
 for f in LICENSE NOTICE THIRD-PARTY; do fc_is "$fc/$f" "$f" || die "$fc/$f is not the one Firecracker $FC_VERSION's SHA256SUMS names"; done
 [ "$(cut -d' ' -f1 "$vm/rootfs.ext4.sha256")" = "$(sha256sum "$vm/rootfs.ext4" | cut -d' ' -f1)" ] || die "rootfs.ext4 is not rootfs.ext4.sha256's"
+for f in LICENSE THIRD_PARTY_NOTICES.md; do
+  [ -s "$axis/$f" ] || die "missing $axis/$f: the archive carries AXIS's licence and third-party notices"
+  debugfs -R "cat /usr/share/doc/axis/$f" "$vm/rootfs.ext4" 2>/dev/null | cmp -s - "$axis/$f" \
+    || die "rootfs.ext4 does not carry $axis/$f as /usr/share/doc/axis/$f"
+done
 
 name="gas-$version"; tgz="$name-linux-x86_64.tar.gz"
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
@@ -60,8 +66,7 @@ git -C "$repo" rev-parse --short=12 HEAD > "$root/.gas-ref"
 
 mkdir -p "$root/prebuilt/axis" "$root/prebuilt/microvm" "$root/stack/isolation_sandbox/target/release"
 install -m 0755 "$axis/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$root/prebuilt/axis/"
-install -m 0644 "$axis/LICENSE" "$root/prebuilt/axis/LICENSE"
-[ ! -f "$axis/THIRD_PARTY_NOTICES.md" ] || install -m 0644 "$axis/THIRD_PARTY_NOTICES.md" "$root/prebuilt/axis/THIRD_PARTY_NOTICES.md"
+install -m 0644 "$axis/"{LICENSE,THIRD_PARTY_NOTICES.md} "$root/prebuilt/axis/"
 echo "$AXIS_REPO $AXIS_REF" > "$root/prebuilt/axis/.axis-ref"
 install -m 0755 "$vm/firecracker" "$root/prebuilt/microvm/"
 for f in LICENSE NOTICE THIRD-PARTY; do install -m 0644 "$fc/$f" "$root/prebuilt/microvm/firecracker.$f"; done

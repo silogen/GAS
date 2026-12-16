@@ -12,8 +12,8 @@
 # <guest-dir> holds vmlinux-6.18 and rootfs.ext4, the guest image install.sh
 # builds for Linux (the same bytes boot under Firecracker and OpenVMM), the
 # kernel's vmlinux.config and vmlinux.tag, which must be versions.env's
-# GUEST_KERNEL_TAG, and axis/, the LICENSE (and THIRD_PARTY_NOTICES.md, when
-# it has one) of the AXIS in the rootfs. The workspace template is made here,
+# GUEST_KERNEL_TAG, and axis/, the LICENSE and THIRD_PARTY_NOTICES.md of the
+# AXIS in the rootfs. The workspace template is made here,
 # as sandbox-helper makes each workspace (backend.rs): WORKSPACE_MIB (default
 # 2048, its workspace_size_mib), no journal, owned by the tool user. Windows
 # has no mkfs, so gas.ps1 install builds the harness drive on a copy of it
@@ -42,7 +42,7 @@ workspace_mib="${WORKSPACE_MIB:-2048}"
 if [ "$guest" != - ]; then
   source "$halo/versions.env"
   source "$halo/prebuilt.sh"
-  for f in vmlinux-6.18 rootfs.ext4 vmlinux.config vmlinux.tag axis/LICENSE; do
+  for f in vmlinux-6.18 rootfs.ext4 vmlinux.config vmlinux.tag axis/LICENSE axis/THIRD_PARTY_NOTICES.md; do
     [ -f "$guest/$f" ] || { echo "missing $guest/$f" >&2; exit 2; }
   done
   [ "$(cat "$guest/vmlinux.tag")" = "$GUEST_KERNEL_TAG" ] \
@@ -69,9 +69,7 @@ else
   for f in "${legal[@]}"; do install -m 0644 "$root/$f" "$stage/guest/$f"; done
   install -m 0644 "$guest/vmlinux.config" "$stage/guest/vmlinux.config"
   mkdir "$stage/guest/axis"
-  for f in LICENSE THIRD_PARTY_NOTICES.md; do
-    [ ! -f "$guest/axis/$f" ] || install -m 0644 "$guest/axis/$f" "$stage/guest/axis/$f"
-  done
+  install -m 0644 "$guest/axis/"{LICENSE,THIRD_PARTY_NOTICES.md} "$stage/guest/axis/"
   why="$(rootfs_packages "$guest/rootfs.ext4" "$stage/guest/rootfs-packages")" || { echo "$why" >&2; exit 2; }
   guest_sources "$stage/guest/rootfs-packages" > "$stage/guest/SOURCES"
   bash "$halo/crate_licenses.sh" "$stage/guest/crates" >/dev/null

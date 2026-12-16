@@ -409,6 +409,13 @@ test("in a release the router still builds its bindings into its own target/, wh
 const BUILD = join(HALO, "build_release.sh");
 const SBX = join(HALO, "..", "..", "isolation_sandbox");
 
+// Packs <fake>/axis-linux-x86_64 as AXIS's nightly asset and its .sha256; returns the sha256.
+function axisNightly(fake) {
+  const r = bash('cd "$1" && tar -czf axis-linux-x86_64.tar.gz axis-linux-x86_64 && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256', [fake]);
+  assert.equal(r.status, 0, r.stderr);
+  return readFileSync(join(fake, "axis-linux-x86_64.tar.gz.sha256"), "utf8").split(" ")[0];
+}
+
 // A tree with build_release.sh and what it sources, stand-ins for the guest
 // builds that log to $LOG (nothing runs a container), and a curl that serves
 // $FAKE_AXIS. Returns the tree and a runner for its build_release.sh.
@@ -434,9 +441,9 @@ while [ $# -gt 0 ]; do [ "$1" = -O ] && { cp "$FAKE_AXIS/\${2##*/}" . || exit 22
   const fake = join(dir, "axis");
   mkdirSync(join(fake, "axis-linux-x86_64"), { recursive: true });
   writeFileSync(join(fake, "axis-linux-x86_64", "axis"), "#!/bin/sh\necho axis 0.0.0\n", { mode: 0o755 });
-  const r = bash('cd "$1" && tar -czf axis-linux-x86_64.tar.gz axis-linux-x86_64 && sha256sum axis-linux-x86_64.tar.gz > axis-linux-x86_64.tar.gz.sha256', [fake]);
-  assert.equal(r.status, 0, r.stderr);
-  const pin = readFileSync(join(fake, "axis-linux-x86_64.tar.gz.sha256"), "utf8").split(" ")[0];
+  writeFileSync(join(fake, "axis-linux-x86_64", "LICENSE"), "Apache-2.0\n");
+  writeFileSync(join(fake, "axis-linux-x86_64", "THIRD_PARTY_NOTICES.md"), "# notices\n");
+  const pin = axisNightly(fake);
   const log = join(dir, "log");
   const build = join(dir, "build");
   const run = (args, env = {}) => {
@@ -546,6 +553,14 @@ test("build_release.sh --microvm puts the kernel over Firecracker's, and keeps i
   assert.match(r.stderr, /no AXIS nightly of [0-9a-f]{40} that matches its sha256/);
   assert.doesNotMatch(r.log, /^(firecracker|kernel|rootfs)/m, "nothing built on it");
   assert.ok(!existsSync(join(build, "axis-linux-x86_64")), "nothing unpacked");
+
+  for (const f of ["THIRD_PARTY_NOTICES.md", "LICENSE"]) {
+    rmSync(join(fake, "axis-linux-x86_64", f));
+    r = run(["--microvm"], { AXIS_NIGHTLY_SHA256: axisNightly(fake) });
+    assert.equal(r.status, 1, f);
+    assert.match(r.stderr, new RegExp(`AXIS's nightly of [0-9a-f]{40} has no ${f.replace(".", "\\.")}, which the release and its rootfs carry`));
+    assert.doesNotMatch(r.log, /^(firecracker|kernel|rootfs)/m, `nothing built on an AXIS without its ${f}`);
+  }
 });
 
 test("get-gas.sh leaves no download behind once it hands over to install.sh", { skip }, (t) => {
@@ -754,4 +769,96 @@ test("guest_sources names the kernel's pinned source and each Ubuntu source pack
     "one line per source, the epoch kept, its binaries under it");
   assert.ok(r.stdout.includes("  openssl 3.0.13-0ubuntu3.18 https://launchpad.net/ubuntu/+source/openssl/3.0.13-0ubuntu3.18\n    libssl3t64\n"));
   assert.doesNotMatch(r.stdout, /offer|years|will give/i, "facts only: no commitment");
+});
+
+// A committed tree with pack_release.sh and what it sources (crate_licenses.sh
+// a stand-in), the files it packs, and a rootfs.ext4 of <doc> in
+// /usr/share/doc/axis/. Returns a runner for its pack_release.sh.
+function packTree(dir) {
+  const root = join(dir, "tree");
+  const halo = join(root, "stack", "platforms", "halo");
+  const sbx = join(root, "stack", "isolation_sandbox");
+  for (const d of [halo, join(sbx, "guest"), join(sbx, "crates", "x"), join(sbx, "target", "release")]) mkdirSync(d, { recursive: true });
+  for (const f of ["pack_release.sh", "versions.env", "prebuilt.sh"]) copyFileSync(join(HALO, f), join(halo, f));
+  writeFileSync(join(halo, "crate_licenses.sh"), 'mkdir -p "$1"\n');
+  writeFileSync(join(sbx, "Cargo.lock"), "lock\n");
+  writeFileSync(join(sbx, "guest", "Containerfile"), "FROM x\n");
+  writeFileSync(join(sbx, "crates", "x", "lib.rs"), "\n");
+  writeFileSync(join(root, ".gitignore"), "target/\n");
+  const git = (...args) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  assert.equal(git("init", "-q").status, 0);
+  assert.equal(git("add", "-A").status, 0);
+  assert.equal(git("commit", "-qm", "tree").status, 0);
+  for (const f of ["sandbox-helper", "axis-channel", "libaxis_channel.so"]) writeFileSync(join(sbx, "target", "release", f), `${f}\n`);
+
+  const [fc, tag] = bash('. "$1" && printf "%s %s" "$FC_VERSION" "$GUEST_KERNEL_TAG"', [join(HALO, "versions.env")]).stdout.split(" ");
+  const vm = join(dir, "microvm");
+  const rel = join(vm, `release-${fc}-x86_64`);
+  mkdirSync(rel, { recursive: true });
+  writeFileSync(join(vm, "firecracker"), `#!/bin/sh\necho "Firecracker ${fc}"\n`, { mode: 0o755 });
+  copyFileSync(join(vm, "firecracker"), join(rel, `firecracker-${fc}-x86_64`));
+  for (const f of ["LICENSE", "NOTICE", "THIRD-PARTY"]) writeFileSync(join(rel, f), `firecracker ${f}\n`);
+  assert.equal(bash(`cd "$1" && sha256sum firecracker-${fc}-x86_64 LICENSE NOTICE THIRD-PARTY | sed 's|  |  ./|' > SHA256SUMS`, [rel]).status, 0);
+  writeFileSync(join(vm, "vmlinux"), "kernel\n");
+  writeFileSync(join(vm, "vmlinux.config"), "CONFIG_SECURITY_LANDLOCK=y\n");
+  writeFileSync(join(vm, "vmlinux.tag"), `${tag}\n`);
+
+  const axis = join(dir, "axis");
+  mkdirSync(axis);
+  for (const f of ["axis", "axisd", "axis-seccomp-launcher", "axis-netns-helper"]) writeFileSync(join(axis, f), `#!/bin/sh\n# ${f}\n`, { mode: 0o755 });
+  writeFileSync(join(axis, "LICENSE"), "Apache-2.0\n");
+  writeFileSync(join(axis, "THIRD_PARTY_NOTICES.md"), "# AXIS third-party notices\n");
+
+  let n = 0;
+  const rootfs = (doc) => {
+    const img = image(join(dir, `img${n++}`), {
+      "var/lib/dpkg/status": stanza("bash", "5.2"),
+      "etc/os-release": "ID=ubuntu\n",
+      "usr/share/doc/bash/copyright": "bash: GPL-3+\n",
+      ...Object.fromEntries(Object.entries(doc).map(([f, v]) => [`usr/share/doc/axis/${f}`, v])),
+    });
+    copyFileSync(img, join(vm, "rootfs.ext4"));
+    assert.equal(bash('cd "$1" && sha256sum rootfs.ext4 > rootfs.ext4.sha256', [vm]).status, 0);
+  };
+  const out = join(dir, "out");
+  const pack = () => spawnSync("/bin/bash", [join(halo, "pack_release.sh"), "v0.1.0", axis, vm, out], { encoding: "utf8" });
+  return { axis, out, rootfs, pack };
+}
+
+const packs = e2fs !== skip ? e2fs : bash("command -v jq").status === 0 ? skip : "needs jq";
+
+test("pack_release.sh packs AXIS's LICENSE and THIRD_PARTY_NOTICES.md, and refuses an AXIS or a rootfs.ext4 without them", { skip: packs }, (t) => {
+  const dir = scratch(t);
+  const { axis, out, rootfs, pack } = packTree(dir);
+  const legal = { LICENSE: readFileSync(join(axis, "LICENSE"), "utf8"), "THIRD_PARTY_NOTICES.md": readFileSync(join(axis, "THIRD_PARTY_NOTICES.md"), "utf8") };
+  const tgz = join(out, "gas-v0.1.0-linux-x86_64.tar.gz");
+
+  rootfs(legal);
+  let r = pack();
+  assert.equal(r.status, 0, r.stderr);
+  for (const [f, text] of Object.entries(legal)) {
+    const got = bash('tar -xOzf "$1" "gas-v0.1.0/prebuilt/axis/$2"', [tgz, f]);
+    assert.equal(got.status, 0, got.stderr);
+    assert.equal(got.stdout, text, `prebuilt/axis/${f}`);
+    assert.match(bash('tar -xOzf "$1" gas-v0.1.0/prebuilt/SHA256SUMS', [tgz]).stdout, new RegExp(`  prebuilt/axis/${f.replace(".", "\\.")}$`, "m"));
+  }
+  rmSync(out, { recursive: true });
+
+  const refused = (why) => {
+    r = pack();
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, why);
+    assert.ok(!existsSync(tgz), "nothing packed");
+  };
+  rootfs({ LICENSE: legal.LICENSE });
+  refused(/rootfs\.ext4 does not carry \S+\/THIRD_PARTY_NOTICES\.md as \/usr\/share\/doc\/axis\/THIRD_PARTY_NOTICES\.md/);
+  rootfs({ ...legal, "THIRD_PARTY_NOTICES.md": "# another AXIS's notices\n" });
+  refused(/rootfs\.ext4 does not carry \S+\/THIRD_PARTY_NOTICES\.md/);
+  rootfs({ "THIRD_PARTY_NOTICES.md": legal["THIRD_PARTY_NOTICES.md"] });
+  refused(/rootfs\.ext4 does not carry \S+\/LICENSE as \/usr\/share\/doc\/axis\/LICENSE/);
+
+  rootfs(legal);
+  rmSync(join(axis, "THIRD_PARTY_NOTICES.md"));
+  refused(/missing \S+\/THIRD_PARTY_NOTICES\.md: the archive carries AXIS's licence and third-party notices/);
 });
