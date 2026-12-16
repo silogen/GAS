@@ -9,7 +9,9 @@ name: Release
 # and Firecracker built here (stack/platforms/halo/build_release.sh), so
 # install.sh compiles none of them. A vX.Y.Z tag runs the unit tests on its
 # commit, builds the archive twice and requires the same bytes, writes its SPDX
-# SBOM, installs it with get-gas.sh on a fresh runner, signs build provenance
+# SBOM (stack/platforms/halo/sbom.sh: with the guest's Ubuntu packages and
+# kernel), fetches the guest kernel's source, pinned by sha256 in versions.env,
+# as a release asset, installs it with get-gas.sh on a fresh runner, signs build provenance
 # for each file in SHA256SUMS into one bundle, gas-<tag>.sigstore.json (what
 # get-gas.sh verifies), and attaches them to
 # a draft release, which a maintainer reads and publishes. An existing release
@@ -49,6 +51,8 @@ on:
       - stack/platforms/halo/install_microvm.sh
       - stack/platforms/halo/prebuilt.sh
       - stack/platforms/halo/pack_release.sh
+      - stack/platforms/halo/crate_licenses.sh
+      - stack/platforms/halo/sbom.sh
       - stack/platforms/halo/setup.sh
       - stack/platforms/halo/versions.env
       - stack/isolation_sandbox/guest/**
@@ -168,7 +172,7 @@ jobs:
       - name: Build and pack, twice, to the same bytes (build_release.sh)
         run: bash stack/platforms/halo/build_release.sh "$VERSION" "$OUT"
 
-      - name: SBOM (Syft, SPDX)
+      - name: SBOM (Syft, SPDX; sbom.sh)
         run: |
           set -o pipefail
           syft_tgz="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
@@ -177,16 +181,24 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$syft_tgz" -C "$RUNNER_TEMP" syft
           mkdir "$RUNNER_TEMP/tree"
           tar -xzf "$OUT/gas-$VERSION-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/tree"
-          SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft" scan "dir:$RUNNER_TEMP/tree/gas-$VERSION" \
-            --source-name gas --source-version "$VERSION" -o "spdx-json=$OUT/gas-$VERSION-linux-x86_64.spdx.json"
-          jq -e '.packages | length > 0' "$OUT/gas-$VERSION-linux-x86_64.spdx.json" >/dev/null
+          bash stack/platforms/halo/sbom.sh "$RUNNER_TEMP/syft" "$RUNNER_TEMP/tree/gas-$VERSION" "$VERSION" \
+            "$OUT/gas-$VERSION-linux-x86_64.spdx.json"
+
+      # The archive's prebuilt/microvm/SOURCES names it. Its own artifact, so the
+      # install job does not download it.
+      - name: The guest kernel's source
+        run: |
+          source stack/platforms/halo/versions.env
+          source stack/platforms/halo/prebuilt.sh
+          kernel_source_fetch "$RUNNER_TEMP/kernel-source"
 
       - name: get-gas.sh and SHA256SUMS
         run: |
           install -m 0755 stack/platforms/halo/get-gas.sh "$OUT/get-gas.sh"
+          (cd "$RUNNER_TEMP/kernel-source" && sha256sum linux-*.tar.gz) >> "$OUT/SHA256SUMS"
           (cd "$OUT" && sha256sum get-gas.sh "gas-$VERSION-linux-x86_64.spdx.json" >> SHA256SUMS && LC_ALL=C sort -k2 -o SHA256SUMS SHA256SUMS)
           cat "$OUT/SHA256SUMS"
-          ls -l "$OUT"
+          ls -l "$OUT" "$RUNNER_TEMP/kernel-source"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -194,6 +206,13 @@ jobs:
           path: ${{ env.OUT }}
           retention-days: 7
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gas-linux-kernel-source
+          path: ${{ runner.temp }}/kernel-source
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
 
   # From the archive alone, on a runner that has never built anything: no
   # checkout, no Rust, no docker. A release that still needed either fails here.
@@ -335,6 +354,10 @@ jobs:
         with:
           name: gas-linux-bundle
           path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux-kernel-source
+          path: ${{ runner.temp }}/out
       - name: Draft release
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<EOF
@@ -348,6 +371,7 @@ jobs:
 
           Run \`get-gas.sh\` only once \`gh attestation verify\` passes it: it does not check itself. It downloads \`gas-$VERSION-linux-x86_64.tar.gz\`, checks it against \`SHA256SUMS\` and its build provenance (\`gh attestation verify\`), unpacks it to \`./gas-$VERSION\` and runs its \`install.sh\`.
           \`gas-$VERSION-linux-x86_64.spdx.json\` is its SBOM, and \`gas-$VERSION.sigstore.json\` the signed provenance of every file \`SHA256SUMS\` names.
+          \`linux-microvm-kernel-*.tar.gz\` is the source of the session microVM's kernel; \`prebuilt/microvm/SOURCES\` in the archive says where the source of everything in the guest is.
           AXIS, sandbox-helper, axis-channel and the session microVM's kernel, rootfs and Firecracker come built; Node, Claude Code and DefenseClaw install as from a clone.
 
           **Windows:** this tag's source, then \`stack\\platforms\\windows\\gas.cmd install\`, which downloads the \`windows-v*\` release its \`artifacts.json\` pins.
@@ -394,6 +418,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gas-linux-bundle
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gas-linux-kernel-source
           path: ${{ runner.temp }}/out
       - name: Nightly prerelease
         run: |

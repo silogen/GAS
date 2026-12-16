@@ -16,7 +16,10 @@ name: Windows release
 #   commit's sandbox sources and its AXIS (prebuilt.sh's microvm_inputs, as
 #   install.sh checks a release's rootfs), so the guest speaks this commit's
 #   sandbox protocol. When those sources change, LINUX_RELEASE must move to a
-#   release built from them.
+#   release built from them. It carries the legal files of what is in the
+#   image (the rootfs's packages and their copyright files, SOURCES, the
+#   crates' and AXIS's licences);
+# - linux-<GUEST_KERNEL_TAG>.tar.gz, the guest kernel's source, as SOURCES says.
 #
 # The host archive is reproducible: the same commit, Go version and openvmm.exe
 # give the same sha256 as stack/platforms/windows/pack_release.sh run anywhere
@@ -84,15 +87,18 @@ jobs:
           gh attestation verify "$d/$tgz" -R "$GITHUB_REPOSITORY" "${proof[@]}" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             "${source[@]}" --deny-self-hosted-runners
-          tar -xzf "$d/$tgz" -C "$d" "$pre/axis/axis" "$pre/microvm/vmlinux" "$pre/microvm/rootfs.ext4" \
-            "$pre/microvm/rootfs.ext4.sha256" "$pre/microvm/rootfs.inputs"
+          tar -xzf "$d/$tgz" -C "$d" "$pre/axis" "$pre/microvm/vmlinux" "$pre/microvm/vmlinux.config" "$pre/microvm/vmlinux.tag" \
+            "$pre/microvm/rootfs.ext4" "$pre/microvm/rootfs.ext4.sha256" "$pre/microvm/rootfs.inputs"
           (cd "$d/$pre/microvm" && sha256sum -c rootfs.ext4.sha256)
           source stack/platforms/halo/prebuilt.sh
           [ "$(microvm_inputs "$d/$pre/axis/axis" stack/isolation_sandbox)" = "$(cat "$d/$pre/microvm/rootfs.inputs")" ] \
             || { echo "::error::$LINUX_RELEASE's rootfs was not built from this commit's sandbox sources and AXIS; move LINUX_RELEASE to a release that was"; exit 1; }
-          mkdir "$RUNNER_TEMP/guest"
+          mkdir -p "$RUNNER_TEMP/guest/axis"
           mv "$d/$pre/microvm/vmlinux" "$RUNNER_TEMP/guest/vmlinux-6.18"
-          mv "$d/$pre/microvm/rootfs.ext4" "$RUNNER_TEMP/guest/rootfs.ext4"
+          mv "$d/$pre/microvm/"{rootfs.ext4,vmlinux.config,vmlinux.tag} "$RUNNER_TEMP/guest/"
+          for f in LICENSE THIRD_PARTY_NOTICES.md; do
+            [ ! -f "$d/$pre/axis/$f" ] || mv "$d/$pre/axis/$f" "$RUNNER_TEMP/guest/axis/"
+          done
           rm -rf "$d"
 
       - name: Pack the host tools and the guest image
@@ -101,7 +107,10 @@ jobs:
       - name: Attach to the release
         run: |
           out="$RUNNER_TEMP/out"
-          gh release upload "$TAG" "$out/gas-windows-host-$TAG.tar.gz" "$out/gas-guest-$TAG.tar.gz" "$out/SHA256SUMS" --clobber
+          source stack/platforms/halo/versions.env
+          source stack/platforms/halo/prebuilt.sh
+          gh release upload "$TAG" "$out/gas-windows-host-$TAG.tar.gz" "$out/gas-guest-$TAG.tar.gz" "$out/$(kernel_source_name)" \
+            "$out/SHA256SUMS" --clobber
           {
             echo '```'
             cat "$out/SHA256SUMS"
