@@ -44,14 +44,16 @@ export function carriedBy(taint, conversation = null) {
 
 /** What a later session is shown of one tainted session: its taint id, why,
  *  from which tools, how it reaches this session, the lease its changes to the
- *  work's files start from (`wrote_base`) and when they began (`wrote_at`),
- *  each null when not recorded, and its newest digests and evidence. */
+ *  work's files start from (`wrote_base`; with staging, the head's
+ *  `wrote_generation`) and when they began (`wrote_at`), each null when not
+ *  recorded, and its newest digests and evidence. */
 function source(session, taint, via) {
   return {
     session,
     carried_by: via,
     wrote_base: typeof taint.wrote_base === "string" && taint.wrote_base ? taint.wrote_base : null,
     wrote_at: Number.isFinite(taint.wrote_at) ? taint.wrote_at : null,
+    wrote_generation: Number.isSafeInteger(taint.wrote_generation) && taint.wrote_generation >= 0 ? taint.wrote_generation : null,
     taint_id: typeof taint.taint_id === "string" ? taint.taint_id : null,
     reasons: strings(taint.reasons),
     tools: strings(taint.tools),

@@ -130,7 +130,7 @@ run, and holds no secrets.
 | `GAS_E2E_DESK_USER` | every run | The desk user the journeys act as. |
 | `GAS_E2E_CATALOG` | every run | `interactive` or `production`: the catalog installed, whose promises `catalogs/<name>.env` states (below). Checked against `/etc/gas/catalog.json`. |
 | `GAS_E2E_MODEL_ROUTE` | every run | `local`, `router` or `frontier`, as `gateway.env` sets it. Checked there, and on every run against the tier each call took. |
-| `GAS_E2E_APPROVER` | J6, J10, J11's push; any journey under `production` | An account in `gas-approvers`. The journeys approve with `gas approve` as it, after a set delay. |
+| `GAS_E2E_APPROVER` | J6, J10, J11's push, J4's held cell; any journey under `production` | An account in `gas-approvers`. The journeys approve with `gas approve` as it, after a set delay. |
 | `GAS_E2E_PUSH_REPO`, `GAS_E2E_PUSH_REF` | J10, J11's push | The repository and branch the desk's Publish row is pinned to. |
 | `GAS_E2E_LEDGER` | optional | The ledger; the `linux` driver's default is `/var/lib/gas-broker/audit.db`. |
 | `GAS_E2E_STACK` | optional | The installed stack; the `linux` driver's default is `/opt/gas/stack`. |

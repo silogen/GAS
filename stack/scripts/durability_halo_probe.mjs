@@ -176,6 +176,8 @@ async function main() {
       GAS_SELECTOR: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",
+      // Turn 2 seeded from turn 1's lease; with staging, only a release moves the head.
+      GAS_TURN_STAGING: "off",
       ...extra,
     };
   }

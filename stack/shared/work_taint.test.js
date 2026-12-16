@@ -35,6 +35,7 @@ test("a session whose newest row is not cleared taints the work, and is shown wi
       carried_by: ["files", "conversation"],
       wrote_base: null,
       wrote_at: null,
+      wrote_generation: null,
       taint_id: "t-A",
       reasons: ["outside_source"],
       tools: ["mcp__qa__ask"],

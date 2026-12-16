@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "source": "enterprise-catalog",
   "note": "Authored alphabet. Envelope, approval, project, and egress live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. Publish is remote push, not a fourth envelope. SWE-bench flask-5014 is one lease, not these labels.",
   "rows": [

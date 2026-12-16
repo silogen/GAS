@@ -11,7 +11,9 @@
 // generation. A generation is never changed once written: its manifest is
 // kept under generations/, and the head moves by one rename of state.json,
 // so a release that fails leaves the head as it was, and a pull reads the
-// generation it was shown, by content, whatever was released meanwhile.
+// generation it was shown, by content, whatever was released meanwhile. An
+// approver clearing a taint is shown what the head changed since the
+// generation the taint's writes started from (generationFiles).
 //
 // A staging is one turn's copy: the head's manifest it started from (base,
 // base_generation) and its own (files). Content lives once, by sha256, under
@@ -42,9 +44,19 @@
 // of its paths changed there too (conflict). An approved landing clears the
 // mark.
 //
+// Hold: an approver may put the work's releases on hold (hold.json). It is
+// written under the release lock, so once hold returns, every release takes
+// it into account: each needs an approver (needs_approval, with the hold),
+// and an approved one lands only when it was approved under that same hold
+// (approvedUnder, its hold_id), else it is held. Lifting the hold
+// (unhold) lands nothing by itself.
+//
 // Attribution: every commit and restore has an id, and the staging and the
 // head keep, for each path, the id of the commit that last wrote it (wrote;
-// null for what the head started with).
+// null for what the head started with). The staging also keeps the lease
+// that made each of its commits (committed_by), and for a restore the lease
+// whose backup it put back (restored_from), so stagedBy names the leases
+// whose work a release would land.
 //
 // Diverged: the paths a pull kept the developer's own version of, with the
 // head's version it kept them over, until the head's version changes.
@@ -60,6 +72,7 @@
 //   <root>/<work>/leases/<lease>.json           what each lease's copy was brought up to
 //   <root>/<work>/backups/<id>.json             a refused commit's or an undone call's versions
 //   <root>/<work>/diverged.json                 the paths pulls kept the developer's version of
+//   <root>/<work>/hold.json                     an approver's hold on the work's releases
 //   <root>/<work>/objects/<xx>/<sha256>         content
 // A lock directory serializes releases between gateways sharing the work.
 
@@ -105,9 +118,9 @@ const NO_GITIGNORE = parseGitignore(["target/", ".next/", ".gradle/", "coverage/
 /** The most of a .gitignore that is read. */
 const GITIGNORE_MAX_BYTES = 256 * 1024;
 
-/** GAS_TURN_STAGING=on. */
+/** GAS_TURN_STAGING: on unless it says off, so a mistyped value keeps the staging. */
 export function stagingOn(env = process.env) {
-  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() === "on";
+  return String(env.GAS_TURN_STAGING ?? "").trim().toLowerCase() !== "off";
 }
 
 /**
@@ -252,6 +265,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error(`not a generation: ${n}`);
     return join(base, "generations", `${n}.json`);
   };
+  const holdPath = join(base, "hold.json");
   const turnPath = (id) => {
     if (!ID.test(String(id))) throw new Error(`not a staging id: ${id}`);
     return join(base, "turns", `${id}.json`);
@@ -486,12 +500,29 @@ export function createStagingStore({ root, work, now = Date.now }) {
       parked: false,
       tainted: null,
       commits: 0,
+      committed_by: {},
       created_at: now(),
     });
   }
 
   function changes(state) {
     return changedPaths(state.base, state.files);
+  }
+
+  /** The leases whose commits a release of `state` would land, and the
+   *  changed paths no recorded commit of a lease accounts for. */
+  function stagedBy(state) {
+    const leases = new Set();
+    const unattributed = [];
+    for (const rel of changes(state)) {
+      const commit = state.wrote?.[rel];
+      const lease = state.committed_by?.[commit];
+      if (lease) leases.add(lease);
+      else unattributed.push(rel);
+      const source = state.restored_from?.[commit];
+      if (source) leases.add(source);
+    }
+    return { leases: [...leases].sort(), unattributed };
   }
 
   /** Bind each before/after pair to the commit that produced it. This is
@@ -636,7 +667,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of restored) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
+    const committed_by = { ...(state.committed_by ?? {}), [commitId]: lease };
+    const restored_from = { ...(state.restored_from ?? {}), [commitId]: b.lease_id ?? "unattributed" };
+    save({ ...state, files, wrote, committed_by, restored_from, rows: withRows(state, row, b.row), commits: state.commits + 1, tainted });
     return { restored, tainted: Boolean(tainted), commit_id: commitId, replaced: replaced(state, restored) };
   }
 
@@ -681,23 +714,40 @@ export function createStagingStore({ root, work, now = Date.now }) {
     const commitId = newCommitId();
     const wrote = { ...(state.wrote ?? {}) };
     for (const rel of paths) wrote[rel] = commitId;
-    save({ ...state, files, wrote, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
+    const committed_by = { ...(state.committed_by ?? {}), [commitId]: lease };
+    save({ ...state, files, wrote, committed_by, rows: withRows(state, row), commits: state.commits + 1, tainted: state.tainted ?? taint ?? null });
     track(lease, id, { ...after });
     return { committed: paths, commit_id: commitId, replaced: replaced(state, paths) };
   }
 
   /**
    * Release onto the head (see the top of this file). `taint`: the session's,
-   * when it is tainted. `approved`: the change set an approver approved.
-   * Released, it also gives `attribution`, each file's commit.
+   * when it is tainted. `approved`: the change set an approver approved;
+   * `approvedUnder`: the hold_id it was approved under by an approver, which
+   * it needs while the work is on hold. Released, it also gives
+   * `attribution`, each file's commit. `guard`, run under the lock on the
+   * staging this release would publish. It is asked before any other
+   * decision, and again once the head to publish is in hand, with nothing
+   * between that read and the publish. A reason ({ not_live, revoked })
+   * refuses it (lease_revoked) and publishes nothing: a revoke the ledger
+   * has before that second read refuses the release, and one it records
+   * after comes after the release.
    */
-  function release(id, { taint = null, approved = null } = {}) {
+  function release(id, { taint = null, approved = null, approvedUnder = null, guard = null } = {}) {
     return withLock(() => {
       const state = get(id);
       if (!state) return { outcome: "no_staging" };
+      const refusedNow = () => {
+        const refused = guard?.(state) ?? null;
+        return refused ? { outcome: "lease_revoked", ...refused, files: changes(state) } : null;
+      };
+      const early = refusedNow();
+      if (early) return early;
       const changed = changes(state);
       if (!changed.length) return { outcome: "nothing_to_release", generation: head()?.generation ?? null };
       const h = head();
+      const onHold = held();
+      if (approved && onHold && approvedUnder !== onHold.hold_id) return { outcome: "held", files: changed, generation: h.generation, held: onHold };
       const moved = h.generation !== state.base_generation ? changedPaths(state.base, h.files) : [];
       const conflicts = moved.filter((rel) => changed.includes(rel) && !sameFile(h.files[rel], state.files[rel]));
       if (approved && !sameChanges(state, approved)) return { outcome: "approval_stale", files: changed, generation: h.generation };
@@ -714,8 +764,8 @@ export function createStagingStore({ root, work, now = Date.now }) {
         save({ ...state, files, wrote, base: h.files, base_generation: h.generation });
         return { outcome: "stale_base", generation: h.generation, files: moved };
       }
-      if (!approved && (state.tainted || taint)) {
-        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted) };
+      if (!approved && (state.tainted || taint || onHold)) {
+        return { outcome: "needs_approval", files: changed, generation: h.generation, marked: Boolean(state.tainted), held: onHold };
       }
       // Approved after the head moved on: its changes land on the head as it is now.
       const files = { ...h.files };
@@ -728,6 +778,10 @@ export function createStagingStore({ root, work, now = Date.now }) {
       for (const [rel, f] of Object.entries(files)) {
         if (!hasObject(f.sha256)) return { outcome: "missing_content", files: [rel] };
       }
+      // The publication itself. The staging `guard` sees is the one whose
+      // changed paths are copied onto the head just below.
+      const atPublish = refusedNow();
+      if (atPublish) return atPublish;
       const generation = h.generation + 1;
       publish({
         ...h,
@@ -755,6 +809,34 @@ export function createStagingStore({ root, work, now = Date.now }) {
         attribution: changed.map((rel) => ({ path: rel, commit: headWrote[rel] })),
         ...(approved ? { cleared_mark: Boolean(state.tainted) } : {}),
       };
+    });
+  }
+
+  /** The approver's hold on this work's releases ({ hold_id, by, reason, session, at }), or null. */
+  function held() {
+    return readJson(holdPath);
+  }
+
+  /** Puts this work's releases on hold, under the release lock: once it
+   *  returns, no release lands unless approved under this hold. A work
+   *  already on hold keeps its hold. Returns { hold, already }. */
+  function hold({ hold_id, by = null, reason = null, session = null }) {
+    if (!ID.test(String(hold_id))) throw new Error(`not a hold id: ${hold_id}`);
+    return withLock(() => {
+      const had = held();
+      if (had) return { hold: had, already: true };
+      const record = { hold_id, by, reason, session, at: now() };
+      writeJson(holdPath, record);
+      return { hold: record, already: false };
+    });
+  }
+
+  /** Lifts the hold, under the release lock. Returns the hold it lifted, or null. */
+  function unhold() {
+    return withLock(() => {
+      const had = held();
+      if (had) rmSync(holdPath, { force: true });
+      return had;
     });
   }
 
@@ -823,6 +905,7 @@ export function createStagingStore({ root, work, now = Date.now }) {
     get,
     list,
     changes,
+    stagedBy,
     releaseChanges,
     tracked,
     track,
@@ -836,6 +919,9 @@ export function createStagingStore({ root, work, now = Date.now }) {
     backups,
     restore,
     release,
+    held,
+    hold,
+    unhold,
     markDiverged,
     diverged,
     park,

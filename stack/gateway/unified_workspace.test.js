@@ -123,6 +123,8 @@ async function fixture(extra = {}) {
     GAS_SELECTOR: "keyword",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
+    // The head pointer's hand-off from turn to turn; with staging, only a release moves the head.
+    GAS_TURN_STAGING: "off",
     ...extra,
   };
   const events = (name) => {

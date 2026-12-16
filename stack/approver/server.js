@@ -39,16 +39,17 @@
 //      catalog rows' approver) and held_by (row, envelope, confirm, other: what
 //      held the turn), which decide whether their requester may approve them.
 //   -> {op:"request", approval:{approval_id, kind:"release", session, turn, release:{staging_id, by,
-//       from_session, from_turn, base_generation, generation, marked, rows}, approver_rule, changes,
+//       from_session, from_turn, base_generation, generation, marked, rows, held}, approver_rule, changes,
 //       requester, taint}}
 //      GAS_TURN_STAGING=on: a staging's release onto the work's head, held
-//      because the staging is marked or the session is tainted
-//      (gateway/staging_plane.js). changes is the staging's changes to the
-//      head it started from, at least one file, with their pages after it,
-//      as for a held turn; approving it takes their digest. rows are the
-//      catalog rows whose leases committed into it, and approver_rule the
-//      narrowest of theirs. The requester's to approve by that digest, under
-//      production unless approver_rule is approvers; it clears no taint.
+//      because the staging is marked, the session is tainted or an approver
+//      holds the work's releases (held; gateway/staging_plane.js). changes
+//      is the staging's changes to the head it started from, at least one
+//      file, with their pages after it, as for a held turn; approving it
+//      takes their digest. rows are the catalog rows whose leases committed
+//      into it, and approver_rule the narrowest of theirs. The requester's to
+//      approve by that digest unless held, and under production unless
+//      approver_rule is approvers; it clears no taint.
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
 //   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
 //       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
@@ -77,6 +78,11 @@
 //      revoked; no_work: it has the session, but no turn yet, so nothing to stop.
 //   -> {op:"applied", approval_id, clear_taint:{cleared, why}}
 //      what the gateway did with a decision's clear_taint: cleared, or not and why.
+//   <- {type:"hold"|"unhold", hold_id, session, approver, approver_uid, approver_source, reason, at}
+//   -> {op:"holding", hold_id, held, applied, outcome, no_work?}
+//      whether this gateway had the session, and whether the hold took or
+//      was lifted (outcome held | already_held | unheld | not_held), said
+//      only once its staging store has written it.
 // Admin protocol (approver: the client's name, used only without readPeer):
 //   -> {op:"list"}                                   <- {type:"list_item", approval} per held request
 //                                                       (plans and changes' diffs clipped, no digest), then {type:"list_end", count}
@@ -101,6 +107,16 @@
 //      error: no_work when one has the session with no work yet, no_session
 //      when they all answered, unanswered when some did not. The log records
 //      the stop when it is sent, and stop_outcome once it is answered.
+//   -> {op:"hold", session, approver?, reason}   -> {op:"unhold", session, approver?, reason}
+//                         <- {type:"ok", session, outcome, gateways, answered, applied}
+//                          | {type:"error", error, hold:{result, gateways, answered, applied}}
+//      GAS_TURN_STAGING=on: hold sends every release of the session's work
+//      to an approver while the agent keeps working; unhold lifts it. Both
+//      need a written reason. A hold is answered as a stop is, once a
+//      gateway says the hold took; only then are the session's pending
+//      releases asked before it denied (they could no longer land). A hold
+//      no gateway confirmed denies nothing. Releases asked under a hold stay
+//      pending when it is lifted.
 // clear_taint, on a tainted held turn or plan, also lifts the session's taint
 // until the next result that taints; it needs a written reason, which goes to
 // the gateway's ledger and this log. The approve is answered once the gateway
@@ -139,7 +155,7 @@ import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
-const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop"]);
+const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release"]);
 const SERVICE_ID_RE = /^[a-z0-9-]{1,64}$/;
 const SERVICE_ENV = 16;
@@ -166,6 +182,7 @@ export const SELF_REFUSALS = Object.freeze({
   floor_publish:
     "it is held work that leaves this host (a push, a mail), and not all of it is a push to a repository its catalog row names, so someone other than you approves it",
   tainted: "the session has seen untrusted content, so its plan needs an approver",
+  session_held: "an approver put this work's releases on hold, so this release is an approver's to decide",
 });
 
 // What a catalog row holds by itself: its require_approval, or a WriteCapable
@@ -187,9 +204,13 @@ export function selfApprovable(approval, limit, profile = "production") {
   const rule = approval?.approver_rule ?? null;
   // A held release is approved on the exact change to the head, by its
   // digest: that is the developer's to read and decide, tainted or not,
-  // whatever the admin's limit; under production, not when a row that
-  // committed into it says approver: approvers.
-  if (kind === "release") return rule === "approvers" && profile !== "dev" ? "row_approvers" : null;
+  // whatever the admin's limit; not while an approver holds the work's
+  // releases, nor, under production, when a row that committed into it says
+  // approver: approvers.
+  if (kind === "release") {
+    if (approval.release?.held) return "session_held";
+    return rule === "approvers" && profile !== "dev" ? "row_approvers" : null;
+  }
   if (kind !== "plan" && !((kind === "turn" || kind === "pull_request") && rule === "self")) return "not_a_plan";
   if (!SELF_APPROVE.includes(limit) || limit === "off") return "self_approve_off";
   if (rule !== null && rule !== "self") return "row_approvers";
@@ -329,6 +350,8 @@ function changesOf(c) {
   return {
     base_lease_id: str(c.base_lease_id, 64),
     head_lease_id: str(c.head_lease_id, 64),
+    base_generation: Number.isSafeInteger(c.base_generation) && c.base_generation >= 0 ? c.base_generation : null,
+    head_generation: Number.isSafeInteger(c.head_generation) && c.head_generation >= 0 ? c.head_generation : null,
     digest: c.digest,
     counts: { added: count(c.counts?.added), modified: count(c.counts?.modified), deleted: count(c.counts?.deleted) },
     files: (Array.isArray(c.files) ? c.files : []).slice(0, 64).map((f) => fileOf(f, 256)),
@@ -400,6 +423,7 @@ function releaseOf(r) {
     generation: gen(r.generation),
     marked: r.marked === true,
     rows: strs(r.rows, 64, 32),
+    held: r.held === true,
   };
 }
 
@@ -463,6 +487,7 @@ export async function startApprover({
   const pending = new Map();
   const awaitingClear = new Map();
   const awaitingStop = new Map();
+  const awaitingHold = new Map();
   const gatewayConns = new Set();
   // Requester connections that asked to watch, each with whom the kernel named.
   const watchers = new Set();
@@ -660,6 +685,66 @@ export async function startApprover({
     s.reply({ type: "error", error: `${error}${silent}`, stop: outcome });
   }
 
+  // A hold or unhold is confirmed only by a gateway that says it applied it,
+  // which it says once its staging store has written it; as a stop otherwise.
+  // `applied` runs once one has, before the reply.
+  function collectHold(hold, conns, reply, applied = () => {}) {
+    const s = { hold, gateways: conns.length, waiting: new Set(conns), answers: [], reply, applied, timer: null };
+    awaitingHold.set(hold.hold_id, s);
+    if (!conns.length) return endHold(hold.hold_id);
+    s.timer = setTimeout(() => endHold(hold.hold_id), stopReportS * 1000);
+    s.timer.unref?.();
+  }
+
+  function holdAnswered(id, socket, report) {
+    const s = awaitingHold.get(id);
+    if (!s || !s.waiting.delete(socket)) return;
+    s.answers.push({
+      held: report?.held === true,
+      applied: report?.held === true && report?.applied === true,
+      outcome: str(report?.outcome, 32),
+      no_work: report?.held !== true && report?.no_work === true,
+    });
+    if (!s.waiting.size) endHold(id);
+  }
+
+  function holdUnanswered(socket) {
+    for (const [id, s] of awaitingHold) if (s.waiting.delete(socket) && !s.waiting.size) endHold(id);
+  }
+
+  function endHold(id) {
+    const s = awaitingHold.get(id);
+    if (!s) return;
+    clearTimeout(s.timer);
+    awaitingHold.delete(id);
+    const applied = s.answers.filter((a) => a.applied);
+    const had = s.answers.filter((a) => a.held);
+    const unanswered = s.gateways - s.answers.length;
+    const noWork = s.answers.some((a) => a.no_work);
+    const outcome = {
+      result: applied.length ? (applied[0].outcome ?? s.hold.type) : had.length ? (had[0].outcome ?? "not_applied") : noWork ? "no_work" : unanswered ? "unanswered" : "no_session",
+      gateways: s.gateways,
+      answered: s.answers.length,
+      applied: applied.length,
+    };
+    const { session, hold_id, type } = s.hold;
+    record({ type: `${type}_outcome`, hold_id, session, outcome });
+    const { result, ...counts } = outcome;
+    if (applied.length) {
+      s.applied();
+      return s.reply({ type: "ok", session, outcome: result, ...counts });
+    }
+    const silent = unanswered ? ` (${unanswered} of ${s.gateways} gateway connection(s) did not answer within ${stopReportS}s)` : "";
+    const error =
+      {
+        no_work: `session ${session} has no work yet, so it has no releases to ${type}`,
+        unanswered: `no gateway confirmed the ${type} of session ${session}`,
+        no_session: `no gateway has session ${session}`,
+        staging_off: `session ${session}'s gateway does not stage releases (GAS_TURN_STAGING), so there is nothing to ${type}`,
+      }[result] ?? `session ${session}'s gateway did not apply the ${type} (${result})`;
+    s.reply({ type: "error", error: `${error}${silent}`, hold: outcome });
+  }
+
   async function approve(id, who, reason, clearTaint, reply) {
     const p = pending.get(id);
     if (!recordApproval || !brokerAuthorizes(p?.approval)) return decide(id, "approved", who, reason, clearTaint, reply);
@@ -778,6 +863,10 @@ export async function startApprover({
     }
     if (msg?.op === "stopped") {
       stopAnswered(str(msg.stop_id, 64), socket, msg);
+      return;
+    }
+    if (msg?.op === "holding") {
+      holdAnswered(str(msg.hold_id, 64), socket, msg);
       return;
     }
     if (msg?.op === "changes_page") {
@@ -1064,6 +1153,39 @@ export async function startApprover({
         collectStop(stop, [...gatewayConns].filter((c) => send(c, stop)), (out) => send(socket, out));
         return;
       }
+      case "hold":
+      case "unhold": {
+        const session = str(msg.session);
+        const who = approverOf(msg, peer);
+        if (who.error) return send(socket, { type: "error", error: who.error });
+        if (!session) return send(socket, { type: "error", error: `${msg.op} needs session and approver` });
+        const reason = str(msg.reason, 500)?.trim() ?? "";
+        if (reason.length < MIN_CLEAR_REASON) {
+          return send(socket, { type: "error", error: `a ${msg.op} needs a written reason (at least ${MIN_CLEAR_REASON} characters)` });
+        }
+        // Asked before the hold, they can no longer land once a gateway holds
+        // the work: an approver asks again under it. A hold no gateway
+        // confirmed changes nothing, so it denies nothing.
+        const denyAskedBefore = () => {
+          if (msg.op !== "hold") return;
+          for (const [id, p] of [...pending]) {
+            if (p.approval.session === session && p.approval.kind === "release" && !p.approval.release?.held) decide(id, "denied", who, "held");
+          }
+        };
+        const hold = {
+          type: msg.op,
+          hold_id: randomUUID(),
+          session,
+          approver: who.name,
+          approver_uid: who.uid,
+          approver_source: who.source,
+          reason,
+          at: now() / 1000,
+        };
+        record(hold);
+        collectHold(hold, [...gatewayConns].filter((c) => send(c, hold)), (out) => send(socket, out), denyAskedBefore);
+        return;
+      }
       default:
         send(socket, { type: "error", error: "unknown op" });
     }
@@ -1152,6 +1274,7 @@ export async function startApprover({
         if (a.socket === socket) applied(id, { cleared: null, why: "the gateway's connection closed before it said whether it cleared the taint" });
       }
       stopUnanswered(socket);
+      holdUnanswered(socket);
     });
     readLines(socket, (msg) => onGatewayRequest(socket, msg));
   });
@@ -1199,6 +1322,8 @@ export async function startApprover({
         awaitingClear.clear();
         for (const s of awaitingStop.values()) clearTimeout(s.timer);
         awaitingStop.clear();
+        for (const s of awaitingHold.values()) clearTimeout(s.timer);
+        awaitingHold.clear();
       }),
   };
 }

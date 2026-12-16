@@ -17,6 +17,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, r
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -25,6 +26,7 @@ import { randomUUID } from "node:crypto";
 import { createUnifiedGateway } from "./unified_server.js";
 import { STAGING_APPLY_SCRIPT, stagingApplySpec } from "./staging_plane.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
+import { pullInto, readFrames } from "../shared/project_tree.js";
 import { selfApprovable, startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 
@@ -128,7 +130,8 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     GPU_TELEMETRY: "off",
     GATEWAY_MCP_TOKEN: "test-token",
-    ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+    // "default" leaves GAS_TURN_STAGING unset, which the gateway reads as on.
+    ...(staging === "default" ? {} : { GAS_TURN_STAGING: staging ? "on" : "off" }),
     ...(sandbox ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...(approver ? { APPROVER_GATEWAY_SOCKET: sockets.gateway } : {}),
   };
@@ -171,7 +174,7 @@ async function world(fn, { staging = true, sandbox = true, catalog = CATALOG, ap
 
 const leaseOf = (gw, label) => gw.identity.catalogAdmit.authorities.find((a) => a.label === label)?.lease_id;
 
-test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
+test("staging, on or left at its default, does not start under a catalog below schema_version 3, or none, in dev too; off, it does", async () => {
   const dir = await mkdtemp(join(tmpdir(), "uni-staging-gate-"));
   try {
     const env = (catalog, staging) => {
@@ -186,25 +189,29 @@ test("GAS_TURN_STAGING=on does not start under a catalog below schema_version 3,
         AXIS_USER: "alice",
         AXIS_CATALOG: path,
         GATEWAY_MCP_TOKEN: "test-token",
-        ...(staging ? { GAS_TURN_STAGING: "on" } : {}),
+        ...(staging === undefined ? {} : { GAS_TURN_STAGING: staging }),
       };
     };
     const exec = async () => run("read nothing", dir);
     const { schema_version: _v, ...v1 } = CATALOG;
     for (const [why, catalog, at] of [["version 2", { ...CATALOG, schema_version: 2 }, 2], ["no schema_version", v1, 1]]) {
-      assert.throws(
-        () => createUnifiedGateway({ env: env(catalog, true), exec }),
-        new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
-        why,
-      );
-      const off = createUnifiedGateway({ env: env(catalog, false), exec });
+      for (const staging of ["on", undefined]) {
+        assert.throws(
+          () => createUnifiedGateway({ env: env(catalog, staging), exec }),
+          new RegExp(`GAS_TURN_STAGING=on needs a catalog at schema_version 3, not ${at}: a GAS that reads schema_version ${at} ignores a row's project`),
+          `${why}, staging ${staging ?? "left at its default"}`,
+        );
+      }
+      const off = createUnifiedGateway({ env: env(catalog, "off"), exec });
       assert.ok(!off.projectDoor.staging, `${why}: staging off starts`);
       await off.close();
     }
-    assert.throws(() => createUnifiedGateway({ env: env(null, true), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
-    const on = createUnifiedGateway({ env: env(CATALOG, true), exec });
-    assert.ok(on.projectDoor.staging, "at version 3 it starts");
-    await on.close();
+    assert.throws(() => createUnifiedGateway({ env: env(null, "on"), exec }), /GAS_TURN_STAGING=on needs a catalog: a row's project decides/);
+    for (const staging of ["on", undefined]) {
+      const on = createUnifiedGateway({ env: env(CATALOG, staging), exec });
+      assert.ok(on.projectDoor.staging, `at version 3 it starts, staging ${staging ?? "left at its default"}`);
+      await on.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -316,6 +323,65 @@ test("host AXIS: once the work is revoked, the agent's release is refused and th
     assert.deepEqual(events("axis.staging.release_refused").map((e) => [e.by, e.reason]), [["agent", "lease_revoked"]]);
     assert.deepEqual(events("axis.staging.release"), []);
   }, { sandbox: false });
+});
+
+/** The developer's checkout, pulled from the staged head the way a pull does. */
+async function pullCheckout(gw, checkout) {
+  const head = await gw.projectDoor.manifest();
+  return pullInto({
+    checkout,
+    remote: head.files,
+    baseline: {},
+    fetch: async (rels, onFile, onGone) => {
+      const frames = new PassThrough();
+      const writing = gw.projectDoor.send(rels, frames, { generation: head.generation }).then(() => frames.end());
+      await readFrames(frames, { onFile, onGone });
+      await writing;
+    },
+  });
+}
+
+test("GAS_TURN_STAGING left unset: a write reaches the checkout only through a release, and a held release only once an approver approves it", async () => {
+  await world(async ({ gw, call, env }) => {
+    assert.equal(Object.hasOwn(env, "GAS_TURN_STAGING"), false);
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    assert.match(await call("run", { command: "write a.txt from dev", authority: "Development" }), /committed 1 file/);
+    const early = join(env.AXIS_WORKSPACE, "checkout-early");
+    mkdirSync(early);
+    assert.equal((await gw.projectDoor.manifest()).files["a.txt"], undefined, "the head does not have it yet");
+    assert.deepEqual((await pullCheckout(gw, early)).written, []);
+
+    assert.match(await call("release"), /^released: 1 file/);
+    const checkout = join(env.AXIS_WORKSPACE, "checkout");
+    mkdirSync(checkout);
+    const landed = await pullCheckout(gw, checkout);
+    assert.deepEqual(landed.written, ["a.txt"]);
+    assert.equal(readFileSync(join(checkout, "a.txt"), "utf8"), "from dev\n");
+  }, { sandbox: false, staging: "default" });
+
+  await world(async ({ gw, call, env, admin }) => {
+    assert.equal(Object.hasOwn(env, "GAS_TURN_STAGING"), false);
+    await gw.classifyRequest(newTurn("fix the bug and run the tests"));
+    const held = await admin({ op: "hold", session: env.AXIS_SESSION, reason: "suspected exfiltration" });
+    assert.equal(held.outcome, "held");
+    assert.match(await call("run", { command: "write a.txt from dev", authority: "Development" }), /committed 1 file/);
+    const waiting = await call("release");
+    assert.match(waiting, /^awaiting_approval:/);
+    const early = join(env.AXIS_WORKSPACE, "checkout-held");
+    mkdirSync(early);
+    assert.equal((await gw.projectDoor.manifest()).files["a.txt"], undefined);
+    assert.deepEqual((await pullCheckout(gw, early)).written, []);
+
+    const id = /approval ([0-9a-f-]+)/.exec(waiting)[1];
+    const shown = (await admin({ op: "show", approval_id: id })).approval;
+    assert.equal((await admin({ op: "approve", approval_id: id, plan_digest: shown.changes.digest })).type, "ok");
+    await gw.approvalsSettled();
+    const checkout = join(env.AXIS_WORKSPACE, "checkout");
+    mkdirSync(checkout);
+    const landed = await pullCheckout(gw, checkout);
+    assert.deepEqual(landed.written, ["a.txt"]);
+    assert.equal(readFileSync(join(checkout, "a.txt"), "utf8"), "from dev\n");
+  }, { sandbox: false, staging: "default", approver: true });
 });
 
 test("host AXIS: a local row's write is undone and kept; restore puts it in under the publish row, and release lands it", async () => {

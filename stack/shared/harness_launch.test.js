@@ -36,7 +36,10 @@ const GATING = join(STACK, "scripts", "tool_gating.env.sh");
 
 // What every launch allows from the gateway besides its openings: run, and
 // web_fetch and the file tools that tool_gating.env.sh always adds.
-const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__open_pull_request,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+// The staging's tools, served unless GAS_TURN_STAGING says off.
+const STAGING_TOOLS = "mcp__axis__release,mcp__axis__adopt,mcp__axis__restore";
+const UNSTAGED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__open_pull_request,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
+const SERVED = `${UNSTAGED},${STAGING_TOOLS}`;
 // The gateway's tools GAS's prompt names: the defaults, whatever this process has set.
 const DEFAULT_TOOLS = { GAS_FILE_TOOLS: "", GAS_REGISTRY_HOP: "", GAS_MCP_SERVER_NAME: "", SANDBOX_SOCKET: "", SANDBOX_PROFILE: "" };
 const FILE_TOOL_NAMES = { read: "mcp__axis__read", write: "mcp__axis__write", edit: "mcp__axis__edit", glob: "mcp__axis__glob", grep: "mcp__axis__grep" };
@@ -277,14 +280,18 @@ test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only the g
   assert.deepEqual(r.stdout.trim().split("\n"), [SERVED, "--bare"]);
 });
 
-test("tool_gating.env.sh: GAS_TURN_STAGING=on allows release, adopt and restore, which the gateway then serves", { skip: !haveBash && "no bash" }, () => {
+test("tool_gating.env.sh: GAS_TURN_STAGING, on unless it says off, allows release, adopt and restore, which the gateway then serves", { skip: !haveBash && "no bash" }, () => {
   const probe = 'printf "%s\\n" "$AXIS_ALLOWED_TOOLS"';
-  const off = gating(probe);
-  assert.equal(off.status, 0, off.stderr);
-  assert.equal(off.stdout.trim(), SERVED);
-  const on = gating(probe, { GAS_TURN_STAGING: "on" });
-  assert.equal(on.status, 0, on.stderr);
-  assert.equal(on.stdout.trim(), `${SERVED},mcp__axis__release,mcp__axis__adopt,mcp__axis__restore`);
+  for (const v of [undefined, "on", "yes"]) {
+    const on = gating(probe, v === undefined ? {} : { GAS_TURN_STAGING: v });
+    assert.equal(on.status, 0, on.stderr);
+    assert.equal(on.stdout.trim(), SERVED, `GAS_TURN_STAGING=${v}`);
+  }
+  for (const v of ["off", " OFF "]) {
+    const off = gating(probe, { GAS_TURN_STAGING: v });
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(off.stdout.trim(), UNSTAGED, `GAS_TURN_STAGING=${v}`);
+  }
   const again = gating(probe, { GAS_TURN_STAGING: "on", AXIS_ALLOWED_TOOLS: "mcp__axis__run,mcp__axis__release" });
   assert.equal(again.stdout.trim().split(",").filter((t) => t === "mcp__axis__release").length, 1, "listed once");
 });

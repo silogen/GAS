@@ -216,6 +216,25 @@ e2e_route_matches() {
   esac || { echo "route.tiers=$tiers route.decisions=$decisions (want $GAS_E2E_MODEL_ROUTE)"; return 1; }
 }
 
+# Whether the desk's gateway stages turns: GAS_TURN_STAGING is on unless it is
+# off (stack/README.md, GAS_TURN_STAGING), so an omitted setting stages.
+e2e_staging_on() {
+  [ "$(desk_gateway_value GAS_TURN_STAGING | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" != off ]
+}
+
+# The live session's id, from `gas status` as the desk user.
+e2e_session_id() {
+  desk_as_dev gas status 2> /dev/null | python3 -c '
+import json, sys
+t = sys.stdin.read()
+try:
+    d = json.loads(t.split("\nsession:\n", 1)[1].split("\nwork:", 1)[0])
+except (IndexError, ValueError):
+    sys.exit(1)
+s = d.get("session")
+sys.exit(1) if not isinstance(s, str) or not s else print(s)'
+}
+
 # Sets the gateway setting KEY to VALUE for this run; the desk driver puts
 # back what was there at cleanup. Values are never printed.
 e2e_gateway_env() { # KEY VALUE
