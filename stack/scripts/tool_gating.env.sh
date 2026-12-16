@@ -420,7 +420,8 @@ axis_guest_launch() {
   AXIS_GUEST_APPEND="" AXIS_GUEST_SESSION="" AXIS_GUEST_TIMEOUT=""
   AXIS_GUEST_ISOLATION=(--bare)
   if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] || [ "$AXIS_HARNESS_PROMPT" != minimal ] || axis_skills_on; then
-    if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
+    # Memory and project skills alike pin the work's commit in its conversation.
+    if { [ "${GAS_PROJECT_MEMORY:-off}" = on ] || [ "${GAS_DEVELOPER_SKILLS:-off}" = on ]; } && [ "${GAS_CONVERSATION:-on}" != off ]; then
       plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
         echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
         return 2

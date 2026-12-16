@@ -108,6 +108,12 @@
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
+# --env GAS_DEVELOPER_SKILLS=on gives the session microVM helper
+# backend.developer_skills, so a launch that lists the developer's own skills
+# finds them packed at /skills/.developer. The default harness still lists
+# none (default_harness in service_env.sh). With off or unset, preflight
+# refuses a retained custom harness launch that still lists developer skills.
+#
 # --catalog says what work runs without an approver. interactive
 # (catalog/interactive.catalog.json), the default of a fresh install, is the
 # developer desk's: reading, changing, building and testing code in the
@@ -909,11 +915,11 @@ if selector_is_llm; then
     [ -z "$why" ] || die "the gateway would take the selector's answers from $why: run Lemonade under its own system account, or give --env AXIS_SELECTOR_UID=<that account's uid>"
   fi
 fi
-# The gateway refuses to start without what its harness mode needs: ask it
-# now, whatever --profile, so a refusal changes nothing.
+# Check the planned harness and the helper setting together, whatever
+# --profile, before touching the installed services.
 harness_check="$(mktemp)"
 gateway_env "" "" "" > "$harness_check"
-if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check" "--helper-developer-skills=$(developer_skills_mode)")"; then
   rm -f "$harness_check"
   die "the gateway would refuse to start: ${reasons//$'\n'/; }"
 fi
@@ -1273,7 +1279,7 @@ cat > "$ETC/sandbox-helper.json" <<EOF
   "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
   "profile": "high_assurance",$harness_json
-  "backend": {$harness_backend
+  "backend": {$harness_backend$(helper_developer_skills_json)
     "kind": "firecracker",
     "firecracker_bin": "$OPT/microvm/firecracker",
     "kernel": "$OPT/microvm/vmlinux",

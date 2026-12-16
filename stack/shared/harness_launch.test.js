@@ -6,8 +6,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,7 @@ import {
 } from "./harness_launch.js";
 import { GAS_PROMPT_VERSION, gasSystemPrompt } from "./harness_prompt.js";
 import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
+import { digestFile } from "./policy_digest.js";
 import { pinPath, readPin } from "./project_memory.js";
 import { toolSurface } from "../scripts/harness_openings_redteam.mjs";
 import { fileToolsRunnable } from "../gateway/tool_plane/file_tools.js";
@@ -260,6 +262,19 @@ test("the developer's skills: the record keeps each skill's known fields, admiss
   assert.equal(developerSkillsTaint({ developer_skills: { ...out, skills: out.skills.slice(1) } }), null, "personal skills alone, allowlisted by digest");
   assert.equal(developerSkillsTaint({ developer_skills: { ...out, state: "refused" } }), null);
   assert.equal(developerSkillsTaint(null), null);
+
+  const padded = cleanHarnessLaunch({
+    developer_skills: {
+      ...out,
+      skills: [
+        ...Array.from({ length: 80 }, (_, i) => ({ name: `a${String(i).padStart(2, "0")}`, source: "project", state: "refused", reason: "no_skill_md" })),
+        { name: "z", source: "project", state: "loaded", digest, files: 1 },
+      ],
+    },
+  }).developer_skills;
+  assert.equal(padded.skills.length, 64, "the record stays bounded");
+  assert.deepEqual(padded.skills.at(-1), { name: "z", source: "project", state: "loaded", digest, files: 1 }, "refused folders do not push a loaded skill out");
+  assert.ok(developerSkillsTaint({ developer_skills: padded }), "so the project skill still taints");
 });
 
 // tool_gating.env.sh in bash, as the launchers source it. A bash that does not
@@ -455,6 +470,31 @@ test("tool_gating.env.sh: GAS's skills come flag by flag; an unknown GAS_HARNESS
   assert.match(bad.stderr, /must be minimal, native or gas/);
 });
 
+test("tool_gating.env.sh: a guest launch with developer skills plans its conversation, memory or not, so the work keeps its commit", { skip: !haveBash && "no bash" }, () => {
+  const stubs = mkdtempSync(join(tmpdir(), "gas-gating-guest-"));
+  try {
+    writeFileSync(join(stubs, "work_conversation.mjs"), "console.log(\"CLAUDE_CONFIG_DIR=/conv/dir; GAS_HARNESS_CONVERSATION_ID=conv-1\");\n");
+    writeFileSync(join(stubs, "harness_launch.mjs"), "");
+    const guest = (env) =>
+      gating(`_AXIS_SCRIPTS="$STUBS"; axis_guest_launch || exit 9; printf "%s" "$AXIS_GUEST_SESSION"`, {
+        GAS_HARNESS_TOOLS: "none",
+        GAS_HARNESS_PROMPT: "minimal",
+        STUBS: stubs.replace(/\\/g, "/"),
+        ...env,
+      });
+    for (const env of [{ GAS_DEVELOPER_SKILLS: "on" }, { GAS_PROJECT_MEMORY: "on" }]) {
+      const r = guest(env);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "conv-1", JSON.stringify(env));
+    }
+    const off = guest({ GAS_DEVELOPER_SKILLS: "on", GAS_CONVERSATION: "off" });
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(off.stdout, "", "GAS_CONVERSATION=off still skips it");
+  } finally {
+    rmSync(stubs, { recursive: true, force: true });
+  }
+});
+
 test("tool_gating.env.sh: an unknown GAS_HARNESS_TOOLS fails the launch, and adding twice adds once", { skip: !haveBash && "no bash" }, () => {
   const bad = gating("axis_isolation_flags; echo rc=$?", { GAS_HARNESS_TOOLS: "Bash" });
   assert.match(bad.stdout, /rc=2/);
@@ -470,7 +510,10 @@ function repoWith(files) {
   git("init", "-q");
   git("config", "user.email", "t@example.invalid");
   git("config", "user.name", "t");
-  for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, path), text);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
   git("add", "-A");
   git("commit", "-q", "-m", "base");
   return dir;
@@ -731,6 +774,63 @@ test("harness_launch.mjs: planning through the stdio connector stops the launch"
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("harness_launch.mjs: project skills nobody named stop a stdio launch; the named commit, or the unified gateway, goes on", { skip: process.platform === "win32" && "developer skills are POSIX only" }, async (t) => {
+  const repo = repoWith({ ".claude/skills/proj/SKILL.md": "---\nname: proj\ndescription: Says hello.\n---\n\nSteps.\n" });
+  const head = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"]).toString("utf8").trim();
+  const dc = await standInDefenseClaw(() => ({ action: "allow", severity: "NONE" }));
+  const work = mkdtempSync(join(tmpdir(), "gas-launch-devskills-"));
+  const helper = createSocketServer((socket) => {
+    socket.once("data", () =>
+      socket.end(`${JSON.stringify({ status: "ok", version: 1, body: { kind: "described", helper: { image: { developer_skills: true } } } })}\n`),
+    );
+  });
+  await new Promise((r) => helper.listen(join(work, "helper.sock"), r));
+  t.after(async () => {
+    helper.close();
+    await dc.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  });
+  writeFileSync(join(work, "token"), "tok");
+  const policy = join(work, "policy");
+  mkdirSync(policy);
+  writeFileSync(join(policy, "axis-capabilities.yaml"), "version: 1\ncapabilities:\n  skills:\n    read_only: [/skills]\nevery_lease: [skills]\n");
+  writeFileSync(join(policy, "axis-capabilities.digest"), `${digestFile(join(policy, "axis-capabilities.yaml"))}\n`);
+  const stdio = join(work, "stdio.json");
+  writeFileSync(stdio, JSON.stringify({ mcpServers: { axis: { command: "node", args: ["server.js"] } } }));
+  const http = join(work, "http.json");
+  writeFileSync(http, JSON.stringify({ mcpServers: { axis: { type: "http", url: "http://127.0.0.1:1/mcp" } } }));
+  const settings = {
+    GAS_HARNESS_TOOLS: "none",
+    GAS_HARNESS_PROMPT: "minimal",
+    GAS_DEVELOPER_SKILLS: "on",
+    GAS_DEVELOPER_SKILLS_ALLOWLIST: "",
+    GAS_DEVELOPER_SKILLS_STORE: join(work, "store"),
+    SANDBOX_SOCKET: join(work, "helper.sock"),
+    SANDBOX_PROFILE: "high_assurance",
+    AXIS_POLICY_DIR: policy,
+    AUDIT_DB: join(work, "audit.db"),
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: join(work, "token"),
+  };
+  const launched = (r) => JSON.parse(assignments(r.stdout).GAS_HARNESS_LAUNCH).developer_skills;
+
+  const unnamed = await plan(["--workdir", repo, "--mcp-config", stdio, "--out", join(work, "unnamed")], settings);
+  assert.equal(unnamed.status, 2);
+  assert.match(unnamed.stderr, /project skills from a commit nobody named, and the stdio connector has no taint cap/);
+  assert.equal(unnamed.stdout, "");
+  assert.ok(!existsSync(`${stdio}.launch.json`), "no connector config written");
+
+  const named = await plan(["--workdir", repo, "--mcp-config", stdio, "--out", join(work, "named")], { ...settings, GAS_PROJECT_MEMORY_REF: head });
+  assert.equal(named.status, 0, named.stderr);
+  assert.deepEqual([launched(named).state, launched(named).pinned_by], ["loaded", "env"]);
+
+  const gateway = await plan(["--workdir", repo, "--mcp-config", http, "--out", join(work, "gateway")], settings);
+  assert.equal(gateway.status, 0, gateway.stderr);
+  assert.deepEqual([launched(gateway).state, launched(gateway).pinned_by], ["loaded", "work_start"], "the unified gateway taints the session instead");
 });
 
 test("harness_launch.mjs: GAS's prompt is written mode 600 and cited by digest, and the prompt command prints the same text", async () => {

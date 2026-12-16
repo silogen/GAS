@@ -126,6 +126,16 @@ function consultBlock(c) {
   });
 }
 
+/**
+ * At most `max` of a launch's skill records, in their order, keeping every
+ * loaded one: the taint and the evidence are read from what this keeps, so
+ * refused folders must not push a loaded skill out.
+ */
+function loadedFirst(list, max) {
+  let others = Math.max(0, max - list.filter((k) => k?.state === "loaded").length);
+  return list.filter((k) => k?.state === "loaded" || others-- > 0).slice(0, max);
+}
+
 function developerSkill(s) {
   return compact({
     name: str(s?.name, 64),
@@ -205,7 +215,7 @@ export function cleanHarnessLaunch(raw) {
       files: num(d.files),
       sha256: hex(d.sha256, SHA256),
       bytes: num(d.bytes),
-      skills: Array.isArray(d.skills) ? d.skills.slice(0, MAX_LIST * 2).map(developerSkill) : null,
+      skills: Array.isArray(d.skills) ? loadedFirst(d.skills, MAX_LIST * 2).map(developerSkill) : null,
       vm: d.vm && typeof d.vm === "object" ? compact({ error: str(d.vm.error, 160) }) : null,
     });
   }
