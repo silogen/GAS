@@ -451,6 +451,25 @@ export function sessionStory(db, session) {
   return story;
 }
 
+/** Every approval still waiting, across the ledger, oldest first. */
+export function pendingApprovals(db, { user = null } = {}) {
+  const decided = new Set(
+    db
+      .prepare("SELECT json_extract(data, '$.approval.approval_id') AS id FROM events WHERE event = 'axis.approval.decided'")
+      .all()
+      .map((r) => r.id),
+  );
+  const out = [];
+  for (const row of db.prepare("SELECT id, session, data FROM events WHERE event = 'axis.approval.pending' ORDER BY id").all()) {
+    const e = parse(row);
+    const a = e.approval ?? {};
+    if (!a.approval_id || decided.has(a.approval_id)) continue;
+    if (user && e.identity?.user !== user && a.requester?.user !== user) continue;
+    out.push({ approval_id: a.approval_id, session: row.session, turn: a.turn ?? null, time: e.time ?? null, what: approvalWhat(a), answered_by: answeredBy(a) });
+  }
+  return out;
+}
+
 const pad = (n) => String(n).padStart(2, "0");
 function clock(t, withDate = false) {
   if (t == null) return "?";

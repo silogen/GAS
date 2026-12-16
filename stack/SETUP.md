@@ -1068,7 +1068,10 @@ answered and whether an approval took effect, and what still waits, with the
 command to type for it. It ends with how many other events it does not show.
 The snapshot lags the
 ledger by up to the broker's snapshot interval (15 minutes by default), and
-its last line says when it was taken. `gas help` lists the commands. While
+its last line says when it was taken. `gas dashboard` shows the same in a
+browser on this machine, read-only, with what waits for a person at the top
+([`dashboard/README.md`](./dashboard/README.md)). `gas help` lists the
+commands. While
 you are attached, the bottom row of Claude Code's screen says when a turn is
 held and what the approver decided, and, once a turn, why a turn
 runs ReadOnly when no catalog row made it so: the classifier did not answer

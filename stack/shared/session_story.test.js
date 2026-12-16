@@ -32,6 +32,7 @@ import {
   formatSessions,
   formatStory,
   listSessions,
+  pendingApprovals,
   sessionStory,
 } from "./session_story.js";
 
@@ -203,6 +204,20 @@ test("a session by the start of its id: one match, several, none", async () => {
     assert.deepEqual(findSessions(db, "cc-ab"), ["cc-ab2", "cc-ab1"]);
     assert.deepEqual(findSessions(db, "zz"), []);
     assert.equal(sessionStory(db, "zz"), null);
+  });
+});
+
+test("waiting approvals across the ledger: decided ones drop out, and the user filter reads the requester too", async () => {
+  const T = "cc-other";
+  const events = [
+    ...DAY,
+    { ...pending(T, 3000, null, { approval_id: "B1", turn: 1, category: "Testing", requester: { user: "dev" } }), identity: who(T, "erin") },
+    { ...pending(T, 3001, null, { approval_id: "B2", turn: 1 }), identity: who(T, "erin") },
+  ];
+  await withLedger(events, (db) => {
+    assert.deepEqual(pendingApprovals(db).map((p) => p.approval_id), ["A2", "A3", "B1", "B2"]);
+    assert.deepEqual(pendingApprovals(db, { user: "dev" }).map((p) => p.approval_id), ["A2", "A3", "B1"]);
+    assert.deepEqual(pendingApprovals(db, { user: "dev" })[0], { approval_id: "A2", session: S, turn: 2, time: 1023, what: "plan (needs WriteCapable)", answered_by: "you" });
   });
 });
 

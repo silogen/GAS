@@ -1,0 +1,43 @@
+/* Copyright © Advanced Micro Devices, Inc., or its affiliates. SPDX-License-Identifier: MIT */
+
+:root { --bg: #f7f7f8; --panel: #fff; --line: #e2e2e6; --text: #1d1d22; --muted: #6b6b76; --ok: #1e7f4e; --bad: #b42318; --held: #b54708; --info: #175cd3; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+header { display: flex; gap: 16px; align-items: baseline; padding: 12px 20px; background: #000; color: #fff; }
+header h1 { margin: 0; font-size: 18px; letter-spacing: .04em; }
+header span { color: #c8c8d0; font-size: 13px; }
+#waiting { margin: 12px 20px 0; padding: 10px 14px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; }
+#waiting h2 { margin: 0 0 6px; font-size: 14px; }
+#waiting ul { margin: 0; padding: 0; list-style: none; }
+#waiting li { padding: 3px 0; }
+main { display: grid; grid-template-columns: 300px 1fr; gap: 16px; padding: 12px 20px 20px; }
+nav, article { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-height: 60vh; }
+nav h2 { margin: 0 0 8px; font-size: 14px; }
+nav ul { margin: 0; padding: 0; list-style: none; }
+nav li { padding: 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
+nav li:hover { background: #f2f4f7; }
+nav li.on { border-color: var(--info); background: #eff4ff; }
+nav .id { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
+nav .meta { color: var(--muted); font-size: 12px; }
+.head h2 { margin: 0; font-family: ui-monospace, Consolas, monospace; font-size: 15px; }
+.head p { margin: 4px 0; color: var(--muted); }
+.chips span { margin-right: 10px; }
+.turn { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+.turn h3 { margin: 0 0 4px; font-size: 14px; }
+.model { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 4px 6px; border-bottom: 1px solid #f0f0f3; vertical-align: top; }
+td:first-child { color: var(--muted); white-space: nowrap; width: 72px; font-size: 12px; }
+td:nth-child(2) { width: 90px; }
+td.why { color: var(--muted); font-size: 12px; }
+code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-word; }
+.badge { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 10px; font-size: 11px; font-weight: 600; background: #eef0f3; color: var(--muted); }
+td .badge:first-child, #waiting .badge { margin-left: 0; }
+.badge.ok { background: #e7f6ee; color: var(--ok); }
+.badge.failed, .badge.contained, .badge.timeout { background: #fff1f0; color: var(--bad); }
+.badge.refused { background: #fde8e7; color: var(--bad); }
+.badge.held { background: #fff4e5; color: var(--held); }
+.badge.open, .badge.leaves { background: #eff4ff; color: var(--info); }
+.hint { color: var(--muted); }
+footer { padding: 0 20px 16px; color: var(--muted); font-size: 12px; }
+@media (max-width: 760px) { main { grid-template-columns: 1fr; } }
