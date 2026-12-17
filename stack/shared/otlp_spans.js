@@ -213,6 +213,7 @@ function decisionOf(e) {
       "gas.axis.policy_digest": axisPolicy,
       "gas.axis.enforced": e.axis_enforced ?? null,
       "gas.axis.degraded": Array.isArray(e.axis_degraded) ? e.axis_degraded.map(String) : [],
+      "gas.axis.degraded_lines": Array.isArray(e.axis_degraded_lines) ? e.axis_degraded_lines.map(String) : [],
       "gas.sandbox.backend": e.sandbox?.backend ?? null,
       "gas.engine.name": g?.name ?? null,
       "gas.engine.verdict": g?.verdict ?? null,

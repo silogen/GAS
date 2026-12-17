@@ -3310,7 +3310,9 @@ ledger, which stays the record.
   (the envelope's policy file, whose kernel enforcement is what refuses a
   path), `gas.axis.enforced`, `gas.axis.degraded` (why a run AXIS made did
   not count as enforced: the markers the sandbox found in its output, kept
-  on the row as `axis_degraded` when there are any) and
+  on the row as `axis_degraded` when there are any, with AXIS's own lines
+  behind them, such as the path Landlock skipped, as `axis_degraded_lines`
+  and `gas.axis.degraded_lines`) and
   `gas.sandbox.backend`; and each policy
   engine's verdict, `defenseclaw.*` and `amd_rules.*`: `verdict`, `reason`,
   `severity`, `rule_ids`, `reachable`, `policy_digest`, `version`,
