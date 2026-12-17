@@ -133,11 +133,81 @@ function chat(e, toolName) {
   };
 }
 
+const VERDICT_WORD = { admit: "admitted", refuse: "refused", require_approval: "held for approval" };
+const verdictWord = (v) => VERDICT_WORD[v] ?? v ?? "?";
+
+/** One policy engine's verdict as `<prefix>.*` attributes, and how it reads in a line. */
+function engineOf(prefix, g) {
+  if (!g) return { attributes: {}, line: null };
+  const rules = Array.isArray(g.rule_ids) ? g.rule_ids.map(String) : [];
+  const said = g.reachable === false ? `gave no verdict${g.reason ? ` (${g.reason})` : ""}`
+    : `${verdictWord(g.verdict)}${g.severity && g.severity !== "NONE" ? `, severity ${g.severity}` : ""}${rules.length ? `, rules ${rules.join(", ")}` : ""}` +
+      `${g.reason ? ` (${g.reason})` : ""}`;
+  return {
+    attributes: {
+      [`${prefix}.verdict`]: g.verdict ?? null,
+      [`${prefix}.reason`]: g.reason ?? null,
+      [`${prefix}.severity`]: g.severity ?? null,
+      [`${prefix}.rule_ids`]: rules,
+      [`${prefix}.reachable`]: g.reachable ?? null,
+      [`${prefix}.policy_digest`]: g.policy_digest ?? null,
+      [`${prefix}.version`]: g.version ?? null,
+      [`${prefix}.evaluation_id`]: g.evaluation_id ?? null,
+    },
+    line: `${prefix === "defenseclaw" ? "DefenseClaw" : prefix === "amd_rules" ? "AMD rules" : prefix}${g.version ? ` ${g.version}` : ""} ${said}`,
+  };
+}
+
+/** Who decided a tool call and under which policy: GAS's admission, the lease
+ *  and catalog row it ran under, the AXIS policy in force, and each policy
+ *  engine's verdict, as attributes and a line. */
+function decisionOf(e) {
+  const a = e.admission;
+  if (!a || typeof a !== "object") return { attributes: {}, line: null };
+  const g = a.engine && typeof a.engine === "object" ? a.engine : null;
+  const each = Array.isArray(g?.engines) ? g.engines : g ? [g] : [];
+  const dc = engineOf("defenseclaw", each.find((x) => x?.name === "defenseclaw"));
+  const amd = engineOf("amd_rules", each.find((x) => x?.name === "amd-rules"));
+  const auth = a.authority && typeof a.authority === "object" ? a.authority : null;
+  const axisPolicy = e.policy_digest ?? a.evidence?.find?.((x) => x?.kind === "policy")?.digest ?? null;
+  const under = auth?.label ? `catalog row ${auth.label}${auth.row != null ? ` (version ${auth.row})` : ""}`
+    : e.route?.by === "turn" ? "the turn's lease, no catalog row" : e.route?.by ? `route ${e.route.by}` : null;
+  const gas = e.decision === "block"
+    ? `GAS blocked it (${e.block_reason ?? a.reason ?? "?"})`
+    : `GAS ${verdictWord(a.decision)} it${a.reason ? ` (${a.reason})` : ""}`;
+  const line = [
+    `${gas}${e.envelope ? ` under ${e.envelope}` : ""}${under ? `, ${under}` : ""}`,
+    dc.line, amd.line,
+    axisPolicy ? `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` : null,
+  ].filter(Boolean).join("; ");
+  return {
+    attributes: {
+      "gas.admission.decision": a.decision ?? null,
+      "gas.admission.reason": a.reason ?? null,
+      "gas.admission.policy_digest": a.policy_digest ?? null,
+      "gas.lease.envelope": e.envelope ?? null,
+      "gas.authority.label": auth?.label ?? null,
+      "gas.authority.row": auth?.row ?? null,
+      "gas.authority.route": e.route?.by ?? null,
+      "gas.axis.policy_digest": axisPolicy,
+      "gas.axis.enforced": e.axis_enforced ?? null,
+      "gas.sandbox.backend": e.sandbox?.backend ?? null,
+      "gas.engine.name": g?.name ?? null,
+      "gas.engine.verdict": g?.verdict ?? null,
+      ...dc.attributes,
+      ...amd.attributes,
+      "gas.decision.summary": line,
+    },
+    line,
+  };
+}
+
 function tool(e, [toolName, callId]) {
   const run = e.event === "axis.toolcall";
   const failed = e.decision === "block"
     ? error(e.block_reason ?? "blocked")
     : run && e.outcome && e.outcome !== "ok" ? error(e.outcome) : null;
+  const decided = decisionOf(e);
   return {
     name: `execute_tool ${toolName}`,
     kind: SPAN_KIND.INTERNAL,
@@ -156,14 +226,18 @@ function tool(e, [toolName, callId]) {
         : run
           ? JSON.stringify({ withheld_by: "GAS", outcome: e.outcome ?? null, exit: e.result?.exit ?? null })
           : withheld("the result"),
+      ...decided.attributes,
       ...failed?.attributes,
     },
     status: failed?.status,
+    events: decided.line ? [{ name: "gas.decision", attributes: { "gas.decision.summary": decided.line } }] : [],
   };
 }
 
 function turnRoot(e, { end, answer, closedBy, refused }) {
   const failed = refused ? error(refused) : null;
+  const consult = e.consult && typeof e.consult === "object" ? e.consult : null;
+  const prompt = engineOf("defenseclaw.prompt", consult);
   return {
     spanId: e.parent_span_id,
     name: "invoke_agent",
@@ -178,6 +252,10 @@ function turnRoot(e, { end, answer, closedBy, refused }) {
       "gas.turn.category": e.category ?? null,
       "gas.turn.approval": e.approval ?? null,
       "gas.turn.closed_by_row": closedBy,
+      "gas.turn.selector": e.source ?? null,
+      "defenseclaw.prompt.checked": consult !== null,
+      ...prompt.attributes,
+      "defenseclaw.prompt.class": consult?.class ?? null,
       ...failed?.attributes,
     },
     status: failed?.status,

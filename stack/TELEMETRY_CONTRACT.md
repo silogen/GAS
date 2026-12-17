@@ -3292,8 +3292,28 @@ ledger, which stays the record.
   and reason, else `[the row as written is in gas.data]`. A row of it that names only a lease
   gets ids made from the row: the trace from its `campaign_id` (else
   `lease_id`, else session), the span from its `event_id` (else its
-  `prev_hash`: the broker's rows have none), so it is sent again as the same
+  `  prev_hash`: the broker's rows have none), so it is sent again as the same
   span.
+- **Who decided a tool call, under which policy.** An `execute_tool` span
+  whose row has an `admission` carries GAS's decision, `gas.admission.decision`,
+  `gas.admission.reason` and `gas.admission.policy_digest`; what it ran under,
+  `gas.lease.envelope`, `gas.authority.label` and `gas.authority.row` (the
+  catalog row, absent when the turn's own lease ran it) and
+  `gas.authority.route`; the AXIS policy in force, `gas.axis.policy_digest`
+  (the envelope's policy file, whose kernel enforcement is what refuses a
+  path), `gas.axis.enforced` and `gas.sandbox.backend`; and each policy
+  engine's verdict, `defenseclaw.*` and `amd_rules.*`: `verdict`, `reason`,
+  `severity`, `rule_ids`, `reachable`, `policy_digest`, `version`,
+  `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,
+  says it in a line: "GAS admitted it under ReadOnly, the turn's lease, no
+  catalog row; DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
+  admitted; AXIS enforced policy e22d2c0278ce in firecracker". The turn's
+  root carries what DefenseClaw said of the prompt, from the
+  `llm.turn_classified` row's `consult`: `defenseclaw.prompt.checked` (false
+  with `DEFENSECLAW_CONSULT` off, the default), and when checked
+  `defenseclaw.prompt.class`, `verdict`, `severity`, `rule_ids` and
+  `policy_digest`; and `gas.turn.selector`, which selector classified the
+  turn.
 - **Refusals are errors.** A model call the gateway refused, or one the
   upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
   unreachable), a blocked tool call (`decision: block`) or one that did not end

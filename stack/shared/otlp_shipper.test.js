@@ -326,6 +326,53 @@ test("a control span whose row names no decision gets one, and a line saying wha
     "a kind with no summary keeps its decision and reason");
 });
 
+test("a tool call says who decided it and under which policy: GAS, the lease and catalog row, each engine, AXIS; the turn's root, what DefenseClaw said of the prompt", () => {
+  const T = "a".repeat(32);
+  const base = { time: 1, identity: { session: "s" }, trace_id: T, span_id: "c1c1c1c1c1c1c1c1", parent_span_id: "b1b1b1b1b1b1b1b1" };
+  const engines = [
+    { name: "defenseclaw", version: "1.0.12", verdict: "admit", severity: "NONE", rule_ids: [], reachable: true, policy_digest: "sha256:dc", evaluation_id: "ev-1" },
+    { name: "amd-rules", version: "amd-deskside-default@1", verdict: "admit", severity: "NONE", rule_ids: [], reachable: true },
+  ];
+  const ran = spanOfRow({ id: 5489, data: {
+    ...base, event: "axis.toolcall", decision: "allow", outcome: "ok", envelope: "ReadOnly", route: { by: "turn" },
+    policy_digest: `sha256:${"e22d2c0278ce".padEnd(64, "0")}`, axis_enforced: true, sandbox: { backend: "firecracker" },
+    command: { argv_redacted: ["ls"] }, result: { exit: 0 },
+    admission: { decision: "admit", reason: "all engines admit", policy_digest: "sha256:adm", engine: { name: "composite", verdict: "admit", engines } },
+  } }).span;
+  const line = "GAS admitted it (all engines admit) under ReadOnly, the turn's lease, no catalog row; DefenseClaw 1.0.12 admitted; " +
+    "AMD rules amd-deskside-default@1 admitted; AXIS enforced policy e22d2c0278ce in firecracker";
+  assert.equal(ran.attributes["gas.decision.summary"], line);
+  assert.deepEqual(ran.events.map((v) => [v.name, v.attributes["gas.decision.summary"]]), [["gas.decision", line]], "the span event carries it too");
+  assert.deepEqual(
+    ["gas.admission.decision", "gas.lease.envelope", "gas.authority.route", "gas.authority.label", "defenseclaw.verdict", "defenseclaw.version",
+      "defenseclaw.policy_digest", "defenseclaw.evaluation_id", "amd_rules.verdict", "gas.axis.enforced", "gas.sandbox.backend"].map((k) => ran.attributes[k]),
+    ["admit", "ReadOnly", "turn", null, "admit", "1.0.12", "sha256:dc", "ev-1", "admit", true, "firecracker"]);
+
+  const blocked = spanOfRow({ id: 2, data: {
+    ...base, event: "axis.toolcall", decision: "block", outcome: "not_run", block_reason: "engine_refused", envelope: "WriteCapable",
+    admission: { decision: "refuse", reason: "defenseclaw: block", authority: { label: "Remediation", row: 3 },
+      engine: { name: "composite", verdict: "refuse", engines: [{ ...engines[0], verdict: "refuse", severity: "HIGH", rule_ids: ["SEC-001"] },
+        { name: "amd-rules", reachable: false, reason: "timeout" }] } },
+  } }).span;
+  assert.equal(blocked.attributes["gas.decision.summary"],
+    "GAS blocked it (engine_refused) under WriteCapable, catalog row Remediation (version 3); DefenseClaw 1.0.12 refused, severity HIGH, rules SEC-001; " +
+    "AMD rules gave no verdict (timeout)");
+  assert.deepEqual([blocked.attributes["gas.authority.label"], blocked.attributes["defenseclaw.rule_ids"], blocked.attributes["amd_rules.reachable"]],
+    ["Remediation", ["SEC-001"], false]);
+  assert.deepEqual(spanOfRow({ id: 3, data: { ...base, event: "axis.toolcall", decision: "allow" } }).span.events, [],
+    "a row with no admission has no decision");
+
+  const opener = (consult) => ({ id: 1, data: { event: "llm.turn_classified", time: 1, trace_id: T, span_id: "9999999999999999",
+    parent_span_id: "d".repeat(16), turn: 0, envelope: "ReadOnly", source: "llm", ...(consult === undefined ? {} : { consult }) } });
+  const rootOf = (consult) => turnRootOfRow({ id: 9, data: { ...base, event: "axis.turn_end", time: 2, turn_end: { turn: 0 } } },
+    { turnOpener: () => opener(consult), closesTurn: () => true }).span.attributes;
+  const checked = rootOf({ producer: "defenseclaw", class: "HIGH", verdict: "admit", reachable: true, severity: "HIGH", rule_ids: ["PII-EMAIL"], policy_digest: "sha256:p" });
+  assert.deepEqual(["defenseclaw.prompt.checked", "defenseclaw.prompt.class", "defenseclaw.prompt.severity", "defenseclaw.prompt.rule_ids",
+    "defenseclaw.prompt.policy_digest", "gas.turn.selector"].map((k) => checked[k]), [true, "HIGH", "HIGH", ["PII-EMAIL"], "sha256:p", "llm"]);
+  assert.deepEqual([rootOf(null)["defenseclaw.prompt.checked"], rootOf(null)["defenseclaw.prompt.verdict"]], [false, undefined],
+    "with DEFENSECLAW_CONSULT off the prompt is marked not checked");
+});
+
 test("a span's events are encoded as OTLP Span.events: time, name and attributes", () => {
   const body = encodeExportTraceRequest([{
     resource: { attributes: {} }, scope: { name: "gas.ledger", version: "1" },
