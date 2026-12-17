@@ -3223,9 +3223,10 @@ ledger, which stays the record.
   `gen_ai.output.messages` `[the row as written is in gas.data]`.
 - **Two span sets, `SPLUNK_AO_SPANS`.** Agent Observability documents agent,
   LLM, tool, retriever and workflow spans and what each must hold. `genai`, the
-  default, sends only the agent, model-call and tool spans, what it asks for,
-  and counts the rest (`others`). `all` sends every traced row: results, turn
-  ends, sessions and the authority layer as workflow spans. Any other value is
+  default, sends the agent, model-call and tool spans, what it asks for, and
+  the authority layer's control spans, and counts the rest (`others`). `all`
+  sends every traced row: results, turn ends and sessions as workflow spans
+  besides. Any other value is
   refused (exit 2). The watermark names the set beside the layers
   (`<layers>/<spans>`, e.g. `all/genai`), and a run with the other set is
   refused, as one with other layers is. Every span carries `gen_ai.conversation.id` and `gas.session` (the
@@ -3253,19 +3254,38 @@ ledger, which stays the record.
   `{"role":"assistant","content":"[withheld by GAS: …]","tool_calls":[{"id":"toolu_01","type":"function","function":{"name":"run","arguments":"[withheld by GAS: the arguments]"}}]}`,
   the tool taken from the ledger's call row with that id, `unknown` when that
   row is not in the ledger yet.
-- **No content.** The ledger holds no prompt, completion or tool output (§6),
-  and the receiver requires input and output attributes, so these say what
-  was withheld: `gen_ai.input.messages`
+- **Content, only when the desk asks.** By default the ledger holds no
+  prompt, completion or tool output (§6), and the receiver requires input and
+  output attributes, so these say what was withheld: `gen_ai.input.messages`
   `[{"role":"user","content":"[withheld by GAS: 2 messages, 148 chars]"}]`,
   `gen_ai.output.messages` the completion's size, `gen_ai.tool.call.result`
-  the outcome and exit code.
+  the outcome and exit code. With `GAS_LEDGER_CONTENT=on` on the gateway
+  (`gateway/ledger_content.js`), rows written from then on hold the text under
+  `content`, each piece `{text, chars, truncated?}`, redacted as argv is and
+  then cut to `GAS_LEDGER_CONTENT_MAX_CHARS` (16384): `llm.request`
+  `content.input` (the last message the request sent: the prompt, or the tool
+  results of a continuation) and `content.output` (the completion's text),
+  `llm.turn_classified` `content.prompt` (the user's words the turn was
+  classified on), `axis.toolcall` `content.stdout` and `content.stderr`. The
+  spans then carry that text: a model call's input and answer, the turn's
+  prompt and the last answer of its trace when it is sent, a tool's output
+  and exit code. The HEC copy sends the rows as written, `content` with them.
+- **Control spans.** A row of the authority layer (§8.3) is sent as
+  `policy <event>`, `gas.span.type` `control`, with `gas.policy.event`,
+  `gas.policy.decision`, `gas.policy.reason`, `gas.policy.lease_id` and
+  `gas.policy.approver` (each where the row has one), and the same attributes
+  as one span event named `gas.policy`. A row of it that names only a lease
+  gets ids made from the row: the trace from its `campaign_id` (else
+  `lease_id`, else session), the span from its `event_id` (else its
+  `prev_hash`: the broker's rows have none), so it is sent again as the same
+  span.
 - **Refusals are errors.** A model call the gateway refused, or one the
   upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
   unreachable), a blocked tool call (`decision: block`) or one that did not end
   `ok` has status `ERROR` and `error.type`: the refusal reason, the HTTP
   status, the block reason or the outcome.
-- **Rows with no trace.** A row without a `trace_id` and `span_id` (the
-  broker's rows that name only a lease, §8.2) is no span; the run counts them.
+- **Rows with no trace.** Any other row without a `trace_id` and `span_id` is
+  no span; the run counts them.
 - **Catching up.** Rows go in `id` order after a watermark of their own,
   `<row id> <event_id> <layers>/<spans>` in `$AUDIT_DB.splunk-ao-shipped`, which
   moves only after the receiver accepted a page. A ledger that no longer holds

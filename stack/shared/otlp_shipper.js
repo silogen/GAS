@@ -166,6 +166,16 @@ export async function shipOtlp({
       const seen = new Map();
       return (k) => (seen.has(k) ? seen.get(k) : seen.set(k, fn(k)).get(k));
     };
+    const answerOfTrace = db.prepare(
+      `SELECT json_extract(data, '$.content.output') AS answer FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request'
+          AND json_extract(data, '$.content.output.text') IS NOT NULL
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnAnswer = (traceId) => {
+      const answer = answerOfTrace.get(traceId)?.answer;
+      return answer ? JSON.parse(answer) : null;
+    };
     const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
     const toolName = cached((toolUseId) => {
       const row = callRow.get(...TOOL_EVENTS, toolUseId);
@@ -183,7 +193,7 @@ export async function shipOtlp({
       const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
-      const converted = sending.map((r) => spanOfRow(r, { traceEnd, turnRoot, toolName })).filter(Boolean);
+      const converted = sending.map((r) => spanOfRow(r, { traceEnd, turnRoot, toolName, turnAnswer })).filter(Boolean);
       const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));

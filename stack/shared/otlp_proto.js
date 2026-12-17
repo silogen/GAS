@@ -5,14 +5,15 @@
 // OTLP's ExportTraceServiceRequest in protobuf's binary encoding, written by
 // hand so the stack needs no OpenTelemetry or protobuf package. Only what
 // otlp_spans.js produces is encoded: resources, scopes, spans with their
-// attributes, links and status; and of the receiver's answer, only its
+// attributes, events, links and status; and of the receiver's answer, only its
 // partial_success is read. Field numbers are those of
 // opentelemetry/proto/{collector/trace,trace,resource,common}/v1.
 //
 // A span here is { traceId, spanId, parentSpanId, name, kind, startNs, endNs,
-// attributes, links, status }: ids in hex, times as BigInt nanoseconds,
+// attributes, events, links, status }: ids in hex, times as BigInt nanoseconds,
 // attributes as a plain object (null values are left out, objects go as JSON
-// text), links as { traceId, spanId, attributes }, status as { code, message }.
+// text), events as { timeNs, name, attributes }, links as { traceId, spanId,
+// attributes }, status as { code, message }.
 
 export const SPAN_KIND = Object.freeze({ INTERNAL: 1, SERVER: 2, CLIENT: 3, PRODUCER: 4, CONSUMER: 5 });
 export const STATUS_CODE = Object.freeze({ UNSET: 0, OK: 1, ERROR: 2 });
@@ -69,12 +70,17 @@ function link(l) {
   return Buffer.concat([hex(1, l.traceId), hex(2, l.spanId), ...keyValues(4, l.attributes)]);
 }
 
+function event(e) {
+  return Buffer.concat([fixed64(1, e.timeNs), str(2, e.name), ...keyValues(3, e.attributes)]);
+}
+
 function span(s) {
   const parts = [hex(1, s.traceId), hex(2, s.spanId)];
   if (s.parentSpanId) parts.push(hex(4, s.parentSpanId));
   parts.push(str(5, s.name), tag(6, VARINT), varint(s.kind ?? SPAN_KIND.INTERNAL));
   parts.push(fixed64(7, s.startNs), fixed64(8, s.endNs));
   parts.push(...keyValues(9, s.attributes));
+  for (const e of s.events ?? []) parts.push(len(11, event(e)));
   for (const l of s.links ?? []) parts.push(len(13, link(l)));
   if (s.status?.code) {
     const status = [];

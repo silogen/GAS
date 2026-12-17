@@ -15,13 +15,18 @@
 //   llm.turn_classified  the turn's root span, `invoke_agent`, which no row
 //                        holds: every row of a turn is under `root_span_id`.
 //                        It ends at the last row of the turn's trace so far
+//   an authority row     a control span, `policy <event>`, gas.span.type
+//                        `control`, with its decision and reason as gas.policy.*
+//                        attributes and as a `gas.policy` span event. A row
+//                        that names only a lease gets ids made from it: its
+//                        lease's trace, and a span from its event_id
 //   any other row        a workflow span named after its event, at its time,
 //                        its input and output naming the row
 //
 // Splunk Agent Observability names the span types it takes (agent, LLM, tool,
 // retriever, workflow) and what each must hold. `genai` spans are the first
-// three, which is what it asks for; the other rows (results, turn ends,
-// sessions, the authority layer) are sent only with the span set `all`.
+// three and the control spans; the other rows (results, turn ends, sessions)
+// are sent only with the span set `all`.
 //
 // Every span of a turn is a child of the turn's root. The ledger's parents are
 // causal (a tool call under the model request that asked for it, its result
@@ -31,11 +36,16 @@
 // as a link of type `caused_by`, and a model call's output names the tool
 // calls it asked for.
 //
-// The ledger never holds a prompt, a completion or a tool's output, and these
-// spans do not either: the input and output attributes the receiver requires
-// say what was withheld and how large it was. A row without a trace and span
-// (the broker's rows that name only a lease) is not a span, and is counted.
+// By default the ledger holds no prompt, completion or tool output, and the
+// input and output attributes the receiver requires say what was withheld and
+// how large it was. A desk that set GAS_LEDGER_CONTENT=on writes the text, as
+// redacted and cut, under `content` (gateway/ledger_content.js), and these
+// spans carry it: a model call's input and answer, a turn's prompt and the
+// last answer of its trace so far, a tool's stdout and stderr. Any other row
+// without a trace and span is not a span, and is counted.
 // Every span carries the row as written in `gas.data`.
+
+import { createHash } from "node:crypto";
 
 import { SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
 import { layerOf } from "./trace_layers.js";
@@ -43,9 +53,10 @@ import { layerOf } from "./trace_layers.js";
 export const SCOPE = Object.freeze({ name: "gas.ledger", version: "1" });
 
 /**
- * The spans to send: `genai` (the default) only agent, model-call and tool
- * spans, Splunk Agent Observability's documented types; `all` every traced
- * row, the others as workflow spans. Anything else is refused.
+ * The spans to send: `genai` (the default) agent, model-call and tool spans,
+ * Splunk Agent Observability's documented types, and the authority layer's
+ * control spans; `all` every traced row, the others as workflow spans.
+ * Anything else is refused.
  */
 export function parseSpanSet(value) {
   const v = String(value ?? "").trim();
@@ -67,6 +78,7 @@ const TOOL_ROWS = {
 
 const withheld = (what) => `[withheld by GAS: ${what}]`;
 const messages = (role, content) => JSON.stringify([{ role, content }]);
+const said = (c) => (typeof c?.text === "string" ? `${c.text}${c.truncated ? `\n[cut by GAS at ${c.text.length} of ${c.chars} chars]` : ""}` : null);
 const nanos = (seconds) => BigInt(Math.round(seconds * 1e6)) * 1000n;
 const plural = (n, word) => `${n ?? "?"} ${word}${n === 1 ? "" : "s"}`;
 
@@ -86,7 +98,7 @@ function chat(e, toolName) {
   const asked = (Array.isArray(res.tool_use_ids) ? res.tool_use_ids : []).filter((id) => typeof id === "string" && id);
   const output = {
     role: "assistant",
-    content: withheld(plural(res.completion_chars, "char")),
+    content: said(e.content?.output) ?? withheld(plural(res.completion_chars, "char")),
     ...(asked.length ? {
       tool_calls: asked.map((id) => ({
         id, type: "function", function: { name: toolName(id) ?? "unknown", arguments: withheld("the arguments") },
@@ -105,7 +117,8 @@ function chat(e, toolName) {
       ...e.attributes,
       "gen_ai.operation.name": "chat",
       "gen_ai.provider.name": e.attributes?.["gen_ai.provider.name"] ?? "unknown",
-      "gen_ai.input.messages": messages("user", withheld(`${plural(r.messages, "message")}, ${plural(r.prompt_chars, "char")}`)),
+      "gen_ai.input.messages": messages("user", said(e.content?.input)
+        ?? withheld(`${plural(r.messages, "message")}, ${plural(r.prompt_chars, "char")}`)),
       "gen_ai.output.messages": JSON.stringify([output]),
       ...failed?.attributes,
     },
@@ -130,16 +143,19 @@ function tool(e, [toolName, callId]) {
       "gen_ai.tool.call.arguments": run && e.command?.argv_redacted
         ? JSON.stringify({ argv: e.command.argv_redacted })
         : withheld("the arguments"),
-      "gen_ai.tool.call.result": run
-        ? JSON.stringify({ withheld_by: "GAS", outcome: e.outcome ?? null, exit: e.result?.exit ?? null })
-        : withheld("the result"),
+      "gen_ai.tool.call.result": run && e.content
+        ? [said(e.content.stdout), e.content.stderr ? `[stderr]\n${said(e.content.stderr)}` : null, `[exit ${e.result?.exit ?? "?"}]`]
+          .filter(Boolean).join("\n")
+        : run
+          ? JSON.stringify({ withheld_by: "GAS", outcome: e.outcome ?? null, exit: e.result?.exit ?? null })
+          : withheld("the result"),
       ...failed?.attributes,
     },
     status: failed?.status,
   };
 }
 
-function turnRoot(e, end) {
+function turnRoot(e, end, answer) {
   return {
     spanId: e.parent_span_id,
     name: "invoke_agent",
@@ -148,13 +164,56 @@ function turnRoot(e, end) {
     attributes: {
       "gen_ai.operation.name": "invoke_agent",
       "gen_ai.provider.name": "gas",
-      "gen_ai.input.messages": messages("user", withheld(`the prompt of turn ${e.turn ?? "?"}`)),
-      "gen_ai.output.messages": messages("assistant", withheld(`the answer of turn ${e.turn ?? "?"}`)),
+      "gen_ai.input.messages": messages("user", said(e.content?.prompt) ?? withheld(`the prompt of turn ${e.turn ?? "?"}`)),
+      "gen_ai.output.messages": messages("assistant", said(answer) ?? withheld(`the answer of turn ${e.turn ?? "?"}`)),
       "gas.turn.envelope": e.envelope ?? null,
       "gas.turn.category": e.category ?? null,
       "gas.turn.approval": e.approval ?? null,
     },
   };
+}
+
+const text = (v) => (v == null || v === "" ? null : typeof v === "string" ? v : JSON.stringify(v));
+
+/** What an authority row decided and why, from the fields its kinds use. */
+export function policyOf(e) {
+  const result = e.result && typeof e.result === "object" ? e.result : { outcome: e.result };
+  return {
+    "gas.policy.event": e.event,
+    "gas.policy.decision": text(e.decision ?? e.outcome ?? e.verdict ?? e.state ?? e.status ?? result.outcome ?? result.decision),
+    "gas.policy.reason": text(e.reason ?? e.block_reason ?? e.refusal?.reason ?? result.reason),
+    "gas.policy.lease_id": e.lease_id ?? null,
+    "gas.policy.approver": text(e.approver?.id ?? e.approver),
+  };
+}
+
+function control(e) {
+  const policy = policyOf(e);
+  const verdict = [policy["gas.policy.decision"], policy["gas.policy.reason"]].filter(Boolean).join(": ");
+  return {
+    name: `policy ${e.event}`,
+    kind: SPAN_KIND.INTERNAL,
+    attributes: {
+      "gas.span.type": "control",
+      ...policy,
+      "gen_ai.input.messages": messages("user", `[GAS policy: ${e.event}]`),
+      "gen_ai.output.messages": messages("assistant", verdict || "[the row as written is in gas.data]"),
+    },
+    events: [{ name: "gas.policy", attributes: policy }],
+  };
+}
+
+const digest = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+
+/** Ids for an authority row the ledger wrote without them: the trace of its
+ *  work (else lease, else session), and a span from its event_id, else its
+ *  prev_hash (the broker's rows have no event_id). The same row always gets
+ *  the same ids, so a resent span is the same span. */
+function controlIds(e) {
+  const scope = e.campaign_id ?? e.lease_id ?? e.identity?.session ?? null;
+  const row = e.event_id ?? e.prev_hash ?? null;
+  if (!scope || !row) return null;
+  return { traceId: digest(`gas.control.trace:${scope}`).slice(0, 32), spanId: digest(`gas.control.span:${row}`).slice(0, 16) };
 }
 
 function workflow(e) {
@@ -174,29 +233,38 @@ function workflow(e) {
  *
  * @param {{ id: number, data: object }} row
  * @param {{ traceEnd?: (traceId: string) => number|null, turnRoot?: (traceId: string) => string|null,
- *           toolName?: (toolUseId: string) => string|null }} ctx
+ *           toolName?: (toolUseId: string) => string|null, turnAnswer?: (traceId: string) => object|null }} ctx
  *   `traceEnd`: the time of the last row of a trace in the ledger, which ends
  *   a turn's root span; `turnRoot`: the root span of a trace's turn, which
  *   every span of the turn is under (the parent as written when unknown);
- *   `toolName`: the tool a call id ran, named in a model call's output
+ *   `toolName`: the tool a call id ran, named in a model call's output;
+ *   `turnAnswer`: the `content.output` of the last model call of a trace that
+ *   has one, the turn's answer so far
  * @returns {{ genai: boolean, resource: object, span: object }|null}
- *   `genai`: an agent, model-call or tool span, not a workflow span
+ *   `genai`: an agent, model-call, tool or control span, not a workflow span
  */
-export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: rootOf = () => null, toolName = () => null } = {}) {
-  if (!TRACE.test(e?.trace_id ?? "")) return null;
-  const root = e.event === "llm.turn_classified";
-  if (!SPAN.test((root ? e.parent_span_id : e.span_id) ?? "")) return null;
+export function spanOfRow({ id, data: e }, {
+  traceEnd = () => null, turnRoot: rootOf = () => null, toolName = () => null, turnAnswer = () => null,
+} = {}) {
+  const root = e?.event === "llm.turn_classified";
+  const authority = layerOf(e?.event) === "authority";
+  const made = authority ? controlIds(e) : null;
+  const ownTrace = TRACE.test(e?.trace_id ?? "");
+  const traceId = ownTrace ? e.trace_id : made?.traceId;
+  const spanId = root ? e.parent_span_id : SPAN.test(e?.span_id ?? "") ? e.span_id : made?.spanId;
+  if (!TRACE.test(traceId ?? "") || !SPAN.test(spanId ?? "")) return null;
   const toolRow = TOOL_ROWS[e.event];
   const shape = root
-    ? turnRoot(e, traceEnd(e.trace_id))
+    ? turnRoot(e, traceEnd(traceId), turnAnswer(traceId))
     : e.event === "llm.request" ? chat(e, toolName)
       : toolRow ? tool(e, toolRow(e))
-        : workflow(e);
-  const written = SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
-  const turn = root ? null : rootOf(e.trace_id);
-  const parentSpanId = root ? null : SPAN.test(turn ?? "") ? turn : written;
+        : authority ? control(e)
+          : workflow(e);
+  const written = ownTrace && SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
+  const turn = root || !ownTrace ? null : rootOf(traceId);
+  const parentSpanId = root ? null : SPAN.test(turn ?? "") && turn !== spanId ? turn : written;
   const causedBy = !root && written && written !== parentSpanId
-    ? [{ traceId: e.trace_id, spanId: written, attributes: { "gas.link.type": "caused_by" } }]
+    ? [{ traceId, spanId: written, attributes: { "gas.link.type": "caused_by" } }]
     : [];
   const session = e.identity?.session ?? null;
   const time = Number(e.time);
@@ -206,8 +274,8 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: ro
     genai: !shape.workflow,
     resource: { ...e.resource, ...(session ? { "splunk_ao.session.id": session } : {}) },
     span: {
-      traceId: e.trace_id,
-      spanId: shape.spanId ?? e.span_id,
+      traceId,
+      spanId,
       parentSpanId,
       name: shape.name,
       kind: shape.kind,
@@ -228,6 +296,7 @@ export function spanOfRow({ id, data: e }, { traceEnd = () => null, turnRoot: ro
       links: [...causedBy, ...(Array.isArray(e.links) ? e.links : [])
         .filter((l) => TRACE.test(l?.trace_id ?? "") && SPAN.test(l?.span_id ?? ""))
         .map((l) => ({ traceId: l.trace_id, spanId: l.span_id, attributes: l.attributes ?? {} }))],
+      events: (shape.events ?? []).map((ev) => ({ ...ev, timeNs: nanos(time) })),
       status: shape.status ?? null,
     },
   };
