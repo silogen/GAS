@@ -198,7 +198,8 @@ function decisionOf(e) {
     dc.line, amd.line,
     !axisPolicy ? null
       : e.outcome === "not_run" ? `not run, so AXIS policy ${short(axisPolicy)} was not reached`
-        : `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}`,
+        : `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` +
+          `${Array.isArray(e.axis_degraded) && e.axis_degraded.length ? ` (degraded: ${e.axis_degraded.join(", ")})` : ""}`,
   ].filter(Boolean).join("; ");
   return {
     attributes: {
@@ -211,6 +212,7 @@ function decisionOf(e) {
       "gas.authority.route": e.route?.by ?? null,
       "gas.axis.policy_digest": axisPolicy,
       "gas.axis.enforced": e.axis_enforced ?? null,
+      "gas.axis.degraded": Array.isArray(e.axis_degraded) ? e.axis_degraded.map(String) : [],
       "gas.sandbox.backend": e.sandbox?.backend ?? null,
       "gas.engine.name": g?.name ?? null,
       "gas.engine.verdict": g?.verdict ?? null,
@@ -315,10 +317,26 @@ const SUMMARIES = {
   },
   "axis.catalog.admit": (e) => {
     const roles = Array.isArray(e.authorities) ? e.authorities : [];
-    const held = Array.isArray(e.held) ? e.held.length : 0;
+    const heldRows = Array.isArray(e.held) ? e.held : [];
+    const held = heldRows.length;
+    const heldWhat = heldRows.map((h) => [h?.label, h?.envelope].filter(Boolean).join(" ")).filter(Boolean).join(", ");
     const what = roles.map((a) => `${a?.label ?? a?.role_id ?? "?"} ${a?.action ?? "?"}`).join(", ");
     return ["admitted", `catalog admitted ${plural(roles.length, "role")}${what ? ` (${what})` : ""}, ` +
-      `${roles.filter((a) => a?.lease_id).length} minted${held ? `, ${held} held for approval` : ""}${e.jev_source ? `; selector ${e.jev_source}` : ""}`];
+      `${roles.filter((a) => a?.lease_id).length} minted${held ? `, ${held} held for approval${heldWhat ? ` (${heldWhat})` : ""}` : ""}` +
+      `${e.jev_source ? `; selector ${e.jev_source}` : ""}`];
+  },
+  "axis.approval.pending": (e) => {
+    const a = e.approval ?? {};
+    const what = [a.label, a.envelope].filter(Boolean).join(" ");
+    return ["pending", `${a.kind ?? "approval"}${what ? ` ${what}` : ""} held for an approver${a.approval_id ? ` (approval ${short(a.approval_id)})` : ""}`];
+  },
+  "axis.approval.decided": (e) => {
+    const a = e.approval ?? {};
+    const outcome = a.outcome ?? a.decision ?? e.outcome ?? "?";
+    const by = a.approver ?? e.approver;
+    const ms = a.latency_ms ?? e.latency_ms;
+    return [outcome, `${a.kind ?? "approval"}${a.approval_id ? ` ${short(a.approval_id)}` : ""} ${outcome}${by ? ` by ${by}` : ""}` +
+      `${Number.isFinite(ms) ? ` after ${Math.round(ms / 1000)}s` : ""}`];
   },
   "axis.lineage.authority_mismatch": (e) => ["not_honoured",
     `${e.reason === "omitted" ? "the call named no authority" : `authority claim ${e.claimed_role_id ?? "?"} not honoured (${e.reason ?? "?"})`}; ` +

@@ -3290,7 +3290,9 @@ ledger, which stays the record.
   which is also the span's output: a receipt, harness or service
   `redeemed` (its command, lease, epoch and policy digest), a ticket `good`
   or `refused`, a terminal `attached` or `detached`, the policy probe and the
-  catalog `admitted` (the roles, how many minted and held), an authority
+  catalog `admitted` (the roles, how many minted, and the rows held), an
+  approval `pending` (its kind, row and envelope) and decided (its outcome,
+  approver and wait), an authority
   claim `not_honoured` (its reason and what ran instead) and a turn `ended`
   (its reason and the leases revoked). Any other row's output is its decision
   and reason, else `[the row as written is in gas.data]`. A row of it that names only a lease
@@ -3306,7 +3308,10 @@ ledger, which stays the record.
   whose row the turn's `axis.catalog.admit` names) and
   `gas.authority.route`; the AXIS policy in force, `gas.axis.policy_digest`
   (the envelope's policy file, whose kernel enforcement is what refuses a
-  path), `gas.axis.enforced` and `gas.sandbox.backend`; and each policy
+  path), `gas.axis.enforced`, `gas.axis.degraded` (why a run AXIS made did
+  not count as enforced: the markers the sandbox found in its output, kept
+  on the row as `axis_degraded` when there are any) and
+  `gas.sandbox.backend`; and each policy
   engine's verdict, `defenseclaw.*` and `amd_rules.*`: `verdict`, `reason`,
   `severity`, `rule_ids`, `reachable`, `policy_digest`, `version`,
   `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,

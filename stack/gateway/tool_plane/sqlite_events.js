@@ -138,6 +138,7 @@ function executionFields(identity, result, wallMs) {
     ...modes,
     axis_invoked: evidence.invoked,
     axis_enforced: evidence.enforced,
+    ...(guest && Array.isArray(result?.degraded) && result.degraded.length ? { axis_degraded: result.degraded.map(String) } : {}),
     axis_starts: evidence.starts,
     supervisor_starts: modes.axis_mode_requested === "per_lease" ? evidence.starts : 0,
     sandbox_starts: result?.sandboxStarts ?? 0,

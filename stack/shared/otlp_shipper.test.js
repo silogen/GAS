@@ -328,6 +328,12 @@ test("a control span whose row names no decision gets one, and a line saying wha
     ["not_honoured", "authority claim dev not honoured (role_not_admitted); ran as the turn's lease"]);
   assert.deepEqual(out({ event: "axis.lineage.authority_mismatch", reason: "omitted" }),
     ["not_honoured", "the call named no authority; ran as the turn's lease"]);
+  assert.deepEqual(out({ event: "axis.catalog.admit", jev_source: "llm", authorities: [{ label: "Investigation", action: "skip" }], held: [{ label: "Remediation", envelope: "WriteCapable" }] }),
+    ["admitted", "catalog admitted 1 role (Investigation skip), 0 minted, 1 held for approval (Remediation WriteCapable); selector llm"]);
+  assert.deepEqual(out({ event: "axis.approval.pending", approval: { approval_id: "0123456789abcdef", kind: "lease", label: "Remediation", envelope: "WriteCapable" } }),
+    ["pending", "lease Remediation WriteCapable held for an approver (approval 0123456789ab)"]);
+  assert.deepEqual(out({ event: "axis.approval.decided", approval: { approval_id: "0123456789abcdef", kind: "lease", outcome: "denied", approver: "bob", latency_ms: 42_000 } }),
+    ["denied", "lease 0123456789ab denied by bob after 42s"]);
   assert.deepEqual(out({ event: "axis.turn_end", turn_end: { turn: 0, reason: "next_turn", revoked: ["L1", "L2"] } }),
     ["ended", "turn 0 ended (next_turn): 2 leases revoked"]);
   const detach = spanOf({ event: "axis.terminal.detach", lease_id: "L1", reason: "harness_ended" });
@@ -373,6 +379,14 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
     ["Remediation", ["SEC-001"], false]);
   assert.deepEqual(spanOfRow({ id: 3, data: { ...base, event: "axis.toolcall", decision: "allow" } }).span.events, [],
     "a row with no admission has no decision");
+  const degraded = spanOfRow({ id: 4, data: {
+    ...base, event: "axis.toolcall", decision: "allow", outcome: "ok", envelope: "ExecuteLocal", route: { by: "turn" },
+    policy_digest: `sha256:${"d92afeae3ac9".padEnd(64, "0")}`, axis_enforced: false, axis_degraded: ["landlock_path_skipped"],
+    sandbox: { backend: "firecracker" }, admission: { decision: "admit" },
+  } }).span;
+  assert.equal(degraded.attributes["gas.decision.summary"],
+    "GAS admitted it under ExecuteLocal, the turn's lease; AXIS did not enforce policy d92afeae3ac9 in firecracker (degraded: landlock_path_skipped)");
+  assert.deepEqual(degraded.attributes["gas.axis.degraded"], ["landlock_path_skipped"]);
 
   const opener = (consult) => ({ id: 1, data: { event: "llm.turn_classified", time: 1, trace_id: T, span_id: "9999999999999999",
     parent_span_id: "d".repeat(16), turn: 0, envelope: "ReadOnly", source: "llm", ...(consult === undefined ? {} : { consult }) } });
