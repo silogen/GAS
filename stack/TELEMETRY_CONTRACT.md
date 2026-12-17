@@ -3243,7 +3243,11 @@ ledger, which stays the record.
   names the row. A refused call makes the output `[refused by GAS: <reason>]`
   and the span an error with that `error.type`, so a blocked prompt's turn is
   sent at once. An upstream failure does not close the turn, as the harness
-  may retry it. So a turn is sent once, as soon as it has its outcome, and a
+  may retry it, nor does a call the model refused (`stop_reason` `refusal`,
+  its provider's safety classifier), which the harness retries or answers
+  with a new prompt: that call's `chat` span is an error, `error.type`
+  `model_refusal`, its output `[refused by the model: …]` and any partial
+  text, and a turn whose last answer was such a refusal ends saying so. So a turn is sent once, as soon as it has its outcome, and a
   shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
   workflow span under the root. A turn with no `llm.turn_classified` (the
   two-process connector) has no root span, nor does one that nothing closed.
@@ -3298,15 +3302,16 @@ ledger, which stays the record.
   whose row has an `admission` carries GAS's decision, `gas.admission.decision`,
   `gas.admission.reason` and `gas.admission.policy_digest`; what it ran under,
   `gas.lease.envelope`, `gas.authority.label` and `gas.authority.row` (the
-  catalog row, absent when the turn's own lease ran it) and
+  catalog row the call claimed, absent when it ran on the turn's lease,
+  whose row the turn's `axis.catalog.admit` names) and
   `gas.authority.route`; the AXIS policy in force, `gas.axis.policy_digest`
   (the envelope's policy file, whose kernel enforcement is what refuses a
   path), `gas.axis.enforced` and `gas.sandbox.backend`; and each policy
   engine's verdict, `defenseclaw.*` and `amd_rules.*`: `verdict`, `reason`,
   `severity`, `rule_ids`, `reachable`, `policy_digest`, `version`,
   `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,
-  says it in a line: "GAS admitted it under ReadOnly, the turn's lease, no
-  catalog row; DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
+  says it in a line: "GAS admitted it under ReadOnly, the turn's lease;
+  DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
   admitted; AXIS enforced policy e22d2c0278ce in firecracker". The turn's
   root carries what DefenseClaw said of the prompt, from the
   `llm.turn_classified` row's `consult`: `defenseclaw.prompt.checked` (false

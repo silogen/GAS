@@ -99,13 +99,30 @@ export function toolCallOf(e) {
 }
 export const TOOL_EVENTS = Object.freeze(Object.keys(TOOL_ROWS));
 
+/** Whether the model itself refused (its provider's safety classifier):
+ *  stop_reason `refusal`. The harness then tries again, often in the same turn. */
+export function modelRefused(e) {
+  if (e?.event !== "llm.request") return false;
+  const finish = e.attributes?.["gen_ai.response.finish_reasons"];
+  return e.result?.stop_reason === "refusal" || (Array.isArray(finish) && finish.includes("refusal"));
+}
+
+const MODEL_REFUSED = "[refused by the model: its provider's safety classifier stopped the answer]";
+
+/** A model call's answer as the turn's root shows it, or null when it has none. */
+export function answerOf(e) {
+  if (!modelRefused(e)) return e?.content?.output ?? null;
+  const partial = said(e.content?.output);
+  return { text: partial ? `${MODEL_REFUSED}\n${partial}` : MODEL_REFUSED };
+}
+
 function chat(e, toolName) {
   const r = e.request ?? {};
   const res = e.result ?? {};
   const asked = (Array.isArray(res.tool_use_ids) ? res.tool_use_ids : []).filter((id) => typeof id === "string" && id);
   const output = {
     role: "assistant",
-    content: said(e.content?.output) ?? withheld(plural(res.completion_chars, "char")),
+    content: modelRefused(e) ? answerOf(e).text : said(e.content?.output) ?? withheld(plural(res.completion_chars, "char")),
     ...(asked.length ? {
       tool_calls: asked.map((id) => ({
         id, type: "function", function: { name: toolName(id) ?? "unknown", arguments: withheld("the arguments") },
@@ -115,7 +132,8 @@ function chat(e, toolName) {
   const model = e.attributes?.["gen_ai.request.model"] ?? r.model ?? null;
   const failed = e.request?.refusal?.reason ? error(e.request.refusal.reason)
     : res.status >= 400 ? error(res.status, `HTTP ${res.status}`)
-      : e.decision && e.decision !== "allow" ? error(e.decision) : null;
+      : e.decision && e.decision !== "allow" ? error(e.decision)
+        : modelRefused(e) ? error("model_refusal", "the model's safety classifier refused") : null;
   return {
     name: model ? `chat ${model}` : "chat",
     kind: SPAN_KIND.CLIENT,
@@ -171,14 +189,16 @@ function decisionOf(e) {
   const auth = a.authority && typeof a.authority === "object" ? a.authority : null;
   const axisPolicy = e.policy_digest ?? a.evidence?.find?.((x) => x?.kind === "policy")?.digest ?? null;
   const under = auth?.label ? `catalog row ${auth.label}${auth.row != null ? ` (version ${auth.row})` : ""}`
-    : e.route?.by === "turn" ? "the turn's lease, no catalog row" : e.route?.by ? `route ${e.route.by}` : null;
+    : e.route?.by === "turn" ? "the turn's lease" : e.route?.by ? `route ${e.route.by}` : null;
   const gas = e.decision === "block"
     ? `GAS blocked it (${e.block_reason ?? a.reason ?? "?"})`
     : `GAS ${verdictWord(a.decision)} it${a.reason ? ` (${a.reason})` : ""}`;
   const line = [
     `${gas}${e.envelope ? ` under ${e.envelope}` : ""}${under ? `, ${under}` : ""}`,
     dc.line, amd.line,
-    axisPolicy ? `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}` : null,
+    !axisPolicy ? null
+      : e.outcome === "not_run" ? `not run, so AXIS policy ${short(axisPolicy)} was not reached`
+        : `AXIS ${e.axis_enforced === false ? "did not enforce" : "enforced"} policy ${short(axisPolicy)}${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}`,
   ].filter(Boolean).join("; ");
   return {
     attributes: {
@@ -361,12 +381,14 @@ function refusalOf(e) {
 }
 
 /** Whether a row can close its turn: a model call GAS refused, one that
- *  succeeded and asked for no tool, or the turn's end. The shipper's
+ *  succeeded and asked for no tool (not one the model refused, which the
+ *  harness retries), or the turn's end. The shipper's
  *  `closesTurn` asks the ledger which such row of a trace came first. */
 export function closesTurnKind(e) {
   if (e?.event === "axis.turn_end") return true;
   if (e?.event !== "llm.request") return false;
   if (refusalOf(e)) return true;
+  if (modelRefused(e)) return false;
   const status = Number(e.result?.status);
   const asked = Array.isArray(e.result?.tool_use_ids) ? e.result.tool_use_ids.length : 0;
   return (e.decision ?? "allow") === "allow" && status >= 200 && status < 300 && asked === 0;
@@ -406,7 +428,7 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   if (!open || !SPAN.test(open.data?.parent_span_id ?? "")) return null;
   const refused = e.event === "llm.request" ? refusalOf(e) : null;
   const answer = refused ? { text: `[refused by GAS: ${refused}]` }
-    : e.event === "llm.request" && e.content?.output ? e.content.output : turnAnswer(e.trace_id);
+    : e.event === "llm.request" && answerOf(e) ? answerOf(e) : turnAnswer(e.trace_id);
   return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused });
 }
 

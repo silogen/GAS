@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -179,14 +179,14 @@ export async function shipOtlp({
       return (k) => (seen.has(k) ? seen.get(k) : seen.set(k, fn(k)).get(k));
     };
     const answerOfTrace = db.prepare(
-      `SELECT json_extract(data, '$.content.output') AS answer FROM events
+      `SELECT data FROM events
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request'
-          AND json_extract(data, '$.content.output.text') IS NOT NULL
+          AND (json_extract(data, '$.content.output.text') IS NOT NULL OR json_extract(data, '$.result.stop_reason') = 'refusal')
         ORDER BY id DESC LIMIT 1`,
     );
     const turnAnswer = (traceId) => {
-      const answer = answerOfTrace.get(traceId)?.answer;
-      return answer ? JSON.parse(answer) : null;
+      const row = answerOfTrace.get(traceId);
+      return row ? answerOf(JSON.parse(row.data)) : null;
     };
     const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
     const toolName = cached((toolUseId) => {

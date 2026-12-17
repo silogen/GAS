@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { SqliteSink } from "./sqlite_sink.js";
 import { encodeExportTraceRequest, SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
-import { groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { otlpWatermarkPath, shipOtlp } from "./otlp_shipper.js";
 
 const SHIP = join(fileURLToPath(new URL(".", import.meta.url)), "..", "splunk", "ship_otlp.mjs");
@@ -203,6 +203,17 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.deepEqual([JSON.parse(blocked.attributes["gen_ai.output.messages"])[0].content, blocked.status, blocked.attributes["error.type"]],
     ["[refused by GAS: prompt_blocked]", { code: STATUS_CODE.ERROR, message: "prompt_blocked" }, "prompt_blocked"],
     "a model call GAS refused closes the turn at once, as an error naming why");
+  const modelRefusal = { id: 6, data: { ...rows[5].data, result: { status: 200, stop_reason: "refusal", tool_use_ids: [] }, content: { output: { text: "I'll", chars: 4 } } } };
+  assert.equal(turnRootOfRow(modelRefusal, { turnOpener, closesTurn: () => true }), null,
+    "nor one the model refused, which the harness tries again");
+  const refusedChat = spanOfRow(modelRefusal, { turnRoot, toolName }).span;
+  assert.deepEqual([JSON.parse(refusedChat.attributes["gen_ai.output.messages"])[0].content, refusedChat.attributes["error.type"]],
+    ["[refused by the model: its provider's safety classifier stopped the answer]\nI'll", "model_refusal"],
+    "its span says the model refused, not GAS, and is an error");
+  const endAfterRefusal = turnRootOfRow({ id: 20, data: { ...rows[5].data, event: "axis.turn_end", turn_end: { turn: 0 } } },
+    { turnOpener, closesTurn: () => true, turnAnswer: () => answerOf({ ...modelRefusal.data, content: { output: null } }) }).span;
+  assert.equal(JSON.parse(endAfterRefusal.attributes["gen_ai.output.messages"])[0].content,
+    "[refused by the model: its provider's safety classifier stopped the answer]", "a turn the model only refused ends saying so");
   assert.equal(turnRootOfRow(rows[5], { turnOpener: () => null, closesTurn }), null, "a turn with no llm.turn_classified has no root");
   assert.deepEqual([by[2].span.name, by[2].span.spanId, by[2].span.parentSpanId, by[2].genai], ["llm.turn_classified", "9999999999999999", ROOT, false],
     "the classification itself is a workflow span under the root");
@@ -339,7 +350,7 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
     command: { argv_redacted: ["ls"] }, result: { exit: 0 },
     admission: { decision: "admit", reason: "all engines admit", policy_digest: "sha256:adm", engine: { name: "composite", verdict: "admit", engines } },
   } }).span;
-  const line = "GAS admitted it (all engines admit) under ReadOnly, the turn's lease, no catalog row; DefenseClaw 1.0.12 admitted; " +
+  const line = "GAS admitted it (all engines admit) under ReadOnly, the turn's lease; DefenseClaw 1.0.12 admitted; " +
     "AMD rules amd-deskside-default@1 admitted; AXIS enforced policy e22d2c0278ce in firecracker";
   assert.equal(ran.attributes["gas.decision.summary"], line);
   assert.deepEqual(ran.events.map((v) => [v.name, v.attributes["gas.decision.summary"]]), [["gas.decision", line]], "the span event carries it too");
@@ -350,13 +361,14 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
 
   const blocked = spanOfRow({ id: 2, data: {
     ...base, event: "axis.toolcall", decision: "block", outcome: "not_run", block_reason: "engine_refused", envelope: "WriteCapable",
+    policy_digest: `sha256:${"d92afeae3ac9".padEnd(64, "0")}`, axis_enforced: false,
     admission: { decision: "refuse", reason: "defenseclaw: block", authority: { label: "Remediation", row: 3 },
       engine: { name: "composite", verdict: "refuse", engines: [{ ...engines[0], verdict: "refuse", severity: "HIGH", rule_ids: ["SEC-001"] },
         { name: "amd-rules", reachable: false, reason: "timeout" }] } },
   } }).span;
   assert.equal(blocked.attributes["gas.decision.summary"],
     "GAS blocked it (engine_refused) under WriteCapable, catalog row Remediation (version 3); DefenseClaw 1.0.12 refused, severity HIGH, rules SEC-001; " +
-    "AMD rules gave no verdict (timeout)");
+    "AMD rules gave no verdict (timeout); not run, so AXIS policy d92afeae3ac9 was not reached");
   assert.deepEqual([blocked.attributes["gas.authority.label"], blocked.attributes["defenseclaw.rule_ids"], blocked.attributes["amd_rules.reachable"]],
     ["Remediation", ["SEC-001"], false]);
   assert.deepEqual(spanOfRow({ id: 3, data: { ...base, event: "axis.toolcall", decision: "allow" } }).span.events, [],
