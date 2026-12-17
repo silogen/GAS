@@ -3303,9 +3303,13 @@ ledger, which stays the record.
   `SPLUNK_AO_AGENT_STREAM` go as `project` and `logstream`, the headers Agent
   Observability routes by.
 - **Through the Splunk OpenTelemetry Collector.** `platforms/halo/install_collector.sh`
-  runs the collector on `127.0.0.1` and a timer that runs `ship_otlp.mjs` as
-  `gas-broker` with `SPLUNK_AO_VIA_COLLECTOR=1` and `SPLUNK_AO_OTLP_URL` on
-  this host. Its binary is kept outside `/opt/gas`, which a desk upgrade
+  runs the collector on `127.0.0.1` and the service `gas-ship-otlp`, which
+  runs `ship_otlp.mjs --follow` as `gas-broker` with
+  `SPLUNK_AO_VIA_COLLECTOR=1` and `SPLUNK_AO_OTLP_URL` on this host. It sends
+  each commit as it lands: it watches the ledger's directory for a change to
+  the ledger or its write-ahead log, waits 250 ms for the writes to settle,
+  and ships from the watermark; with no change for 30 s it ships anyway, and a
+  failed run is retried after 1 s, doubling up to 30 s. Its binary is kept outside `/opt/gas`, which a desk upgrade
   replaces. The collector holds the key and adds the headers above itself;
   the shipper needs none of them, and refuses a collector URL off this host.
   The collector is configured to pass each request through (no queue, no

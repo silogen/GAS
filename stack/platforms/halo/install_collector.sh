@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: MIT
 
 # install_collector.sh — the Splunk OpenTelemetry Collector between the ledger
-# and Splunk, and a timer that sends it the ledger's new rows as spans (needs
-# sudo). Idempotent; --remove takes both out.
+# and Splunk, and a service that sends it each of the ledger's commits as spans
+# as it lands (needs sudo). Idempotent; --remove takes both out.
 #
 #   Splunk Observability Cloud:
 #     sudo COLLECTOR_TARGET=o11y SPLUNK_REALM=us1 SPLUNK_TOKEN_FILE=<file> bash stack/platforms/halo/install_collector.sh
@@ -40,16 +40,18 @@
 #                                       which a desk upgrade replaces whole
 #   /etc/gas/otelcol/collector.yaml     root:gas-otelcol 0640
 #   /etc/gas/otelcol/splunk.token       root:gas-otelcol 0640, the key without its line end
-#   systemd units gas-otelcol.service, gas-ship-otlp.service and gas-ship-otlp.timer
+#   systemd units gas-otelcol.service and gas-ship-otlp.service (a reinstall
+#   removes the gas-ship-otlp.timer of earlier versions)
 #   with GAS_SPLUNK_HEC: gas-ship-hec.service and gas-ship-hec.timer, and Splunk's
 #   HEC token in /etc/gas/otelcol/hec.token (collector) or
 #   /etc/gas/ship-hec/hec.token, root:gas-broker 0640 (direct)
 #
 # The collector listens on 127.0.0.1:COLLECTOR_PORT (OTLP/HTTP) only.
-# gas-ship-otlp runs splunk/ship_otlp.mjs from this checkout every
-# SHIP_INTERVAL as gas-broker, the ledger's owner, with
-# SPLUNK_AO_VIA_COLLECTOR=1: the key stays with the collector, and the
-# watermark stays beside the ledger.
+# gas-ship-otlp runs splunk/ship_otlp.mjs --follow from this checkout as
+# gas-broker, the ledger's owner, with SPLUNK_AO_VIA_COLLECTOR=1: it sends each
+# commit within a fraction of a second (shared/ledger_follow.js), the key stays
+# with the collector, and the watermark stays beside the ledger. The HEC copy
+# still runs every SHIP_INTERVAL.
 #
 # The collector passes each request through: no queue, no batching and no
 # retry of its own, so its receiver answers only once Splunk has. ship_otlp's
@@ -62,7 +64,7 @@
 # keeps it, and Go refuses a header value that ends in one.
 #
 # Settings: COLLECTOR_PORT (4318), COLLECTOR_HEALTH_PORT (13133),
-# COLLECTOR_METRICS_PORT (8888), SHIP_INTERVAL (30s), SPLUNK_AO_SPANS (genai),
+# COLLECTOR_METRICS_PORT (8888), SHIP_INTERVAL (30s, the HEC copy), SPLUNK_AO_SPANS (genai),
 # SPLUNK_AO_LAYERS (all), AUDIT_DB (/var/lib/gas-broker/audit.db), NODE (the
 # node on PATH); for HEC: GAS_SPLUNK_HEC (off), SPLUNK_HEC_URL,
 # SPLUNK_HEC_TOKEN_FILE, SPLUNK_INDEX (axis), SPLUNK_SHIP_LAYERS (all),
@@ -314,7 +316,7 @@ After=gas-otelcol.service gas-broker.service
 Wants=gas-otelcol.service
 
 [Service]
-Type=oneshot
+Type=simple
 User=gas-broker
 Group=gas-broker
 UMask=0077
@@ -323,26 +325,20 @@ Environment=SPLUNK_AO_OTLP_URL=http://127.0.0.1:$PORT/v1/traces
 Environment=SPLUNK_AO_VIA_COLLECTOR=1
 Environment=SPLUNK_AO_SPANS=$SPANS
 Environment=SPLUNK_AO_LAYERS=$LAYERS
-ExecStart=$NODE $STACK/splunk/ship_otlp.mjs
+ExecStart=$NODE $STACK/splunk/ship_otlp.mjs --follow
+Restart=always
+RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ReadWritePaths=$(dirname "$DB")
-EOF
-cat > "$UNITS/gas-ship-otlp.timer" <<EOF
-[Unit]
-Description=GAS: send the ledger's new rows to the collector every $INTERVAL
-
-[Timer]
-OnActiveSec=10s
-OnUnitInactiveSec=$INTERVAL
-AccuracySec=1s
-Unit=gas-ship-otlp.service
 
 [Install]
-WantedBy=timers.target
+WantedBy=multi-user.target
 EOF
+systemctl disable --now gas-ship-otlp.timer 2>/dev/null || true
+rm -f "$UNITS/gas-ship-otlp.timer"
 if [ "$HEC" != off ]; then
   if [ "$HEC" = collector ]; then
     HEC_ENV="Environment=SPLUNK_HEC_URL=http://127.0.0.1:$HEC_PORT
@@ -400,9 +396,10 @@ curl -fsS -m 2 "http://127.0.0.1:$HEALTH_PORT/" >/dev/null 2>&1 \
 rm -rf "$OLD_OPT"
 WM="$DB.splunk-ao-shipped"
 [ -f "$WM" ] && echo "watermark $WM: $(cat "$WM") (ship_otlp refuses another span set or layers than it names)"
-systemctl start gas-ship-otlp.service || true
+systemctl enable gas-ship-otlp.service >/dev/null
+systemctl restart gas-ship-otlp.service
+sleep 2
 journalctl -u gas-ship-otlp.service -n 3 --no-pager -o cat
-systemctl enable --now gas-ship-otlp.timer >/dev/null
 if [ "$HEC" != off ]; then
   [ -f "$DB.splunk-shipped" ] && echo "HEC watermark $DB.splunk-shipped: $(cat "$DB.splunk-shipped")"
   systemctl start gas-ship-hec.service || true
@@ -411,7 +408,7 @@ if [ "$HEC" != off ]; then
 fi
 echo
 echo "collector:  127.0.0.1:$PORT -> $ENDPOINT   (journalctl -u gas-otelcol)"
-echo "shipper:    every $INTERVAL as gas-broker, spans $SPANS, layers $LAYERS   (journalctl -u gas-ship-otlp)"
+echo "shipper:    each commit as it lands, as gas-broker, spans $SPANS, layers $LAYERS   (journalctl -u gas-ship-otlp)"
 case "$HEC" in
   collector) echo "HEC:        every $INTERVAL, layers $HEC_LAYERS: 127.0.0.1:$HEC_PORT -> $HEC_BASE (index $HEC_INDEX; journalctl -u gas-ship-hec)" ;;
   direct)    echo "HEC:        every $INTERVAL, layers $HEC_LAYERS: straight to $HEC_BASE (index $HEC_INDEX, ack $HEC_ACK; journalctl -u gas-ship-hec)" ;;

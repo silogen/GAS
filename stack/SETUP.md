@@ -121,9 +121,9 @@ To send them live through the Splunk OpenTelemetry Collector instead, run
 `SPLUNK_AO_AGENT_STREAM` for Agent Observability; `COLLECTOR_TARGET=otlp` with
 `COLLECTOR_OTLP_URL` for any OTLP receiver, such as a local Tempo). It runs
 the collector as `gas-otelcol` on `127.0.0.1:4318`, with the key in
-`/etc/gas/otelcol/splunk.token`, and a timer that runs `ship_otlp.mjs` every
-30 seconds as `gas-broker` (`SHIP_INTERVAL`, `SPLUNK_AO_SPANS`,
-`SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
+`/etc/gas/otelcol/splunk.token`, and the service `gas-ship-otlp`, which runs
+`ship_otlp.mjs --follow` as `gas-broker` and sends each commit within a
+fraction of a second of it landing (`SPLUNK_AO_SPANS`, `SPLUNK_AO_LAYERS`). Run it from a checkout `gas-broker` can read, not one in
 a private home, with a `NODE` that `gas-broker` can run and that the
 checkout's `node_modules` were built for: it refuses one that cannot open the
 ledger with them. The collector's binary goes in `/usr/local/lib/gas-otelcol`,

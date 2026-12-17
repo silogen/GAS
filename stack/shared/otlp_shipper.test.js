@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -524,6 +524,38 @@ test("through a collector on this host, ship_otlp.mjs needs no key, project or a
     assert.deepEqual([headers["splunk-ao-api-key"], headers["x-sf-token"], headers.project, headers.logstream, headers.agentstream], [undefined, undefined, undefined, undefined, undefined],
       "the collector adds them");
   } finally {
+    await cleanup();
+  }
+});
+
+test("ship_otlp.mjs --follow sends each commit as it lands, with no timer, and SIGTERM stops it with 0", async () => {
+  const { rx, dbPath, cleanup } = await fixture();
+  const env = { PATH: process.env.PATH, AUDIT_DB: dbPath, SPLUNK_AO_OTLP_URL: rx.url, SPLUNK_AO_VIA_COLLECTOR: "1", SPLUNK_AO_SPANS: "all" };
+  const rows = TURN();
+  commit(dbPath, rows.slice(0, 3));
+  const child = spawn(process.execPath, [SHIP, "--follow"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (c) => (stderr += c));
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+  const until = async (n, ms) => {
+    const end = Date.now() + ms;
+    while (rx.spans().length < n && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    return rx.spans().length;
+  };
+  try {
+    assert.equal(await until(3, 5000), 3, `what was there at the start: ${stderr}`);
+    const t0 = Date.now();
+    commit(dbPath, rows.slice(3, 6));
+    assert.equal(await until(6, 2000), 6, `a later commit: ${stderr}`);
+    assert.ok(Date.now() - t0 < 1500, `within a second or so, not a timer's interval (${Date.now() - t0} ms)`);
+    commit(dbPath, rows.slice(6));
+    assert.equal(await until(9, 2000), 9, `and the next: ${stderr}`);
+    assert.match(stderr, /following .*audit\.db/);
+    child.kill("SIGTERM");
+    assert.deepEqual(await exited, { code: 0, signal: null }, stderr);
+    assert.match(stderr, /stopped/);
+  } finally {
+    child.kill("SIGKILL");
     await cleanup();
   }
 });

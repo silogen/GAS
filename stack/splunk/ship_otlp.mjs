@@ -5,8 +5,9 @@
 
 // Sends the SQLite ledger's committed events to Splunk Agent Observability, or
 // any OTLP/HTTP trace receiver, as OpenTelemetry spans (shared/otlp_shipper.js).
-// Run it after a session, or on a timer; it resumes after the last row the
-// receiver accepted, so it is safe to re-run.
+// Run it after a session, or with --follow as a service that sends each commit
+// as it lands (shared/ledger_follow.js); it resumes after the last row the
+// receiver accepted, so it is safe to re-run or restart.
 //
 //   AUDIT_DB=... SPLUNK_AO_CONSOLE_URL=https://ao.example SPLUNK_AO_API_KEY_FILE=... \
 //   SPLUNK_AO_PROJECT=... SPLUNK_AO_AGENT_STREAM=... [SPLUNK_AO_LAYERS=all] node ship_otlp.mjs
@@ -31,7 +32,8 @@
 //
 // Exits 0 when everything committed so far was accepted, 1 when rows are still
 // waiting or the receiver rejected spans, 2 on a setting or a ledger that
-// cannot be used.
+// cannot be used. With --follow a failed run is retried with backoff and
+// logged; only a setting it cannot use ends it (2), SIGTERM ends it with 0.
 
 import { readTokenFile } from "../shared/secret_file.js";
 import { parseSpanSet } from "../shared/otlp_spans.js";
@@ -96,14 +98,41 @@ if (problems.length) {
 }
 
 const { shipOtlp } = await import("../shared/otlp_shipper.js");
-try {
-  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+const report = (r) => {
   const { untraced, withheld, others, rejected, watermark, error } = r;
   const left = withheld === undefined ? "" : `, ${withheld} of other layers left out`;
   const rest = others === undefined ? "" : `, ${others} other span(s) left out (SPLUNK_AO_SPANS=all sends them)`;
   say(`sent ${r.spans} span(s) from ${dbPath} to ${url} (${untraced} row(s) with no trace${left}${rest}); ` +
     `last row ${watermark}${rejected ? `; ${rejected} rejected` : ""}${error ? `; ${error}` : ""}`);
-  process.exit(error ? 1 : 0);
+};
+
+if (process.argv.includes("--follow")) {
+  const { followLedger } = await import("../shared/ledger_follow.js");
+  const stop = new AbortController();
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => stop.abort());
+  say(`following ${dbPath}: each commit is sent to ${url} as it lands`);
+  await followLedger({
+    dbPath,
+    signal: stop.signal,
+    run: async () => {
+      try {
+        const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+        if (r.spans || r.rejected || r.error) report(r);
+        return { ok: !r.error };
+      } catch (e) {
+        say(e.message || String(e));
+        return { ok: false };
+      }
+    },
+  });
+  say("stopped");
+  process.exit(0);
+}
+
+try {
+  const r = await shipOtlp({ dbPath, otlp: { url, headers }, layers, spans });
+  report(r);
+  process.exit(r.error ? 1 : 0);
 } catch (e) {
   say(e.message || String(e));
   process.exit(2);
