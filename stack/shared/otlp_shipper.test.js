@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { SqliteSink } from "./sqlite_sink.js";
 import { encodeExportTraceRequest, SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
-import { groupByResource, spanOfRow } from "./otlp_spans.js";
+import { groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { otlpWatermarkPath, shipOtlp } from "./otlp_shipper.js";
 
 const SHIP = join(fileURLToPath(new URL(".", import.meta.url)), "..", "splunk", "ship_otlp.mjs");
@@ -180,17 +180,32 @@ test("the encoding: ids as bytes, times in nanoseconds, every attribute type, li
 
 test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat, a tool call as execute_tool, refusals as errors; every span of a turn under its root, the ledger's parent a link; no text, and untraced rows are no span", () => {
   const rows = TURN().map((data, i) => ({ id: i + 1, data }));
-  const traceEnd = (t) => (t === T ? 1009.5 : null);
   const turnRoot = (t) => (t === T ? ROOT : null);
   const toolName = (id) => (id === "toolu_01" ? "run" : null);
-  const by = Object.fromEntries(rows.map((r) => [r.id, spanOfRow(r, { traceEnd, turnRoot, toolName })]));
+  const by = Object.fromEntries(rows.map((r) => [r.id, spanOfRow(r, { turnRoot, toolName })]));
 
-  const root = by[2].span;
+  const turnOpener = (t) => (t === T ? rows[1] : null);
+  const closesTurn = (t, id) => t === T && id === 6;
+  const root = turnRootOfRow(rows[5], { turnOpener, closesTurn }).span;
   assert.deepEqual([root.traceId, root.spanId, root.parentSpanId, root.name], [T, ROOT, null, "invoke_agent"],
     "the root every row of the turn names, which no row holds");
-  assert.deepEqual([root.startNs, root.endNs], [1_001_000_000_000n, 1_009_500_000_000n], "from the turn's start to its last row so far");
+  assert.deepEqual([root.startNs, root.endNs], [1_001_000_000_000n, 1_009_000_000_000n], "from the turn's start to the answer that closed it");
   assert.equal(root.attributes["gen_ai.operation.name"], "invoke_agent");
   assert.equal(root.attributes["gas.turn.envelope"], "ExecuteLocal");
+  assert.deepEqual([root.attributes["gas.ledger.row"], root.attributes["gas.turn.closed_by_row"]], [2, 6]);
+  assert.deepEqual(rows.filter((r) => r.id !== 6).map((r) => turnRootOfRow(r, { turnOpener, closesTurn })).filter(Boolean), [],
+    "only the row that closes the turn sends its root");
+  assert.equal(turnRootOfRow(rows[2], { turnOpener, closesTurn: () => true }), null, "a model call that asked for a tool does not close it");
+  const failed = { id: 6, data: { ...rows[5].data, result: { status: 502 } } };
+  assert.equal(turnRootOfRow(failed, { turnOpener, closesTurn: () => true }), null, "nor one that failed upstream, which may be retried");
+  const refusedCall = { id: 6, data: { ...rows[5].data, decision: "refused", request: { ...rows[5].data.request, refusal: { reason: "prompt_blocked" } }, result: { status: 403 } } };
+  const blocked = turnRootOfRow(refusedCall, { turnOpener, closesTurn: () => true }).span;
+  assert.deepEqual([JSON.parse(blocked.attributes["gen_ai.output.messages"])[0].content, blocked.status, blocked.attributes["error.type"]],
+    ["[refused by GAS: prompt_blocked]", { code: STATUS_CODE.ERROR, message: "prompt_blocked" }, "prompt_blocked"],
+    "a model call GAS refused closes the turn at once, as an error naming why");
+  assert.equal(turnRootOfRow(rows[5], { turnOpener: () => null, closesTurn }), null, "a turn with no llm.turn_classified has no root");
+  assert.deepEqual([by[2].span.name, by[2].span.spanId, by[2].span.parentSpanId, by[2].genai], ["llm.turn_classified", "9999999999999999", ROOT, false],
+    "the classification itself is a workflow span under the root");
 
   const chat = by[3];
   assert.deepEqual([chat.span.name, chat.span.kind, chat.span.parentSpanId], ["chat Qwen3", SPAN_KIND.CLIENT, ROOT]);
@@ -254,7 +269,7 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.deepEqual([by[5].span.attributes["gen_ai.input.messages"], by[5].span.attributes["gen_ai.output.messages"]],
     ['[{"role":"user","content":"[GAS ledger row: llm.ingress]"}]', '[{"role":"assistant","content":"[the row as written is in gas.data]"}]'],
     "any other row is a workflow span, with the input and output one must have");
-  assert.deepEqual([2, 3, 4, 5, 6, 7].map((i) => by[i].genai), [true, true, true, false, true, true], "agent, model call and tool spans are genai");
+  assert.deepEqual([3, 4, 5, 6, 7].map((i) => by[i].genai), [true, true, false, true, true], "model call and tool spans are genai");
   assert.equal(by[1].genai, false, "a session's start is not");
   assert.deepEqual(JSON.parse(by[5].span.attributes["gas.data"]), rows[4].data, "the row as written");
   assert.equal(groupByResource(rows.map((r) => by[r.id]).filter(Boolean)).length, 3,
@@ -267,16 +282,48 @@ test("with GAS_LEDGER_CONTENT's `content` on the row, the spans carry the text: 
   rows[2].data.content = { input: { text: "run the tests", chars: 13 }, output: { text: "I'll run make test.", chars: 19 } };
   rows[3].data.content = { stdout: { text: "ok 12 tests\n", chars: 12 }, stderr: { text: "warn", chars: 6000, truncated: true } };
   const answer = { text: "All 12 tests pass.", chars: 18 };
-  const ctx = { turnRoot: () => ROOT, turnAnswer: (t) => (t === T ? answer : null) };
-  const root = spanOfRow(rows[1], ctx).span.attributes;
+  rows[5].data.content = { output: answer };
+  const ctx = { turnRoot: () => ROOT, turnOpener: () => rows[1], closesTurn: (t, id) => id === 6 };
+  const root = turnRootOfRow(rows[5], ctx).span.attributes;
   assert.equal(root["gen_ai.input.messages"], '[{"role":"user","content":"run the tests"}]');
-  assert.equal(root["gen_ai.output.messages"], '[{"role":"assistant","content":"All 12 tests pass."}]');
+  assert.equal(root["gen_ai.output.messages"], '[{"role":"assistant","content":"All 12 tests pass."}]', "the answer of the call that closed the turn");
+  const end = { id: 20, data: { event: "axis.turn_end", time: 1012, identity, trace_id: T, span_id: "f1f1f1f1f1f1f1f1", parent_span_id: ROOT } };
+  const byEnd = turnRootOfRow(end, { ...ctx, closesTurn: (t, id) => id === 20, turnAnswer: (t) => (t === T ? answer : null) }).span;
+  assert.deepEqual([JSON.parse(byEnd.attributes["gen_ai.output.messages"])[0].content, byEnd.endNs], ["All 12 tests pass.", 1_012_000_000_000n],
+    "a turn no answer closed is closed by its end, with the last answer it had");
   const chat = spanOfRow(rows[2], ctx).span.attributes;
   assert.equal(chat["gen_ai.input.messages"], '[{"role":"user","content":"run the tests"}]');
   assert.equal(JSON.parse(chat["gen_ai.output.messages"])[0].content, "I'll run make test.");
   assert.equal(spanOfRow(rows[3], ctx).span.attributes["gen_ai.tool.call.result"],
     "ok 12 tests\n\n[stderr]\nwarn\n[cut by GAS at 4 of 6000 chars]\n[exit 0]");
   assert.match(spanOfRow(rows[5], ctx).span.attributes["gen_ai.input.messages"], /withheld by GAS/, "a row without content says what was withheld");
+});
+
+test("a control span whose row names no decision gets one, and a line saying what happened as its output", () => {
+  const spanOf = (data) => spanOfRow({ id: 1, data: { time: 1, campaign_id: "W1", prev_hash: "c".repeat(64), ...data } }).span;
+  const out = (data) => {
+    const s = spanOf(data);
+    return [s.attributes["gas.policy.decision"], JSON.parse(s.attributes["gen_ai.output.messages"])[0].content];
+  };
+  assert.deepEqual(out({ event: "axis.receipt.redeemed", command_id: "cmd-1", lease_id: "L2", lease_epoch: 3, policy_digest: `sha256:${"ab".repeat(32)}` }),
+    ["redeemed", "run receipt cmd-1 redeemed on lease L2 (epoch 3), policy abababababab"]);
+  assert.deepEqual(out({ event: "axis.ticket.checked", kind: "run", purpose: "toolcall", command_id: "cmd-1", ok: false, reason: "expired" }),
+    ["refused", "run toolcall ticket refused (expired) for cmd-1"]);
+  assert.deepEqual(out({ event: "axis.terminal.detach", lease_id: "L1", reason: "harness_ended", bytes_in: 10, bytes_out: 20 }),
+    ["detached", "terminal detached (harness_ended): 10 bytes in, 20 out"]);
+  assert.deepEqual(out({ event: "axis.catalog.admit", jev_source: "llm", authorities: [{ label: "Development", action: "allow", lease_id: "L3" }, { label: "Testing", action: "allow" }], held: [{}] }),
+    ["admitted", "catalog admitted 2 roles (Development allow, Testing allow), 1 minted, 1 held for approval; selector llm"]);
+  assert.deepEqual(out({ event: "axis.lineage.authority_mismatch", claimed_role_id: "dev", reason: "role_not_admitted" }),
+    ["not_honoured", "authority claim dev not honoured (role_not_admitted); ran as the turn's lease"]);
+  assert.deepEqual(out({ event: "axis.lineage.authority_mismatch", reason: "omitted" }),
+    ["not_honoured", "the call named no authority; ran as the turn's lease"]);
+  assert.deepEqual(out({ event: "axis.turn_end", turn_end: { turn: 0, reason: "next_turn", revoked: ["L1", "L2"] } }),
+    ["ended", "turn 0 ended (next_turn): 2 leases revoked"]);
+  const detach = spanOf({ event: "axis.terminal.detach", lease_id: "L1", reason: "harness_ended" });
+  assert.equal(detach.events[0].attributes["gas.policy.summary"], detach.attributes["gas.policy.summary"], "the span event carries it too");
+  assert.equal(detach.attributes["gas.policy.reason"], "harness_ended", "the row's own reason is kept");
+  assert.deepEqual(out({ event: "axis.authority.changed", lease_id: "L1", reason: "row_narrowed" }), [null, "row_narrowed"],
+    "a kind with no summary keeps its decision and reason");
 });
 
 test("a span's events are encoded as OTLP Span.events: time, name and attributes", () => {
@@ -295,7 +342,7 @@ test("every traced row reaches the receiver as protobuf with the key, project an
   try {
     const events = TURN();
     commit(dbPath, events);
-    assert.deepEqual(await shipOtlp({ dbPath, otlp, pageSize: 4, spans: "all" }), { spans: 9, untraced: 0, rejected: 0, watermark: 9, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, pageSize: 4, spans: "all" }), { spans: 10, untraced: 0, rejected: 0, watermark: 9, error: null });
     assert.equal(rx.got.length, 3);
     for (const r of rx.got) {
       assert.equal(r.url, "/otel/v1/traces");
@@ -303,13 +350,15 @@ test("every traced row reaches the receiver as protobuf with the key, project an
       assert.deepEqual([r.headers["splunk-ao-api-key"], r.headers.project, r.headers.logstream], ["k", "gas", "desk"]);
     }
     const spans = rx.spans();
-    assert.deepEqual(spans.map((s) => s.attributes["gas.ledger.row"]).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(spans.map((s) => s.attributes["gas.ledger.row"]).sort((a, b) => a - b), [1, 2, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert.deepEqual(spans.map((s) => s.name).sort(), [
       "axis.session_end", "axis.session_start", "chat Qwen3", "chat Qwen3", "execute_tool run", "execute_tool run", "invoke_agent", "llm.ingress",
-      "policy axis.authority.changed",
+      "llm.turn_classified", "policy axis.authority.changed",
     ]);
-    const root = spans.find((s) => s.name === "invoke_agent");
-    assert.equal(root.end, 1_009_500_000_000n, "the root ends at the turn's last row in the ledger, not of its page");
+    const root = spans.filter((s) => s.name === "invoke_agent");
+    assert.equal(root.length, 1, "sent once");
+    assert.deepEqual([root[0].end, root[0].attributes["gas.turn.closed_by_row"]], [1_009_000_000_000n, 6],
+      "with the page of the answer that closed it, though its llm.turn_classified was in an earlier page");
     assert.deepEqual([...new Set(spans.filter((s) => s.traceId === T && s.spanId !== ROOT).map((s) => s.parentSpanId))], [ROOT],
       "every span of the turn is under its root, though the ledger has the call under its request");
     const chats = new Set(spans.filter((s) => s.name.startsWith("chat")).map((s) => s.spanId));
@@ -423,7 +472,7 @@ test("a ledger replaced under the watermark is refused; the work layer alone lea
     events.splice(7, 0, { event_id: eid(), event: "axis.turn_end", time: 1009.8, identity, trace_id: T, span_id: "f1f1f1f1f1f1f1f1", parent_span_id: ROOT });
     commit(dbPath, events);
     const work = new Set(["work"]);
-    assert.deepEqual(await shipOtlp({ dbPath, otlp, layers: work, spans: "all" }), { spans: 8, untraced: 0, withheld: 2, rejected: 0, watermark: 10, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp, layers: work, spans: "all" }), { spans: 9, untraced: 0, withheld: 2, rejected: 0, watermark: 10, error: null });
     assert.ok(!rx.spans().some((s) => s.name === "axis.turn_end"));
     await assert.rejects(shipOtlp({ dbPath, otlp, spans: "all" }), /shipped with layers\/spans work\/all, not all\/all/);
 
@@ -440,7 +489,7 @@ test("by default only Splunk's span types (agent, model call, tool call) and con
   const other = await fixture();
   try {
     commit(dbPath, TURN());
-    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 6, untraced: 0, others: 3, rejected: 0, watermark: 9, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath, otlp }), { spans: 6, untraced: 0, others: 4, rejected: 0, watermark: 9, error: null });
     const genai = rx.spans();
     assert.deepEqual(genai.map((s) => s.name).sort(),
       ["chat Qwen3", "chat Qwen3", "execute_tool run", "execute_tool run", "invoke_agent", "policy axis.authority.changed"]);
@@ -451,7 +500,7 @@ test("by default only Splunk's span types (agent, model call, tool call) and con
     await assert.rejects(shipOtlp({ dbPath, otlp, spans: "everything" }), /unknown span set everything \(genai or all\)/);
 
     commit(other.dbPath, TURN());
-    assert.deepEqual(await shipOtlp({ dbPath: other.dbPath, otlp: other.otlp, spans: "all" }), { spans: 9, untraced: 0, rejected: 0, watermark: 9, error: null });
+    assert.deepEqual(await shipOtlp({ dbPath: other.dbPath, otlp: other.otlp, spans: "all" }), { spans: 10, untraced: 0, rejected: 0, watermark: 9, error: null });
     for (const s of other.rx.spans()) {
       const needs = s.attributes["gen_ai.operation.name"] === "execute_tool"
         ? ["gen_ai.tool.name", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]
@@ -492,7 +541,8 @@ test("ship_otlp.mjs exits 0 when caught up, 1 while rows wait, 2 on a setting it
     rx.answer(() => [200, "{}"]);
     const ok = await run();
     assert.equal(ok.status, 0, ok.stderr);
-    assert.match(ok.stderr, /sent 2 span\(s\) .*1 other span\(s\) left out \(SPLUNK_AO_SPANS=all sends them\)/, "the session's start is not a span Splunk documents");
+    assert.match(ok.stderr, /sent 1 span\(s\) .*2 other span\(s\) left out \(SPLUNK_AO_SPANS=all sends them\)/,
+      "the session's start and the turn's classification are not spans Splunk documents");
     assert.equal(rx.got.at(-1).headers["splunk-ao-api-key"], "secret-key");
     assert.match((await run()).stderr, /sent 0 span\(s\)/);
   } finally {
@@ -546,10 +596,11 @@ test("ship_otlp.mjs --follow sends each commit as it lands, with no timer, and S
     assert.equal(await until(3, 5000), 3, `what was there at the start: ${stderr}`);
     const t0 = Date.now();
     commit(dbPath, rows.slice(3, 6));
-    assert.equal(await until(6, 2000), 6, `a later commit: ${stderr}`);
+    assert.equal(await until(7, 2000), 7, `a later commit, with the answer and so the turn's root: ${stderr}`);
     assert.ok(Date.now() - t0 < 1500, `within a second or so, not a timer's interval (${Date.now() - t0} ms)`);
+    assert.equal(rx.spans().filter((s) => s.name === "invoke_agent").length, 1);
     commit(dbPath, rows.slice(6));
-    assert.equal(await until(9, 2000), 9, `and the next: ${stderr}`);
+    assert.equal(await until(10, 2000), 10, `and the next: ${stderr}`);
     assert.match(stderr, /following .*audit\.db/);
     child.kill("SIGTERM");
     assert.deepEqual(await exited, { code: 0, signal: null }, stderr);

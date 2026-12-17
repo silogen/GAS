@@ -3234,11 +3234,19 @@ ledger, which stays the record.
   lease and root lease, and the row as written in `gas.data`. The resource is
   the row's `resource`, with `splunk_ao.session.id`.
 - **The turn's root.** Every row of a turn is under the turn's `root_span_id`,
-  which no row holds, so `llm.turn_classified` is sent as that span:
-  `invoke_agent`, from the turn's start to the last row of its trace in the
-  ledger when it is sent. A turn sent while it runs keeps the end it had then.
-  A turn with no `llm.turn_classified` (the two-process connector) has no root
-  span.
+  which no row holds, so the shipper makes that span, `invoke_agent`, from the
+  turn's `llm.turn_classified` (its id, start and prompt) and sends it with the
+  row that closes the turn: the first `llm.request` of the trace that GAS
+  refused, or that was allowed, answered 2xx and asked for no tool, else the
+  turn's `axis.turn_end`. It ends at that row, with that call's answer (from
+  `axis.turn_end`, the trace's last answer), and `gas.turn.closed_by_row`
+  names the row. A refused call makes the output `[refused by GAS: <reason>]`
+  and the span an error with that `error.type`, so a blocked prompt's turn is
+  sent at once. An upstream failure does not close the turn, as the harness
+  may retry it. So a turn is sent once, as soon as it has its outcome, and a
+  shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
+  workflow span under the root. A turn with no `llm.turn_classified` (the
+  two-process connector) has no root span, nor does one that nothing closed.
 - **Every span of a turn under its root.** The ledger's parents are causal: a
   tool call is under the `llm.request` that asked for it, and its
   `llm.ingress` under the call (§8.2). Splunk Agent Observability gives a model
@@ -3268,13 +3276,20 @@ ledger, which stays the record.
   `llm.turn_classified` `content.prompt` (the user's words the turn was
   classified on), `axis.toolcall` `content.stdout` and `content.stderr`. The
   spans then carry that text: a model call's input and answer, the turn's
-  prompt and the last answer of its trace when it is sent, a tool's output
-  and exit code. The HEC copy sends the rows as written, `content` with them.
+  prompt and answer, a tool's output and exit code. The HEC copy sends the rows as written, `content` with them.
 - **Control spans.** A row of the authority layer (§8.3) is sent as
   `policy <event>`, `gas.span.type` `control`, with `gas.policy.event`,
   `gas.policy.decision`, `gas.policy.reason`, `gas.policy.lease_id` and
   `gas.policy.approver` (each where the row has one), and the same attributes
-  as one span event named `gas.policy`. A row of it that names only a lease
+  as one span event named `gas.policy`. The kinds whose fields name no
+  decision get one and a line saying what happened, `gas.policy.summary`,
+  which is also the span's output: a receipt, harness or service
+  `redeemed` (its command, lease, epoch and policy digest), a ticket `good`
+  or `refused`, a terminal `attached` or `detached`, the policy probe and the
+  catalog `admitted` (the roles, how many minted and held), an authority
+  claim `not_honoured` (its reason and what ran instead) and a turn `ended`
+  (its reason and the leases revoked). Any other row's output is its decision
+  and reason, else `[the row as written is in gas.data]`. A row of it that names only a lease
   gets ids made from the row: the trace from its `campaign_id` (else
   `lease_id`, else session), the span from its `event_id` (else its
   `prev_hash`: the broker's rows have none), so it is sent again as the same

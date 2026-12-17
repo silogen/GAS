@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf } from "./otlp_spans.js";
+import { closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -145,10 +145,22 @@ export async function shipOtlp({
       }
     }
     const page = db.prepare("SELECT id, data FROM events WHERE id > ? ORDER BY id LIMIT ?");
-    const lastOfTrace = db.prepare(
-      "SELECT MAX(json_extract(data, '$.time')) AS t FROM events WHERE json_extract(data, '$.trace_id') = ?",
+    const openerOfTrace = db.prepare(
+      `SELECT id, data FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.turn_classified'
+        ORDER BY id LIMIT 1`,
     );
-    const traceEnd = (traceId) => lastOfTrace.get(traceId)?.t ?? null;
+    const turnOpener = (traceId) => {
+      const row = openerOfTrace.get(traceId);
+      return row ? { id: row.id, data: JSON.parse(row.data) } : null;
+    };
+    const closersOfTrace = db.prepare(
+      `SELECT id, data FROM events
+        WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.request', 'axis.turn_end')
+          AND id <= ? ORDER BY id`,
+    );
+    const closesTurn = (traceId, id) =>
+      closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id === id;
     const rootOfTrace = db.prepare(
       `SELECT json_extract(data, '$.parent_span_id') AS root FROM events
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.turn_classified', 'llm.request')
@@ -193,7 +205,15 @@ export async function shipOtlp({
       const rows = page.all(watermark, pageSize).map((r) => ({ id: r.id, data: JSON.parse(r.data) }));
       if (rows.length === 0) return result(rejectedWhy && `${totals.rejected} span(s) rejected: ${rejectedWhy}`);
       const sending = rows.filter((r) => keep(r.data));
-      const converted = sending.map((r) => spanOfRow(r, { traceEnd, turnRoot, toolName, turnAnswer })).filter(Boolean);
+      const converted = [];
+      let untraced = 0;
+      for (const r of sending) {
+        const span = spanOfRow(r, { turnRoot, toolName });
+        if (span) converted.push(span);
+        else untraced += 1;
+        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
+        if (root) converted.push(root);
+      }
       const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
       if (outgoing.length) {
         const body = encodeExportTraceRequest(groupByResource(outgoing));
@@ -206,7 +226,7 @@ export async function shipOtlp({
       writeWatermark(statePath, watermark, String(rows.at(-1).data.event_id ?? "-"), key);
       totals.spans += outgoing.length;
       totals.others += converted.length - outgoing.length;
-      totals.untraced += sending.length - converted.length;
+      totals.untraced += untraced;
       totals.withheld += rows.length - sending.length;
     }
   } finally {
