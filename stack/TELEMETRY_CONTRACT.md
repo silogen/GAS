@@ -3251,6 +3251,12 @@ ledger, which stays the record.
   shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
   workflow span under the root. A turn with no `llm.turn_classified` (the
   two-process connector) has no root span, nor does one that nothing closed.
+- **A model call names the model the gateway asked the provider for.** The
+  gateway may send another model than the harness asked for (a forced
+  frontier model, the router's pick), so `gen_ai.request.model` is the
+  request's `model` as sent upstream, `gas.harness.requested_model` what the
+  harness asked for, and `gas.model.replaced` true when the two differ. The
+  span is `chat <gen_ai.response.model>`, else `chat <gen_ai.request.model>`.
 - **Every span of a turn under its root.** The ledger's parents are causal: a
   tool call is under the `llm.request` that asked for it, and its
   `llm.ingress` under the call (§8.2). Splunk Agent Observability gives a model

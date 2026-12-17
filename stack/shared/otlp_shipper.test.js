@@ -210,6 +210,13 @@ test("rows as GenAI spans: the turn's root as invoke_agent, a model call as chat
   assert.deepEqual([JSON.parse(refusedChat.attributes["gen_ai.output.messages"])[0].content, refusedChat.attributes["error.type"]],
     ["[refused by the model: its provider's safety classifier stopped the answer]\nI'll", "model_refusal"],
     "its span says the model refused, not GAS, and is an error");
+  const forced = spanOfRow({ id: 7, data: { ...rows[2].data, attributes: { ...rows[2].data.attributes,
+    "gen_ai.request.model": "claude-opus-5-5", "gen_ai.response.model": "claude-sonnet-5-5" }, request: { ...rows[2].data.request, model: "claude-sonnet-5-5" } } },
+  { turnRoot, toolName }).span;
+  assert.deepEqual([forced.name, forced.attributes["gen_ai.request.model"], forced.attributes["gas.harness.requested_model"], forced.attributes["gas.model.replaced"]],
+    ["chat claude-sonnet-5-5", "claude-sonnet-5-5", "claude-opus-5-5", true],
+    "the model the gateway asked the provider for, and the one the harness asked the gateway for");
+  assert.equal(by[3].span.attributes["gas.model.replaced"], false);
   const endAfterRefusal = turnRootOfRow({ id: 20, data: { ...rows[5].data, event: "axis.turn_end", turn_end: { turn: 0 } } },
     { turnOpener, closesTurn: () => true, turnAnswer: () => answerOf({ ...modelRefusal.data, content: { output: null } }) }).span;
   assert.equal(JSON.parse(endAfterRefusal.attributes["gen_ai.output.messages"])[0].content,

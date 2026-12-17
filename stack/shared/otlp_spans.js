@@ -129,7 +129,9 @@ function chat(e, toolName) {
       })),
     } : {}),
   };
-  const model = e.attributes?.["gen_ai.request.model"] ?? r.model ?? null;
+  const requested = e.attributes?.["gen_ai.request.model"] ?? null;
+  const sent = r.model ?? requested;
+  const model = e.attributes?.["gen_ai.response.model"] ?? sent;
   const failed = e.request?.refusal?.reason ? error(e.request.refusal.reason)
     : res.status >= 400 ? error(res.status, `HTTP ${res.status}`)
       : e.decision && e.decision !== "allow" ? error(e.decision)
@@ -145,6 +147,9 @@ function chat(e, toolName) {
       "gen_ai.input.messages": messages("user", said(e.content?.input)
         ?? withheld(`${plural(r.messages, "message")}, ${plural(r.prompt_chars, "char")}`)),
       "gen_ai.output.messages": JSON.stringify([output]),
+      "gen_ai.request.model": sent,
+      "gas.harness.requested_model": requested,
+      "gas.model.replaced": Boolean(requested && sent && requested !== sent),
       ...failed?.attributes,
     },
     status: failed?.status,
