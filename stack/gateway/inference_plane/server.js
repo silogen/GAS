@@ -84,6 +84,7 @@ import { sessionEnabled } from "../../shared/admit_consult.js";
 import { createReleaseGate, refusalMessage } from "../../shared/harness_release.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
+import { contentText, lastMessageText, ledgerContentConfig } from "../ledger_content.js";
 
 const upstreamTimeoutMs = (await applyUpstreamTimeout()) ?? undefined;
 
@@ -258,6 +259,7 @@ export function createInferenceProxy({
     throw new Error(`GAS_RESPONSES_UPSTREAM must be an http(s) URL, got ${cfg.responses.upstream}`);
   }
   if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
+  const capture = ledgerContentConfig(env);
   const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
   // A local model on the selector's port gets the conversation: it is called
   // only while that port's AXIS_SELECTOR_UID answers, as the selector is.
@@ -794,7 +796,7 @@ export function createInferenceProxy({
       try {
         const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
         const cls = await classifyTurn(classifyText, env, { catalog, trace, lineage: requestLineage() });
-        theSink.emit(buildTurnClassified(identity, trace, cls));
+        theSink.emit(buildTurnClassified(identity, trace, cls, capture ? { prompt: contentText(classifyText, capture) } : null));
         if (typeof onTurnClassified === "function") {
           const ownWords = userText(wire.userWords(reqBody), ingressCfg.harness);
           await onTurnClassified(identity.session, trace.turn ?? 0, cls, { ownWords });
@@ -1101,6 +1103,9 @@ export function createInferenceProxy({
       retryOfTurn: retryOf,
       providerRefusal,
       release: placed.release,
+      content: capture
+        ? { input: contentText(lastMessageText(reqBody), capture), output: contentText(parsed.completionText, capture) }
+        : null,
     });
     for (const call of nativeCalls) theSink.emit(buildLlmNativeCall(identity, trace, call, requestLineage(), seq));
   }

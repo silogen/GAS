@@ -178,10 +178,11 @@ export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = 
 /** Per-turn envelope PROPOSAL (the ledger seam to the tool plane). The proxy
  *  classifies the prompt. On the unified daemon the broker mints the turn child
  *  in that classify callback, before inference. The two-process connector still
- *  reads this row on the first tool call. Privacy: never carries prompt text —
+ *  reads this row on the first tool call. Privacy: carries no prompt text unless
+ *  the desk set GAS_LEDGER_CONTENT=on (`content.prompt`, ledger_content.js) —
  *  only the envelope/category/approval, the cross-check's labels and error code,
  *  and a digest of the JEV scores. */
-export function buildTurnClassified(identity, trace, classification = {}) {
+export function buildTurnClassified(identity, trace, classification = {}, content = null) {
   return {
     event: "llm.turn_classified",
     time: nowEpoch(),
@@ -205,6 +206,7 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     consult: classification.consult ?? null,
     hidden_chars: classification.hidden_chars ?? 0,
     ...(classification.continuation ? { continuation: true } : {}),
+    ...(content ? { content } : {}),
   };
 }
 
@@ -382,6 +384,7 @@ export function buildLlmRequest({
   release = null,
   refusal = null,
   links = null,
+  content = null,
 }) {
   const spanId = newSpanId();
   const placed = releaseBlock(release);
@@ -465,5 +468,7 @@ export function buildLlmRequest({
           tokens_measured: false,
           tool_use_ids: [],
         },
+    // Only with GAS_LEDGER_CONTENT=on (ledger_content.js): { input, output }.
+    ...(content ? { content } : {}),
   };
 }
