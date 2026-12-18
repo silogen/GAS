@@ -198,7 +198,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
-import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal } from "../shared/catalog.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -1604,8 +1604,10 @@ export function createUnifiedGateway({
     const by = new Set(holding.map((d) => HELD_BY[d.reason] ?? "other"));
     if (by.size === 0 && cls?.approval === "require_approval") by.add("other");
     if (cls?.envelope === "WriteCapable") by.add("envelope");
+    const rows = [cls?.category, ...holding.map((d) => d.label)];
     return {
-      approver_rule: approverRuleFor(catalog, [cls?.category, ...holding.map((d) => d.label)]),
+      approver_rule: approverRuleFor(catalog, rows),
+      row_envelope: rowEnvelopeFor(catalog, rows),
       held_by: [...by].sort(),
     };
   }
@@ -2343,7 +2345,16 @@ export function createUnifiedGateway({
     const r = routeFitting((c) => (rowOf(c) ? c.grant.egress.find(grantsPullRequests) : null), [fits], authority);
     if (!r || r.refused) return r;
     const row = rowOf(r);
-    return { lease_id: r.lease_id, item: r.item, envelope: r.lease.envelope, egress: r.grant.egress, label: row.label, approver_rule: rowApprover(row), route: r.route };
+    return {
+      lease_id: r.lease_id,
+      item: r.item,
+      envelope: r.lease.envelope,
+      egress: r.grant.egress,
+      label: row.label,
+      approver_rule: rowApprover(row),
+      row_envelope: row.envelope ?? null,
+      route: r.route,
+    };
   }
 
   // The search item a search acts under (gateway/web_search.js), routed: one

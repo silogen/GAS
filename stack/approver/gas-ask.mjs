@@ -19,7 +19,9 @@
 //                                              turn as it arrives, with a bell (and
 //                                              notify-send with --notify), and each as it is settled
 //
-// On a Halo install, `gas ask ...` runs this (platforms/halo/gas.sh).
+// On a Halo install, `gas ask ...` runs this (platforms/halo/gas.sh), and
+// `gas claude` asks the same question in its own terminal when a held turn of
+// your session is yours to approve (scripts/session_door.mjs, approver/terminal_ask.js).
 // APPROVER_REQUESTER_SOCKET (default /run/gas-approver/requester.sock). The
 // approver takes who you are from the kernel and shows only your session's
 // plans, questions and held releases, and its held turns whose row says
@@ -27,7 +29,10 @@
 // plan wider than APPROVER_SELF_APPROVE or than your request, one on a turn
 // held by anything but its own row, on a row that says approver: approvers,
 // on a held push or mail, or on a tainted session waits for an approver
-// (gas-approve).
+// (gas-approve). With APPROVER_SELF_APPROVE=catalog the row alone decides:
+// what a row that says approver: self holds is yours, up to that row's own
+// envelope, and a row with no approver is an approver's. watch also says
+// when a held turn of your session is an approver's, and why.
 
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -146,6 +151,9 @@ function watch({ notify }) {
     } else if (m.type === "pending") {
       print(m.approval);
       alert(m.approval);
+    } else if (m.type === "held_for_approver") {
+      const a = m.approval;
+      console.log(`${a.approval_id}  turn=${a.turn} held for ${shown(a.category ?? "?")}, needs ${shown(a.envelope)}: an approver decides it (${shown(a.self_approvable)})`);
     } else if (m.type === "settled") {
       const by = m.approver ? ` by ${m.approver}${m.approver_role === "requester" ? " (you)" : ""}` : "";
       console.log(`${m.approval_id}  ${m.kind} ${m.decision}${by}`);

@@ -141,6 +141,110 @@ test("selfApprovable: a release on a row that says approvers is an approver's un
   assert.equal(selfApprovable(plan, "WriteCapable", "dev"), "row_approvers");
 });
 
+test("selfApprovable under catalog: a row that says self decides, up to its own envelope, and every floor still holds", () => {
+  const named = { audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 };
+  const turn = {
+    kind: "turn",
+    envelope: "WriteCapable",
+    row_envelope: "WriteCapable",
+    approver_rule: "self",
+    held_by: ["envelope", "row"],
+    egress: [],
+    taint: null,
+  };
+  const plan = { kind: "plan", needs: "ExecuteLocal", classified: "ExecuteLocal", held: false, taint: null, approver_rule: "self", row_envelope: "ExecuteLocal" };
+  const pr = { ...turn, kind: "pull_request", held_by: ["row"], egress: [named] };
+  for (const approval of [
+    turn,
+    { ...turn, envelope: "ExecuteLocal", held_by: ["row"] },
+    { ...turn, taint: { cleared: true } },
+    { ...turn, egress: [named] },
+    pr,
+    plan,
+    { ...plan, held: true, held_by: ["row"] },
+  ]) {
+    assert.equal(selfApprovable(approval, "catalog"), null, JSON.stringify(approval));
+    assert.equal(selfApprovable(approval, "catalog", "dev"), null, JSON.stringify(approval));
+  }
+  const refused = [
+    [{ ...turn, approver_rule: null }, "not_self_row"],
+    [{ ...turn, approver_rule: "approvers" }, "not_self_row"],
+    [{ ...plan, approver_rule: null }, "not_self_row"],
+    [{ ...plan, approver_rule: "approvers" }, "not_self_row"],
+    [{ ...pr, approver_rule: null }, "not_self_row"],
+    [{ ...turn, row_envelope: "ExecuteLocal" }, "beyond_row"],
+    [{ ...turn, row_envelope: null }, "beyond_row"],
+    [{ ...turn, row_envelope: "Root" }, "beyond_row"],
+    [{ ...turn, envelope: "Root" }, "beyond_row"],
+    [{ ...plan, needs: "WriteCapable", classified: "WriteCapable" }, "beyond_row"],
+    [{ ...plan, needs: "WriteCapable", row_envelope: "WriteCapable" }, "beyond_request"],
+    [{ ...turn, taint: { cleared: false } }, "tainted"],
+    [{ ...turn, held_by: ["confirm", "envelope", "row"] }, "floor_hold"],
+    [{ ...turn, held_by: ["other"] }, "floor_hold"],
+    [{ ...plan, held: true, held_by: ["confirm"] }, "floor_hold"],
+    [{ ...turn, egress: [{ audience: "github", scopes: ["repo.push"] }] }, "floor_publish"],
+    [{ ...turn, egress: [{ ...named, repo: "" }] }, "floor_publish"],
+    [{ ...turn, egress: [named, { audience: "mail" }] }, "floor_publish"],
+    [{ ...pr, egress_clipped: true }, "floor_publish"],
+    [{ kind: "packages" }, "not_a_plan"],
+    [{ kind: "command", approver_rule: "self" }, "not_a_plan"],
+    [{ kind: "question" }, "not_a_plan"],
+  ];
+  for (const [approval, why] of refused) assert.equal(selfApprovable(approval, "catalog"), why, JSON.stringify(approval));
+  // The other limits are as they were: catalog's row_envelope does not widen them.
+  assert.equal(selfApprovable(turn, "ExecuteLocal"), "beyond_limit");
+  assert.equal(selfApprovable({ ...turn, approver_rule: null }, "WriteCapable"), "not_a_plan");
+  assert.equal(selfApprovable(turn, "off"), "self_approve_off");
+});
+
+test("under catalog the gateway hears whether its requester may approve, and a watch is told of a held turn that is an approver's, with nothing to act on", async () => {
+  await withRequester(
+    async ({ submit, as, sockets, peer, gateway }) => {
+      const queued = new Map();
+      readLines(gateway, (m) => m.type === "queued" && queued.set(m.approval_id, m));
+      peer.uid = DEV;
+      const watch = net.createConnection(sockets.requester);
+      const heard = [];
+      readLines(watch, (m) => heard.push(m));
+      await new Promise((r) => watch.once("connect", r));
+      send(watch, { op: "watch" });
+      await waitFor(() => heard.some((m) => m.type === "list_end"));
+      const turn = { kind: "turn", envelope: "WriteCapable", category: "Remediation", labels: ["Remediation"], held_by: ["envelope", "row"], row_envelope: "WriteCapable" };
+      await submit({ approval_id: "t-self", ...turn, approver_rule: "self", asked: "create a folder called demo-spans" });
+      await submit({ approval_id: "t-none", ...turn, approver_rule: null });
+      await waitFor(() => queued.size === 2);
+      assert.equal(queued.get("t-self").self_approvable, true);
+      assert.equal(queued.get("t-none").self_approvable, "not_self_row");
+      await waitFor(() => heard.some((m) => m.type === "held_for_approver"));
+      const mine = heard.find((m) => m.type === "pending").approval;
+      assert.deepEqual([mine.approval_id, mine.self_approvable, mine.asked], ["t-self", true, "create a folder called demo-spans"]);
+      const other = heard.find((m) => m.type === "held_for_approver").approval;
+      assert.deepEqual(
+        other,
+        { approval_id: "t-none", kind: "turn", session: "s1", turn: 1, envelope: "WriteCapable", category: "Remediation", labels: ["Remediation"], requested_at: other.requested_at, self_approvable: "not_self_row" },
+        "no rule, no asked text, nothing to act on",
+      );
+      assert.match((await as(DEV)({ op: "approve", approval_id: "t-none" })).error, /not your session's/);
+      assert.deepEqual(await as(DEV)({ op: "approve", approval_id: "t-self" }), { type: "ok", approver: "alice" });
+      await waitFor(() => heard.some((m) => m.type === "settled" && m.approval_id === "t-self"));
+      // Another developer hears of neither.
+      peer.uid = OTHER;
+      const theirs = await new Promise((resolve) => {
+        const s = net.createConnection(sockets.requester);
+        const got = [];
+        readLines(s, (m) => {
+          got.push(m);
+          if (m.type === "list_end") setTimeout(() => (s.destroy(), resolve(got)), 50);
+        });
+        s.once("connect", () => send(s, { op: "watch" }));
+      });
+      assert.deepEqual(theirs.map((m) => m.type), ["list_end"]);
+      watch.destroy();
+    },
+    { selfApprove: "catalog" },
+  );
+});
+
 test("the requester socket needs the kernel to name who asks, and a known limit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "req-"));
   try {

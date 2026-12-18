@@ -21,6 +21,7 @@ import {
   publishRow,
   pushesOnlyToNamedRepo,
   rowApprover,
+  rowEnvelopeFor,
   shippedCatalogPath,
   stagingCatalogRefusal,
 } from "./catalog.js";
@@ -136,6 +137,17 @@ test("the narrowest rule wins: approvers, then none, then self; a label the cata
   assert.equal(approverRuleFor(c, ["Development", "Nowhere"]), "approvers");
   assert.equal(approverRuleFor(c, [null, undefined]), null);
   assert.equal(approverRuleFor(null, ["Development"]), "approvers");
+});
+
+test("rowEnvelopeFor: the widest envelope of the named rows; none named, or one unknown, is null", () => {
+  const c = assertCatalog(v2(row(), publish(), row({ role_id: 2, label: "Research", envelope: "ReadOnly" })));
+  assert.equal(rowEnvelopeFor(c, ["Development"]), "ExecuteLocal");
+  assert.equal(rowEnvelopeFor(c, ["Research", "Development"]), "ExecuteLocal");
+  assert.equal(rowEnvelopeFor(c, ["Development", "Publish", "Development"]), "WriteCapable");
+  assert.equal(rowEnvelopeFor(c, ["Development", "Nowhere"]), null);
+  assert.equal(rowEnvelopeFor(c, [null, undefined]), null);
+  assert.equal(rowEnvelopeFor(null, ["Development"]), null);
+  assert.equal(rowEnvelopeFor({ rows: [{ label: "Odd", envelope: "Root" }] }, ["Odd"]), null);
 });
 
 test("publishRow and egressLeavesHost: a push or a mail, not a fetch or a search", () => {
