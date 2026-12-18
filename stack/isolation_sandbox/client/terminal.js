@@ -44,6 +44,9 @@ export function noticeLine(label, text, cols = 80) {
  * passed. One that others wait behind gives way after holdMs on the screen,
  * so a hold and the decision on it both reach the developer. At most `max`
  * wait; past that the oldest waiting is dropped.
+ * A notice raised with pinMs is drawn at once and again after each write of
+ * the harness's, still or not (a spinner never is), and stays until a key or
+ * pinMs, the others waiting behind it until then; it goes before one not yet drawn.
  * show(line) draws one ((cols) => text); hide() takes it off.
  */
 export class NoticeBoard {
@@ -77,9 +80,13 @@ export class NoticeBoard {
     return this.#current !== null;
   }
 
-  raise(line) {
-    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null };
-    if (!this.#current) {
+  raise(line, { pinMs = 0 } = {}) {
+    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null, pinMs };
+    if (!this.#current || (pinMs && !this.#current.shown)) {
+      if (this.#current) {
+        this.#clearTimer(this.#current.timer);
+        this.#queue.unshift(this.#current);
+      }
       this.#current = notice;
       this.still();
       return;
@@ -94,6 +101,11 @@ export class NoticeBoard {
     const notice = this.#current;
     if (!notice) return;
     this.#clearTimer(notice.timer);
+    if (notice.pinMs) {
+      if (this.#now() - notice.since >= notice.pinMs) this.#next();
+      else notice.timer = this.#setTimer(() => this.#draw(), 0);
+      return;
+    }
     const left = this.#waitMs - (this.#now() - notice.since);
     if (left <= 0 && notice.shown) {
       this.#next();
@@ -126,7 +138,10 @@ export class NoticeBoard {
 
   #yieldLater() {
     if (this.#yield) return;
-    const wait = Math.max(this.#holdMs - (this.#now() - this.#current.shownAt), 0);
+    const current = this.#current;
+    const wait = current.pinMs
+      ? Math.max(current.pinMs - (this.#now() - current.since), 0)
+      : Math.max(this.#holdMs - (this.#now() - current.shownAt), 0);
     this.#yield = this.#setTimer(() => {
       this.#yield = null;
       this.#hide();

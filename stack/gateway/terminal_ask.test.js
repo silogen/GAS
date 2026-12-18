@@ -30,6 +30,7 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
   let nextTimer = 1;
   const sent = [];
   const notices = [];
+  const pins = [];
   const harness = [];
   const screens = [];
   let open = null;
@@ -40,7 +41,10 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
       sent.push(msg);
       return typeof reply === "function" ? reply(msg) : new Promise((r) => replies.push(() => r(reply)));
     },
-    notify: (text) => notices.push(text),
+    notify: (text, opts) => {
+      notices.push(text);
+      pins.push(opts?.pinMs ?? 0);
+    },
     open: (hooks) => {
       const screen = { hooks, text: "", closed: false };
       screens.push(screen);
@@ -80,7 +84,7 @@ function rig({ reply = { type: "ok", approver: "alice" }, timeoutMs = 1000, guar
     while (replies.length) replies.shift()();
     await new Promise((r) => setImmediate(r));
   };
-  return { ask, sent, notices, harness, screens, type, advance, settle, open: () => open };
+  return { ask, sent, notices, pins, harness, screens, type, advance, settle, open: () => open };
 }
 
 test("the question is laid out as GAS asks it, and nothing in the request's words acts on the terminal", () => {
@@ -172,6 +176,7 @@ test("a held turn that is an approver's is said once in one line, and nothing is
     "turn 3 held for an approver: its catalog row does not say approver: self",
     "turn 4 held for an approver: the session has read untrusted content",
   ]);
+  assert.ok(r.pins.every((ms) => ms > 0), "drawn over the harness's spinner, not after it");
   r.type("y");
   assert.deepEqual([r.sent, r.harness], [[], ["y"]]);
 });

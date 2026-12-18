@@ -568,7 +568,7 @@ function askInTerminal(session) {
   const ask = new TerminalAsk({
     session,
     decide: (msg) => requestOnce(path, msg),
-    notify: (text) => screen.notify(text),
+    notify: (text, opts) => screen.notify(text, opts),
     open: (hooks) => screen.openPrompt(hooks) ?? { write() {}, close() {} },
     cols: () => sizeNow().cols,
     timeoutMs: ASK_WAIT_MS,

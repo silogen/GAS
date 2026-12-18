@@ -41,6 +41,9 @@ const DOES = Object.freeze({
 });
 
 const WIDTH = 52;
+// A line that says a turn waits: it comes while the harness's spinner runs, so
+// it is drawn over it (NoticeBoard's pinMs) rather than waiting for a still screen.
+const PINNED = Object.freeze({ pinMs: 30_000 });
 
 /** Why a held turn is an approver's, in a few words. */
 export function shortReason(code) {
@@ -107,7 +110,7 @@ export class TerminalAsk {
   /**
    * session: this terminal's session; only its held turns are asked.
    * decide(msg): sends { op: "approve"|"deny", approval_id, reason? } on the requester socket, resolves with the reply.
-   * notify(text): one line on the harness's bottom row.
+   * notify(text, { pinMs }?): one line on the harness's bottom row; pinMs, drawn over a busy screen.
    * open({ onKeys, onResize }): takes the screen and the keys, returns { write(text), close() }.
    */
   constructor({ session, decide, notify, open, cols = () => 80, timeoutMs = 120_000, guardMs = 400, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
@@ -149,7 +152,7 @@ export class TerminalAsk {
     if (this.#said.has(id) || this.#current?.approval.approval_id === id || this.#queue.some((q) => q.approval_id === id)) return;
     if (verdict !== true) {
       this.#said.add(id);
-      this.#notify(`turn ${a.turn} held for an approver: ${shortReason(verdict)}`);
+      this.#notify(`turn ${a.turn} held for an approver: ${shortReason(verdict)}`, PINNED);
       return;
     }
     this.#queue.push(a);
@@ -196,7 +199,7 @@ export class TerminalAsk {
     const id = current.approval.approval_id;
     this.#close();
     this.#said.add(id);
-    this.#notify(`turn ${current.approval.turn} still held (${why}); decide it with: gas ask approve ${id}, or gas ask deny ${id}`);
+    this.#notify(`turn ${current.approval.turn} still held (${why}); decide it with: gas ask approve ${id}, or gas ask deny ${id}`, PINNED);
     this.#next();
   }
 
@@ -225,7 +228,7 @@ export class TerminalAsk {
     if (this.#current === current) this.#close();
     if (reply?.type === "error") {
       this.#ours.delete(id);
-      this.#notify(`turn ${turn}: the approver did not take your answer (${shown(reply.error)}); decide it with: gas ask ${op} ${id}`);
+      this.#notify(`turn ${turn}: the approver did not take your answer (${shown(reply.error)}); decide it with: gas ask ${op} ${id}`, PINNED);
     } else {
       this.#notify(op === "approve" ? `turn ${turn} approved by you` : `turn ${turn} denied by you`);
     }
