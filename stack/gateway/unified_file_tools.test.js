@@ -5,7 +5,7 @@
 // The unified gateway's file tools (tool_plane/file_tools.js): offered on
 // /mcp unless GAS_FILE_TOOLS=off, and each call down run's path: the turn's
 // lease, the policy authority's verdict (DefenseClaw's on the call as Claude
-// Code's own tool, the AMD rules' on its shell form), the broker's receipt,
+// Code's own tool, the AMD rules' on the paths it touches), the broker's receipt,
 // then exec in the lease's workspace under the turn's envelope policy,
 // recorded with its tool and its contents as digests.
 
@@ -259,7 +259,7 @@ test("a write's and an edit's diff, as /mcp returns them, are the user's side to
   }, { exec: localExec });
 });
 
-test("the AMD rules judge the call's shell form: harness configuration and credential stores are refused before exec", async () => {
+test("the AMD rules judge the call's paths: harness configuration and credential stores are refused before exec", async () => {
   await withGateway({ GAS_POLICY_ENGINES: "amd" }, async ({ gw, execs }) => {
     const settings = await gw.runFileTool("write", { file_path: ".claude/settings.json", content: "{}" });
     assert.equal(settings.ran, false);
