@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { answerOf, closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -209,7 +209,7 @@ export async function shipOtlp({
       let untraced = 0;
       for (const r of sending) {
         const span = spanOfRow(r, { turnRoot, toolName });
-        if (span) converted.push(span);
+        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName }));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
         if (root) converted.push(root);

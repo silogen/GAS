@@ -204,6 +204,7 @@ export function buildTurnClassified(identity, trace, classification = {}, conten
     task_digest: classification.task_digest ?? null,
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
+    classify_ms: classification.classify_ms ?? null,
     hidden_chars: classification.hidden_chars ?? 0,
     ...(classification.continuation ? { continuation: true } : {}),
     ...(content ? { content } : {}),

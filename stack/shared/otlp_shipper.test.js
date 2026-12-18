@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { SqliteSink } from "./sqlite_sink.js";
 import { encodeExportTraceRequest, SPAN_KIND, STATUS_CODE } from "./otlp_proto.js";
-import { answerOf, groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, decisionSpansOfRow, groupByResource, spanOfRow, turnRootOfRow } from "./otlp_spans.js";
 import { otlpWatermarkPath, shipOtlp } from "./otlp_shipper.js";
 
 const SHIP = join(fileURLToPath(new URL(".", import.meta.url)), "..", "splunk", "ship_otlp.mjs");
@@ -404,6 +404,97 @@ test("a tool call says who decided it and under which policy: GAS, the lease and
     "defenseclaw.prompt.policy_digest", "gas.turn.selector"].map((k) => checked[k]), [true, "HIGH", "HIGH", ["PII-EMAIL"], "sha256:p", "llm"]);
   assert.deepEqual([rootOf(null)["defenseclaw.prompt.checked"], rootOf(null)["defenseclaw.prompt.verdict"]], [false, undefined],
     "with DEFENSECLAW_CONSULT off the prompt is marked not checked");
+});
+
+test("each policy check is a control span: admission and its engines under execute_tool, which starts at admission; the run; DefenseClaw on the prompt under the turn", () => {
+  const T = "a".repeat(32);
+  const CALL = "c1c1c1c1c1c1c1c1";
+  const TURN = "d".repeat(16);
+  const base = { time: 100, identity: { session: "s" }, trace_id: T, span_id: CALL, parent_span_id: TURN };
+  const dc = { name: "defenseclaw", version: "1.0.12", verdict: "admit", severity: "NONE", rule_ids: [], reachable: true, policy_digest: "sha256:dc", evaluation_id: "ev-1", latency_ms: 25 };
+  const amd = { name: "amd-rules", version: "amd-deskside-default@1", verdict: "admit", severity: "NONE", rule_ids: [], reachable: true, latency_ms: 5 };
+  const call = (over, engine) => ({ id: 7, data: {
+    ...base, event: "axis.toolcall", decision: "allow", outcome: "ok", envelope: "ReadOnly", route: { by: "turn" },
+    policy_digest: `sha256:${"e22d2c0278ce".padEnd(64, "0")}`, axis_enforced: true, sandbox: { backend: "firecracker" },
+    command: { argv_redacted: ["ls"] }, result: { exit: 0, duration_ms: 200 },
+    admission: { decision: "admit", reason: "all engines admit", engine: { name: "defenseclaw+amd-rules", verdict: "admit", latency_ms: 30, evaluation_id: "ev-1", engines: [dc, amd], ...engine } },
+    ...over,
+  } });
+  const ns = (s) => BigInt(Math.round(s * 1e6)) * 1000n;
+  const view = (c) => ({ name: c.span.name, parent: c.span.parentSpanId, start: c.span.startNs, end: c.span.endNs });
+
+  const admitted = decisionSpansOfRow(call());
+  const tool = spanOfRow(call()).span;
+  const [admission, dcSpan, amdSpan, run] = admitted;
+  assert.deepEqual(admitted.map(view), [
+    { name: "policy gas.admission", parent: CALL, start: ns(99.77), end: ns(99.8) },
+    { name: "policy defenseclaw", parent: admission.span.spanId, start: ns(99.77), end: ns(99.795) },
+    { name: "policy amd_rules", parent: admission.span.spanId, start: ns(99.77), end: ns(99.775) },
+    { name: "sandbox run", parent: CALL, start: ns(99.8), end: ns(100) },
+  ], "the engines run side by side from admission's start; the run follows admission");
+  assert.deepEqual([tool.startNs, tool.endNs, tool.attributes["gas.run.duration_ms"], tool.attributes["gas.admission.duration_ms"]],
+    [ns(99.77), ns(100), 200, 30], "execute_tool covers admission and the run; the run's own length is an attribute");
+  assert.ok(admitted.every((c) => c.genai && c.span.attributes["gas.span.type"] === "control" && c.span.traceId === T && c.span.status === null
+    && c.span.attributes["gas.ledger.row"] === 7 && c.span.attributes["gen_ai.conversation.id"] === "s"));
+  assert.deepEqual(admission.span.attributes["gas.policy.decided_by"], ["defenseclaw", "amd-rules"]);
+  assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.decision", "gas.policy.version", "gas.policy.evaluation_id", "gas.policy.latency_ms", "gas.timing"]
+    .map((k) => dcSpan.span.attributes[k]), ["defenseclaw", "command", "admit", "1.0.12", "ev-1", 25, "reconstructed"]);
+  assert.equal(amdSpan.span.attributes["gas.policy.summary"], "AMD rules amd-deskside-default@1 admitted");
+  assert.deepEqual(["gas.policy.engine", "gas.policy.decision", "gas.policy.summary"].map((k) => run.span.attributes[k]),
+    ["axis", "enforced", "ran for 200 ms in firecracker, exit 0; AXIS enforced policy e22d2c0278ce"]);
+  assert.deepEqual(decisionSpansOfRow(call()).map((c) => c.span.spanId), admitted.map((c) => c.span.spanId), "a resent row makes the same spans");
+  assert.equal(new Set(admitted.map((c) => c.span.spanId)).size, 4);
+
+  const refusedRow = call({ decision: "block", outcome: "not_run", block_reason: "engine_refused", result: undefined,
+    admission: { decision: "refuse", reason: "defenseclaw: block", engine: { name: "defenseclaw+amd-rules", verdict: "refuse", latency_ms: 40, engines: [
+      { ...dc, verdict: "refuse", severity: "CRITICAL", rule_ids: ["PATH-SSH-KEY"], latency_ms: 38 },
+      { ...amd, verdict: "refuse", severity: "HIGH", rule_ids: ["AMD-CRED-PATH"], latency_ms: 2 }] } } });
+  const refused = decisionSpansOfRow(refusedRow);
+  assert.deepEqual(refused.map(view).map((v) => [v.name, v.start, v.end]), [
+    ["policy gas.admission", ns(99.96), ns(100)], ["policy defenseclaw", ns(99.96), ns(99.998)], ["policy amd_rules", ns(99.96), ns(99.962)],
+  ], "nothing ran, so no run span, and admission ends at the row");
+  assert.deepEqual(refused.map((c) => [c.span.attributes["gas.policy.decision"], c.span.status]), [["refuse", null], ["refuse", null], ["refuse", null]],
+    "a refusal is a decision, not an error");
+  assert.equal(refused[1].span.attributes["gas.policy.summary"], "DefenseClaw 1.0.12 refused, severity CRITICAL, rules PATH-SSH-KEY");
+  assert.equal(spanOfRow(refusedRow).span.startNs, ns(99.96));
+  assert.equal(spanOfRow(refusedRow).span.status.code, STATUS_CODE.ERROR, "the blocked call is still an error");
+
+  const down = decisionSpansOfRow(call({}, { engines: [dc, { name: "amd-rules", reachable: false, reason: "timeout", latency_ms: 30 }] }));
+  assert.deepEqual([down[2].span.status.code, down[2].span.attributes["error.type"], down[1].span.status],
+    [STATUS_CODE.ERROR, "engine_unreachable", null], "only an engine that gave no verdict is an error");
+  assert.deepEqual(down[0].span.attributes["gas.policy.decided_by"], ["defenseclaw"]);
+
+  const unavailable = (row, why) => {
+    const spans = decisionSpansOfRow(row);
+    const policy = spans.filter((c) => c.span.name !== "sandbox run");
+    assert.ok(policy.every((c) => c.span.startNs === ns(99.8) && c.span.endNs === ns(99.8)
+      && c.span.attributes["gas.timing"] === "unavailable" && c.span.attributes["gas.timing.why"] === why), `${why}: no length made up`);
+    assert.equal(spanOfRow(row).span.startNs, ns(99.8), `${why}: execute_tool is the run alone`);
+    return spans;
+  };
+  const held = unavailable(call({}, { approval: { approval_id: "ap-1", approver: "approver1" } }), "approved_after_hold");
+  assert.deepEqual([held[0].span.attributes["gas.policy.approval_id"], held[0].span.attributes["gas.policy.approver"]], ["ap-1", "approver1"]);
+  const slow = unavailable(call({}, { engines: [{ ...dc, latency_ms: 50 }, amd] }), "engine_slower_than_admission");
+  assert.equal(slow[1].span.attributes["gas.policy.latency_ms"], 50, "the measured latency is kept");
+  unavailable(call({}, { latency_ms: undefined }), "no_admission_latency");
+  assert.deepEqual(decisionSpansOfRow(call({ admission: { decision: "admit" } })), [], "no engine, no policy spans");
+  assert.deepEqual(decisionSpansOfRow(call({ admission: undefined })), []);
+  const single = decisionSpansOfRow(call({}, { name: "amd-rules", engines: undefined }));
+  assert.deepEqual(single.map((c) => c.span.name), ["policy gas.admission", "sandbox run"], "one engine is the admission itself");
+
+  const classified = (consult, classify_ms = 120) => ({ id: 1, data: { event: "llm.turn_classified", time: 10, trace_id: T, span_id: "9".repeat(16),
+    parent_span_id: TURN, identity: { session: "s" }, turn: 0, envelope: "ReadOnly", consult, classify_ms } });
+  const ask = { producer: "defenseclaw", class: "clean", verdict: "admit", reachable: true, severity: "NONE", rule_ids: [], latency_ms: 80, policy_digest: "sha256:p" };
+  const [prompt] = decisionSpansOfRow(classified(ask));
+  assert.deepEqual(view(prompt), { name: "policy defenseclaw.prompt", parent: TURN, start: ns(9.88), end: ns(9.96) },
+    "the check starts with the classification and lasts its own latency, under the turn");
+  assert.deepEqual(["gas.policy.engine", "gas.policy.stage", "gas.policy.class", "gas.timing"].map((k) => prompt.span.attributes[k]),
+    ["defenseclaw", "prompt", "clean", "reconstructed"]);
+  const [bad] = decisionSpansOfRow(classified({ ...ask, class: "CRITICAL", verdict: "refuse", severity: "CRITICAL", rule_ids: ["JB-1"] }));
+  assert.deepEqual([bad.span.attributes["gas.policy.decision"], bad.span.status], ["refuse", null]);
+  assert.deepEqual(decisionSpansOfRow(classified(null)), [], "no check, no span");
+  const [late] = decisionSpansOfRow(classified(ask, 40));
+  assert.deepEqual([late.span.startNs, late.span.endNs, late.span.attributes["gas.timing"]], [ns(10), ns(10), "unavailable"]);
 });
 
 test("a span's events are encoded as OTLP Span.events: time, name and attributes", () => {

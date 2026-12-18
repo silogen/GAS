@@ -2281,7 +2281,9 @@ mints the turn's child lease from it in the same request. In the turn's trace,
 with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `source` (the selector that answered; `replay` or `keyword` in dev,
 `fail_closed` when none did), `cross_check`, `task_digest`,
-`task_source`, `consult` (DefenseClaw's verdict on the prompt) and
+`task_source`, `consult` (DefenseClaw's verdict on the prompt),
+`classify_ms` (from the start of that check, which runs beside the selector,
+to the classification; null when the classification failed closed) and
 `hidden_chars`. `cross_check` is null: the `llm` selector no longer checks
 its pick. Records written before that may carry the check against LAYA's top
 label (the removed `AXIS_SELECTOR_CROSSCHECK`): then `label`
@@ -3332,6 +3334,41 @@ ledger, which stays the record.
   `defenseclaw.prompt.class`, `verdict`, `severity`, `rule_ids` and
   `policy_digest`; and `gas.turn.selector`, which selector classified the
   turn.
+- **Each policy check is a control span.** No row holds them; the shipper
+  makes them from the row that recorded the verdicts, with ids from that
+  row's span, so a resent row makes the same spans. Under a tool call's
+  `execute_tool`: `policy gas.admission`, the combined verdict
+  (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
+  it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
+  approved after a hold), with `policy defenseclaw` and `policy amd_rules`
+  under it, one per `admission.engine.engines[]` entry (an admission from a
+  single engine is that engine, with nothing under it); and `sandbox run` when
+  the command ran, whose `gas.policy.decision` says what AXIS did with its
+  policy: `enforced`, `degraded` (with `gas.axis.degraded` and
+  `gas.axis.degraded_lines`), `not_enforced` or `unknown`. Under the turn's
+  root: `policy defenseclaw.prompt`, when DefenseClaw checked the prompt
+  (`llm.turn_classified` has a `consult`), with `gas.policy.class`. Each has
+  `gas.span.type` `control`, `gas.policy.engine`, `gas.policy.stage`
+  (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
+  `gas.policy.reason`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
+  `version`, `evaluation_id` (which joins DefenseClaw's own record) and
+  `latency_ms`, and `gas.policy.summary` as its output. A refusal is a
+  decision, not an error; only an engine that gave no verdict is an error,
+  `engine_unreachable`. No row has these spans' times, so they are rebuilt and
+  say so, `gas.timing` `reconstructed`: a run ends at its row's time and lasts
+  `result.duration_ms`; admission ends where the run starts (at the row's time
+  when nothing ran) and lasts the engine's `latency_ms`, its engines side by
+  side from its start, each for its own; the prompt check starts
+  `classify_ms` before its row's time (`llm.turn_classified.classify_ms`, from
+  the start of the check to the classification) and lasts its `latency_ms`.
+  Where the numbers do not fit, an engine slower than the admission that
+  waited for it, a check slower than the classification, a latency missing,
+  or a run approved after a hold (whose verdicts date from before it), the
+  spans have no length, at the start of their parent's run, with
+  `gas.timing` `unavailable` and `gas.timing.why`; their latencies stay as
+  attributes. `execute_tool` starts with admission when its timing is
+  `reconstructed`, else with the run, and carries `gas.run.duration_ms`,
+  `gas.admission.duration_ms` and `gas.admission.timing`.
 - **Refusals are errors.** A model call the gateway refused, or one the
   upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
   unreachable), a blocked tool call (`decision: block`) or one that did not end

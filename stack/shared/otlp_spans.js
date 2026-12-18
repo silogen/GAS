@@ -27,6 +27,10 @@
 //                        attributes and as a `gas.policy` span event. A row
 //                        that names only a lease gets ids made from it: its
 //                        lease's trace, and a span from its event_id
+//   a row's policy       control spans no row holds (decisionSpansOfRow):
+//   checks               admission and each engine, and the sandbox run,
+//                        under a tool call; DefenseClaw on the prompt under
+//                        the turn's root, timed from the row's latencies
 //   any other row        a workflow span named after its event, at its time,
 //                        its input and output naming the row
 //
@@ -236,11 +240,16 @@ function tool(e, [toolName, callId]) {
     ? error(e.block_reason ?? "blocked")
     : run && e.outcome && e.outcome !== "ok" ? error(e.outcome) : null;
   const decided = decisionOf(e);
+  const t = admissionTiming(e);
   return {
     name: `execute_tool ${toolName}`,
     kind: SPAN_KIND.INTERNAL,
     duration: e.result?.duration_ms,
+    startAt: t?.timing === "reconstructed" ? t.admitStart : undefined,
     attributes: {
+      "gas.run.duration_ms": t ? t.runMs : Number.isFinite(Number(e.result?.duration_ms)) ? Number(e.result.duration_ms) : null,
+      "gas.admission.duration_ms": t?.total ?? null,
+      "gas.admission.timing": t?.timing ?? null,
       "gen_ai.operation.name": "execute_tool",
       "gen_ai.provider.name": "gas",
       "gen_ai.tool.name": toolName,
@@ -479,7 +488,8 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
     : [];
   const session = e.identity?.session ?? null;
   const time = Number(e.time);
-  const start = Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
+  const start = Number.isFinite(shape.startAt) ? shape.startAt
+    : Number.isFinite(shape.duration) && shape.duration > 0 ? time - shape.duration / 1000 : time;
   const end = Math.max(time, Number(shape.end) || time);
   return {
     genai: !shape.workflow,
@@ -511,6 +521,239 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
       status: shape.status ?? null,
     },
   };
+}
+
+// Latencies are written rounded; an engine may read up to this much longer
+// than the admission that waited for it.
+const ROUNDING_MS = 0.5;
+
+/**
+ * When a tool call's admission and run happened, from the row alone: the run
+ * ends at the row's time and lasts result.duration_ms, admission ends where
+ * the run starts (or at the row's time when nothing ran) and lasts the
+ * engine's latency_ms. Its engines ran side by side from its start. Where the
+ * numbers do not fit (an engine slower than the admission that waited for it,
+ * a latency missing, or a run approved after a hold, whose verdicts date from
+ * before the hold) the timing is `unavailable` and admission gets no length.
+ */
+function admissionTiming(e) {
+  const a = e.admission;
+  if (!a || typeof a !== "object") return null;
+  const g = a.engine && typeof a.engine === "object" ? a.engine : null;
+  const engines = Array.isArray(g?.engines) ? g.engines : g ? [g] : [];
+  const time = Number(e.time);
+  const runMs = Number(e.result?.duration_ms);
+  const ran = Boolean(e.outcome) && e.outcome !== "not_run" && Number.isFinite(runMs) && runMs >= 0;
+  const runStart = ran ? time - runMs / 1000 : time;
+  const total = g?.latency_ms == null ? NaN : Number(g.latency_ms);
+  const each = engines.map((x) => (x?.latency_ms == null ? NaN : Number(x.latency_ms)));
+  const why = !g ? "no_engine"
+    : g.approval ? "approved_after_hold"
+      : !Number.isFinite(time) ? "no_time"
+        : !Number.isFinite(total) || total < 0 ? "no_admission_latency"
+          : each.some((l) => !Number.isFinite(l) || l < 0) ? "no_engine_latency"
+            : each.some((l) => l > total + ROUNDING_MS) ? "engine_slower_than_admission" : null;
+  return {
+    admission: a, engine: g, engines, ran,
+    runMs: ran ? runMs : null, runStart, runEnd: time,
+    total: Number.isFinite(total) ? total : null,
+    timing: why ? "unavailable" : "reconstructed", why,
+    admitStart: why ? runStart : runStart - total / 1000,
+    admitEnd: runStart,
+  };
+}
+
+const ENGINE_LABEL = { defenseclaw: "defenseclaw", "amd-rules": "amd_rules" };
+const engineLabel = (name) => ENGINE_LABEL[name] ?? String(name ?? "engine").replace(/[^A-Za-z0-9_.-]/g, "_");
+const latency = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+
+function controlShape({ name, event, summary, attributes, failed }) {
+  return {
+    name,
+    attributes: {
+      "gas.span.type": "control",
+      "gas.policy.event": event,
+      ...attributes,
+      "gas.policy.summary": summary,
+      "gen_ai.input.messages": messages("user", `[GAS policy: ${event}]`),
+      "gen_ai.output.messages": messages("assistant", summary),
+      ...failed?.attributes,
+    },
+    status: failed?.status ?? null,
+    summary,
+  };
+}
+
+/** One engine's verdict, on a prompt or a command. A refusal is a decision;
+ *  only an engine that gave no verdict is an error. */
+function engineShape(g, stage, timing, why) {
+  const label = engineLabel(g?.name);
+  const rules = Array.isArray(g?.rule_ids) ? g.rule_ids.map(String) : [];
+  return controlShape({
+    name: stage === "prompt" ? `policy ${label}.prompt` : `policy ${label}`,
+    event: `${label}.${stage}`,
+    summary: engineOf(label, g).line,
+    failed: g?.reachable === false ? error("engine_unreachable", `${g?.name ?? "engine"} gave no verdict: ${g?.reason ?? "?"}`) : null,
+    attributes: {
+      "gas.policy.engine": g?.name ?? null,
+      "gas.policy.stage": stage,
+      "gas.policy.decision": g?.verdict ?? null,
+      "gas.policy.reason": g?.reason ?? null,
+      "gas.policy.severity": g?.severity ?? null,
+      "gas.policy.rule_ids": rules,
+      "gas.policy.reachable": g?.reachable ?? null,
+      "gas.policy.policy_digest": g?.policy_digest ?? null,
+      "gas.policy.version": g?.version ?? null,
+      "gas.policy.evaluation_id": g?.evaluation_id ?? null,
+      "gas.policy.latency_ms": latency(g?.latency_ms),
+      "gas.timing": timing,
+      "gas.timing.why": why ?? null,
+    },
+  });
+}
+
+/** The combined verdict GAS admitted the call on, and the engines it came from. */
+function admissionShape(e, t) {
+  const a = t.admission;
+  const g = t.engine;
+  const decidedBy = t.engines.filter((x) => x?.reachable !== false && x?.verdict === (g?.verdict ?? a.decision)).map((x) => String(x.name));
+  const blocked = e.decision === "block" && e.block_reason && e.block_reason !== a.reason ? `; blocked (${e.block_reason})` : "";
+  const summary = `GAS ${verdictWord(a.decision)} the call${e.envelope ? ` under ${e.envelope}` : ""}` +
+    `${decidedBy.length ? `, decided by ${decidedBy.join(" and ")}` : ""}${a.reason ? ` (${a.reason})` : ""}${blocked}`;
+  return controlShape({
+    name: "policy gas.admission",
+    event: "gas.admission",
+    summary,
+    failed: g?.reachable === false ? error("engine_unreachable", `${g.name ?? "engine"} gave no verdict: ${g.reason ?? "?"}`) : null,
+    attributes: {
+      "gas.policy.engine": g?.name ?? null,
+      "gas.policy.stage": "command",
+      "gas.policy.decision": a.decision ?? null,
+      "gas.policy.reason": a.reason ?? null,
+      "gas.policy.decided_by": decidedBy,
+      "gas.policy.policy_digest": a.policy_digest ?? g?.policy_digest ?? null,
+      "gas.policy.evaluation_id": g?.evaluation_id ?? null,
+      "gas.policy.latency_ms": t.total,
+      "gas.policy.approval_id": g?.approval?.approval_id ?? null,
+      "gas.policy.approver": g?.approval?.approver ?? null,
+      "gas.lease.envelope": e.envelope ?? null,
+      "gas.authority.route": e.route?.by ?? null,
+      "gas.authority.label": a.authority?.label ?? null,
+      "gas.timing": t.timing,
+      "gas.timing.why": t.why,
+    },
+  });
+}
+
+/** The command's run in the sandbox, and whether AXIS enforced its policy there. */
+function runShape(e, t) {
+  const policy = e.policy_digest ?? t.admission.evidence?.find?.((x) => x?.kind === "policy")?.digest ?? null;
+  const degraded = Array.isArray(e.axis_degraded) ? e.axis_degraded.map(String) : [];
+  const decision = degraded.length ? "degraded" : e.axis_enforced === true ? "enforced" : e.axis_enforced === false ? "not_enforced" : "unknown";
+  const summary = `ran for ${t.runMs} ms${e.sandbox?.backend ? ` in ${e.sandbox.backend}` : ""}, exit ${e.result?.exit ?? "?"}; ` +
+    `AXIS ${decision === "enforced" ? "enforced" : decision === "unknown" ? "enforcement unknown for" : "did not enforce"} policy ${short(policy)}` +
+    `${degraded.length ? ` (degraded: ${degraded.join(", ")})` : ""}`;
+  return controlShape({
+    name: "sandbox run",
+    event: "axis.run",
+    summary,
+    attributes: {
+      "gas.policy.engine": "axis",
+      "gas.policy.stage": "run",
+      "gas.policy.decision": decision,
+      "gas.policy.policy_digest": policy,
+      "gas.axis.enforced": e.axis_enforced ?? null,
+      "gas.axis.mode": e.axis_mode_effective ?? null,
+      "gas.axis.degraded": degraded,
+      "gas.axis.degraded_lines": Array.isArray(e.axis_degraded_lines) ? e.axis_degraded_lines.map(String) : [],
+      "gas.sandbox.backend": e.sandbox?.backend ?? null,
+      "gas.run.duration_ms": t.runMs,
+      "gas.run.exit": e.result?.exit ?? null,
+      "gas.run.outcome": e.outcome ?? null,
+      "gas.timing": "reconstructed",
+    },
+  });
+}
+
+const CARRIED = ["gen_ai.conversation.id", "gas.event", "gas.event_id", "gas.ledger.row", "gas.layer", "gas.session", "gas.lease_id", "gas.campaign_id"];
+const childSpanId = (spanId, label) => digest(`gas.decision.span:${spanId}:${label}`).slice(0, 16);
+
+function childOf(base, label, parentSpanId, startS, endS, shape) {
+  const end = Math.max(startS, endS);
+  return {
+    genai: true,
+    resource: base.resource,
+    span: {
+      traceId: base.span.traceId,
+      spanId: childSpanId(base.span.spanId, label),
+      parentSpanId,
+      name: shape.name,
+      kind: SPAN_KIND.INTERNAL,
+      startNs: nanos(startS),
+      endNs: nanos(end),
+      attributes: { ...shape.attributes, ...Object.fromEntries(CARRIED.map((k) => [k, base.span.attributes[k] ?? null])) },
+      links: [],
+      events: [{ name: "gas.policy", timeNs: nanos(end), attributes: { "gas.policy.summary": shape.summary } }],
+      status: shape.status,
+    },
+  };
+}
+
+/**
+ * The control spans a row's policy checks make, which no row of their own
+ * holds: for a tool call, `policy gas.admission` (the combined verdict) with a
+ * `policy <engine>` under it for each engine, and `sandbox run` when the
+ * command ran, all under its `execute_tool`; for `llm.turn_classified`,
+ * `policy defenseclaw.prompt` under the turn's root when DefenseClaw checked
+ * the prompt. Their ids come from the row's span, so a resent row makes the
+ * same spans. Rows with none give [].
+ *
+ * @param {{ id: number, data: object }} row
+ * @param {object} ctx as spanOfRow
+ * @returns {Array<{ genai: boolean, resource: object, span: object }>}
+ */
+export function decisionSpansOfRow(row, ctx = {}) {
+  const e = row?.data;
+  if (e?.event === "llm.turn_classified") return promptCheckSpans(row, ctx);
+  if (!TOOL_ROWS[e?.event]) return [];
+  const t = admissionTiming(e);
+  if (!t || !t.engine) return [];
+  const base = spanOfRow(row, ctx);
+  if (!base) return [];
+  const known = t.timing === "reconstructed";
+  const admission = childOf(base, "admission", base.span.spanId, t.admitStart, known ? t.admitEnd : t.admitStart, admissionShape(e, t));
+  const engines = t.engines.length === 1 && t.engines[0] === t.engine ? [] : t.engines;
+  return [
+    admission,
+    ...engines.map((g, i) => {
+      const start = t.admitStart;
+      const end = known ? start + Number(g.latency_ms) / 1000 : start;
+      return childOf(base, `engine:${i}:${g?.name ?? "?"}`, admission.span.spanId, start, end, engineShape(g, "command", t.timing, t.why));
+    }),
+    ...(t.ran ? [childOf(base, "run", base.span.spanId, t.runStart, t.runEnd, runShape(e, t))] : []),
+  ];
+}
+
+/** DefenseClaw's check of the prompt, which starts with the turn's
+ *  classification and runs beside the selector: from `time - classify_ms`
+ *  for its latency_ms. */
+function promptCheckSpans(row, ctx) {
+  const e = row.data;
+  const c = e.consult;
+  if (!c || typeof c !== "object") return [];
+  const base = spanOfRow(row, ctx);
+  if (!base) return [];
+  const time = Number(e.time);
+  const took = latency(e.classify_ms);
+  const checked = latency(c.latency_ms);
+  const why = took == null || took < 0 ? "no_classify_time"
+    : checked == null || checked < 0 ? "no_check_latency"
+      : checked > took + ROUNDING_MS ? "check_slower_than_classification" : null;
+  const start = why ? time : time - took / 1000;
+  const end = why ? time : start + checked / 1000;
+  const shape = engineShape({ name: c.producer ?? "defenseclaw", ...c }, "prompt", why ? "unavailable" : "reconstructed", why);
+  shape.attributes["gas.policy.class"] = c.class ?? null;
+  return [childOf(base, "prompt", base.span.parentSpanId ?? base.span.spanId, start, end, shape)];
 }
 
 /** Spans grouped by resource, as encodeExportTraceRequest takes them. */
