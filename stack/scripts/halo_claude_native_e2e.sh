@@ -370,7 +370,7 @@ else
   {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" after_hook), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 5},
-  {"send": "\u001d"},
+  {"send": "\u0000"},
   {"exit": 0, "timeout": 20}
 ]
 EOF

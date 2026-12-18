@@ -24,14 +24,14 @@
 #   gas approve [list | approve ID | deny ID | stop SESSION]
 #                                               decide held turns and commands (gas-approvers)
 #
-# Ctrl-] detaches from Claude Code, which goes on; gas claude attaches again.
+# Ctrl-Space detaches from Claude Code, which goes on; gas claude attaches again.
 # With --resume, --project only brings edits out, into the checkout that
 # started the work; the door refuses any other. Detached, no edits land: gas
 # claude --project DIR again brings them, or, in a terminal of its own and not
 # while attached, session_door.mjs project watch --project DIR (SETUP.md).
-# Where ] needs AltGr (Nordic and German layouts), GAS_DETACH_KEY=ctrl-x, say,
-# names another key. A held turn that is yours to approve is asked in the gas
-# claude terminal itself, y or n, as gas ask approve would send it;
+# GAS_DETACH_KEY=ctrl-], say, names another key; Claude Code has a use for
+# Ctrl and most letters. A held turn that is yours to approve is asked in the
+# gas claude terminal itself, y or n, as gas ask approve would send it;
 # GAS_ASK_IN_TERMINAL=off leaves that to gas ask.
 # The door reads who you are from the kernel: the session is your account's,
 # and only you can attach to it.

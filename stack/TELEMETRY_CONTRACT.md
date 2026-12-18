@@ -2293,7 +2293,9 @@ mints the turn's child lease from it in the same request. In the turn's trace,
 with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `source` (the selector that answered; `replay` or `keyword` in dev,
 `fail_closed` when none did), `cross_check`, `task_digest`,
-`task_source`, `consult` (DefenseClaw's verdict on the prompt) and
+`task_source`, `consult` (DefenseClaw's verdict on the prompt),
+`classify_ms` (from the start of that check, which runs beside the selector,
+to the classification; null when the classification failed closed) and
 `hidden_chars`. `cross_check` is null: the `llm` selector no longer checks
 its pick. Records written before that may carry the check against LAYA's top
 label (the removed `AXIS_SELECTOR_CROSSCHECK`): then `label`
@@ -3255,10 +3257,25 @@ ledger, which stays the record.
   names the row. A refused call makes the output `[refused by GAS: <reason>]`
   and the span an error with that `error.type`, so a blocked prompt's turn is
   sent at once. An upstream failure does not close the turn, as the harness
-  may retry it. So a turn is sent once, as soon as it has its outcome, and a
+  may retry it, nor does a call the model refused (`stop_reason` `refusal`,
+  its provider's safety classifier), which the harness retries or answers
+  with a new prompt: that call's `chat` span is an error, `error.type`
+  `model_refusal`, its output `[refused by the model: …]` and any partial
+  text, and a turn whose last answer was such a refusal ends saying so. So a turn is sent once, as soon as it has its outcome, and a
   shipper following the ledger never sends a root without one. `llm.turn_classified` is itself a
-  workflow span under the root. A turn with no `llm.turn_classified` (the
-  two-process connector) has no root span, nor does one that nothing closed.
+  workflow span under the root. A turn nothing closed by the time the
+  session's next `llm.turn_classified` or its `llm.session_end` is written
+  (the harness resent a refused prompt as a new turn on the same lease, so no
+  `axis.turn_end` came; or it was the session's last) ends at that row, which
+  `gas.turn.closed_by_row` names, with the trace's last answer; a closer of
+  that trace written after it does not send the root again. A turn with no
+  `llm.turn_classified` (the two-process connector) has no root span.
+- **A model call names the model the gateway asked the provider for.** The
+  gateway may send another model than the harness asked for (a forced
+  frontier model, the router's pick), so `gen_ai.request.model` is the
+  request's `model` as sent upstream, `gas.harness.requested_model` what the
+  harness asked for, and `gas.model.replaced` true when the two differ. The
+  span is `chat <gen_ai.response.model>`, else `chat <gen_ai.request.model>`.
 - **Every span of a turn under its root.** The ledger's parents are causal: a
   tool call is under the `llm.request` that asked for it, and its
   `llm.ingress` under the call (§8.2). Splunk Agent Observability gives a model
@@ -3298,14 +3315,125 @@ ledger, which stays the record.
   which is also the span's output: a receipt, harness or service
   `redeemed` (its command, lease, epoch and policy digest), a ticket `good`
   or `refused`, a terminal `attached` or `detached`, the policy probe and the
-  catalog `admitted` (the roles, how many minted and held), an authority
+  catalog `admitted` (the roles, how many minted, and the rows held), an
+  approval `pending` (its kind, row and envelope) and decided (its outcome,
+  approver and wait; a decided row with `latency_ms` is the span
+  `approval wait <kind>`, `turn` for a held turn, which starts `latency_ms`
+  before the decision, so the trace shows how long what it held waited, with
+  `gas.approval.wait_ns` and `gas.approval.id`), an authority
   claim `not_honoured` (its reason and what ran instead) and a turn `ended`
   (its reason and the leases revoked). Any other row's output is its decision
   and reason, else `[the row as written is in gas.data]`. A row of it that names only a lease
   gets ids made from the row: the trace from its `campaign_id` (else
   `lease_id`, else session), the span from its `event_id` (else its
-  `prev_hash`: the broker's rows have none), so it is sent again as the same
+  `  prev_hash`: the broker's rows have none), so it is sent again as the same
   span.
+- **Who decided a tool call, under which policy.** An `execute_tool` span
+  whose row has an `admission` carries GAS's decision, `gas.admission.decision`,
+  `gas.admission.reason` and `gas.admission.policy_digest`; what it ran under,
+  `gas.lease.envelope`, `gas.authority.label` and `gas.authority.row` (the
+  catalog row the call claimed, absent when it ran on the turn's lease,
+  whose row the turn's `axis.catalog.admit` names) and
+  `gas.authority.route`; the AXIS policy in force, `gas.axis.policy_digest`
+  (the envelope's policy file, whose kernel enforcement is what refuses a
+  path), `gas.axis.enforced`, `gas.axis.degraded` (why a run AXIS made did
+  not count as enforced: the markers the sandbox found in its output, kept
+  on the row as `axis_degraded` when there are any, with AXIS's own lines
+  behind them, such as the path Landlock skipped, as `axis_degraded_lines`
+  and `gas.axis.degraded_lines`) and
+  `gas.sandbox.backend`; and each policy
+  engine's verdict, `defenseclaw.*` and `amd_rules.*`: `verdict`, `reason`,
+  `severity`, `rule_ids`, `reachable`, `policy_digest`, `version`,
+  `evaluation_id`. `gas.decision.summary`, also the span event `gas.decision`,
+  says it in a line: "GAS admitted it under ReadOnly, the turn's lease;
+  DefenseClaw 1.0.12 admitted; AMD rules amd-deskside-default@1
+  admitted; AXIS enforced policy e22d2c0278ce in firecracker". The turn's
+  root carries what DefenseClaw said of the prompt, from the
+  `llm.turn_classified` row's `consult`: `defenseclaw.prompt.checked` (false
+  with `DEFENSECLAW_CONSULT` off, the default), and when checked
+  `defenseclaw.prompt.class`, `verdict`, `severity`, `rule_ids` and
+  `policy_digest`; and `gas.turn.selector`, which selector classified the
+  turn.
+- **Each policy check is a control span.** No row holds them; the shipper
+  makes them from the row that recorded the verdicts, with ids from that
+  row's span, so a resent row makes the same spans. The checks are named and
+  labelled as the OpenTelemetry GenAI draft for guardrails names them
+  (semantic-conventions #3233): `apply_guardrail <guardian> <target>`, with
+  `gen_ai.operation.name` `apply_guardrail`, `gen_ai.guardian.name` and
+  `version`, `gen_ai.security.target.type` (`tool_call` or `llm_input`),
+  `gen_ai.security.decision.type` (`allow` or `deny`; the draft has no hold,
+  so a hold is `deny` and `gas.policy.decision` says `require_approval`),
+  `gen_ai.security.decision.reason` when not allowed (for the combined
+  verdict, GAS's reason and the rules of the engines it took, such as
+  `policy: PATH-SSH-KEY, AMD-CRED-PATH`), and
+  `gen_ai.security.policy.id`, the policy digest. A check's input is what it
+  judged: the command, or the turn's prompt (withheld without
+  `GAS_LEDGER_CONTENT`). A check with nothing under it, an engine's and an
+  admission from a single engine, is also a Splunk Agent Observability control
+  span, with the attributes its SDK's `ControlSpan` writes:
+  `galileo.span.kind` `control`, `gen_ai.operation.name` `control` (in place
+  of `apply_guardrail`), and `agent_control.control_name` and
+  `evaluator_name` (the engine, or `gas`), `check_stage` `pre`, `applies_to`
+  (`tool_call`, or `trace_call` for the prompt), `action` (`deny` for a
+  refusal or hold, else `observe`), `matched` and `error_message` (an engine
+  that gave no verdict). Splunk shows a control span's output as its
+  `agent_control` action and match and does not show its input, so what a
+  check judged is also `gas.policy.checked`. Splunk's own Control filters on
+  the Spans tab (Control Name, Action, Evaluator, …) fail with `Invalid filter
+  name: 'control.name'` (error 1029), as its UI asks for fields its search
+  does not have, and Control Id matches nothing, as no GAS check is an Agent
+  Control definition; find them by Name (`defenseclaw`, `amd-rules`), the
+  Type column (`control`) or, in a trace, Type: Control. Splunk allows no span under a control span, so a
+  check with engines under it is `workflow`. Under a tool call's
+  `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
+  (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
+  it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
+  approved after a hold), with `apply_guardrail defenseclaw tool_call` and
+  `apply_guardrail amd-rules tool_call`
+  under it, one per `admission.engine.engines[]` entry (an admission from a
+  single engine is that engine, with nothing under it); and `sandbox run` when
+  the command ran, whose `gas.policy.decision` says what AXIS did with its
+  policy: `enforced`, `degraded` (with `gas.axis.degraded` and
+  `gas.axis.degraded_lines`), `not_enforced` or `unknown`. Under the turn's
+  root: `apply_guardrail defenseclaw llm_input`, when DefenseClaw checked the prompt
+  (`llm.turn_classified` has a `consult`), with `gas.policy.class`. Each has
+  `gas.span.type` `control`, `gas.policy.engine`, `gas.policy.stage`
+  (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
+  `gas.policy.reason`, `severity`, `rule_ids`, `reachable`, `policy_digest`,
+  `version`, `evaluation_id` (which joins DefenseClaw's own record) and
+  `latency_ns`, and `gas.policy.summary` as its output. Durations on spans
+  are in nanoseconds, as Splunk Agent Observability reads them. A refusal is a
+  decision, not an error; only an engine that gave no verdict is an error,
+  `engine_unreachable`. No row has these spans' times, so they are rebuilt and
+  say so, `gas.timing` `reconstructed`: a run ends at its row's time and lasts
+  `result.duration_ms`; admission ends where the run starts (at the row's time
+  when nothing ran) and lasts the engine's `latency_ms`, its engines side by
+  side from its start, each for its own; the prompt check starts
+  `classify_ms` before its row's time (`llm.turn_classified.classify_ms`, from
+  the start of the check to the classification) and lasts its `latency_ms`.
+  Where the numbers do not fit, an engine slower than the admission that
+  waited for it, a check slower than the classification, a latency missing,
+  or a run approved after a hold (whose verdicts date from before it), the
+  spans have no length, at the start of their parent's run, with
+  `gas.timing` `unavailable` and `gas.timing.why`; their latencies stay as
+  attributes. `execute_tool` starts with admission when its timing is
+  `reconstructed`, else with the run, and carries `gas.run.duration_ns`,
+  `gas.admission.duration_ns` and `gas.admission.timing`.
+- **Each row in its turn.** A trace is one turn, with one root. A tool call or
+  authority row written with no parent outside a turn's trace (on the
+  session's trace, such as a refused `axis.fetch`, or with ids made from its
+  campaign, such as `axis.catalog.admit`) is sent in the turn it happened in,
+  under that turn's root, with `gas.trace.written` the trace it was written
+  on: the turn the approval names (`approval.session` and `approval.turn`)
+  for an `axis.approval.*` row, as it can be decided during a later turn;
+  otherwise the session's (`identity.session`) latest `llm.turn_classified`
+  before it. A row with neither stays where it was written. Housekeeping rows
+  record the machinery working as it should, not a decision about the
+  agent's work, and are workflow spans, sent only with the span set `all`:
+  `axis.policy_probe.admitted`, `axis.receipt.redeemed`,
+  `axis.harness.redeemed`, `axis.service.redeemed`, `axis.terminal.attach`
+  and `detach`, an `axis.ticket.checked` that is `ok`, and an
+  `axis.lineage.authority_mismatch` whose reason is `omitted`.
 - **Refusals are errors.** A model call the gateway refused, or one the
   upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
   unreachable), a blocked tool call (`decision: block`) or one that did not end

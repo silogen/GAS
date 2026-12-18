@@ -109,13 +109,14 @@ test("through the door, the turn's hold and a file kept yours are said on the ha
   ];
   const steps = [
     { expect: "harness> ready", timeout: 30 },
+    { expect: "\\[session-door\\] Ctrl-Space detaches; the harness goes on", timeout: 15 },
     { check: setHold({ ...held, state: "pending", waiting: 1 }), code: 0, timeout: 10 },
     { expect: "\\[session-door\\] turn 3 asks for WriteCapable \\(Remediation\\): held for approval", timeout: 15 },
     { check: bothEdit, code: 0, timeout: 10 },
     { expect: "\\[session-door\\] kept yours: src/main\\.c \\(changed_in_checkout\\)", timeout: 15 },
     { check: setHold({ ...held, state: "approved", decided_by: "bob", decided_at: "2026-11-16T14:01:00Z" }), code: 0, timeout: 10 },
     { expect: "\\[session-door\\] turn 3: WriteCapable \\(Remediation\\) approved by bob", timeout: 15 },
-    { send: "\u001d" },
+    { send: "\u0000" },
     { exit: 0, timeout: 20 },
   ];
   writeFileSync(join(dir, "steps.json"), JSON.stringify(steps));
@@ -134,9 +135,9 @@ test("through the door, the turn's hold and a file kept yours are said on the ha
   assert.equal(code, 0, said);
 
   const screen = readFileSync(log).toString("latin1");
-  const title = (text) => `\x1b]0;GAS: ${SANDBOX}: ${text} (Ctrl-] detaches)\x07`;
+  const title = (text) => `\x1b]0;GAS: ${SANDBOX}: ${text} (Ctrl-Space detaches)\x07`;
   assert.ok(screen.includes(title("turn 3 held for approval of WriteCapable, 1 waiting")), "the title names the hold while it waits");
-  const back = screen.lastIndexOf(`\x1b]0;GAS: ${SANDBOX} (Ctrl-] detaches)\x07`);
+  const back = screen.lastIndexOf(`\x1b]0;GAS: ${SANDBOX} (Ctrl-Space detaches)\x07`);
   assert.ok(back > screen.indexOf(title("turn 3 held for approval of WriteCapable, 1 waiting")), "and goes back once it is approved");
   assert.equal(readFileSync(join(checkout, "src/main.c"), "utf8"), "int main(){return 2;}\n", "the developer's edit is kept");
 });

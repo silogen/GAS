@@ -1605,7 +1605,7 @@ fi)
               --desk-secrets on lets a desk server take a header such as an API key")
 $(if [ "$HARNESS" = vm ] && harness_on_terminal "$HARNESS_ARGV"; then
   echo "  claude      as a desk user: $GAS_CMD claude    starts the session and puts the terminal on"
-  echo "              Claude Code in the session microVM; Ctrl-] (or GAS_DETACH_KEY=ctrl-x, say) detaches,"
+  echo "              Claude Code in the session microVM; Ctrl-Space (or GAS_DETACH_KEY=ctrl-], say) detaches,"
   echo "              $GAS_CMD claude attaches again"
   echo "              ($GAS_CMD status: the services and the session; approvers: $GAS_CMD approve)"
 fi)

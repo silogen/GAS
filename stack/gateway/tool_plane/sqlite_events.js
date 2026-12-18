@@ -123,6 +123,17 @@ function modeFields(identity, effective) {
   };
 }
 
+/** AXIS's own lines behind a degradation marker (the path Landlock skipped, the
+ *  missing network isolation), from the unfiltered output: at most 5, each cut
+ *  to 240 chars. */
+function degradedLines(...streams) {
+  return streams
+    .flatMap((s) => String(s ?? "").replace(/\x1B\[[0-9;]*m/g, "").split("\n"))
+    .filter((l) => /landlock: skipping|without network isolation/.test(l))
+    .slice(0, 5)
+    .map((l) => l.trim().slice(0, 240));
+}
+
 function executionFields(identity, result, wallMs) {
   const modes = modeFields(identity, result?.effectiveAxisMode);
   const guest = result?.execution;
@@ -138,6 +149,10 @@ function executionFields(identity, result, wallMs) {
     ...modes,
     axis_invoked: evidence.invoked,
     axis_enforced: evidence.enforced,
+    ...(guest && Array.isArray(result?.degraded) && result.degraded.length ? {
+      axis_degraded: result.degraded.map(String),
+      axis_degraded_lines: degradedLines(result.stdoutRaw, result.stderrRaw),
+    } : {}),
     axis_starts: evidence.starts,
     supervisor_starts: modes.axis_mode_requested === "per_lease" ? evidence.starts : 0,
     sandbox_starts: result?.sandboxStarts ?? 0,

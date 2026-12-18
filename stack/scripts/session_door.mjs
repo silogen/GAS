@@ -49,7 +49,7 @@
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
-// against the work's lease and records it, and Ctrl-] (or GAS_DETACH_KEY) detaches while the
+// against the work's lease and records it, and Ctrl-Space (or GAS_DETACH_KEY) detaches while the
 // harness goes on (scripts/terminal_client.mjs). While attached, the turn's
 // hold is said on the bottom row of the harness's screen each time its state
 // changes, and in the window title while it waits for a decision; that row
@@ -323,7 +323,7 @@ const ENDED = "the work's lease is no longer active (stopped, revoked, expired o
 const TERMINAL_NEXT = {
   no_terminal:
     "this gateway starts no harness on a terminal (HARNESS_TTY), or not yet: an install without --harness-argv starts Claude Code on one",
-  terminal_in_use: "another terminal is attached to it; its detach key there (Ctrl-], or GAS_DETACH_KEY's) detaches it",
+  terminal_in_use: "another terminal is attached to it; its detach key there (Ctrl-Space, or GAS_DETACH_KEY's) detaches it",
   terminal_unavailable:
     "the sandbox helper has no terminal for it, as when the harness has exited while detached; " +
     "an installed gateway ends its session only when the harness exits while attached (journalctl -u gas-gateway)",

@@ -1000,9 +1000,14 @@ test("while held, a failure that is not a denied write does not wait, and a wait
     assert.ok(Date.now() - t0 < 300, "returned without waiting");
     assert.equal(approver.pending.size, 1);
 
-    const out = await gw.runTool("touch notes.md", deniedWrite);
+    const told = [];
+    const out = await gw.runTool("touch notes.md", deniedWrite, null, undefined, undefined, (...a) => told.push(a));
     assert.equal(out.event.envelope, "ReadOnly");
     assert.match(out.mcpText, HELD);
+    const id = [...approver.pending.keys()][0];
+    assert.deepEqual(told.map(([p, t]) => [p, t]), [[0, 1]], "told once as it began; the next comes 5s on");
+    assert.equal(told[0][2].startsWith(`Waiting for approval (0s of 1s): turn `), true);
+    assert.match(told[0][2], new RegExp(`asked for WriteCapable.* and is held for approval ${id}\\. Decide it with \`gas ask approve ${id}\``));
   }, { env: { GAS_HOLD_WAIT_S: "0.2" } });
 });
 

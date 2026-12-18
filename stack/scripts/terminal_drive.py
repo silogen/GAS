@@ -10,7 +10,7 @@ against what it draws, and keeps every byte it drew.
 
 steps.json is a list of steps, each one of:
   {"expect": REGEX, "timeout": SECONDS}     wait until the output matches
-  {"send": TEXT}                            type TEXT ("\\r" is Enter, "\\u001d" Ctrl-])
+  {"send": TEXT}                            type TEXT ("\\r" is Enter, "\\u0000" Ctrl-Space)
   {"resize": [ROWS, COLS]}                  resize the pty: the command gets SIGWINCH
   {"wait": SECONDS}                         keep reading what it draws, then go on
   {"answer": [[REGEX, TEXT], ...], "until": REGEX, "timeout": SECONDS}

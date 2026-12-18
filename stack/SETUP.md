@@ -546,7 +546,8 @@ agent is told it was denied and that there is nothing to run. The answer is
 read on the host by `gas claude`, as the desk user, and sent on the
 approver's requester socket as `gas ask approve` sends it: nothing in the
 session microVM, Claude Code or the model can answer it, and the keys typed
-while it is up go to it, never to Claude Code. Ctrl-] still detaches. Esc,
+while it is up go to it, never to Claude Code. The detach key, Ctrl-Space
+unless `GAS_DETACH_KEY` names another, still detaches. Esc,
 Ctrl-C or two minutes with no answer leave the turn held for `gas ask
 approve` later, and a decision made elsewhere takes the question down. A
 turn held for an approver instead shows one line on the bottom row, `held
@@ -1028,10 +1029,11 @@ gas claude
 
 `gas claude` starts the session, or gets it again, and puts this terminal on
 Claude Code in the session microVM, through the door: the broker checks the
-attach against the work's lease and records it. Ctrl-] detaches and Claude
-Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
-German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
-never reaches Claude Code. `gas status` shows the services and
+attach against the work's lease and records it. Ctrl-Space detaches and
+Claude Code goes on; `gas claude` attaches again. Ctrl-Space needs no AltGr
+on any layout, and Claude Code has no use for it, as it has for Ctrl and
+most letters and for Ctrl-]. `GAS_DETACH_KEY=ctrl-]`, say, names another
+detach key; it never reaches Claude Code. `gas status` shows the services and
 the session, and an approver decides held turns with `gas approve`. `gas
 ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,

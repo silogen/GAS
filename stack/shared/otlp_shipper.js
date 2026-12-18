@@ -32,7 +32,7 @@ import Database from "better-sqlite3";
 
 import { layersKey, readWatermark, writeWatermark } from "./ledger_shipper.js";
 import { decodeExportTraceResponse, encodeExportTraceRequest } from "./otlp_proto.js";
-import { closesTurnKind, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
+import { answerOf, closesTurnKind, decisionSpansOfRow, groupByResource, parseSpanSet, spanOfRow, TOOL_EVENTS, toolCallOf, turnRootOfRow } from "./otlp_spans.js";
 import { layerOf } from "./trace_layers.js";
 
 export function otlpWatermarkPath(dbPath) {
@@ -159,8 +159,30 @@ export async function shipOtlp({
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.request', 'axis.turn_end')
           AND id <= ? ORDER BY id`,
     );
-    const closesTurn = (traceId, id) =>
-      closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id === id;
+    const firstCloser = (traceId, id) => closersOfTrace.all(traceId, id).find((r) => closesTurnKind(JSON.parse(r.data)))?.id ?? null;
+    const turnBetween = db.prepare(
+      `SELECT id FROM events
+        WHERE id > ? AND id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        LIMIT 1`,
+    );
+    // A turn the session's next turn already ended (turnRootOfRow) is not
+    // ended again by a closer that comes after it.
+    const closesTurn = (traceId, id) => {
+      if (firstCloser(traceId, id) !== id) return false;
+      const open = turnOpener(traceId);
+      return !open || !turnBetween.get(open.id, id, open.data.identity?.session ?? null);
+    };
+    const lastTurn = db.prepare(
+      `SELECT id, data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const openTurnBefore = (id, session) => {
+      const row = lastTurn.get(id, session);
+      if (!row) return null;
+      const t = { id: row.id, data: JSON.parse(row.data) };
+      return firstCloser(t.data.trace_id, id) === null ? t : null;
+    };
     const rootOfTrace = db.prepare(
       `SELECT json_extract(data, '$.parent_span_id') AS root FROM events
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') IN ('llm.turn_classified', 'llm.request')
@@ -179,14 +201,34 @@ export async function shipOtlp({
       return (k) => (seen.has(k) ? seen.get(k) : seen.set(k, fn(k)).get(k));
     };
     const answerOfTrace = db.prepare(
-      `SELECT json_extract(data, '$.content.output') AS answer FROM events
+      `SELECT data FROM events
         WHERE json_extract(data, '$.trace_id') = ? AND json_extract(data, '$.event') = 'llm.request'
-          AND json_extract(data, '$.content.output.text') IS NOT NULL
+          AND (json_extract(data, '$.content.output.text') IS NOT NULL OR json_extract(data, '$.result.stop_reason') = 'refusal')
         ORDER BY id DESC LIMIT 1`,
     );
     const turnAnswer = (traceId) => {
-      const answer = answerOfTrace.get(traceId)?.answer;
-      return answer ? JSON.parse(answer) : null;
+      const row = answerOfTrace.get(traceId);
+      return row ? answerOf(JSON.parse(row.data)) : null;
+    };
+    const turnBefore = db.prepare(
+      `SELECT data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnNumbered = db.prepare(
+      `SELECT data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+          AND json_extract(data, '$.turn') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnAt = ({ id, data: e }) => {
+      const session = e.identity?.session ?? e.approval?.session;
+      if (typeof session !== "string" || !session) return null;
+      const n = e.approval?.turn;
+      const row = (Number.isInteger(n) ? turnNumbered.get(id, session, n) : null) ?? turnBefore.get(id, session);
+      if (!row) return null;
+      const t = JSON.parse(row.data);
+      return { traceId: t.trace_id ?? null, rootSpanId: t.parent_span_id ?? null };
     };
     const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
     const toolName = cached((toolUseId) => {
@@ -208,10 +250,10 @@ export async function shipOtlp({
       const converted = [];
       let untraced = 0;
       for (const r of sending) {
-        const span = spanOfRow(r, { turnRoot, toolName });
-        if (span) converted.push(span);
+        const span = spanOfRow(r, { turnRoot, toolName, turnAt });
+        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName, turnAt }));
         else untraced += 1;
-        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
+        const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer, openTurnBefore });
         if (root) converted.push(root);
       }
       const outgoing = spanSet === "all" ? converted : converted.filter((c) => c.genai);
