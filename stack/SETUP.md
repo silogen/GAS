@@ -127,7 +127,7 @@ DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 `platforms/halo/start_defenseclaw.sh` writes them:
-- DefenseClaw 1.0.8 (`config_version: 8`), the release the corpus was
+- DefenseClaw 1.0.12 (`config_version: 8`), the release the corpus was
   recorded against;
 - the Claude Code connector (`claw.mode` and `guardrail.connector:
   claudecode`), whose hook route can block;
