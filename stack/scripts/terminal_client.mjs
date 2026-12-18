@@ -156,6 +156,9 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     process.exit(code !== null ? (code >= 0 && code <= 255 ? code : 1) : detached ? 0 : 1);
   };
 
+  // The line on stderr is under the harness's screen at once, and not every
+  // terminal shows a title: the bottom row says it too.
+  notices.raise((cols) => noticeLine(label, `${detach.name} detaches; the harness goes on`, cols));
   show(attached.frames);
   socket.on("data", (chunk) => {
     try {

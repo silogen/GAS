@@ -109,6 +109,7 @@ test("through the door, the turn's hold and a file kept yours are said on the ha
   ];
   const steps = [
     { expect: "harness> ready", timeout: 30 },
+    { expect: "\\[session-door\\] Ctrl-Space detaches; the harness goes on", timeout: 15 },
     { check: setHold({ ...held, state: "pending", waiting: 1 }), code: 0, timeout: 10 },
     { expect: "\\[session-door\\] turn 3 asks for WriteCapable \\(Remediation\\): held for approval", timeout: 15 },
     { check: bothEdit, code: 0, timeout: 10 },
