@@ -64,7 +64,7 @@ Then, for your own tasks:
 
 ```powershell
 stack\platforms\windows\gas.cmd start
-stack\platforms\windows\gas.cmd claude      # attach to Claude Code; Ctrl-] detaches
+stack\platforms\windows\gas.cmd claude      # attach to Claude Code; Ctrl-Space detaches
 stack\platforms\windows\gas.cmd claude -Prompt "Run the tests and write a summary to results.txt"
 stack\platforms\windows\gas.cmd status
 stack\platforms\windows\gas.cmd stop        # syncs every lease back, then stops

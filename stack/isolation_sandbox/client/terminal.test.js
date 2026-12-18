@@ -164,17 +164,17 @@ test("a refusal reaches the caller with the helper's kind and reason", async () 
 
 test("the window title names GAS while attached, and the old one comes back on leaving", () => {
   const title = titleSequences("sbx-1a2b");
-  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07");
+  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-Space detaches)\x07");
   assert.equal(title.leave, "\x1b]0;GAS: detached from sbx-1a2b\x07\x1b[23;0t");
-  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-] detaches)\x07");
+  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-Space detaches)\x07");
   // A sandbox id from the helper never brings a sequence of its own.
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
-  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
+  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-Space detaches)\x07");
   assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
-  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07", "no second push on the title stack");
-  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-] detaches)\x07");
+  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-Space detaches)\x07", "no second push on the title stack");
+  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-Space detaches)\x07");
   // What the gateway words never ends the title early or starts a sequence of its own.
-  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-] detaches)\x07");
+  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-Space detaches)\x07");
   assert.equal(title.note("x".repeat(500)).length, title.note("x".repeat(120)).length, "a title note is cut");
 });
 
@@ -290,15 +290,17 @@ test("the developer's input is anything the terminal sends but its own focus rep
   assert.equal(userInput(Buffer.alloc(0)), false);
 });
 
-test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
-  assert.deepEqual(detachKey(undefined), { byte: 0x1d, name: "Ctrl-]" });
-  assert.deepEqual(detachKey(" "), { byte: 0x1d, name: "Ctrl-]" });
+test("the detach key: Ctrl-Space unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
+  assert.deepEqual(detachKey(undefined), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey(" "), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey("Ctrl-Space"), { byte: 0x00, name: "Ctrl-Space" });
+  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-Space" }, "the same byte");
+  assert.deepEqual(detachKey("ctrl-]"), { byte: 0x1d, name: "Ctrl-]" });
   assert.deepEqual(detachKey("ctrl-x"), { byte: 0x18, name: "Ctrl-X" });
   assert.deepEqual(detachKey("Ctrl-G"), { byte: 0x07, name: "Ctrl-G" });
   assert.deepEqual(detachKey("ctrl-\\"), { byte: 0x1c, name: "Ctrl-\\" });
-  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-@" });
   for (const [spec, why] of [
-    ["ctrl-[", /give ctrl- and a letter/],
+    ["ctrl-[", /give ctrl-space, or ctrl- and a letter/],
     ["ctrl-i", /Tab/],
     ["ctrl-j", /Enter/],
     ["ctrl-m", /Enter/],

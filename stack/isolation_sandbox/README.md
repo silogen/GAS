@@ -380,7 +380,7 @@ properties for the experimental modes.
   split across reads is judged as one, and only whole units go on.
   - What the filter passes still draws anything, a fake "detached" screen
     included. So the client (`scripts/gas_terminal.mjs`) owns the window
-    title while attached ("GAS: <sandbox> (Ctrl-] detaches)"), which the
+    title while attached ("GAS: <sandbox> (Ctrl-Space detaches)"), which the
     harness cannot set, and gives the old title back when it leaves.
   - Any guest process can dial the terminal port. A connection is the
     terminal only if its hello carries the runner's one-time token, compared

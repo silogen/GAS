@@ -4,8 +4,8 @@
 
 // This terminal on a harness's terminal, once attached: by gas_terminal.mjs
 // on the sandbox helper's socket, or by session_door.mjs through the
-// session door. Raw mode, the size and every resize; Ctrl-] detaches, or the
-// key GAS_DETACH_KEY names (ctrl-x, say, where ] needs AltGr). While
+// session door. Raw mode, the size and every resize; Ctrl-Space detaches, or
+// the key GAS_DETACH_KEY names (ctrl-], say). While
 // attached the window title names GAS and the sandbox: the harness cannot set
 // a title, so a screen that says you have left it, under that title, is the
 // harness's. On leaving, the modes the harness left changed are undone, and

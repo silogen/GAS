@@ -974,10 +974,11 @@ gas claude
 
 `gas claude` starts the session, or gets it again, and puts this terminal on
 Claude Code in the session microVM, through the door: the broker checks the
-attach against the work's lease and records it. Ctrl-] detaches and Claude
-Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
-German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
-never reaches Claude Code. `gas status` shows the services and
+attach against the work's lease and records it. Ctrl-Space detaches and
+Claude Code goes on; `gas claude` attaches again. Ctrl-Space needs no AltGr
+on any layout, and Claude Code has no use for it, as it has for Ctrl and
+most letters and for Ctrl-]. `GAS_DETACH_KEY=ctrl-]`, say, names another
+detach key; it never reaches Claude Code. `gas status` shows the services and
 the session, and an approver decides held turns with `gas approve`. `gas
 ask` is the desk user's side: it answers the agent's questions and decides
 what the session may decide itself (`gas ask list`, `show`, `approve`,
