@@ -3336,17 +3336,27 @@ ledger, which stays the record.
   turn.
 - **Each policy check is a control span.** No row holds them; the shipper
   makes them from the row that recorded the verdicts, with ids from that
-  row's span, so a resent row makes the same spans. Under a tool call's
-  `execute_tool`: `policy gas.admission`, the combined verdict
+  row's span, so a resent row makes the same spans. The checks are named and
+  labelled as the OpenTelemetry GenAI draft for guardrails names them
+  (semantic-conventions #3233): `apply_guardrail <guardian> <target>`, with
+  `gen_ai.operation.name` `apply_guardrail`, `gen_ai.guardian.name` and
+  `version`, `gen_ai.security.target.type` (`tool_call` or `llm_input`),
+  `gen_ai.security.decision.type` (`allow` or `deny`; the draft has no hold,
+  so a hold is `deny` and `gas.policy.decision` says `require_approval`),
+  `gen_ai.security.decision.reason` when not allowed, and
+  `gen_ai.security.policy.id`, the policy digest. Splunk Agent Observability
+  types them `workflow`. Under a tool call's
+  `execute_tool`: `apply_guardrail gas tool_call`, the combined verdict
   (`gas.policy.decision`, `gas.policy.decided_by`, the engines whose verdict
   it took, and `gas.policy.approval_id` and `gas.policy.approver` for a run
-  approved after a hold), with `policy defenseclaw` and `policy amd_rules`
+  approved after a hold), with `apply_guardrail defenseclaw tool_call` and
+  `apply_guardrail amd-rules tool_call`
   under it, one per `admission.engine.engines[]` entry (an admission from a
   single engine is that engine, with nothing under it); and `sandbox run` when
   the command ran, whose `gas.policy.decision` says what AXIS did with its
   policy: `enforced`, `degraded` (with `gas.axis.degraded` and
   `gas.axis.degraded_lines`), `not_enforced` or `unknown`. Under the turn's
-  root: `policy defenseclaw.prompt`, when DefenseClaw checked the prompt
+  root: `apply_guardrail defenseclaw llm_input`, when DefenseClaw checked the prompt
   (`llm.turn_classified` has a `consult`), with `gas.policy.class`. Each has
   `gas.span.type` `control`, `gas.policy.engine`, `gas.policy.stage`
   (`prompt`, `command` or `run`), `gas.policy.decision`, and, for an engine,
@@ -3369,6 +3379,21 @@ ledger, which stays the record.
   attributes. `execute_tool` starts with admission when its timing is
   `reconstructed`, else with the run, and carries `gas.run.duration_ms`,
   `gas.admission.duration_ms` and `gas.admission.timing`.
+- **Each row in its turn.** A trace is one turn, with one root. A tool call or
+  authority row written with no parent outside a turn's trace (on the
+  session's trace, such as a refused `axis.fetch`, or with ids made from its
+  campaign, such as `axis.catalog.admit`) is sent in the turn it happened in,
+  under that turn's root, with `gas.trace.written` the trace it was written
+  on: the turn the approval names (`approval.session` and `approval.turn`)
+  for an `axis.approval.*` row, as it can be decided during a later turn;
+  otherwise the session's (`identity.session`) latest `llm.turn_classified`
+  before it. A row with neither stays where it was written. Housekeeping rows
+  record the machinery working as it should, not a decision about the
+  agent's work, and are workflow spans, sent only with the span set `all`:
+  `axis.policy_probe.admitted`, `axis.receipt.redeemed`,
+  `axis.harness.redeemed`, `axis.service.redeemed`, `axis.terminal.attach`
+  and `detach`, an `axis.ticket.checked` that is `ok`, and an
+  `axis.lineage.authority_mismatch` whose reason is `omitted`.
 - **Refusals are errors.** A model call the gateway refused, or one the
   upstream failed (`decision: unknown`, HTTP 400 or more, 502 when it was
   unreachable), a blocked tool call (`decision: block`) or one that did not end

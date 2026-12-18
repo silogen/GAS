@@ -27,8 +27,9 @@
 //                        attributes and as a `gas.policy` span event. A row
 //                        that names only a lease gets ids made from it: its
 //                        lease's trace, and a span from its event_id
-//   a row's policy       control spans no row holds (decisionSpansOfRow):
-//   checks               admission and each engine, and the sandbox run,
+//   a row's policy       control spans no row holds (decisionSpansOfRow),
+//   checks               `apply_guardrail <guardian> <target>` as the GenAI
+//                        draft names them: admission and each engine, and the sandbox run,
 //                        under a tool call; DefenseClaw on the prompt under
 //                        the turn's root, timed from the row's latencies
 //   any other row        a workflow span named after its event, at its time,
@@ -363,6 +364,23 @@ const SUMMARIES = {
   },
 };
 
+// Authority rows that record the machinery working as it should, not a
+// decision about the agent's work: the gateway's start-up probe, receipts and
+// tickets redeemed, the harness and terminal, and a call that named no
+// authority and so ran as its turn's lease. They are sent with the span set
+// `all`, not as control spans.
+const HOUSEKEEPING = new Set([
+  "axis.policy_probe.admitted", "axis.receipt.redeemed", "axis.harness.redeemed", "axis.service.redeemed",
+  "axis.terminal.attach", "axis.terminal.detach",
+]);
+
+export function housekeeping(e) {
+  if (HOUSEKEEPING.has(e?.event)) return true;
+  if (e?.event === "axis.ticket.checked") return e.ok === true;
+  if (e?.event === "axis.lineage.authority_mismatch") return e.reason === "omitted";
+  return false;
+}
+
 function control(e) {
   const policy = policyOf(e);
   const [decision, summary] = SUMMARIES[e.event]?.(e) ?? [null, null];
@@ -465,23 +483,28 @@ export function turnRootOfRow({ id, data: e }, { turnOpener = () => null, closes
   return toSpan(open, {}, { end: Number(e.time), answer, closedBy: id, refused });
 }
 
-function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null }, closing) {
+function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () => null, turnAt = () => null }, closing) {
   const root = closing !== null;
   const authority = layerOf(e?.event) === "authority";
   const made = authority ? controlIds(e) : null;
   const ownTrace = TRACE.test(e?.trace_id ?? "");
-  const traceId = ownTrace ? e.trace_id : made?.traceId;
+  const toolRow = TOOL_ROWS[e?.event];
   const spanId = root ? e.parent_span_id : SPAN.test(e?.span_id ?? "") ? e.span_id : made?.spanId;
+  const written = ownTrace && SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
+  // A tool or policy row written outside its turn (the session's trace, or no
+  // trace) goes under the turn it happened in.
+  const inTurn = ownTrace && SPAN.test(rootOf(e.trace_id) ?? "");
+  const moved = !root && (authority || toolRow) && !written && !inTurn && !housekeeping(e) ? turnAt({ id, data: e }) : null;
+  const into = moved && TRACE.test(moved.traceId ?? "") && SPAN.test(moved.rootSpanId ?? "") ? moved : null;
+  const traceId = into ? into.traceId : ownTrace ? e.trace_id : made?.traceId;
   if (!TRACE.test(traceId ?? "") || !SPAN.test(spanId ?? "")) return null;
-  const toolRow = TOOL_ROWS[e.event];
   const shape = root
     ? turnRoot(e, closing)
     : e.event === "llm.request" ? chat(e, toolName)
       : toolRow ? tool(e, toolRow(e))
-        : authority ? control(e)
+        : authority ? { ...control(e), workflow: housekeeping(e) }
           : workflow(e);
-  const written = ownTrace && SPAN.test(e.parent_span_id ?? "") ? e.parent_span_id : null;
-  const turn = root || !ownTrace ? null : rootOf(traceId);
+  const turn = root || into ? into?.rootSpanId ?? null : ownTrace ? rootOf(traceId) : null;
   const parentSpanId = root ? null : SPAN.test(turn ?? "") && turn !== spanId ? turn : written;
   const causedBy = !root && written && written !== parentSpanId
     ? [{ traceId, spanId: written, attributes: { "gas.link.type": "caused_by" } }]
@@ -512,6 +535,7 @@ function toSpan({ id, data: e }, { turnRoot: rootOf = () => null, toolName = () 
         "gas.session": session,
         "gas.lease_id": e.lease_id ?? null,
         "gas.campaign_id": e.campaign_id ?? null,
+        ...(into ? { "gas.trace.written": ownTrace ? e.trace_id : null } : {}),
         "gas.data": JSON.stringify(e),
       },
       links: [...causedBy, ...(Array.isArray(e.links) ? e.links : [])
@@ -567,12 +591,36 @@ const ENGINE_LABEL = { defenseclaw: "defenseclaw", "amd-rules": "amd_rules" };
 const engineLabel = (name) => ENGINE_LABEL[name] ?? String(name ?? "engine").replace(/[^A-Za-z0-9_.-]/g, "_");
 const latency = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
 
-function controlShape({ name, event, summary, attributes, failed }) {
+// The OpenTelemetry GenAI draft for guardrails (semantic-conventions #3233,
+// apply_guardrail) has no verdict for a hold: it is `deny` there, as the call
+// does not go ahead, and gas.policy.decision keeps `require_approval`.
+const SECURITY_DECISION = { admit: "allow", refuse: "deny", require_approval: "deny" };
+const TARGET = { prompt: "llm_input", command: "tool_call" };
+
+/** A check as the GenAI draft's apply_guardrail span names and labels it. */
+function guardrail({ guardian, version = null, stage, verdict, reason = null, policy = null }) {
+  const target = TARGET[stage];
   return {
-    name,
+    name: `apply_guardrail ${guardian} ${target}`,
+    attributes: {
+      "gen_ai.operation.name": "apply_guardrail",
+      "gen_ai.guardian.name": guardian,
+      "gen_ai.guardian.version": version,
+      "gen_ai.security.target.type": target,
+      "gen_ai.security.decision.type": SECURITY_DECISION[verdict] ?? null,
+      "gen_ai.security.decision.reason": verdict && verdict !== "admit" ? reason : null,
+      "gen_ai.security.policy.id": policy,
+    },
+  };
+}
+
+function controlShape({ name, event, summary, attributes, failed, guard = null }) {
+  return {
+    name: guard?.name ?? name,
     attributes: {
       "gas.span.type": "control",
       "gas.policy.event": event,
+      ...guard?.attributes,
       ...attributes,
       "gas.policy.summary": summary,
       "gen_ai.input.messages": messages("user", `[GAS policy: ${event}]`),
@@ -590,7 +638,7 @@ function engineShape(g, stage, timing, why) {
   const label = engineLabel(g?.name);
   const rules = Array.isArray(g?.rule_ids) ? g.rule_ids.map(String) : [];
   return controlShape({
-    name: stage === "prompt" ? `policy ${label}.prompt` : `policy ${label}`,
+    guard: guardrail({ guardian: String(g?.name ?? label), version: g?.version ?? null, stage, verdict: g?.verdict, reason: g?.reason ?? null, policy: g?.policy_digest ?? null }),
     event: `${label}.${stage}`,
     summary: engineOf(label, g).line,
     failed: g?.reachable === false ? error("engine_unreachable", `${g?.name ?? "engine"} gave no verdict: ${g?.reason ?? "?"}`) : null,
@@ -621,7 +669,7 @@ function admissionShape(e, t) {
   const summary = `GAS ${verdictWord(a.decision)} the call${e.envelope ? ` under ${e.envelope}` : ""}` +
     `${decidedBy.length ? `, decided by ${decidedBy.join(" and ")}` : ""}${a.reason ? ` (${a.reason})` : ""}${blocked}`;
   return controlShape({
-    name: "policy gas.admission",
+    guard: guardrail({ guardian: "gas", stage: "command", verdict: a.decision, reason: a.reason ?? null, policy: a.policy_digest ?? g?.policy_digest ?? null }),
     event: "gas.admission",
     summary,
     failed: g?.reachable === false ? error("engine_unreachable", `${g.name ?? "engine"} gave no verdict: ${g.reason ?? "?"}`) : null,
@@ -701,10 +749,11 @@ function childOf(base, label, parentSpanId, startS, endS, shape) {
 
 /**
  * The control spans a row's policy checks make, which no row of their own
- * holds: for a tool call, `policy gas.admission` (the combined verdict) with a
- * `policy <engine>` under it for each engine, and `sandbox run` when the
- * command ran, all under its `execute_tool`; for `llm.turn_classified`,
- * `policy defenseclaw.prompt` under the turn's root when DefenseClaw checked
+ * holds: for a tool call, `apply_guardrail gas tool_call` (the combined
+ * verdict) with `apply_guardrail <engine> tool_call` under it for each engine,
+ * and `sandbox run` when the command ran, all under its `execute_tool`; for
+ * `llm.turn_classified`, `apply_guardrail defenseclaw llm_input` under the
+ * turn's root when DefenseClaw checked
  * the prompt. Their ids come from the row's span, so a resent row makes the
  * same spans. Rows with none give [].
  *

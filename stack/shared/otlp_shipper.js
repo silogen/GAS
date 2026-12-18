@@ -188,6 +188,26 @@ export async function shipOtlp({
       const row = answerOfTrace.get(traceId);
       return row ? answerOf(JSON.parse(row.data)) : null;
     };
+    const turnBefore = db.prepare(
+      `SELECT data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnNumbered = db.prepare(
+      `SELECT data FROM events
+        WHERE id < ? AND json_extract(data, '$.event') = 'llm.turn_classified' AND json_extract(data, '$.identity.session') = ?
+          AND json_extract(data, '$.turn') = ?
+        ORDER BY id DESC LIMIT 1`,
+    );
+    const turnAt = ({ id, data: e }) => {
+      const session = e.identity?.session ?? e.approval?.session;
+      if (typeof session !== "string" || !session) return null;
+      const n = e.approval?.turn;
+      const row = (Number.isInteger(n) ? turnNumbered.get(id, session, n) : null) ?? turnBefore.get(id, session);
+      if (!row) return null;
+      const t = JSON.parse(row.data);
+      return { traceId: t.trace_id ?? null, rootSpanId: t.parent_span_id ?? null };
+    };
     const turnRoot = cached((traceId) => rootOfTrace.get(traceId)?.root ?? null);
     const toolName = cached((toolUseId) => {
       const row = callRow.get(...TOOL_EVENTS, toolUseId);
@@ -208,8 +228,8 @@ export async function shipOtlp({
       const converted = [];
       let untraced = 0;
       for (const r of sending) {
-        const span = spanOfRow(r, { turnRoot, toolName });
-        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName }));
+        const span = spanOfRow(r, { turnRoot, toolName, turnAt });
+        if (span) converted.push(span, ...decisionSpansOfRow(r, { turnRoot, toolName, turnAt }));
         else untraced += 1;
         const root = turnRootOfRow(r, { turnOpener, closesTurn, turnAnswer });
         if (root) converted.push(root);
