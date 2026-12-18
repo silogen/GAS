@@ -16,7 +16,9 @@
 //                            unset, there is none. Linux only: the kernel names who asks
 //   APPROVER_REQUESTER_GID   group of the requester socket (the session door's)
 //   APPROVER_SELF_APPROVE    off (default), ExecuteLocal or WriteCapable: the most a
-//                            developer may approve for their own session's plan
+//                            developer may approve for their own session's plan;
+//                            catalog: what a row that says approver: self holds or
+//                            plans, up to that row's envelope (server.js selfApprovable)
 //   GATEWAY_UID              refuse to start under this uid, and never a requester
 //   GAS_PEERCRED_BIN         the helper that reads an admin connection's uid from the
 //                            kernel; without it, one is built in a private directory

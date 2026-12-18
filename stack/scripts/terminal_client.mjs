@@ -15,7 +15,11 @@
 // before the harness draws, put back once it is still again, until input.
 // Written at the cursor once, a repaint would draw over it. What the caller
 // has to say (a hold, a file kept) goes the same way, through the handle
-// runTerminal returns.
+// runTerminal returns. The handle also opens a question over the harness's
+// screen (approver/terminal_ask.js): while it is up, every key but the detach
+// key goes to the question and none to the harness, the harness's output is
+// held back, and once it closes the screen is given back and the harness is
+// made to draw it again.
 
 import { detachKey, keyFrames, ModeTracker, NoticeBoard, noticeLine, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
 
@@ -29,8 +33,22 @@ const NOTICE_WAIT_MS = 10_000;
 const ALT_SCREENS = [47, 1047, 1049];
 // How long the harness has to take the size one row short before the real one.
 const REDRAW_MS = 150;
+// The harness's output held back while a question is up; past this it is
+// dropped, and the redraw after the question gives the screen back.
+const HELD_OUTPUT_BYTES = 1 << 20;
 
 export const sizeNow = () => terminalSize(process.stdout.rows, process.stdout.columns);
+
+/**
+ * Where a chunk of the host terminal's keys goes: all of it before the
+ * detach key to the open question, or with none open to the harness; the
+ * detach key and what follows it to neither.
+ */
+export function routeKeys(chunk, detachByte, asking) {
+  const at = chunk.indexOf(detachByte);
+  const keys = at >= 0 ? chunk.subarray(0, at) : chunk;
+  return { prompt: asking ? keys : null, harness: asking ? null : keys, detach: at >= 0 };
+}
 
 /** GAS_DETACH_KEY's key ({ byte, name }); a key it cannot be exits 2, before anything attaches. */
 export function detachKeyOrExit(label) {
@@ -46,9 +64,12 @@ export function detachKeyOrExit(label) {
  * Runs the terminal `attached` names ({ socket, reader, sandboxId, pid,
  * frames }) until it ends, and exits: with the harness's exit code when it
  * ends, 0 on a detach, 1 when the terminal closes. `exitNote`, when given, is
- * said after the harness's exit. Returns { notify(text),
- * titleNote(text) }: a notice on the bottom row, as a refusal's, and what the
- * title says until titleNote(null).
+ * said after the harness's exit. Returns { notify(text, { pinMs, id }),
+ * unnotify(id), titleNote(text), openPrompt({ onKeys, onResize }) }: a notice
+ * on the bottom row, as a refusal's, or with pinMs drawn over a busy screen
+ * until a key, pinMs or unnotify(id) (NoticeBoard); what the title says until titleNote(null); and a
+ * question over the harness's screen, { write(text), close() }, or null when
+ * one is up already or the terminal has closed.
  */
 export function runTerminal(attached, { label = "[gas-terminal]", detach = detachKeyOrExit(label), exitNote = null } = {}) {
   const { socket, reader } = attached;
@@ -82,6 +103,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   // there: it is erased before anything of the harness's is written, or a
   // scroll carries it into what the harness draws next.
   let drawn = false;
+  let prompt = null;
   const bottomRow = (text) => `\x1b7\x1b[${sizeNow().rows};1H\x1b[2K\x1b[0m${text}\x1b8`;
   const eraseNotice = () => {
     if (!drawn) return;
@@ -91,6 +113,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   // A notice raised while another is up waits behind it.
   const notices = new NoticeBoard({
     show: (line) => {
+      if (prompt) return;
       drawn = true;
       process.stdout.write(bottomRow(line(sizeNow().cols)));
     },
@@ -106,8 +129,20 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   const show = (frames) => {
     for (const frame of frames) {
       if (frame.kind === "data") {
-        eraseNotice();
         modes.push(frame.bytes);
+        if (prompt) {
+          prompt.bytes += frame.bytes.length;
+          if (prompt.bytes <= HELD_OUTPUT_BYTES) prompt.held.push(frame.bytes);
+          continue;
+        }
+        const pin = notices.pinned();
+        if (pin && drawn) {
+          // One write: the terminal never shows the row without it.
+          process.stdout.write(Buffer.concat([Buffer.from(bottomRow("")), frame.bytes, Buffer.from(bottomRow(pin(sizeNow().cols)))]));
+          notices.still({ drawn: true });
+          continue;
+        }
+        eraseNotice();
         process.stdout.write(frame.bytes);
         notices.still();
       } else if (frame.kind === "refused") {
@@ -131,17 +166,55 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     }
   };
 
+  const onAlt = () => ALT_SCREENS.some((mode) => modes.modes.get(mode) === true);
+  // The question goes on a screen of its own: the alternate screen when the
+  // harness draws on the main one, else the harness's alternate screen,
+  // cleared, with the cursor saved. Either way the harness draws it again after.
+  let redrawAgain = null;
+  const nudge = () => {
+    const now = sizeNow();
+    socket.write(resizeFrame({ rows: now.rows > 1 ? now.rows - 1 : now.rows + 1, cols: now.cols }));
+    clearTimeout(redrawAgain);
+    redrawAgain = setTimeout(() => socket.write(resizeFrame(sizeNow())), REDRAW_MS);
+  };
+  const closePrompt = (p, { leaving = false } = {}) => {
+    if (prompt !== p) return;
+    prompt = null;
+    let out = p.alt ? "\x1b[0m\x1b[H\x1b[2J\x1b8" : "\x1b[0m\x1b[?1049l";
+    if (modes.modes.get(25) === false) out += "\x1b[?25l";
+    process.stdout.write(out);
+    for (const bytes of p.held) process.stdout.write(bytes);
+    if (p.bytes > HELD_OUTPUT_BYTES) {
+      process.stdout.write([...modes.modes].map(([mode, set]) => `\x1b[?${mode}${set ? "h" : "l"}`).join(""));
+    }
+    if (!leaving) nudge();
+  };
+  const openPrompt = ({ onKeys, onResize }) => {
+    if (done || prompt) return null;
+    eraseNotice();
+    const p = { onKeys, onResize, alt: onAlt(), held: [], bytes: 0 };
+    prompt = p;
+    process.stdout.write(p.alt ? "\x1b7" : "\x1b[?1049h");
+    return {
+      write: (text) => {
+        if (prompt === p) process.stdout.write(text);
+      },
+      close: () => closePrompt(p),
+    };
+  };
+
   const leave = () => {
     if (done) return;
+    if (prompt) closePrompt(prompt, { leaving: true });
     done = true;
     clearTimeout(redraw);
+    clearTimeout(redrawAgain);
     notices.stop();
     if (raw) process.stdin.setRawMode(false);
     process.stdin.pause();
     // Leaving an alternate screen puts the cursor back where it was before
     // the attach; on the main screen, the line goes under the harness's last row.
-    const onAlt = ALT_SCREENS.some((mode) => modes.modes.get(mode) === true);
-    const below = process.stdout.isTTY && !onAlt ? `\x1b[${sizeNow().rows};1H` : "";
+    const below = process.stdout.isTTY && !onAlt() ? `\x1b[${sizeNow().rows};1H` : "";
     process.stdout.write(modes.restore() + title.leave + below);
     const dropped = Object.entries(report?.dropped ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ");
     const total = report?.refused ?? refused;
@@ -170,30 +243,39 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
 
   if (raw) process.stdin.setRawMode(true);
   process.stdin.on("data", (chunk) => {
-    const at = chunk.indexOf(detach.byte);
-    const keys = at >= 0 ? chunk.subarray(0, at) : chunk;
-    if (userInput(keys)) {
-      typed = true;
-      keyPressed();
+    const keys = routeKeys(chunk, detach.byte, prompt !== null);
+    if (keys.prompt?.length) prompt.onKeys(keys.prompt);
+    if (keys.harness) {
+      if (userInput(keys.harness)) {
+        typed = true;
+        keyPressed();
+      }
+      for (const frame of keyFrames(keys.harness)) socket.write(frame);
     }
-    for (const frame of keyFrames(keys)) socket.write(frame);
-    if (at >= 0) {
+    if (keys.detach) {
       detached = true;
       socket.end();
     }
   });
   process.stdin.on("end", () => socket.end());
-  process.stdout.on("resize", () => socket.write(resizeFrame(sizeNow())));
+  process.stdout.on("resize", () => {
+    socket.write(resizeFrame(sizeNow()));
+    prompt?.onResize();
+  });
   for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => socket.destroy());
 
   return {
-    notify(text) {
-      if (!done) notices.raise((cols) => noticeLine(label, text, cols));
+    notify(text, { pinMs = 0, id = null } = {}) {
+      if (!done) notices.raise((cols) => noticeLine(label, text, cols), { pinMs, id });
+    },
+    unnotify(id) {
+      if (!done) notices.drop(id);
     },
     titleNote(text) {
       if (done) return;
       titled = text || null;
       process.stdout.write(titleNow());
     },
+    openPrompt,
   };
 }

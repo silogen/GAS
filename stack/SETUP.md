@@ -406,7 +406,7 @@ production profile, and the operator picks the catalog with `--catalog`:
 
 | `--catalog` | For | Without an approver | Waits for one |
 |---|---|---|---|
-| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable`) |
+| `interactive` (`catalog/interactive.catalog.json`), a fresh install's default | developer desks | reading, changing, building and testing code in the workspace; installing pytest, requests and their dependencies | another package, a push, a pull request (the developer's own, with `--self-approve WriteCapable` or `catalog`) |
 | `production` (`catalog/deskside.catalog.json`) | CI, release automation, unattended jobs | reading, running tests | every code change, a push |
 | a file | the operator's own rows | as its rows say | as its rows say |
 
@@ -505,6 +505,59 @@ gateway under the production profile, refuse it under a lower one, which a
 GAS from before the field would read without the rule. An upgrade that keeps
 a manifest signed over the shipped catalog at 2 needs one signed again over
 it at 3.
+
+**`--self-approve catalog`.** With `catalog` the catalog row decides, not a
+limit: what a row that says `approver: self` holds (a turn, a push, a pull
+request, and a plan held by that row alone) is the developer's, up to that
+row's own envelope, and a row that says `approvers`, or names no approver,
+keeps it an approver's. It is the default of a fresh `--profile dev` install
+with at least one `--approver`; any other fresh install gets `off`, a
+production install stays `off` unless `--self-approve` says otherwise, and
+an upgrade keeps what is installed. The floors hold as they do under a limit:
+a hold by a policy engine (DefenseClaw, the AMD rules), work leaving the host
+that is not a push to a repository the row names, and a tainted session still
+go to an approver.
+
+When such a turn is held while `gas claude` is attached, the developer is
+asked in that terminal, over Claude Code's screen:
+
+```
+GAS: Approval required (Turn 3)
+
+Claude wants to:
+  Create a folder called demo-spans
+
+Why approval is needed:
+  This action modifies the filesystem.
+  The Remediation catalog rule requires WriteCapable
+  permission and your approval before proceeding.
+
+Permission: WriteCapable
+Rule: Remediation
+
+Approve? [y/N]
+```
+
+"Claude wants to" is the developer's own request as the gateway saw it,
+shown for recognition; what y approves is the envelope and the rule below
+it. y approves, and the held call goes ahead (answered after
+`GAS_HOLD_WAIT_S`, the agent's next call does); n or Enter denies, and the
+agent is told it was denied and that there is nothing to run. The answer is
+read on the host by `gas claude`, as the desk user, and sent on the
+approver's requester socket as `gas ask approve` sends it: nothing in the
+session microVM, Claude Code or the model can answer it, and the keys typed
+while it is up go to it, never to Claude Code. Ctrl-] still detaches. Esc,
+Ctrl-C or two minutes with no answer leave the turn held for `gas ask
+approve` later, and a decision made elsewhere takes the question down. A
+turn held for an approver instead shows one line on the bottom row, `held
+for an approver:` and why, until the approver decides it, and the agent is
+told an approver decides it.
+With no terminal attached nothing is asked and the turn waits as before.
+`GAS_ASK_IN_TERMINAL=off` in the developer's environment turns the question
+off. In the shipped interactive catalog only Publish holds a turn, so that
+is where the question comes up; a pull request is shown whole and approved
+by its digest, with `gas ask`. The production catalog's Remediation row says
+`approvers`, so under it nothing is asked.
 
 A row at `schema_version` 2 may also set `limits`, any of `cpus`,
 `memory_mb` and `tasks`, to run its leases under less than the platform's

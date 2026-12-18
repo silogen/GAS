@@ -30,7 +30,9 @@
 # claude --project DIR again brings them, or, in a terminal of its own and not
 # while attached, session_door.mjs project watch --project DIR (SETUP.md).
 # Where ] needs AltGr (Nordic and German layouts), GAS_DETACH_KEY=ctrl-x, say,
-# names another key.
+# names another key. A held turn that is yours to approve is asked in the gas
+# claude terminal itself, y or n, as gas ask approve would send it;
+# GAS_ASK_IN_TERMINAL=off leaves that to gas ask.
 # The door reads who you are from the kernel: the session is your account's,
 # and only you can attach to it.
 set -euo pipefail

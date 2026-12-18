@@ -44,6 +44,13 @@ export function noticeLine(label, text, cols = 80) {
  * passed. One that others wait behind gives way after holdMs on the screen,
  * so a hold and the decision on it both reach the developer. At most `max`
  * wait; past that the oldest waiting is dropped.
+ * A notice raised with pinMs is drawn at once and again after each write of
+ * the harness's, still or not (a spinner never is), and stays until a key or
+ * pinMs, the others waiting behind it until then; it goes before one not yet drawn.
+ * pinMs Infinity: until drop(id) of the id it was raised with, not on a key
+ * (a terminal's own replies to the harness's queries read as keys).
+ * pinned() is the pinned notice on the screen, for the caller to draw again
+ * in the same write as the harness's output, so it does not flicker.
  * show(line) draws one ((cols) => text); hide() takes it off.
  */
 export class NoticeBoard {
@@ -77,9 +84,13 @@ export class NoticeBoard {
     return this.#current !== null;
   }
 
-  raise(line) {
-    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null };
-    if (!this.#current) {
+  raise(line, { pinMs = 0, id = null } = {}) {
+    const notice = { line, since: this.#now(), timer: null, shown: false, shownAt: null, pinMs, id };
+    if (!this.#current || (pinMs && !this.#current.shown)) {
+      if (this.#current) {
+        this.#clearTimer(this.#current.timer);
+        this.#queue.unshift(this.#current);
+      }
       this.#current = notice;
       this.still();
       return;
@@ -89,11 +100,19 @@ export class NoticeBoard {
     if (this.#current.shown) this.#yieldLater();
   }
 
-  /** The harness wrote: the notice is drawn again once the screen is still. */
-  still() {
+  /**
+   * The harness wrote: the notice is drawn again once the screen is still.
+   * drawn: the caller drew the pinned notice again with the harness's output.
+   */
+  still({ drawn = false } = {}) {
     const notice = this.#current;
     if (!notice) return;
     this.#clearTimer(notice.timer);
+    if (notice.pinMs) {
+      if (this.#now() - notice.since >= notice.pinMs) this.#next();
+      else if (!drawn) notice.timer = this.#setTimer(() => this.#draw(), 0);
+      return;
+    }
     const left = this.#waitMs - (this.#now() - notice.since);
     if (left <= 0 && notice.shown) {
       this.#next();
@@ -102,9 +121,23 @@ export class NoticeBoard {
     notice.timer = this.#setTimer(() => this.#draw(), Math.max(Math.min(this.#quietMs, left), 0));
   }
 
+  /** The pinned notice on the screen ((cols) => text), or null. */
+  pinned() {
+    return this.#current?.shown && this.#current.pinMs ? this.#current.line : null;
+  }
+
   /** The developer typed: a notice already drawn has been seen. */
   key() {
-    if (this.#current?.shown) this.#next();
+    if (this.#current?.shown && Number.isFinite(this.#current.pinMs)) this.#next();
+  }
+
+  /** The notice raised with `id` no longer holds: taken off, or out of the queue. */
+  drop(id) {
+    if (id === null || id === undefined) return;
+    this.#queue = this.#queue.filter((n) => n.id !== id);
+    if (this.#current?.id !== id) return;
+    if (this.#current.shown) this.#hide();
+    this.#next();
   }
 
   stop() {
@@ -126,7 +159,11 @@ export class NoticeBoard {
 
   #yieldLater() {
     if (this.#yield) return;
-    const wait = Math.max(this.#holdMs - (this.#now() - this.#current.shownAt), 0);
+    const current = this.#current;
+    const wait = current.pinMs
+      ? Math.max(current.pinMs - (this.#now() - current.since), 0)
+      : Math.max(this.#holdMs - (this.#now() - current.shownAt), 0);
+    if (!Number.isFinite(wait)) return;
     this.#yield = this.#setTimer(() => {
       this.#yield = null;
       this.#hide();

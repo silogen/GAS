@@ -114,7 +114,7 @@ import { createWebSearch } from "./web_search.js";
 import { SEARCH_AUDIENCE, SEARCH_LIMITS, WEB_SEARCH_TOOL, queryRefusal, searchLimits } from "../shared/web_search.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { APPROVAL_LABELS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
+import { APPROVAL_LABELS, ASKED_CHARS, labelsWhole, outsideCallDigest } from "../approver/protocol.js";
 import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, alsoNamed, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
@@ -198,7 +198,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { AUTHORITY_MISMATCH_REASON, catalogSessionView, claimedRow } from "../shared/run_authority.js";
 import { leastPrivileged } from "../shared/route.js";
-import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, stagingCatalogRefusal } from "../shared/catalog.js";
+import { approverRuleFor, catalogRoleHelp, catalogScopesTools, rowApprover, rowEnvelopeFor, stagingCatalogRefusal } from "../shared/catalog.js";
 import { destinationCheck, destinationKey, embeddedDestinationsOn, ownRecordValues } from "../shared/destinations.js";
 import { capMintForPlan, capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import { workTaint } from "../shared/work_taint.js";
@@ -679,6 +679,8 @@ export function createUnifiedGateway({
   const embeddedDestinations = embeddedDestinationsOn(env);
   // The user's own visible words per turn, without classifier fallback.
   const ownWordsByTurn = new Map();
+  // What a held turn asked, as the developer it is put to reads it (approver/server.js asked).
+  const askedByTurn = new Map();
   const REFUSALS_BEFORE_QUIET = 2;
   let outsideTurn = null;
 
@@ -1621,8 +1623,10 @@ export function createUnifiedGateway({
     const by = new Set(holding.map((d) => HELD_BY[d.reason] ?? "other"));
     if (by.size === 0 && cls?.approval === "require_approval") by.add("other");
     if (cls?.envelope === "WriteCapable") by.add("envelope");
+    const rows = [cls?.category, ...holding.map((d) => d.label)];
     return {
-      approver_rule: approverRuleFor(catalog, [cls?.category, ...holding.map((d) => d.label)]),
+      approver_rule: approverRuleFor(catalog, rows),
+      row_envelope: rowEnvelopeFor(catalog, rows),
       held_by: [...by].sort(),
     };
   }
@@ -1659,10 +1663,15 @@ export function createUnifiedGateway({
       ...approverTerms(cls),
       requested_at: Date.now() / 1000,
     };
+    // The ledger keeps the approval without the user's words; the approver keeps their digest.
+    const words = askedByTurn.get(turn) || null;
+    const heard = (q) => {
+      if (identity.held?.approval_id === approval.approval_id && q.self_approvable !== undefined) identity.held.self_approvable = q.self_approvable;
+    };
     const ask = (pages) => {
       emitApproval("pending", approval.changes ? { ...approval, changes: ledgerChanges(approval.changes) } : approval);
       log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
-      return approver.request(approval, pages ? { pages } : undefined);
+      return approver.request(words ? { ...approval, asked: words } : approval, { ...(pages ? { pages } : {}), onQueued: heard });
     };
     // A tainted session's approver is shown what changed in the work's files
     // first, each file's whole diff as pages after the request, and a clear
@@ -2360,7 +2369,16 @@ export function createUnifiedGateway({
     const r = routeFitting((c) => (rowOf(c) ? c.grant.egress.find(grantsPullRequests) : null), [fits], authority);
     if (!r || r.refused) return r;
     const row = rowOf(r);
-    return { lease_id: r.lease_id, item: r.item, envelope: r.lease.envelope, egress: r.grant.egress, label: row.label, approver_rule: rowApprover(row), route: r.route };
+    return {
+      lease_id: r.lease_id,
+      item: r.item,
+      envelope: r.lease.envelope,
+      egress: r.grant.egress,
+      label: row.label,
+      approver_rule: rowApprover(row),
+      row_envelope: row.envelope ?? null,
+      route: r.route,
+    };
   }
 
   // The search item a search acts under (gateway/web_search.js), routed: one
@@ -2965,6 +2983,9 @@ export function createUnifiedGateway({
   async function recordTurn(_session, turn, proposed, said = {}) {
     const cls = followUp(turn, proposed);
     turnState.set(identity.session, turn, cls);
+    const asked = typeof said?.ownWords === "string" ? said.ownWords.replace(/\s+/g, " ").trim().slice(0, ASKED_CHARS) : "";
+    askedByTurn.set(turn, asked || (cls.follows_turn !== undefined ? askedByTurn.get(cls.follows_turn) ?? "" : ""));
+    for (const t of askedByTurn.keys()) if (t < turn - 8) askedByTurn.delete(t);
     if (rowDestinations) {
       outsideTurn = null;
       const words = typeof said?.ownWords === "string" ? said.ownWords : "";
@@ -3086,7 +3107,7 @@ export function createUnifiedGateway({
       });
       if (!ready) return { allow: false, reason: notReadyText(call.name) };
     }
-    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
+    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative, held: describeHold(identity.held) });
   }
   // Claude Code's own Bash (native_bash.js): checked against its table, then
   // run down the run tool's path under the turn's lease, at the hold, with a
