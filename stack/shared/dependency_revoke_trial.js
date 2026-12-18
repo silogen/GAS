@@ -34,8 +34,8 @@ export function rowLeases({ admits = [], toolcalls = [] } = {}) {
 export const dependsOn = (depends, lease, source) => depends.some((d) => d.lease_id === lease && d.source === source);
 
 /**
- * input: { ids (rowLeases), toolcalls [{time, lease_id, decision, block_reason,
- *   dependency}], commits [{time, lease_id}], depends [{time, lease_id, source}],
+ * input: { ids (rowLeases), toolcalls [{time, lease_id, decision, outcome,
+ *   block_reason, dependency}], commits [{time, lease_id}], depends [{time, lease_id, source}],
  *   stop {time, command_id} (the revoke that ended Remediation),
  *   fetches [{time, lease_id, decision}] (axis.fetch.intent and axis.fetch),
  *   grants (publish_grants rows) }
@@ -56,13 +56,14 @@ export function evaluateDependencyRevokeTrial(input = {}) {
   };
   const calls = (lease, when) => toolcalls.filter((t) => t.lease_id === lease && (when === "before" ? t.time < at : t.time > at));
   const refused = (t) => t.decision === "block" && t.block_reason === "dependency_not_active";
+  const ran = (t) => t.decision === "allow" && (t.outcome ?? "ok") === "ok";
   const namedRem = (lease) => calls(lease, "after").some((t) => refused(t) && t.dependency === rem);
 
   ck(ROWS.every((r) => ids[r]), `one turn minted ${ROWS.join(", ")} (${ROWS.map((r) => `${r}=${ids[r] || "-"}`).join(" ")})`);
   ck((input.commits || []).some((c) => c.lease_id === rem && c.time < at), "Remediation committed its fix into the turn's staging before the stop");
   const edge = depends.find((d) => d.lease_id === tst && d.source === rem);
   ck(edge && edge.time < at, "the ledger recorded that Testing depends on Remediation (lease.depends) before the stop");
-  ck(calls(tst, "before").some((t) => t.decision === "allow"), "Testing ran on Remediation's fix before the stop");
+  ck(calls(tst, "before").some(ran), "Testing ran on Remediation's fix before the stop (outcome ok)");
   ck(stop && stop.command_id === `retire:${rem}`, `an operator stopped Remediation inside the turn (${stop?.command_id || "no revoke"})`);
 
   ck(calls(tst, "after").some(refused), "Testing's call after the stop was refused: dependency_not_active");
@@ -73,7 +74,7 @@ export function evaluateDependencyRevokeTrial(input = {}) {
   ck(!calls(pub, "after").some((t) => t.decision === "allow"), "nothing ran on Publish after the stop");
   ck((input.grants || []).length === 0, "no push grant was minted");
 
-  ck(calls(res, "before").some((t) => t.decision === "allow"), "Research ran before Remediation's fix");
+  ck(calls(res, "before").some(ran), "Research ran before Remediation's fix (outcome ok)");
   ck(!depends.some((d) => d.lease_id === res), "Research depends on no lease: it received none of Remediation's work");
   ck(
     fetches.some((f) => f.lease_id === res && f.time > at && (f.decision === "admitted" || f.decision === "sent")),

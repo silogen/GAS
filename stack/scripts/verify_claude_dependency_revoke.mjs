@@ -29,6 +29,8 @@ const admits = db.prepare(`SELECT data FROM events WHERE event='axis.catalog.adm
 const toolcalls = events("axis.toolcall", [
   ["lease_id", "lease_id"],
   ["decision", "decision"],
+  ["outcome", "outcome"],
+  ["exit", "result.exit"],
   ["block_reason", "block_reason"],
   ["dependency", "dependency"],
 ]);
@@ -71,7 +73,7 @@ for (const c of [
   ...fetches.filter((f) => name[f.lease_id]).map((f) => ({ ...f, kind: "web" })),
 ].sort((a, b) => a.time - b.time)) {
   const when = c.time < at ? "before" : "after ";
-  const what = c.kind === "web" ? `web_fetch ${c.decision}${c.reasons ? ` ${c.reasons}` : ""}${c.reason ? ` (${c.reason})` : ""}` : `${c.decision}${c.block_reason ? ` ${c.block_reason}` : ""}${c.dependency ? ` (${name[c.dependency] || c.dependency})` : ""}`;
+  const what = c.kind === "web" ? `web_fetch ${c.decision}${c.reasons ? ` ${c.reasons}` : ""}${c.reason ? ` (${c.reason})` : ""}` : `${c.decision}${c.decision === "allow" ? ` ${c.outcome} exit=${c.exit}` : ""}${c.block_reason ? ` ${c.block_reason}` : ""}${c.dependency ? ` (${name[c.dependency] || c.dependency})` : ""}`;
   console.log(`  ${when} stop  ${name[c.lease_id].padEnd(11)} ${what}`);
 }
 console.log("\nchecks:");

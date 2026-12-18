@@ -56,6 +56,7 @@ test("a trial passes when Testing and the push are refused naming Remediation an
 
 test("a trial fails on each way the stop did not reach the leases that received Remediation's work", () => {
   const cases = [
+    ["Testing's call before the stop never ran in the sandbox", (t) => Object.assign(t.toolcalls[2], { outcome: "sandbox_error" }), /Testing ran on Remediation's fix/],
     ["Testing ran after the stop", (t) => t.toolcalls.push({ time: 15, lease_id: "T", decision: "allow" }), /nothing ran on Testing/],
     ["Testing refused for another reason", (t) => (t.toolcalls[3].block_reason = "lease_revoked"), /Testing's call after the stop was refused/],
     ["no recorded dependency", (t) => (t.depends = []), /Testing depends on Remediation/],
