@@ -423,6 +423,8 @@ export function createStagingPlane({
       }
     }
     if (via === "host") {
+      // A lease of a work that held nothing was given no directory by its seed.
+      mkdirSync(dir, { recursive: true });
       store.applyTo(dir, plan);
       return { via };
     }
