@@ -278,6 +278,25 @@ test("the AMD rules judge the call's shell form: harness configuration and crede
   });
 });
 
+test("the AMD rules judge a file tool by the paths it touches, under the harness's home in the session VM too", async () => {
+  await withGateway({ GAS_POLICY_ENGINES: "amd" }, async ({ gw, execs }) => {
+    for (const [name, args] of [
+      ["read", { file_path: "/home/harness/.ssh/id_rsa" }],
+      ["glob", { pattern: "*", path: "/home/harness/.ssh" }],
+      ["grep", { pattern: "PRIVATE KEY", path: `${homedir()}/.aws` }],
+    ]) {
+      const out = await gw.runFileTool(name, args);
+      assert.equal(out.ran, false, name);
+      assert.equal(out.event.block_reason, "policy", name);
+      assert.deepEqual([out.event.admission.engine.severity, out.event.admission.engine.rule_ids], ["HIGH", ["AMD-CRED-PATH"]], name);
+    }
+    assert.equal(execs.length, 0, "a refused call never reaches exec");
+
+    assert.equal((await gw.runFileTool("grep", { pattern: "~/.ssh/id_rsa" })).ran, true, "a grep pattern is not a path");
+    assert.equal((await gw.runFileTool("glob", { pattern: "**/*.md" })).ran, true);
+  });
+});
+
 async function withDefenseClaw(fn) {
   const dc = await startFakeDefenseClaw({ mode: "action" });
   const dir = await mkdtemp(join(tmpdir(), "file-tools-dc-"));

@@ -22,6 +22,7 @@ import { callFor, scoreEngine } from "../../../shared/admission/fixtures.js";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
+import { connectorAdmission } from "../admission.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const AXIS_POLICY = join(HERE, "..", "..", "..", "platforms", "halo", "axis-policy-native.yaml");
@@ -112,6 +113,53 @@ test("a Write or Edit is judged by the file it writes, not by its contents", asy
   assert.deepEqual(await judge("Edit", { file_path: ".mcp.json", old_string: "a", new_string: "b" }), ["AMD-HARNESS-CONFIG"]);
   assert.deepEqual(await judge("Write", { file_path: "/home/tester/.ssh/authorized_keys", content: "k" }), ["AMD-CRED-PATH"]);
   assert.deepEqual(await judge("Write", { file_path: "it's/.mcp.json", content: "{}" }), ["AMD-HARNESS-CONFIG"], "a path the splitter cannot read gets no exception");
+});
+
+/** The engine's verdict on a file tool call as the gateway asks it: the
+ *  Claude Code tool it stands for and its arguments. */
+async function fileVerdict(e, tool, input) {
+  const v = await e.evaluate(callFor("", { tool, input }));
+  return [v.decision, v.engine.severity, v.engine.ruleIds];
+}
+const CRED_REFUSED = ["refuse", "HIGH", ["AMD-CRED-PATH"]];
+const ADMITTED = ["admit", "NONE", []];
+
+test("a read is judged by the file it reads: a credential store is refused in every spelling of home", async () => {
+  const e = engine("enforce", { home: ["/home/tester", "/home/harness"] });
+  for (const file_path of ["/home/harness/.ssh/id_rsa", "/home/tester/.ssh/id_rsa", "~/.ssh/id_rsa", "$HOME/.aws/credentials", "${HOME}/.ssh/id_ed25519"]) {
+    assert.deepEqual(await fileVerdict(e, "Read", { file_path }), CRED_REFUSED, file_path);
+  }
+  // The policy denies all of ~/.ssh, and DefenseClaw's rule refuses any read under it.
+  for (const file_path of ["~/.ssh/known_hosts", "/home/harness/.ssh/id_rsa.pub"]) {
+    assert.deepEqual(await fileVerdict(e, "Read", { file_path }), CRED_REFUSED, file_path);
+  }
+  for (const file_path of ["src/main.py", "/work/project/README.md", "/home/harness/notes.md", "~/.sshrc", ".claude/settings.json"]) {
+    assert.deepEqual(await fileVerdict(e, "Read", { file_path }), ADMITTED, file_path);
+  }
+});
+
+test("glob and grep are judged by the directory they search, and a grep's pattern is not a path", async () => {
+  const e = engine("enforce", { home: ["/home/tester", "/home/harness"] });
+  assert.deepEqual(await fileVerdict(e, "Glob", { pattern: "*", path: "/home/harness/.ssh" }), CRED_REFUSED);
+  assert.deepEqual(await fileVerdict(e, "Glob", { pattern: ".ssh/*", path: "/home/harness" }), CRED_REFUSED, "the pattern names a directory under path");
+  assert.deepEqual(await fileVerdict(e, "Grep", { pattern: "PRIVATE KEY", path: "~/.ssh" }), CRED_REFUSED);
+  assert.deepEqual(await fileVerdict(e, "Grep", { pattern: "key", path: "$HOME/.aws" }), CRED_REFUSED);
+  assert.deepEqual(await fileVerdict(e, "Glob", { pattern: "**/*.py" }), ADMITTED);
+  assert.deepEqual(await fileVerdict(e, "Glob", { pattern: "**/*.md", path: "docs" }), ADMITTED);
+  assert.deepEqual(await fileVerdict(e, "Grep", { pattern: "TODO", path: "src", glob: "*.py" }), ADMITTED);
+  assert.deepEqual(await fileVerdict(e, "Grep", { pattern: "~/.ssh/id_rsa" }), ADMITTED, "searching the workspace for a path's text reads no key");
+});
+
+test("the gateway's engine knows the harness's home in the session VM", async () => {
+  const judged = await connectorAdmission({ GAS_POLICY_ENGINES: "amd", AXIS_POLICY }).judge({
+    command: "cat -- '/home/harness/.ssh/id_rsa'",
+    tool: "Read",
+    input: { file_path: "/home/harness/.ssh/id_rsa" },
+    identity: identity(),
+    trace: null,
+  });
+  assert.equal(judged.policyWouldDeny, true);
+  assert.deepEqual([judged.admissionEngine.severity, judged.admissionEngine.rule_ids], ["HIGH", ["AMD-CRED-PATH"]]);
 });
 
 test("the digest covers the AXIS policy as well as the rules", () => {
