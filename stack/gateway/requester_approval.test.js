@@ -604,8 +604,14 @@ test("watch: the developer is told when their session's plan or question arrives
         { type: "settled", approval_id: "p", kind: "plan", decision: "approved", approver: "carol", approver_role: "approver" },
       ]);
       await submit({ approval_id: "turn", kind: "turn", envelope: "WriteCapable" });
+      await waitFor(() => dev.seen.length === 6);
       await new Promise((r) => setTimeout(r, 100));
-      assert.equal(dev.seen.length, 5, "a held turn is not the developer's to watch");
+      assert.equal(dev.seen.length, 6, "a held turn that is an approver's is said once");
+      assert.deepEqual(
+        [dev.seen[5].type, dev.seen[5].approval.approval_id, dev.seen[5].approval.self_approvable],
+        ["held_for_approver", "turn", "not_a_plan"],
+        "told it is held for an approver, and why, not given it to decide",
+      );
       assert.deepEqual(other.seen, [{ type: "list_end", count: 0 }], "another user hears nothing of this session");
       assert.equal(approver.pending.size, 1);
     } finally {
