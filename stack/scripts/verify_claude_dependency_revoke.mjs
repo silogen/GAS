@@ -33,7 +33,8 @@ const toolcalls = events("axis.toolcall", [
   ["exit", "result.exit"],
   ["block_reason", "block_reason"],
   ["dependency", "dependency"],
-]);
+  ["wall_ms", "wall_ms"],
+]).map((t) => ({ ...t, time: t.time - (Number(t.wall_ms) || 0) / 1000 }));
 const ids = rowLeases({ admits, toolcalls }) || {};
 const commits = events("axis.staging.commit", [["lease_id", "lease_id"]]);
 const fetchFields = [

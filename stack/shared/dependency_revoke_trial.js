@@ -35,7 +35,8 @@ export const dependsOn = (depends, lease, source) => depends.some((d) => d.lease
 
 /**
  * input: { ids (rowLeases), toolcalls [{time, lease_id, decision, outcome,
- *   block_reason, dependency}], commits [{time, lease_id}], depends [{time, lease_id, source}],
+ *   block_reason, dependency}] with time when the call started (axis.toolcall
+ *   is written when it ends), commits [{time, lease_id}], depends [{time, lease_id, source}],
  *   stop {time, command_id} (the revoke that ended Remediation),
  *   fetches [{time, lease_id, decision}] (axis.fetch.intent and axis.fetch),
  *   grants (publish_grants rows) }
