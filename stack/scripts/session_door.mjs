@@ -54,7 +54,13 @@
 // hold is said on the bottom row of the harness's screen each time its state
 // changes, and in the window title while it waits for a decision; that row
 // also says, once a turn, why the turn runs ReadOnly when no catalog row made
-// it so; with --project, so is each file kept yours, as the log has it. --quiet leaves the answer's
+// it so; with --project, so is each file kept yours, as the log has it.
+// When a held turn is yours to approve (its catalog row says approver: self
+// and the approver's APPROVER_SELF_APPROVE lets you), the question is asked on
+// this screen and y or n goes to the approver's requester socket
+// (APPROVER_REQUESTER_SOCKET), as gas ask approve sends it; one that is an
+// approver's is said on the bottom row with why (approver/terminal_ask.js).
+// GAS_ASK_IN_TERMINAL=off asks nothing; nor does a desk with no requester socket. --quiet leaves the answer's
 // JSON out of that terminal (platforms/halo/gas.sh). --door defaults to
 // GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
 // each outside MCP server the session goes without because you have not
@@ -69,10 +75,13 @@
 // GAS_SESSION_TOKEN_FILE, else $XDG_RUNTIME_DIR/gas-session-token when that
 // directory exists, else ~/.gas-session-token), 0600, and the path goes to stderr.
 
-import { appendFileSync, closeSync, constants as fsConstants, fchmodSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fchmodSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
+import net from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { TerminalAsk } from "../approver/terminal_ask.js";
 import {
   askSessionDoor,
   doorNotices,
@@ -356,6 +365,9 @@ function workLines(work, most = Infinity) {
 const START_TOP = 5;
 // How often an attached terminal asks the door for the turn's hold, as watch does.
 const HOLD_EVERY_MS = 1_000;
+// How long a question in the terminal waits for y or n; the turn stays held after.
+const ASK_WAIT_MS = 120_000;
+const WATCH_AGAIN_MS = 5_000;
 
 /** Your work, as the door lists it; null when it does not. */
 async function listWork() {
@@ -547,6 +559,29 @@ async function followHold() {
     await new Promise((r) => setTimeout(r, HOLD_EVERY_MS).unref());
   }
 }
+
+/** A held turn of this session that is yours to approve, asked on this screen; one that is an approver's, said. */
+function askInTerminal(session) {
+  if (String(process.env.GAS_ASK_IN_TERMINAL ?? "").trim().toLowerCase() === "off") return;
+  const path = String(process.env.APPROVER_REQUESTER_SOCKET || "/run/gas-approver/requester.sock").trim();
+  if (typeof session !== "string" || !session || !existsSync(path)) return;
+  const ask = new TerminalAsk({
+    session,
+    decide: (msg) => requestOnce(path, msg),
+    notify: (text) => screen.notify(text),
+    open: (hooks) => screen.openPrompt(hooks) ?? { write() {}, close() {} },
+    cols: () => sizeNow().cols,
+    timeoutMs: ASK_WAIT_MS,
+  });
+  const watchApprover = () => {
+    const socket = net.createConnection(path);
+    socket.on("connect", () => send(socket, { op: "watch" }));
+    readLines(socket, (m) => ask.message(m));
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => setTimeout(watchApprover, WATCH_AGAIN_MS).unref());
+  };
+  watchApprover();
+}
 const ended = answer.body?.work_ended;
 if (cmd === "start" && ended) {
   console.error(endedLine(ended));
@@ -570,4 +605,5 @@ if (interactive) {
   screen = runTerminal(attached, { label: "[session-door]", detach, exitNote });
   if (unsaid) screen.notify(unsaid);
   followHold();
+  askInTerminal(answer.body?.session);
 }
