@@ -15,9 +15,10 @@
 #   /run/gas-approver/requester.sock  group = $REQUESTER_GROUP,      mode 0660, only with
 #                    REQUESTER_GROUP set (the session door's group): the developer answers
 #                    their session's questions and decides its plans with gas-ask.
-#                    APPROVER_SELF_APPROVE (off, ExecuteLocal or WriteCapable; default off)
-#                    is the most they may approve for their own session's plan;
-#                    catalog lets a row that says approver: self decide, up to its envelope.
+#                    APPROVER_SELF_APPROVE (off, ExecuteLocal, WriteCapable or catalog;
+#                    default off) is the most they may approve for their own session's
+#                    plan; catalog lets a row that says approver: self decide, up to its
+#                    envelope, and gas claude then asks it in its own terminal.
 #   /var/log/gas-approver/decisions.jsonl  owned by gas-approver
 #   /usr/local/libexec/gas-approver/peercred  root-owned, unless GAS_PEERCRED_BIN names one
 #   systemd unit gas-approver.service
