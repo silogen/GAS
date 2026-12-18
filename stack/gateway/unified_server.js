@@ -275,6 +275,29 @@ function approvedDecisions(decisions, approval_id, labels) {
   );
 }
 
+const HOLD_PROGRESS_MS = 5000;
+
+/** What a call waiting on a held turn tells the person watching the harness:
+ *  what is held, and how it is decided. */
+export function holdWaitingText(held, approval_id) {
+  const asked = held ? `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}` : "this turn";
+  return `${asked} and is held for approval ${approval_id}. ` +
+    `Decide it with \`gas ask approve ${approval_id}\` (or \`gas ask deny\`) when it is yours to decide, ` +
+    `else an approver does with \`gas approve\`. The call goes on once it is decided.`;
+}
+
+/** The MCP progress a tool call asked for (its `_meta.progressToken`), as
+ *  tell(progress, total, message); null when it asked for none. */
+export function holdProgress(extra) {
+  const token = extra?._meta?.progressToken;
+  if (token == null || typeof extra?.sendNotification !== "function") return null;
+  return (progress, total, message) => {
+    Promise.resolve()
+      .then(() => extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress, total, message } }))
+      .catch(() => {});
+  };
+}
+
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
  * testing. `exec` is injectable so tests can prove the flow without real AXIS;
@@ -1701,8 +1724,9 @@ export function createUnifiedGateway({
   // person takes longer to decide than the model takes to write. Approved,
   // it runs once more, as a new tool call on the minted lease, unless a turn
   // that did not carry that lease has ended it by then. Decided otherwise,
-  // its note says so; still pending, it returns as it was.
-  async function waitOnHold(out, rerun) {
+  // its note says so; still pending, it returns as it was. While it waits,
+  // `tell` (holdProgress) tells the harness so every HOLD_PROGRESS_MS.
+  async function waitOnHold(out, rerun, tell = null) {
     const hold = holdDecision;
     if (!holdWaitMs || !hold || out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
     const again = async () => {
@@ -1720,7 +1744,17 @@ export function createUnifiedGateway({
       return { ...out, mcpText: out.mcpText.replace(pending, describeHold(identity.held)) };
     }
     const before = describeHold(identity.held);
+    const started = Date.now();
+    const total = Math.ceil(holdWaitMs / 1000);
+    const say = () => {
+      const waited = Math.min(total, Math.round((Date.now() - started) / 1000));
+      tell?.(waited, total, `Waiting for approval (${waited}s of ${total}s): ${holdWaitingText(identity.held, hold.approval_id)}`);
+    };
+    if (!tell) log(`approval ${hold.approval_id}: a call waits on it, and asked for no progress to be told it`);
     let timer;
+    const ticker = tell ? setInterval(say, HOLD_PROGRESS_MS) : null;
+    ticker?.unref?.();
+    say();
     holdWaiting += 1;
     const outcome = await Promise.race([
       hold.settled,
@@ -1730,6 +1764,7 @@ export function createUnifiedGateway({
       }),
     ]).finally(() => {
       holdWaiting -= 1;
+      clearInterval(ticker);
     });
     clearTimeout(timer);
     if (outcome === "approved") return again();
@@ -3593,29 +3628,29 @@ export function createUnifiedGateway({
     return { claimedRaw: authority, missing: false };
   }
 
-  function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
-    return runGoverned({ command }, execImpl, harness, authority, channelLeaseId);
+  function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined, tell = null) {
+    return runGoverned({ command }, execImpl, harness, authority, channelLeaseId, tell);
   }
 
   // A file tool call (tool_plane/file_tools.js) goes down run's path.
   // Arguments the tool cannot take are refused before anything is asked or run.
   // A read that stops at a file with other names in the workspace goes down it
   // once more, with each name judged as a read of its own.
-  async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined, route = null) {
+  async function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined, route = null, tell = null) {
     const call = compileFileCall(name, args);
     if (!call.ok) return { ran: false, mcpText: call.text, event: null };
-    const out = await runGoverned({ ...call, route }, execImpl, harness, authority, channelLeaseId);
+    const out = await runGoverned({ ...call, route }, execImpl, harness, authority, channelLeaseId, tell);
     const names = alsoNamed(out);
     if (!names) return out;
     const named = compileFileCall(name, args, { alsoNamed: names });
     if (!named.ok) return { ...out, mcpText: named.text };
-    return runGoverned({ ...named, route }, execImpl, harness, authority, channelLeaseId);
+    return runGoverned({ ...named, route }, execImpl, harness, authority, channelLeaseId, tell);
   }
 
   // `spec` is a run call ({ command }) or a compiled file call, which also
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
-  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId, tell = null) {
     if (sessionRegistryTool) await sessionRegistryTool.restore(harness);
     const once = (onLease = null) => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, false, onLease);
     let out = await once();
@@ -3631,7 +3666,7 @@ export function createUnifiedGateway({
         await leaseChannelSync;
       }
     }
-    if (!channelLeaseId) out = await waitOnHold(out, once);
+    if (!channelLeaseId) out = await waitOnHold(out, once, tell);
     return typeof out?.mcpText === "string" ? { ...out, mcpText: landing.tell(staging ? staging.tell(out.mcpText) : out.mcpText) } : out;
   }
 
@@ -4406,6 +4441,7 @@ export function createUnifiedGateway({
           },
           routed ? routed.authority : authority,
           channelLeaseId,
+          holdProgress(extra),
         );
         return { content: [{ type: "text", text: out.mcpText }] };
       },
@@ -4525,6 +4561,7 @@ export function createUnifiedGateway({
             routed ? routed.authority : authority,
             channelLeaseId,
             routed?.route ?? null,
+            holdProgress(extra),
           );
           return { content: [{ type: "text", text: out.mcpText }] };
         });
