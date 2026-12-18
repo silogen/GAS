@@ -1206,8 +1206,11 @@ its admin socket, and refuses an approve from the uid whose session asked
 (`self_approval`); on Windows the approver is the name `gas-approve` sends.
 The one approval by the session's own user is a plan, or a turn its catalog
 row holds when that row says `approver: self`, on the requester socket, within
-`APPROVER_SELF_APPROVE` (off by default), recorded with `approver_role`
-`requester`. `approval` carries:
+`APPROVER_SELF_APPROVE` (off when unset; `catalog` lets the row decide, up
+to its own envelope), recorded with `approver_role` `requester`, whether it
+was sent with `gas ask approve` or answered in the `gas claude` terminal:
+both are the desk user on the requester socket, and nothing records which.
+`approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
   for a held page; `search` for a held query, §3.9.4; `outside_call` for a
@@ -1230,11 +1233,16 @@ row holds when that row says `approver: self`, on the requester socket, within
   of the turn's category and of the rows that held it, a row the catalog lacks
   counting as `approvers`; null when none says) and `held_by` (what held the
   turn: `row` for a `require_approval` row, `confirm` for DefenseClaw,
-  `envelope` for `WriteCapable`, `other`), from which the approver decides
+  `envelope` for `WriteCapable`, `other`), and a turn, a plan and a pull
+  request carry `row_envelope` (the widest envelope of the rows that name the
+  request; null when one is unknown), from which the approver decides
   whether its requester may approve it (`APPROVER_SELF_APPROVE`). The
   approver's own log records that as `self_approvable`: `true`, or the reason
-  not (`self_approve_off`, `row_approvers`, `beyond_limit`, `beyond_request`,
-  `held`, `floor_hold`, `floor_publish`, `tainted`, `not_a_plan`).
+  not (`self_approve_off`, `row_approvers`, `not_self_row`, `beyond_limit`,
+  `beyond_row`, `beyond_request`, `held`, `floor_hold`, `floor_publish`,
+  `tainted`, `not_a_plan`). The user's own words for a held turn, which the
+  developer is shown, go to the approver and never to this ledger; the
+  approver's log keeps their digest (`asked_digest`).
   A held turn or a plan of a tainted session whose work's files changed under
   a taint not cleared (the session's own after `wrote`, or an earlier
   session's carried by files, §3.5) carries `changes`, what its approver was
