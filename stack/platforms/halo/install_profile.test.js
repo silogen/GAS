@@ -188,6 +188,29 @@ test("installer authority preflight stages the input anchors and ignores the cal
   assert.match(r.stdout, /caller=prod gateway=dev/);
 });
 
+test("--self-approve defaults to catalog only on a fresh dev install with an approver; a flag or the installed value stays", { skip }, () => {
+  const pick = (mode, profile, approvers, given) =>
+    bash(
+      [
+        `MODE=${mode} PROFILE=${profile} SELF_APPROVE=${JSON.stringify(given)}`,
+        `APPROVERS=(${approvers.join(" ")})`,
+        fn("pick_self_approve"),
+        'pick_self_approve; echo "$SELF_APPROVE"',
+      ].join("\n"),
+    ).stdout.trim();
+  assert.equal(pick("fresh", "dev", ["bob"], ""), "catalog");
+  assert.equal(pick("fresh", "production", ["bob"], ""), "off", "production stays off unless --self-approve is given");
+  assert.equal(pick("fresh", "dev", [], ""), "off", "no approver service, nothing to approve on");
+  assert.equal(pick("upgrade", "dev", ["bob"], ""), "off", "an upgrade with nothing installed keeps it off");
+  for (const given of ["off", "ExecuteLocal", "WriteCapable", "catalog"]) {
+    assert.equal(pick("fresh", "dev", ["bob"], given), given, `--self-approve ${given}, or installed`);
+    assert.equal(pick("upgrade", "production", ["bob"], given), given);
+  }
+  const picked = text.search(/^pick_self_approve$/m);
+  assert.ok(picked > text.search(/^pick_profile$/m), "the default reads the picked profile");
+  assert.ok(picked < text.indexOf('case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable|catalog)'), "and is checked like a flag");
+});
+
 test("the installer keeps the upgrade's profile first, and asks only after the required flags are checked", () => {
   const keep = text.indexOf('then keep_profile "$OLD_GW"; fi');
   const pick = text.search(/^pick_profile$/m);

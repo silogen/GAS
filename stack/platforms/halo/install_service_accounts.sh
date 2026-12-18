@@ -13,7 +13,7 @@
 #     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
-#     [--self-approve off|ExecuteLocal|WriteCapable] \
+#     [--self-approve off|ExecuteLocal|WriteCapable|catalog] \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog interactive|production|<catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
@@ -164,6 +164,14 @@
 # gateway/desk_mcp.js): gas-cred keeps them beside people's tokens, set on the
 # same sign-in socket, and the gateway gets them one request at a time. Off,
 # a desk server takes no header. A re-run keeps the installed value.
+#
+# --self-approve is what the desk user may approve for their own session, on
+# the approver service (so it needs --approver): off, the most a plan may need
+# (ExecuteLocal or WriteCapable), or catalog, where a catalog row that says
+# approver: self makes what it holds theirs, up to the row's own envelope, and
+# gas claude asks them in its terminal. A fresh install with --profile dev and
+# an --approver defaults to catalog, anything else to off; an upgrade keeps the
+# installed value.
 #
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
@@ -447,7 +455,11 @@ pick_profile(){ # --profile or the installed one, else the question at a termina
   [ -n "$PROFILE" ] || [ ! -t 0 ] || [ ! -t 2 ] || choose_profile
   : "${PROFILE:=production}"
 }
-: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}" "${SELF_APPROVE:=off}"
+pick_self_approve(){ # --self-approve or the installed one, else catalog on a fresh dev desk with an approver, else off
+  [ -z "$SELF_APPROVE" ] || return 0
+  if [ "$MODE" = fresh ] && [ "$PROFILE" = dev ] && [ "${#APPROVERS[@]}" -gt 0 ]; then SELF_APPROVE=catalog; else SELF_APPROVE=off; fi
+}
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${NO_DC:=0}" "${DESK_SECRETS:=off}"
 case "$DESK_SECRETS" in on) DESK=1 ;; off) DESK=0 ;; *) die "--desk-secrets is on or off" ;; esac
 
 # --- the settings: what gateway.env kept, then this run's --env ---
@@ -612,7 +624,8 @@ for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
     [ "$u" != "$d" ] || die "--approver $u: the desk user's processes would approve their own turns"
   done
 done
-case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable) ;; *) die "--self-approve is off, ExecuteLocal or WriteCapable, not $SELF_APPROVE" ;; esac
+pick_self_approve
+case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable|catalog) ;; *) die "--self-approve is off, ExecuteLocal, WriteCapable or catalog, not $SELF_APPROVE" ;; esac
 [ "$SELF_APPROVE" = off ] || [ "${#APPROVERS[@]}" -gt 0 ] || die "--self-approve $SELF_APPROVE: the developer approves on the approver service, which needs --approver"
 [ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
 CRED_ENV="$ETC/credential-proxy.env"
