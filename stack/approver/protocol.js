@@ -38,6 +38,11 @@ export function outsideCallDigest({ approval_id, session, turn, call }) {
 export const APPROVAL_LABELS = 8;
 export const LABEL_CHARS = 64;
 
+// A held turn's request in the user's own words, as the gateway saw them: shown
+// to the developer it may be put to, never what is approved (that is the
+// envelope and the rows). The approver's log keeps its digest.
+export const ASKED_CHARS = 500;
+
 /** Whether `labels` can be shown to an approver whole. */
 export function labelsWhole(labels) {
   return Array.isArray(labels) && labels.length <= APPROVAL_LABELS && labels.every((l) => typeof l === "string" && l.length > 0 && l.length <= LABEL_CHARS);

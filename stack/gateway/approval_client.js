@@ -19,6 +19,7 @@ export class ApprovalClient {
   #log;
   #socket = null;
   #waiting = new Map();
+  #queued = new Map();
   #stopHandlers = [];
   #holdHandlers = [];
 
@@ -50,10 +51,13 @@ export class ApprovalClient {
 
   /** Resolves with the approver's decision message, or {decision:"unavailable"}.
    *  `pages`, a turn's changed files page by page (gateway/work_changes.js
-   *  changesPages), follow the request on the same connection. */
-  request(approval, { pages = [] } = {}) {
+   *  changesPages), follow the request on the same connection. `onQueued`
+   *  hears the approver's queued answer: when it expires, and whether its
+   *  requester may approve it (self_approvable). */
+  request(approval, { pages = [], onQueued = null } = {}) {
     return new Promise((resolve) => {
       this.#waiting.set(approval.approval_id, resolve);
+      if (onQueued) this.#queued.set(approval.approval_id, onQueued);
       const socket = this.#ensure();
       if (!socket || !send(socket, { op: "request", approval })) {
         this.#settle(approval.approval_id, { decision: "unavailable", reason: "approver unreachable" });
@@ -79,6 +83,7 @@ export class ApprovalClient {
     const resolve = this.#waiting.get(id);
     if (!resolve) return;
     this.#waiting.delete(id);
+    this.#queued.delete(id);
     resolve(msg);
   }
 
@@ -100,7 +105,8 @@ export class ApprovalClient {
       }
     });
     readLines(socket, (msg) => {
-      if (msg.type === "decision") this.#settle(msg.approval_id, msg);
+      if (msg.type === "queued") this.#queued.get(msg.approval_id)?.(msg);
+      else if (msg.type === "decision") this.#settle(msg.approval_id, msg);
       else if (msg.type === "error" && msg.approval_id) this.#settle(msg.approval_id, { decision: "unavailable", reason: msg.error });
       else if (msg.type === "stop") {
         const answer = (report) => {

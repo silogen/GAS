@@ -162,7 +162,7 @@ import { APPROVER_RULES, egressLeavesHost, pushesOnlyToNamedRepo } from "../shar
 import { accountForUid } from "../shared/identity_utils.js";
 import { isHeadSha, pullRequestDigest, pullRequestTextRefusal } from "../shared/pull_request.js";
 import { FETCH_LIMITS } from "../shared/web_fetch.js";
-import { APPROVAL_LABELS, LABEL_CHARS, labelsWhole, outsideCallDigest, readLines, send } from "./protocol.js";
+import { APPROVAL_LABELS, ASKED_CHARS, LABEL_CHARS, labelsWhole, outsideCallDigest, readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "files", "page", "approve", "deny", "answer", "stop", "hold", "unhold"]);
 const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages", "service", "pull_request", "release", "outside_call"]);
@@ -259,10 +259,6 @@ function ruleOf(v) {
 // What the approver reads is what runs, so a held command is kept whole, and
 // one longer than a person can review is refused rather than shortened.
 export const COMMAND_CHARS = 4096;
-// A held turn's request in the user's own words, as the gateway saw them: shown
-// to the developer it may be put to, never what is approved (that is the
-// envelope and the rows). This log keeps its digest.
-export const ASKED_CHARS = 500;
 
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
