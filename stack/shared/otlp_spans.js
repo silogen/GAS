@@ -663,18 +663,18 @@ function agentControl({ name, stage, verdict, unreachable = null }) {
   };
 }
 
-function controlShape({ name, event, summary, attributes, failed, guard = null, input = null, leaf = null }) {
+function controlShape({ name, policyEvent, summary, attributes, failed, guard = null, input = null, leaf = null }) {
   return {
     name: guard?.name ?? name,
     attributes: {
       "gas.span.type": "control",
-      "gas.policy.event": event,
+      "gas.policy.event": policyEvent,
       ...guard?.attributes,
       ...(leaf ? agentControl(leaf) : {}),
       ...attributes,
       "gas.policy.summary": summary,
       "gas.policy.checked": input,
-      "gen_ai.input.messages": messages("user", input ?? `[GAS policy: ${event}]`),
+      "gen_ai.input.messages": messages("user", input ?? `[GAS policy: ${policyEvent}]`),
       "gen_ai.output.messages": messages("assistant", summary),
       ...failed?.attributes,
     },
@@ -690,7 +690,7 @@ function engineShape(g, stage, timing, why, input) {
   const rules = Array.isArray(g?.rule_ids) ? g.rule_ids.map(String) : [];
   return controlShape({
     guard: guardrail({ guardian: String(g?.name ?? label), version: g?.version ?? null, stage, verdict: g?.verdict, reason: g?.reason ?? null, policy: g?.policy_digest ?? null }),
-    event: `${label}.${stage}`,
+    policyEvent: `${label}.${stage}`,
     input,
     leaf: { name: String(g?.name ?? label), stage, verdict: g?.verdict, unreachable: g?.reachable === false ? String(g?.reason ?? "no verdict") : null },
     summary: engineOf(label, g).line,
@@ -725,7 +725,7 @@ function admissionShape(e, t) {
     .flatMap((x) => (Array.isArray(x?.rule_ids) ? x.rule_ids.map(String) : [])))];
   return controlShape({
     guard: guardrail({ guardian: "gas", stage: "command", verdict: a.decision, reason: withRules(a.reason ?? null, rules), policy: a.policy_digest ?? g?.policy_digest ?? null }),
-    event: "gas.admission",
+    policyEvent: "gas.admission",
     input: checkedCommand(e),
     leaf: singleEngine(t) ? { name: "gas", stage: "command", verdict: a.decision, unreachable: g?.reachable === false ? String(g?.reason ?? "no verdict") : null } : null,
     summary,
@@ -760,7 +760,7 @@ function runShape(e, t) {
     `${degraded.length ? ` (degraded: ${degraded.join(", ")})` : ""}`;
   return controlShape({
     name: "sandbox run",
-    event: "axis.run",
+    policyEvent: "axis.run",
     input: checkedCommand(e),
     summary,
     attributes: {
